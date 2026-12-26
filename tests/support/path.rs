@@ -25,13 +25,14 @@ pub struct Fixture {
 
 pub async fn fixture(permissions: &[(&str, Permission)]) -> Fixture {
     let (place, store) = (place(), super::store().await);
-    let settings = allowing(&["127.0.0.0/8"]);
+    let mut settings = allowing(&["127.0.0.0/8"]);
     let redactor = Redactor::new([KEY.to_owned()]);
     let toolbox = Toolbox::new(store.store.clone(), place.sandbox.clone(), &settings, redactor.clone());
+    // After the toolbox, so that a call of a denied tool gets this far.
+    settings.tools = permissions.iter().map(|(name, permission)| ((*name).to_owned(), *permission)).collect();
     let events = Events::new(64);
     let receiver = events.subscribe();
-    let permissions = permissions.iter().map(|(name, permission)| ((*name).to_owned(), *permission)).collect();
-    let path = ToolPath::new(store.store.clone(), toolbox, permissions, redactor, events);
+    let path = ToolPath::new(store.store.clone(), toolbox, settings.into(), redactor, events);
     let thread = store.store.thread(store.user, Some("a"), Origin::Web).await.unwrap();
     let first = NewMessage {
         role: Role::User,
@@ -66,7 +67,7 @@ impl Fixture {
 
     /// The tool messages, as call id and content.
     pub async fn results(&self) -> Vec<(String, String)> {
-        let messages = self.store.store.context(&self.run).await.unwrap();
+        let messages = self.store.store.context(&self.run).await.unwrap().messages;
         messages.into_iter().filter_map(|m| m.call_id.map(|id| (id, m.content))).collect()
     }
 

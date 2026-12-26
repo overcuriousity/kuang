@@ -5,14 +5,16 @@ use std::time::{Duration, Instant};
 
 use kuang::config::Settings;
 use kuang::engine::prompt::Prompts;
-use kuang::engine::{Advance, Engine, EngineParts, recover};
+use kuang::engine::{Advance, Engine, EngineParts, Runner, recover};
 use kuang::llm::{NamedBackend, Pool};
+use kuang::service::{Sent, Service, ServiceParts};
 use kuang::store::{Message, NewMessage, Origin, Role, Run, RunStatus};
 use kuang::tools::Toolbox;
 use kuang::tools::defs::defs;
 use kuang::tools::path::{Envelope, Event, Events, ToolPath};
 use kuang::tools::redact::Redactor;
 use oc_kit::config::Secret;
+use oc_kit::identity::users::{self, User};
 use serde_json::Value;
 use tokio::sync::broadcast::Receiver;
 use tokio_util::sync::CancellationToken;
@@ -55,7 +57,7 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
     let store = store.store.clone();
     let redactor = Redactor::new([KEY.to_owned()]);
     let tools = Toolbox::new(store.clone(), place.sandbox.clone(), settings, redactor.clone());
-    let path = ToolPath::new(store.clone(), tools, settings.tools.clone(), redactor.clone(), events.clone());
+    let path = ToolPath::new(store.clone(), tools, settings.clone().into(), redactor.clone(), events.clone());
     let pool = |names: &[String]| {
         let named = |name: &String| settings.backends.iter().find(|b| b.name == *name).unwrap();
         Pool::new(names.iter().map(|name| Arc::new(NamedBackend::new(named(name)).unwrap())).collect())
@@ -81,6 +83,60 @@ impl Fixture {
         self.engine = Arc::new(build(&self.store, &self.place, &self.settings, &self.sender));
     }
 
+    /// What the interfaces use, with a runner that has not been given any thread yet.
+    pub fn service(&self) -> Service {
+        self.service_for(Vec::new())
+    }
+
+    pub fn service_for(&self, open_threads: Vec<i64>) -> Service {
+        let backends = self.settings.backends.iter().map(|b| Arc::new(NamedBackend::new(b).unwrap())).collect();
+        Service::new(ServiceParts {
+            store: self.store.store.clone(),
+            engine: self.engine.clone(),
+            runner: Runner::start(self.engine.clone(), open_threads),
+            settings: Arc::new(self.settings.clone()),
+            prompts: Prompts::load(self.place.workspace.parent().unwrap()).unwrap(),
+            backends,
+            shell: self.place.sandbox.shell_available().map_err(|reason| reason.to_string()),
+        })
+    }
+
+    pub async fn user(&self) -> User {
+        self.user_named("mario").await
+    }
+
+    /// Created if there is none of this name.
+    pub async fn user_named(&self, name: &str) -> User {
+        let pool = &self.store.pool;
+        if users::by_username(pool, name).await.unwrap().is_none() {
+            super::add_user(pool, name).await;
+        }
+        users::by_username(pool, name).await.unwrap().unwrap()
+    }
+
+    /// The run once a runner has ended it.
+    pub async fn ended(&self, run: i64) -> Run {
+        self.once(run, |status| matches!(status, RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled)).await
+    }
+
+    pub async fn once(&self, run: i64, reached: impl Fn(RunStatus) -> bool) -> Run {
+        let start = Instant::now();
+        loop {
+            let run = self.store.store.run(run).await.unwrap();
+            if reached(run.status) {
+                return run;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "it did not happen: {run:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The step that a run waits with.
+    pub async fn waiting_step(&self, run: i64) -> i64 {
+        self.once(run, |status| status == RunStatus::Waiting).await;
+        self.store.store.open_steps(run).await.unwrap()[0].id
+    }
+
     /// The server stops and starts again: new connections, a new engine, then `recover`.
     pub async fn reboot(&mut self) -> Vec<i64> {
         self.store.reopen().await;
@@ -98,15 +154,19 @@ impl Fixture {
     }
 
     pub async fn send(&self, text: &str) -> Run {
-        let first = NewMessage {
+        self.store.store.enqueue(self.thread, self.first(text)).await.unwrap()
+    }
+
+    /// The message of the user that a run begins with.
+    pub fn first(&self, text: &str) -> NewMessage {
+        NewMessage {
             role: Role::User,
             content: text.into(),
             tool_calls: Vec::new(),
             call_id: None,
             hidden: false,
             outside: false,
-        };
-        self.store.store.enqueue(self.thread, first).await.unwrap()
+        }
     }
 
     pub async fn advance(&self, run: &Run) -> Advance {
@@ -140,7 +200,7 @@ impl Fixture {
 
     /// The messages of this run only.
     pub async fn messages(&self, run: &Run) -> Vec<Message> {
-        let mut messages = self.store.store.context(run).await.unwrap();
+        let mut messages = self.store.store.context(run).await.unwrap().messages;
         messages.retain(|message| message.run_id == run.id);
         messages
     }
@@ -150,7 +210,11 @@ impl Fixture {
     }
 
     pub fn events(&mut self) -> Vec<Event> {
-        std::iter::from_fn(|| self.events.try_recv().ok()).map(|envelope| envelope.event).collect()
+        self.envelopes().into_iter().map(|envelope| envelope.event).collect()
+    }
+
+    pub fn envelopes(&mut self) -> Vec<Envelope> {
+        std::iter::from_fn(|| self.events.try_recv().ok()).collect()
     }
 }
 
@@ -164,6 +228,22 @@ pub async fn until(reached: impl Fn() -> bool) {
 
 pub fn calls(calls: &[(&str, Value)]) -> Reply {
     Reply::Calls(None, calls.iter().map(|(name, args)| ((*name).to_owned(), args.to_string())).collect())
+}
+
+/// The run that a message started.
+pub fn run_id(sent: Sent) -> i64 {
+    match sent {
+        Sent::Run(run) => run,
+        Sent::Reply(reply) => panic!("no run but a reply: {reply}"),
+    }
+}
+
+/// The answer to a command.
+pub fn reply(sent: Sent) -> String {
+    match sent {
+        Sent::Reply(reply) => reply,
+        Sent::Run(run) => panic!("no reply but the run {run}"),
+    }
 }
 
 pub fn failed(run: &Run) -> &str {

@@ -34,6 +34,14 @@ impl Backend {
         }
     }
 
+    /// Whether the server answers at all, asked in a way that costs no tokens.
+    pub async fn reachable(&self) -> bool {
+        match self {
+            Self::OpenAi(b) => b.reachable().await,
+            Self::Anthropic(b) => b.reachable().await,
+        }
+    }
+
     fn host(&self) -> String {
         match self {
             Self::OpenAi(b) => b.host(),

@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
@@ -11,20 +12,78 @@ use oc_kit::security::{Limits, secure};
 use rust_embed::RustEmbed;
 use sqlx::SqlitePool;
 
-use crate::config::{APP, Settings};
+use crate::config::{APP, Settings, secrets};
+use crate::engine::prompt::Prompts;
+use crate::engine::{Engine, EngineParts, Runner, recover};
 use crate::error::Error;
+use crate::llm::{NamedBackend, Pool};
+use crate::sandbox::Sandbox;
+use crate::service::{Service, ServiceParts};
 use crate::state::{AppState, BRANDING};
+use crate::store::Store;
+use crate::tools::Toolbox;
+use crate::tools::path::{Events, ToolPath};
+use crate::tools::redact::Redactor;
 use crate::web;
 
 #[derive(RustEmbed)]
 #[folder = "assets/"]
 struct Files;
 
-pub async fn build(cfg: &OcConfig, settings: Settings, pool: SqlitePool) -> Result<(Router, AppState), Error> {
+/// How many events a page or a client may fall behind.
+const EVENTS: usize = 1024;
+
+/// Puts together what works on the threads, and goes on with what a stop of the server left. There must be no other
+/// server on the same data.
+pub async fn service(
+    cfg: &OcConfig,
+    settings: Arc<Settings>,
+    data: &Path,
+    pool: SqlitePool,
+    sandbox: Sandbox,
+) -> Result<Service, Error> {
+    let store = Store::new(pool);
+    let redactor = Redactor::new(secrets(cfg, &settings));
+    let events = Events::new(EVENTS);
+    let prompts = Prompts::load(data)?;
+    let shell = sandbox.shell_available().map_err(|reason| reason.to_string());
+    let backends = settings
+        .backends
+        .iter()
+        .map(|config| Ok(Arc::new(NamedBackend::new(config)?)))
+        .collect::<Result<Vec<_>, Error>>()?;
+    // The names have passed `Settings::validate`.
+    let pool = |names: &[String]| {
+        Pool::new(names.iter().filter_map(|n| backends.iter().find(|b| b.config.name == *n).cloned()).collect())
+    };
+    let tools = Toolbox::new(store.clone(), sandbox, &settings, redactor.clone());
+    let engine = Arc::new(Engine::new(EngineParts {
+        store: store.clone(),
+        base: pool(&settings.roles.base),
+        compaction: pool(&settings.roles.compaction),
+        path: ToolPath::new(store.clone(), tools, settings.clone(), redactor.clone(), events.clone()),
+        prompts: prompts.clone(),
+        limits: settings.limits.clone(),
+        context: settings.context.clone(),
+        events,
+        redactor,
+        timezone: settings.timezone.clone(),
+    }));
+    let open = recover(&store, engine.tools()).await?;
+    let runner = Runner::start(engine.clone(), open);
+    Ok(Service::new(ServiceParts { store, engine, runner, settings, prompts, backends, shell }))
+}
+
+pub async fn build(
+    cfg: &OcConfig,
+    settings: Arc<Settings>,
+    pool: SqlitePool,
+    service: Service,
+) -> Result<(Router, AppState), Error> {
     let dep = cfg.deployment()?;
     let auth = AuthState::new(pool.clone(), dep.clone(), cfg.auth.clone(), APP, BRANDING, APP).await?;
     let (assets, assets_router) = assets().clone();
-    let st = AppState { pool: pool.clone(), auth: auth.clone(), assets, settings: Arc::new(settings) };
+    let st = AppState { pool: pool.clone(), auth: auth.clone(), assets, settings, service };
     let sessions = oc_kit::session::session_layer(&pool, APP, &dep).await?;
     let app = Router::new()
         .route("/healthz", get(health))

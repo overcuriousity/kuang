@@ -1,16 +1,25 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
+use axum::Router;
 use clap::{Parser, Subcommand};
 use kuang::config::{APP, Settings};
-use kuang::sandbox::{self, policy};
+use kuang::sandbox::{self, Sandbox, policy};
+use kuang::service::Service;
 use kuang::{Error, app, db};
 use oc_kit::OcError;
 use oc_kit::config::{OcConfig, load, load_for_check};
 use oc_kit::identity::{password, users};
 use sqlx::SqlitePool;
 use time::OffsetDateTime;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
+
+/// For the requests that are still being answered once no run is worked on any more.
+const LAST_REQUESTS: Duration = Duration::from_secs(2);
 
 #[derive(Parser)]
 #[command(name = "kuang", version, about = "A personal agent with a web chat and a terminal client")]
@@ -88,10 +97,22 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Serve => {
             let (cfg, settings) = configuration(config)?;
             confinement(&cfg, &settings, config)?;
+            // Before anything is touched, so that a second server started by mistake fails here.
+            let listener = TcpListener::bind(cfg.bind)
+                .await
+                .map_err(|e| Error::Config(format!("Cannot listen on {}: {e}.", cfg.bind)))?;
             let data = cfg.data_dir(APP);
             db::keep_private(&data)?;
+            // Once more, because a folder that was closed before may show links that lead elsewhere.
+            let policy = confinement(&cfg, &settings, config)?;
+            let exe = std::env::current_exe()
+                .map_err(|e| Error::Config(format!("The program file of Kuang cannot be found: {e}.")))?;
+            let sandbox = Sandbox::new(exe, policy, data.join("workspace"));
             let pool = db::open(&data).await?;
-            serve(cfg, settings, pool).await
+            let settings = Arc::new(settings);
+            let service = app::service(&cfg, settings.clone(), &data, pool.clone(), sandbox).await?;
+            let (router, _) = app::build(&cfg, settings, pool, service.clone()).await?;
+            serve(&cfg, listener, router, service).await
         }
         Command::SandboxRun | Command::SandboxExec => Err(Error::Impossible),
         Command::User(UserCommand::Add { username, admin, display_name }) => {
@@ -150,18 +171,23 @@ async fn open(config: Option<&Path>) -> Result<SqlitePool, Error> {
     db::open(&cfg.data_dir(APP)).await
 }
 
-async fn serve(cfg: OcConfig, settings: Settings, pool: SqlitePool) -> Result<(), Error> {
-    let (router, _) = app::build(&cfg, settings, pool).await?;
-    let listener = tokio::net::TcpListener::bind(cfg.bind)
-        .await
-        .map_err(|e| Error::Config(format!("Cannot listen on {}: {e}.", cfg.bind)))?;
+async fn serve(cfg: &OcConfig, listener: TcpListener, router: Router, service: Service) -> Result<(), Error> {
     tracing::info!("Listening on {}", cfg.deployment()?.origin);
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     spawn_watchdog();
-    axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .with_graceful_shutdown(shutdown())
-        .await
-        .map_err(|e| OcError::internal(e).into())
+    let stopping = CancellationToken::new();
+    let app = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(stopping.clone().cancelled_owned());
+    let server = tokio::spawn(server.into_future());
+    shutdown().await;
+    stopping.cancel();
+    service.shutdown().await;
+    // Not for longer, because a page that follows a thread keeps its connection open.
+    match tokio::time::timeout(LAST_REQUESTS, server).await {
+        Ok(Ok(served)) => served.map_err(|e| OcError::internal(e).into()),
+        Ok(Err(e)) => Err(OcError::internal(e).into()),
+        Err(_) => Ok(()),
+    }
 }
 
 fn spawn_watchdog() {

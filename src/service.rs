@@ -1,0 +1,241 @@
+//! What every interface calls. It checks who may do what.
+
+use std::fmt;
+use std::sync::Arc;
+
+use oc_kit::OcError;
+use oc_kit::identity::users::User;
+use tokio::task::JoinHandle;
+
+use crate::commands::{self, Command, Input};
+use crate::config::Settings;
+use crate::engine::prompt::Prompts;
+use crate::engine::{Compacted, Engine, Runner};
+use crate::error::Error;
+use crate::llm::NamedBackend;
+use crate::store::{NewMessage, Role, RunStatus, Store, Verdict};
+use crate::tools::path::marked;
+
+const ATTACHMENT_CHARS: usize = 200_000;
+const STILL_STOPPING: &str = "The last answer is still being stopped; send /new again in a moment.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sent {
+    /// The run that answers the message.
+    Run(i64),
+    /// The answer to a command, which is not saved.
+    Reply(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendStatus {
+    pub name: String,
+    pub model: String,
+    pub reachable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub version: String,
+    pub backends: Vec<BackendStatus>,
+    /// Why commands are off, if they are.
+    pub shell: Result<(), String>,
+    /// Of the thread asked for, in tokens; zero without one.
+    pub context_used: u32,
+    pub context_size: u32,
+    /// In all threads of the user.
+    pub open_runs: u32,
+}
+
+pub struct ServiceParts {
+    pub store: Store,
+    pub engine: Arc<Engine>,
+    pub runner: Runner,
+    pub settings: Arc<Settings>,
+    pub prompts: Prompts,
+    /// Every configured one, whether a role uses it or not.
+    pub backends: Vec<Arc<NamedBackend>>,
+    pub shell: Result<(), String>,
+}
+
+#[derive(Clone)]
+pub struct Service {
+    parts: Arc<ServiceParts>,
+}
+
+impl Service {
+    pub fn new(parts: ServiceParts) -> Self {
+        Self { parts: Arc::new(parts) }
+    }
+
+    /// Queues a message, or carries out a command.
+    pub async fn send(&self, user: &User, thread: i64, text: &str, attachment: Option<&str>) -> Result<Sent, Error> {
+        let parts = &self.parts;
+        parts.store.owned_thread(user.id, thread).await?;
+        match commands::parse(text) {
+            Input::Refused(sentence) => return Ok(Sent::Reply(sentence)),
+            Input::Command(_) if attachment.is_some() => {
+                return Ok(Sent::Reply("A command takes no attachment, so send the two one after the other.".into()));
+            }
+            Input::Command(command) => return self.command(user, thread, command).await,
+            Input::Message => {}
+        }
+        let attachment = attachment.filter(|attachment| !attachment.trim().is_empty());
+        let mut content = text.trim().to_owned();
+        if let Some(attachment) = attachment {
+            let chars = attachment.chars().count();
+            if chars > ATTACHMENT_CHARS {
+                return Err(unprocessable(format!(
+                    "The attachment has {chars} characters; send at most {ATTACHMENT_CHARS} at a time."
+                )));
+            }
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(&marked("attachment", attachment));
+        }
+        if content.is_empty() {
+            return Err(unprocessable("Write a message first.".to_owned()));
+        }
+        let run = parts.store.enqueue(thread, message(content, false, attachment.is_some())).await?;
+        parts.runner.wake(thread);
+        Ok(Sent::Run(run.id))
+    }
+
+    /// Changes nothing when the run has already ended.
+    pub async fn cancel(&self, user: &User, run: i64) -> Result<(), Error> {
+        self.parts.store.owned_run(user.id, run).await?;
+        self.parts.runner.cancel(run).await
+    }
+
+    /// Answers a call that waits for the owner.
+    pub async fn decide(&self, user: &User, step: i64, allow: bool) -> Result<(), Error> {
+        let parts = &self.parts;
+        let run = parts.store.run_of_step(user.id, step).await?;
+        if !parts.settings.is_owner(&user.username) {
+            return Err(OcError::Forbidden.into());
+        }
+        if !parts.engine.decide(step, allow).await? {
+            let status = parts.store.run(run.id).await?.status;
+            return Err(match status {
+                RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled => Error::RunEnded,
+                _ => OcError::Conflict("This call has already been decided.".into()).into(),
+            });
+        }
+        parts.runner.wake(run.thread_id);
+        Ok(())
+    }
+
+    pub async fn status(&self, user: &User, thread: Option<i64>) -> Result<Status, Error> {
+        let parts = &self.parts;
+        let context_used = match thread {
+            Some(thread) => {
+                parts.store.owned_thread(user.id, thread).await?;
+                parts.engine.context_used(&parts.store.thread_context(thread).await?)
+            }
+            None => 0,
+        };
+        let probes: Vec<(&NamedBackend, JoinHandle<bool>)> = parts
+            .backends
+            .iter()
+            .map(|named| {
+                let probed = named.clone();
+                (&**named, tokio::spawn(async move { probed.backend.reachable().await }))
+            })
+            .collect();
+        let mut backends = Vec::with_capacity(probes.len());
+        for (named, probe) in probes {
+            backends.push(BackendStatus {
+                name: named.config.name.clone(),
+                model: named.config.model.clone(),
+                reachable: probe.await.unwrap_or(false),
+            });
+        }
+        Ok(Status {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            backends,
+            shell: parts.shell.clone(),
+            context_used,
+            context_size: parts.engine.context_size(),
+            open_runs: parts.store.open_run_count(user.id).await?,
+        })
+    }
+
+    /// To be called before the process ends.
+    pub async fn shutdown(&self) {
+        self.parts.runner.shutdown().await;
+    }
+
+    async fn command(&self, user: &User, thread: i64, command: Command) -> Result<Sent, Error> {
+        let reply = match command {
+            Command::New => return self.start_over(thread).await,
+            Command::Compact => self.compact(thread).await?,
+            Command::Status => self.status(user, Some(thread)).await?.to_string(),
+            Command::Good => self.rate(thread, Verdict::Met).await?.to_owned(),
+            Command::Bad => self.rate(thread, Verdict::NotMet).await?.to_owned(),
+            Command::Commands => commands::LIST.to_owned(),
+        };
+        Ok(Sent::Reply(reply))
+    }
+
+    async fn start_over(&self, thread: i64) -> Result<Sent, Error> {
+        let parts = &self.parts;
+        // The newest first, so that none of those behind a cancelled run starts.
+        for run in parts.store.open_runs_in(thread).await?.into_iter().rev() {
+            if !parts.runner.stop(run).await? {
+                return Err(OcError::Conflict(STILL_STOPPING.into()).into());
+            }
+        }
+        let seed = message(parts.prompts.seed(&parts.settings.language).to_owned(), true, false);
+        let Some(run) = parts.store.start_over(thread, seed).await? else {
+            return Err(OcError::Conflict("Another message came in just now; send /new again.".into()).into());
+        };
+        parts.runner.wake(thread);
+        Ok(Sent::Run(run.id))
+    }
+
+    async fn compact(&self, thread: i64) -> Result<String, Error> {
+        let parts = &self.parts;
+        if parts.store.next_run(thread).await?.is_some() {
+            return Ok("An answer is still under way; wait for it or stop it, then send /compact again.".into());
+        }
+        Ok(match parts.engine.compact(thread).await? {
+            Compacted::Done { from, to } => format!("Shortened the context from {from} to {to} tokens."),
+            Compacted::NothingToCut => {
+                "There is nothing to shorten, because the newest messages are always kept; /new starts empty.".into()
+            }
+            Compacted::Failed(sentence) => sentence,
+        })
+    }
+
+    async fn rate(&self, thread: i64, verdict: Verdict) -> Result<&'static str, Error> {
+        if !self.parts.store.rate_last_run(thread, verdict).await? {
+            return Ok("There is no finished answer to rate yet.");
+        }
+        Ok(if verdict == Verdict::Met {
+            "Noted: the last answer was right."
+        } else {
+            "Noted: the last answer was wrong."
+        })
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "Version: {}", self.version)?;
+        for BackendStatus { name, model, reachable } in &self.backends {
+            writeln!(f, "Backend {name}: {model}, {}", if *reachable { "reachable" } else { "not reachable" })?;
+        }
+        writeln!(f, "Shell: {}", self.shell.as_ref().map_or_else(String::as_str, |()| "available"))?;
+        writeln!(f, "Context: {} of {} tokens", self.context_used, self.context_size)?;
+        write!(f, "Open runs: {}", self.open_runs)
+    }
+}
+
+fn message(content: String, hidden: bool, outside: bool) -> NewMessage {
+    NewMessage { role: Role::User, content, tool_calls: Vec::new(), call_id: None, hidden, outside }
+}
+
+fn unprocessable(sentence: String) -> Error {
+    OcError::Unprocessable(sentence).into()
+}

@@ -180,6 +180,11 @@ impl Settings {
         Ok(())
     }
 
+    /// Usernames are the same whatever their case, as in the table of users.
+    pub fn is_owner(&self, username: &str) -> bool {
+        self.owner.trim().eq_ignore_ascii_case(username)
+    }
+
     fn validate_backends(&self) -> Result<(), Error> {
         if self.backends.is_empty() {
             return refuse("Add a model server under app.backends.");

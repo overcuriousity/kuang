@@ -82,13 +82,13 @@ async fn a_step_result_and_its_messages_are_saved_together() {
     assert_eq!(status, "started");
     let run = t.store.next_run(thread.id).await.unwrap().unwrap();
     assert_eq!((run.rounds, run.tokens, run.active_ms), (0, 0, 0));
-    assert_eq!(contents(&t.store.context(&run).await.unwrap()), ["hi"]);
+    assert_eq!(contents(&t.store.context(&run).await.unwrap().messages), ["hi"]);
 
     assert!(t.store.end_step(step.id, done(false), vec![message(Role::Assistant, "first")]).await.unwrap());
     assert!(!t.store.end_step(step.id, done(false), vec![message(Role::Assistant, "again")]).await.unwrap());
     let run = t.store.next_run(thread.id).await.unwrap().unwrap();
     assert_eq!((run.rounds, run.tokens, run.active_ms), (1, 10, 20));
-    assert_eq!(contents(&t.store.context(&run).await.unwrap()), ["hi", "first"]);
+    assert_eq!(contents(&t.store.context(&run).await.unwrap().messages), ["hi", "first"]);
 }
 
 #[tokio::test]
@@ -99,8 +99,8 @@ async fn a_queued_message_is_not_seen_by_the_run_before_it() {
     let second = t.store.enqueue(thread.id, message(Role::User, "two")).await.unwrap();
     step(&t.store, &first, StepKind::Model, done(false), vec![message(Role::Assistant, "answer one")]).await;
 
-    assert_eq!(contents(&t.store.context(&first).await.unwrap()), ["one", "answer one"]);
-    assert_eq!(contents(&t.store.context(&second).await.unwrap()), ["one", "answer one", "two"]);
+    assert_eq!(contents(&t.store.context(&first).await.unwrap().messages), ["one", "answer one"]);
+    assert_eq!(contents(&t.store.context(&second).await.unwrap().messages), ["one", "answer one", "two"]);
     assert_eq!(t.store.next_run(thread.id).await.unwrap().unwrap().id, first.id);
 }
 
@@ -126,7 +126,7 @@ async fn ending_a_run_answers_its_open_tool_calls() {
     assert!(!late.unwrap());
 
     assert!(t.store.next_run(thread.id).await.unwrap().is_none());
-    let messages = t.store.context(&run).await.unwrap();
+    let messages = t.store.context(&run).await.unwrap().messages;
     let not_done = "Not done: the run was stopped.";
     assert_eq!(contents(&messages), ["go", "", "read", "", not_done, not_done]);
     let ids: Vec<_> = messages[4..].iter().map(|m| (m.role, m.call_id.as_deref())).collect();
@@ -151,12 +151,12 @@ async fn outside_content_marks_the_run_and_every_later_message() {
     step(&t.store, &run, StepKind::Model, done(false), vec![message(Role::Assistant, "it says")]).await;
 
     assert!(t.store.next_run(thread.id).await.unwrap().unwrap().outside);
-    assert!(t.store.context(&run).await.unwrap().last().unwrap().outside);
+    assert!(t.store.context(&run).await.unwrap().messages.last().unwrap().outside);
 
     // A later run reads the marked messages, so what it writes is marked too.
     t.store.end_run(run.id, RunStatus::Done, None).await.unwrap();
     step(&t.store, &next, StepKind::Model, done(false), vec![message(Role::Assistant, "still")]).await;
-    let messages = t.store.context(&next).await.unwrap();
+    let messages = t.store.context(&next).await.unwrap().messages;
     assert!(!messages.iter().find(|m| m.content == "and then").unwrap().outside);
     assert!(messages.last().unwrap().outside);
 }
@@ -207,7 +207,7 @@ async fn a_call_stopped_while_it_ran_is_not_reported_as_not_done() {
 
     assert!(t.store.end_run(run.id, RunStatus::Cancelled, None).await.unwrap());
 
-    let messages = t.store.context(&run).await.unwrap();
+    let messages = t.store.context(&run).await.unwrap().messages;
     let answers: Vec<_> = messages[4..].iter().map(|m| (m.call_id.as_deref().unwrap(), m.content.as_str())).collect();
     let not_done = "Not done: the run was stopped.";
     let ran = "The call was stopped while it ran. It may or may not have happened. Check before repeating it.";
@@ -239,7 +239,7 @@ async fn a_step_only_moves_the_way_recovery_can_repair() {
     for status in [Done, Unknown] {
         assert!(!t.store.end_step(waiting, ending(status), Vec::new()).await.unwrap());
     }
-    assert_eq!(contents(&t.store.context(&run).await.unwrap()), ["go"]);
+    assert_eq!(contents(&t.store.context(&run).await.unwrap().messages), ["go"]);
     assert_eq!(t.store.run(run.id).await.unwrap().tokens, 0);
 
     assert!(t.store.end_step(waiting, ending(Failed), Vec::new()).await.unwrap());

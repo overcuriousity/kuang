@@ -6,7 +6,7 @@ use crate::error::Error;
 use crate::store::{NewMessage, Role, Step, StepEnd, StepKind, StepStatus, Store, Usage};
 use crate::tools::defs::ToolDef;
 
-const INTERRUPTED: &str = "interrupted";
+pub(super) const INTERRUPTED: &str = "interrupted";
 const UNKNOWN: &str =
     "The server stopped during this call. It may or may not have happened. Check before repeating it.";
 /// Tool steps count towards no limit, so without this a call that takes the server down would be made for ever.

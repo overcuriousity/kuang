@@ -1,15 +1,14 @@
 //! The one way a tool call is carried out, however it was produced.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::Permission;
+use crate::config::{Permission, Settings};
 use crate::error::Error;
 use crate::sandbox::LEFT_RUNNING;
 use crate::store::{
@@ -21,6 +20,8 @@ use crate::tools::redact::Redactor;
 use crate::tools::{CANCELLED, Toolbox};
 
 const DECLINED: &str = "The owner declined this call.";
+const NO_OWNER: &str =
+    "This call needs the approval of the owner, who is not part of this conversation; go on without it.";
 const LINE_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,20 +57,14 @@ pub type Events = oc_kit::sse::Broadcaster<Envelope>;
 pub struct ToolPath {
     store: Store,
     tools: Toolbox,
-    permissions: BTreeMap<String, Permission>,
+    settings: Arc<Settings>,
     redactor: Redactor,
     events: Events,
 }
 
 impl ToolPath {
-    pub fn new(
-        store: Store,
-        tools: Toolbox,
-        permissions: BTreeMap<String, Permission>,
-        redactor: Redactor,
-        events: Events,
-    ) -> Self {
-        Self { store, tools, permissions, redactor, events }
+    pub fn new(store: Store, tools: Toolbox, settings: Arc<Settings>, redactor: Redactor, events: Events) -> Self {
+        Self { store, tools, settings, redactor, events }
     }
 
     /// The tools the model may be told about.
@@ -153,6 +148,11 @@ impl ToolPath {
                 step
             }
             None if self.permission(&def.name) == Permission::Ask => {
+                // Nobody could answer, and the run would wait for ever.
+                if !self.settings.is_owner(&self.store.username(run).await?) {
+                    self.store.reject_call(run.id, &name, &id, &input, NO_OWNER).await?;
+                    return Ok(Outcome::Done);
+                }
                 let step = self.begin(run, StepStatus::Waiting, &name, &id, &input).await?;
                 self.send(run, Event::ApprovalNeeded { step, line });
                 return Ok(Outcome::NeedsApproval);
@@ -190,7 +190,7 @@ impl ToolPath {
     }
 
     fn permission(&self, name: &str) -> Permission {
-        self.permissions.get(name).copied().unwrap_or_default()
+        self.settings.tools.get(name).copied().unwrap_or_default()
     }
 
     fn usable(&self, name: &str) -> Result<&ToolDef, String> {

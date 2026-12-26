@@ -4,6 +4,19 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Of a run whose command was under way when the server stopped.
+const INTERRUPTED: &str = "
+INSERT INTO threads (id, user_id, name, origin, created_at, updated_at) SELECT 1, id, 'a', 'web', created_at, created_at
+  FROM oc_users;
+INSERT INTO runs (id, thread_id, kind, status, created_at) SELECT 1, 1, 'chat', 'running', created_at FROM oc_users;
+INSERT INTO messages (thread_id, run_id, role, content, created_at) SELECT 1, 1, 'user', 'go', created_at FROM oc_users;
+INSERT INTO messages (thread_id, run_id, role, content, tool_calls, created_at) SELECT 1, 1, 'assistant', '',
+  '[{\"id\":\"c\",\"name\":\"execute_shell\",\"arguments\":\"{}\"}]', created_at FROM oc_users;
+INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, started_at)
+  SELECT 1, 1, 'tool', 'started', 'execute_shell', 'c', '{}', created_at FROM oc_users;
+";
 
 const CONFIG: &str = r#"
 bind = "127.0.0.1:0"
@@ -155,4 +168,58 @@ fn a_closed_folder_without_data_of_kuang_stays_closed() {
     assert_eq!(after, 0o055);
     assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
     assert!(!log.contains("Listening on ") && log.contains("data directory"), "{log}");
+}
+
+async fn with_an_interrupted_run(data: &Path) {
+    let pool = kuang::db::open(data).await.unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    oc_kit::identity::users::create(&pool, "mario", "Mario", true, None, now).await.unwrap();
+    sqlx::raw_sql(INTERRUPTED).execute(&pool).await.unwrap();
+    pool.close().await;
+}
+
+async fn statuses(data: &Path) -> (String, String) {
+    let pool = kuang::db::open(data).await.unwrap();
+    let query = "SELECT runs.status, steps.status FROM runs JOIN steps ON steps.run_id = runs.id ORDER BY seq LIMIT 1";
+    let found = sqlx::query_as(query).fetch_one(&pool).await.unwrap();
+    pool.close().await;
+    found
+}
+
+#[tokio::test]
+async fn a_second_server_on_the_same_address_touches_nothing() {
+    let (dir, data) = place();
+    with_an_interrupted_run(&data).await;
+    set_mode(&data, 0o755);
+    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = first.local_addr().unwrap();
+    std::fs::write(dir.path().join("etc/config.toml"), CONFIG.replace("127.0.0.1:0", &address.to_string())).unwrap();
+
+    let out = kuang(dir.path()).arg("serve").output().unwrap();
+
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains(&format!("Cannot listen on {address}")), "{said}");
+    assert_eq!(mode(&data), 0o755);
+    assert_eq!(statuses(&data).await, ("running".into(), "started".into()));
+}
+
+#[tokio::test]
+async fn a_start_goes_on_with_what_the_last_one_left() {
+    let (dir, data) = place();
+    with_an_interrupted_run(&data).await;
+    // Nothing answers there, so the run ends as soon as the model is asked.
+    let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    std::fs::write(dir.path().join("etc/config.toml"), CONFIG.replace("127.0.0.1:11434", &model.to_string())).unwrap();
+    let mut server = kuang(dir.path()).arg("serve").stderr(Stdio::null()).spawn().unwrap();
+
+    let start = Instant::now();
+    while statuses(&data).await != ("failed".into(), "unknown".into()) {
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", statuses(&data).await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let stopping = Instant::now();
+    Command::new("kill").arg(server.id().to_string()).status().unwrap();
+    assert!(server.wait().unwrap().success());
+    assert!(stopping.elapsed() < Duration::from_secs(5), "{:?}", stopping.elapsed());
 }

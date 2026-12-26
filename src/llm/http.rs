@@ -26,6 +26,7 @@ const CONTEXT_TOO_LARGE_PHRASES: [&str; 11] = [
     "context limit",
 ];
 
+const PROBE: Duration = Duration::from_secs(2);
 const ERROR_BODY_BYTES: usize = 64 * 1024;
 const ERROR_LOG_CHARS: usize = 2000;
 const ERROR_MESSAGE_CHARS: usize = 200;
@@ -99,6 +100,18 @@ impl Http {
             Some(port) => format!("{host}:{port}"),
             None => host.to_owned(),
         }
+    }
+
+    /// Asks for the list of models, which is where the last `segments` of the address are. Any answer will do.
+    pub(super) async fn reachable(&self, segments: usize) -> bool {
+        let mut url = self.url.clone();
+        if let Ok(mut path) = url.path_segments_mut() {
+            for _ in 0..segments {
+                path.pop();
+            }
+            path.push("models");
+        }
+        self.client.get(url).timeout(PROBE).send().await.is_ok()
     }
 
     pub(super) async fn post(&self, body: &Value) -> Result<Reading, LlmError> {

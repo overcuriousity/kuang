@@ -73,6 +73,11 @@ impl ModelServer {
         self.inner.lock().unwrap().replies.push_back(r);
     }
 
+    /// Forgets the replies that nothing has asked for.
+    pub fn clear(&self) {
+        self.inner.lock().unwrap().replies.clear();
+    }
+
     pub fn requests(&self) -> Vec<Value> {
         self.inner.lock().unwrap().requests.clone()
     }

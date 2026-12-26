@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE steps SET status = ?1, output = ?2, backend = ?3, tokens_in = ?4, tokens_out = ?5,\n                                outside = ?6, ended_at = ?7\n               WHERE id = ?8 AND ended_at IS NULL\n                     AND (status = 'started' OR (?1 = 'failed' AND status IN ('waiting','approved')))\n                     AND (?9 = 0 OR status = 'waiting')\n               RETURNING run_id, kind AS \"kind: StepKind\", call_id",
+  "query": "UPDATE steps SET status = ?1, output = ?2, backend = ?3, tokens_in = ?4, tokens_out = ?5,\n                            outside = ?6, ended_at = ?7\n           WHERE id = ?8 AND ended_at IS NULL\n                 AND (status = 'started' OR (?1 = 'failed' AND status IN ('waiting','approved')))\n                 AND (?9 = 0 OR status = 'waiting')\n           RETURNING run_id, kind AS \"kind: StepKind\", call_id",
   "describe": {
     "columns": [
       {
@@ -46,5 +46,5 @@
       true
     ]
   },
-  "hash": "91a98950d8fa081d3d791a3bb77a8dc55f2934e3adffc8c2c5a41328bd84cba1"
+  "hash": "4960aeca6dd55df7863ff2746705837b6da8d8629f73bb49d25abeff02c375c8"
 }

@@ -36,6 +36,10 @@ impl Anthropic {
         self.http.host()
     }
 
+    pub(super) async fn reachable(&self) -> bool {
+        self.http.reachable(1).await
+    }
+
     pub async fn complete(&self, req: &Request<'_>, on_delta: OnDelta<'_>) -> Result<Completion, LlmError> {
         let reading = self.http.post(&self.body(req)).await?;
         let answer = self.read(reading, on_delta).await?;

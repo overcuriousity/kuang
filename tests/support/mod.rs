@@ -1,5 +1,6 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+pub mod compaction;
 pub mod engine;
 pub mod llm;
 pub mod model_server;
@@ -8,6 +9,7 @@ pub mod sandbox;
 pub mod tools;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
@@ -23,6 +25,7 @@ pub struct App {
     pub st: AppState,
     pub cookie: String,
     _dir: tempfile::TempDir,
+    _place: sandbox::Place,
 }
 
 pub fn settings() -> Settings {
@@ -46,9 +49,12 @@ pub async fn app() -> App {
     let dir = tempfile::tempdir().unwrap();
     let pool = kuang::db::open(dir.path()).await.unwrap();
     oc_kit::identity::users::create(&pool, "mario", "Mario", true, Some("pw-mario-12345"), now()).await.unwrap();
-    let (router, st) = kuang::app::build(&OcConfig::default(), settings(), pool).await.unwrap();
+    let (cfg, settings, place) = (OcConfig::default(), Arc::new(settings()), sandbox::place());
+    let sandbox = place.sandbox.clone();
+    let service = kuang::app::service(&cfg, settings.clone(), dir.path(), pool.clone(), sandbox).await.unwrap();
+    let (router, st) = kuang::app::build(&cfg, settings, pool, service).await.unwrap();
     let router = router.layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000))));
-    App { router, st, cookie: String::new(), _dir: dir }
+    App { router, st, cookie: String::new(), _dir: dir, _place: place }
 }
 
 pub async fn signed_in() -> App {

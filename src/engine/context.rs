@@ -1,10 +1,11 @@
-//! Makes a conversation small enough for the model without taking any message out of it.
+//! Makes a conversation small enough for the model: what of it is summarised, and how the rest is shortened.
 
 use serde_json::{Value, json};
 
+use crate::engine::prompt::summary_text;
 pub use crate::llm::estimate;
 use crate::llm::estimate_message;
-use crate::store::{Message, Role};
+use crate::store::{Message, Role, Summary};
 use crate::tools::shorten;
 
 const LEFT_OUT: &str = "[tool output left out to save space]";
@@ -13,6 +14,41 @@ const CLOSE: &str = "</outside>";
 
 /// In tokens. Less than this says too little to be of use, so it can stay over a budget that is smaller still.
 const SMALLEST: u32 = 64;
+
+/// How many messages a summary can replace: all but the last `keep_recent` and those of `run`, the one under way. The
+/// first message after them is one of the user, so that no call is parted from its result.
+pub(super) fn cut(messages: &[Message], keep_recent: usize, run: Option<i64>) -> usize {
+    let earlier = run.map_or(messages.len(), |run| messages.iter().take_while(|m| m.run_id < run).count());
+    let end = earlier.min(messages.len().saturating_sub(keep_recent));
+    match messages.get(..=end) {
+        Some(messages) => messages.iter().rposition(|m| m.role == Role::User).unwrap_or(0),
+        None => end,
+    }
+}
+
+/// What the compaction prompt is given to summarise, within `room` tokens.
+pub(super) fn history(prior: Option<&Summary>, messages: &[Message], room: u32) -> String {
+    let prior = prior.map(|s| format!("[PRIOR SUMMARY]\n{}\n\n", summary_text(s))).unwrap_or_default();
+    let mut text = format!("{prior}[NEW MESSAGES]");
+    // For the word before each message and the brackets around each call.
+    let frames = messages.iter().map(|m| 6 * (1 + m.tool_calls.len())).sum::<usize>();
+    let taken = estimate(&text).saturating_add(u32::try_from(frames).unwrap_or(u32::MAX));
+    // Hidden messages are the server's own and say nothing about the conversation.
+    let told = messages.iter().filter(|m| !m.hidden).cloned().collect();
+    for message in fit(told, room.saturating_sub(taken)) {
+        let speaker = match message.role {
+            Role::User => "USER",
+            Role::Assistant => "ASSISTANT",
+            Role::Tool => "TOOL",
+        };
+        text.push_str(&format!("\n{speaker}: {}", message.content));
+        for call in &message.tool_calls {
+            text.push_str(&format!("\n[called {} {}]", call.name, call.arguments));
+        }
+    }
+    // `fit` keeps a little of every message, which is still too much when there are very many.
+    shortened(&text, room).unwrap_or(text)
+}
 
 /// Shortens until the estimate is within `budget` or nothing is left to shorten; never drops or reorders.
 pub fn fit(mut messages: Vec<Message>, budget: u32) -> Vec<Message> {

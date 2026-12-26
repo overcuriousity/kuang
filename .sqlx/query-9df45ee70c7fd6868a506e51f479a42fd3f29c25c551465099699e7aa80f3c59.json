@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE runs SET rounds = rounds + ?, tokens = tokens + ?, active_ms = active_ms + ?,\n                               outside = outside OR ?\n               WHERE id = ? RETURNING thread_id, outside AS \"outside: bool\"",
+  "query": "UPDATE runs SET rounds = rounds + ?, tokens = tokens + ?, active_ms = active_ms + ?,\n                           outside = outside OR ?\n           WHERE id = ? RETURNING thread_id, outside AS \"outside: bool\"",
   "describe": {
     "columns": [
       {
@@ -34,5 +34,5 @@
       false
     ]
   },
-  "hash": "299bd5590a7d64447c3403e222d218ef1be49a63eb540e3c7ca272830d77ba7f"
+  "hash": "9df45ee70c7fd6868a506e51f479a42fd3f29c25c551465099699e7aa80f3c59"
 }

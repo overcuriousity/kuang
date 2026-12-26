@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO summaries (thread_id, content, outside, created_at) VALUES (?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "f49e57347df7105d34c5552e2cd20cedc0744542d2e85430acf5b2368a32e5af"
+}

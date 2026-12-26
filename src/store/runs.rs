@@ -1,5 +1,6 @@
 use oc_kit::OcError;
 use serde_json::Value;
+use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
@@ -12,7 +13,7 @@ const NOT_DONE: &str = "Not done: the run was stopped.";
 pub(crate) const STOPPED_WHILE_RUNNING: &str =
     "The call was stopped while it ran. It may or may not have happened. Check before repeating it.";
 
-struct Closed {
+pub(super) struct Closed {
     run: i64,
     thread: i64,
     /// The ids of the messages saved with the step, in order.
@@ -23,20 +24,7 @@ impl Store {
     pub async fn enqueue(&self, thread: i64, first: NewMessage) -> Result<Run, Error> {
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
-        let run = sqlx::query_as!(
-            Run,
-            r#"INSERT INTO runs (thread_id, kind, status, outside, created_at) VALUES (?, 'chat', 'queued', ?, ?)
-               RETURNING id AS "id!", thread_id, status AS "status: RunStatus", verdict AS "verdict: Verdict", error,
-                         outside AS "outside: bool", rounds AS "rounds: u32", tokens AS "tokens: u64",
-                         active_ms AS "active_ms: u64", created_at AS "created_at: OffsetDateTime",
-                         ended_at AS "ended_at: OffsetDateTime""#,
-            thread,
-            first.outside,
-            now
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        insert(&mut tx, thread, run.id, &first, run.outside, now).await?;
+        let run = queue(&mut tx, thread, &first, now).await?;
         touch(&mut tx, thread, now).await?;
         tx.commit().await?;
         Ok(run)
@@ -65,6 +53,79 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(|row| (row.id, row.thread_id)).collect())
+    }
+
+    pub async fn open_runs_in(&self, thread: i64) -> Result<Vec<i64>, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting')
+               ORDER BY id"#,
+            thread
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// How many runs in all threads of the user have not ended.
+    pub async fn open_run_count(&self, user: i64) -> Result<u32, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "count: u32" FROM runs JOIN threads ON threads.id = runs.thread_id
+               WHERE threads.user_id = ? AND runs.status IN ('queued','running','waiting')"#,
+            user
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn owned_run(&self, user: i64, id: i64) -> Result<Run, Error> {
+        let run = self.run(id).await?;
+        self.owned_thread(user, run.thread_id).await?;
+        Ok(run)
+    }
+
+    /// The run of a step, if it is in a thread of the user.
+    pub async fn run_of_step(&self, user: i64, step: i64) -> Result<Run, Error> {
+        let run = sqlx::query_scalar!("SELECT run_id FROM steps WHERE id = ?", step)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(Error::Kit(OcError::NotFound))?;
+        self.owned_run(user, run).await
+    }
+
+    /// The username of the one who started the run.
+    pub async fn username(&self, run: &Run) -> Result<String, Error> {
+        Ok(sqlx::query_scalar!(
+            "SELECT username FROM oc_users WHERE id = (SELECT user_id FROM threads WHERE id = ?)",
+            run.thread_id
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Whether the run has tried to shorten its context. An attempt that a stop of the server cut off does not count.
+    pub async fn has_compacted(&self, run: i64, interrupted: &str) -> Result<bool, Error> {
+        let tried = sqlx::query!(
+            r#"SELECT id AS "id!" FROM steps WHERE run_id = ? AND kind = 'compaction' AND output IS NOT ? LIMIT 1"#,
+            run,
+            interrupted
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(tried.is_some())
+    }
+
+    /// Sets the verdict of the newest run that has ended, not counting those that were stopped before they began.
+    /// False when there is none.
+    pub async fn rate_last_run(&self, thread: i64, verdict: Verdict) -> Result<bool, Error> {
+        let done = sqlx::query!(
+            "UPDATE runs SET verdict = ? WHERE id = (
+               SELECT MAX(id) FROM runs WHERE thread_id = ? AND status IN ('done','failed','cancelled')
+               AND EXISTS (SELECT 1 FROM steps WHERE run_id = runs.id))",
+            verdict,
+            thread
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
     }
 
     /// How many steps of this call ended with `output` since a call with this id last had an answer. Some servers give
@@ -307,7 +368,7 @@ impl Store {
         if !matches!(end.status, StepStatus::Done | StepStatus::Failed | StepStatus::Unknown) {
             return Err(Error::Impossible);
         }
-        Ok(self.close_step(step, end, messages, None).await?.map(|closed| closed.messages))
+        Ok(self.close(step, end, messages, None).await?.map(|closed| closed.messages))
     }
 
     /// Ends a step that waits for a decision as failed, with `reason` as the result of its call. Gives the ids of its
@@ -321,76 +382,20 @@ impl Store {
             outside: false,
             elapsed: std::time::Duration::ZERO,
         };
-        Ok(self.close_step(step, end, Vec::new(), Some(reason)).await?.map(|closed| (closed.run, closed.thread)))
+        Ok(self.close(step, end, Vec::new(), Some(reason)).await?.map(|closed| (closed.run, closed.thread)))
     }
 
-    /// `decline`, the reason for declining, ends only a waiting step and answers its call in the same transaction, so
-    /// that no other decision and no start can come in between.
-    async fn close_step(
+    async fn close(
         &self,
         step: i64,
         end: StepEnd,
-        mut messages: Vec<NewMessage>,
+        messages: Vec<NewMessage>,
         decline: Option<&str>,
     ) -> Result<Option<Closed>, Error> {
-        let outside = end.outside || messages.iter().any(|m| m.outside);
-        let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
-        let waiting_only = decline.is_some();
-        let Some(ended) = sqlx::query!(
-            r#"UPDATE steps SET status = ?1, output = ?2, backend = ?3, tokens_in = ?4, tokens_out = ?5,
-                                outside = ?6, ended_at = ?7
-               WHERE id = ?8 AND ended_at IS NULL
-                     AND (status = 'started' OR (?1 = 'failed' AND status IN ('waiting','approved')))
-                     AND (?9 = 0 OR status = 'waiting')
-               RETURNING run_id, kind AS "kind: StepKind", call_id"#,
-            end.status,
-            end.output,
-            end.backend,
-            end.usage.input,
-            end.usage.output,
-            outside,
-            now,
-            step,
-            waiting_only
-        )
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
-            return Ok(None);
-        };
-        if let Some(reason) = decline {
-            messages.push(NewMessage {
-                role: Role::Tool,
-                content: reason.to_owned(),
-                tool_calls: Vec::new(),
-                call_id: ended.call_id,
-                hidden: false,
-                outside: false,
-            });
-        }
-        let rounds = u32::from(matches!(ended.kind, StepKind::Model | StepKind::Compaction));
-        let tokens = i64::from(end.usage.input) + i64::from(end.usage.output);
-        let elapsed = i64::try_from(end.elapsed.as_millis()).unwrap_or(i64::MAX);
-        let run = sqlx::query!(
-            r#"UPDATE runs SET rounds = rounds + ?, tokens = tokens + ?, active_ms = active_ms + ?,
-                               outside = outside OR ?
-               WHERE id = ? RETURNING thread_id, outside AS "outside: bool""#,
-            rounds,
-            tokens,
-            elapsed,
-            outside,
-            ended.run_id
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        let mut ids = Vec::with_capacity(messages.len());
-        for message in &messages {
-            ids.push(insert(&mut tx, run.thread_id, ended.run_id, message, run.outside, now).await?);
-        }
-        touch(&mut tx, run.thread_id, now).await?;
+        let closed = close_step(&mut tx, step, end, messages, decline).await?;
         tx.commit().await?;
-        Ok(Some(Closed { run: ended.run_id, thread: run.thread_id, messages: ids }))
+        Ok(closed)
     }
 
     /// Closes the run, its unfinished steps and its open tool calls. False when the run had already ended.
@@ -453,4 +458,94 @@ impl Store {
         tx.commit().await?;
         Ok(true)
     }
+}
+
+pub(super) async fn queue(
+    db: &mut SqliteConnection,
+    thread: i64,
+    first: &NewMessage,
+    now: OffsetDateTime,
+) -> Result<Run, Error> {
+    let run = sqlx::query_as!(
+        Run,
+        r#"INSERT INTO runs (thread_id, kind, status, outside, created_at) VALUES (?, 'chat', 'queued', ?, ?)
+           RETURNING id AS "id!", thread_id, status AS "status: RunStatus", verdict AS "verdict: Verdict", error,
+                     outside AS "outside: bool", rounds AS "rounds: u32", tokens AS "tokens: u64",
+                     active_ms AS "active_ms: u64", created_at AS "created_at: OffsetDateTime",
+                     ended_at AS "ended_at: OffsetDateTime""#,
+        thread,
+        first.outside,
+        now
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    insert(db, thread, run.id, first, run.outside, now).await?;
+    Ok(run)
+}
+
+/// `decline`, the reason for declining, ends only a waiting step and answers its call in the same transaction, so
+/// that no other decision and no start can come in between.
+pub(super) async fn close_step(
+    db: &mut SqliteConnection,
+    step: i64,
+    end: StepEnd,
+    mut messages: Vec<NewMessage>,
+    decline: Option<&str>,
+) -> Result<Option<Closed>, Error> {
+    let outside = end.outside || messages.iter().any(|m| m.outside);
+    let now = OffsetDateTime::now_utc();
+    let waiting_only = decline.is_some();
+    let Some(ended) = sqlx::query!(
+        r#"UPDATE steps SET status = ?1, output = ?2, backend = ?3, tokens_in = ?4, tokens_out = ?5,
+                            outside = ?6, ended_at = ?7
+           WHERE id = ?8 AND ended_at IS NULL
+                 AND (status = 'started' OR (?1 = 'failed' AND status IN ('waiting','approved')))
+                 AND (?9 = 0 OR status = 'waiting')
+           RETURNING run_id, kind AS "kind: StepKind", call_id"#,
+        end.status,
+        end.output,
+        end.backend,
+        end.usage.input,
+        end.usage.output,
+        outside,
+        now,
+        step,
+        waiting_only
+    )
+    .fetch_optional(&mut *db)
+    .await?
+    else {
+        return Ok(None);
+    };
+    if let Some(reason) = decline {
+        messages.push(NewMessage {
+            role: Role::Tool,
+            content: reason.to_owned(),
+            tool_calls: Vec::new(),
+            call_id: ended.call_id,
+            hidden: false,
+            outside: false,
+        });
+    }
+    let rounds = u32::from(matches!(ended.kind, StepKind::Model | StepKind::Compaction));
+    let tokens = i64::from(end.usage.input) + i64::from(end.usage.output);
+    let elapsed = i64::try_from(end.elapsed.as_millis()).unwrap_or(i64::MAX);
+    let run = sqlx::query!(
+        r#"UPDATE runs SET rounds = rounds + ?, tokens = tokens + ?, active_ms = active_ms + ?,
+                           outside = outside OR ?
+           WHERE id = ? RETURNING thread_id, outside AS "outside: bool""#,
+        rounds,
+        tokens,
+        elapsed,
+        outside,
+        ended.run_id
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    let mut ids = Vec::with_capacity(messages.len());
+    for message in &messages {
+        ids.push(insert(db, run.thread_id, ended.run_id, message, run.outside, now).await?);
+    }
+    touch(db, run.thread_id, now).await?;
+    Ok(Some(Closed { run: ended.run_id, thread: run.thread_id, messages: ids }))
 }

@@ -2,23 +2,42 @@ use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
-use super::{Message, NewMessage, Role, Run, Store, ToolCall};
+use super::threads::touch;
+use super::{Conversation, Message, NewMessage, Role, Run, StepEnd, Store, Summary, ToolCall, runs};
 use crate::error::Error;
 
 impl Store {
     /// What the model sees in this run: a message queued behind it is left out.
-    pub async fn context(&self, run: &Run) -> Result<Vec<Message>, Error> {
+    pub async fn context(&self, run: &Run) -> Result<Conversation, Error> {
+        self.conversation(run.thread_id, run.id).await
+    }
+
+    /// The whole thread, with what is still queued in it.
+    pub async fn thread_context(&self, thread: i64) -> Result<Conversation, Error> {
+        self.conversation(thread, i64::MAX).await
+    }
+
+    /// Reads both parts at one moment, or a summary made in between would be missed or its messages seen twice.
+    async fn conversation(&self, thread: i64, last_run: i64) -> Result<Conversation, Error> {
+        let mut tx = self.pool.begin().await?;
+        let summary = sqlx::query_as!(
+            Summary,
+            r#"SELECT content, outside AS "outside: bool" FROM summaries WHERE thread_id = ? AND active"#,
+            thread
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
         let rows = sqlx::query!(
             r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
                       tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
                       outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
                FROM messages WHERE thread_id = ? AND run_id <= ? AND archived_at IS NULL ORDER BY run_id, id"#,
-            run.thread_id,
-            run.id
+            thread,
+            last_run
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        Ok(rows
+        let messages = rows
             .into_iter()
             .map(|r| Message {
                 id: r.id,
@@ -32,8 +51,86 @@ impl Store {
                 outside: r.outside,
                 created_at: r.created_at,
             })
-            .collect())
+            .collect();
+        Ok(Conversation { summary, messages })
     }
+
+    /// Puts `summary` in the place of the first `count` messages of the thread, of which `last` is the last one, and
+    /// of the summary before it. `step` is what made it, unless that was a command. False, with nothing changed, when
+    /// the step has ended, one of the messages belongs to a run that has not, or they are no longer all there. Every
+    /// other change of the summary takes some of them away.
+    pub async fn compact(
+        &self,
+        step: Option<(i64, StepEnd)>,
+        last: &Message,
+        count: usize,
+        summary: &Summary,
+    ) -> Result<bool, Error> {
+        let now = OffsetDateTime::now_utc();
+        let mut tx = self.write().await?;
+        if let Some((step, end)) = step
+            && runs::close_step(&mut tx, step, end, Vec::new(), None).await?.is_none()
+        {
+            return Ok(false);
+        }
+        let archived = sqlx::query!(
+            "UPDATE messages SET archived_at = ?1
+             WHERE thread_id = ?2 AND archived_at IS NULL AND (run_id < ?3 OR (run_id = ?3 AND id <= ?4))
+               AND NOT EXISTS (SELECT 1 FROM runs WHERE thread_id = ?2 AND id <= ?3
+                               AND status IN ('queued','running','waiting'))",
+            now,
+            last.thread_id,
+            last.run_id,
+            last.id
+        )
+        .execute(&mut *tx)
+        .await?;
+        if archived.rows_affected() != count as u64 {
+            return Ok(false);
+        }
+        drop_summary(&mut tx, last.thread_id).await?;
+        sqlx::query!(
+            "INSERT INTO summaries (thread_id, content, outside, created_at) VALUES (?, ?, ?, ?)",
+            last.thread_id,
+            summary.content,
+            summary.outside,
+            now
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Archives the conversation and queues the first run of a new one. Nothing is changed, and nothing returned,
+    /// while a run of the thread has not ended.
+    pub async fn start_over(&self, thread: i64, first: NewMessage) -> Result<Option<Run>, Error> {
+        let now = OffsetDateTime::now_utc();
+        let mut tx = self.write().await?;
+        let open = sqlx::query!(
+            r#"SELECT id AS "id!" FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting') LIMIT 1"#,
+            thread
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if open.is_some() {
+            return Ok(None);
+        }
+        sqlx::query!("UPDATE messages SET archived_at = ? WHERE thread_id = ? AND archived_at IS NULL", now, thread)
+            .execute(&mut *tx)
+            .await?;
+        drop_summary(&mut tx, thread).await?;
+        let run = runs::queue(&mut tx, thread, &first, now).await?;
+        touch(&mut tx, thread, now).await?;
+        tx.commit().await?;
+        Ok(Some(run))
+    }
+}
+
+/// It stays in the table, like the messages.
+async fn drop_summary(db: &mut SqliteConnection, thread: i64) -> Result<(), Error> {
+    sqlx::query!("UPDATE summaries SET active = 0 WHERE thread_id = ? AND active", thread).execute(db).await?;
+    Ok(())
 }
 
 pub(super) async fn insert(

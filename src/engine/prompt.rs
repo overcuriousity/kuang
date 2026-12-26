@@ -86,8 +86,7 @@ impl Prompts {
         let mut parts: Vec<String> =
             self.base.iter().filter(|s| s.requires.iter().all(has)).map(|s| s.text.clone()).collect();
         if let Some(summary) = summary {
-            let content = if summary.outside { marked("summary", &summary.content) } else { summary.content.clone() };
-            parts.push(format!("# Summary of the earlier conversation\n\n{content}"));
+            parts.push(format!("# Summary of the earlier conversation\n\n{}", summary_text(summary)));
         }
         // Last, so that a model server can reuse what it has cached of the text before.
         parts.push(format!("Current date and time: {}", local(now, timezone)));
@@ -102,6 +101,11 @@ impl Prompts {
     pub fn compaction(&self, history: &str) -> String {
         self.compaction.replace(HISTORY, history)
     }
+}
+
+/// A summary as a model is given it.
+pub(super) fn summary_text(summary: &Summary) -> String {
+    if summary.outside { marked("summary", &summary.content) } else { summary.content.clone() }
 }
 
 fn read(path: &Path, built_in: &str) -> Result<String, Error> {

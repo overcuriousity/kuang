@@ -148,6 +148,13 @@ pub struct Summary {
     pub outside: bool,
 }
 
+/// The part of a thread that a model is given.
+#[derive(Debug, Clone)]
+pub struct Conversation {
+    pub summary: Option<Summary>,
+    pub messages: Vec<Message>,
+}
+
 #[derive(Debug, Clone)]
 pub struct StepEnd {
     pub status: StepStatus,

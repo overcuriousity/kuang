@@ -40,7 +40,7 @@ async fn steps(t: &TestStore) -> Vec<String> {
 }
 
 async fn answers(t: &TestStore, run: &Run) -> Vec<String> {
-    let messages = t.store.context(run).await.unwrap();
+    let messages = t.store.context(run).await.unwrap().messages;
     messages.into_iter().filter(|m| m.role == Role::Tool).map(|m| m.content).collect()
 }
 
