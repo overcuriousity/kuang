@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 #[tokio::test]
 async fn a_command_can_write_in_the_workspace_and_nowhere_else() {
     let p = place();
-    let done = p.shell("mkdir sub && echo hi > sub/a.txt && pwd && echo \"$HOME\"").await;
+    let done = p.shell("mkdir sub other && echo hi > other/a.txt && mv other/a.txt sub && pwd && echo \"$HOME\"").await;
     assert_eq!(done.code, Some(0), "{}", text(&done.stderr));
     assert_eq!(std::fs::read_to_string(p.workspace.join("sub/a.txt")).unwrap(), "hi\n");
     let workspace = p.workspace.display();

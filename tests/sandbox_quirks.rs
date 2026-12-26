@@ -113,7 +113,8 @@ for offset in offsets:
         print(t, "sched_setattr:", call("sched_setattr", pid, pointer(struct.pack("I", 48)), 0))
         print(t, "sched_setaffinity:", call("sched_setaffinity", pid, 128, pointer(mask)))
     print(x32 + "user setpriority:", call("setpriority", 2, 0, 0))
-    print(x32 + "user ioprio_set:", call("ioprio_set", 3, os.getuid(), 2 << 13 | 4, 0))
+    # The kernel looks at the impossible class first, so this answer does not depend on the user's programs.
+    print(x32 + "user ioprio_set:", call("ioprio_set", 3, 0, 7 << 13, 0))
     print(x32 + "unix socket:", call("socket", 1, 1, 0))
     print(x32 + "unix+high socket:", call("socket", high | 1, 1, 0))
     print(x32 + "inet socket:", call("socket", 2, 1, 0))
@@ -178,7 +179,8 @@ async fn system_calls_that_reach_other_processes_or_sockets_are_refused() {
             };
             // These two may fail for other reasons: a niced process of the user, or no IPv4 socket pairs.
             let must_work = !name.starts_with("x32") && !["user setpriority", "inet socketpair"].contains(&call);
-            if must_work && free != "done" {
+            let unfiltered = if call == "user ioprio_set" { "Invalid argument" } else { "done" };
+            if must_work && free != unfiltered {
                 wrong.push(format!("unconfined {name}: {free}"));
             }
             if refused == (answer != denied) || (!refused && answer != free) {
@@ -242,14 +244,32 @@ async fn a_supervisor_that_cannot_list_processes_still_stops_the_command() {
 }
 
 #[tokio::test]
-async fn a_process_that_cannot_be_found_is_reported() {
+async fn a_supervisor_that_cannot_list_processes_stops_other_sessions_too() {
     let p = place();
     let sleep = unique_sleep();
     let result = harmed(&p, format!("setsid {sleep} & wait"), &sleep, without_files).await;
-    for pid in pids(&sleep) {
-        signal("KILL", pid);
-    }
-    assert_eq!(result.unwrap_err().to_string(), LEFT_RUNNING);
+    assert_eq!(running(&sleep), 0, "{result:?}");
+    assert!(result.unwrap_err().to_string().starts_with("The command could not be watched: "));
+}
+
+#[tokio::test]
+async fn stopping_a_command_leaves_other_programs_alone() {
+    let p = place();
+    let (outside, other) = (unique_sleep(), unique_sleep());
+    let mut program = std::process::Command::new("sleep").arg(outside.trim_start_matches("sleep ")).spawn().unwrap();
+    let cancel = CancellationToken::new();
+    let op = Op::Shell { command: other.clone() };
+    let check = async {
+        until_running(&other, 1).await;
+        assert_eq!(p.shell("sleep 0.1 &").await.code, Some(0));
+        let alive = (running(&outside), running(&other));
+        cancel.cancel();
+        alive
+    };
+    let (_, alive) = tokio::join!(p.sandbox.run(op, b"", Duration::from_secs(20), &cancel), check);
+    program.kill().unwrap();
+    program.wait().unwrap();
+    assert_eq!(alive, (1, 1));
 }
 
 #[tokio::test]

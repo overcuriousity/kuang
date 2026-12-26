@@ -54,8 +54,12 @@ fn supervised(control: &mut UnixStream) -> Result<Option<i32>, String> {
     // The call was cancelled before all of the message arrived.
     let Some(message) = message(control) else { return Ok(None) };
     let failed = |e: io::Error| format!("The sandbox could not be started: {e}.");
-    Kernel.children(None).map_err(|_| "This kernel does not list child processes, which the sandbox needs.")?;
     rustix::process::set_child_subreaper(Some(rustix::process::getpid())).map_err(|e| failed(e.into()))?;
+
+    let alone = in_own_domain()?;
+    if !alone {
+        Kernel.children(None).map_err(|_| "This kernel does not list child processes, which the sandbox needs.")?;
+    }
 
     let (mut ours, theirs) = UnixStream::pair().map_err(failed)?;
     let child =
@@ -69,7 +73,11 @@ fn supervised(control: &mut UnixStream) -> Result<Option<i32>, String> {
     });
     let mut command = Some(Pid::from_child(&child));
     let code = wait(&mut command, control);
-    kill_all(&Kernel, command).map_err(|_| LEFT_RUNNING)?;
+    if alone {
+        kill_domain()
+    } else {
+        kill_all(&Kernel, command).map_err(|_| LEFT_RUNNING)?
+    }
     match refusal.join() {
         Ok(sentence) if sentence.is_empty() => code.map_err(|e| format!("The command could not be watched: {e}.")),
         Ok(sentence) => Err(sentence),
@@ -105,6 +113,51 @@ fn wait(command: &mut Option<Pid>, control: &UnixStream) -> io::Result<Option<i3
         match rustix::event::poll(&mut watched, Some(&pause)) {
             Err(e) if e != Errno::INTR => return Err(e.into()),
             _ if !watched[0].revents().is_empty() => return Ok(None),
+            _ => {}
+        }
+    }
+}
+
+/// Limits this process to signalling itself and its descendants. False means that the kernel is too old for that.
+fn in_own_domain() -> Result<bool, String> {
+    if kernel_abi() < ABI::V6 {
+        return Ok(false);
+    }
+    let status = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .scope(Scope::Signal)
+        .and_then(Ruleset::create)
+        .and_then(RulesetCreated::restrict_self)
+        .map_err(|e| format!("The sandbox could not be applied: {e}."))?;
+    // Without this limit, `kill_domain` would end every program of the user, so it is tried on the server first.
+    let server = rustix::process::getppid().map(rustix::process::test_kill_process);
+    if status.ruleset == RulesetStatus::FullyEnforced && server == Some(Err(Errno::PERM)) {
+        Ok(true)
+    } else {
+        Err("The sandbox could not be applied in full, so nothing was run.".into())
+    }
+}
+
+/// One call kills everything in the domain, and the kernel lets no process fork while it does. So the
+/// outcome does not depend on how fast the command forks or how busy the machine is.
+fn kill_domain() {
+    loop {
+        // This is kill(-1): every process that this one may signal, except itself.
+        let _ = rustix::process::kill_process_group(Pid::INIT, Signal::KILL);
+        if reap_all(&Kernel, &mut None) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// True when no child is left. Forgets the command once it is reaped.
+fn reap_all(system: &impl Processes, command: &mut Option<Pid>) -> bool {
+    loop {
+        match system.reap() {
+            Err(Errno::CHILD) => return true,
+            Ok(None) => return false,
+            Ok(ended) if ended == *command => *command = None,
             _ => {}
         }
     }
@@ -153,7 +206,7 @@ impl Processes for Kernel {
 }
 
 /// Orphans become children of this process, so its descendants are everything the command
-/// started, whatever session or process group it moved to.
+/// started, whatever session or process group it moved to. For kernels without signal domains.
 fn kill_all(system: &impl Processes, mut command: Option<Pid>) -> io::Result<()> {
     let mut failures = 0;
     loop {
@@ -173,13 +226,8 @@ fn kill_all(system: &impl Processes, mut command: Option<Pid>) -> io::Result<()>
                 }
             }
         }
-        loop {
-            match system.reap() {
-                Err(Errno::CHILD) => return Ok(()),
-                Ok(None) => break,
-                Ok(ended) if ended == command => command = None,
-                _ => {}
-            }
+        if reap_all(system, &mut command) {
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(1));
     }
