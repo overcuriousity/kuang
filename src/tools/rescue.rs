@@ -1,7 +1,7 @@
 //! Tool calls that a model wrote into its text instead of using the tool call field.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use regex::{Captures, Regex};
 use serde_json::{Map, Value, json};
@@ -35,32 +35,50 @@ patterns! {
     ARROW_ARGS = r"(?i)\bargs\s*=>\s*\{";
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rescued {
+    pub call: ToolCall,
+    /// The part of the reply the call was read from, byte for byte.
+    pub source: String,
+}
+
+/// Whether `source` stands in `outside`, however either one is wrapped or indented.
+pub fn quoted_from(source: &str, outside: &str) -> bool {
+    let collapsed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let source = collapsed(source);
+    !source.is_empty() && collapsed(outside).contains(&source)
+}
+
 /// The calls written in `content` to tools named in `known`, each only once.
 pub fn rescue(content: &str, known: &[&str]) -> Vec<ToolCall> {
+    rescue_with_source(content, known).into_iter().map(|rescued| rescued.call).collect()
+}
+
+pub fn rescue_with_source(content: &str, known: &[&str]) -> Vec<Rescued> {
     if known.is_empty() || !["<", "```", "[/"].iter().any(|marker| content.contains(marker)) {
         return Vec::new();
     }
     let mut found = Found { known, seen: HashSet::new(), calls: Vec::new() };
     for m in WRAPPER.captures_iter(content) {
         let body = group(&m, 1);
-        if !found.json_body(body) {
+        if !found.json_body(body, group(&m, 0)) {
             found.invoke_blocks(body);
         }
     }
     for m in FENCE.captures_iter(content) {
-        found.json_body(group(&m, 1));
+        found.json_body(group(&m, 1), group(&m, 0));
     }
     found.minimax_blocks(content);
     found.tool_name_tags(content);
     for m in BRACKET.captures_iter(content) {
         let body = group(&m, 1).trim();
-        if !found.arrow_body(body) {
-            found.json_body(body);
+        if !found.arrow_body(body, group(&m, 0)) {
+            found.json_body(body, group(&m, 0));
         }
     }
     found.invoke_blocks(content);
     if !found.calls.is_empty() {
-        let names: Vec<&str> = found.calls.iter().map(|c| c.name.as_str()).collect();
+        let names: Vec<&str> = found.calls.iter().map(|c| c.call.name.as_str()).collect();
         tracing::info!(?names, "tool calls were taken from the text of a reply");
     }
     found.calls
@@ -73,7 +91,7 @@ fn group<'a>(captures: &Captures<'a>, index: usize) -> &'a str {
 struct Found<'a> {
     known: &'a [&'a str],
     seen: HashSet<(String, String)>,
-    calls: Vec<ToolCall>,
+    calls: Vec<Rescued>,
 }
 
 impl Found<'_> {
@@ -81,21 +99,22 @@ impl Found<'_> {
         self.known.contains(&name)
     }
 
-    fn add(&mut self, name: &str, arguments: String) {
+    fn add(&mut self, name: &str, arguments: String, source: &str) {
         if self.knows(name) && self.seen.insert((name.to_owned(), arguments.clone())) {
             let mut id = Uuid::new_v4().simple().to_string();
             // The first twelve digits of a version 4 UUID are all random.
             id.truncate(12);
-            self.calls.push(ToolCall { id: format!("rescue_{id}"), name: name.to_owned(), arguments });
+            let call = ToolCall { id: format!("rescue_{id}"), name: name.to_owned(), arguments };
+            self.calls.push(Rescued { call, source: source.to_owned() });
         }
     }
 
-    fn add_map(&mut self, name: &str, args: Map<String, Value>) {
-        self.add(name, Value::Object(args).to_string());
+    fn add_map(&mut self, name: &str, args: Map<String, Value>, source: &str) {
+        self.add(name, Value::Object(args).to_string(), source);
     }
 
     /// `{"name": …, "arguments": …}`, `{"function": {…}}` or a list of either; `true` if it held a call.
-    fn json_body(&mut self, body: &str) -> bool {
+    fn json_body(&mut self, body: &str, source: &str) -> bool {
         let Ok(data) = serde_json::from_str::<Value>(body.trim()) else { return false };
         let items = match data {
             Value::Array(items) => items,
@@ -120,7 +139,7 @@ impl Found<'_> {
                 Some(other) => json!({ "value": other }).to_string(),
             };
             held_a_call = true;
-            self.add(name, arguments);
+            self.add(name, arguments, source);
         }
         held_a_call
     }
@@ -137,7 +156,7 @@ impl Found<'_> {
                 .map(|p| (group(&p, 1).trim().to_owned(), group(&p, 2).trim().into()))
                 .collect();
             held_a_call = true;
-            self.add_map(name, args);
+            self.add_map(name, args, group(&m, 0));
         }
         held_a_call
     }
@@ -166,13 +185,14 @@ impl Found<'_> {
                 continue;
             }
             let body = content[header.end()..body_end].trim();
+            let source = &content[header.start()..block_end];
             match serde_json::from_str::<Value>(body) {
-                Ok(value) => self.add(name, as_object(value)),
+                Ok(value) => self.add(name, as_object(value), source),
                 Err(_) if self.invoke_blocks(body) => {}
                 Err(_) => {
                     let args = key_values(body);
                     if !args.is_empty() {
-                        self.add_map(name, args);
+                        self.add_map(name, args, source);
                     }
                 }
             }
@@ -181,18 +201,13 @@ impl Found<'_> {
 
     /// `<name>…</name>` or `[name]…[/name]` for the known tools.
     fn tool_name_tags(&mut self, content: &str) {
-        let names: Vec<String> = self.known.iter().map(|n| regex::escape(n)).collect();
-        let names = names.join("|");
-        let source = format!(
-            r"(?is)(?:<\s*(?:\w+:)?\s*({names})\s*>|\[({names})\])(.*?)(?:<\s*/\s*(?:\w+:)?\s*(?:{names})\s*>|\[/(?:{names})\])"
-        );
-        let Ok(tags) = Regex::new(&source) else { return };
+        let Some(tags) = tag_pattern(self.known) else { return };
         for m in tags.captures_iter(content) {
             let written = m.get(1).or_else(|| m.get(2)).map_or("", |n| n.as_str()).to_lowercase();
             let Some(&name) = self.known.iter().find(|n| n.to_lowercase() == written) else { continue };
             let body = group(&m, 3).trim();
             if let Ok(value) = serde_json::from_str::<Value>(body) {
-                self.add(name, as_object(value));
+                self.add(name, as_object(value), group(&m, 0));
                 continue;
             }
             let mut args = key_values(body);
@@ -203,19 +218,19 @@ impl Found<'_> {
                 args.insert("input".into(), body.into());
             }
             if !args.is_empty() {
-                self.add_map(name, args);
+                self.add_map(name, args, group(&m, 0));
             }
         }
     }
 
     /// `{tool => "name", args => {…}}`; `true` if it named a known tool.
-    fn arrow_body(&mut self, body: &str) -> bool {
+    fn arrow_body(&mut self, body: &str, source: &str) -> bool {
         let Some(name) = ARROW_TOOL.captures(body).map(|m| group(&m, 1)).filter(|n| self.knows(n)) else {
             return false;
         };
         let args = ARROW_ARGS.find(body).and_then(|m| braced(&body[m.end() - 1..]));
         let Some(inner) = args else {
-            self.add_map(name, Map::new());
+            self.add_map(name, Map::new(), source);
             return true;
         };
         let mut args = serde_json::from_str::<Map<String, Value>>(&format!("{{{inner}}}")).unwrap_or_default();
@@ -224,8 +239,32 @@ impl Found<'_> {
                 args = parse(inner.trim());
             }
         }
-        self.add_map(name, args);
+        self.add_map(name, args, source);
         true
+    }
+}
+
+/// The tag pattern for these tools, built once for each set of them.
+fn tag_pattern(known: &[&str]) -> Option<Regex> {
+    static BUILT: LazyLock<Mutex<HashMap<String, Regex>>> = LazyLock::new(Mutex::default);
+    let names: Vec<String> = known.iter().map(|n| regex::escape(n)).collect();
+    let names = names.join("|");
+    let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(tags) = built.get(&names) {
+        return Some(tags.clone());
+    }
+    let source = format!(
+        r"(?is)(?:<\s*(?:\w+:)?\s*({names})\s*>|\[({names})\])(.*?)(?:<\s*/\s*(?:\w+:)?\s*(?:{names})\s*>|\[/(?:{names})\])"
+    );
+    match Regex::new(&source) {
+        Ok(tags) => {
+            built.insert(names, tags.clone());
+            Some(tags)
+        }
+        Err(error) => {
+            tracing::error!(%error, "calls written as tags named after a tool cannot be read");
+            None
+        }
     }
 }
 
@@ -285,10 +324,12 @@ fn quoted_or_bare(m: &Captures<'_>) -> Value {
         return quoted.as_str().into();
     }
     let bare = group(m, 4).trim();
-    let number = bare
-        .parse::<i64>()
-        .map(Value::from)
-        .ok()
-        .or_else(|| bare.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map(Value::Number));
+    let digits = bare.strip_prefix(['+', '-']).unwrap_or(bare);
+    let number = if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        // One too large to hold stays text; as a float it would lose digits.
+        bare.parse::<i64>().map(Value::from).or_else(|_| bare.parse::<u64>().map(Value::from)).ok()
+    } else {
+        bare.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map(Value::Number)
+    };
     number.unwrap_or_else(|| bare.into())
 }

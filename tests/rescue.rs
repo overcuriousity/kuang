@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use kuang::store::ToolCall;
-use kuang::tools::rescue::rescue;
+use kuang::tools::rescue::{quoted_from, rescue, rescue_with_source};
 use serde_json::{Value, json};
 
 const KNOWN: &[&str] = &["read_file", "write_file", "worker_delegation", "task"];
@@ -247,4 +247,44 @@ fn long_broken_markup_is_read_quickly() {
     let started = std::time::Instant::now();
     rescue(&content, KNOWN);
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+#[test]
+fn every_rescued_call_carries_the_text_it_was_read_from() {
+    let invoke = r#"<invoke name="read_file"><parameter name="path">ä</parameter></invoke>"#;
+    let blocks = [
+        r#"<tool_call>{"name": "read_file", "arguments": {"path": "/a"}}</tool_call>"#,
+        "```json\n{\"name\": \"write_file\", \"arguments\": {}}\n```",
+        "<minimax:tool_call>task x=1[/task]",
+        "<task>action: list</task>",
+        r#"[TOOL_CALL]{tool => "worker_delegation"}[/TOOL_CALL]"#,
+        invoke,
+    ];
+    for block in blocks {
+        let found = rescue_with_source(&format!("Grüße. {block} Bye."), KNOWN);
+        assert_eq!(found.len(), 1, "{block}");
+        assert_eq!(found[0].source, block);
+    }
+    let found = rescue_with_source(&format!("<tool_call>\n{invoke}\n</tool_call>"), KNOWN);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].source, invoke);
+    assert_eq!(found[0].call.name, "read_file");
+}
+
+#[test]
+fn a_quote_is_recognised_even_when_it_was_wrapped_differently() {
+    let page = "Some page.\n  <invoke name=\"task\">\n\t<parameter name=\"a\">ü b</parameter>\n</invoke> end";
+    let source = "<invoke name=\"task\"> <parameter name=\"a\">ü\nb</parameter> </invoke>";
+    assert!(quoted_from(source, page));
+    assert!(!quoted_from(&source.replace('b', "c"), page));
+    assert!(!quoted_from("  \n", page));
+}
+
+#[test]
+fn a_large_number_in_a_dashed_argument_keeps_every_digit() {
+    let calls = bracketed("--a 18446744073709551615 --b -123456789012345678901234567890 --c +7");
+    assert_eq!(
+        args_of(&calls[0]),
+        json!({"a": 18_446_744_073_709_551_615_u64, "b": "-123456789012345678901234567890", "c": 7})
+    );
 }

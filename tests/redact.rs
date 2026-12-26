@@ -134,3 +134,50 @@ fn multibyte_text_survives_streaming_redaction() {
     out.push_str(&stream.finish());
     assert_eq!(out, "äöü [API-KEY-REDACTED] 🔑 geheim-äö");
 }
+
+#[test]
+fn a_long_run_of_a_repetitive_secret_is_not_held_back() {
+    let redactor = redactor(&["aaaaaaaa"]);
+    let mut stream = redactor.stream();
+    let mut shown = stream.push(&"a".repeat(20));
+    assert_eq!(shown, "[API-KEY-REDACTED]");
+    let started = std::time::Instant::now();
+    for _ in 0..100_000 {
+        shown.push_str(&stream.push("a"));
+    }
+    shown.push_str(&stream.push(" end"));
+    shown.push_str(&stream.finish());
+    assert_eq!(shown, "[API-KEY-REDACTED] end");
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+}
+
+/// Xorshift, so that a failing case comes back on every run.
+fn below(state: &mut u64, bound: usize) -> usize {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    (*state % bound as u64) as usize
+}
+
+#[test]
+fn streamed_text_equals_text_cleaned_in_one_piece() {
+    let redactor = redactor(&["aaaaaaaa", "abababab", "aaaabaaaa", "bbbbbbbbbbbb", "ääaäääaä"]);
+    let mut state = 0x2545_f491_4f6c_dd1d;
+    for case in 0..3000 {
+        let mut text = String::new();
+        for _ in 0..below(&mut state, 12) {
+            let piece = ["a", "b", "ab", "ä", "aaaa", "ääaä", " "][below(&mut state, 7)];
+            text.push_str(&piece.repeat(1 + below(&mut state, 6)));
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut deltas = Vec::new();
+        let mut at = 0;
+        while at < chars.len() {
+            let end = chars.len().min(at + 1 + below(&mut state, 11));
+            deltas.push(chars[at..end].iter().collect::<String>());
+            at = end;
+        }
+        let deltas: Vec<&str> = deltas.iter().map(String::as_str).collect();
+        assert_eq!(streamed(&redactor, &deltas).concat(), redactor.clean(&text), "case {case}: {deltas:?}");
+    }
+}

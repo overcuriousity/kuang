@@ -32,16 +32,20 @@ impl Redactor {
     }
 
     pub fn clean(&self, text: &str) -> String {
-        replaced(text, &self.found(text))
+        replaced(text, &self.found(text, 0), 0)
     }
 
     pub fn stream(&self) -> RedactStream {
-        RedactStream { redactor: self.clone(), held: String::new() }
+        RedactStream { redactor: self.clone(), held: String::new(), covered: 0 }
     }
 
     /// Where secrets are, in order; occurrences that cross each other become one, so that no tail is left.
-    fn found(&self, text: &str) -> Vec<Range<usize>> {
+    /// The first `covered` bytes count as found, as they are part of a secret already replaced.
+    fn found(&self, text: &str, covered: usize) -> Vec<Range<usize>> {
         let mut found = Vec::new();
+        if covered > 0 {
+            found.push(Range { start: 0, end: covered });
+        }
         for form in self.forms.iter() {
             let step = form.chars().next().map_or(1, char::len_utf8);
             let mut from = 0;
@@ -73,13 +77,16 @@ impl Redactor {
     }
 }
 
-fn replaced(text: &str, found: &[Range<usize>]) -> String {
+/// `text` with the ranges replaced; a range within the first `covered` bytes has its placeholder already.
+fn replaced(text: &str, found: &[Range<usize>], covered: usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
-    for range in found {
+    for range in found.iter().take_while(|r| r.start < text.len()) {
         out.push_str(&text[done..range.start]);
-        out.push_str(PLACEHOLDER);
-        done = range.end;
+        if range.start > 0 || covered == 0 {
+            out.push_str(PLACEHOLDER);
+        }
+        done = range.end.min(text.len());
     }
     out.push_str(&text[done..]);
     out
@@ -88,26 +95,31 @@ fn replaced(text: &str, found: &[Range<usize>]) -> String {
 /// Redaction of a reply that arrives in pieces.
 pub struct RedactStream {
     redactor: Redactor,
+    /// Never as long as the longest secret between two calls.
     held: String,
+    /// How much of the start of `held` an earlier placeholder stands for.
+    covered: usize,
 }
 
 impl RedactStream {
     /// What can be shown now that `delta` has arrived.
     pub fn push(&mut self, delta: &str) -> String {
         self.held.push_str(delta);
-        let mut found = self.redactor.found(&self.held);
-        let mut cut = self.redactor.unfinished(&self.held);
-        if let Some(split) = found.iter().find(|r| r.start < cut && cut < r.end) {
-            cut = split.start;
+        let cut = self.redactor.unfinished(&self.held);
+        if cut == 0 {
+            return String::new();
         }
-        found.retain(|r| r.end <= cut);
-        let out = replaced(&self.held[..cut], &found);
+        let found = self.redactor.found(&self.held, self.covered);
+        let out = replaced(&self.held[..cut], &found, self.covered);
+        // A secret that reaches past the cut was replaced just now; only its length is remembered.
+        self.covered = found.iter().find(|r| r.start < cut && cut < r.end).map_or(0, |r| r.end - cut);
         self.held.drain(..cut);
         out
     }
 
     /// The rest, once nothing more will come.
     pub fn finish(self) -> String {
-        self.redactor.clean(&self.held)
+        let found = self.redactor.found(&self.held, self.covered);
+        replaced(&self.held, &found, self.covered)
     }
 }
