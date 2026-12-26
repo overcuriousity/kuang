@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use serde_json::json;
 use time::OffsetDateTime;
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{ContextSettings, Limits};
@@ -71,6 +72,11 @@ impl Engine {
         let tools = parts.path.defs(true).cloned().collect();
         let guest_tools = parts.path.defs(false).cloned().collect();
         Self { parts, tools, guest_tools }
+    }
+
+    /// Everything that happens in any thread from now on.
+    pub fn subscribe(&self) -> broadcast::Receiver<Envelope> {
+        self.parts.events.subscribe()
     }
 
     pub(super) fn store(&self) -> &Store {

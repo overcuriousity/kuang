@@ -298,13 +298,23 @@ impl Store {
 
     /// The steps of the run that still wait for something: a decision, their start or their result.
     pub async fn open_steps(&self, run: i64) -> Result<Vec<Step>, Error> {
+        self.steps_of(run, true).await
+    }
+
+    /// Every step of the run, in order.
+    pub async fn steps(&self, run: i64) -> Result<Vec<Step>, Error> {
+        self.steps_of(run, false).await
+    }
+
+    async fn steps_of(&self, run: i64, open_only: bool) -> Result<Vec<Step>, Error> {
         let rows = sqlx::query!(
             r#"SELECT id AS "id!", run_id, seq, kind AS "kind: StepKind", status AS "status: StepStatus", name,
                       call_id, input AS "input: Json<Value>", output, backend, tokens_in AS "tokens_in: u32",
                       tokens_out AS "tokens_out: u32", outside AS "outside: bool",
                       started_at AS "started_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
-               FROM steps WHERE run_id = ? AND status IN ('waiting','approved','started') ORDER BY seq"#,
-            run
+               FROM steps WHERE run_id = ?1 AND (NOT ?2 OR status IN ('waiting','approved','started')) ORDER BY seq"#,
+            run,
+            open_only
         )
         .fetch_all(&self.pool)
         .await?;

@@ -12,6 +12,7 @@ use oc_kit::security::{Limits, secure};
 use rust_embed::RustEmbed;
 use sqlx::SqlitePool;
 
+use crate::api;
 use crate::config::{APP, Settings, secrets};
 use crate::engine::prompt::Prompts;
 use crate::engine::{Engine, EngineParts, Runner};
@@ -86,6 +87,7 @@ pub async fn build(
     let app = Router::new()
         .route("/healthz", get(health))
         .merge(web::routes())
+        .merge(api::router())
         .nest("/auth", oc_kit::auth::router(auth.clone()).with_state(auth.clone()))
         .nest("/_oc/prefs", oc_kit::prefs::prefs_router().with_state(auth.clone()))
         .merge(resource_metadata_router().with_state(auth))
@@ -96,7 +98,9 @@ pub async fn build(
         .merge(asset_router())
         .merge(assets_router);
     let limits = Limits { body_bytes: 1024 * 1024, ..Limits::default() };
-    Ok((secure(app, &dep, &cfg.trusted_proxies, limits), st))
+    // Outermost, so that what the security layers refuse is answered in JSON too.
+    let app = secure(app, &dep, &cfg.trusted_proxies, limits).layer(axum::middleware::from_fn(api::json_errors));
+    Ok((app, st))
 }
 
 async fn health(State(st): State<AppState>) -> Result<&'static str, OcError> {

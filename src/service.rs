@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use oc_kit::OcError;
 use oc_kit::identity::users::User;
+use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::commands::{self, Command, Input};
 use crate::config::Settings;
@@ -13,10 +15,13 @@ use crate::engine::prompt::Prompts;
 use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
 use crate::llm::NamedBackend;
-use crate::store::{NewMessage, Role, RunStatus, Store, Verdict};
-use crate::tools::path::marked;
+use crate::store::{Message, NewMessage, Origin, Role, Run, RunStatus, Step, Store, Thread, Verdict};
+use crate::tools::path::{Envelope, marked};
 
 const ATTACHMENT_CHARS: usize = 200_000;
+const NAME_CHARS: usize = 100;
+/// How many messages one request for a thread gives.
+pub const MESSAGE_PAGE: u32 = 200;
 const STILL_STOPPING: &str = "The last answer is still being stopped; send /new again in a moment.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +52,14 @@ pub struct Status {
     pub open_runs: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct RunDetail {
+    pub run: Run,
+    pub steps: Vec<Step>,
+    /// The answer of the run, once the model has given it.
+    pub reply: Option<Message>,
+}
+
 pub struct ServiceParts {
     pub store: Store,
     pub engine: Arc<Engine>,
@@ -61,11 +74,65 @@ pub struct ServiceParts {
 #[derive(Clone)]
 pub struct Service {
     parts: Arc<ServiceParts>,
+    /// Cancelled once nothing more will happen.
+    closing: CancellationToken,
 }
 
 impl Service {
     pub fn new(parts: ServiceParts) -> Self {
-        Self { parts: Arc::new(parts) }
+        Self { parts: Arc::new(parts), closing: CancellationToken::new() }
+    }
+
+    pub fn is_owner(&self, user: &User) -> bool {
+        self.parts.settings.is_owner(&user.username)
+    }
+
+    /// The one used last comes first.
+    pub async fn threads(&self, user: &User) -> Result<Vec<Thread>, Error> {
+        self.parts.store.threads(user.id).await
+    }
+
+    /// Opens the thread of this name or creates it. Without a name the thread is always new.
+    pub async fn open_thread(&self, user: &User, name: Option<&str>, origin: Origin) -> Result<Thread, Error> {
+        let name = name.map(str::trim);
+        if name.is_some_and(|name| name.is_empty() || name.chars().count() > NAME_CHARS) {
+            return Err(unprocessable(format!(
+                "Give the thread a name of up to {NAME_CHARS} characters, or leave the name out."
+            )));
+        }
+        self.parts.store.thread(user.id, name, origin).await
+    }
+
+    pub async fn latest_thread(&self, user: &User, origin: Origin) -> Result<Thread, Error> {
+        self.parts.store.latest_thread(user.id, origin).await?.ok_or(Error::Kit(OcError::NotFound))
+    }
+
+    /// At most [`MESSAGE_PAGE`] of the messages after the message `after`, the oldest first.
+    pub async fn messages(&self, user: &User, thread: i64, after: i64) -> Result<Vec<Message>, Error> {
+        self.parts.store.owned_thread(user.id, thread).await?;
+        self.parts.store.visible_messages(thread, after, MESSAGE_PAGE).await
+    }
+
+    /// What happens from now on. The receiver gets the events of every thread, so the caller has to leave out those of
+    /// other threads than this one, which alone is checked to be the user's.
+    pub async fn events(&self, user: &User, thread: i64) -> Result<broadcast::Receiver<Envelope>, Error> {
+        self.parts.store.owned_thread(user.id, thread).await?;
+        Ok(self.parts.engine.subscribe())
+    }
+
+    /// Ends when the server stops, after the last event.
+    pub fn closed(&self) -> WaitForCancellationFutureOwned {
+        self.closing.clone().cancelled_owned()
+    }
+
+    pub async fn run(&self, user: &User, run: i64) -> Result<RunDetail, Error> {
+        let store = &self.parts.store;
+        // The run first: an answer is saved before its run ends, so a run that is done is never without it.
+        let run = store.owned_run(user.id, run).await?;
+        let steps = store.steps(run.id).await?;
+        let last = store.last_message(&run).await?;
+        let reply = last.filter(|message| message.role == Role::Assistant && message.tool_calls.is_empty());
+        Ok(RunDetail { run, steps, reply })
     }
 
     /// Queues a message, or carries out a command.
@@ -186,6 +253,7 @@ impl Service {
     /// To be called before the process ends.
     pub async fn shutdown(&self) {
         self.parts.runner.shutdown().await;
+        self.closing.cancel();
     }
 
     async fn command(&self, user: &User, thread: i64, command: Command) -> Result<Sent, Error> {

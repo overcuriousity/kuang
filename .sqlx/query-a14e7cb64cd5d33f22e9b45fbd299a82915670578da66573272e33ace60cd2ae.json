@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", run_id, seq, kind AS \"kind: StepKind\", status AS \"status: StepStatus\", name,\n                      call_id, input AS \"input: Json<Value>\", output, backend, tokens_in AS \"tokens_in: u32\",\n                      tokens_out AS \"tokens_out: u32\", outside AS \"outside: bool\",\n                      started_at AS \"started_at: OffsetDateTime\", ended_at AS \"ended_at: OffsetDateTime\"\n               FROM steps WHERE run_id = ? AND status IN ('waiting','approved','started') ORDER BY seq",
+  "query": "SELECT id AS \"id!\", run_id, seq, kind AS \"kind: StepKind\", status AS \"status: StepStatus\", name,\n                      call_id, input AS \"input: Json<Value>\", output, backend, tokens_in AS \"tokens_in: u32\",\n                      tokens_out AS \"tokens_out: u32\", outside AS \"outside: bool\",\n                      started_at AS \"started_at: OffsetDateTime\", ended_at AS \"ended_at: OffsetDateTime\"\n               FROM steps WHERE run_id = ?1 AND (NOT ?2 OR status IN ('waiting','approved','started')) ORDER BY seq",
   "describe": {
     "columns": [
       {
@@ -170,7 +170,7 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 2
     },
     "nullable": [
       false,
@@ -190,5 +190,5 @@
       true
     ]
   },
-  "hash": "07e73646258c678199716b8a83850ba84364489ce67aca59821535c432beed4d"
+  "hash": "a14e7cb64cd5d33f22e9b45fbd299a82915670578da66573272e33ace60cd2ae"
 }

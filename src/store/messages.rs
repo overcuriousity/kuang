@@ -17,6 +17,39 @@ impl Store {
         self.conversation(thread, i64::MAX).await
     }
 
+    /// What a reader of the thread is shown, the oldest first, at most `limit` after the message `after`. That takes in
+    /// what the model no longer sees, because shortening its context is no reason to take it from the reader.
+    pub async fn visible_messages(&self, thread: i64, after: i64, limit: u32) -> Result<Vec<Message>, Error> {
+        let rows = sqlx::query_as!(
+            MessageRow,
+            r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
+                      tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
+                      outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
+               FROM messages WHERE thread_id = ? AND id > ? AND NOT hidden ORDER BY id LIMIT ?"#,
+            thread,
+            after,
+            limit
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(Message::from).collect())
+    }
+
+    pub async fn last_message(&self, run: &Run) -> Result<Option<Message>, Error> {
+        let row = sqlx::query_as!(
+            MessageRow,
+            r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
+                      tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
+                      outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
+               FROM messages WHERE thread_id = ? AND run_id = ? ORDER BY id DESC LIMIT 1"#,
+            run.thread_id,
+            run.id
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Message::from))
+    }
+
     /// Reads both parts at one moment, or a summary made in between would be missed or its messages seen twice.
     async fn conversation(&self, thread: i64, last_run: i64) -> Result<Conversation, Error> {
         let mut tx = self.pool.begin().await?;
@@ -33,7 +66,8 @@ impl Store {
         )
         .fetch_optional(&mut *tx)
         .await?;
-        let rows = sqlx::query!(
+        let rows = sqlx::query_as!(
+            MessageRow,
             r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
                       tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
                       outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
@@ -43,21 +77,7 @@ impl Store {
         )
         .fetch_all(&mut *tx)
         .await?;
-        let messages = rows
-            .into_iter()
-            .map(|r| Message {
-                id: r.id,
-                thread_id: r.thread_id,
-                run_id: r.run_id,
-                role: r.role,
-                content: r.content,
-                tool_calls: r.tool_calls.map(|c| c.0).unwrap_or_default(),
-                call_id: r.call_id,
-                hidden: r.hidden,
-                outside: r.outside,
-                created_at: r.created_at,
-            })
-            .collect();
+        let messages = rows.into_iter().map(Message::from).collect();
         Ok(Conversation { user, summary, messages })
     }
 
@@ -130,6 +150,36 @@ impl Store {
         touch(&mut tx, thread, now).await?;
         tx.commit().await?;
         Ok(Some(run))
+    }
+}
+
+struct MessageRow {
+    id: i64,
+    thread_id: i64,
+    run_id: i64,
+    role: Role,
+    content: String,
+    tool_calls: Option<Json<Vec<ToolCall>>>,
+    call_id: Option<String>,
+    hidden: bool,
+    outside: bool,
+    created_at: OffsetDateTime,
+}
+
+impl From<MessageRow> for Message {
+    fn from(r: MessageRow) -> Self {
+        Self {
+            id: r.id,
+            thread_id: r.thread_id,
+            run_id: r.run_id,
+            role: r.role,
+            content: r.content,
+            tool_calls: r.tool_calls.map(|c| c.0).unwrap_or_default(),
+            call_id: r.call_id,
+            hidden: r.hidden,
+            outside: r.outside,
+            created_at: r.created_at,
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+pub mod api;
 pub mod compaction;
 pub mod engine;
 pub mod llm;
@@ -46,10 +47,16 @@ pub fn settings() -> Settings {
 
 /// A running app with a signed-out browser.
 pub async fn app() -> App {
+    app_with(OcConfig::default(), |_| {}).await
+}
+
+pub async fn app_with(cfg: OcConfig, change: impl FnOnce(&mut Settings)) -> App {
     let dir = tempfile::tempdir().unwrap();
     let pool = kuang::db::open(dir.path()).await.unwrap();
     oc_kit::identity::users::create(&pool, "mario", "Mario", true, Some("pw-mario-12345"), now()).await.unwrap();
-    let (cfg, settings, place) = (OcConfig::default(), Arc::new(settings()), sandbox::place());
+    let mut settings = self::settings();
+    change(&mut settings);
+    let (settings, place) = (Arc::new(settings), sandbox::place());
     let sandbox = place.sandbox.clone();
     let service = kuang::app::service(&cfg, settings.clone(), dir.path(), pool.clone(), sandbox).unwrap();
     let (router, st) = kuang::app::build(&cfg, settings, pool, service).await.unwrap();
