@@ -86,13 +86,16 @@ async fn run(cli: Cli) -> Result<(), Error> {
     match cli.command.unwrap_or(Command::Serve) {
         Command::CheckConfig => check_config(config),
         Command::Serve => {
-            let (cfg, settings, pool) = open(config).await?;
+            let (cfg, settings) = configuration(config)?;
             confinement(&cfg, &settings, config)?;
+            let data = cfg.data_dir(APP);
+            db::keep_private(&data)?;
+            let pool = db::open(&data).await?;
             serve(cfg, settings, pool).await
         }
         Command::SandboxRun | Command::SandboxExec => Err(Error::Impossible),
         Command::User(UserCommand::Add { username, admin, display_name }) => {
-            let (_, _, pool) = open(config).await?;
+            let pool = open(config).await?;
             let pw = password::generate(20);
             let name = display_name.unwrap_or_else(|| username.clone());
             users::create(&pool, &username, &name, admin, Some(&pw), OffsetDateTime::now_utc()).await?;
@@ -100,7 +103,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
             Ok(())
         }
         Command::User(UserCommand::SetPassword { username }) => {
-            let (_, _, pool) = open(config).await?;
+            let pool = open(config).await?;
             let Some(user) = users::by_username(&pool, &username).await? else {
                 return Err(OcError::BadRequest(format!(
                     "There is no user named {username}. Create the account with `kuang user add {username}`."
@@ -136,13 +139,15 @@ fn check_config(config: Option<&Path>) -> Result<(), Error> {
     Ok(())
 }
 
-async fn open(config: Option<&Path>) -> Result<(OcConfig, Settings, SqlitePool), Error> {
+fn configuration(config: Option<&Path>) -> Result<(OcConfig, Settings), Error> {
     let cfg: OcConfig = load(APP, config)?;
     let settings = settings(&cfg)?;
-    let data = cfg.data_dir(APP);
-    db::keep_private(&data)?;
-    let pool = db::open(&data).await?;
-    Ok((cfg, settings, pool))
+    Ok((cfg, settings))
+}
+
+async fn open(config: Option<&Path>) -> Result<SqlitePool, Error> {
+    let (cfg, _) = configuration(config)?;
+    db::open(&cfg.data_dir(APP)).await
 }
 
 async fn serve(cfg: OcConfig, settings: Settings, pool: SqlitePool) -> Result<(), Error> {

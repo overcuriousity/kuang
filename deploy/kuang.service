@@ -16,6 +16,9 @@ DynamicUser=yes
 StateDirectory=kuang
 ConfigurationDirectory=kuang
 UMask=0077
+# The commands the agent runs count towards these.
+TasksMax=512
+MemoryMax=80%
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

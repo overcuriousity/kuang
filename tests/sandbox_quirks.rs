@@ -269,6 +269,27 @@ async fn a_cleanup_that_takes_too_long_is_reported() {
 
 const LEFT_RUNNING: &str = "The command could not be stopped completely, so parts of it may still be running.";
 
+#[test]
+fn a_link_into_a_folder_that_cannot_be_looked_into_is_named_as_such() {
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+    let (closed, link) = (dir.path().join("closed"), dir.path().join("link"));
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::write(closed.join("file"), "").unwrap();
+    symlink(closed.join("file"), &link).unwrap();
+    let set_mode = |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+    let settings = SandboxSettings { read_paths: vec![link.clone()], ..SandboxSettings::default() };
+    let build = || policy::build(&settings, &dir.path().join("data/workspace"), &[]).unwrap_err().to_string();
+
+    set_mode(0o000);
+    let sentence = build();
+    set_mode(0o700);
+    let reason = "it goes through a link into a folder that this user may not look into";
+    assert_eq!(sentence, format!("The path {} cannot be used: {reason}.", link.display()));
+
+    std::fs::remove_file(closed.join("file")).unwrap();
+    assert!(build().contains("it goes through a link to something that does not exist"));
+}
+
 async fn write(p: &Place, path: &str, content: &[u8]) -> Finished {
     p.op(Op::Write { path: path.into() }, content).await.unwrap()
 }

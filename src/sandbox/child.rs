@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use landlock::{
@@ -54,7 +54,7 @@ fn supervised(control: &mut UnixStream) -> Result<Option<i32>, String> {
     // The call was cancelled before all of the message arrived.
     let Some(message) = message(control) else { return Ok(None) };
     let failed = |e: io::Error| format!("The sandbox could not be started: {e}.");
-    children("self").map_err(|_| "This kernel does not list child processes, which the sandbox needs.")?;
+    Kernel.children(None).map_err(|_| "This kernel does not list child processes, which the sandbox needs.")?;
     rustix::process::set_child_subreaper(Some(rustix::process::getpid())).map_err(|e| failed(e.into()))?;
 
     let (mut ours, theirs) = UnixStream::pair().map_err(failed)?;
@@ -67,8 +67,9 @@ fn supervised(control: &mut UnixStream) -> Result<Option<i32>, String> {
         let _ = ours.read_to_string(&mut sentence);
         sentence
     });
-    let code = wait(&child, control);
-    kill_all(Pid::from_child(&child)).map_err(|_| LEFT_RUNNING)?;
+    let mut command = Some(Pid::from_child(&child));
+    let code = wait(&mut command, control);
+    kill_all(&Kernel, command).map_err(|_| LEFT_RUNNING)?;
     match refusal.join() {
         Ok(sentence) if sentence.is_empty() => code.map_err(|e| format!("The command could not be watched: {e}.")),
         Ok(sentence) => Err(sentence),
@@ -86,15 +87,18 @@ fn message(control: &mut UnixStream) -> Option<Vec<u8>> {
 }
 
 /// Returns when the child has exited or the control pipe has closed, whichever comes first.
-fn wait(child: &Child, control: &UnixStream) -> io::Result<Option<i32>> {
-    let child = Pid::from_child(child);
+/// `command` becomes None once it is reaped, because its id may then belong to another process.
+fn wait(command: &mut Option<Pid>, control: &UnixStream) -> io::Result<Option<i32>> {
+    let Some(child) = *command else { return Ok(None) };
     let exited = rustix::process::pidfd_open(child, PidfdFlags::empty())?;
     let mut watched = [PollFd::new(control, PollFlags::IN), PollFd::new(&exited, PollFlags::IN)];
     // Orphans end up here while the command runs, and would use up process ids if nobody reaped them.
     let pause = Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
     loop {
         while let Ok(Some((pid, status))) = rustix::process::wait(WaitOptions::NOHANG) {
-            if pid == child {
+            // A command that asks to be traced is reported here each time it stops.
+            if pid == child && !status.stopped() {
+                *command = None;
                 return Ok(status.exit_status());
             }
         }
@@ -106,29 +110,74 @@ fn wait(child: &Child, control: &UnixStream) -> io::Result<Option<i32>> {
     }
 }
 
+/// Lets the tests act out what a real process tree does only rarely.
+trait Processes {
+    /// None stands for this process.
+    fn children(&self, of: Option<Pid>) -> io::Result<Vec<Pid>>;
+    fn signal(&self, pid: Pid, signal: Signal);
+    fn signal_group(&self, leader: Pid, signal: Signal);
+    /// The next child that has ended; its id may belong to another process afterwards.
+    fn reap(&self) -> Result<Option<Pid>, Errno>;
+}
+
+struct Kernel;
+
+impl Processes for Kernel {
+    fn children(&self, of: Option<Pid>) -> io::Result<Vec<Pid>> {
+        let of = of.map_or("self".to_owned(), |pid| pid.to_string());
+        let mut found = Vec::new();
+        for task in std::fs::read_dir(format!("/proc/{of}/task"))? {
+            let list = std::fs::read_to_string(task?.path().join("children"))?;
+            found.extend(list.split_whitespace().filter_map(|pid| Pid::from_raw(pid.parse().ok()?)));
+        }
+        Ok(found)
+    }
+
+    // A process that has just ended cannot be signalled, and need not be.
+    fn signal(&self, pid: Pid, signal: Signal) {
+        let _ = rustix::process::kill_process(pid, signal);
+    }
+
+    fn signal_group(&self, leader: Pid, signal: Signal) {
+        let _ = rustix::process::kill_process_group(leader, signal);
+    }
+
+    fn reap(&self) -> Result<Option<Pid>, Errno> {
+        while let Some((pid, status)) = rustix::process::wait(WaitOptions::NOHANG)? {
+            if !status.stopped() {
+                return Ok(Some(pid));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Orphans become children of this process, so its descendants are everything the command
 /// started, whatever session or process group it moved to.
-fn kill_all(child: Pid) -> io::Result<()> {
+fn kill_all(system: &impl Processes, mut command: Option<Pid>) -> io::Result<()> {
     let mut failures = 0;
     loop {
-        match stop_descendants() {
+        match stop_descendants(system) {
             Ok(all) => {
                 for pid in all {
-                    let _ = rustix::process::kill_process(pid, Signal::KILL);
+                    system.signal(pid, Signal::KILL);
                 }
             }
             Err(e) if failures == LISTING_ATTEMPTS => return Err(e),
             Err(_) => {
                 failures += 1;
                 // Without a list, this still reaches the command and all of its group.
-                let _ = rustix::process::kill_process_group(child, Signal::KILL);
-                let _ = rustix::process::kill_process(child, Signal::KILL);
+                if let Some(pid) = command {
+                    system.signal_group(pid, Signal::KILL);
+                    system.signal(pid, Signal::KILL);
+                }
             }
         }
         loop {
-            match rustix::process::wait(WaitOptions::NOHANG) {
+            match system.reap() {
                 Err(Errno::CHILD) => return Ok(()),
                 Ok(None) => break,
+                Ok(ended) if ended == command => command = None,
                 _ => {}
             }
         }
@@ -137,14 +186,14 @@ fn kill_all(child: Pid) -> io::Result<()> {
 }
 
 /// Killing at once would lose against a fork bomb: every kill makes room for a new process.
-fn stop_descendants() -> io::Result<Vec<Pid>> {
+fn stop_descendants(system: &impl Processes) -> io::Result<Vec<Pid>> {
     let mut stopped = HashSet::new();
     loop {
-        let all = descendants()?;
+        let all = descendants(system)?;
         let before = stopped.len();
         for pid in &all {
             if stopped.insert(*pid) {
-                let _ = rustix::process::kill_process(*pid, Signal::STOP);
+                system.signal(*pid, Signal::STOP);
             }
         }
         if stopped.len() == before {
@@ -153,26 +202,14 @@ fn stop_descendants() -> io::Result<Vec<Pid>> {
     }
 }
 
-fn descendants() -> io::Result<Vec<Pid>> {
-    let mut found = children("self")?;
+fn descendants(system: &impl Processes) -> io::Result<Vec<Pid>> {
+    let mut found = system.children(None)?;
     let mut next = 0;
     while let Some(pid) = found.get(next) {
-        match children(&pid.to_string()) {
-            Ok(more) => found.extend(more),
-            // It has ended since it was listed.
-            Err(e) if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {}
-            Err(e) => return Err(e),
-        }
+        // It may have ended, or hide from this process. Once it is killed, its children move up and
+        // are found in the next round.
+        found.extend(system.children(Some(*pid)).unwrap_or_default());
         next += 1;
-    }
-    Ok(found)
-}
-
-fn children(of: &str) -> io::Result<Vec<Pid>> {
-    let mut found = Vec::new();
-    for task in std::fs::read_dir(format!("/proc/{of}/task"))? {
-        let list = std::fs::read_to_string(task?.path().join("children"))?;
-        found.extend(list.split_whitespace().filter_map(|pid| Pid::from_raw(pid.parse().ok()?)));
     }
     Ok(found)
 }
@@ -383,5 +420,92 @@ fn sentence(path: &Path, error: &io::Error) -> String {
         ErrorKind::NotFound => format!("{path} does not exist."),
         ErrorKind::PermissionDenied => format!("Access to {path} is not allowed."),
         _ => format!("{path} could not be used: {error}."),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Tree {
+        /// Process and parent; 1 is the supervisor.
+        alive: Vec<(i32, i32)>,
+        ended: Vec<i32>,
+        reaped: Vec<i32>,
+        signalled_after_reaping: Vec<i32>,
+    }
+
+    struct Fake {
+        unreadable: i32,
+        tree: RefCell<Tree>,
+    }
+
+    fn pid(raw: i32) -> Pid {
+        Pid::from_raw(raw).unwrap()
+    }
+
+    impl Processes for Fake {
+        fn children(&self, of: Option<Pid>) -> io::Result<Vec<Pid>> {
+            let of = of.map_or(1, |p| p.as_raw_nonzero().get());
+            if of == self.unreadable {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            Ok(self.tree.borrow().alive.iter().filter(|(_, parent)| *parent == of).map(|(p, _)| pid(*p)).collect())
+        }
+
+        fn signal(&self, target: Pid, signal: Signal) {
+            let target = target.as_raw_nonzero().get();
+            let mut tree = self.tree.borrow_mut();
+            if tree.reaped.contains(&target) {
+                tree.signalled_after_reaping.push(target);
+            }
+            if signal != Signal::KILL {
+                return;
+            }
+            if let Some(at) = tree.alive.iter().position(|(p, _)| *p == target) {
+                tree.alive.remove(at);
+                tree.ended.push(target);
+                for (_, parent) in tree.alive.iter_mut().filter(|(_, parent)| *parent == target) {
+                    *parent = 1;
+                }
+            }
+        }
+
+        fn signal_group(&self, leader: Pid, signal: Signal) {
+            self.signal(leader, signal);
+        }
+
+        fn reap(&self) -> Result<Option<Pid>, Errno> {
+            let mut tree = self.tree.borrow_mut();
+            let Some(ended) = tree.ended.pop() else {
+                return if tree.alive.is_empty() { Err(Errno::CHILD) } else { Ok(None) };
+            };
+            tree.reaped.push(ended);
+            Ok(Some(pid(ended)))
+        }
+    }
+
+    fn fake(unreadable: i32) -> Fake {
+        let alive = vec![(10, 1), (11, 10), (12, 11), (13, 12), (20, 1)];
+        Fake { unreadable, tree: RefCell::new(Tree { alive, ..Tree::default() }) }
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_looked_into_is_stopped_with_its_children() {
+        let system = fake(11);
+        assert!(kill_all(&system, Some(pid(10))).is_ok());
+        assert!(system.tree.borrow().alive.is_empty(), "{:?}", system.tree.borrow().alive);
+    }
+
+    #[test]
+    fn the_id_of_a_reaped_command_is_not_signalled() {
+        let system = fake(1);
+        assert!(kill_all(&system, Some(pid(10))).is_err());
+        assert!(system.tree.borrow().reaped.contains(&10));
+        assert_eq!(system.tree.borrow().signalled_after_reaping.len(), 0);
     }
 }

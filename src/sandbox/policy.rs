@@ -183,7 +183,11 @@ fn resolve(path: &Path) -> Result<PathBuf, Error> {
             // What this user cannot look into, a command cannot reach either.
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
                 if existing.is_symlink() {
-                    return Err(unusable("it goes through a link to something that does not exist"));
+                    return Err(unusable(if e.kind() == ErrorKind::NotFound {
+                        "it goes through a link to something that does not exist"
+                    } else {
+                        "it goes through a link into a folder that this user may not look into"
+                    }));
                 }
                 let Some(name) = existing.file_name() else {
                     return Err(unusable("it goes up from a folder that does not exist"));
