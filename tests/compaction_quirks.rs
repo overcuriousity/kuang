@@ -8,7 +8,7 @@ use kuang::config::BackendConfig;
 use kuang::engine::Compacted;
 use kuang::store::{NewMessage, RunStatus, StepEnd, StepKind, StepStatus, Summary, Usage};
 use serde_json::json;
-use support::compaction::{all, conversation, engine, long, turn};
+use support::compaction::{all, conversation, engine, long, sent_for, turn};
 use support::engine::{calls, run_id, until};
 use support::model_server::{ModelServer, Reply};
 
@@ -184,4 +184,53 @@ async fn a_run_can_be_cancelled_while_its_context_is_summarised() {
     assert_eq!(f.steps(&run).await, ["compaction unknown"]);
     assert!(conversation(&f).await.summary.is_none());
     assert!(all(&f).await.iter().all(|(_, archived)| !archived));
+}
+
+#[tokio::test]
+async fn a_summary_leaves_room_for_the_conversation_when_its_model_is_the_larger_one() {
+    let other = ModelServer::start().await;
+    let mut f = engine(3000).await;
+    f.restart(|s| {
+        let large = BackendConfig {
+            name: "large".into(),
+            base_url: Some(other.url()),
+            context_size: 200_000,
+            max_tokens: 32_000,
+            ..s.backends[0].clone()
+        };
+        s.backends.push(large);
+        s.roles.compaction = vec!["large".into()];
+    });
+    turn(&f, &long("My cat is called Tom.", 2700), "Noted.").await;
+    turn(&f, "And my dog Rex.", "Noted too.").await;
+    // A little over a third, then a little under it.
+    for (tokens, step) in [(1010, "compaction failed"), (980, "compaction done")] {
+        other.reply(Reply::Text(long("- Cat: Tom", tokens)));
+        f.server.reply(Reply::Text("Yes.".into()));
+        let run = f.ask(&long("Still there?", 300)).await;
+        assert_eq!(f.steps(&run).await, [step, "model done"]);
+        // The first turn has to go for the second try, too.
+        assert_eq!(conversation(&f).await.summary.is_some(), step.ends_with("done"));
+    }
+    assert!(other.requests().iter().all(|r| (990..=1000).contains(&r["max_tokens"].as_u64().unwrap())));
+    let sent = sent_for(&f, &long("And now?", 2500)).await;
+    assert!(sent <= f.engine.context_size() as usize - 500, "{sent}");
+}
+
+#[tokio::test]
+async fn the_last_round_is_kept_for_the_answer() {
+    for (rounds, steps) in [(1, vec!["model done"]), (2, vec!["compaction done", "model done"])] {
+        let mut f = engine(1000).await;
+        turn(&f, &long("My cat is called Tom.", 400), "Noted.").await;
+        turn(&f, &long("And my dog Rex.", 400), "Noted too.").await;
+        f.restart(|s| s.limits.rounds = rounds);
+        if rounds == 2 {
+            f.server.reply(Reply::Text("- Cat: Tom".into()));
+        }
+        f.server.reply(Reply::Text("Your dog.".into()));
+
+        let run = f.ask(&long("Who is Rex?", 200)).await;
+
+        assert_eq!((run.status, f.steps(&run).await), (RunStatus::Done, steps.iter().map(|s| (*s).into()).collect()));
+    }
 }

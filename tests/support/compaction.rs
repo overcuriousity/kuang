@@ -25,6 +25,19 @@ pub async fn turn(f: &Fixture, question: &str, answer: &str) {
     assert_eq!(f.ask(question).await.status, RunStatus::Done);
 }
 
+/// The size of what the model is sent for one more question, by the estimate of three bytes for a token.
+pub async fn sent_for(f: &Fixture, question: &str) -> usize {
+    turn(f, question, "Yes.").await;
+    let request = f.server.requests().pop().unwrap();
+    let bytes = |text: &Value| text.as_str().map_or(0, str::len);
+    let messages = request["messages"].as_array().unwrap().iter().map(|m| bytes(&m["content"]));
+    let tools = request["tools"].as_array().unwrap().iter().map(|t| {
+        let t = &t["function"];
+        bytes(&t["name"]) + bytes(&t["description"]) + t["parameters"].to_string().len()
+    });
+    messages.chain(tools).sum::<usize>().div_ceil(3)
+}
+
 /// A text of about this many tokens that begins with `start`.
 pub fn long(start: &str, tokens: usize) -> String {
     format!("{start} {}", "ab ".repeat(tokens))

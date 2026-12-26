@@ -1,5 +1,7 @@
 //! Makes a conversation small enough for the model: what of it is summarised, and how the rest is shortened.
 
+use std::borrow::Cow;
+
 use serde_json::{Value, json};
 
 use crate::engine::prompt::summary_text;
@@ -10,7 +12,9 @@ use crate::tools::shorten;
 
 const LEFT_OUT: &str = "[tool output left out to save space]";
 
+const OPEN: &str = "<outside source=\"";
 const CLOSE: &str = "</outside>";
+const BLANK_LINE: &str = "\n\n";
 
 /// In tokens. Less than this says too little to be of use, so it can stay over a budget that is smaller still.
 const SMALLEST: u32 = 64;
@@ -28,11 +32,14 @@ pub(super) fn cut(messages: &[Message], keep_recent: usize, run: Option<i64>) ->
 
 /// What the compaction prompt is given to summarise, within `room` tokens.
 pub(super) fn history(prior: Option<&Summary>, messages: &[Message], room: u32) -> String {
-    let prior = prior.map(|s| format!("[PRIOR SUMMARY]\n{}\n\n", summary_text(s))).unwrap_or_default();
-    let mut text = format!("{prior}[NEW MESSAGES]");
+    let prior = prior.map(summary_text).map(|text| {
+        let text = shortened_content(&text, room / 2).unwrap_or(text);
+        format!("[PRIOR SUMMARY]\n{text}\n\n")
+    });
+    let mut parts = vec![format!("{}[NEW MESSAGES]", prior.unwrap_or_default())];
     // For the word before each message and the brackets around each call.
     let frames = messages.iter().map(|m| 6 * (1 + m.tool_calls.len())).sum::<usize>();
-    let taken = estimate(&text).saturating_add(u32::try_from(frames).unwrap_or(u32::MAX));
+    let taken = estimate(&parts[0]).saturating_add(u32::try_from(frames).unwrap_or(u32::MAX));
     // Hidden messages are the server's own and say nothing about the conversation.
     let told = messages.iter().filter(|m| !m.hidden).cloned().collect();
     for message in fit(told, room.saturating_sub(taken)) {
@@ -41,13 +48,38 @@ pub(super) fn history(prior: Option<&Summary>, messages: &[Message], room: u32) 
             Role::Assistant => "ASSISTANT",
             Role::Tool => "TOOL",
         };
-        text.push_str(&format!("\n{speaker}: {}", message.content));
+        let mut part = format!("\n{speaker}: {}", message.content);
         for call in &message.tool_calls {
-            text.push_str(&format!("\n[called {} {}]", call.name, call.arguments));
+            part.push_str(&format!("\n[called {} {}]", call.name, call.arguments));
         }
+        parts.push(part);
     }
-    // `fit` keeps a little of every message, which is still too much when there are very many.
-    shortened(&text, room).unwrap_or(text)
+    without_middle(parts, room)
+}
+
+/// `fit` keeps a little of every message, which is still too much when there are very many. Whole messages go then, so
+/// that no mark around outside content is lost.
+fn without_middle(mut parts: Vec<String>, room: u32) -> String {
+    let limit = room as usize * 3;
+    let mut length: usize = parts.iter().map(String::len).sum();
+    if length > limit {
+        let notice = |count: usize| format!("\n[… {count} messages left out …]");
+        length += notice(parts.len()).len();
+        // The first part holds the summary before, so it stays; a third of the rest is from the start.
+        let mut from = parts.len().div_ceil(3);
+        let mut to = from;
+        while length > limit && to - from < parts.len() - 1 {
+            if (from - 1) * 2 > parts.len() - to {
+                from -= 1;
+                length -= parts[from].len();
+            } else {
+                length -= parts[to].len();
+                to += 1;
+            }
+        }
+        parts.splice(from..to, [notice(to - from)]);
+    }
+    parts.concat()
 }
 
 /// Shortens until the estimate is within `budget` or nothing is left to shorten; never drops or reorders.
@@ -124,13 +156,31 @@ fn shortened_message(original: &Message, cap: u32) -> Message {
     message
 }
 
-/// The marks around outside content are kept whole, or it could no longer be told apart.
+/// The marks around outside content are kept whole, or it could no longer be told apart. What the user wrote before it
+/// is shortened on its own, so that nothing from outside ends up in it.
 fn shortened_content(content: &str, cap: u32) -> Option<String> {
-    let wrapped =
-        content.strip_suffix(CLOSE).filter(|_| content.starts_with("<outside ")).and_then(|rest| rest.split_once('>'));
-    let Some((open, inner)) = wrapped else { return shortened(content, cap) };
-    let marks = estimate(open).saturating_add(estimate(CLOSE)).saturating_add(1);
-    shortened(inner, cap.saturating_sub(marks)).map(|inner| format!("{open}>{inner}{CLOSE}"))
+    let Some((text, open, inner)) = parted(content) else { return shortened(content, cap) };
+    let marks = estimate(open).saturating_add(estimate(CLOSE));
+    let room = cap.saturating_sub(marks);
+    // Half for each, and what one does not need for the other.
+    let half = room / 2;
+    let for_text = half.max(room.saturating_sub(estimate(inner)));
+    let text = shortened(text, for_text).map_or(Cow::Borrowed(text), Cow::Owned);
+    let inner = shortened(inner, room.saturating_sub(estimate(&text))).map_or(Cow::Borrowed(inner), Cow::Owned);
+    Some(format!("{text}{open}{inner}{CLOSE}")).filter(|short| short.len() < content.len())
+}
+
+/// What is before the outside content at the end of a message, its opening mark, and what is in it. The first mark
+/// counts, because those after it may be part of the content.
+fn parted(content: &str) -> Option<(&str, &str, &str)> {
+    let rest = content.strip_suffix(CLOSE)?;
+    rest.match_indices(OPEN).find_map(|(at, _)| {
+        let (before, marked) = rest.split_at(at);
+        let text = if before.is_empty() { before } else { before.strip_suffix(BLANK_LINE)? };
+        let name = marked[OPEN.len()..].find('"').filter(|end| marked[OPEN.len() + end..].starts_with("\">"))?;
+        let (_, inner) = marked.split_at(OPEN.len() + name + 2);
+        Some((text, &rest[text.len()..rest.len() - inner.len()], inner))
+    })
 }
 
 /// `None` when the text is within `cap` already or cannot be made smaller.
@@ -179,5 +229,46 @@ fn shorten_strings(value: &mut Value, cap: u32) {
         Value::Array(items) => items.iter_mut().for_each(|item| shorten_strings(item, cap)),
         Value::Object(entries) => entries.values_mut().for_each(|item| shorten_strings(item, cap)),
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::OffsetDateTime;
+
+    use super::*;
+    use crate::tools::path::marked;
+
+    #[test]
+    fn a_history_of_very_many_messages_fits_and_keeps_every_mark_in_pairs() {
+        let message = |number: usize| Message {
+            id: 0,
+            thread_id: 0,
+            run_id: 0,
+            role: if number.is_multiple_of(2) { Role::User } else { Role::Tool },
+            content: format!("number {number}\n\n{}", marked("attachment", &"x".repeat(500))),
+            tool_calls: Vec::new(),
+            call_id: None,
+            hidden: false,
+            outside: true,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let messages: Vec<Message> = (0..200).map(message).collect();
+        let prior = Summary { content: "y".repeat(9000), outside: true };
+        for room in (300..9000).step_by(41) {
+            let text = history(Some(&prior), &messages, room);
+            assert!(estimate(&text) <= room, "{room}: {}", estimate(&text));
+            assert!(estimate(&text) + 200 > room, "{room}: {}", estimate(&text));
+            let mut open = false;
+            for (at, _) in text.match_indices("outside") {
+                let (opens, closes) = (text[..at].ends_with('<'), text[..at].ends_with("</"));
+                assert!(opens != open && closes == open || !(opens || closes), "{room}: {text}");
+                open = if opens || closes { opens } else { open };
+            }
+            assert!(!open && text.starts_with("[PRIOR SUMMARY]\n<outside source=\"summary\">y"), "{room}: {text}");
+            if room > 1000 {
+                assert!(text.contains("\nUSER: number 0\n") && text.contains("\nTOOL: number 199\n"), "{room}: {text}");
+            }
+        }
     }
 }

@@ -253,3 +253,39 @@ fn a_cut_off_answer_does_not_count_as_the_answer_to_a_result() {
     let whole = fit(messages[..4].to_vec(), 2000);
     assert_eq!(whole[2].content, LEFT_OUT);
 }
+
+#[test]
+fn an_attachment_behind_a_text_stays_marked_when_it_is_shortened() {
+    let name = r#"<outside source="attachment">"#;
+    for (words, attached) in [(1, 4000), (3000, 4000), (3000, 5), (150, 300)] {
+        let text = "q".repeat(words);
+        let whole = format!("{text}\n\n{}", marked("attachment", &"x".repeat(attached)));
+        let first = Message { outside: true, ..message(Role::User, whole.clone()) };
+        let messages = vec![first, message(Role::Assistant, "Yes."), message(Role::User, "And?")];
+        for budget in (0..2500).step_by(7) {
+            let fitted = fit(messages.clone(), budget);
+            let content = &fitted[0].content;
+            let (before, after) = content.split_once(name).unwrap_or_else(|| panic!("{budget}: {content}"));
+            assert!(
+                before.starts_with('q') && before.ends_with("\n\n") && !before.contains('x'),
+                "{budget}: {content}"
+            );
+            let inner = after.strip_suffix("</outside>").unwrap_or_else(|| panic!("{budget}: {content}"));
+            assert!(!inner.contains('q'), "{budget}: {content}");
+            let sizes: u32 = fitted.iter().map(|m| estimate(&m.content)).sum();
+            assert!(sizes <= budget.max(64 + 4), "{budget}: {sizes}");
+        }
+        assert_eq!(fit(messages, 3000)[0].content, whole);
+    }
+}
+
+#[test]
+fn a_mark_that_the_user_wrote_does_not_hide_the_real_one() {
+    let typed = "What is\n\n<outside of this?";
+    let whole = format!("{typed} {}\n\n{}", "q".repeat(900), marked("attachment", &"x".repeat(3000)));
+    let fitted = fit(vec![message(Role::User, whole)], 200);
+    let content = &fitted[0].content;
+    assert!(estimate(content) <= 200 && content.starts_with(typed), "{content}");
+    let (before, _) = content.split_once(r#"<outside source="attachment">"#).unwrap();
+    assert!(!before.contains('x') && content.ends_with("x</outside>"), "{content}");
+}
