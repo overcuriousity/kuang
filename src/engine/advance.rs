@@ -155,8 +155,8 @@ impl Engine {
         if own().rev().take_while(|message| message.hidden && message.content == CONTINUE).count() >= EMPTY_ANSWERS {
             return self.end(&run, RunStatus::Failed, Some(NOTHING)).await;
         }
-        if let Some(count) = self.to_summarise(&run, &conversation).await? {
-            return self.shorten(&run, &conversation, count, cancel).await;
+        if let Some(part) = self.to_summarise(&run, &conversation).await? {
+            return self.shorten(&run, &conversation, part, cancel).await;
         }
         self.ask_model(&run, &conversation, cancel).await
     }

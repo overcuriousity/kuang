@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use oc_kit::identity::{password, users};
 use sqlx::SqlitePool;
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -95,29 +97,13 @@ async fn run(cli: Cli) -> Result<(), Error> {
     match cli.command.unwrap_or(Command::Serve) {
         Command::CheckConfig => check_config(config),
         Command::Serve => {
-            let (cfg, settings) = configuration(config)?;
-            confinement(&cfg, &settings, config)?;
-            // Before anything is touched, so that a second server started by mistake fails here.
-            let listener = TcpListener::bind(cfg.bind)
-                .await
-                .map_err(|e| Error::Config(format!("Cannot listen on {}: {e}.", cfg.bind)))?;
-            let data = cfg.data_dir(APP);
-            db::keep_private(&data)?;
-            // Held until the server has stopped; the port alone does not stop one that listens elsewhere.
-            let _lock = db::lock(&data)?;
-            // Once more, because a folder that was closed before may show links that lead elsewhere.
-            let policy = confinement(&cfg, &settings, config)?;
-            let exe = std::env::current_exe()
-                .map_err(|e| Error::Config(format!("The program file of Kuang cannot be found: {e}.")))?;
-            let sandbox = Sandbox::new(exe, policy, data.join("workspace"));
-            let pool = db::open(&data).await?;
-            let settings = Arc::new(settings);
-            let service = app::service(&cfg, settings.clone(), &data, pool.clone(), sandbox)?;
-            let (router, _) = app::build(&cfg, settings, pool, service.clone()).await?;
-            let origin = cfg.deployment()?.origin;
-            // Last, so that a start that fails has begun nothing.
-            service.resume().await?;
-            serve(&origin, listener, router, service).await
+            // First, because a signal that comes before this ends the process as if it had crashed.
+            let stopping = stop_on_signal()?;
+            tokio::select! {
+                biased;
+                () = stopping.cancelled() => Ok(()),
+                ready = prepare(config) => serve(ready?, stopping.clone()).await,
+            }
         }
         Command::SandboxRun | Command::SandboxExec => Err(Error::Impossible),
         Command::User(UserCommand::Add { username, admin, display_name }) => {
@@ -176,16 +162,50 @@ async fn open(config: Option<&Path>) -> Result<SqlitePool, Error> {
     db::open(&cfg.data_dir(APP)).await
 }
 
-async fn serve(origin: &str, listener: TcpListener, router: Router, service: Service) -> Result<(), Error> {
+/// A server that has begun nothing yet.
+struct Ready {
+    listener: TcpListener,
+    router: Router,
+    service: Service,
+    origin: String,
+    /// Held until the server has stopped; the port alone does not stop one that listens elsewhere.
+    _lock: File,
+}
+
+async fn prepare(config: Option<&Path>) -> Result<Ready, Error> {
+    let (cfg, settings) = configuration(config)?;
+    confinement(&cfg, &settings, config)?;
+    // Before anything is touched, so that a second server started by mistake fails here.
+    let listener =
+        TcpListener::bind(cfg.bind).await.map_err(|e| Error::Config(format!("Cannot listen on {}: {e}.", cfg.bind)))?;
+    let data = cfg.data_dir(APP);
+    db::keep_private(&data)?;
+    let lock = db::lock(&data)?;
+    // Once more, because a folder that was closed before may show links that lead elsewhere.
+    let policy = confinement(&cfg, &settings, config)?;
+    let exe = std::env::current_exe()
+        .map_err(|e| Error::Config(format!("The program file of Kuang cannot be found: {e}.")))?;
+    let sandbox = Sandbox::new(exe, policy, data.join("workspace"));
+    let pool = db::open(&data).await?;
+    let settings = Arc::new(settings);
+    let service = app::service(&cfg, settings.clone(), &data, pool.clone(), sandbox)?;
+    let (router, _) = app::build(&cfg, settings, pool, service.clone()).await?;
+    let origin = cfg.deployment()?.origin;
+    Ok(Ready { listener, router, service, origin, _lock: lock })
+}
+
+async fn serve(ready: Ready, stopping: CancellationToken) -> Result<(), Error> {
+    let Ready { listener, router, service, origin, _lock } = ready;
+    // Only now, so that a start that fails has begun nothing.
+    service.resume().await?;
     tracing::info!("Listening on {origin}");
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     spawn_watchdog();
-    let stopping = CancellationToken::new();
     let app = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
     let server = axum::serve(listener, app).with_graceful_shutdown(stopping.clone().cancelled_owned());
     let server = tokio::spawn(server.into_future());
-    shutdown().await;
-    stopping.cancel();
+    stopping.cancelled().await;
+    let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
     service.shutdown().await;
     // Not for longer, because a page that follows a thread keeps its connection open.
     match tokio::time::timeout(LAST_REQUESTS, server).await {
@@ -208,15 +228,18 @@ fn spawn_watchdog() {
     });
 }
 
-async fn shutdown() {
-    let ctrl_c = tokio::signal::ctrl_c();
-    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(s) => s,
-        Err(_) => return std::future::pending().await,
-    };
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = term.recv() => {},
-    }
-    let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
+/// Cancelled once the process is asked to stop. The signals are caught from here on.
+fn stop_on_signal() -> Result<CancellationToken, Error> {
+    let mut terminate = signal(SignalKind::terminate()).map_err(OcError::internal)?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(OcError::internal)?;
+    let stopping = CancellationToken::new();
+    let stop = stopping.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {},
+            _ = interrupt.recv() => {},
+        }
+        stop.cancel();
+    });
+    Ok(stopping)
 }

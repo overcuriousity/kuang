@@ -234,3 +234,58 @@ async fn the_last_round_is_kept_for_the_answer() {
         assert_eq!((run.status, f.steps(&run).await), (RunStatus::Done, steps.iter().map(|s| (*s).into()).collect()));
     }
 }
+
+#[tokio::test]
+async fn the_summary_is_asked_for_in_words_and_a_reasoning_model_keeps_its_tokens() {
+    for reasoning in [false, true] {
+        let mut f = engine(3000).await;
+        f.restart(|s| {
+            let large = BackendConfig {
+                name: "large".into(),
+                context_size: 200_000,
+                max_tokens: 32_000,
+                reasoning,
+                ..s.backends[0].clone()
+            };
+            s.backends.push(large);
+            s.roles.compaction = vec!["large".into()];
+        });
+        turn(&f, &long("My cat is called Tom.", 2700), "Noted.").await;
+        turn(&f, "And my dog Rex.", "Noted too.").await;
+        f.server.reply(Reply::Text(long("- Cat: Tom", 1010)));
+
+        turn(&f, &long("Who is Rex?", 300), "Your dog.").await;
+
+        let requests = f.server.requests();
+        let request = &requests[2];
+        let limit = &request[if reasoning { "max_completion_tokens" } else { "max_tokens" }];
+        let limit = limit.as_u64().unwrap();
+        assert!(if reasoning { limit == 32_000 } else { (990..=1000).contains(&limit) }, "{limit}");
+        let prompt = request["messages"][0]["content"].as_str().unwrap();
+        let words = prompt.rsplit_once("\n\nUse at most ").unwrap().1.strip_suffix(" words for the summary.").unwrap();
+        assert!((495..=500).contains(&words.parse::<u32>().unwrap()), "{words}");
+        // The size is checked in both cases.
+        assert!(conversation(&f).await.summary.is_none());
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_summarised_where_a_summary_would_have_no_room() {
+    let mut f = engine(180).await;
+    turn(&f, "My cat is called Tom.", "Noted.").await;
+    turn(&f, "And my dog Rex.", "Noted too.").await;
+
+    f.server.reply(Reply::Text("Your dog.".into()));
+    let run = f.ask(&long("Who is Rex?", 300)).await;
+
+    assert_eq!((run.status, f.steps(&run).await), (RunStatus::Done, vec!["model done".to_owned()]));
+    let asked = f.server.requests().len();
+    let refused = f.engine.compact(f.thread).await.unwrap();
+    let sentence = "The model has too little room for a summary; use /new, or give it a larger context_size.";
+    assert_eq!(refused, Compacted::Failed(sentence.into()));
+    assert_eq!(f.server.requests().len(), asked);
+    // A little more room, and there is one.
+    f.restart(|s| s.backends[0].context_size += 30);
+    f.server.reply(Reply::Text("- Cat: Tom".into()));
+    assert!(matches!(f.engine.compact(f.thread).await.unwrap(), Compacted::Done { .. }));
+}

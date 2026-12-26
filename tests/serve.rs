@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{Connection, SqliteConnection};
+
 /// Of a run whose command was under way when the server stopped.
 const INTERRUPTED: &str = "
 INSERT INTO threads (id, user_id, name, origin, created_at, updated_at) SELECT 1, id, 'a', 'web', created_at, created_at
@@ -210,7 +213,7 @@ async fn a_start_goes_on_with_what_the_last_one_left() {
     // Nothing answers there, so the run ends as soon as the model is asked.
     let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     std::fs::write(dir.path().join("etc/config.toml"), CONFIG.replace("127.0.0.1:11434", &model.to_string())).unwrap();
-    let mut server = kuang(dir.path()).arg("serve").stderr(Stdio::null()).spawn().unwrap();
+    let server = kuang(dir.path()).arg("serve").stderr(Stdio::piped()).spawn().unwrap();
 
     let start = Instant::now();
     while statuses(&data).await != ("failed".into(), "unknown".into()) {
@@ -220,8 +223,42 @@ async fn a_start_goes_on_with_what_the_last_one_left() {
 
     let stopping = Instant::now();
     Command::new("kill").arg(server.id().to_string()).status().unwrap();
-    assert!(server.wait().unwrap().success());
+    ended_well(server);
     assert!(stopping.elapsed() < Duration::from_secs(5), "{:?}", stopping.elapsed());
+}
+
+/// It ended by itself, and not by the signal.
+fn ended_well(server: std::process::Child) {
+    let out = server.wait_with_output().unwrap();
+    assert!(out.status.success(), "{:?}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+}
+
+#[tokio::test]
+async fn a_signal_during_the_start_ends_it_cleanly() {
+    let (dir, data) = place();
+    std::fs::create_dir(&data).unwrap();
+    // Someone else has the database for as long as this is open, so the start waits for it.
+    let options = SqliteConnectOptions::new().filename(data.join("kuang.sqlite")).create_if_missing(true);
+    let mut database = SqliteConnection::connect_with(&options).await.unwrap();
+    sqlx::raw_sql("CREATE TABLE t (a); BEGIN EXCLUSIVE").execute(&mut database).await.unwrap();
+    for signal in ["TERM", "INT"] {
+        let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let config = CONFIG.replace("127.0.0.1:0", &address.to_string());
+        std::fs::write(dir.path().join("etc/config.toml"), config).unwrap();
+        let server = kuang(dir.path()).arg("serve").stderr(Stdio::piped()).spawn().unwrap();
+        // The port is the first thing that can be seen from outside.
+        let start = Instant::now();
+        while std::net::TcpStream::connect(address).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let stopping = Instant::now();
+        Command::new("kill").args(["-s", signal, &server.id().to_string()]).status().unwrap();
+
+        ended_well(server);
+        assert!(stopping.elapsed() < Duration::from_secs(3), "{:?}", stopping.elapsed());
+    }
 }
 
 #[tokio::test]
