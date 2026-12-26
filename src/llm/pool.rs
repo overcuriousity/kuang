@@ -56,16 +56,22 @@ impl std::fmt::Display for PoolError {
 
 impl std::error::Error for PoolError {}
 
+#[derive(Clone)]
 pub struct Pool {
     backends: Vec<Arc<NamedBackend>>,
 }
 
 impl Pool {
-    /// `backends` must not be empty.
+    /// Only the pool of a role that may be left unset can be empty.
     pub fn new(backends: Vec<Arc<NamedBackend>>) -> Self {
         Self { backends }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.backends.is_empty()
+    }
+
+    /// Must not be called on an empty pool.
     pub fn primary(&self) -> &BackendConfig {
         &self.backends[0].config
     }

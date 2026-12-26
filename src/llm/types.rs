@@ -60,8 +60,8 @@ pub(crate) fn estimate_message(message: &Message) -> u32 {
     calls.fold(estimate(&message.content), u32::saturating_add)
 }
 
-/// For servers that report no usage.
-pub(super) fn estimate_input(req: &Request<'_>) -> u32 {
+/// Everything a request takes; also for servers that report no usage.
+pub(crate) fn estimate_input(req: &Request<'_>) -> u32 {
     let messages = req.messages.iter().map(estimate_message);
     let tools =
         req.tools.iter().map(|t| estimate(&t.name) + estimate(&t.description) + estimate(&t.parameters.to_string()));

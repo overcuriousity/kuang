@@ -72,6 +72,12 @@ impl ToolPath {
         Self { store, tools, permissions, redactor, events }
     }
 
+    /// The tools the model may be told about.
+    pub fn defs(&self) -> impl Iterator<Item = &ToolDef> {
+        self.tools.defs().iter().filter(|def| self.permission(&def.name) != Permission::Deny)
+    }
+
+    /// Nothing guards against a second caller for the same run; there must be only one at a time.
     pub async fn execute(&self, run: &Run, call: &ToolCall, cancel: &CancellationToken) -> Result<Outcome, Error> {
         if cancel.is_cancelled() {
             return Ok(Outcome::Cancelled);
@@ -188,9 +194,8 @@ impl ToolPath {
     }
 
     fn usable(&self, name: &str) -> Result<&ToolDef, String> {
-        let allowed = || self.tools.defs().iter().filter(|def| self.permission(&def.name) != Permission::Deny);
-        allowed().find(|def| def.name == name).ok_or_else(|| {
-            let names: Vec<&str> = allowed().map(|def| def.name.as_str()).collect();
+        self.defs().find(|def| def.name == name).ok_or_else(|| {
+            let names: Vec<&str> = self.defs().map(|def| def.name.as_str()).collect();
             if names.is_empty() {
                 format!("The tool {name} is not available; answer without tools.")
             } else {

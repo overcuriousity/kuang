@@ -326,7 +326,7 @@ impl Store {
                 outside: false,
             });
         }
-        let rounds = u32::from(ended.kind == StepKind::Model);
+        let rounds = u32::from(matches!(ended.kind, StepKind::Model | StepKind::Compaction));
         let tokens = i64::from(end.usage.input) + i64::from(end.usage.output);
         let elapsed = i64::try_from(end.elapsed.as_millis()).unwrap_or(i64::MAX);
         let run = sqlx::query!(

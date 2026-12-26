@@ -1,0 +1,383 @@
+//! One step of a run at a time, decided from what is saved, so that a restart is just another call.
+
+use std::time::Instant;
+
+use serde_json::json;
+use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{ContextSettings, Limits};
+use crate::engine::context::fit;
+use crate::engine::prompt::Prompts;
+use crate::error::Error;
+use crate::llm::{Completion, Finish, LlmError, Pool, PoolError, Progress, Request, estimate_input};
+use crate::store::{
+    Message, NewMessage, Role, Run, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, ToolCall, Usage,
+};
+use crate::tools::defs::ToolDef;
+use crate::tools::path::{Envelope, Event, Events, Outcome, ToolPath};
+use crate::tools::redact::{RedactStream, Redactor};
+use crate::tools::rescue::{Outside, Rescued, rescue_with_source, without_calls};
+
+const CONTINUE: &str = "Continue.";
+const EMPTY_ANSWERS: usize = 3;
+const NOTHING: &str = "The model returned nothing three times. Try again or use another model.";
+const CANCELLED: &str = "The answer was cancelled.";
+const CALL_CUT_OFF: &str = "Your previous response was cut off (output token limit reached) while generating tool call \
+arguments. Please retry — if the content is very large, split it into smaller parts using multiple sequential tool \
+calls.";
+/// Also names tool calls, because one that was written as text is not recognised once its end is missing.
+const TEXT_CUT_OFF: &str = "Your previous response was cut off (output token limit reached). Continue where it \
+stopped. If it was a tool call, make the whole call again and split very large content into smaller parts using \
+multiple sequential tool calls.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Advance {
+    /// There is more to do. After a cancellation, the caller ends the run instead of asking again.
+    Again,
+    /// A call needs the owner's decision. Whoever saves it must then ask for the next step.
+    Waiting,
+    Ended(RunStatus),
+}
+
+pub struct EngineParts {
+    pub store: Store,
+    pub base: Pool,
+    /// Empty means the same as `base`.
+    pub compaction: Pool,
+    pub path: ToolPath,
+    pub prompts: Prompts,
+    pub limits: Limits,
+    pub context: ContextSettings,
+    pub events: Events,
+    /// The same one that `path` and its tools have, or saved calls no longer match their results.
+    pub redactor: Redactor,
+    pub timezone: String,
+}
+
+pub struct Engine {
+    parts: EngineParts,
+    tools: Vec<ToolDef>,
+}
+
+impl Engine {
+    pub fn new(mut parts: EngineParts) -> Self {
+        if parts.compaction.is_empty() {
+            parts.compaction = parts.base.clone();
+        }
+        let tools = parts.path.defs().cloned().collect();
+        Self { parts, tools }
+    }
+
+    /// Does the next step of the run and saves it. The caller makes sure that no other call for this run is under
+    /// way, and ends the run after an error instead of trying again.
+    pub async fn advance(&self, run: i64, cancel: &CancellationToken) -> Result<Advance, Error> {
+        match self.step(run, cancel).await {
+            Err(Error::RunEnded) => self.standing(run).await,
+            done => done,
+        }
+    }
+
+    async fn step(&self, run: i64, cancel: &CancellationToken) -> Result<Advance, Error> {
+        let store = &self.parts.store;
+        let run = store.run(run).await?;
+        if has_ended(run.status) {
+            return Ok(Advance::Ended(run.status));
+        }
+        if cancel.is_cancelled() {
+            return Ok(Advance::Again);
+        }
+        if let Some(sentence) = self.limit_reached(&run) {
+            return self.end(&run, RunStatus::Failed, Some(&sentence)).await;
+        }
+        let open = store.open_steps(run.id).await?;
+        // It may still be running elsewhere, or `recover` has not decided yet what became of it.
+        if open.iter().any(|step| step.status == StepStatus::Started) {
+            return Err(Error::Impossible);
+        }
+        if open.iter().any(is_waiting) {
+            return self.wait(&run).await;
+        }
+        // False also for a run that was already running when the server stopped.
+        if store.set_status(run.id, RunStatus::Running).await? && run.status == RunStatus::Queued {
+            self.send(&run, Event::Started);
+        }
+
+        let context = store.context(&run).await?;
+        let own = || context.iter().filter(|message| message.run_id == run.id);
+        if let Some(call) = first_open_call(own()) {
+            return match self.parts.path.execute(&run, call, cancel).await? {
+                Outcome::Done => Ok(Advance::Again),
+                Outcome::NeedsApproval => self.wait(&run).await,
+                Outcome::Cancelled => self.standing(run.id).await,
+            };
+        }
+        if own().next_back().is_some_and(|message| message.role == Role::Assistant) {
+            return self.end(&run, RunStatus::Done, None).await;
+        }
+        if own().rev().take_while(|message| message.hidden && message.content == CONTINUE).count() >= EMPTY_ANSWERS {
+            return self.end(&run, RunStatus::Failed, Some(NOTHING)).await;
+        }
+        self.ask_model(&run, &context, cancel).await
+    }
+
+    fn limit_reached(&self, run: &Run) -> Option<String> {
+        let limits = &self.parts.limits;
+        let used = [
+            (u64::from(run.rounds), u64::from(limits.rounds), "round"),
+            (run.active_ms / 60_000, u64::from(limits.minutes), "minute"),
+            (run.tokens, limits.tokens, "token"),
+        ];
+        let (_, limit, unit) = used.into_iter().find(|(used, limit, _)| used >= limit)?;
+        let plural = if limit == 1 { "" } else { "s" };
+        Some(format!("Stopped after {limit} {unit}{plural}. Send \"continue\" to go on."))
+    }
+
+    async fn wait(&self, run: &Run) -> Result<Advance, Error> {
+        let store = &self.parts.store;
+        store.set_status(run.id, RunStatus::Waiting).await?;
+        // The owner may have decided before the run was set to wait, and then nobody would wake it again.
+        if store.open_steps(run.id).await?.iter().any(is_waiting) {
+            return Ok(Advance::Waiting);
+        }
+        store.set_status(run.id, RunStatus::Running).await?;
+        self.standing(run.id).await
+    }
+
+    async fn ask_model(&self, run: &Run, context: &[Message], cancel: &CancellationToken) -> Result<Advance, Error> {
+        let parts = &self.parts;
+        let input = json!({"messages": context.len()});
+        let step = parts.store.begin_step(run.id, StepKind::Model, StepStatus::Started, "model", None, &input).await?;
+        let began = Instant::now();
+        let mut draft = Draft { engine: self, run, stream: parts.redactor.stream(), shown: false };
+        let answered = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            answered = self.request(context, &mut draft) => Some(answered),
+        };
+
+        let mut end = StepEnd {
+            status: StepStatus::Failed,
+            output: CANCELLED.to_owned(),
+            backend: None,
+            usage: Usage::default(),
+            outside: false,
+            elapsed: began.elapsed(),
+        };
+        let (completion, backend) = match answered {
+            None => {
+                draft.discard();
+                parts.store.end_step(step.id, end, Vec::new()).await?;
+                return self.standing(run.id).await;
+            }
+            Some(Err(error)) => {
+                draft.discard();
+                let sentence = parts.redactor.clean(&error.to_string());
+                end.output.clone_from(&sentence);
+                end.backend = Some(error.backend).filter(|name| !name.is_empty());
+                parts.store.end_step(step.id, end, Vec::new()).await?;
+                return self.end(run, RunStatus::Failed, Some(&sentence)).await;
+            }
+            Some(Ok(answered)) => answered,
+        };
+
+        end.status = StepStatus::Done;
+        end.backend = Some(backend);
+        end.usage = completion.usage;
+        let answer = self.saved_form(completion, context);
+        end.output = answer.text;
+        let replied = answer.messages.iter().any(|m| m.role == Role::Assistant && !m.content.is_empty());
+        let saved = parts.store.end_step(step.id, end, answer.messages).await?;
+        if answer.rescued || !(replied && saved) {
+            draft.discard();
+        }
+        if replied && saved {
+            let own = parts.store.context(run).await?.into_iter().rev();
+            if let Some(reply) = own.into_iter().find(|m| m.run_id == run.id && m.role == Role::Assistant) {
+                self.send(run, Event::Reply { message: reply.id, markdown: reply.content });
+            }
+        }
+        self.standing(run.id).await
+    }
+
+    async fn request(&self, context: &[Message], draft: &mut Draft<'_>) -> Result<(Completion, String), PoolError> {
+        let parts = &self.parts;
+        let model = parts.base.primary();
+        let system = parts.prompts.system(&self.tools, OffsetDateTime::now_utc(), &parts.timezone, None);
+        let request = Request { system: &system, messages: &[], tools: &self.tools, max_tokens: model.max_tokens };
+        let taken = estimate_input(&request).saturating_add(model.max_tokens);
+        let mut budget = model.context_size.saturating_sub(taken);
+        let mut retried = false;
+        loop {
+            let messages = fit(context.to_vec(), budget);
+            let request = Request { messages: &messages, ..request };
+            match parts.base.call(&request, &mut |progress| draft.take(progress)).await {
+                // The estimate was too low, or the server has less room than its settings say.
+                Err(PoolError { error: LlmError::ContextTooLarge, .. }) if !retried => {
+                    retried = true;
+                    budget /= 2;
+                }
+                Err(error) => return Err(error),
+                Ok(answered) => {
+                    // What is held back at a cut can be the first part of a secret.
+                    if answered.0.finish != Finish::Length {
+                        draft.show_rest();
+                    }
+                    return Ok(answered);
+                }
+            }
+        }
+    }
+
+    fn saved_form(&self, completion: Completion, context: &[Message]) -> Answer {
+        let redactor = &self.parts.redactor;
+        let cut_off = completion.finish == Finish::Length;
+        let text = if cut_off {
+            // The same text that was shown, so without the first part of a secret at its end.
+            redactor.stream().push(&completion.content)
+        } else {
+            redactor.clean(&completion.content)
+        };
+        let mut content = text.clone();
+        let mut calls = completion.calls;
+        let found = if calls.is_empty() { self.written_calls(&text, context) } else { Vec::new() };
+        let rescued = !found.is_empty();
+        if rescued {
+            content = without_calls(&text, &found);
+            calls = found.into_iter().map(|found| found.call).collect();
+        }
+        if content.trim().is_empty() {
+            content.clear();
+        }
+        let calls: Vec<ToolCall> = calls
+            .into_iter()
+            .map(|call| ToolCall {
+                id: redactor.clean(&call.id),
+                name: redactor.clean(&call.name),
+                arguments: redactor.clean(&call.arguments),
+            })
+            .collect();
+
+        let messages = match (content.is_empty(), calls.is_empty()) {
+            (true, true) => vec![hidden(CONTINUE)],
+            (true, false) if cut_off => vec![hidden(CALL_CUT_OFF)],
+            (false, false) if cut_off => vec![assistant(content, Vec::new()), hidden(CALL_CUT_OFF)],
+            (false, true) if cut_off => vec![assistant(content, Vec::new()), hidden(TEXT_CUT_OFF)],
+            _ => vec![assistant(content, calls)],
+        };
+        Answer { text, messages, rescued }
+    }
+
+    /// The calls the model wrote into its text, without those it only quotes from outside content.
+    fn written_calls(&self, text: &str, context: &[Message]) -> Vec<Rescued> {
+        let known: Vec<&str> = self.tools.iter().map(|tool| tool.name.as_str()).collect();
+        let mut found = rescue_with_source(text, &known);
+        if !found.is_empty() {
+            let outside: Vec<&str> = context.iter().filter(|m| m.outside).map(|m| m.content.as_str()).collect();
+            let outside = Outside::new(&outside.join("\n"));
+            found.retain(|found| !outside.quotes(&found.source));
+        }
+        found
+    }
+
+    async fn end(&self, run: &Run, status: RunStatus, error: Option<&str>) -> Result<Advance, Error> {
+        if self.parts.store.end_run(run.id, status, error).await? {
+            self.send(run, Event::Ended { status, error: error.map(str::to_owned) });
+        }
+        self.standing(run.id).await
+    }
+
+    /// Where the run stands now, which someone else may have ended.
+    async fn standing(&self, run: i64) -> Result<Advance, Error> {
+        let status = self.parts.store.run(run).await?.status;
+        Ok(if has_ended(status) { Advance::Ended(status) } else { Advance::Again })
+    }
+
+    fn send(&self, run: &Run, event: Event) {
+        self.parts.events.send(Envelope { thread: run.thread_id, run: run.id, event });
+    }
+}
+
+struct Answer {
+    /// All the model wrote, with the calls that were taken out of it.
+    text: String,
+    messages: Vec<NewMessage>,
+    rescued: bool,
+}
+
+/// The text of an answer as it is shown before it is saved.
+struct Draft<'a> {
+    engine: &'a Engine,
+    run: &'a Run,
+    stream: RedactStream,
+    shown: bool,
+}
+
+impl Draft<'_> {
+    fn take(&mut self, progress: Progress<'_>) {
+        match progress {
+            Progress::Delta(text) => {
+                let text = self.stream.push(text);
+                self.show(text);
+            }
+            Progress::Restarted => {
+                self.stream = self.engine.parts.redactor.stream();
+                self.shown = false;
+                self.engine.send(self.run, Event::DraftDropped);
+            }
+        }
+    }
+
+    fn show_rest(&mut self) {
+        let rest = std::mem::replace(&mut self.stream, self.engine.parts.redactor.stream()).finish();
+        self.show(rest);
+    }
+
+    fn show(&mut self, text: String) {
+        if !text.is_empty() {
+            self.shown = true;
+            self.engine.send(self.run, Event::Delta(text));
+        }
+    }
+
+    fn discard(&mut self) {
+        if std::mem::take(&mut self.shown) {
+            self.engine.send(self.run, Event::DraftDropped);
+        }
+    }
+}
+
+fn has_ended(status: RunStatus) -> bool {
+    matches!(status, RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled)
+}
+
+fn is_waiting(step: &Step) -> bool {
+    step.status == StepStatus::Waiting
+}
+
+/// Matched in order, because some servers repeat ids between answers.
+fn first_open_call<'a>(messages: impl Iterator<Item = &'a Message>) -> Option<&'a ToolCall> {
+    let mut open: Vec<&ToolCall> = Vec::new();
+    for message in messages {
+        open.extend(&message.tool_calls);
+        if let Some(at) = message.call_id.as_ref().and_then(|id| open.iter().position(|call| call.id == *id)) {
+            open.remove(at);
+        }
+    }
+    open.into_iter().next()
+}
+
+fn assistant(content: String, tool_calls: Vec<ToolCall>) -> NewMessage {
+    NewMessage { role: Role::Assistant, content, tool_calls, call_id: None, hidden: false, outside: false }
+}
+
+fn hidden(text: &str) -> NewMessage {
+    NewMessage {
+        role: Role::User,
+        content: text.to_owned(),
+        tool_calls: Vec::new(),
+        call_id: None,
+        hidden: true,
+        outside: false,
+    }
+}

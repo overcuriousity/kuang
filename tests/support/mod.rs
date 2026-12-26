@@ -1,5 +1,6 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+pub mod engine;
 pub mod llm;
 pub mod model_server;
 pub mod path;
