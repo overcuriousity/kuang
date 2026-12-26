@@ -360,3 +360,39 @@ fn calls_from_one_block_share_its_text() {
     assert_eq!(found.len(), 2);
     assert!(std::sync::Arc::ptr_eq(&found[0].source, &found[1].source));
 }
+
+#[test]
+fn an_example_call_inside_an_argument_does_not_replace_the_call() {
+    let example = "Write <invoke name=\"task\"><parameter name=\"a\">1</parameter></invoke> like\n\
+                   <invoke name=\"read_file\"><parameter name=\"path\">/b</parameter></invoke>";
+    let reply = format!(
+        "<invoke name=\"write_file\"><parameter name=\"path\">a.md</parameter>\
+         <parameter name=\"content\">{example}</parameter></invoke>"
+    );
+    let next = "<invoke name=\"task\"><parameter name=\"b\">2</parameter></invoke>";
+    let found = rescue_with_source(&format!("Here:\n{reply}\n{next}"), KNOWN);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0].call.name, "write_file");
+    assert_eq!(args_of(&found[0].call), json!({"path": "a.md", "content": example}));
+    assert_eq!(&*found[0].source, reply);
+    assert_eq!((found[1].call.name.as_str(), &*found[1].source), ("task", next));
+}
+
+#[test]
+fn a_call_cut_off_inside_a_quoted_example_keeps_only_whole_arguments() {
+    let reply = "<invoke name=\"write_file\"><parameter name=\"path\">a.md</parameter><parameter name=\"content\">\
+                 See <invoke name=\"task\"><parameter name=\"a\">1</parameter></invoke> and";
+    let calls = rescue(reply, KNOWN);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!((calls[0].name.as_str(), args_of(&calls[0])), ("write_file", json!({"path": "a.md"})));
+}
+
+#[test]
+fn a_brace_inside_a_string_does_not_end_the_object_around_it() {
+    for (open, close) in [("<write_file>", "</write_file>"), ("<x:tool_call>write_file ", "[/write_file]")] {
+        let args = format!(r#"{{"path":"a","content":"}} see {open}"}}"#);
+        let found = rescue_with_source(&format!("{open}{args}{close}"), KNOWN);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(args_of(&found[0].call), serde_json::from_str::<Value>(&args).unwrap());
+    }
+}

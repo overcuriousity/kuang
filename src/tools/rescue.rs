@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use regex::{Captures, Regex};
+use serde::de::IgnoredAny;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -27,7 +28,7 @@ patterns! {
     BRACKET_END = r"\[/(\w+)\]";
     BRACKET = r"(?is)\[TOOL_CALL\](.*?)\[/TOOL_CALL\]";
     INVOKE = r#"(?is)<\s*invoke\s+name\s*=\s*['"]([^'"]+)['"]\s*>(.*?)</\s*invoke\s*>"#;
-    INVOKE_MARK = r#"(?is)<\s*invoke\s+name\s*=\s*['"]([^'"]+)['"]\s*>|(<\s*parameter\s+name\s*=\s*['"][^'"]+['"]\s*>)|(</\s*parameter\s*>)"#;
+    INVOKE_MARK = r#"(?is)<\s*invoke\s+name\s*=\s*['"]([^'"]+)['"]\s*>|<\s*parameter\s+name\s*=\s*['"]([^'"]+)['"]\s*>|(</\s*parameter\s*>)|(</\s*invoke\s*>)"#;
     BRACKET_START = r"(?i)\[TOOL_CALL\]";
     TAG_START = r"(?i)<\s*(?:\w+:)?\s*(\w+)\s*>|\[(\w+)\]";
     TAG_END = r"(?:(\w+)\s*>|(\w+)\])$";
@@ -177,20 +178,29 @@ impl Found<'_> {
 
     fn invoke_blocks(&mut self, body: &str) -> bool {
         let mut held_a_call = false;
-        for m in INVOKE.captures_iter(body) {
-            let whole = group(&m, 0);
-            let params_end = m.get(2).map_or(0, |p| p.end() - m.get_match().start());
-            let (start, name, params_start) = last_invoke(whole).unwrap_or_default();
-            let name = name.trim();
-            if !self.knows(name) {
-                continue;
+        let mut from = 0;
+        while let Some(m) = INVOKE.captures_at(body, from) {
+            let found = m.get_match();
+            from = found.end();
+            let Some(opener) = last_invoke(found.as_str()) else { continue };
+            let start = found.start() + opener.start;
+            let params_start = found.start() + opener.end;
+            let args = if opener.quotes_others {
+                let (args, length) = nested_parameters(&body[params_start..]);
+                from = params_start + length;
+                args
+            } else {
+                let params_end = m.get(2).map_or(params_start, |p| p.end());
+                PARAMETER
+                    .captures_iter(body.get(params_start..params_end).unwrap_or_default())
+                    .map(|p| (group(&p, 1).trim().to_owned(), group(&p, 2).trim().into()))
+                    .collect()
+            };
+            let name = opener.name.trim();
+            if self.knows(name) {
+                held_a_call = true;
+                self.add_map(name, args, &body[start..from]);
             }
-            let args = PARAMETER
-                .captures_iter(whole.get(params_start..params_end).unwrap_or_default())
-                .map(|p| (group(&p, 1).trim().to_owned(), group(&p, 2).trim().into()))
-                .collect();
-            held_a_call = true;
-            self.add_map(name, args, &whole[start..]);
         }
         held_a_call
     }
@@ -319,20 +329,81 @@ impl Found<'_> {
     }
 }
 
-/// Where the call inside an `<invoke>` match really starts: its start, its name and where its parameters start.
-/// An opening tag counts unless it stands inside a parameter's value, which its closing tag then shows.
-fn last_invoke(whole: &str) -> Option<(usize, &str, usize)> {
-    let (mut last, mut undecided) = (None, None);
+struct Opener<'a> {
+    start: usize,
+    end: usize,
+    name: &'a str,
+    /// A value of this call holds an opening tag of another one.
+    quotes_others: bool,
+}
+
+/// The opening tag at which the call inside an `<invoke>` match really starts.
+/// A later one counts unless it stands inside a parameter's value. That is so when its closing tag shows it,
+/// or when a parameter of the call before it was already complete, which a mere mention never has.
+fn last_invoke(whole: &str) -> Option<Opener<'_>> {
+    let (mut last, mut undecided): (Option<Opener<'_>>, Option<Opener<'_>>) = (None, None);
+    let (mut in_value, mut had_value) = (false, false);
     for m in INVOKE_MARK.captures_iter(whole) {
         let mark = m.get_match();
-        match (m.get(1), m.get(2)) {
-            (Some(name), _) if last.is_none() => last = Some((mark.start(), name.as_str(), mark.end())),
-            (Some(name), _) => undecided = Some((mark.start(), name.as_str(), mark.end())),
-            (None, Some(_)) => last = undecided.take().or(last),
-            (None, None) => undecided = None,
+        if let Some(name) = m.get(1) {
+            let opener = Opener { start: mark.start(), end: mark.end(), name: name.as_str(), quotes_others: false };
+            match last {
+                None => last = Some(opener),
+                Some(outer) if in_value && had_value => return Some(Opener { quotes_others: true, ..outer }),
+                Some(_) => undecided = Some(opener),
+            }
+        } else if m.get(2).is_some() {
+            if let Some(opener) = undecided.take() {
+                last = Some(opener);
+                had_value = false;
+            }
+            in_value = true;
+        } else if m.get(3).is_some() {
+            undecided = None;
+            had_value |= in_value;
+            in_value = false;
         }
     }
     undecided.or(last)
+}
+
+/// The whole parameters of a call whose values hold other calls, and where the call ends.
+/// A call without an end takes all of the text, so that nothing it quotes is run.
+fn nested_parameters(text: &str) -> (Map<String, Value>, usize) {
+    #[derive(PartialEq)]
+    enum Open {
+        Invoke,
+        Parameter,
+    }
+    let mut args = Map::new();
+    let mut open = Vec::new();
+    let mut value = ("", 0);
+    for m in INVOKE_MARK.captures_iter(text) {
+        let mark = m.get_match();
+        if m.get(1).is_some() {
+            if open.is_empty() {
+                return (args, mark.start());
+            }
+            open.push(Open::Invoke);
+        } else if let Some(name) = m.get(2) {
+            if open.is_empty() {
+                value = (name.as_str(), mark.end());
+            }
+            open.push(Open::Parameter);
+        } else if m.get(3).is_some() {
+            // Opening tags after the parameter's own were only mentioned.
+            let Some(at) = open.iter().rposition(|o| *o == Open::Parameter) else { continue };
+            open.truncate(at);
+            if open.is_empty() {
+                args.insert(value.0.trim().to_owned(), text[value.1..mark.start()].trim().into());
+            }
+        } else if open.is_empty() {
+            return (args, mark.end());
+        } else {
+            open.pop_if(|o| *o == Open::Invoke);
+        }
+    }
+    (args, text.len())
 }
 
 /// The last opening tag before `body_end` with the name of the tag that closes the match: its span and name.
@@ -351,7 +422,10 @@ fn last_tag(whole: &str, body_end: usize) -> Option<(usize, usize, &str)> {
 /// Whether a body is one braced object, whose strings may mention tags without starting a call there.
 fn is_one_object(body: &str) -> bool {
     let body = body.trim();
-    body.starts_with('{') && braced(body).is_some_and(|inner| inner.len() + 2 == body.len())
+    // Counting braces is for objects that are not quite JSON; it is misled by a brace inside a string.
+    body.starts_with('{')
+        && (serde_json::from_str::<IgnoredAny>(body).is_ok()
+            || braced(body).is_some_and(|inner| inner.len() + 2 == body.len()))
 }
 
 /// The tag pattern for these tools, built once for each set of them.
