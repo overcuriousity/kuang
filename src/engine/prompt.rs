@@ -7,10 +7,12 @@ use time::OffsetDateTime;
 
 use crate::error::Error;
 use crate::store::Summary;
-use crate::tools::defs::ToolDef;
+use crate::tools::defs::{TOOL_NAMES, ToolDef};
 use crate::tools::path::marked;
 
 const HISTORY: &str = "{history}";
+const OUTSIDE_SECTION: &str = "outside content";
+const BASE: &str = include_str!("../../prompts/base.txt");
 const FALLBACK_LANGUAGE: &str = "en";
 const SEEDS: [(&str, &str); 7] = [
     ("de", include_str!("../../prompts/seed/de.txt")),
@@ -32,6 +34,7 @@ pub struct Prompts {
 /// A part of the base prompt that is left out unless the tools it speaks of are there.
 #[derive(Debug, Clone)]
 struct Section {
+    name: String,
     requires: Vec<String>,
     text: String,
 }
@@ -42,9 +45,20 @@ impl Prompts {
         let dir = data_dir.join("prompts");
 
         let path = dir.join("base.txt");
-        let base = sections(&read(&path, include_str!("../../prompts/base.txt"))?);
+        let mut base = sections(&read(&path, BASE)?);
         if base.is_empty() {
             return Err(unusable(&path, "has no text in it; add some or remove the file"));
+        }
+        let known =
+            |word: &&String| ["always", "tools"].contains(&word.as_str()) || TOOL_NAMES.contains(&word.as_str());
+        if let Some(word) = base.iter().flat_map(|s| &s.requires).find(|word| !known(word)) {
+            let what = format!("requires {word}, which is not known; use always, tools or a tool name");
+            return Err(unusable(&path, &what));
+        }
+        // It guards against what tools bring in, so a file of the user's own cannot drop it.
+        let guards = |s: &Section| s.name == OUTSIDE_SECTION && s.requires.iter().all(|word| word == "always");
+        if !base.iter().any(guards) {
+            base.extend(sections(BASE).into_iter().filter(guards));
         }
 
         let path = dir.join("compaction.txt");
@@ -109,13 +123,13 @@ fn unusable(path: &Path, what: &str) -> Error {
 
 /// A line `<!-- section: name requires: a,b -->` starts a section; text before the first one is always used.
 fn sections(text: &str) -> Vec<Section> {
-    let mut sections = vec![Section { requires: Vec::new(), text: String::new() }];
+    let mut sections = vec![Section { name: String::new(), requires: Vec::new(), text: String::new() }];
     for line in text.lines() {
         let marker = line.trim().strip_prefix("<!-- section:").and_then(|rest| rest.strip_suffix("-->"));
         if let Some(marker) = marker {
-            let requires = marker.split_once("requires:").map_or("", |(_, requires)| requires);
+            let (name, requires) = marker.split_once("requires:").unwrap_or((marker, ""));
             let requires = requires.split(',').map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned).collect();
-            sections.push(Section { requires, text: String::new() });
+            sections.push(Section { name: name.trim().to_owned(), requires, text: String::new() });
         } else if let Some(section) = sections.last_mut() {
             section.text.push_str(line);
             section.text.push('\n');

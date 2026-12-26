@@ -8,6 +8,9 @@ pub mod rescue;
 mod shell;
 mod web;
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -118,6 +121,21 @@ pub fn shorten(text: &str, max_chars: usize) -> String {
     }
     let at = |chars: usize| text.char_indices().nth(chars).map_or(text.len(), |(index, _)| index);
     let tail = max_chars / 3;
-    let left_out = count - max_chars;
-    format!("{}\n[… {left_out} characters left out …]\n{}", &text[..at(max_chars - tail)], &text[at(count - tail)..])
+    let (mut start, mut end) = (at(max_chars - tail), at(count - tail));
+    // A notice from an earlier cut goes whole or not at all, and what it counted is still left out.
+    let (mut counted, mut notices) = (0_usize, 0);
+    for found in NOTICE.captures_iter(text) {
+        let Some((notice, number)) = found.get(0).zip(found.get(1)) else { continue };
+        if notice.start() < end && notice.end() > start {
+            (start, end) = (start.min(notice.start()), end.max(notice.end()));
+            counted = counted.saturating_add(number.as_str().parse().unwrap_or(0));
+            notices += notice.as_str().chars().count();
+        }
+    }
+    let left_out = (text[start..end].chars().count() - notices).saturating_add(counted);
+    format!("{}\n[… {left_out} characters left out …]\n{}", &text[..start], &text[end..])
 }
+
+#[expect(clippy::expect_used, reason = "the pattern is a constant that the tests of `shorten` use")]
+static NOTICE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\n\[… ([0-9]+) characters left out …\]\n").expect("a valid pattern"));

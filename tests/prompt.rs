@@ -98,7 +98,7 @@ fn a_prompt_file_on_disk_replaces_the_built_in_one() {
     std::fs::write(data.path().join("prompts/seed/de.txt"), "Hallo.\n").unwrap();
     let prompts = prompts(data.path());
     let system = prompts.system(&defs(), now(), "UTC", None);
-    assert!(system.starts_with("My own base.\n\nCurrent date and time: "), "{system}");
+    assert!(system.starts_with("My own base.\n\n# Outside content\n\n"), "{system}");
     assert_eq!(prompts.compaction("USER: {history}"), "Shorter: USER: {history}");
     assert_eq!(prompts.seed("de"), "Hallo.");
     assert_eq!(prompts.seed("fr"), built_in().seed("fr"));

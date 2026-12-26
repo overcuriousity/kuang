@@ -33,15 +33,17 @@ pub fn fit(mut messages: Vec<Message>, budget: u32) -> Vec<Message> {
     }
 
     let newest = messages.iter().rposition(|m| m.role == Role::User);
+    // Every round starts from these, so that a notice counts all that is gone and no cut is made of a cut.
+    let original = messages.clone();
     let mut cap = u32::try_from(budget / 2).unwrap_or(u32::MAX).max(SMALLEST);
     loop {
-        for (index, message) in messages.iter_mut().enumerate() {
+        for (index, (message, original)) in messages.iter_mut().zip(&original).enumerate() {
             if total <= budget {
                 return messages;
             }
             if Some(index) != newest {
                 let before = size(message);
-                shorten_message(message, cap);
+                *message = shortened_message(original, cap);
                 total = total - before + size(message);
             }
         }
@@ -55,7 +57,7 @@ pub fn fit(mut messages: Vec<Message>, budget: u32) -> Vec<Message> {
         && let Some(message) = newest.and_then(|index| messages.get_mut(index))
     {
         let room = budget.saturating_sub(total - size(message));
-        shorten_message(message, u32::try_from(room).unwrap_or(u32::MAX).max(SMALLEST));
+        *message = shortened_message(message, u32::try_from(room).unwrap_or(u32::MAX).max(SMALLEST));
     }
     messages
 }
@@ -64,9 +66,10 @@ fn size(message: &Message) -> u64 {
     u64::from(estimate_message(message))
 }
 
-fn shorten_message(message: &mut Message, cap: u32) {
-    if estimate_message(message) <= cap {
-        return;
+fn shortened_message(original: &Message, cap: u32) -> Message {
+    let mut message = original.clone();
+    if estimate_message(&message) <= cap {
+        return message;
     }
     let parts = u32::try_from(message.tool_calls.len()).unwrap_or(u32::MAX);
     let parts = parts.saturating_add(u32::from(!message.content.is_empty())).max(1);
@@ -79,6 +82,7 @@ fn shorten_message(message: &mut Message, cap: u32) {
             call.arguments = arguments;
         }
     }
+    message
 }
 
 /// The marks around outside content are kept whole, or it could no longer be told apart.
