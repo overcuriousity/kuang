@@ -72,7 +72,11 @@ pub struct Stream {
 
 impl Stream {
     pub async fn open(a: &App, token: &str, thread: i64) -> Self {
-        let res = get(a, &format!("/api/v1/threads/{thread}/events"), token).await;
+        Self::read(get(a, &format!("/api/v1/threads/{thread}/events"), token).await)
+    }
+
+    /// Of an answer that opened a stream.
+    pub fn read(res: Response<Body>) -> Self {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()[header::CONTENT_TYPE], "text/event-stream");
         Self { body: res.into_body().into_data_stream(), buffer: String::new() }

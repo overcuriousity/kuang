@@ -289,3 +289,24 @@ async fn nothing_is_summarised_where_a_summary_would_have_no_room() {
     f.server.reply(Reply::Text("- Cat: Tom".into()));
     assert!(matches!(f.engine.compact(f.thread).await.unwrap(), Compacted::Done { .. }));
 }
+
+#[tokio::test]
+async fn nothing_is_asked_of_a_model_that_may_not_write_enough_for_a_summary() {
+    let other = ModelServer::start().await;
+    let mut f = engine(3000).await;
+    f.restart(|s| {
+        let terse = BackendConfig { name: "terse".into(), base_url: Some(other.url()), ..s.backends[0].clone() };
+        s.backends.push(BackendConfig { max_tokens: 63, ..terse });
+        s.roles.compaction = vec!["terse".into()];
+    });
+    turn(&f, &long("My cat is called Tom.", 400), "Noted.").await;
+    turn(&f, &long("And my dog Rex.", 400), "Noted too.").await;
+
+    let refused = f.engine.compact(f.thread).await.unwrap();
+
+    assert!(matches!(refused, Compacted::Failed(sentence) if sentence.starts_with("The model has too little room")));
+    assert!(other.requests().is_empty());
+    f.restart(|s| s.backends[1].max_tokens = 64);
+    other.reply(Reply::Text("- Cat: Tom".into()));
+    assert!(matches!(f.engine.compact(f.thread).await.unwrap(), Compacted::Done { .. }));
+}

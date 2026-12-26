@@ -19,6 +19,8 @@ UMask=0077
 # The commands the agent runs count towards these.
 TasksMax=512
 MemoryMax=80%
+# Every open page and event stream holds one.
+LimitNOFILE=65536
 # A command that runs out of memory must not take the server with it.
 OOMPolicy=continue
 ProtectSystem=strict

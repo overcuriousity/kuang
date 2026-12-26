@@ -138,7 +138,8 @@ impl Engine {
         let fixed =
             self.context_used(&Conversation { user: conversation.user.clone(), summary: None, messages: Vec::new() });
         let longest = model.context_size.saturating_sub(model.max_tokens).saturating_sub(fixed) / 3;
-        Some(longest).filter(|longest| *longest >= SHORTEST)
+        let asked = self.parts.compaction.primary().max_tokens.min(longest);
+        (asked >= SHORTEST).then_some(longest)
     }
 
     async fn summarise(&self, conversation: &Conversation, count: usize, longest: u32) -> Summarised {

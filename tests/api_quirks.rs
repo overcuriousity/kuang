@@ -310,6 +310,7 @@ async fn one_address_has_a_limit_of_its_own_also_behind_a_trusted_proxy() {
     };
     assert!(answered >= 30, "{answered}");
     let sentence = "Too many requests; wait a minute and try again.".to_owned();
+    assert_eq!(refused.headers()[header::RETRY_AFTER], "1");
     assert_eq!(refusal(refused).await, (StatusCode::TOO_MANY_REQUESTS, sentence));
     assert_eq!(from("192.0.2.2").await.status(), StatusCode::UNAUTHORIZED);
 }

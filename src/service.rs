@@ -127,7 +127,7 @@ impl Service {
         Ok(self.parts.engine.subscribe())
     }
 
-    /// Ends when the server stops, after the last event.
+    /// Resolves when the server stops. A stream that ends then may lack the last events of a run.
     pub fn closed(&self) -> WaitForCancellationFutureOwned {
         self.closing.clone().cancelled_owned()
     }

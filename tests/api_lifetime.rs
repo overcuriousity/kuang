@@ -1,4 +1,4 @@
-//! What outlasts a request: a compaction and an answer in parts.
+//! What outlasts a request: a compaction, an answer in parts and an open event stream.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -6,13 +6,15 @@ mod support;
 
 use std::time::Duration;
 
+use axum::Extension;
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode, header};
+use kuang::api::Recheck;
 use serde_json::{Value, json};
 use support::api::*;
 use support::llm::until;
 use support::model_server::{ModelServer, Reply};
-use support::{App, app_with};
+use support::{App, app_with, signed_in};
 use tower::ServiceExt;
 
 async fn send(a: &App, token: &str, thread: i64, text: &str) -> Response<Body> {
@@ -124,4 +126,106 @@ async fn an_answer_that_was_cut_off_and_continued_is_returned_whole() {
     server.reply(Reply::Status(500, "{}".into()));
     let detail = answered(&a, &token, thread, "more").await;
     assert_eq!((&detail["status"], &detail["reply"]["text"]), (&json!("failed"), &json!("Only a start")));
+}
+
+/// An app that looks at the credentials of its streams far more often than a server does.
+fn rechecking(mut a: App) -> App {
+    a.router = a.router.layer(Extension(Recheck(Duration::from_millis(50))));
+    a
+}
+
+/// Nothing is lost while the credentials hold, which is over several checks.
+async fn holds(stream: &mut Stream) {
+    let silent = tokio::time::timeout(Duration::from_millis(400), stream.next()).await;
+    assert!(silent.is_err(), "{silent:?}");
+}
+
+#[tokio::test]
+async fn a_stream_ends_when_its_token_is_revoked() {
+    let (a, _server, token) = api_app().await;
+    let a = rechecking(a);
+    let thread = thread(&a, &token, "garden").await;
+    let mut stream = Stream::open(&a, &token, thread).await;
+    holds(&mut stream).await;
+
+    let id = token.strip_prefix("kuang_").unwrap().split_once('.').unwrap().0;
+    let user = oc_kit::identity::users::by_username(&a.st.pool, "mario").await.unwrap().unwrap();
+    oc_kit::identity::tokens::revoke(&a.st.pool, user.id, id, time::OffsetDateTime::now_utc()).await.unwrap();
+
+    assert_eq!(stream.next().await, None);
+}
+
+#[tokio::test]
+async fn a_stream_ends_when_its_session_is_signed_out() {
+    let a = rechecking(signed_in().await);
+    let token = token(&a, "mario").await;
+    let thread = thread(&a, &token, "garden").await;
+    let mut stream = Stream::read(a.get(&format!("/api/v1/threads/{thread}/events")).await);
+    holds(&mut stream).await;
+
+    assert!(a.post("/auth/sign-out", "").await.status().is_redirection());
+
+    assert_eq!(stream.next().await, None);
+}
+
+#[tokio::test]
+async fn a_stream_ends_when_its_account_is_disabled() {
+    let (a, _server, token) = api_app().await;
+    let a = rechecking(a);
+    let thread = thread(&a, &token, "garden").await;
+    let mut stream = Stream::open(&a, &token, thread).await;
+
+    let user = oc_kit::identity::users::by_username(&a.st.pool, "mario").await.unwrap().unwrap();
+    oc_kit::identity::users::disable(&a.st.pool, user.id, time::OffsetDateTime::now_utc()).await.unwrap();
+
+    assert_eq!(stream.next().await, None);
+}
+
+#[tokio::test]
+async fn a_user_has_at_most_16_streams_open() {
+    let (a, _server, mario) = api_app().await;
+    let eve = token(&a, "eve").await;
+    let (garden, hers) = (thread(&a, &mario, "garden").await, thread(&a, &eve, "garden").await);
+    let uri = format!("/api/v1/threads/{garden}/events");
+    let mut open = Vec::new();
+    for _ in 0..16 {
+        open.push(Stream::open(&a, &mario, garden).await);
+    }
+
+    let refused = refusal(get(&a, &uri, &mario).await).await;
+
+    let sentence = "You have 16 event streams open; close one, then try again.".to_owned();
+    assert_eq!(refused, (StatusCode::TOO_MANY_REQUESTS, sentence));
+    Stream::open(&a, &eve, hers).await;
+    open.pop();
+    Stream::open(&a, &mario, garden).await;
+}
+
+#[tokio::test]
+async fn the_openapi_document_says_how_to_sign_in_and_what_can_go_wrong() {
+    let (a, _server, token) = api_app().await;
+    let spec = json(get(&a, "/api/v1/openapi.json", &token).await).await;
+
+    let schemes = &spec["components"]["securitySchemes"];
+    assert_eq!((&schemes["bearer"]["type"], &schemes["bearer"]["scheme"]), (&json!("http"), &json!("bearer")));
+    assert_eq!((&schemes["session"]["type"], &schemes["session"]["in"]), (&json!("apiKey"), &json!("cookie")));
+    assert_eq!(spec["security"], json!([{"bearer": []}, {"session": []}]));
+    let declared = |path: &str, method: &str| -> Vec<String> {
+        spec["paths"][path][method]["responses"].as_object().unwrap().keys().cloned().collect()
+    };
+    assert_eq!(declared("/api/v1/me", "get"), ["200", "401", "429"]);
+    assert_eq!(declared("/api/v1/runs/{id}", "get"), ["200", "400", "401", "404", "429"]);
+    assert_eq!(
+        declared("/api/v1/threads/{id}/messages", "post"),
+        ["200", "202", "400", "401", "403", "404", "409", "413", "415", "422", "429"]
+    );
+    assert_eq!(declared("/api/v1/runs/{id}/cancel", "post"), ["204", "400", "401", "403", "404", "429"]);
+    let about = spec["info"]["description"].as_str().unwrap();
+    for part in ["30 at once", "cookie", "Origin"] {
+        assert!(about.contains(part), "{part}: {about}");
+    }
+    let events = spec["paths"]["/api/v1/threads/{id}/events"]["get"]["description"].as_str().unwrap();
+    for part in ["resync", "every connect", "`ended`", "16"] {
+        assert!(events.contains(part), "{part}: {events}");
+    }
 }

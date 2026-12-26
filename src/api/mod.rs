@@ -1,7 +1,11 @@
 //! The JSON API under /api/v1, for the terminal client and for scripts. Every handler is registered through
 //! utoipa-axum, so the description cannot drift from the routes.
 
-use std::sync::Arc;
+mod types;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
@@ -12,34 +16,53 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, Router};
 use futures_util::StreamExt;
 use oc_kit::OcError;
+use oc_kit::auth::AuthState;
 use oc_kit::identity::extract::resolve_user;
 use oc_kit::identity::users::User;
 use oc_kit::security::rate_limit;
 use oc_kit::sse::{SseEvent, sse_response};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use time::OffsetDateTime;
-use utoipa::{IntoParams, OpenApi, ToSchema};
+use tower_sessions::Session;
+use utoipa::OpenApi;
+use utoipa::openapi::path::Operation;
+use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::openapi::{ContentBuilder, Ref, ResponseBuilder};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::error::Error;
-use crate::service::{self, RunDetail, Sent};
+use crate::service::Sent;
 use crate::state::AppState;
-use crate::store::{Message, Origin, Role, RunStatus, Step, StepKind, StepStatus, Thread, ToolCall, Verdict};
-use crate::tools::path::{Envelope, Event};
+use crate::tools::path::Envelope;
+use types::{
+    After, CommandReply, Decision, ErrorBody, EventData, EventKind, Latest, Me, MessageView, OpenThread, Queued,
+    RunView, SendMessage, StatusQuery, StatusView, ThreadView,
+};
 
 /// Requests a minute from one address, and how many of them may come at once.
 const PER_MINUTE: u32 = 120;
 const BURST: u32 = 30;
+/// Each one holds a connection, of which the server has only so many.
+const STREAMS: usize = 16;
+const RECHECK: Duration = Duration::from_secs(60);
+
+/// How often an open event stream looks again at the credentials it was opened with. A request extension, so that a
+/// test need not wait a minute.
+#[derive(Debug, Clone, Copy)]
+pub struct Recheck(pub Duration);
 
 #[derive(OpenApi)]
-#[openapi(info(
-    title = "Kuang API",
-    description = "Authenticate with `Authorization: Bearer <token>` or a session. Every refusal is \
-`{\"error\": \"<sentence>\"}`."
-))]
+#[openapi(
+    info(
+        title = "Kuang API",
+        description = "Authenticate with `Authorization: Bearer <token>` or with the session cookie, which is named \
+`kuang-session` on a server without https. Every refusal is `{\"error\": \"<sentence>\"}`.\n\nOne address may \
+send 120 requests a minute, 30 at once; a 429 says in `Retry-After` how many seconds to wait.\n\nA write that \
+carries a cookie has to carry this server's `Origin` too. That also holds beside a bearer token, so a client that uses \
+a token should send no cookie, or the write is refused with 403."
+    ),
+    security(("bearer" = []), ("session" = []))
+)]
 struct Doc;
 
 pub fn router() -> Router<AppState> {
@@ -56,9 +79,53 @@ pub fn router() -> Router<AppState> {
         .routes(routes!(openapi))
         .fallback(unknown)
         .layer(rate_limit(PER_MINUTE, BURST));
-    let (router, spec) = OpenApiRouter::with_openapi(Doc::openapi()).nest("/api/v1", api).split_for_parts();
-    let spec: Arc<str> = serde_json::to_string(&spec).unwrap_or_default().into();
-    router.layer(Extension(spec))
+    let (router, mut spec) = OpenApiRouter::with_openapi(Doc::openapi()).nest("/api/v1", api).split_for_parts();
+    complete(&mut spec);
+    let spec = serde_json::to_string(&spec)
+        .inspect_err(|error| tracing::error!(%error, "the OpenAPI document cannot be written"))
+        .ok();
+    router.layer(Extension(Spec(spec.map(Arc::from)))).layer(Extension(OpenStreams::default()))
+}
+
+/// The OpenAPI document, if it could be written.
+#[derive(Clone)]
+struct Spec(Option<Arc<str>>);
+
+/// Adds what holds for many routes alike: how to sign in, and the refusals of the layers around the handlers.
+fn complete(spec: &mut utoipa::openapi::OpenApi) {
+    let components = spec.components.get_or_insert_default();
+    let bearer = HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build();
+    components.add_security_scheme("bearer", SecurityScheme::Http(bearer));
+    let cookie = ApiKey::Cookie(ApiKeyValue::new("__Host-kuang-session"));
+    components.add_security_scheme("session", SecurityScheme::ApiKey(cookie));
+    for item in spec.paths.paths.values_mut() {
+        if let Some(read) = &mut item.get {
+            declare(read, false);
+        }
+        if let Some(write) = &mut item.post {
+            declare(write, true);
+        }
+    }
+}
+
+fn declare(operation: &mut Operation, write: bool) {
+    let body = operation.request_body.is_some();
+    let readable = body || operation.parameters.is_some();
+    let refusals = [
+        (readable, "400", "The request could not be read."),
+        (true, "401", "Not signed in."),
+        (write, "403", "Not allowed, or a write with a cookie from elsewhere."),
+        (body, "413", "The body is too large."),
+        (body, "415", "The body is not sent as JSON."),
+        (body, "422", "The body does not fit."),
+        (true, "429", "Too many requests or open streams."),
+    ];
+    for (_, status, description) in refusals.into_iter().filter(|(applies, ..)| *applies) {
+        operation.responses.responses.entry(status.to_owned()).or_insert_with(|| {
+            let error = ContentBuilder::new().schema(Some(Ref::from_schema_name("ErrorBody"))).build();
+            ResponseBuilder::new().description(description).content("application/json", error).build().into()
+        });
+    }
 }
 
 /// Gives every refusal under /api the one form, also those that come from the layers around the handlers.
@@ -76,6 +143,10 @@ pub async fn json_errors(req: Request, next: Next) -> Response {
     }
     let (_, body) = Json(ErrorBody { error: sentence(status).to_owned() }).into_response().into_parts();
     parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        // One request is free again after half a second.
+        parts.headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
     Response::from_parts(parts, body)
 }
 
@@ -93,11 +164,6 @@ fn sentence(status: StatusCode) -> &'static str {
         StatusCode::TOO_MANY_REQUESTS => "Too many requests; wait a minute and try again.",
         _ => "Something went wrong. Try again later.",
     }
-}
-
-#[derive(Serialize, ToSchema)]
-struct ErrorBody {
-    error: String,
 }
 
 struct ApiError(OcError);
@@ -176,13 +242,6 @@ async fn unknown() -> ApiError {
 
 type Answer<T> = Result<Json<T>, ApiError>;
 
-#[derive(Serialize, ToSchema)]
-struct Me {
-    username: String,
-    /// Only the owner's threads can use commands and files, and only the owner decides about calls.
-    owner: bool,
-}
-
 /// Who is signed in.
 #[utoipa::path(get, path = "/me", responses((status = 200, body = Me), (status = 401, body = ErrorBody)))]
 async fn me(ApiUser(user): ApiUser, State(st): State<AppState>) -> Json<Me> {
@@ -190,35 +249,10 @@ async fn me(ApiUser(user): ApiUser, State(st): State<AppState>) -> Json<Me> {
     Json(Me { username: user.username, owner })
 }
 
-#[derive(Serialize, ToSchema)]
-struct ThreadView {
-    id: i64,
-    name: String,
-    origin: Origin,
-    #[serde(with = "time::serde::rfc3339")]
-    created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
-    updated_at: OffsetDateTime,
-}
-
-impl From<Thread> for ThreadView {
-    fn from(t: Thread) -> Self {
-        Self { id: t.id, name: t.name, origin: t.origin, created_at: t.created_at, updated_at: t.updated_at }
-    }
-}
-
 /// Your threads, the one used last first.
 #[utoipa::path(get, path = "/threads", responses((status = 200, body = Vec<ThreadView>)))]
 async fn threads(ApiUser(user): ApiUser, State(st): State<AppState>) -> Answer<Vec<ThreadView>> {
     Ok(Json(st.service.threads(&user).await?.into_iter().map(ThreadView::from).collect()))
-}
-
-#[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-struct OpenThread {
-    /// Without one, the thread is new and gets a name.
-    name: Option<String>,
-    origin: Origin,
 }
 
 /// Open the thread of a name, or create it.
@@ -232,12 +266,6 @@ async fn open_thread(
     Ok(Json(st.service.open_thread(&user, body.name.as_deref(), body.origin).await?.into()))
 }
 
-#[derive(Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-struct Latest {
-    origin: Origin,
-}
-
 /// The thread of this origin that was used last.
 #[utoipa::path(get, path = "/threads/latest", params(Latest),
     responses((status = 200, body = ThreadView), (status = 404, body = ErrorBody)))]
@@ -247,42 +275,6 @@ async fn latest_thread(
     Query(query): Query<Latest>,
 ) -> Answer<ThreadView> {
     Ok(Json(st.service.latest_thread(&user, query.origin).await?.into()))
-}
-
-#[derive(Serialize, ToSchema)]
-struct MessageView {
-    id: i64,
-    run: i64,
-    role: Role,
-    content: String,
-    /// What an assistant message asked for.
-    tool_calls: Vec<ToolCall>,
-    /// Of the call that a tool message answers.
-    call_id: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
-    created_at: OffsetDateTime,
-}
-
-impl From<Message> for MessageView {
-    fn from(m: Message) -> Self {
-        Self {
-            id: m.id,
-            run: m.run_id,
-            role: m.role,
-            content: m.content,
-            tool_calls: m.tool_calls,
-            call_id: m.call_id,
-            created_at: m.created_at,
-        }
-    }
-}
-
-#[derive(Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-struct After {
-    /// The id of the last message you have.
-    #[serde(default)]
-    after: i64,
 }
 
 /// The messages of a thread in the order they were saved, at most 200 at once. A full page may have more behind it.
@@ -296,24 +288,6 @@ async fn messages(
 ) -> Answer<Vec<MessageView>> {
     let messages = st.service.messages(&user, id, query.after).await?;
     Ok(Json(messages.into_iter().map(MessageView::from).collect()))
-}
-
-#[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-struct SendMessage {
-    text: String,
-    /// Text from elsewhere, which the model is told apart from yours.
-    attachment: Option<String>,
-}
-
-#[derive(Serialize, ToSchema)]
-struct Queued {
-    run: i64,
-}
-
-#[derive(Serialize, ToSchema)]
-struct CommandReply {
-    reply: String,
 }
 
 /// Send a message or a command such as /status.
@@ -332,79 +306,6 @@ async fn send(
     })
 }
 
-/// The data of one event. The event's name is the same as `type`.
-#[derive(Serialize, ToSchema)]
-struct EventData {
-    thread: i64,
-    run: i64,
-    #[serde(flatten)]
-    event: EventKind,
-}
-
-#[derive(Serialize, ToSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum EventKind {
-    Started,
-    /// More text of the answer that is being written.
-    Delta {
-        text: String,
-    },
-    /// The text since the last reply does not count.
-    DraftDropped,
-    ToolStarted {
-        step: i64,
-        line: String,
-    },
-    ToolEnded {
-        step: i64,
-        ok: bool,
-    },
-    /// The run waits until you decide about this step.
-    ApprovalNeeded {
-        step: i64,
-        line: String,
-    },
-    /// A saved message of the model, which takes the place of the text before it.
-    Reply {
-        message: i64,
-        markdown: String,
-    },
-    Ended {
-        status: RunStatus,
-        error: Option<String>,
-    },
-}
-
-impl EventKind {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Started => "started",
-            Self::Delta { .. } => "delta",
-            Self::DraftDropped => "draft_dropped",
-            Self::ToolStarted { .. } => "tool_started",
-            Self::ToolEnded { .. } => "tool_ended",
-            Self::ApprovalNeeded { .. } => "approval_needed",
-            Self::Reply { .. } => "reply",
-            Self::Ended { .. } => "ended",
-        }
-    }
-}
-
-impl From<Event> for EventKind {
-    fn from(event: Event) -> Self {
-        match event {
-            Event::Started => Self::Started,
-            Event::Delta(text) => Self::Delta { text },
-            Event::DraftDropped => Self::DraftDropped,
-            Event::ToolStarted { step, line } => Self::ToolStarted { step, line },
-            Event::ToolEnded { step, ok } => Self::ToolEnded { step, ok },
-            Event::ApprovalNeeded { step, line } => Self::ApprovalNeeded { step, line },
-            Event::Reply { message, markdown } => Self::Reply { message, markdown },
-            Event::Ended { status, error } => Self::Ended { status, error },
-        }
-    }
-}
-
 fn sse_event(envelope: &Envelope) -> Option<SseEvent> {
     let event = EventKind::from(envelope.event.clone());
     let name = event.name();
@@ -412,99 +313,99 @@ fn sse_event(envelope: &Envelope) -> Option<SseEvent> {
     data.ok().map(|data| SseEvent { name, data })
 }
 
-/// What happens in a thread from now on, as server-sent events. An event named `resync`, whose data says nothing, tells
-/// a reader that fell behind that some were lost.
+/// The open event streams of each user.
+#[derive(Clone, Default)]
+struct OpenStreams(Arc<Mutex<HashMap<i64, usize>>>);
+
+impl OpenStreams {
+    /// Nothing when the user has as many as are allowed.
+    fn claim(&self, user: i64) -> Option<Place> {
+        let mut open = self.count();
+        let count = open.entry(user).or_default();
+        if *count >= STREAMS {
+            return None;
+        }
+        *count += 1;
+        Some(Place { streams: self.clone(), user })
+    }
+
+    fn count(&self) -> MutexGuard<'_, HashMap<i64, usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One of a user's streams, given back when it is dropped.
+struct Place {
+    streams: OpenStreams,
+    user: i64,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Some(count) = self.streams.count().get_mut(&self.user) {
+            *count -= 1;
+        }
+    }
+}
+
+/// Returns once the request's token or session no longer signs the user in.
+async fn lapsed(mut parts: Parts, auth: AuthState, user: i64, every: Duration) {
+    let bearer = parts.headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok());
+    let session = !bearer.is_some_and(|value| value.starts_with("Bearer "));
+    loop {
+        tokio::time::sleep(every).await;
+        // A session keeps what it has read, so it would not notice that it was signed out elsewhere.
+        if let Some(session) = parts.extensions.get::<Session>().filter(|_| session)
+            && (session.load().await.is_err() || session.is_empty().await)
+        {
+            return;
+        }
+        match resolve_user(&mut parts, &auth).await {
+            Ok(Some(found)) if found.id == user => {}
+            _ => return,
+        }
+    }
+}
+
+/// What happens in a thread from now on, as server-sent events.
+///
+/// Events are not kept. Fetch the messages of the thread and the run again after every connect and after every event
+/// named `resync`, whose data says nothing: it tells a reader that fell behind that some events were lost.
+///
+/// The stream ends when the server stops, which can be before the `ended` event of a run, and when the token or session
+/// that opened it no longer holds, which is looked at every minute. A user may have 16 streams open.
 #[utoipa::path(get, path = "/threads/{id}/events", params(("id" = i64, Path)),
     responses((status = 200, body = EventData, content_type = "text/event-stream"), (status = 404, body = ErrorBody)))]
-async fn events(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Result<Response, ApiError> {
+async fn events(
+    ApiUser(user): ApiUser,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Extension(streams): Extension<OpenStreams>,
+    recheck: Option<Extension<Recheck>>,
+    parts: Parts,
+) -> Result<Response, ApiError> {
     let receiver = st.service.events(&user, id).await?;
-    let response = sse_response(receiver, move |envelope| sse_event(envelope).filter(|_| envelope.thread == id));
-    let closed = st.service.closed();
-    Ok(response.map(|body| Body::from_stream(body.into_data_stream().take_until(closed))))
-}
-
-#[derive(Serialize, ToSchema)]
-struct RunView {
-    id: i64,
-    thread: i64,
-    status: RunStatus,
-    verdict: Verdict,
-    /// Why the run failed.
-    error: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
-    created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339::option")]
-    ended_at: Option<OffsetDateTime>,
-    steps: Vec<StepView>,
-    reply: Option<ReplyView>,
-}
-
-#[derive(Serialize, ToSchema)]
-struct ReplyView {
-    message: i64,
-    text: String,
-}
-
-#[derive(Serialize, ToSchema)]
-struct StepView {
-    id: i64,
-    seq: i64,
-    kind: StepKind,
-    status: StepStatus,
-    /// The tool, or what else the step is.
-    name: String,
-    call_id: Option<String>,
-    /// In full, so that you see what you approve.
-    input: Value,
-    output: Option<String>,
-    backend: Option<String>,
-    tokens_in: u32,
-    tokens_out: u32,
-    #[serde(with = "time::serde::rfc3339")]
-    started_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339::option")]
-    ended_at: Option<OffsetDateTime>,
-    /// From start to end, with the time a call waited for its approval.
-    duration_ms: Option<i64>,
-}
-
-impl From<Step> for StepView {
-    fn from(s: Step) -> Self {
-        let duration = s.ended_at.map(|ended| (ended - s.started_at).whole_milliseconds());
-        Self {
-            id: s.id,
-            seq: s.seq,
-            kind: s.kind,
-            status: s.status,
-            name: s.name,
-            call_id: s.call_id,
-            input: s.input,
-            output: s.output,
-            backend: s.backend,
-            tokens_in: s.usage.input,
-            tokens_out: s.usage.output,
-            started_at: s.started_at,
-            ended_at: s.ended_at,
-            // The clock may have been set back in between.
-            duration_ms: duration.map(|ms| i64::try_from(ms.max(0)).unwrap_or(i64::MAX)),
+    let Some(place) = streams.claim(user.id) else {
+        let sentence = format!("You have {STREAMS} event streams open; close one, then try again.");
+        return Ok(refusal(StatusCode::TOO_MANY_REQUESTS, sentence));
+    };
+    let response =
+        sse_response(receiver, move |envelope| (envelope.thread == id).then(|| sse_event(envelope)).flatten());
+    let every = recheck.map_or(RECHECK, |Extension(Recheck(every))| every);
+    let (closed, lapsed) = (st.service.closed(), lapsed(parts, st.auth.clone(), user.id, every));
+    let over = async move {
+        tokio::select! {
+            () = closed => {}
+            () = lapsed => {}
         }
-    }
-}
-
-impl From<RunDetail> for RunView {
-    fn from(RunDetail { run, steps, reply }: RunDetail) -> Self {
-        Self {
-            id: run.id,
-            thread: run.thread_id,
-            status: run.status,
-            verdict: run.verdict,
-            error: run.error,
-            created_at: run.created_at,
-            ended_at: run.ended_at,
-            steps: steps.into_iter().map(StepView::from).collect(),
-            reply: reply.map(|answer| ReplyView { message: answer.message, text: answer.text }),
-        }
-    }
+    };
+    Ok(response.map(|body| {
+        let events = body.into_data_stream().take_until(over);
+        Body::from_stream(events.map(move |chunk| {
+            let _held = &place;
+            chunk
+        }))
+    }))
 }
 
 /// A run with its steps and its answer.
@@ -526,12 +427,6 @@ async fn cancel(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-struct Decision {
-    allow: bool,
-}
-
 /// Allow or decline a call that waits.
 #[utoipa::path(post, path = "/steps/{id}/decision", params(("id" = i64, Path)), request_body = Decision,
     responses((status = 204), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
@@ -544,51 +439,6 @@ async fn decide(
 ) -> Result<StatusCode, ApiError> {
     st.service.decide(&user, id, decision.allow).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-struct StatusQuery {
-    /// Without one, `context_used` is zero.
-    thread: Option<i64>,
-}
-
-#[derive(Serialize, ToSchema)]
-struct StatusView {
-    version: String,
-    backends: Vec<BackendView>,
-    shell: ShellView,
-    context_used: u32,
-    context_size: u32,
-    open_runs: u32,
-}
-
-#[derive(Serialize, ToSchema)]
-struct BackendView {
-    name: String,
-    model: String,
-    reachable: bool,
-}
-
-#[derive(Serialize, ToSchema)]
-struct ShellView {
-    available: bool,
-    /// Why commands are off.
-    reason: Option<String>,
-}
-
-impl From<service::Status> for StatusView {
-    fn from(s: service::Status) -> Self {
-        let backend = |b: service::BackendStatus| BackendView { name: b.name, model: b.model, reachable: b.reachable };
-        Self {
-            version: s.version,
-            backends: s.backends.into_iter().map(backend).collect(),
-            shell: ShellView { available: s.shell.is_ok(), reason: s.shell.err() },
-            context_used: s.context_used,
-            context_size: s.context_size,
-            open_runs: s.open_runs,
-        }
-    }
 }
 
 /// The server, its model servers and, for a thread, its context.
@@ -604,6 +454,7 @@ async fn status(
 
 /// This description.
 #[utoipa::path(get, path = "/openapi.json", responses((status = 200, body = serde_json::Value)))]
-async fn openapi(_: ApiUser, Extension(spec): Extension<Arc<str>>) -> Response {
-    ([(header::CONTENT_TYPE, "application/json")], spec.to_string()).into_response()
+async fn openapi(_: ApiUser, Extension(Spec(spec)): Extension<Spec>) -> Result<Response, ApiError> {
+    let spec = spec.ok_or_else(|| OcError::internal("the OpenAPI document cannot be written"))?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], spec.to_string()).into_response())
 }
