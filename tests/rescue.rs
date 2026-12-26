@@ -252,6 +252,16 @@ fn long_broken_markup_is_read_quickly() {
 }
 
 #[test]
+fn many_unfinished_calls_that_quote_others_are_read_quickly() {
+    let unit = "<invoke name=\"task\"><parameter name=\"a\">1</parameter><parameter name=\"b\">\
+                <invoke name=\"task\"></parameter>";
+    let started = std::time::Instant::now();
+    let calls = rescue(&format!("{}</invoke>", unit.repeat(5_000)), KNOWN);
+    assert_eq!(args_of(&calls[0]), json!({"a": "1", "b": "<invoke name=\"task\">"}));
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+#[test]
 fn every_rescued_call_carries_the_text_it_was_read_from() {
     let invoke = r#"<invoke name="read_file"><parameter name="path">ä</parameter></invoke>"#;
     let blocks = [

@@ -24,6 +24,8 @@ enum Gap {
 pub(super) fn to_text(html: &str, base: &Url) -> String {
     let mut text = Text { out: String::new(), gap: Gap::None, bullet: false, preformatted: false };
     let mut link: Option<(String, usize)> = None;
+    // How long the text was when the last link or button ended.
+    let mut control_end = 0;
     let mut unclosed: Vec<&str> = Vec::new();
     let mut rest = html;
     while let Some(at) = rest.find('<') {
@@ -54,7 +56,23 @@ pub(super) fn to_text(html: &str, base: &Url) -> String {
             }
             continue;
         }
+        if matches!(name, "a" | "button")
+            && !tag.closing
+            && !text.preformatted
+            && (link.is_some() || text.out.len() == control_end)
+        {
+            text.space(Gap::Space);
+        }
         match name {
+            "img" => {
+                if let Some(alt) = tag.alt.filter(|alt| !alt.trim().is_empty()) {
+                    // Inside preformatted text, spaces would change what it says.
+                    let around = if text.preformatted { Gap::None } else { Gap::Space };
+                    text.space(around);
+                    text.add(alt);
+                    text.space(around);
+                }
+            }
             "a" => {
                 if let Some((address, start)) = link.take()
                     && text.out.len() > start
@@ -80,6 +98,9 @@ pub(super) fn to_text(html: &str, base: &Url) -> String {
             | "form" | "option" | "figure" | "figcaption" | "caption" | "summary" | "body" => text.space(Gap::Line),
             "td" | "th" => text.space(Gap::Space),
             _ => {}
+        }
+        if matches!(name, "a" | "button") && tag.closing {
+            control_end = text.out.len();
         }
     }
     text.add(rest);
@@ -143,6 +164,7 @@ struct Tag<'a> {
     closing: bool,
     closes_itself: bool,
     href: Option<&'a str>,
+    alt: Option<&'a str>,
 }
 
 impl<'a> Tag<'a> {
@@ -151,7 +173,10 @@ impl<'a> Tag<'a> {
         let inner = html.strip_prefix('<')?;
         if inner.starts_with(['!', '?']) {
             let after = inner.split_once('>').map_or("", |(_, after)| after);
-            return Some((Self { name: String::new(), closing: false, closes_itself: true, href: None }, after));
+            return Some((
+                Self { name: String::new(), closing: false, closes_itself: true, href: None, alt: None },
+                after,
+            ));
         }
         let closing = inner.starts_with('/');
         let inner = inner.strip_prefix('/').unwrap_or(inner);
@@ -160,7 +185,7 @@ impl<'a> Tag<'a> {
         }
         let is_space = |c: char| c.is_ascii_whitespace();
         let (name, mut rest) = split_at(inner, |c| is_space(c) || matches!(c, '/' | '>'));
-        let mut tag = Self { name: name.to_ascii_lowercase(), closing, closes_itself: false, href: None };
+        let mut tag = Self { name: name.to_ascii_lowercase(), closing, closes_itself: false, href: None, alt: None };
         loop {
             let before = rest;
             rest = rest.trim_start_matches(|c| is_space(c) || c == '/');
@@ -184,8 +209,10 @@ impl<'a> Tag<'a> {
                 None => split_at(value, |c| is_space(c) || c == '>'),
             };
             rest = after;
-            if tag.href.is_none() && attribute.eq_ignore_ascii_case("href") {
-                tag.href = Some(value);
+            if attribute.eq_ignore_ascii_case("href") {
+                tag.href.get_or_insert(value);
+            } else if attribute.eq_ignore_ascii_case("alt") {
+                tag.alt.get_or_insert(value);
             }
         }
     }
@@ -242,6 +269,23 @@ mod tests {
         let expected = "next (https://example.org/b?x=1&y=2), this (https://example.org/c), up, js, \
             https://example.org/d";
         assert_eq!(text(html), expected);
+    }
+
+    #[test]
+    fn images_are_replaced_by_their_description() {
+        let html = "<p>See<img src=a.png alt='a &lt;b&gt; plot'>here<img src=b.png><img alt=' '>.\
+            <p><a href=/home><img alt=\"Logo\"></a><pre>x<img alt=y>z</pre>";
+        assert_eq!(text(html), "See a <b> plot here.\n\nLogo (https://example.org/home)\n\nxyz");
+    }
+
+    #[test]
+    fn neighbouring_buttons_and_links_are_kept_apart() {
+        let html = "<button>Save</button><button>Quit</button><a href='#a'>One</a><a href=/b>Two</a><a>Three</a>s <a href=/c>Five<a href=/d>Six</a> \
+            (<a>four</a>)<pre><a>f</a><a>()</a></pre>";
+        assert_eq!(
+            text(html),
+            "Save Quit One Two (https://example.org/b) Threes Five (https://example.org/c) Six (https://example.org/d) (four)\n\nf()"
+        );
     }
 
     #[test]

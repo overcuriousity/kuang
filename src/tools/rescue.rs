@@ -27,7 +27,6 @@ patterns! {
     MINIMAX_START = r"(?i)<\s*\w+:\s*tool_call\s*>\s*(\w+)\s+";
     BRACKET_END = r"\[/(\w+)\]";
     BRACKET = r"(?is)\[TOOL_CALL\](.*?)\[/TOOL_CALL\]";
-    INVOKE = r#"(?is)<\s*invoke\s+name\s*=\s*['"]([^'"]+)['"]\s*>(.*?)</\s*invoke\s*>"#;
     INVOKE_MARK = r#"(?is)<\s*invoke\s+name\s*=\s*['"]([^'"]+)['"]\s*>|<\s*parameter\s+name\s*=\s*['"]([^'"]+)['"]\s*>|(</\s*parameter\s*>)|(</\s*invoke\s*>)"#;
     BRACKET_START = r"(?i)\[TOOL_CALL\]";
     TAG_START = r"(?i)<\s*(?:\w+:)?\s*(\w+)\s*>|\[(\w+)\]";
@@ -177,29 +176,34 @@ impl Found<'_> {
     }
 
     fn invoke_blocks(&mut self, body: &str) -> bool {
+        // Listed once, so that many unfinished calls do not each search the rest of the text.
+        let marks = invoke_marks(body);
         let mut held_a_call = false;
-        let mut from = 0;
-        while let Some(m) = INVOKE.captures_at(body, from) {
-            let found = m.get_match();
-            from = found.end();
-            let Some(opener) = last_invoke(found.as_str()) else { continue };
-            let start = found.start() + opener.start;
-            let params_start = found.start() + opener.end;
-            let args = if opener.quotes_others {
-                let (args, length) = nested_parameters(&body[params_start..]);
-                from = params_start + length;
-                args
+        let (mut from, mut end) = (0, 0);
+        while let Some(first) = marks.iter().skip(from).position(|m| matches!(m.tag, Tag::Invoke(_))) {
+            let first = from + first;
+            end = end.max(first);
+            let Some(more) = marks[end..].iter().position(|m| m.tag == Tag::InvokeEnd) else { break };
+            end += more;
+            from = end + 1;
+            let Some(opener) = last_invoke(&marks[first..end]) else { continue };
+            let (index, start) = (first + opener.index, marks[first + opener.index].start);
+            let params_start = marks[index].end;
+            let (args, call_end) = if opener.quotes_others {
+                let (args, used, call_end) = nested_parameters(body, &marks[index + 1..]);
+                from = index + 1 + used;
+                (args, call_end)
             } else {
-                let params_end = m.get(2).map_or(params_start, |p| p.end());
-                PARAMETER
-                    .captures_iter(body.get(params_start..params_end).unwrap_or_default())
+                let args = PARAMETER
+                    .captures_iter(&body[params_start..marks[end].start])
                     .map(|p| (group(&p, 1).trim().to_owned(), group(&p, 2).trim().into()))
-                    .collect()
+                    .collect();
+                (args, marks[end].end)
             };
             let name = opener.name.trim();
             if self.knows(name) {
                 held_a_call = true;
-                self.add_map(name, args, &body[start..from]);
+                self.add_map(name, args, &body[start..call_end]);
             }
         }
         held_a_call
@@ -329,81 +333,112 @@ impl Found<'_> {
     }
 }
 
-struct Opener<'a> {
+/// A tag of an `<invoke>` block and where it stands.
+struct Mark<'a> {
     start: usize,
     end: usize,
+    tag: Tag<'a>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tag<'a> {
+    Invoke(&'a str),
+    Parameter(&'a str),
+    ParameterEnd,
+    InvokeEnd,
+}
+
+fn invoke_marks(text: &str) -> Vec<Mark<'_>> {
+    INVOKE_MARK
+        .captures_iter(text)
+        .map(|m| {
+            let tag = if let Some(name) = m.get(1) {
+                Tag::Invoke(name.as_str())
+            } else if let Some(name) = m.get(2) {
+                Tag::Parameter(name.as_str())
+            } else if m.get(3).is_some() {
+                Tag::ParameterEnd
+            } else {
+                Tag::InvokeEnd
+            };
+            Mark { start: m.get_match().start(), end: m.get_match().end(), tag }
+        })
+        .collect()
+}
+
+struct Opener<'a> {
+    /// Which of the marks it is.
+    index: usize,
     name: &'a str,
     /// A value of this call holds an opening tag of another one.
     quotes_others: bool,
 }
 
-/// The opening tag at which the call inside an `<invoke>` match really starts.
+/// The opening tag at which the call before the first `</invoke>` really starts.
 /// A later one counts unless it stands inside a parameter's value. That is so when its closing tag shows it,
 /// or when a parameter of the call before it was already complete, which a mere mention never has.
-fn last_invoke(whole: &str) -> Option<Opener<'_>> {
+fn last_invoke<'a>(marks: &[Mark<'a>]) -> Option<Opener<'a>> {
     let (mut last, mut undecided): (Option<Opener<'_>>, Option<Opener<'_>>) = (None, None);
     let (mut in_value, mut had_value) = (false, false);
-    for m in INVOKE_MARK.captures_iter(whole) {
-        let mark = m.get_match();
-        if let Some(name) = m.get(1) {
-            let opener = Opener { start: mark.start(), end: mark.end(), name: name.as_str(), quotes_others: false };
-            match last {
-                None => last = Some(opener),
-                Some(outer) if in_value && had_value => return Some(Opener { quotes_others: true, ..outer }),
-                Some(_) => undecided = Some(opener),
+    for (index, mark) in marks.iter().enumerate() {
+        match mark.tag {
+            Tag::Invoke(name) => {
+                let opener = Opener { index, name, quotes_others: false };
+                match last {
+                    None => last = Some(opener),
+                    Some(outer) if in_value && had_value => return Some(Opener { quotes_others: true, ..outer }),
+                    Some(_) => undecided = Some(opener),
+                }
             }
-        } else if m.get(2).is_some() {
-            if let Some(opener) = undecided.take() {
-                last = Some(opener);
-                had_value = false;
+            Tag::Parameter(_) => {
+                if let Some(opener) = undecided.take() {
+                    last = Some(opener);
+                    had_value = false;
+                }
+                in_value = true;
             }
-            in_value = true;
-        } else if m.get(3).is_some() {
-            undecided = None;
-            had_value |= in_value;
-            in_value = false;
+            Tag::ParameterEnd => {
+                undecided = None;
+                had_value |= in_value;
+                in_value = false;
+            }
+            Tag::InvokeEnd => {}
         }
     }
     undecided.or(last)
 }
 
-/// The whole parameters of a call whose values hold other calls, and where the call ends.
+/// The whole parameters of a call whose values hold other calls, how many marks belong to it and where it ends.
 /// A call without an end takes all of the text, so that nothing it quotes is run.
-fn nested_parameters(text: &str) -> (Map<String, Value>, usize) {
-    #[derive(PartialEq)]
-    enum Open {
-        Invoke,
-        Parameter,
-    }
+fn nested_parameters(text: &str, marks: &[Mark<'_>]) -> (Map<String, Value>, usize, usize) {
     let mut args = Map::new();
     let mut open = Vec::new();
     let mut value = ("", 0);
-    for m in INVOKE_MARK.captures_iter(text) {
-        let mark = m.get_match();
-        if m.get(1).is_some() {
-            if open.is_empty() {
-                return (args, mark.start());
+    for (index, mark) in marks.iter().enumerate() {
+        match mark.tag {
+            Tag::Invoke(_) if open.is_empty() => return (args, index, mark.start),
+            Tag::Invoke(_) => open.push(mark.tag),
+            Tag::Parameter(name) => {
+                if open.is_empty() {
+                    value = (name, mark.end);
+                }
+                open.push(mark.tag);
             }
-            open.push(Open::Invoke);
-        } else if let Some(name) = m.get(2) {
-            if open.is_empty() {
-                value = (name.as_str(), mark.end());
+            Tag::ParameterEnd => {
+                // Opening tags after the parameter's own were only mentioned.
+                let Some(at) = open.iter().rposition(|tag| matches!(tag, Tag::Parameter(_))) else { continue };
+                open.truncate(at);
+                if open.is_empty() {
+                    args.insert(value.0.trim().to_owned(), text[value.1..mark.start].trim().into());
+                }
             }
-            open.push(Open::Parameter);
-        } else if m.get(3).is_some() {
-            // Opening tags after the parameter's own were only mentioned.
-            let Some(at) = open.iter().rposition(|o| *o == Open::Parameter) else { continue };
-            open.truncate(at);
-            if open.is_empty() {
-                args.insert(value.0.trim().to_owned(), text[value.1..mark.start()].trim().into());
+            Tag::InvokeEnd if open.is_empty() => return (args, index + 1, mark.end),
+            Tag::InvokeEnd => {
+                open.pop_if(|tag| matches!(tag, Tag::Invoke(_)));
             }
-        } else if open.is_empty() {
-            return (args, mark.end());
-        } else {
-            open.pop_if(|o| *o == Open::Invoke);
         }
     }
-    (args, text.len())
+    (args, marks.len(), text.len())
 }
 
 /// The last opening tag before `body_end` with the name of the tag that closes the match: its span and name.

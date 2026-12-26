@@ -260,6 +260,15 @@ async fn a_server_that_never_answers_or_a_cancelled_call_ends() {
 }
 
 #[tokio::test]
+async fn a_search_that_takes_too_long_says_so() {
+    let (_site, t) = searching(Router::new().fallback(std::future::pending::<&str>)).await;
+    tokio::time::pause();
+    let done = t.run("search_web", json!({"query": "x"})).await;
+    let expected = "Search did not answer within 20 seconds; try again later or continue without it.";
+    assert_eq!((done.text.as_str(), done.ok), (expected, false));
+}
+
+#[tokio::test]
 async fn the_result_is_cut_to_the_wanted_length() {
     let site = page("text/plain", "ab".repeat(20_000)).await;
     let t = local().await;

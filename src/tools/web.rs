@@ -79,7 +79,7 @@ impl Web {
                 .map_err(|_| "This page could not be read; try another address.")??;
             Ok(shorten(&text, max_chars))
         };
-        outcome(within_limits(work, cancel).await)
+        outcome(within_limits(work, FETCH_TOO_SLOW, cancel).await)
     }
 
     pub(super) async fn search_web(&self, args: &Map<String, Value>, cancel: &CancellationToken) -> ToolOutput {
@@ -87,13 +87,13 @@ impl Web {
         let max = number_arg(args, "max_results", 5, MAX_RESULTS) as usize;
         let mut found = Err("Search is not set up; continue without it.".to_owned());
         if let Some(server) = &self.searxng {
-            found = within_limits(self.ask_searxng(server, query), cancel).await;
+            found = within_limits(self.ask_searxng(server, query), SEARCH_TOO_SLOW, cancel).await;
         }
         if let (Err(reason), Some(server), false) = (&found, &self.duckduckgo, cancel.is_cancelled()) {
             if self.searxng.is_some() {
                 tracing::warn!(%reason, "the search server failed, so DuckDuckGo is asked");
             }
-            found = within_limits(self.ask_duckduckgo(server, query), cancel).await;
+            found = within_limits(self.ask_duckduckgo(server, query), SEARCH_TOO_SLOW, cancel).await;
         }
         outcome(found.map(|hits| listed(&hits, max)))
     }
@@ -195,6 +195,8 @@ impl Web {
     }
 }
 
+const FETCH_TOO_SLOW: &str = "No complete answer came within 20 seconds; try another address.";
+const SEARCH_TOO_SLOW: &str = "Search did not answer within 20 seconds; try again later or continue without it.";
 const NOT_JSON: &str = "The search server did not answer with JSON; continue without search and tell the user.";
 
 /// The check happens where the connection gets its addresses, so there is no second lookup with another answer.
@@ -311,11 +313,12 @@ fn failure(host: &str, error: &reqwest::Error) -> String {
 
 async fn within_limits<T>(
     work: impl Future<Output = Result<T, String>>,
+    too_slow: &str,
     cancel: &CancellationToken,
 ) -> Result<T, String> {
     tokio::select! {
         done = tokio::time::timeout(TOTAL, work) => {
-            done.unwrap_or_else(|_| Err("No complete answer came within 20 seconds; try another address.".into()))
+            done.unwrap_or_else(|_| Err(too_slow.into()))
         }
         () = cancel.cancelled() => Err(CANCELLED.into()),
     }

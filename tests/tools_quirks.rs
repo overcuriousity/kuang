@@ -36,7 +36,13 @@ async fn a_link_that_leads_nowhere_is_not_written_to() {
     let t = tools().await;
     symlink("missing/b.txt", t.place.workspace.join("a.txt")).unwrap();
     let done = t.run("write_file", json!({"path": "a.txt", "content": "x"})).await;
-    assert!(!done.ok && done.text.starts_with("The path a.txt cannot be used; call write_file again"), "{}", done.text);
+    let path = t.place.workspace.join("a.txt");
+    let expected = format!(
+        "The path {} cannot be used: it goes through a link to something that does not exist; call write_file again \
+         with another path.",
+        path.display()
+    );
+    assert_eq!((done.text, done.ok), (expected, false));
 }
 
 #[tokio::test]
@@ -48,8 +54,8 @@ async fn a_file_beyond_the_limit_counts_as_outside_content() {
     assert!(written.ok, "{}", written.text);
     let done = t.run("read_file", json!({"path": "a.txt"})).await;
     assert!(done.ok && done.outside && done.text.starts_with("aüü"));
-    assert!(done.text.ends_with("ü\n[This file is larger than 8 MiB; what comes after that is not shown.]"));
-    assert!(done.text.chars().count() < 30_200);
+    assert!(done.text.ends_with("]\n[This file is larger than 8 MiB; what comes after that is not shown.]"));
+    assert!(done.text.chars().count() < 30_300);
 
     // What was read is still what the agent wrote, but not all of the file.
     t.run("write_file", json!({"path": "b.txt", "content": "a".repeat(8 << 20)})).await;
@@ -64,6 +70,50 @@ async fn a_long_file_of_the_agent_stays_its_own_when_it_is_shortened() {
     t.run("write_file", json!({"path": "a.txt", "content": "ab".repeat(20_000)})).await;
     let done = t.run("read_file", json!({"path": "a.txt"})).await;
     assert!(done.ok && !done.outside && done.text.contains("[… 10000 characters left out …]"));
+}
+
+#[tokio::test]
+async fn a_shortened_file_says_how_to_read_the_rest() {
+    let mut settings = support::settings();
+    for shell in [true, false] {
+        if !shell {
+            settings.tools.insert("execute_shell".into(), Permission::Deny);
+        }
+        let t = tools_with(&settings).await;
+        t.run("write_file", json!({"path": "a.txt", "content": "line\n".repeat(7_000)})).await;
+        let done = t.run("read_file", json!({"path": "a.txt"})).await;
+        let warning = "[This text is shortened; do not write it back to the file.";
+        assert!(done.text.contains(warning), "{}", &done.text[done.text.len() - 200..]);
+        assert_eq!(done.text.contains("To read the rest, use execute_shell with sed -n '4001,"), shell);
+        t.run("write_file", json!({"path": "a.txt", "content": "line\n"})).await;
+        assert_eq!(t.run("read_file", json!({"path": "a.txt"})).await.text, "line\n");
+    }
+}
+
+#[tokio::test]
+async fn the_home_folder_is_the_workspace() {
+    let t = tools().await;
+    let done = t.run("write_file", json!({"path": "~/notes/a.txt", "content": "x"})).await;
+    assert!(done.ok, "{}", done.text);
+    assert_eq!(std::fs::read_to_string(t.place.workspace.join("notes/a.txt")).unwrap(), "x");
+    assert!(!t.place.workspace.join("~").exists());
+    for path in ["notes/a.txt", "~/notes/a.txt", "~//notes/a.txt"] {
+        let done = t.run("read_file", json!({"path": path})).await;
+        assert_eq!((done.text.as_str(), done.outside), ("x", false), "{path}");
+    }
+    let done = t.run("read_file", json!({"path": "~"})).await;
+    assert!(done.text.contains("is a folder, not a file"), "{}", done.text);
+}
+
+#[tokio::test]
+async fn a_cancelled_write_changes_nothing() {
+    let t = tools().await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let args = json!({"path": "a.txt", "content": "x"});
+    let done = t.toolbox.run("write_file", args.as_object().unwrap(), false, &cancel).await;
+    assert_eq!((done.text.as_str(), done.ok), ("This call was cancelled.", false));
+    assert!(!t.place.workspace.join("a.txt").exists());
 }
 
 #[tokio::test]
