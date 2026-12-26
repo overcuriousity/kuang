@@ -57,6 +57,32 @@ impl Store {
         .await?)
     }
 
+    /// Every run that has not ended, as its id and its thread's, the oldest first.
+    pub async fn open_runs(&self) -> Result<Vec<(i64, i64)>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT id AS "id!", thread_id FROM runs WHERE status IN ('queued','running','waiting') ORDER BY id"#
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| (row.id, row.thread_id)).collect())
+    }
+
+    /// How many steps of this call ended with `output` since the model last answered, after which some servers give
+    /// the same id to another call.
+    pub async fn interrupted_attempts(&self, run: i64, call_id: &str, output: &str) -> Result<u32, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "count: u32" FROM steps
+               WHERE run_id = ?1 AND kind = 'tool' AND status = 'failed' AND call_id = ?2 AND output = ?3
+               AND seq > (SELECT COALESCE(MAX(seq), 0) FROM steps
+                          WHERE run_id = ?1 AND kind = 'model' AND status = 'done')"#,
+            run,
+            call_id,
+            output
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn run(&self, id: i64) -> Result<Run, Error> {
         sqlx::query_as!(
             Run,

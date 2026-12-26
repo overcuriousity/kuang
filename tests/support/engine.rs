@@ -1,21 +1,24 @@
 //! An engine with a stand-in model server, its own workspace and database, and one thread.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use kuang::config::Settings;
 use kuang::engine::prompt::Prompts;
-use kuang::engine::{Advance, Engine, EngineParts};
+use kuang::engine::{Advance, Engine, EngineParts, recover};
 use kuang::llm::{NamedBackend, Pool};
 use kuang::store::{Message, NewMessage, Origin, Role, Run, RunStatus};
 use kuang::tools::Toolbox;
+use kuang::tools::defs::defs;
 use kuang::tools::path::{Envelope, Event, Events, ToolPath};
 use kuang::tools::redact::Redactor;
 use oc_kit::config::Secret;
+use serde_json::Value;
 use tokio::sync::broadcast::Receiver;
 use tokio_util::sync::CancellationToken;
 
 use super::TestStore;
-use super::model_server::ModelServer;
+use super::model_server::{ModelServer, Reply};
 use super::path::KEY;
 use super::sandbox::{Place, place};
 use super::tools::allowing;
@@ -78,6 +81,22 @@ impl Fixture {
         self.engine = Arc::new(build(&self.store, &self.place, &self.settings, &self.sender));
     }
 
+    /// The server stops and starts again: new connections, a new engine, then `recover`.
+    pub async fn reboot(&mut self) -> Vec<i64> {
+        self.store.reopen().await;
+        self.restart(|_| {});
+        recover(&self.store.store, &defs()).await.unwrap()
+    }
+
+    /// Advances until `reached`, then drops the call, as if the server had stopped at that moment.
+    pub async fn stop_during(&self, run: &Run, reached: impl Future<Output = ()>) {
+        let token = CancellationToken::new();
+        tokio::select! {
+            done = self.engine.advance(run.id, &token) => panic!("the step ended first: {done:?}"),
+            () = reached => {}
+        }
+    }
+
     pub async fn send(&self, text: &str) -> Run {
         let first = NewMessage {
             role: Role::User,
@@ -133,6 +152,18 @@ impl Fixture {
     pub fn events(&mut self) -> Vec<Event> {
         std::iter::from_fn(|| self.events.try_recv().ok()).map(|envelope| envelope.event).collect()
     }
+}
+
+pub async fn until(reached: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !reached() {
+        assert!(start.elapsed() < Duration::from_secs(10), "it did not happen");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+pub fn calls(calls: &[(&str, Value)]) -> Reply {
+    Reply::Calls(None, calls.iter().map(|(name, args)| ((*name).to_owned(), args.to_string())).collect())
 }
 
 pub fn failed(run: &Run) -> &str {

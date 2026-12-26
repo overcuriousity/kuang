@@ -98,6 +98,19 @@ pub async fn body(res: Response<Body>) -> String {
     String::from_utf8(axum::body::to_bytes(res.into_body(), 8 << 20).await.unwrap().to_vec()).unwrap()
 }
 
+/// What a step does when its work is done. False when nothing was saved.
+pub async fn end_as_done(store: &kuang::store::Store, step: i64) -> bool {
+    let end = kuang::store::StepEnd {
+        status: kuang::store::StepStatus::Done,
+        output: "ok".into(),
+        backend: None,
+        usage: kuang::store::Usage::default(),
+        outside: false,
+        elapsed: std::time::Duration::ZERO,
+    };
+    store.end_step(step, end, Vec::new()).await.unwrap()
+}
+
 pub struct TestStore {
     pub store: kuang::store::Store,
     pub pool: sqlx::SqlitePool,
@@ -110,6 +123,15 @@ pub async fn store() -> TestStore {
     let pool = kuang::db::open(dir.path()).await.unwrap();
     let user = add_user(&pool, "mario").await;
     TestStore { store: kuang::store::Store::new(pool.clone()), pool, user, _dir: dir }
+}
+
+impl TestStore {
+    /// The same database through new connections, as a restarted server has it.
+    pub async fn reopen(&mut self) {
+        self.pool.close().await;
+        self.pool = kuang::db::open(self._dir.path()).await.unwrap();
+        self.store = kuang::store::Store::new(self.pool.clone());
+    }
 }
 
 pub async fn add_user(pool: &sqlx::SqlitePool, name: &str) -> i64 {
