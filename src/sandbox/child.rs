@@ -22,6 +22,7 @@ use seccompiler::{
     SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule, TargetArch,
 };
 
+use super::domain::Domain;
 use super::policy::{Policy, kernel_abi};
 use super::{LEFT_RUNNING, Op, Report, Request};
 
@@ -56,8 +57,8 @@ fn supervised(control: &mut UnixStream) -> Result<Option<i32>, String> {
     let failed = |e: io::Error| format!("The sandbox could not be started: {e}.");
     rustix::process::set_child_subreaper(Some(rustix::process::getpid())).map_err(|e| failed(e.into()))?;
 
-    let alone = in_own_domain()?;
-    if !alone {
+    let domain = Domain::enter()?;
+    if domain.is_none() {
         Kernel.children(None).map_err(|_| "This kernel does not list child processes, which the sandbox needs.")?;
     }
 
@@ -73,10 +74,9 @@ fn supervised(control: &mut UnixStream) -> Result<Option<i32>, String> {
     });
     let mut command = Some(Pid::from_child(&child));
     let code = wait(&mut command, control);
-    if alone {
-        kill_domain()
-    } else {
-        kill_all(&Kernel, command).map_err(|_| LEFT_RUNNING)?
+    match domain {
+        Some(domain) => domain.kill(|| reap_all(&Kernel, &mut None)),
+        None => kill_all(&Kernel, command).map_err(|_| LEFT_RUNNING)?,
     }
     match refusal.join() {
         Ok(sentence) if sentence.is_empty() => code.map_err(|e| format!("The command could not be watched: {e}.")),
@@ -115,39 +115,6 @@ fn wait(command: &mut Option<Pid>, control: &UnixStream) -> io::Result<Option<i3
             _ if !watched[0].revents().is_empty() => return Ok(None),
             _ => {}
         }
-    }
-}
-
-/// Limits this process to signalling itself and its descendants. False means that the kernel is too old for that.
-fn in_own_domain() -> Result<bool, String> {
-    if kernel_abi() < ABI::V6 {
-        return Ok(false);
-    }
-    let status = Ruleset::default()
-        .set_compatibility(CompatLevel::HardRequirement)
-        .scope(Scope::Signal)
-        .and_then(Ruleset::create)
-        .and_then(RulesetCreated::restrict_self)
-        .map_err(|e| format!("The sandbox could not be applied: {e}."))?;
-    // Without this limit, `kill_domain` would end every program of the user, so it is tried on the server first.
-    let server = rustix::process::getppid().map(rustix::process::test_kill_process);
-    if status.ruleset == RulesetStatus::FullyEnforced && server == Some(Err(Errno::PERM)) {
-        Ok(true)
-    } else {
-        Err("The sandbox could not be applied in full, so nothing was run.".into())
-    }
-}
-
-/// One call kills everything in the domain, and the kernel lets no process fork while it does. So the
-/// outcome does not depend on how fast the command forks or how busy the machine is.
-fn kill_domain() {
-    loop {
-        // This is kill(-1): every process that this one may signal, except itself.
-        let _ = rustix::process::kill_process_group(Pid::INIT, Signal::KILL);
-        if reap_all(&Kernel, &mut None) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
     }
 }
 

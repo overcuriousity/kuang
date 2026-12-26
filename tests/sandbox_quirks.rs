@@ -192,6 +192,32 @@ async fn system_calls_that_reach_other_processes_or_sockets_are_refused() {
 }
 
 #[tokio::test]
+async fn files_and_folders_can_be_moved_and_linked_between_folders() {
+    let p = place();
+    // Not mv, which copies when it may not move.
+    let script = "import os
+for name in ['a', 'b', 'a/folder']: os.mkdir(name)
+for name in ['a/file', 'a/folder/x', 'a/linked']: open(name, 'w').close()
+os.rename('a/file', 'b/file')
+os.rename('a/folder', 'b/folder')
+print(sorted(os.listdir('a')), sorted(os.listdir('b')))";
+    std::fs::write(p.workspace.join("move.py"), script).unwrap();
+    let done = p.shell("python3 move.py && ln a/linked b/linked && stat -c %h b/linked").await;
+    assert_eq!(text(&done.stdout), "['linked'] ['file', 'folder']\n2\n", "{}", text(&done.stderr));
+
+    // Out of the workspace and into it, by moving and by linking.
+    std::fs::write(p.database.with_file_name("secret"), "").unwrap();
+    for (from, to) in [("b/file", "../file"), ("../secret", "b/secret")] {
+        let back = format!("python3 -c 'import os; os.rename(\"{to}\", \"{from}\")'");
+        for command in [format!("python3 -c 'import os; os.rename(\"{from}\", \"{to}\")'"), format!("ln {from} {to}")] {
+            assert_ne!(p.shell(&command).await.code, Some(0), "{command}");
+            assert!(p.unconfined(&command), "{command}");
+            assert!(p.unconfined(if command.starts_with("ln") { "true" } else { &back }), "{back}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_socket_pair_still_works() {
     let script = "import socket; a, b = socket.socketpair(); a.send(b\"hi\"); print(b.recv(2).decode())";
     let done = place().shell(&format!("python3 -c '{script}'")).await;
