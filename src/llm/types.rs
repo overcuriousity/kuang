@@ -41,7 +41,8 @@ pub enum LlmError {
     Status(u16),
     #[error("The model server cannot be reached. Check that it is running.")]
     Unreachable,
-    #[error("The model server's answer could not be read ({0}). Try again.")]
+    /// The whole sentence for the user.
+    #[error("{0}")]
     BadResponse(String),
 }
 

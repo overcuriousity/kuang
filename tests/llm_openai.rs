@@ -2,24 +2,32 @@
 
 mod support;
 
+use std::time::Duration;
+
 use kuang::config::{BackendConfig, Provider};
-use kuang::llm::{Backend, Completion, Finish, LlmError, OpenAi, Request};
+use kuang::llm::{Backend, Completion, Finish, LlmError, OpenAi, Request, Timeouts};
 use kuang::store::{Message, Role};
 use support::model_server::{ModelServer, Reply};
 use time::OffsetDateTime;
 
+const IDLE: Duration = Duration::from_millis(200);
+
 async fn ask(server: &ModelServer) -> (Result<Completion, LlmError>, Vec<String>) {
+    let timeouts = Timeouts { connect: Duration::from_secs(5), idle: IDLE, total: Duration::from_secs(5) };
     let backend = Backend::OpenAi(
-        OpenAi::new(&BackendConfig {
-            name: "local".into(),
-            provider: Provider::Openai,
-            base_url: Some(server.url()),
-            api_key: None,
-            model: "m".into(),
-            context_size: 32768,
-            max_tokens: 4096,
-            reasoning: false,
-        })
+        OpenAi::with_timeouts(
+            &BackendConfig {
+                name: "local".into(),
+                provider: Provider::Openai,
+                base_url: Some(server.url()),
+                api_key: None,
+                model: "m".into(),
+                context_size: 32768,
+                max_tokens: 4096,
+                reasoning: false,
+            },
+            timeouts,
+        )
         .unwrap(),
     );
     let messages = [Message {
@@ -63,7 +71,7 @@ async fn text_arrives_in_pieces_and_as_a_whole() {
 #[tokio::test]
 async fn a_tool_call_split_over_chunks_is_put_together() {
     let server = ModelServer::start().await;
-    server.reply(Reply::Calls(vec![("read_file".into(), r#"{"path":"a.txt"}"#.into())]));
+    server.reply(Reply::Calls(None, vec![("read_file".into(), r#"{"path":"a.txt"}"#.into())]));
     let completion = ask(&server).await.0.unwrap();
     assert_eq!(completion.finish, Finish::ToolCalls);
     assert_eq!(completion.calls.len(), 1);
@@ -111,8 +119,34 @@ async fn a_full_context_is_told_apart_from_other_bad_requests() {
 #[tokio::test]
 async fn a_stream_that_breaks_off_is_an_error_not_a_short_answer() {
     let server = ModelServer::start().await;
+    let broke_off = LlmError::BadResponse(
+        "The model server's answer could not be read (the connection broke off). Try again.".into(),
+    );
     server.reply(Reply::Cut(40));
     server.reply(Reply::Cut(200));
-    assert!(matches!(ask(&server).await.0, Err(LlmError::BadResponse(_))));
-    assert!(matches!(ask(&server).await.0, Err(LlmError::BadResponse(_))));
+    assert_eq!(ask(&server).await.0, Err(broke_off.clone()));
+    assert_eq!(ask(&server).await.0, Err(broke_off));
+}
+
+#[tokio::test]
+async fn a_connection_lost_after_the_finish_reason_still_gives_the_answer() {
+    let server = ModelServer::start().await;
+    server.reply(Reply::Cut(usize::MAX));
+    let completion = ask(&server).await.0.unwrap();
+    assert_eq!(completion.content, "This answer is cut off before it ends.");
+    assert_eq!(completion.finish, Finish::Stop);
+}
+
+#[tokio::test]
+async fn a_slow_start_may_take_longer_than_the_idle_limit() {
+    let server = ModelServer::start().await;
+    server.reply(Reply::Slow(IDLE * 3));
+    assert_eq!(ask(&server).await.0.unwrap().content, "ok");
+}
+
+#[tokio::test]
+async fn silence_after_the_answer_started_times_out() {
+    let server = ModelServer::start().await;
+    server.reply(Reply::Stall(IDLE * 3));
+    assert_eq!(ask(&server).await.0, Err(LlmError::TimedOut));
 }

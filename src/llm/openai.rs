@@ -30,10 +30,11 @@ const ERROR_LOG_CHARS: usize = 2000;
 const ERROR_MESSAGE_CHARS: usize = 200;
 
 #[derive(Clone, Copy)]
-struct Timeouts {
-    connect: Duration,
-    idle: Duration,
-    total: Duration,
+pub struct Timeouts {
+    pub connect: Duration,
+    /// The longest silence once the answer has started to arrive.
+    pub idle: Duration,
+    pub total: Duration,
 }
 
 const TIMEOUTS: Timeouts =
@@ -45,6 +46,7 @@ pub struct OpenAi {
     model: String,
     key: Option<Secret>,
     reasoning: bool,
+    idle: Duration,
 }
 
 impl OpenAi {
@@ -52,7 +54,7 @@ impl OpenAi {
         Self::with_timeouts(backend, TIMEOUTS)
     }
 
-    fn with_timeouts(backend: &BackendConfig, timeouts: Timeouts) -> Result<Self, Error> {
+    pub fn with_timeouts(backend: &BackendConfig, timeouts: Timeouts) -> Result<Self, Error> {
         let name = &backend.name;
         let unusable = || Error::Config(format!("Set base_url for the backend {name} to an http or https address."));
         let mut url = backend.base_url.clone().ok_or_else(unusable)?;
@@ -72,11 +74,17 @@ impl OpenAi {
             .redirect(reqwest::redirect::Policy::none())
             .default_headers(headers)
             .connect_timeout(timeouts.connect)
-            .read_timeout(timeouts.idle)
             .timeout(timeouts.total)
             .build()
             .map_err(|e| Error::Config(format!("Cannot set up the connection for the backend {name}: {e}.")))?;
-        Ok(Self { client, url, model: backend.model.clone(), key: key.map(Secret::new), reasoning: backend.reasoning })
+        Ok(Self {
+            client,
+            url,
+            model: backend.model.clone(),
+            key: key.map(Secret::new),
+            reasoning: backend.reasoning,
+            idle: timeouts.idle,
+        })
     }
 
     pub async fn complete(&self, req: &Request<'_>, on_delta: OnDelta<'_>) -> Result<Completion, LlmError> {
@@ -85,7 +93,8 @@ impl OpenAi {
             return Err(self.refusal(response).await);
         }
         let answer = self.read(response, on_delta).await?;
-        answer.finish(req)
+        let ending = self.ending(answer.reason.as_deref())?;
+        answer.finish(req, ending)
     }
 
     fn body(&self, req: &Request<'_>) -> Value {
@@ -117,8 +126,19 @@ impl OpenAi {
         let mut answer = Answer::default();
         let mut buffer = Vec::new();
         let mut is_json = None;
+        // A local server may spend minutes on the prompt, so silence counts only once the body has started.
+        let mut started = false;
         while !answer.done {
-            let chunk = match response.chunk().await {
+            let next = if started {
+                match tokio::time::timeout(self.idle, response.chunk()).await {
+                    Ok(next) => next,
+                    Err(_) if answer.reason.is_some() => break,
+                    Err(_) => return Err(LlmError::TimedOut),
+                }
+            } else {
+                response.chunk().await
+            };
+            let chunk = match next {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 // Some servers drop the connection instead of ending the response.
@@ -126,6 +146,7 @@ impl OpenAi {
                 Err(e) if e.is_timeout() => return Err(LlmError::TimedOut),
                 Err(_) => return Err(bad("the connection broke off")),
             };
+            started |= !chunk.is_empty();
             buffer.extend_from_slice(&chunk);
             if is_json.is_none() {
                 is_json = buffer.iter().find(|b| !b.is_ascii_whitespace()).map(|b| *b == b'{');
@@ -196,7 +217,31 @@ impl OpenAi {
         }
         let message = error.get("message").unwrap_or(error);
         let message = message.as_str().map_or_else(|| message.to_string(), str::to_owned);
-        LlmError::BadResponse(shortened(&self.without_key(&message), ERROR_MESSAGE_CHARS))
+        let message = self.quoted(&message);
+        LlmError::BadResponse(format!("The model server reported an error: {}.", message.trim_end_matches('.')))
+    }
+
+    /// Server text that goes into a sentence: one line, without the key, not too long.
+    fn quoted(&self, text: &str) -> String {
+        let text = self.without_key(text);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        shortened(&text, ERROR_MESSAGE_CHARS)
+    }
+
+    /// Why the answer ended. A reason that is not known may mean that part of it is missing.
+    fn ending(&self, reason: Option<&str>) -> Result<Finish, LlmError> {
+        let Some(reason) = reason else {
+            return Ok(Finish::Stop);
+        };
+        match reason.to_ascii_lowercase().as_str() {
+            "stop" | "eos" | "eos_token" | "stop_sequence" | "end_turn" => Ok(Finish::Stop),
+            "tool_calls" | "function_call" | "tool_use" => Ok(Finish::ToolCalls),
+            "length" | "max_tokens" | "model_length" => Ok(Finish::Length),
+            _ => Err(LlmError::BadResponse(format!(
+                "The model server stopped the answer early with the reason {}. Try again.",
+                self.quoted(reason)
+            ))),
+        }
     }
 
     async fn refusal(&self, mut response: Response) -> LlmError {
@@ -247,7 +292,7 @@ fn send_error(e: reqwest::Error) -> LlmError {
 }
 
 fn bad(what: &str) -> LlmError {
-    LlmError::BadResponse(what.into())
+    LlmError::BadResponse(format!("The model server's answer could not be read ({what}). Try again."))
 }
 
 fn shortened(text: &str, max_chars: usize) -> String {
@@ -314,7 +359,7 @@ impl Answer {
             return;
         };
         self.has_choice = true;
-        if let Some(reason) = choice["finish_reason"].as_str() {
+        if let Some(reason) = choice["finish_reason"].as_str().filter(|r| !r.is_empty()) {
             self.reason = Some(reason.to_owned());
         }
         let part = choice.get("delta").unwrap_or(&choice["message"]);
@@ -362,9 +407,12 @@ impl Answer {
     ) -> usize {
         let found = if let Some(index) = index {
             self.by_index.get(&index).copied().filter(|&s| {
-                let known = &self.calls[s].id;
-                // A new name under a new id is another call, even if the index repeats.
-                name.is_none() || known.is_empty() || id.is_none_or(|id| id == known)
+                let call = &self.calls[s];
+                // Another name or another id is another call, even if the index repeats.
+                name.is_none_or(|name| {
+                    let same_name = call.name.is_empty() || call.name == name;
+                    same_name && (call.id.is_empty() || id.is_none_or(|id| id == call.id))
+                })
             })
         } else if let Some(s) = id.and_then(|id| self.calls.iter().position(|c| c.id == id)) {
             Some(s)
@@ -386,7 +434,7 @@ impl Answer {
         })
     }
 
-    fn finish(self, req: &Request<'_>) -> Result<Completion, LlmError> {
+    fn finish(self, req: &Request<'_>, ending: Finish) -> Result<Completion, LlmError> {
         let input = self.input.unwrap_or_else(|| estimate_input(req));
         let output = self.output.unwrap_or_else(|| {
             let calls = self.calls.iter().map(|c| estimate(&c.name) + estimate(&c.arguments));
@@ -402,8 +450,8 @@ impl Answer {
             }
             calls.push(ToolCall { id, name, arguments });
         }
-        let finish = match self.reason.as_deref() {
-            Some("length") => Finish::Length,
+        let finish = match ending {
+            Finish::Length => Finish::Length,
             _ if !calls.is_empty() => Finish::ToolCalls,
             _ => Finish::Stop,
         };
@@ -456,10 +504,13 @@ mod tests {
             max_tokens: 4096,
             reasoning: false,
         };
-        let short = Duration::from_millis(200);
-        let client = OpenAi::with_timeouts(&backend, Timeouts { connect: short, idle: short, total: short }).unwrap();
+        let (idle, total) = (Duration::from_millis(50), Duration::from_millis(400));
+        let client = OpenAi::with_timeouts(&backend, Timeouts { connect: total, idle, total }).unwrap();
         let request = Request { system: "", messages: &[], tools: &[], max_tokens: 1 };
+        let started = std::time::Instant::now();
         let result = client.complete(&request, &mut |_| {}).await;
         assert_eq!(result, Err(LlmError::TimedOut));
+        // The idle limit does not apply while nothing has arrived.
+        assert!(started.elapsed() >= total);
     }
 }

@@ -1,7 +1,7 @@
 mod openai;
 mod types;
 
-pub use openai::OpenAi;
+pub use openai::{OpenAi, Timeouts};
 pub use types::{Completion, Finish, LlmError, OnDelta, Request, estimate};
 
 pub enum Backend {

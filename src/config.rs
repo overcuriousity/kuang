@@ -247,7 +247,8 @@ pub fn secrets(cfg: &OcConfig, settings: &Settings) -> Vec<String> {
         .iter()
         .filter_map(|b| b.api_key.as_ref())
         .chain(oidc)
-        .map(|s| s.expose().to_owned())
+        // Trimmed, as they are sent.
+        .map(|s| s.expose().trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -271,7 +272,7 @@ mod tests {
             reasoning: false,
         };
         let settings = Settings {
-            backends: vec![backend("a", Some("key-a")), backend("b", None), backend("c", Some(""))],
+            backends: vec![backend("a", Some(" key-a\n")), backend("b", None), backend("c", Some("  "))],
             ..Settings::default()
         };
         let mut cfg = OcConfig::default();

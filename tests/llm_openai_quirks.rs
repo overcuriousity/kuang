@@ -90,6 +90,83 @@ async fn calls_that_share_an_index_but_not_an_id_stay_apart() {
 }
 
 #[tokio::test]
+async fn calls_that_share_an_index_without_ids_but_not_a_name_stay_apart() {
+    let one = calls(json!([{"index": 0, "function": {"name": "a", "arguments": "{}"}}]));
+    let two = calls(json!([{"index": 0, "function": {"name": "b", "arguments": "{\"x\":"}}]));
+    let rest = calls(json!([{"index": 0, "function": {"arguments": "1}"}}]));
+    let completion = answer_to(events(&[one, two, rest])).await.unwrap();
+    assert_eq!(named(&completion), [("a", "{}"), ("b", r#"{"x":1}"#)]);
+}
+
+fn ended(reason: Value) -> String {
+    events(&[json!({"delta": {"content": "x"}, "finish_reason": reason})])
+}
+
+#[tokio::test]
+async fn known_finish_reasons_are_understood() {
+    for (reason, finish) in [
+        (json!(null), Finish::Stop),
+        (json!(""), Finish::Stop),
+        (json!("eos"), Finish::Stop),
+        (json!("eos_token"), Finish::Stop),
+        (json!("STOP"), Finish::Stop),
+        (json!("end_turn"), Finish::Stop),
+        (json!("function_call"), Finish::Stop),
+        (json!("max_tokens"), Finish::Length),
+    ] {
+        assert_eq!(answer_to(ended(reason.clone())).await.unwrap().finish, finish, "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_finish_reason_is_not_a_complete_answer() {
+    for reason in ["content_filter", "error"] {
+        let sentence = format!("The model server stopped the answer early with the reason {reason}. Try again.");
+        assert_eq!(answer_to(ended(json!(reason))).await, Err(LlmError::BadResponse(sentence)));
+    }
+}
+
+#[tokio::test]
+async fn an_empty_finish_reason_does_not_complete_a_stream() {
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Half\"},\"finish_reason\":\"\"}]}\n\n";
+    assert!(matches!(answer_to(body).await, Err(LlmError::BadResponse(_))));
+}
+
+#[tokio::test]
+async fn the_model_server_refuses_a_history_that_real_servers_refuse() {
+    let call = |id: &str| ToolCall { id: id.into(), name: "read_file".into(), arguments: "{}".into() };
+    let asked = |ids: &[&str]| message(Role::Assistant, "", ids.iter().map(|id| call(id)).collect(), None);
+    let result = |id| message(Role::Tool, "r", Vec::new(), Some(id));
+    let user = || message(Role::User, "u", Vec::new(), None);
+    for (history, accepted) in [
+        (vec![asked(&["a", "b"]), result("b"), result("a"), user()], true),
+        (vec![asked(&["a"])], false),
+        (vec![asked(&["a", "b"]), result("a")], false),
+        (vec![asked(&["a"]), user(), result("a")], false),
+        (vec![asked(&["a"]), result("z")], false),
+        (vec![user(), result("a")], false),
+    ] {
+        let server = ModelServer::start().await;
+        server.reply(Reply::Text("ok".into()));
+        let request = Request { system: "", messages: &history, tools: &[], max_tokens: 9 };
+        let result = complete(&config(server.url()), &request).await;
+        match result {
+            Ok(_) => assert!(accepted, "{history:?}"),
+            Err(e) => assert_eq!((e, accepted), (LlmError::Status(400), false), "{history:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn text_may_come_before_the_calls() {
+    let server = ModelServer::start().await;
+    server.reply(Reply::Calls(Some("Let me look.".into()), vec![("read_file".into(), "{}".into())]));
+    let completion = complete(&config(server.url()), &EMPTY).await.unwrap();
+    assert_eq!(completion.content, "Let me look.");
+    assert_eq!(named(&completion), [("read_file", "{}")]);
+}
+
+#[tokio::test]
 async fn a_cut_off_answer_reports_its_length_limit() {
     let server = ModelServer::start().await;
     server.reply(Reply::Truncated("Half".into()));
@@ -103,9 +180,9 @@ async fn a_cut_off_answer_reports_its_length_limit() {
 async fn an_error_inside_a_stream_is_not_an_answer() {
     let full = "data: {\"error\":{\"message\":\"the request exceeds the available context size\"}}\n\n";
     assert_eq!(answer_to(full).await, Err(LlmError::ContextTooLarge));
-    let echo = format!("data: {{\"choices\":[]}}\n\nerror: {{\"message\":\"bad key {KEY}\"}}\n\n");
+    let echo = format!("data: {{\"choices\":[]}}\n\nerror: {{\"message\":\"bad\\n\\t  key {KEY}\"}}\n\n");
     let error = answer_to(echo).await.unwrap_err();
-    assert_eq!(error, LlmError::BadResponse("bad key [API-KEY-REDACTED]".into()));
+    assert_eq!(error.to_string(), "The model server reported an error: bad key [API-KEY-REDACTED].");
 }
 
 #[tokio::test]
