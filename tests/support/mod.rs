@@ -1,5 +1,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+pub mod model_server;
+
 use std::net::SocketAddr;
 
 use axum::Router;

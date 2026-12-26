@@ -17,6 +17,7 @@ clap = { version = "4", features = ["derive"] }
 ipnet = { version = "2", features = ["serde"] }
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 matrix-sdk = { version = "0.21", default-features = false, features = ["e2e-encryption", "bundled-sqlite", "rustls-aws-lc-rs"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rust-embed = { version = "8", features = ["debug-embed"] }
 sd-notify = "0.5"
 serde = { version = "1", features = ["derive"] }
@@ -33,6 +34,7 @@ url = { version = "2", features = ["serde"] }
 matrix = ["dep:matrix-sdk"]
 
 [dev-dependencies]
+futures-util = "0.3"
 http-body-util = "0.1"
 oc-check = { git = "https://github.com/overcuriousity/overcuriousity-dev-manifest", tag = "v2026.12.2" }
 tempfile = "3"
