@@ -23,9 +23,13 @@ use seccompiler::{
 };
 
 use super::policy::{Policy, kernel_abi};
-use super::{Op, Report, Request};
+use super::{LEFT_RUNNING, Op, Report, Request};
 
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const LISTING_ATTEMPTS: u32 = 1000;
+const X32: i64 = 0x4000_0000;
+const PRIO_USER: i32 = 2;
+const IOPRIO_WHO_USER: i32 = 3;
 
 /// `kuang sandbox-run`: starts `sandbox-exec` and outlives everything it leaves behind.
 /// Standard input is the control pipe: one message, then silence until it closes.
@@ -33,8 +37,8 @@ pub fn supervise() -> ExitCode {
     close_fds::set_fds_cloexec(3, &[]);
     let Ok(mut control) = control() else { return ExitCode::FAILURE };
     let report = match supervised(&mut control) {
-        Ok(code) => Report { code, refused: None },
-        Err(sentence) => Report { code: None, refused: Some(sentence) },
+        Ok(code) => Report { code, failure: None },
+        Err(sentence) => Report { code: None, failure: Some(sentence) },
     };
     // The server may be gone, and then nobody needs the report.
     let _ = serde_json::to_writer(&mut control, &report);
@@ -47,7 +51,8 @@ fn control() -> io::Result<UnixStream> {
 }
 
 fn supervised(control: &mut UnixStream) -> Result<Option<i32>, String> {
-    let message = message(control).ok_or("This command is for Kuang's own use.")?;
+    // The call was cancelled before all of the message arrived.
+    let Some(message) = message(control) else { return Ok(None) };
     let failed = |e: io::Error| format!("The sandbox could not be started: {e}.");
     children("self").map_err(|_| "This kernel does not list child processes, which the sandbox needs.")?;
     rustix::process::set_child_subreaper(Some(rustix::process::getpid())).map_err(|e| failed(e.into()))?;
@@ -63,9 +68,9 @@ fn supervised(control: &mut UnixStream) -> Result<Option<i32>, String> {
         sentence
     });
     let code = wait(&child, control);
-    kill_all();
+    kill_all(Pid::from_child(&child)).map_err(|_| LEFT_RUNNING)?;
     match refusal.join() {
-        Ok(sentence) if sentence.is_empty() => Ok(code),
+        Ok(sentence) if sentence.is_empty() => code.map_err(|e| format!("The command could not be watched: {e}.")),
         Ok(sentence) => Err(sentence),
         Err(_) => Err("The sandbox stopped unexpectedly. Try again.".into()),
     }
@@ -81,21 +86,21 @@ fn message(control: &mut UnixStream) -> Option<Vec<u8>> {
 }
 
 /// Returns when the child has exited or the control pipe has closed, whichever comes first.
-fn wait(child: &Child, control: &UnixStream) -> Option<i32> {
+fn wait(child: &Child, control: &UnixStream) -> io::Result<Option<i32>> {
     let child = Pid::from_child(child);
-    let exited = rustix::process::pidfd_open(child, PidfdFlags::empty()).ok()?;
+    let exited = rustix::process::pidfd_open(child, PidfdFlags::empty())?;
     let mut watched = [PollFd::new(control, PollFlags::IN), PollFd::new(&exited, PollFlags::IN)];
     // Orphans end up here while the command runs, and would use up process ids if nobody reaped them.
     let pause = Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
     loop {
         while let Ok(Some((pid, status))) = rustix::process::wait(WaitOptions::NOHANG) {
             if pid == child {
-                return status.exit_status();
+                return Ok(status.exit_status());
             }
         }
         match rustix::event::poll(&mut watched, Some(&pause)) {
-            Err(e) if e != Errno::INTR => return None,
-            _ if !watched[0].revents().is_empty() => return None,
+            Err(e) if e != Errno::INTR => return Err(e.into()),
+            _ if !watched[0].revents().is_empty() => return Ok(None),
             _ => {}
         }
     }
@@ -103,28 +108,26 @@ fn wait(child: &Child, control: &UnixStream) -> Option<i32> {
 
 /// Orphans become children of this process, so its descendants are everything the command
 /// started, whatever session or process group it moved to.
-fn kill_all() {
+fn kill_all(child: Pid) -> io::Result<()> {
+    let mut failures = 0;
     loop {
-        // Killing at once would lose against a fork bomb: every kill makes room for a new process.
-        let mut stopped = HashSet::new();
-        let all = loop {
-            let all = descendants();
-            let before = stopped.len();
-            for pid in &all {
-                if stopped.insert(*pid) {
-                    let _ = rustix::process::kill_process(*pid, Signal::STOP);
+        match stop_descendants() {
+            Ok(all) => {
+                for pid in all {
+                    let _ = rustix::process::kill_process(pid, Signal::KILL);
                 }
             }
-            if stopped.len() == before {
-                break all;
+            Err(e) if failures == LISTING_ATTEMPTS => return Err(e),
+            Err(_) => {
+                failures += 1;
+                // Without a list, this still reaches the command and all of its group.
+                let _ = rustix::process::kill_process_group(child, Signal::KILL);
+                let _ = rustix::process::kill_process(child, Signal::KILL);
             }
-        };
-        for pid in all {
-            let _ = rustix::process::kill_process(pid, Signal::KILL);
         }
         loop {
             match rustix::process::wait(WaitOptions::NOHANG) {
-                Err(Errno::CHILD) => return,
+                Err(Errno::CHILD) => return Ok(()),
                 Ok(None) => break,
                 _ => {}
             }
@@ -133,14 +136,36 @@ fn kill_all() {
     }
 }
 
-fn descendants() -> Vec<Pid> {
-    let mut found = children("self").unwrap_or_default();
+/// Killing at once would lose against a fork bomb: every kill makes room for a new process.
+fn stop_descendants() -> io::Result<Vec<Pid>> {
+    let mut stopped = HashSet::new();
+    loop {
+        let all = descendants()?;
+        let before = stopped.len();
+        for pid in &all {
+            if stopped.insert(*pid) {
+                let _ = rustix::process::kill_process(*pid, Signal::STOP);
+            }
+        }
+        if stopped.len() == before {
+            return Ok(all);
+        }
+    }
+}
+
+fn descendants() -> io::Result<Vec<Pid>> {
+    let mut found = children("self")?;
     let mut next = 0;
     while let Some(pid) = found.get(next) {
-        found.extend(children(&pid.to_string()).unwrap_or_default());
+        match children(&pid.to_string()) {
+            Ok(more) => found.extend(more),
+            // It has ended since it was listed.
+            Err(e) if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(e) => return Err(e),
+        }
         next += 1;
     }
-    found
+    Ok(found)
 }
 
 fn children(of: &str) -> io::Result<Vec<Pid>> {
@@ -191,9 +216,7 @@ fn prepare(control: &mut UnixStream) -> Result<(Op, PathBuf, Vec<u8>), String> {
         policy.read.retain(|p| !p.starts_with("/proc"));
     }
     confine_files(&policy)?;
-    if !policy.network {
-        block_network().map_err(|e| format!("The network could not be switched off: {e}."))?;
-    }
+    filter_calls(policy.network).map_err(|e| format!("The sandbox could not be applied: {e}."))?;
     Ok((op, workspace, content))
 }
 
@@ -238,18 +261,47 @@ fn open_rule(path: &Path) -> Option<(OwnedFd, bool)> {
     Some((fd, kind.is_dir()))
 }
 
-/// Landlock would leave UDP open.
-fn block_network() -> Result<(), Box<dyn std::error::Error>> {
-    // On x86_64 the same calls exist a second time under the x32 numbers. Calls through the
-    // 32-bit entry have another architecture, and the filter kills the process for those.
-    let entries: &[i64] = if cfg!(target_arch = "x86_64") { &[0, 0x4000_0000] } else { &[0] };
+/// Refuses what Landlock leaves open: calls that change another process of the same user without a
+/// signal, Unix sockets of other programs (D-Bus would start programs outside the sandbox), and UDP.
+fn filter_calls(network: bool) -> Result<(), Box<dyn std::error::Error>> {
+    // The kernel reads all of these as 32-bit numbers and ignores the upper half of the register.
+    let argument = |index, op, value: i32| {
+        SeccompCondition::new(index, SeccompCmpArgLen::Dword, op, u64::from(value.cast_unsigned()))
+    };
+    let is = |index, value| argument(index, SeccompCmpOp::Eq, value);
+    let is_not = |index, value| argument(index, SeccompCmpOp::Ne, value);
+    // Zero means the caller itself, except that "all processes of the user" takes it too.
+    let of_others = |all_of_user: i32| -> Result<_, seccompiler::BackendError> {
+        Ok(vec![SeccompRule::new(vec![is_not(1, 0)?])?, SeccompRule::new(vec![is(0, all_of_user)?])?])
+    };
+    let first_not =
+        |value| -> Result<_, seccompiler::BackendError> { Ok(vec![SeccompRule::new(vec![is_not(0, value)?])?]) };
+
+    let sockets = if network { vec![SeccompRule::new(vec![is(0, libc::AF_UNIX)?])?] } else { Vec::new() };
+    let refused = [
+        (libc::SYS_prlimit64, first_not(0)?),
+        (libc::SYS_setpriority, of_others(PRIO_USER)?),
+        (libc::SYS_ioprio_set, of_others(IOPRIO_WHO_USER)?),
+        (libc::SYS_sched_setscheduler, first_not(0)?),
+        (libc::SYS_sched_setparam, first_not(0)?),
+        (libc::SYS_sched_setattr, first_not(0)?),
+        // This also stops pthread_setaffinity_np, which few programs use unless told to; allowing it
+        // would let a command tie the server to one processor for good.
+        (libc::SYS_sched_setaffinity, first_not(0)?),
+        // An empty list refuses every call.
+        (libc::SYS_socket, sockets),
+        (libc::SYS_socketpair, first_not(libc::AF_UNIX)?),
+        // It can open sockets without calling socket().
+        (libc::SYS_io_uring_setup, Vec::new()),
+    ];
     let mut rules = BTreeMap::new();
-    for entry in entries {
-        let not_unix =
-            SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, u64::try_from(libc::AF_UNIX)?)?;
-        rules.insert(entry | libc::SYS_socket, vec![SeccompRule::new(vec![not_unix])?]);
-        // io_uring opens sockets without calling socket().
-        rules.insert(entry | libc::SYS_io_uring_setup, Vec::new());
+    for (call, conditions) in refused {
+        // On x86_64 the same calls exist a second time under the x32 numbers. Calls through the
+        // 32-bit entry have another architecture, and the filter kills the process for those.
+        if cfg!(target_arch = "x86_64") {
+            rules.insert(X32 | call, conditions.clone());
+        }
+        rules.insert(call, conditions);
     }
     let refuse = SeccompAction::Errno(u32::try_from(libc::EPERM)?);
     let arch = TargetArch::try_from(std::env::consts::ARCH)?;

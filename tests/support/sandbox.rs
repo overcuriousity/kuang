@@ -49,8 +49,12 @@ impl Place {
 
     /// The same command without the sandbox, to show that only the sandbox stops it.
     pub fn unconfined(&self, command: &str) -> bool {
+        self.unconfined_output(command).status.success()
+    }
+
+    pub fn unconfined_output(&self, command: &str) -> std::process::Output {
         let mut shell = std::process::Command::new("/bin/sh");
-        shell.arg("-c").arg(command).current_dir(&self.workspace).output().unwrap().status.success()
+        shell.arg("-c").arg(command).current_dir(&self.workspace).output().unwrap()
     }
 }
 
@@ -65,9 +69,19 @@ pub fn unique_sleep() -> String {
 }
 
 pub fn running(command: &str) -> usize {
+    pids(command).len()
+}
+
+pub fn pids(command: &str) -> Vec<u32> {
     let wanted = format!("{}\0", command.replace(' ', "\0"));
-    let lines = std::fs::read_dir("/proc").unwrap().filter_map(|e| std::fs::read(e.ok()?.path().join("cmdline")).ok());
-    lines.filter(|line| line == wanted.as_bytes()).count()
+    let all = std::fs::read_dir("/proc").unwrap().filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok());
+    all.filter(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| line == wanted.as_bytes()))
+        .collect()
+}
+
+pub fn parent(pid: u32) -> u32 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    stat.rsplit(')').next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
 pub async fn until_running(command: &str, count: usize) {

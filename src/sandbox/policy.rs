@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use landlock::{ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, Scope};
 use serde::{Deserialize, Serialize};
 
-use crate::config::SandboxSettings;
+use crate::config::{APP, SandboxSettings};
 use crate::error::Error;
 
 /// The first version that also blocks signals to the server.
@@ -102,6 +102,28 @@ pub fn protected(data_dir: &Path, config_file: Option<&Path>) -> Vec<PathBuf> {
     paths
 }
 
+/// The files that `file://` settings and `KUANG__..._FILE` variables take their values from.
+pub fn secret_files(config_file: Option<&Path>) -> Result<Vec<PathBuf>, Error> {
+    // Read as plain values, the settings still hold the addresses and not what is in the files.
+    let settings: serde_json::Value = oc_kit::config::load_for_check(APP, config_file)?;
+    let mut files = Vec::new();
+    let mut open = vec![&settings];
+    while let Some(value) = open.pop() {
+        match value {
+            serde_json::Value::String(text) => files.extend(text.strip_prefix("file://").map(PathBuf::from)),
+            serde_json::Value::Array(values) => open.extend(values),
+            serde_json::Value::Object(values) => open.extend(values.values()),
+            _ => {}
+        }
+    }
+    let prefix = format!("{}__", APP.to_ascii_uppercase());
+    files.extend(std::env::vars_os().filter_map(|(key, value)| {
+        let key = key.to_str()?;
+        (key.starts_with(&prefix) && key.ends_with("_FILE")).then(|| value.into())
+    }));
+    Ok(files)
+}
+
 /// The workspace may lie inside a protected path and need not exist yet.
 pub fn build(settings: &SandboxSettings, workspace: &Path, protected: &[PathBuf]) -> Result<Policy, Error> {
     let workspace = resolve(workspace)?;
@@ -158,7 +180,8 @@ fn resolve(path: &Path) -> Result<PathBuf, Error> {
     loop {
         match existing.canonicalize() {
             Ok(base) => return Ok(missing.iter().rev().fold(base, |p, name| p.join(name))),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+            // What this user cannot look into, a command cannot reach either.
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
                 if existing.is_symlink() {
                     return Err(unusable("it goes through a link to something that does not exist"));
                 }

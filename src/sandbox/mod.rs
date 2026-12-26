@@ -25,6 +25,8 @@ pub enum Op {
     },
 }
 
+const LEFT_RUNNING: &str = "The command could not be stopped completely, so parts of it may still be running.";
+
 /// Travels as one JSON line, followed by the content to write.
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -37,6 +39,6 @@ struct Request {
 struct Report {
     /// None when a signal ended the operation.
     code: Option<i32>,
-    /// Why nothing was run.
-    refused: Option<String>,
+    /// Why there is no result.
+    failure: Option<String>,
 }

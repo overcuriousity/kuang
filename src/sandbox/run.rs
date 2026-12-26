@@ -10,7 +10,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use super::policy::{Policy, Unavailable, kernel_abi, unavailable};
-use super::{Op, Report, Request};
+use super::{LEFT_RUNNING, Op, Report, Request};
 use crate::error::Error;
 
 const KEEP: usize = 64 * 1024;
@@ -101,17 +101,17 @@ impl Sandbox {
             // This closes the control pipe, which makes the supervisor kill everything.
             drop(control);
             if tokio::time::timeout(GRACE, work.as_mut()).await.is_err() {
-                tracing::warn!("a stopped command is still being cleaned up");
+                return Err(Error::Sandbox(LEFT_RUNNING.into()));
             }
         }
         drop(work);
 
         let report = serde_json::from_slice::<Report>(&report).ok();
         let code = match report {
-            _ if stopped => None,
-            Some(Report { refused: Some(sentence), .. }) => return Err(Error::Sandbox(sentence)),
-            Some(Report { code, .. }) => code,
-            None => return Err(Error::Sandbox("The sandbox stopped unexpectedly. Try again.".into())),
+            Some(Report { failure: Some(sentence), .. }) => return Err(Error::Sandbox(sentence)),
+            Some(Report { code, .. }) => code.filter(|_| !stopped),
+            // Without its supervisor, nothing has stopped the command.
+            None => return Err(Error::Sandbox(LEFT_RUNNING.into())),
         };
         let cut = out.cut || err.cut;
         Ok(Finished { code, stdout: out.into_bytes(), stderr: err.into_bytes(), cut, timed_out })

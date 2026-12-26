@@ -3,12 +3,14 @@
 #[path = "support/sandbox.rs"]
 mod support;
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::time::{Duration, Instant};
 
+use kuang::Error;
 use kuang::config::SandboxSettings;
 use kuang::sandbox::{Finished, Op, Sandbox, policy};
-use support::{Place, place, place_with, running, text, unique_sleep, until_running};
+use support::{Place, parent, pids, place, place_with, running, text, unique_sleep, until_running};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
@@ -57,8 +59,14 @@ async fn an_open_file_of_the_server_does_not_reach_the_command() {
 #[tokio::test]
 async fn a_command_cannot_reach_its_supervisor() {
     let p = place();
-    assert!(p.unconfined("kill -0 $PPID"));
-    for command in ["kill -9 $PPID", "kill -STOP $PPID", "cat /proc/$PPID/environ", "echo x > /proc/$PPID/fd/0"] {
+    let harmless = "prlimit --pid $PPID --core=0:0";
+    let write = "echo x > /proc/$PPID/fd/0";
+    // The inner shell's parent is a shell too, which has /dev/null as its input.
+    let inner_write = format!("sh -c '{write}' && true");
+    for allowed in ["kill -0 $PPID", "cat /proc/$PPID/environ", harmless, &inner_write] {
+        assert!(p.unconfined(allowed), "{allowed}");
+    }
+    for command in ["kill -9 $PPID", "kill -STOP $PPID", "cat /proc/$PPID/environ", harmless, write] {
         assert_ne!(p.shell(command).await.code, Some(0), "{command}");
     }
 }
@@ -80,45 +88,186 @@ async fn a_symlink_put_in_place_of_a_configured_folder_grants_nothing() {
     assert_ne!(p.shell(read).await.code, Some(0));
 }
 
-#[cfg(target_arch = "x86_64")]
-#[tokio::test]
-async fn with_the_network_off_other_ways_to_a_socket_are_closed_too() {
-    let script = r#"
-import ctypes, mmap, os
+const CALLS: &str = r#"
+import ctypes, json, mmap, os, struct, sys
 libc = ctypes.CDLL(None, use_errno=True)
-def call(number, *args):
-    result = libc.syscall(ctypes.c_long(number), *map(ctypes.c_long, args))
-    return "opened" if result >= 0 else os.strerror(ctypes.get_errno())
-params = ctypes.create_string_buffer(120)
-print("unix", call(41, 1, 1, 0))
-print("netlink", call(41, 16, 3, 0))
-print("high bits", call(41, 1 << 32 | 2, 1, 0))
-print("x32", call(0x40000029, 2, 1, 0))
-print("io_uring", call(425, 8, ctypes.addressof(params)))
-if os.fork() == 0:
-    # The 32-bit entry: socket(AF_INET, SOCK_STREAM, 0) through int 0x80.
-    page = mmap.mmap(-1, 4096, prot=7)
-    page.write(bytes.fromhex("53b867010000bb02000000b90100000031d2cd805bc3"))
-    entry = ctypes.CFUNCTYPE(ctypes.c_int)(ctypes.addressof(ctypes.c_char.from_buffer(page)))
-    os._exit(entry() < 0)
-print("32-bit", "opened" if os.wait()[1] == 0 else "stopped")
+numbers, offsets, other = json.loads(sys.argv[1]), json.loads(sys.argv[2]), int(sys.argv[3])
+kept = []
+def pointer(data):
+    kept.append(ctypes.create_string_buffer(data, max(len(data), 128)))
+    return ctypes.addressof(kept[-1])
+def call(name, *args):
+    result = libc.syscall(ctypes.c_long(numbers[name] + offset), *map(ctypes.c_long, args))
+    return "done" if result >= 0 else os.strerror(ctypes.get_errno())
+high = 1 << 32
+mask = sum(1 << cpu for cpu in os.sched_getaffinity(0)).to_bytes(128, "little")
+for offset in offsets:
+    x32 = "x32 " if offset else ""
+    for target, pid in [("other", other), ("other+high", high | other), ("self", 0), ("self+high", high)]:
+        t = x32 + target
+        print(t, "prlimit64:", call("prlimit64", pid, 4, pointer(bytes(16)), 0))
+        print(t, "setpriority:", call("setpriority", 0, pid, 0))
+        print(t, "ioprio_set:", call("ioprio_set", 1, pid, 2 << 13 | 4, 0))
+        print(t, "sched_setscheduler:", call("sched_setscheduler", pid, 0, pointer(bytes(4))))
+        print(t, "sched_setparam:", call("sched_setparam", pid, pointer(bytes(4))))
+        print(t, "sched_setattr:", call("sched_setattr", pid, pointer(struct.pack("I", 48)), 0))
+        print(t, "sched_setaffinity:", call("sched_setaffinity", pid, 128, pointer(mask)))
+    print(x32 + "user setpriority:", call("setpriority", 2, 0, 0))
+    print(x32 + "user ioprio_set:", call("ioprio_set", 3, os.getuid(), 2 << 13 | 4, 0))
+    print(x32 + "unix socket:", call("socket", 1, 1, 0))
+    print(x32 + "unix+high socket:", call("socket", high | 1, 1, 0))
+    print(x32 + "inet socket:", call("socket", 2, 1, 0))
+    print(x32 + "inet+high socket:", call("socket", high | 2, 2, 0))
+    print(x32 + "netlink socket:", call("socket", 16, 3, 0))
+    print(x32 + "unix socketpair:", call("socketpair", 1, 1, 0, pointer(b"")))
+    print(x32 + "inet socketpair:", call("socketpair", 2, 1, 0, pointer(b"")))
+    print(x32 + "io_uring_setup:", call("io_uring_setup", 8, pointer(b"")))
+if len(offsets) > 1:
+    if os.fork() == 0:
+        # The 32-bit entry of x86: socket(AF_INET, SOCK_STREAM, 0) through int 0x80.
+        page = mmap.mmap(-1, 4096, prot=7)
+        page.write(bytes.fromhex("53b867010000bb02000000b90100000031d2cd805bc3"))
+        entry = ctypes.CFUNCTYPE(ctypes.c_int)(ctypes.addressof(ctypes.c_char.from_buffer(page)))
+        os._exit(entry() < 0)
+    status = os.wait()[1]
+    print("32-bit socket:", f"signal {os.WTERMSIG(status)}" if os.WIFSIGNALED(status) else "done" if status == 0 else "failed")
 "#;
-    let settings = |network| move |_: &std::path::Path| SandboxSettings { network, ..SandboxSettings::default() };
-    let mut answers = Vec::new();
-    for network in [true, false] {
-        let p = place_with(settings(network));
-        std::fs::write(p.workspace.join("sockets.py"), script).unwrap();
-        let done = p.shell("python3 -u sockets.py").await;
-        assert_eq!(done.code, Some(0), "{}", text(&done.stderr));
-        answers.push(text(&done.stdout));
-    }
-    assert!(answers[0].contains("netlink opened\nhigh bits opened\n"), "{}", answers[0]);
-    // Many kernels lack the x32 calls, but there the error would be another one.
-    let denied = "Operation not permitted";
-    let expected =
-        format!("unix opened\nnetlink {denied}\nhigh bits {denied}\nx32 {denied}\nio_uring {denied}\n32-bit stopped\n");
-    assert_eq!(answers[1], expected);
+
+/// What each call answered, by name.
+fn answers(output: &[u8]) -> BTreeMap<String, String> {
+    text(output).lines().filter_map(|l| l.split_once(": ")).map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
 }
+
+#[tokio::test]
+async fn system_calls_that_reach_other_processes_or_sockets_are_refused() {
+    let numbers = serde_json::json!({
+        "prlimit64": libc::SYS_prlimit64, "setpriority": libc::SYS_setpriority, "ioprio_set": libc::SYS_ioprio_set,
+        "sched_setscheduler": libc::SYS_sched_setscheduler, "sched_setparam": libc::SYS_sched_setparam,
+        "sched_setattr": libc::SYS_sched_setattr, "sched_setaffinity": libc::SYS_sched_setaffinity,
+        "socket": libc::SYS_socket, "socketpair": libc::SYS_socketpair, "io_uring_setup": libc::SYS_io_uring_setup,
+    });
+    let offsets = if cfg!(target_arch = "x86_64") { "[0, 1073741824]" } else { "[0]" };
+    let command = format!("python3 -u calls.py '{numbers}' '{offsets}' {}", std::process::id());
+    let denied = "Operation not permitted";
+    for network in [true, false] {
+        let p = place_with(|_| SandboxSettings { network, ..SandboxSettings::default() });
+        std::fs::write(p.workspace.join("calls.py"), CALLS).unwrap();
+        let control = p.unconfined_output(&command);
+        assert!(control.status.success(), "{}", text(&control.stderr));
+        let control = answers(&control.stdout);
+        let done = p.shell(&command).await;
+        assert_eq!(done.code, Some(0), "{}", text(&done.stderr));
+        let confined = answers(&done.stdout);
+        assert_eq!(confined.len(), control.len());
+
+        let mut wrong = Vec::new();
+        for (name, answer) in &confined {
+            let free = &control[name];
+            let call = name.trim_start_matches("x32 ");
+            let refused = match call {
+                "32-bit socket" => {
+                    // Without 32-bit support in the kernel this shows nothing.
+                    if free == "done" && answer != &format!("signal {}", libc::SIGSYS) {
+                        wrong.push(format!("{name}: {answer}"));
+                    }
+                    continue;
+                }
+                "unix socketpair" => false,
+                "inet socket" | "inet+high socket" | "netlink socket" => !network,
+                _ => !call.starts_with("self"),
+            };
+            // These two may fail for other reasons: a niced process of the user, or no IPv4 socket pairs.
+            let must_work = !name.starts_with("x32") && !["user setpriority", "inet socketpair"].contains(&call);
+            if must_work && free != "done" {
+                wrong.push(format!("unconfined {name}: {free}"));
+            }
+            if refused == (answer != denied) || (!refused && answer != free) {
+                wrong.push(format!("{name}: {answer}"));
+            }
+        }
+        assert!(wrong.is_empty(), "network {network}: {wrong:#?}");
+    }
+}
+
+#[tokio::test]
+async fn a_socket_pair_still_works() {
+    let script = "import socket; a, b = socket.socketpair(); a.send(b\"hi\"); print(b.recv(2).decode())";
+    let done = place().shell(&format!("python3 -c '{script}'")).await;
+    assert_eq!((done.code, text(&done.stdout).as_str()), (Some(0), "hi\n"), "{}", text(&done.stderr));
+}
+
+#[tokio::test]
+async fn a_unix_socket_outside_the_workspace_cannot_be_reached() {
+    let p = place();
+    let socket = p.database.with_file_name("sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let script = format!("import socket; socket.socket(socket.AF_UNIX).connect(\"{}\")", socket.display());
+    let command = format!("python3 -c '{script}'");
+    assert!(p.unconfined(&command));
+    assert_ne!(p.shell(&command).await.code, Some(0));
+}
+
+fn signal(name: &str, pid: u32) {
+    assert!(
+        std::process::Command::new("kill").arg(format!("-{name}")).arg(pid.to_string()).status().unwrap().success()
+    );
+}
+
+/// Starts the command and runs `harm` with the id of its supervisor.
+async fn harmed(p: &Place, command: String, sleep: &str, harm: impl FnOnce(u32)) -> Result<Finished, Error> {
+    let cancel = CancellationToken::new();
+    let harm = async {
+        until_running(sleep, 1).await;
+        let mut pid = pids(sleep)[0];
+        while !std::fs::read(format!("/proc/{pid}/cmdline")).unwrap().ends_with(b"\0sandbox-run\0") {
+            pid = parent(pid);
+        }
+        harm(pid);
+    };
+    tokio::join!(p.sandbox.run(Op::Shell { command }, b"", Duration::from_secs(3), &cancel), harm).0
+}
+
+fn without_files(supervisor: u32) {
+    let mut prlimit = std::process::Command::new("prlimit");
+    assert!(prlimit.arg(format!("--pid={supervisor}")).arg("--nofile=0:0").status().unwrap().success());
+}
+
+#[tokio::test]
+async fn a_supervisor_that_cannot_list_processes_still_stops_the_command() {
+    let p = place();
+    let sleep = unique_sleep();
+    let result = harmed(&p, format!("{sleep} & wait"), &sleep, without_files).await;
+    assert_eq!(running(&sleep), 0, "{result:?}");
+    assert!(result.unwrap_err().to_string().starts_with("The command could not be watched: "));
+}
+
+#[tokio::test]
+async fn a_process_that_cannot_be_found_is_reported() {
+    let p = place();
+    let sleep = unique_sleep();
+    let result = harmed(&p, format!("setsid {sleep} & wait"), &sleep, without_files).await;
+    for pid in pids(&sleep) {
+        signal("KILL", pid);
+    }
+    assert_eq!(result.unwrap_err().to_string(), LEFT_RUNNING);
+}
+
+#[tokio::test]
+async fn a_cleanup_that_takes_too_long_is_reported() {
+    let p = place();
+    let sleep = unique_sleep();
+    let mut supervisor = 0;
+    let result = harmed(&p, sleep.clone(), &sleep, |pid| {
+        supervisor = pid;
+        signal("STOP", pid);
+    })
+    .await;
+    signal("CONT", supervisor);
+    assert_eq!(result.unwrap_err().to_string(), LEFT_RUNNING);
+    until_running(&sleep, 0).await;
+}
+
+const LEFT_RUNNING: &str = "The command could not be stopped completely, so parts of it may still be running.";
 
 async fn write(p: &Place, path: &str, content: &[u8]) -> Finished {
     p.op(Op::Write { path: path.into() }, content).await.unwrap()

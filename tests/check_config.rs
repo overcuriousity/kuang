@@ -155,3 +155,35 @@ fn a_data_directory_that_commands_could_use_is_refused() {
     assert!(!out.status.success());
     assert!(stderr.contains("Commands can use everything in /tmp, so "), "{stderr}");
 }
+
+#[test]
+fn a_sandbox_path_that_would_expose_a_secret_file_is_refused() {
+    let dir = tempdir();
+    let secrets = dir.path().join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::create_dir(dir.path().join("etc")).unwrap();
+    std::fs::write(secrets.join("key"), "k").unwrap();
+    let sandbox = format!("[app.sandbox]\nread_paths = [\"{}\"]", secrets.display());
+    let key = format!("model = \"m\"\napi_key = \"file://{}/key\"", secrets.display());
+    let with_key = config("owner = \"mario\"", &format!("{}\n{sandbox}", BACKEND.replace("model = \"m\"", &key)));
+    let without = config("owner = \"mario\"", &format!("{BACKEND}\n{sandbox}"));
+
+    let etc = dir.path().join("etc");
+    let check = |toml: &str, secret: Option<&str>| {
+        let file = etc.join("config.toml");
+        std::fs::write(&file, toml).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kuang"));
+        cmd.env("KUANG__DATA_DIR", dir.path().join("data")).arg("--config").arg(&file).arg("check-config");
+        if let Some(name) = secret {
+            cmd.env("KUANG__APP__LANGUAGE_FILE", secrets.join(name));
+        }
+        let out = cmd.output().unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (ok, stderr) = check(&without, None);
+    assert!(ok, "{stderr}");
+    for (toml, secret) in [(&with_key, None), (&without, Some("key"))] {
+        let (ok, stderr) = check(toml, secret);
+        assert!(!ok && stderr.contains("app.sandbox.read_paths has "), "{stderr}");
+    }
+}

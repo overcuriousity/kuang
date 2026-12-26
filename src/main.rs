@@ -123,7 +123,9 @@ fn settings(cfg: &OcConfig) -> Result<Settings, Error> {
 
 fn confinement(cfg: &OcConfig, settings: &Settings, config: Option<&Path>) -> Result<policy::Policy, Error> {
     let data = cfg.data_dir(APP);
-    policy::build(&settings.sandbox, &data.join("workspace"), &policy::protected(&data, config))
+    let mut protected = policy::protected(&data, config);
+    protected.extend(policy::secret_files(config)?);
+    policy::build(&settings.sandbox, &data.join("workspace"), &protected)
 }
 
 fn check_config(config: Option<&Path>) -> Result<(), Error> {
@@ -137,7 +139,9 @@ fn check_config(config: Option<&Path>) -> Result<(), Error> {
 async fn open(config: Option<&Path>) -> Result<(OcConfig, Settings, SqlitePool), Error> {
     let cfg: OcConfig = load(APP, config)?;
     let settings = settings(&cfg)?;
-    let pool = db::open(&cfg.data_dir(APP)).await?;
+    let data = cfg.data_dir(APP);
+    db::keep_private(&data)?;
+    let pool = db::open(&data).await?;
     Ok((cfg, settings, pool))
 }
 
