@@ -1,0 +1,87 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use kuang::tools::args::{check_args, coerce_args, parse_args};
+use kuang::tools::defs::ToolDef;
+use serde_json::{Map, Value, json};
+
+fn object(value: Value) -> Map<String, Value> {
+    value.as_object().unwrap().clone()
+}
+
+fn shell() -> ToolDef {
+    ToolDef {
+        name: "execute_shell".into(),
+        description: String::new(),
+        parameters: json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "timeout": {"type": "integer"}},
+            "required": ["path"]
+        }),
+        read_only: false,
+        outside: true,
+    }
+}
+
+#[test]
+fn raw_newlines_inside_a_string_are_accepted() {
+    assert_eq!(parse_args("{\"content\":\"a\nb\"}").unwrap(), object(json!({"content": "a\nb"})));
+}
+
+#[test]
+fn an_empty_string_means_no_arguments() {
+    assert_eq!(parse_args("  ").unwrap(), Map::new());
+}
+
+#[test]
+fn code_fences_and_surrounding_prose_are_removed() {
+    let expected = object(json!({"path": "a"}));
+    assert_eq!(parse_args("```json\n{\"path\": \"a\"}\n```").unwrap(), expected);
+    assert_eq!(parse_args("Arguments: {\"path\": \"a\"} done.").unwrap(), expected);
+    assert_eq!(parse_args("The 5\" one:\n{\n\"path\": \"a\"}").unwrap(), expected);
+    assert_eq!(parse_args("so {\"path\": \"a\tb\"}").unwrap(), object(json!({"path": "a\tb"})));
+}
+
+#[test]
+fn arguments_that_are_not_an_object_are_refused() {
+    for raw in ["[1]", "5", "path=a"] {
+        assert!(parse_args(raw).unwrap_err().contains("JSON object"), "{raw}");
+    }
+}
+
+#[test]
+fn arguments_cut_off_in_the_middle_are_named_as_such() {
+    assert!(parse_args("{\"a\": {\"b\": 1}, \"c\": \"x").unwrap_err().contains("cut off"));
+}
+
+#[test]
+fn a_wrong_field_is_named_in_the_error() {
+    let error = check_args(&shell(), &object(json!({"path": 5}))).unwrap_err();
+    assert!(error.contains("path"), "{error}");
+}
+
+#[test]
+fn every_wrong_field_is_named_without_its_value() {
+    let args = object(json!({"timeout": "soon-secret", "colour": 1}));
+    let error = check_args(&shell(), &args).unwrap_err();
+    for field in ["path", "timeout", "colour"] {
+        assert!(error.contains(field), "{error}");
+    }
+    assert!(!error.contains("soon-secret"), "{error}");
+}
+
+#[test]
+fn a_number_written_as_text_becomes_an_integer_only_where_one_is_wanted() {
+    let args = object(json!({"path": "5", "timeout": "5"}));
+    check_args(&shell(), &args).unwrap();
+    assert_eq!(coerce_args(&shell(), &args), object(json!({"path": "5", "timeout": 5})));
+    for timeout in [json!("5.0"), json!(" 5"), json!(5.5), json!(true)] {
+        assert!(check_args(&shell(), &object(json!({"path": "a", "timeout": timeout}))).is_err(), "{timeout}");
+    }
+}
+
+#[test]
+fn a_schema_may_allow_unknown_fields() {
+    let mut def = shell();
+    def.parameters["additionalProperties"] = json!(true);
+    check_args(&def, &object(json!({"path": "a", "colour": 1}))).unwrap();
+}

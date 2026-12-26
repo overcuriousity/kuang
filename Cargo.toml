@@ -17,9 +17,11 @@ clap = { version = "4", features = ["derive"] }
 close_fds = "0.3"
 ipnet = { version = "2", features = ["serde"] }
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jsonschema = { version = "0.20", default-features = false }
 landlock = "0.4"
 libc = "0.2"
 matrix-sdk = { version = "0.21", default-features = false, features = ["e2e-encryption", "bundled-sqlite", "rustls-aws-lc-rs"], optional = true }
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rust-embed = { version = "8", features = ["debug-embed"] }
 rustix = { version = "1", features = ["event", "fs", "process"] }
@@ -35,6 +37,7 @@ tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
 
 [features]
 matrix = ["dep:matrix-sdk"]
