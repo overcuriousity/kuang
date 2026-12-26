@@ -1,0 +1,252 @@
+//! What every backend shares: the connection, refusals, the event stream and the sentences for the user.
+
+use std::time::Duration;
+
+use oc_kit::config::Secret;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use reqwest::{Response, StatusCode};
+use serde_json::Value;
+use url::Url;
+
+use crate::config::BackendConfig;
+use crate::error::Error;
+use crate::llm::types::LlmError;
+
+const CONTEXT_TOO_LARGE_PHRASES: [&str; 11] = [
+    "context length",
+    "too many tokens",
+    "maximum context",
+    "token limit",
+    "content too large",
+    "payload too large",
+    "context size",
+    "exceeds the available context",
+    "max_tokens must be at least",
+    "prompt is too long",
+    "context limit",
+];
+
+const ERROR_BODY_BYTES: usize = 64 * 1024;
+const ERROR_LOG_CHARS: usize = 2000;
+const ERROR_MESSAGE_CHARS: usize = 200;
+
+#[derive(Clone, Copy)]
+pub struct Timeouts {
+    pub connect: Duration,
+    /// The longest silence once the answer has started to arrive.
+    pub idle: Duration,
+    pub total: Duration,
+}
+
+pub(super) const TIMEOUTS: Timeouts =
+    Timeouts { connect: Duration::from_secs(10), idle: Duration::from_secs(120), total: Duration::from_secs(300) };
+
+/// The address requests go to: `base_url` of the backend, or `default`, followed by `path`.
+pub(super) fn endpoint(backend: &BackendConfig, default: Option<&str>, path: &[&str]) -> Result<Url, Error> {
+    let name = &backend.name;
+    let unusable = || Error::Config(format!("Set base_url for the backend {name} to an http or https address."));
+    let mut url = backend.base_url.clone().or_else(|| default?.parse().ok()).ok_or_else(unusable)?;
+    // Anthropic addresses are often given with the version, so it is not added a second time.
+    let versioned = path.first() == Some(&"v1")
+        && url.path_segments().and_then(|mut segments| segments.rfind(|s| !s.is_empty())) == Some("v1");
+    url.path_segments_mut().map_err(|()| unusable())?.pop_if_empty().extend(&path[usize::from(versioned)..]);
+    Ok(url)
+}
+
+pub(super) struct Http {
+    client: reqwest::Client,
+    url: Url,
+    key: Option<Secret>,
+    idle: Duration,
+}
+
+impl Http {
+    /// `key_header` says how this kind of server wants to be given the key.
+    pub(super) fn new(
+        backend: &BackendConfig,
+        url: Url,
+        mut headers: HeaderMap,
+        key_header: impl FnOnce(&str) -> (HeaderName, String),
+        timeouts: Timeouts,
+    ) -> Result<Self, Error> {
+        let name = &backend.name;
+        let key = backend.api_key.as_ref().map(|k| k.expose().trim()).filter(|k| !k.is_empty());
+        if let Some(key) = key {
+            let (header, value) = key_header(key);
+            let mut value = HeaderValue::from_str(&value).map_err(|_| {
+                Error::Config(format!("The api_key of the backend {name} has characters that cannot be sent."))
+            })?;
+            value.set_sensitive(true);
+            headers.insert(header, value);
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .default_headers(headers)
+            .connect_timeout(timeouts.connect)
+            .timeout(timeouts.total)
+            .build()
+            .map_err(|e| Error::Config(format!("Cannot set up the connection for the backend {name}: {e}.")))?;
+        Ok(Self { client, url, key: key.map(Secret::new), idle: timeouts.idle })
+    }
+
+    /// The host and port, as a person would name the server.
+    pub(super) fn host(&self) -> String {
+        let host = self.url.host_str().unwrap_or_default();
+        match self.url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        }
+    }
+
+    pub(super) async fn post(&self, body: &Value) -> Result<Reading, LlmError> {
+        let response = self.client.post(self.url.clone()).json(body).send().await.map_err(send_error)?;
+        if !response.status().is_success() {
+            return Err(self.refusal(response).await);
+        }
+        Ok(Reading { response, idle: self.idle, started: false })
+    }
+
+    /// An error object that arrived inside an answer.
+    pub(super) fn reported(&self, error: &Value) -> LlmError {
+        if says_context_too_large(&error.to_string()) {
+            return LlmError::ContextTooLarge;
+        }
+        let message = error.get("message").unwrap_or(error);
+        let message = message.as_str().map_or_else(|| message.to_string(), str::to_owned);
+        let message = self.quoted(&message);
+        LlmError::BadResponse(format!("The model server reported an error: {}.", message.trim_end_matches('.')))
+    }
+
+    pub(super) fn stopped_early(&self, reason: &str) -> LlmError {
+        LlmError::BadResponse(format!(
+            "The model server stopped the answer early with the reason {}. Try again.",
+            self.quoted(reason)
+        ))
+    }
+
+    /// Server text that goes into a sentence: one line, without the key, not too long.
+    fn quoted(&self, text: &str) -> String {
+        let text = self.without_key(text);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        shortened(&text, ERROR_MESSAGE_CHARS)
+    }
+
+    async fn refusal(&self, mut response: Response) -> LlmError {
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok())
+            .map(Duration::from_secs);
+        let mut body = Vec::new();
+        while body.len() < ERROR_BODY_BYTES {
+            match response.chunk().await {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                _ => break,
+            }
+        }
+        let body = String::from_utf8_lossy(&body);
+        // Redact before shortening, so that no part of a key survives the cut.
+        let shown = shortened(&self.without_key(&body), ERROR_LOG_CHARS);
+        tracing::warn!(status = status.as_u16(), body = %shown, "the model server refused a request");
+        match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => LlmError::Unauthorized,
+            StatusCode::TOO_MANY_REQUESTS => LlmError::RateLimited { retry_after },
+            StatusCode::PAYLOAD_TOO_LARGE => LlmError::ContextTooLarge,
+            StatusCode::BAD_REQUEST if says_context_too_large(&body) => LlmError::ContextTooLarge,
+            _ => LlmError::Status(status.as_u16()),
+        }
+    }
+
+    fn without_key(&self, text: &str) -> String {
+        match &self.key {
+            Some(key) => text.replace(key.expose(), "[API-KEY-REDACTED]"),
+            None => text.to_owned(),
+        }
+    }
+}
+
+/// The body of an answer as it arrives.
+pub(super) struct Reading {
+    response: Response,
+    idle: Duration,
+    started: bool,
+}
+
+impl Reading {
+    /// Appends what arrives next to `buffer`; `false` when nothing more will come.
+    /// `complete` says that the answer already has its ending, so a lost connection costs nothing.
+    pub(super) async fn read_into(&mut self, buffer: &mut Vec<u8>, complete: bool) -> Result<bool, LlmError> {
+        // A local server may spend minutes on the prompt, so silence counts only once the body has started.
+        let next = if self.started {
+            match tokio::time::timeout(self.idle, self.response.chunk()).await {
+                Ok(next) => next,
+                Err(_) if complete => return Ok(false),
+                Err(_) => return Err(LlmError::TimedOut),
+            }
+        } else {
+            self.response.chunk().await
+        };
+        match next {
+            Ok(Some(chunk)) => {
+                self.started |= !chunk.is_empty();
+                buffer.extend_from_slice(&chunk);
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            // Some servers drop the connection instead of ending the response.
+            Err(_) if complete => Ok(false),
+            Err(e) if e.is_timeout() => Err(LlmError::TimedOut),
+            Err(_) => Err(bad("the connection broke off")),
+        }
+    }
+}
+
+/// Hands every whole line in `buffer` to `line` and removes it, until `line` answers that the stream has ended.
+pub(super) fn take_lines(
+    buffer: &mut Vec<u8>,
+    mut line: impl FnMut(&[u8]) -> Result<bool, LlmError>,
+) -> Result<(), LlmError> {
+    let mut start = 0;
+    while let Some(length) = buffer[start..].iter().position(|b| *b == b'\n') {
+        let done = line(&buffer[start..start + length])?;
+        start += length + 1;
+        if done {
+            break;
+        }
+    }
+    buffer.drain(..start);
+    Ok(())
+}
+
+/// The value of a `name:` line of an event stream.
+pub(super) fn field<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    Some(line.strip_prefix(name)?.strip_prefix(b":")?.trim_ascii())
+}
+
+fn send_error(e: reqwest::Error) -> LlmError {
+    // A connect timeout is both; the server was never reached.
+    if e.is_connect() {
+        LlmError::Unreachable
+    } else if e.is_timeout() {
+        LlmError::TimedOut
+    } else {
+        bad("the connection broke off")
+    }
+}
+
+pub(super) fn bad(what: &str) -> LlmError {
+    LlmError::BadResponse(format!("The model server's answer could not be read ({what}). Try again."))
+}
+
+fn shortened(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+fn says_context_too_large(text: &str) -> bool {
+    let text = text.to_lowercase();
+    CONTEXT_TOO_LARGE_PHRASES.iter().any(|p| text.contains(p))
+}

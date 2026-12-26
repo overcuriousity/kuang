@@ -37,6 +37,7 @@ matrix = ["dep:matrix-sdk"]
 futures-util = "0.3"
 oc-check = { git = "https://github.com/overcuriousity/overcuriousity-dev-manifest", tag = "v2026.12.2" }
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [lints.rust]

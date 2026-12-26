@@ -1,0 +1,136 @@
+//! The backends of one role, asked in order until one answers.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::config::BackendConfig;
+use crate::error::Error;
+use crate::llm::Backend;
+use crate::llm::types::{Completion, LlmError, Request};
+
+const RATE_LIMIT_WAITS: u32 = 5;
+const FIRST_WAIT: Duration = Duration::from_secs(2);
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+/// A configured backend and the connection to it. Roles that name the same backend share one.
+pub struct NamedBackend {
+    pub config: BackendConfig,
+    pub backend: Backend,
+}
+
+impl NamedBackend {
+    pub fn new(config: &BackendConfig) -> Result<Self, Error> {
+        Ok(Self { config: config.clone(), backend: Backend::new(config)? })
+    }
+}
+
+pub enum Progress<'a> {
+    Delta(&'a str),
+    /// The attempt that sent the text so far has failed: drop that text.
+    Restarted,
+}
+
+/// Why no answer came, and from which backend the last reason was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolError {
+    pub error: LlmError,
+    pub backend: String,
+    pub host: String,
+}
+
+impl std::fmt::Display for PoolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { error, backend, host } = self;
+        match error {
+            LlmError::Unauthorized => {
+                write!(f, "The model server refused the key for backend {backend}. Check api_key.")
+            }
+            LlmError::Unreachable => {
+                write!(f, "The model server at {host} cannot be reached. Check that it is running.")
+            }
+            other => other.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for PoolError {}
+
+pub struct Pool {
+    backends: Vec<Arc<NamedBackend>>,
+}
+
+impl Pool {
+    /// `backends` must not be empty.
+    pub fn new(backends: Vec<Arc<NamedBackend>>) -> Self {
+        Self { backends }
+    }
+
+    pub fn primary(&self) -> &BackendConfig {
+        &self.backends[0].config
+    }
+
+    /// The answer and the name of the backend that gave it.
+    pub async fn call(
+        &self,
+        req: &Request<'_>,
+        on: &mut (dyn FnMut(Progress<'_>) + Send),
+    ) -> Result<(Completion, String), PoolError> {
+        let mut failure = PoolError {
+            error: LlmError::BadResponse("No model server is set. Set app.roles.base to a backend.".into()),
+            backend: String::new(),
+            host: String::new(),
+        };
+        for (position, named) in self.backends.iter().enumerate() {
+            let name = &named.config.name;
+            let has_next = position + 1 < self.backends.len();
+            match ask(named, req, has_next, on).await {
+                Ok(completion) => return Ok((completion, name.clone())),
+                Err(error) => {
+                    tracing::warn!(backend = %name, %error, "the backend failed");
+                    failure = PoolError { error, backend: name.clone(), host: named.backend.host() };
+                }
+            }
+            // Another backend would only hide that the conversation has to be shortened.
+            if failure.error == LlmError::ContextTooLarge {
+                break;
+            }
+        }
+        Err(failure)
+    }
+}
+
+/// Asks one backend, waiting while it says that it is busy.
+async fn ask(
+    named: &NamedBackend,
+    req: &Request<'_>,
+    has_next: bool,
+    on: &mut (dyn FnMut(Progress<'_>) + Send),
+) -> Result<Completion, LlmError> {
+    let req = Request { max_tokens: req.max_tokens.min(named.config.max_tokens), ..*req };
+    let mut backoff = FIRST_WAIT;
+    let mut waits = 0;
+    loop {
+        let mut shown = false;
+        let result = named
+            .backend
+            .complete(&req, &mut |text: &str| {
+                shown = true;
+                on(Progress::Delta(text));
+            })
+            .await;
+        if result.is_err() && shown {
+            on(Progress::Restarted);
+        }
+        let Err(LlmError::RateLimited { retry_after }) = result else {
+            return result;
+        };
+        let wait = retry_after.unwrap_or(backoff);
+        // A long wait is not worth it while another backend can answer now.
+        if waits == RATE_LIMIT_WAITS || (has_next && wait > LONGEST_WAIT) {
+            return result;
+        }
+        tokio::time::sleep(wait.min(LONGEST_WAIT)).await;
+        waits += 1;
+        backoff = (backoff * 2).min(LONGEST_WAIT);
+    }
+}

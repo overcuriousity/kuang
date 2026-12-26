@@ -5,7 +5,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{Response, StatusCode, header};
+use axum::http::{HeaderMap, Response, StatusCode, Uri, header};
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use url::Url;
@@ -34,7 +34,10 @@ const DONE: &str = "data: [DONE]\n\n";
 struct Inner {
     replies: VecDeque<Reply>,
     requests: Vec<Value>,
+    seen: Vec<(String, HeaderMap)>,
     calls: u32,
+    /// Speaks the Anthropic Messages API instead of Chat Completions.
+    anthropic: bool,
 }
 
 pub struct ModelServer {
@@ -44,10 +47,18 @@ pub struct ModelServer {
 
 impl ModelServer {
     pub async fn start() -> Self {
-        let inner = Arc::new(Mutex::new(Inner::default()));
+        Self::serve(false, "/v1").await
+    }
+
+    pub async fn anthropic() -> Self {
+        Self::serve(true, "").await
+    }
+
+    async fn serve(anthropic: bool, base: &str) -> Self {
+        let inner = Arc::new(Mutex::new(Inner { anthropic, ..Inner::default() }));
         let app = Router::new().fallback(answer).with_state(inner.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap()).parse().unwrap();
+        let url = format!("http://{}{base}", listener.local_addr().unwrap()).parse().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self { url, inner }
     }
@@ -63,15 +74,22 @@ impl ModelServer {
     pub fn requests(&self) -> Vec<Value> {
         self.inner.lock().unwrap().requests.clone()
     }
+
+    /// The path and headers of every request.
+    pub fn seen(&self) -> Vec<(String, HeaderMap)> {
+        self.inner.lock().unwrap().seen.clone()
+    }
 }
 
-async fn answer(State(inner): State<Arc<Mutex<Inner>>>, body: Bytes) -> Response<Body> {
+async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response<Body> {
     let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let usage = request["stream_options"]["include_usage"] == json!(true);
-    let broken = broken_history(&request);
-    let (reply, first_call) = {
+    let (reply, first_call, anthropic) = {
         let mut inner = inner.lock().unwrap();
+        let anthropic = inner.anthropic;
+        let broken = if anthropic { broken_blocks(&request) } else { broken_history(&request) };
         inner.requests.push(request);
+        inner.seen.push((uri.path().to_owned(), headers));
         if let Some(why) = broken {
             let body = json!({"error": {"message": why}}).to_string();
             return respond(400, "application/json", body.into_bytes());
@@ -81,14 +99,21 @@ async fn answer(State(inner): State<Arc<Mutex<Inner>>>, body: Bytes) -> Response
         if let Some(Reply::Calls(_, calls)) = &reply {
             inner.calls += calls.len() as u32;
         }
-        (reply, first_call)
+        (reply, first_call, anthropic)
+    };
+    let text_events = |text: &str, reason: &str, usage: bool| {
+        if anthropic { message_events(Some(text), &[], 0, reason) } else { text_events(text, reason, usage) }
     };
     match reply {
         None => respond(500, "application/json", br#"{"error":"no reply queued"}"#.to_vec()),
         Some(Reply::Text(text)) => stream(text_events(&text, "stop", usage)),
         Some(Reply::Truncated(text)) => stream(text_events(&text, "length", usage)),
         Some(Reply::Empty) => stream(text_events("", "stop", usage)),
-        Some(Reply::Calls(text, calls)) => stream(call_events(text.as_deref(), &calls, first_call, usage)),
+        Some(Reply::Calls(text, calls)) => stream(if anthropic {
+            message_events(text.as_deref(), &calls, first_call, "tool_calls")
+        } else {
+            call_events(text.as_deref(), &calls, first_call, usage)
+        }),
         Some(Reply::Cut(after)) => {
             let mut body = text_events("This answer is cut off before it ends.", "stop", usage);
             body.truncate(after.min(body.len() - DONE.len()));
@@ -124,6 +149,68 @@ fn broken_history(request: &Value) -> Option<&'static str> {
         }
     }
     (!open.is_empty()).then_some("a tool call has no result")
+}
+
+/// What the Messages API refuses: two neighbours of one role, or a tool use without its result next.
+fn broken_blocks(request: &Value) -> Option<&'static str> {
+    let messages = request["messages"].as_array()?;
+    if messages.first().is_some_and(|m| m["role"] != "user") {
+        return Some("the first message is not from the user");
+    }
+    if messages.windows(2).any(|w| w[0]["role"] == w[1]["role"]) {
+        return Some("two neighbouring messages have the same role");
+    }
+    let ids = |m: &Value, kind: &str, key: &str| -> Vec<String> {
+        let blocks = m["content"].as_array().into_iter().flatten();
+        blocks.filter(|b| b["type"] == kind).filter_map(|b| b[key].as_str().map(str::to_owned)).collect()
+    };
+    let mut open: Vec<String> = Vec::new();
+    for message in messages {
+        let mut results = ids(message, "tool_result", "tool_use_id");
+        results.sort();
+        open.sort();
+        if results != open {
+            return Some("tool results do not match the tool uses before them");
+        }
+        open = ids(message, "tool_use", "id");
+    }
+    (!open.is_empty()).then_some("a tool use has no result")
+}
+
+/// An answer as the Messages API streams it; `reason` uses the Chat Completions words.
+fn message_events(text: Option<&str>, calls: &[(String, String)], first: u32, reason: &str) -> Vec<u8> {
+    let reason = match reason {
+        "length" => "max_tokens",
+        "tool_calls" => "tool_use",
+        _ => "end_turn",
+    };
+    let usage = json!({"input_tokens": 5, "cache_creation_input_tokens": 2,
+        "cache_read_input_tokens": 4, "output_tokens": 1});
+    let mut events = vec![json!({"type": "message_start", "message": {"content": [], "usage": usage}})];
+    events.push(json!({"type": "ping"}));
+    let mut index = 0;
+    let mut block = |start: Value, deltas: Vec<Value>| {
+        events.push(json!({"type": "content_block_start", "index": index, "content_block": start}));
+        for delta in deltas {
+            events.push(json!({"type": "content_block_delta", "index": index, "delta": delta}));
+        }
+        events.push(json!({"type": "content_block_stop", "index": index}));
+        index += 1;
+    };
+    if let Some(text) = text.filter(|t| !t.is_empty()) {
+        let deltas = pieces(text).into_iter().map(|p| json!({"type": "text_delta", "text": p})).collect();
+        block(json!({"type": "text", "text": ""}), deltas);
+    }
+    for (number, (name, arguments)) in calls.iter().enumerate() {
+        let id = format!("toolu_{}", first + number as u32);
+        let parts = pieces(arguments).into_iter();
+        let deltas = parts.map(|p| json!({"type": "input_json_delta", "partial_json": p})).collect();
+        block(json!({"type": "tool_use", "id": id, "name": name, "input": {}}), deltas);
+    }
+    events.push(json!({"type": "message_delta", "delta": {"stop_reason": reason}, "usage": {"output_tokens": 7}}));
+    events.push(json!({"type": "message_stop"}));
+    let line = |e: &Value| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap_or_default());
+    events.iter().map(line).collect::<String>().into_bytes()
 }
 
 fn stream(body: Vec<u8>) -> Response<Body> {
