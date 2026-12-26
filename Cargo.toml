@@ -14,18 +14,24 @@ oc-kit = { git = "https://github.com/overcuriousity/overcuriousity-dev-manifest"
 askama = "0.16"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
+close_fds = "0.3"
 ipnet = { version = "2", features = ["serde"] }
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+landlock = "0.4"
+libc = "0.2"
 matrix-sdk = { version = "0.21", default-features = false, features = ["e2e-encryption", "bundled-sqlite", "rustls-aws-lc-rs"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rust-embed = { version = "8", features = ["debug-embed"] }
+rustix = { version = "1", features = ["event", "fs", "process"] }
 sd-notify = "0.5"
+seccompiler = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate", "time", "json"] }
 thiserror = "2"
 time = "0.3"
 tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = { version = "2", features = ["serde"] }

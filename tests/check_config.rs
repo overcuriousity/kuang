@@ -14,6 +14,11 @@ model = "m"
 base = ["local"]
 "#;
 
+// Not in /tmp: commands can use everything there, so a data directory in it is refused.
+fn tempdir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/var/tmp").unwrap()
+}
+
 fn run(dir: &Path, toml: &str) -> Output {
     let file = dir.join("config.toml");
     std::fs::write(&file, toml).unwrap();
@@ -31,7 +36,7 @@ fn config(app: &str, rest: &str) -> String {
 }
 
 fn refusal(toml: &str) -> String {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir();
     let out = run(dir.path(), toml);
     assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
     String::from_utf8(out.stderr).unwrap()
@@ -44,7 +49,7 @@ fn assert_refused(toml: &str, sentence: &str) {
 
 #[test]
 fn check_config_prints_bind_and_public_url() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir();
     let out = run(dir.path(), &config("owner = \"mario\"", BACKEND));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "bind=127.0.0.1:9123\npublic_url=https://k.example.org\n");
@@ -134,4 +139,19 @@ fn an_answer_must_fit_inside_the_context() {
     for lines in ["context_size = 4096", "context_size = 2000\nmax_tokens = 2001"] {
         assert_refused(&with(lines), "Set max_tokens for the backend local below its context_size.");
     }
+}
+
+#[test]
+fn a_sandbox_path_that_would_expose_the_data_directory_is_refused() {
+    let toml = config("owner = \"mario\"", &format!("{BACKEND}\n[app.sandbox]\nread_paths = [\"/var\"]"));
+    assert_refused(&toml, "app.sandbox.read_paths has /var, which would let commands reach ");
+}
+
+#[test]
+fn a_data_directory_that_commands_could_use_is_refused() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let out = run(dir.path(), &config("owner = \"mario\"", BACKEND));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success());
+    assert!(stderr.contains("Commands can use everything in /tmp, so "), "{stderr}");
 }

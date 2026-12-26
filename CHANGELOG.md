@@ -7,3 +7,4 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 ### Added
 
 - Server with sign-in, account page with API tokens, `check-config`, `user add` and `user set-password`.
+- Sandbox for commands and file access. Its settings are under `[app.sandbox]`, and `check-config` checks them.

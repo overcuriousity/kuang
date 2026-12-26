@@ -11,6 +11,8 @@ pub enum Error {
     #[error("A run or step cannot be changed that way.")]
     Impossible,
     #[error("{0}")]
+    Sandbox(String),
+    #[error("{0}")]
     Kit(#[from] OcError),
 }
 
@@ -27,7 +29,7 @@ impl From<Error> for OcError {
             Error::Config(m) => OcError::Config(m),
             Error::Database(e) => e.into(),
             e @ Error::RunEnded => OcError::Conflict(e.to_string()),
-            e @ Error::Impossible => OcError::internal(e),
+            e @ (Error::Impossible | Error::Sandbox(_)) => OcError::internal(e),
             Error::Kit(e) => e,
         }
     }

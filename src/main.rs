@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use kuang::config::{APP, Settings};
+use kuang::sandbox::{self, policy};
 use kuang::{Error, app, db};
 use oc_kit::OcError;
 use oc_kit::config::{OcConfig, load, load_for_check};
@@ -30,6 +31,12 @@ enum Command {
     /// Manage accounts.
     #[command(subcommand)]
     User(UserCommand),
+    /// Supervise one confined operation.
+    #[command(hide = true)]
+    SandboxRun,
+    /// Confine this process, then do the operation.
+    #[command(hide = true)]
+    SandboxExec,
 }
 
 #[derive(Subcommand)]
@@ -46,13 +53,23 @@ enum UserCommand {
     SetPassword { username: String },
 }
 
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    // These two handle hostile commands, so they start with no threads, settings or open files.
+    match cli.command {
+        Some(Command::SandboxRun) => sandbox::child::supervise(),
+        Some(Command::SandboxExec) => sandbox::child::confined(),
+        _ => start(cli),
+    }
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn start(cli: Cli) -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .with_writer(std::io::stderr)
         .init();
-    match run(Cli::parse()).await {
+    match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if let Error::Kit(OcError::Internal(detail)) = &e {
@@ -70,8 +87,10 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::CheckConfig => check_config(config),
         Command::Serve => {
             let (cfg, settings, pool) = open(config).await?;
+            confinement(&cfg, &settings, config)?;
             serve(cfg, settings, pool).await
         }
+        Command::SandboxRun | Command::SandboxExec => Err(Error::Impossible),
         Command::User(UserCommand::Add { username, admin, display_name }) => {
             let (_, _, pool) = open(config).await?;
             let pw = password::generate(20);
@@ -102,9 +121,15 @@ fn settings(cfg: &OcConfig) -> Result<Settings, Error> {
     Ok(settings)
 }
 
+fn confinement(cfg: &OcConfig, settings: &Settings, config: Option<&Path>) -> Result<policy::Policy, Error> {
+    let data = cfg.data_dir(APP);
+    policy::build(&settings.sandbox, &data.join("workspace"), &policy::protected(&data, config))
+}
+
 fn check_config(config: Option<&Path>) -> Result<(), Error> {
     let cfg: OcConfig = load_for_check(APP, config)?;
-    settings(&cfg)?;
+    let settings = settings(&cfg)?;
+    confinement(&cfg, &settings, config)?;
     println!("bind={}\npublic_url={}", cfg.bind, cfg.deployment()?.origin);
     Ok(())
 }

@@ -1,0 +1,42 @@
+pub mod child;
+pub mod policy;
+mod run;
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+pub use policy::{Policy, Unavailable, unavailable};
+pub use run::{Finished, Sandbox};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Op {
+    Shell {
+        command: String,
+    },
+    /// Relative paths start at the workspace.
+    Read {
+        path: PathBuf,
+        max_bytes: u64,
+    },
+    /// The content is what `Sandbox::run` gets as `stdin`.
+    Write {
+        path: PathBuf,
+    },
+}
+
+/// Travels as one JSON line, followed by the content to write.
+#[derive(Serialize, Deserialize)]
+struct Request {
+    policy: Policy,
+    workspace: PathBuf,
+    op: Op,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Report {
+    /// None when a signal ended the operation.
+    code: Option<i32>,
+    /// Why nothing was run.
+    refused: Option<String>,
+}

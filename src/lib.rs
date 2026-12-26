@@ -5,6 +5,7 @@ pub mod error;
 pub mod llm;
 #[cfg(feature = "matrix")]
 pub mod matrix;
+pub mod sandbox;
 pub mod state;
 pub mod store;
 pub mod tools;
