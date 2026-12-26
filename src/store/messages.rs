@@ -65,9 +65,11 @@ pub(super) async fn insert(
 }
 
 /// Call ids without a result, matched in order because some servers repeat ids between answers.
-pub(super) async fn open_calls(db: &mut SqliteConnection, run: i64) -> Result<Vec<String>, Error> {
+pub(super) async fn open_calls(db: &mut SqliteConnection, thread: i64, run: i64) -> Result<Vec<String>, Error> {
     let rows = sqlx::query!(
-        r#"SELECT tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id FROM messages WHERE run_id = ? ORDER BY id"#,
+        r#"SELECT tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id FROM messages
+           WHERE thread_id = ? AND run_id = ? AND archived_at IS NULL ORDER BY id"#,
+        thread,
         run
     )
     .fetch_all(db)

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE steps SET status = 'started' WHERE id = ? AND status = 'approved' AND ended_at IS NULL\n             AND EXISTS (SELECT 1 FROM runs WHERE id = steps.run_id AND status IN ('queued','running','waiting'))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "e6623ebdd799441d5338740d78a57f4d71a04a03e1ee8cb19c5340a43a2deb91"
+}

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT call_id AS \"call_id!\" FROM steps\n               WHERE run_id = ? AND status = 'started' AND ended_at IS NULL AND call_id IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "call_id!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "call_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "e96e522fb6b3213a32972842c2b90ca416edd5b666aef840c87f62ae92b537e4"
+}
