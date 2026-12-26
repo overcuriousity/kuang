@@ -61,6 +61,8 @@ async fn close(store: &Store, tools: &[ToolDef], step: &Step) -> Result<(), Erro
         outside: false,
         elapsed: Duration::ZERO,
     };
-    store.end_step(step.id, end, messages.into_iter().collect()).await?;
+    if !store.end_step(step.id, end, messages.into_iter().collect()).await? {
+        tracing::warn!(step = step.id, run = step.run_id, "a step left by the last start was already closed");
+    }
     Ok(())
 }

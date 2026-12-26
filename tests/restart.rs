@@ -10,7 +10,7 @@ use axum::Router;
 use axum::routing::get;
 use kuang::config::Permission;
 use kuang::engine::Advance;
-use kuang::store::{Message, Role, RunStatus};
+use kuang::store::{Message, RunStatus};
 use serde_json::json;
 use support::engine::{Fixture, calls, engine, engine_with, until};
 use support::model_server::Reply;
@@ -130,7 +130,10 @@ async fn an_interrupted_command_is_not_repeated() {
     let mut f = engine().await;
     let sleep = unique_sleep();
     let command = format!("echo ran >> marker; {sleep}");
-    f.server.reply(calls(&[("execute_shell", json!({"command": command, "timeout": 120}))]));
+    f.server.reply(calls(&[
+        ("execute_shell", json!({"command": command, "timeout": 120})),
+        ("execute_shell", json!({"command": "echo second >> marker; cat marker"})),
+    ]));
     f.server.reply(Reply::Text("I will check.".into()));
     let run = f.send("go").await;
     f.advance(&run).await;
@@ -141,9 +144,11 @@ async fn an_interrupted_command_is_not_repeated() {
 
     assert_eq!(f.steps(&run).await, ["model done", "tool unknown"]);
     assert_eq!(f.drive(&run).await.status, RunStatus::Done);
-    assert_eq!(f.steps(&run).await, ["model done", "tool unknown", "model done"]);
-    assert_eq!(marker(&f), "ran\n");
-    assert_eq!(answers(&f.messages(&run).await), [("call_0", STOPPED)]);
+    assert_eq!(f.steps(&run).await, ["model done", "tool unknown", "tool done", "model done"]);
+    assert_eq!(marker(&f), "ran\nsecond\n");
+    let messages = f.messages(&run).await;
+    let second = "<outside source=\"execute_shell\">ran\nsecond\n[exit code 0]</outside>";
+    assert_eq!(answers(&messages), [("call_0", STOPPED), ("call_1", second)]);
 }
 
 #[tokio::test]
@@ -183,23 +188,19 @@ async fn cancelling_stops_the_command_and_answers_open_calls() {
     f.advance(&run).await;
     let cancel = CancellationToken::new();
 
-    let (advanced, step) = tokio::join!(f.engine.advance(run.id, &cancel), async {
+    let (advanced, ()) = tokio::join!(f.engine.advance(run.id, &cancel), async {
         until_running(&sleep, 1).await;
-        let step = f.store.store.open_steps(run.id).await.unwrap().remove(0);
         cancel.cancel();
-        step
     });
 
     assert_eq!(advanced.unwrap(), Advance::Again);
     assert_eq!(running(&sleep), 0);
     assert!(f.store.store.end_run(run.id, RunStatus::Cancelled, None).await.unwrap());
-    assert!(!support::end_as_done(&f.store.store, step.id).await, "a late result was saved");
     let messages = f.messages(&run).await;
     let results = answers(&messages);
-    assert_eq!(results.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ["call_0", "call_1"]);
-    assert_eq!(results[1].1, "Not done: the run was stopped.");
+    let stopped = "The call was stopped while it ran. It may or may not have happened. Check before repeating it.";
+    assert_eq!(results, [("call_0", stopped), ("call_1", "Not done: the run was stopped.")]);
     assert!(!f.place.workspace.join("a.txt").exists());
-    assert_eq!(messages.iter().filter(|m| m.role == Role::Tool).count(), 2);
     let next = f.ask("are you there?").await;
     assert_eq!(next.status, RunStatus::Done);
     assert_eq!(f.last(&next).await.content, "Still here.");

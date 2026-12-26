@@ -67,14 +67,15 @@ impl Store {
         Ok(rows.into_iter().map(|row| (row.id, row.thread_id)).collect())
     }
 
-    /// How many steps of this call ended with `output` since the model last answered, after which some servers give
-    /// the same id to another call.
+    /// How many steps of this call ended with `output` since a call with this id last had an answer. Some servers give
+    /// the same id to another call later.
     pub async fn interrupted_attempts(&self, run: i64, call_id: &str, output: &str) -> Result<u32, Error> {
         Ok(sqlx::query_scalar!(
             r#"SELECT COUNT(*) AS "count: u32" FROM steps
                WHERE run_id = ?1 AND kind = 'tool' AND status = 'failed' AND call_id = ?2 AND output = ?3
                AND seq > (SELECT COALESCE(MAX(seq), 0) FROM steps
-                          WHERE run_id = ?1 AND kind = 'model' AND status = 'done')"#,
+                          WHERE run_id = ?1 AND kind = 'tool' AND call_id = ?2 AND ended_at IS NOT NULL
+                          AND (status <> 'failed' OR output <> ?3))"#,
             run,
             call_id,
             output
@@ -128,7 +129,7 @@ impl Store {
         call_id: Option<&str>,
         input: &Value,
     ) -> Result<Step, Error> {
-        if !matches!(status, StepStatus::Waiting | StepStatus::Started | StepStatus::Failed) {
+        if !matches!(status, StepStatus::Waiting | StepStatus::Started) {
             return Err(Error::Impossible);
         }
         let now = OffsetDateTime::now_utc();
@@ -323,8 +324,8 @@ impl Store {
         Ok(self.close_step(step, end, Vec::new(), Some(reason)).await?.map(|closed| (closed.run, closed.thread)))
     }
 
-    /// `decline`, the reason for declining, ends only a waiting step and answers its call in the same transaction, so that no other decision
-    /// and no start can come in between.
+    /// `decline`, the reason for declining, ends only a waiting step and answers its call in the same transaction, so
+    /// that no other decision and no start can come in between.
     async fn close_step(
         &self,
         step: i64,
@@ -335,13 +336,12 @@ impl Store {
         let outside = end.outside || messages.iter().any(|m| m.outside);
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
-        // 'failed' without an end time is a call that was rejected before it could start.
         let waiting_only = decline.is_some();
         let Some(ended) = sqlx::query!(
             r#"UPDATE steps SET status = ?1, output = ?2, backend = ?3, tokens_in = ?4, tokens_out = ?5,
                                 outside = ?6, ended_at = ?7
                WHERE id = ?8 AND ended_at IS NULL
-                     AND (status = 'started' OR (?1 = 'failed' AND status IN ('waiting','approved','failed')))
+                     AND (status = 'started' OR (?1 = 'failed' AND status IN ('waiting','approved')))
                      AND (?9 = 0 OR status = 'waiting')
                RETURNING run_id, kind AS "kind: StepKind", call_id"#,
             end.status,

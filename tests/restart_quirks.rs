@@ -76,7 +76,7 @@ async fn a_later_call_with_the_same_id_has_its_own_attempts() {
         start(&t, &run, StepKind::Tool, "read_file", Some("call_0")).await;
         recover(&t.store, &defs()).await.unwrap();
     }
-    start(&t, &run, StepKind::Model, "model", None).await;
+    start(&t, &run, StepKind::Tool, "read_file", Some("call_0")).await;
     let answered = t.store.open_steps(run.id).await.unwrap()[0].id;
     assert!(support::end_as_done(&t.store, answered).await);
 

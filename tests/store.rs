@@ -223,7 +223,7 @@ async fn a_step_only_moves_the_way_recovery_can_repair() {
     let t = store().await;
     let run = new_run(&t).await;
 
-    for status in [Approved, Done, Unknown] {
+    for status in [Approved, Done, Failed, Unknown] {
         let refused = t.store.begin_step(run.id, StepKind::Tool, status, "s", None, &json!({})).await;
         assert!(matches!(refused, Err(Error::Impossible)), "{status:?}");
     }
@@ -232,11 +232,8 @@ async fn a_step_only_moves_the_way_recovery_can_repair() {
         let refused = t.store.end_step(waiting, ending(status), Vec::new()).await;
         assert!(matches!(refused, Err(Error::Impossible)), "{status:?}");
     }
-    let rejected = begin(&t.store, &run, Failed, None).await;
-    for id in [waiting, rejected] {
-        for status in [Done, Unknown] {
-            assert!(!t.store.end_step(id, ending(status), vec![message(Role::Assistant, "no")]).await.unwrap());
-        }
+    for status in [Done, Unknown] {
+        assert!(!t.store.end_step(waiting, ending(status), vec![message(Role::Assistant, "no")]).await.unwrap());
     }
     assert!(t.store.approve_step(waiting).await.unwrap());
     for status in [Done, Unknown] {
@@ -246,7 +243,6 @@ async fn a_step_only_moves_the_way_recovery_can_repair() {
     assert_eq!(t.store.run(run.id).await.unwrap().tokens, 0);
 
     assert!(t.store.end_step(waiting, ending(Failed), Vec::new()).await.unwrap());
-    assert!(t.store.end_step(rejected, ending(Failed), Vec::new()).await.unwrap());
     let still_waiting = begin(&t.store, &run, Waiting, None).await;
     assert!(t.store.end_step(still_waiting, ending(Failed), Vec::new()).await.unwrap());
     for status in [Done, Failed, Unknown] {
