@@ -76,8 +76,7 @@ impl Runner {
     /// As [`Runner::cancel`]. False when a task still works on the run after all, which can no longer save anything.
     pub(crate) async fn stop(&self, run: i64) -> Result<bool, Error> {
         let inner = self.inner.clone();
-        // A task of its own, so that it is done in full also when the caller goes away.
-        tokio::spawn(async move { inner.stop(run).await }).await.map_err(OcError::internal)?
+        to_the_end(async move { inner.stop(run).await }).await
     }
 
     /// Lets every step under way end, for a while. What is left then is dealt with by `recover` at the next start.
@@ -90,6 +89,14 @@ impl Runner {
             tasks.shutdown().await;
         }
     }
+}
+
+/// Does the work in a task of its own, so that it is done in full also when the caller goes away. A web server drops
+/// what it is doing for a request once the browser has gone.
+pub(crate) async fn to_the_end<T: Send + 'static>(
+    work: impl Future<Output = Result<T, Error>> + Send + 'static,
+) -> Result<T, Error> {
+    tokio::spawn(work).await.map_err(OcError::internal)?
 }
 
 impl Inner {

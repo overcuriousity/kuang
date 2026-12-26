@@ -14,7 +14,7 @@ use sqlx::SqlitePool;
 
 use crate::config::{APP, Settings, secrets};
 use crate::engine::prompt::Prompts;
-use crate::engine::{Engine, EngineParts, Runner, recover};
+use crate::engine::{Engine, EngineParts, Runner};
 use crate::error::Error;
 use crate::llm::{NamedBackend, Pool};
 use crate::sandbox::Sandbox;
@@ -33,9 +33,8 @@ struct Files;
 /// How many events a page or a client may fall behind.
 const EVENTS: usize = 1024;
 
-/// Puts together what works on the threads, and goes on with what a stop of the server left. There must be no other
-/// server on the same data.
-pub async fn service(
+/// Puts together what works on the threads. Nothing begins before `Service::resume`.
+pub fn service(
     cfg: &OcConfig,
     settings: Arc<Settings>,
     data: &Path,
@@ -69,8 +68,7 @@ pub async fn service(
         redactor,
         timezone: settings.timezone.clone(),
     }));
-    let open = recover(&store, engine.tools()).await?;
-    let runner = Runner::start(engine.clone(), open);
+    let runner = Runner::start(engine.clone(), Vec::new());
     Ok(Service::new(ServiceParts { store, engine, runner, settings, prompts, backends, shell }))
 }
 

@@ -110,9 +110,12 @@ async fn run(cli: Cli) -> Result<(), Error> {
             let sandbox = Sandbox::new(exe, policy, data.join("workspace"));
             let pool = db::open(&data).await?;
             let settings = Arc::new(settings);
-            let service = app::service(&cfg, settings.clone(), &data, pool.clone(), sandbox).await?;
+            let service = app::service(&cfg, settings.clone(), &data, pool.clone(), sandbox)?;
             let (router, _) = app::build(&cfg, settings, pool, service.clone()).await?;
-            serve(&cfg, listener, router, service).await
+            let origin = cfg.deployment()?.origin;
+            // Last, so that a start that fails has begun nothing.
+            service.resume().await?;
+            serve(&origin, listener, router, service).await
         }
         Command::SandboxRun | Command::SandboxExec => Err(Error::Impossible),
         Command::User(UserCommand::Add { username, admin, display_name }) => {
@@ -171,8 +174,8 @@ async fn open(config: Option<&Path>) -> Result<SqlitePool, Error> {
     db::open(&cfg.data_dir(APP)).await
 }
 
-async fn serve(cfg: &OcConfig, listener: TcpListener, router: Router, service: Service) -> Result<(), Error> {
-    tracing::info!("Listening on {}", cfg.deployment()?.origin);
+async fn serve(origin: &str, listener: TcpListener, router: Router, service: Service) -> Result<(), Error> {
+    tracing::info!("Listening on {origin}");
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     spawn_watchdog();
     let stopping = CancellationToken::new();

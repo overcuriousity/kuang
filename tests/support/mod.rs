@@ -51,7 +51,7 @@ pub async fn app() -> App {
     oc_kit::identity::users::create(&pool, "mario", "Mario", true, Some("pw-mario-12345"), now()).await.unwrap();
     let (cfg, settings, place) = (OcConfig::default(), Arc::new(settings()), sandbox::place());
     let sandbox = place.sandbox.clone();
-    let service = kuang::app::service(&cfg, settings.clone(), dir.path(), pool.clone(), sandbox).await.unwrap();
+    let service = kuang::app::service(&cfg, settings.clone(), dir.path(), pool.clone(), sandbox).unwrap();
     let (router, st) = kuang::app::build(&cfg, settings, pool, service).await.unwrap();
     let router = router.layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000))));
     App { router, st, cookie: String::new(), _dir: dir, _place: place }

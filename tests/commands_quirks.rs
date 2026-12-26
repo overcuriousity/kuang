@@ -241,3 +241,12 @@ async fn a_guest_can_chat_but_does_not_wait_for_an_approval_that_cannot_come() {
     let run = run_id(service.send(&f.user().await, f.thread, "write it", None).await.unwrap());
     f.waiting_step(run).await;
 }
+
+#[tokio::test]
+async fn a_command_may_come_with_a_blank_attachment() {
+    let f = engine().await;
+    for blank in ["", " \n"] {
+        let sent = f.service().send(&f.user().await, f.thread, "/good", Some(blank)).await.unwrap();
+        assert_eq!(reply(sent), "There is no finished answer to rate yet.");
+    }
+}

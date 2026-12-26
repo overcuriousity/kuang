@@ -2,6 +2,8 @@
 
 mod support;
 
+use std::future::poll_fn;
+use std::task::Poll;
 use std::time::Duration;
 
 use kuang::config::Permission;
@@ -275,4 +277,128 @@ async fn a_dropped_step_stops_its_command() {
     tokio::time::resume();
 
     until_running(&sleep, 0).await;
+}
+
+/// Lets the work be polled so many times, then drops it, as a web server does when the browser has gone.
+async fn abandon(work: impl Future, polls: usize) {
+    let mut work = Box::pin(work);
+    for _ in 0..polls {
+        if poll_fn(|context| Poll::Ready(work.as_mut().poll(context))).await.is_ready() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// Every run of the thread, the oldest first.
+async fn statuses(f: &Fixture) -> Vec<String> {
+    let query = "SELECT status FROM runs WHERE thread_id = ? ORDER BY id";
+    sqlx::query_scalar(query).bind(f.thread).fetch_all(&f.store.pool).await.unwrap()
+}
+
+async fn eventually(f: &Fixture, polls: usize, reached: impl Fn(&[String]) -> bool) {
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    for _ in 0..100 {
+        if reached(&statuses(f).await) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("after {polls} polls: {:?}", statuses(f).await);
+}
+
+#[tokio::test]
+async fn a_message_is_answered_when_its_sender_has_gone() {
+    let f = engine_with(|s| s.limits.rounds = 0).await;
+    let (service, mario) = (f.service(), f.user().await);
+    for polls in 1..30 {
+        abandon(service.send(&mario, f.thread, "Still there?", None), polls).await;
+        eventually(&f, polls, |runs| runs.iter().all(|status| status == "failed")).await;
+    }
+    assert!(!statuses(&f).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_decision_is_carried_out_when_its_sender_has_gone() {
+    let f = engine_with(|s| {
+        s.tools.insert("write_file".into(), Permission::Ask);
+    })
+    .await;
+    let (service, mario) = (f.service(), f.user().await);
+    let write = json!({"path": "a.txt", "content": "hello"});
+    for polls in 1..20 {
+        f.server.reply(calls(&[("write_file", write.clone())]));
+        let run = run_id(service.send(&mario, f.thread, "write it", None).await.unwrap());
+        let step = f.waiting_step(run).await;
+        f.server.reply(Reply::Text("Written.".into()));
+
+        abandon(service.decide(&mario, step, polls % 2 == 0), polls).await;
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let open = f.store.store.open_steps(run).await.unwrap();
+        if open.iter().any(|step| step.status == StepStatus::Waiting) {
+            // Dropped before anything was decided.
+            service.decide(&mario, step, true).await.unwrap();
+        }
+        eventually(&f, polls, |runs| runs.iter().all(|status| status == "done")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_was_decided_before_is_carried_out_when_it_is_decided_again() {
+    let f = engine_with(|s| {
+        s.tools.insert("write_file".into(), Permission::Ask);
+    })
+    .await;
+    let (service, mario) = (f.service(), f.user().await);
+    f.server.reply(calls(&[("write_file", json!({"path": "a.txt", "content": "hello"}))]));
+    f.server.reply(Reply::Text("Written.".into()));
+    let run = run_id(service.send(&mario, f.thread, "write it", None).await.unwrap());
+    let step = f.waiting_step(run).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(f.store.store.approve_step(step).await.unwrap());
+
+    assert!(service.decide(&mario, step, true).await.is_err());
+
+    assert_eq!(f.ended(run).await.status, RunStatus::Done);
+}
+
+#[tokio::test]
+async fn new_is_done_in_full_or_not_at_all() {
+    let mut in_full = 0;
+    for polls in 1..30 {
+        let f = engine_with(|s| s.limits.rounds = 0).await;
+        let (service, mario) = (f.service(), f.user().await);
+        // Never woken, so only `/new` can end them.
+        f.send("One").await;
+        f.send("Two").await;
+
+        abandon(service.send(&mario, f.thread, "/new", None), polls).await;
+
+        // The first may get its turn before it is cancelled.
+        eventually(&f, polls, |runs| {
+            *runs == ["queued", "queued"] || (runs.len() == 3 && runs[1..] == ["cancelled", "failed"])
+        })
+        .await;
+        in_full += usize::from(statuses(&f).await.len() == 3);
+    }
+    assert!(in_full > 0);
+}
+
+#[tokio::test]
+async fn no_run_goes_on_before_the_service_is_told_to() {
+    let f = engine().await;
+    let run = f.send("go").await.id;
+    let (cfg, settings) = (oc_kit::config::OcConfig::default(), std::sync::Arc::new(f.settings.clone()));
+    let (data, pool) = (f.place.workspace.parent().unwrap(), f.store.pool.clone());
+    let sandbox = f.place.sandbox.clone();
+    let service = kuang::app::service(&cfg, settings.clone(), data, pool.clone(), sandbox).unwrap();
+    let _app = kuang::app::build(&cfg, settings, pool, service.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(statuses(&f).await, ["queued"]);
+    f.server.reply(Reply::Text("Here.".into()));
+
+    service.resume().await.unwrap();
+
+    assert_eq!(f.ended(run).await.status, RunStatus::Done);
 }

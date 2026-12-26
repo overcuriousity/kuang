@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 use crate::commands::{self, Command, Input};
 use crate::config::Settings;
 use crate::engine::prompt::Prompts;
-use crate::engine::{Compacted, Engine, Runner};
+use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
 use crate::llm::NamedBackend;
 use crate::store::{NewMessage, Role, RunStatus, Store, Verdict};
@@ -72,6 +72,7 @@ impl Service {
     pub async fn send(&self, user: &User, thread: i64, text: &str, attachment: Option<&str>) -> Result<Sent, Error> {
         let parts = &self.parts;
         parts.store.owned_thread(user.id, thread).await?;
+        let attachment = attachment.filter(|attachment| !attachment.trim().is_empty());
         match commands::parse(text) {
             Input::Refused(sentence) => return Ok(Sent::Reply(sentence)),
             Input::Command(_) if attachment.is_some() => {
@@ -80,7 +81,6 @@ impl Service {
             Input::Command(command) => return self.command(user, thread, command).await,
             Input::Message => {}
         }
-        let attachment = attachment.filter(|attachment| !attachment.trim().is_empty());
         let mut content = text.trim().to_owned();
         if let Some(attachment) = attachment {
             let chars = attachment.chars().count();
@@ -97,9 +97,13 @@ impl Service {
         if content.is_empty() {
             return Err(unprocessable("Write a message first.".to_owned()));
         }
-        let run = parts.store.enqueue(thread, message(content, false, attachment.is_some())).await?;
-        parts.runner.wake(thread);
-        Ok(Sent::Run(run.id))
+        let (parts, first) = (parts.clone(), message(content, false, attachment.is_some()));
+        to_the_end(async move {
+            let run = parts.store.enqueue(thread, first).await?;
+            parts.runner.wake(thread);
+            Ok(Sent::Run(run.id))
+        })
+        .await
     }
 
     /// Changes nothing when the run has already ended.
@@ -115,15 +119,20 @@ impl Service {
         if !parts.settings.is_owner(&user.username) {
             return Err(OcError::Forbidden.into());
         }
-        if !parts.engine.decide(step, allow).await? {
-            let status = parts.store.run(run.id).await?.status;
-            return Err(match status {
+        let parts = parts.clone();
+        to_the_end(async move {
+            let decided = parts.engine.decide(step, allow).await?;
+            // Also after an earlier decision, in case nobody has woken the thread for that one.
+            parts.runner.wake(run.thread_id);
+            if decided {
+                return Ok(());
+            }
+            Err(match parts.store.run(run.id).await?.status {
                 RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled => Error::RunEnded,
                 _ => OcError::Conflict("This call has already been decided.".into()).into(),
-            });
-        }
-        parts.runner.wake(run.thread_id);
-        Ok(())
+            })
+        })
+        .await
     }
 
     pub async fn status(&self, user: &User, thread: Option<i64>) -> Result<Status, Error> {
@@ -161,6 +170,15 @@ impl Service {
         })
     }
 
+    /// Goes on with what the last stop of the server left. To be called once, before anything else, and only while no
+    /// other server uses the same data.
+    pub async fn resume(&self) -> Result<(), Error> {
+        for thread in recover(&self.parts.store, self.parts.engine.tools()).await? {
+            self.parts.runner.wake(thread);
+        }
+        Ok(())
+    }
+
     /// To be called before the process ends.
     pub async fn shutdown(&self) {
         self.parts.runner.shutdown().await;
@@ -168,7 +186,10 @@ impl Service {
 
     async fn command(&self, user: &User, thread: i64, command: Command) -> Result<Sent, Error> {
         let reply = match command {
-            Command::New => return self.start_over(thread).await,
+            Command::New => {
+                let service = self.clone();
+                return to_the_end(async move { service.start_over(thread).await }).await;
+            }
             Command::Compact => self.compact(thread).await?,
             Command::Status => self.status(user, Some(thread)).await?.to_string(),
             Command::Good => self.rate(thread, Verdict::Met).await?.to_owned(),
