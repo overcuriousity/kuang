@@ -55,12 +55,14 @@ pub fn estimate(text: &str) -> u32 {
     u32::try_from(text.len().div_ceil(3)).unwrap_or(u32::MAX)
 }
 
+pub(crate) fn estimate_message(message: &Message) -> u32 {
+    let calls = message.tool_calls.iter().map(|c| estimate(&c.name).saturating_add(estimate(&c.arguments)));
+    calls.fold(estimate(&message.content), u32::saturating_add)
+}
+
 /// For servers that report no usage.
 pub(super) fn estimate_input(req: &Request<'_>) -> u32 {
-    let messages = req.messages.iter().map(|m| {
-        let calls = m.tool_calls.iter().map(|c| estimate(&c.name) + estimate(&c.arguments));
-        calls.fold(estimate(&m.content), u32::saturating_add)
-    });
+    let messages = req.messages.iter().map(estimate_message);
     let tools =
         req.tools.iter().map(|t| estimate(&t.name) + estimate(&t.description) + estimate(&t.parameters.to_string()));
     messages.chain(tools).fold(estimate(req.system), u32::saturating_add)

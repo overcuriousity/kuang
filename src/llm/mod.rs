@@ -8,6 +8,7 @@ pub use anthropic::Anthropic;
 pub use http::Timeouts;
 pub use openai::OpenAi;
 pub use pool::{NamedBackend, Pool, PoolError, Progress};
+pub(crate) use types::estimate_message;
 pub use types::{Completion, Finish, LlmError, OnDelta, Request, estimate};
 
 use crate::config::{BackendConfig, Provider};

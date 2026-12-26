@@ -140,6 +140,14 @@ pub struct NewMessage {
     pub outside: bool,
 }
 
+/// What stands in for the archived part of a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub content: String,
+    /// Some of what was summarised did not come from the user.
+    pub outside: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct StepEnd {
     pub status: StepStatus,
