@@ -8,6 +8,7 @@ use axum::Router;
 use axum::extract::Request;
 use axum::middleware::{Next, from_fn};
 use kuang::config::Settings;
+use kuang::tools::redact::Redactor;
 use kuang::tools::{ToolOutput, Toolbox};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -27,7 +28,7 @@ pub async fn tools() -> Tools {
 
 pub async fn tools_with(settings: &Settings) -> Tools {
     let (place, store) = (place(), super::store().await);
-    let toolbox = Toolbox::new(store.store.clone(), place.sandbox.clone(), settings);
+    let toolbox = Toolbox::new(store.store.clone(), place.sandbox.clone(), settings, Redactor::new([]));
     Tools { toolbox, place, store }
 }
 

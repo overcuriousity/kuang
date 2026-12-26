@@ -13,7 +13,8 @@ use super::policy::{Policy, Unavailable, kernel_abi, unavailable};
 use super::{LEFT_RUNNING, Op, Report, Request};
 use crate::error::Error;
 
-const KEEP: usize = 64 * 1024;
+/// How much of the start and of the end of a long output is kept.
+pub const KEEP: usize = 64 * 1024;
 /// How long to wait for the supervisor to clean up once told to stop.
 const GRACE: Duration = Duration::from_secs(5);
 

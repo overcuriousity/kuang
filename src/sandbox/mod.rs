@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 pub use policy::{Policy, Unavailable, unavailable};
+pub(crate) use run::KEEP;
 pub use run::{Finished, Sandbox};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,7 +27,8 @@ pub enum Op {
     },
 }
 
-const LEFT_RUNNING: &str = "The command could not be stopped completely, so parts of it may still be running.";
+pub(crate) const LEFT_RUNNING: &str =
+    "The command could not be stopped completely, so parts of it may still be running.";
 
 /// Travels as one JSON line, followed by the content to write.
 #[derive(Serialize, Deserialize)]

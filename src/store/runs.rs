@@ -150,6 +150,57 @@ impl Store {
         })
     }
 
+    /// Saves a call that is refused before it starts: its failed step and, as its result, the reason.
+    pub async fn reject_call(
+        &self,
+        run: i64,
+        name: &str,
+        call_id: &str,
+        input: &Value,
+        reason: &str,
+    ) -> Result<(), Error> {
+        let now = OffsetDateTime::now_utc();
+        let text = input.to_string();
+        let mut tx = self.write().await?;
+        let Some(open) = sqlx::query!(
+            r#"SELECT thread_id, outside AS "outside: bool" FROM runs
+               WHERE id = ? AND status IN ('queued','running','waiting')"#,
+            run
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            drop(tx);
+            self.run(run).await?;
+            return Err(Error::RunEnded);
+        };
+        sqlx::query!(
+            "INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, output, started_at, ended_at)
+             VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM steps WHERE run_id = ?1), 'tool', 'failed',
+                     ?2, ?3, ?4, ?5, ?6, ?6)",
+            run,
+            name,
+            call_id,
+            text,
+            reason,
+            now
+        )
+        .execute(&mut *tx)
+        .await?;
+        let answer = NewMessage {
+            role: Role::Tool,
+            content: reason.to_owned(),
+            tool_calls: Vec::new(),
+            call_id: Some(call_id.to_owned()),
+            hidden: false,
+            outside: false,
+        };
+        insert(&mut tx, open.thread_id, run, &answer, open.outside, now).await?;
+        touch(&mut tx, open.thread_id, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// The steps of the run that still wait for something: a decision, their start or their result.
     pub async fn open_steps(&self, run: i64) -> Result<Vec<Step>, Error> {
         let rows = sqlx::query!(
@@ -212,7 +263,7 @@ impl Store {
         if !matches!(end.status, StepStatus::Done | StepStatus::Failed | StepStatus::Unknown) {
             return Err(Error::Impossible);
         }
-        Ok(self.close_step(step, end, messages, false).await?.is_some())
+        Ok(self.close_step(step, end, messages, None).await?.is_some())
     }
 
     /// Ends a step that waits for a decision as failed, with `reason` as the result of its call. Gives the ids of its
@@ -226,29 +277,30 @@ impl Store {
             outside: false,
             elapsed: std::time::Duration::ZERO,
         };
-        self.close_step(step, end, Vec::new(), true).await
+        self.close_step(step, end, Vec::new(), Some(reason)).await
     }
 
-    /// `decline` ends only a waiting step and answers its call in the same transaction, so that no other decision
+    /// `decline`, the reason for declining, ends only a waiting step and answers its call in the same transaction, so that no other decision
     /// and no start can come in between.
     async fn close_step(
         &self,
         step: i64,
         end: StepEnd,
         mut messages: Vec<NewMessage>,
-        decline: bool,
+        decline: Option<&str>,
     ) -> Result<Option<(i64, i64)>, Error> {
         let outside = end.outside || messages.iter().any(|m| m.outside);
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
         // 'failed' without an end time is a call that was rejected before it could start.
+        let waiting_only = decline.is_some();
         let Some(ended) = sqlx::query!(
             r#"UPDATE steps SET status = ?1, output = ?2, backend = ?3, tokens_in = ?4, tokens_out = ?5,
                                 outside = ?6, ended_at = ?7
                WHERE id = ?8 AND ended_at IS NULL
                      AND (status = 'started' OR (?1 = 'failed' AND status IN ('waiting','approved','failed')))
                      AND (?9 = 0 OR status = 'waiting')
-               RETURNING run_id, kind AS "kind: StepKind", call_id, output AS "output!""#,
+               RETURNING run_id, kind AS "kind: StepKind", call_id"#,
             end.status,
             end.output,
             end.backend,
@@ -257,17 +309,17 @@ impl Store {
             outside,
             now,
             step,
-            decline
+            waiting_only
         )
         .fetch_optional(&mut *tx)
         .await?
         else {
             return Ok(None);
         };
-        if decline {
+        if let Some(reason) = decline {
             messages.push(NewMessage {
                 role: Role::Tool,
-                content: ended.output,
+                content: reason.to_owned(),
                 tool_calls: Vec::new(),
                 call_id: ended.call_id,
                 hidden: false,

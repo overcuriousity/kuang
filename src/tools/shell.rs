@@ -4,7 +4,8 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::{CANCELLED, MAX_CHARS, ToolOutput, Toolbox, number_arg, shorten, text_arg};
-use crate::sandbox::Op;
+use crate::sandbox::{Finished, KEEP, Op};
+use crate::tools::redact::Redactor;
 
 const DEFAULT_SECONDS: u64 = 30;
 const MAX_SECONDS: u64 = 300;
@@ -17,8 +18,8 @@ impl Toolbox {
             Ok(done) => done,
             Err(error) => return ToolOutput { outside: true, ..ToolOutput::failed(error.to_string()) },
         };
-        let mut output = readable(&done.stdout);
-        let errors = readable(&done.stderr);
+        let mut output = self.shown(&done.stdout, &done);
+        let errors = self.shown(&done.stderr, &done);
         if !errors.is_empty() {
             on_new_line(&mut output, "[stderr]\n");
             output.push_str(&errors);
@@ -41,11 +42,28 @@ impl Toolbox {
     }
 }
 
-fn readable(bytes: &[u8]) -> String {
-    if bytes.contains(&0) {
-        return "[This output is binary and not shown.]\n".to_owned();
+impl Toolbox {
+    /// A stream as text without secrets, also without parts of one where bytes are missing.
+    fn shown(&self, stream: &[u8], done: &Finished) -> String {
+        if stream.contains(&0) {
+            return "[This output is binary and not shown.]\n".to_owned();
+        }
+        let redactor: &Redactor = &self.redactor;
+        let text = |bytes| redactor.clean(&String::from_utf8_lossy(bytes));
+        // A stream that lost its middle is its first and its last KEEP bytes, one after the other.
+        let mut shown = match stream.split_at_checked(KEEP) {
+            Some((head, tail)) if done.cut && tail.len() == KEEP => {
+                let (head, tail) = (text(head), text(tail));
+                [redactor.without_partial_end(&head), redactor.without_partial_start(&tail)].concat()
+            }
+            _ => text(stream),
+        };
+        // A command that was stopped may have been in the middle of a secret.
+        if done.code.is_none() {
+            shown.truncate(redactor.without_partial_end(&shown).len());
+        }
+        shown
     }
-    String::from_utf8_lossy(bytes).into_owned()
 }
 
 fn on_new_line(text: &mut String, line: &str) {

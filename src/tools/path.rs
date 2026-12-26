@@ -5,22 +5,22 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Permission;
 use crate::error::Error;
+use crate::sandbox::LEFT_RUNNING;
 use crate::store::{
     NewMessage, Role, Run, RunStatus, STOPPED_WHILE_RUNNING, StepEnd, StepKind, StepStatus, Store, ToolCall, Usage,
 };
-use crate::tools::Toolbox;
 use crate::tools::args::{check_args, coerce_args, parse_args};
 use crate::tools::defs::ToolDef;
 use crate::tools::redact::Redactor;
+use crate::tools::{CANCELLED, Toolbox};
 
 const DECLINED: &str = "The owner declined this call.";
-const CANCELLED_READ: &str = "This call was cancelled.";
 const LINE_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,9 +93,11 @@ impl ToolPath {
     }
 
     async fn carry_out(&self, run: &Run, call: &ToolCall, cancel: &CancellationToken) -> Result<Outcome, Error> {
+        // Cleaned here and wherever the call is saved, so that the two still match.
+        let id = self.redactor.clean(&call.id);
         // Only an open step can be this call's: some servers give the same id again in a later answer.
         let open = self.store.open_steps(run.id).await?;
-        let earlier = open.iter().find(|s| s.kind == StepKind::Tool && s.call_id.as_deref() == Some(&call.id));
+        let earlier = open.iter().find(|s| s.kind == StepKind::Tool && s.call_id.as_deref() == Some(&id));
         let approved = match earlier.map(|step| (step.id, step.status)) {
             None => None,
             Some((id, StepStatus::Approved)) => Some(id),
@@ -121,13 +123,17 @@ impl ToolPath {
         let (def, args) = match checked {
             Ok(checked) => checked,
             Err(sentence) => {
-                let step = match approved {
-                    Some(step) => step,
-                    None => self.begin(run, StepStatus::Failed, &name, call, &input).await?,
-                };
                 let sentence = self.redactor.clean(&sentence);
-                let end = ended(StepStatus::Failed, sentence.clone(), false, Duration::ZERO);
-                let saved = self.store.end_step(step, end, vec![answer(&call.id, sentence, false)]).await?;
+                let saved = match approved {
+                    Some(step) => {
+                        let end = ended(StepStatus::Failed, sentence.clone(), false, Duration::ZERO);
+                        self.store.end_step(step, end, vec![answer(&id, sentence, false)]).await?
+                    }
+                    None => {
+                        self.store.reject_call(run.id, &name, &id, &input, &sentence).await?;
+                        true
+                    }
+                };
                 return Ok(if saved { Outcome::Done } else { Outcome::Cancelled });
             }
         };
@@ -141,11 +147,11 @@ impl ToolPath {
                 step
             }
             None if self.permission(&def.name) == Permission::Ask => {
-                let step = self.begin(run, StepStatus::Waiting, &name, call, &input).await?;
+                let step = self.begin(run, StepStatus::Waiting, &name, &id, &input).await?;
                 self.send(run, Event::ApprovalNeeded { step, line });
                 return Ok(Outcome::NeedsApproval);
             }
-            None => self.begin(run, StepStatus::Started, &name, call, &input).await?,
+            None => self.begin(run, StepStatus::Started, &name, &id, &input).await?,
         };
         self.send(run, Event::ToolStarted { step, line });
 
@@ -156,17 +162,21 @@ impl ToolPath {
         let elapsed = began.elapsed();
 
         let interrupted = !output.ok && cancel.is_cancelled();
-        let (status, text, outside) = match (interrupted, def.read_only) {
-            (true, true) => (StepStatus::Failed, CANCELLED_READ.to_owned(), false),
+        let (status, mut text, outside) = match (interrupted, def.read_only) {
+            (true, true) => (StepStatus::Failed, CANCELLED.to_owned(), false),
             (true, false) => (StepStatus::Unknown, STOPPED_WHILE_RUNNING.to_owned(), false),
             (false, _) => {
                 let status = if output.ok { StepStatus::Done } else { StepStatus::Failed };
                 (status, self.redactor.clean(&output.text), output.outside)
             }
         };
+        // Our own sentence has replaced what the tool said, and this part of it must not get lost.
+        if interrupted && output.text.contains(LEFT_RUNNING) {
+            text = format!("{text} {LEFT_RUNNING}");
+        }
         let content = if outside { marked(&def.name, &text) } else { text.clone() };
         let end = ended(status, text, outside, elapsed);
-        if !self.store.end_step(step, end, vec![answer(&call.id, content, outside)]).await? {
+        if !self.store.end_step(step, end, vec![answer(&id, content, outside)]).await? {
             return Ok(Outcome::Cancelled);
         }
         self.send(run, Event::ToolEnded { step, ok: status == StepStatus::Done });
@@ -194,10 +204,10 @@ impl ToolPath {
         run: &Run,
         status: StepStatus,
         name: &str,
-        call: &ToolCall,
+        call_id: &str,
         input: &Value,
     ) -> Result<i64, Error> {
-        let step = self.store.begin_step(run.id, StepKind::Tool, status, name, Some(&call.id), input).await?;
+        let step = self.store.begin_step(run.id, StepKind::Tool, status, name, Some(call_id), input).await?;
         Ok(step.id)
     }
 
@@ -227,18 +237,29 @@ impl ToolPath {
 
 /// Wraps content from elsewhere so that the model can tell it apart; the text cannot end the wrapping itself.
 pub fn marked(source: &str, text: &str) -> String {
-    #[expect(clippy::expect_used, reason = "the pattern is a constant, and the tests of this module's users use it")]
-    static CLOSING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<(\s*/\s*outside)").expect("a valid pattern"));
+    static CLOSING: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r"(?i)<([\s{UNSEEN}]*/[\s{UNSEEN}]*outside)")));
     let text: Cow<'_, str> = CLOSING.replace_all(text, "&lt;$1");
     format!("<outside source=\"{source}\">{text}</outside>")
 }
 
+/// Characters that take no room or change the order of those around them.
+const UNSEEN: &str = r"\p{Cf}\p{Default_Ignorable_Code_Point}";
+
+#[expect(clippy::expect_used, reason = "the patterns are constants, and every one of them is used by a test")]
+fn pattern(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("a valid pattern")
+}
+
+/// One short line that shows every character, so that nobody approves something else than what is run.
 fn line(name: &str, args: &Value) -> String {
+    static HIDDEN: LazyLock<Regex> = LazyLock::new(|| pattern(&format!("[{UNSEEN}]")));
     let main = ["command", "path", "url", "query"].iter().find_map(|key| args[key].as_str());
     let text = main.map_or_else(|| name.to_owned(), |main| format!("{name}: {main}"));
     let words: Vec<&str> =
         text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|word| !word.is_empty()).collect();
-    let mut line = words.join(" ");
+    let line = words.join(" ");
+    let escaped = |found: &Captures<'_>| found[0].chars().flat_map(char::escape_unicode).collect::<String>();
+    let mut line = HIDDEN.replace_all(&line, escaped).into_owned();
     if line.chars().count() > LINE_CHARS {
         line = line.chars().take(LINE_CHARS - 1).collect();
         line.push('…');

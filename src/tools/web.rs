@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
+use super::redact::Redactor;
 use super::{CANCELLED, MAX_CHARS, ToolOutput, html, number_arg, shorten, text_arg};
 use crate::config::Settings;
 
@@ -31,6 +32,7 @@ pub(super) struct Web {
     allowed: Arc<[IpNet]>,
     searxng: Option<Url>,
     duckduckgo: Option<Url>,
+    redactor: Redactor,
 }
 
 struct Page {
@@ -46,7 +48,7 @@ struct Hit {
 }
 
 impl Web {
-    pub(super) fn new(settings: &Settings) -> Result<Self, reqwest::Error> {
+    pub(super) fn new(settings: &Settings, redactor: Redactor) -> Result<Self, reqwest::Error> {
         let allowed: Arc<[IpNet]> = settings.fetch.allow_private.clone().into();
         let client = || {
             // Redirects are followed by hand, because each new address needs its own check.
@@ -58,6 +60,7 @@ impl Web {
             allowed,
             searxng: settings.search.searxng_url.clone(),
             duckduckgo: DUCKDUCKGO.parse().ok().filter(|_| settings.search.duckduckgo),
+            redactor,
         })
     }
 
@@ -77,7 +80,7 @@ impl Web {
             let text = tokio::task::spawn_blocking(move || page.into_text())
                 .await
                 .map_err(|_| "This page could not be read; try another address.")??;
-            Ok(shorten(&text, max_chars))
+            Ok(shorten(&self.redactor.clean(&text), max_chars))
         };
         outcome(within_limits(work, FETCH_TOO_SLOW, cancel).await)
     }
@@ -95,7 +98,7 @@ impl Web {
             }
             found = within_limits(self.ask_duckduckgo(server, query), SEARCH_TOO_SLOW, cancel).await;
         }
-        outcome(found.map(|hits| listed(&hits, max)))
+        outcome(found.map(|hits| listed(&hits, max, &self.redactor)))
     }
 
     async fn ask_searxng(&self, server: &Url, query: &str) -> Result<Vec<Hit>, String> {
@@ -336,13 +339,17 @@ impl Hit {
     }
 }
 
-fn listed(hits: &[Hit], max: usize) -> String {
+fn listed(hits: &[Hit], max: usize, redactor: &Redactor) -> String {
     let lines = hits.iter().take(max).enumerate().map(|(i, hit)| {
         let parts = [&hit.title, &hit.url, &hit.snippet].into_iter().filter(|part| !part.is_empty());
         format!("{}. {}", i + 1, parts.map(String::as_str).collect::<Vec<_>>().join("\n   "))
     });
     let text = lines.collect::<Vec<_>>().join("\n");
-    if text.is_empty() { "Nothing was found; try other words.".into() } else { shorten(&text, MAX_CHARS) }
+    if text.is_empty() {
+        "Nothing was found; try other words.".into()
+    } else {
+        shorten(&redactor.clean(&text), MAX_CHARS)
+    }
 }
 
 impl Page {
@@ -395,7 +402,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.search.searxng_url = searxng;
         settings.fetch.allow_private = vec!["127.0.0.0/8".parse().unwrap()];
-        let web = Web { duckduckgo: Some(duckduckgo), ..Web::new(&settings).unwrap() };
+        let web = Web { duckduckgo: Some(duckduckgo), ..Web::new(&settings, Redactor::new([])).unwrap() };
         let args = json!({"query": "tea", "max_results": 3});
         web.search_web(args.as_object().unwrap(), &CancellationToken::new()).await
     }

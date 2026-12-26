@@ -15,6 +15,7 @@ use crate::config::{Permission, Settings};
 use crate::sandbox::Sandbox;
 use crate::store::Store;
 use crate::tools::defs::ToolDef;
+use crate::tools::redact::Redactor;
 use crate::tools::web::Web;
 
 pub use web::is_public;
@@ -35,11 +36,13 @@ pub struct Toolbox {
     sandbox: Sandbox,
     web: Option<Web>,
     defs: Vec<ToolDef>,
+    /// Applied before a text is shortened, because a secret cut in two is no longer recognised.
+    redactor: Redactor,
 }
 
 impl Toolbox {
-    pub fn new(store: Store, sandbox: Sandbox, settings: &Settings) -> Self {
-        let web = Web::new(settings)
+    pub fn new(store: Store, sandbox: Sandbox, settings: &Settings, redactor: Redactor) -> Self {
+        let web = Web::new(settings, redactor.clone())
             .inspect_err(|error| tracing::error!(%error, "the web tools are off because no connection can be set up"))
             .ok();
         let shell = sandbox
@@ -56,7 +59,7 @@ impl Toolbox {
             };
             usable && settings.tools.get(&def.name) != Some(&Permission::Deny)
         });
-        Self { store, sandbox, web, defs }
+        Self { store, sandbox, web, defs, redactor }
     }
 
     pub fn defs(&self) -> &[ToolDef] {

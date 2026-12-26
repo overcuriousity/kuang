@@ -26,11 +26,12 @@ pub struct Fixture {
 pub async fn fixture(permissions: &[(&str, Permission)]) -> Fixture {
     let (place, store) = (place(), super::store().await);
     let settings = allowing(&["127.0.0.0/8"]);
-    let toolbox = Toolbox::new(store.store.clone(), place.sandbox.clone(), &settings);
+    let redactor = Redactor::new([KEY.to_owned()]);
+    let toolbox = Toolbox::new(store.store.clone(), place.sandbox.clone(), &settings, redactor.clone());
     let events = Events::new(64);
     let receiver = events.subscribe();
     let permissions = permissions.iter().map(|(name, permission)| ((*name).to_owned(), *permission)).collect();
-    let path = ToolPath::new(store.store.clone(), toolbox, permissions, Redactor::new([KEY.to_owned()]), events);
+    let path = ToolPath::new(store.store.clone(), toolbox, permissions, redactor, events);
     let thread = store.store.thread(store.user, Some("a"), Origin::Web).await.unwrap();
     let first = NewMessage {
         role: Role::User,

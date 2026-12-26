@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT thread_id, outside AS \"outside: bool\" FROM runs\n               WHERE id = ? AND status IN ('queued','running','waiting')",
+  "describe": {
+    "columns": [
+      {
+        "name": "thread_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "outside"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "f0bfeee4aec2e2388b448fc2030dc35eca141c9d77c7b952807527122c44dd86"
+}

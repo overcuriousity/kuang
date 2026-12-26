@@ -35,6 +35,18 @@ impl Redactor {
         replaced(text, &self.found(text, 0), 0)
     }
 
+    /// Without what could be the first part of a secret, for a text whose end was cut off.
+    pub(super) fn without_partial_end<'a>(&self, text: &'a str) -> &'a str {
+        &text[..self.unfinished(text)]
+    }
+
+    /// Without what could be the last part of a secret, for a text whose start was cut off.
+    pub(super) fn without_partial_start<'a>(&self, text: &'a str) -> &'a str {
+        let partial = |end: usize| self.forms.iter().any(|f| f.len() > end && f.ends_with(&text[..end]));
+        let end = text.char_indices().map(|(i, c)| i + c.len_utf8()).rev().find(|end| partial(*end));
+        &text[end.unwrap_or(0)..]
+    }
+
     pub fn stream(&self) -> RedactStream {
         RedactStream { redactor: self.clone(), held: String::new(), covered: 0 }
     }

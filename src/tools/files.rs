@@ -29,7 +29,11 @@ impl Toolbox {
         };
         // A file that was not read to its end cannot be compared, so it counts as outside content.
         let clean = !done.cut && self.is_clean(path, &done.stdout, cancel).await;
-        let mut text = shorten(content, MAX_CHARS);
+        let mut content = self.redactor.clean(content);
+        if done.cut {
+            content = self.redactor.without_partial_end(&content).to_owned();
+        }
+        let mut text = shorten(&content, MAX_CHARS);
         if text != content {
             text.push_str("\n[This text is shortened; do not write it back to the file.");
             if self.defs.iter().any(|def| def.name == "execute_shell") {

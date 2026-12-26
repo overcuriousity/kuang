@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE steps SET status = ?1, output = ?2, backend = ?3, tokens_in = ?4, tokens_out = ?5,\n                                outside = ?6, ended_at = ?7\n               WHERE id = ?8 AND ended_at IS NULL\n                     AND (status = 'started' OR (?1 = 'failed' AND status IN ('waiting','approved','failed')))\n                     AND (?9 = 0 OR status = 'waiting')\n               RETURNING run_id, kind AS \"kind: StepKind\", call_id, output AS \"output!\"",
+  "query": "UPDATE steps SET status = ?1, output = ?2, backend = ?3, tokens_in = ?4, tokens_out = ?5,\n                                outside = ?6, ended_at = ?7\n               WHERE id = ?8 AND ended_at IS NULL\n                     AND (status = 'started' OR (?1 = 'failed' AND status IN ('waiting','approved','failed')))\n                     AND (?9 = 0 OR status = 'waiting')\n               RETURNING run_id, kind AS \"kind: StepKind\", call_id",
   "describe": {
     "columns": [
       {
@@ -35,17 +35,6 @@
             "name": "call_id"
           }
         }
-      },
-      {
-        "name": "output!",
-        "ordinal": 3,
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "steps",
-            "name": "output"
-          }
-        }
       }
     ],
     "parameters": {
@@ -54,9 +43,8 @@
     "nullable": [
       false,
       false,
-      true,
       true
     ]
   },
-  "hash": "de175c6a49a0369def34d951b2078b155a9279e7c39d1c823eba2d7c8f329127"
+  "hash": "4afc3e87e2e2f8728ca05dbef09940a70ba7c4e54bfff5370e39b6ad63fe7e16"
 }
