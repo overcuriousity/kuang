@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::llm::http::bad;
 use crate::store::{Message, ToolCall, Usage};
 use crate::tools::defs::ToolDef;
 
@@ -65,8 +66,34 @@ pub(super) fn estimate_input(req: &Request<'_>) -> u32 {
     messages.chain(tools).fold(estimate(req.system), u32::saturating_add)
 }
 
+/// Puts together what was read of an answer. A call without an id, or with one already taken, gets one.
+pub(super) fn completion(
+    content: String,
+    reasoning: String,
+    mut calls: Vec<ToolCall>,
+    ending: Finish,
+    usage: Usage,
+) -> Result<Completion, LlmError> {
+    for position in 0..calls.len() {
+        let (before, rest) = calls.split_at_mut(position);
+        let call = &mut rest[0];
+        if call.name.is_empty() {
+            return Err(bad("a tool call without a name"));
+        }
+        if call.id.is_empty() || before.iter().any(|c| c.id == call.id) {
+            call.id = new_call_id();
+        }
+    }
+    let finish = match ending {
+        Finish::Length => Finish::Length,
+        _ if !calls.is_empty() => Finish::ToolCalls,
+        _ => Finish::Stop,
+    };
+    Ok(Completion { content, reasoning: Some(reasoning).filter(|r| !r.is_empty()), calls, finish, usage })
+}
+
 /// Unique across restarts, because results are matched to calls by id.
-pub(super) fn new_call_id() -> String {
+fn new_call_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     format!("call_{time:x}_{:x}", NEXT.fetch_add(1, Ordering::Relaxed))

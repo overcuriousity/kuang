@@ -33,7 +33,7 @@ const ERROR_MESSAGE_CHARS: usize = 200;
 #[derive(Clone, Copy)]
 pub struct Timeouts {
     pub connect: Duration,
-    /// The longest silence once the answer has started to arrive.
+    /// The longest silence once content of the answer has arrived.
     pub idle: Duration,
     pub total: Duration,
 }
@@ -104,7 +104,7 @@ impl Http {
         if !response.status().is_success() {
             return Err(self.refusal(response).await);
         }
-        Ok(Reading { response, idle: self.idle, started: false })
+        Ok(Reading { response, idle: self.idle, answering: false })
     }
 
     /// An error object that arrived inside an answer.
@@ -172,15 +172,20 @@ impl Http {
 pub(super) struct Reading {
     response: Response,
     idle: Duration,
-    started: bool,
+    answering: bool,
 }
 
 impl Reading {
+    /// Text, reasoning or a tool call has arrived: from here on a silence is a failure.
+    pub(super) fn answer_started(&mut self) {
+        self.answering = true;
+    }
+
     /// Appends what arrives next to `buffer`; `false` when nothing more will come.
     /// `complete` says that the answer already has its ending, so a lost connection costs nothing.
     pub(super) async fn read_into(&mut self, buffer: &mut Vec<u8>, complete: bool) -> Result<bool, LlmError> {
-        // A local server may spend minutes on the prompt, so silence counts only once the body has started.
-        let next = if self.started {
+        // A server may spend minutes on the prompt after its opening events, so only the total applies until then.
+        let next = if self.answering {
             match tokio::time::timeout(self.idle, self.response.chunk()).await {
                 Ok(next) => next,
                 Err(_) if complete => return Ok(false),
@@ -191,7 +196,6 @@ impl Reading {
         };
         match next {
             Ok(Some(chunk)) => {
-                self.started |= !chunk.is_empty();
                 buffer.extend_from_slice(&chunk);
                 Ok(true)
             }

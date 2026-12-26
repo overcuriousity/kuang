@@ -8,7 +8,7 @@ use std::time::Duration;
 use kuang::config::Provider;
 use kuang::llm::{Completion, LlmError, Pool, PoolError, Progress, Request};
 use kuang::store::Role;
-use support::llm::{backend, message, nowhere};
+use support::llm::{Waits, backend, message, nowhere, until};
 use support::model_server::{ModelServer, Reply};
 
 /// The answer, and the progress with `None` standing for `Restarted`.
@@ -73,28 +73,23 @@ async fn a_full_context_is_reported_not_retried_elsewhere() {
     assert_eq!(second.requests().len(), 0);
 }
 
-/// Lets the network run without letting the paused clock move by itself.
-async fn settle(done: impl Fn() -> bool) {
-    let started = std::time::Instant::now();
-    while !done() && started.elapsed() < Duration::from_millis(500) {
-        tokio::task::yield_now().await;
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_rate_limit_waits_as_long_as_the_server_asks() {
+    let waits = Waits::record();
     let server = Arc::new(ModelServer::anthropic().await);
     server.reply(Reply::Status(429, "7".into()));
     server.reply(Reply::Text("ok".into()));
     let pool = Pool::new(vec![backend("a", Provider::Anthropic, server.url())]);
     let task = tokio::spawn(async move { call(&pool).await.0 });
-    settle(|| false).await;
+    until(|| !waits.all().is_empty()).await;
     assert_eq!(server.requests().len(), 1);
     tokio::time::advance(Duration::from_millis(6900)).await;
-    settle(|| false).await;
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(server.requests().len(), 1);
     tokio::time::advance(Duration::from_millis(200)).await;
-    settle(|| task.is_finished()).await;
-    assert_eq!(server.requests().len(), 2);
+    until(|| server.requests().len() == 2).await;
+    until(|| task.is_finished()).await;
     assert_eq!(task.await.unwrap().unwrap().0.content, "ok");
 }

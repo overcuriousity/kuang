@@ -2,8 +2,10 @@
 
 mod support;
 
+use std::time::Duration;
+
 use kuang::config::Provider;
-use kuang::llm::{Backend, Completion, Finish, LlmError, Request};
+use kuang::llm::{Anthropic, Backend, Completion, Finish, LlmError, Request, Timeouts};
 use kuang::store::{Message, Role};
 use oc_kit::config::Secret;
 use serde_json::{Value, json};
@@ -138,6 +140,61 @@ async fn an_error_inside_a_stream_says_what_kind_it_is() {
     let other = answer_to(200, failing("invalid_request_error", &format!("bad {KEY}"))).await;
     let sentence = "The model server reported an error: bad [API-KEY-REDACTED].";
     assert_eq!(other, Err(LlmError::BadResponse(sentence.into())));
+}
+
+#[tokio::test]
+async fn silence_counts_only_once_content_has_arrived() {
+    let idle = Duration::from_millis(200);
+    let timeouts = Timeouts { connect: Duration::from_secs(5), idle, total: Duration::from_secs(5) };
+    let server = ModelServer::anthropic().await;
+    server.reply(Reply::Hold(idle * 3));
+    server.reply(Reply::Stall(idle * 3));
+    let settings = config("claude", Provider::Anthropic, server.url());
+    let backend = Backend::Anthropic(Anthropic::with_timeouts(&settings, timeouts).unwrap());
+    let messages = [message(Role::User, "Hello")];
+    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100 };
+    let held = backend.complete(&request, &mut |_| {}).await;
+    assert_eq!(held.unwrap().content, "ok");
+    assert_eq!(backend.complete(&request, &mut |_| {}).await, Err(LlmError::TimedOut));
+}
+
+#[tokio::test]
+async fn an_id_used_again_is_renamed_together_with_its_result() {
+    let server = ModelServer::anthropic().await;
+    server.reply(Reply::Text("ok".into()));
+    let history = [
+        message(Role::User, "Read."),
+        calling("", &["call_0"]),
+        result("call_0", "one"),
+        calling("", &["call_0", "a.b", "a_b"]),
+        result("a_b", "under"),
+        result("call_0", "two"),
+        result("a.b", "dot"),
+    ];
+    ask(server.url(), &history).await.0.unwrap();
+    let messages = server.requests()[0]["messages"].clone();
+    let pairs = |message: &Value, key: &str, other: &str| -> Vec<(String, Value)> {
+        let blocks = message["content"].as_array().unwrap().iter();
+        blocks.map(|b| (b[key].as_str().unwrap().to_owned(), b[other].clone())).collect()
+    };
+    assert_eq!(pairs(&messages[1], "id", "type")[0].0, "call_0");
+    assert_eq!(pairs(&messages[2], "tool_use_id", "content"), [("call_0".to_owned(), json!("one"))]);
+    let uses: Vec<_> = pairs(&messages[3], "id", "type").into_iter().map(|p| p.0).collect();
+    assert_eq!(uses, ["call_0_2", "a_b", "a_b_2"]);
+    let results = pairs(&messages[4], "tool_use_id", "content");
+    let expected = [("a_b_2", "under"), ("call_0_2", "two"), ("a_b", "dot")];
+    assert_eq!(results, expected.map(|(id, content)| (id.to_owned(), json!(content))));
+}
+
+#[tokio::test]
+async fn a_blank_newest_message_still_leaves_the_user_to_be_answered() {
+    let server = ModelServer::anthropic().await;
+    server.reply(Reply::Text("ok".into()));
+    let history = [message(Role::User, "Hello"), message(Role::Assistant, "Hi."), message(Role::User, " \n")];
+    ask(server.url(), &history).await.0.unwrap();
+    let messages = server.requests()[0]["messages"].clone();
+    assert_eq!(messages.as_array().unwrap().len(), 3);
+    assert_eq!(messages[2], json!({"role": "user", "content": [{"type": "text", "text": "Continue."}]}));
 }
 
 #[tokio::test]

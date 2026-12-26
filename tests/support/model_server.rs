@@ -24,7 +24,9 @@ pub enum Reply {
     Cut(usize),
     /// Sends the headers, waits, then answers with text.
     Slow(Duration),
-    /// Starts a text answer, goes silent, then finishes it.
+    /// Sends what comes before any content of a text answer, goes silent, then finishes it.
+    Hold(Duration),
+    /// Sends the first content of a text answer, goes silent, then finishes it.
     Stall(Duration),
 }
 
@@ -120,7 +122,17 @@ async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: Heade
             broken_off(body)
         }
         Some(Reply::Slow(wait)) => paused(text_events("ok", "stop", usage), 0, wait),
-        Some(Reply::Stall(wait)) => paused(text_events("ok", "stop", usage), 1, wait),
+        // The Messages API opens with `message_start`, `ping` and an empty block, Chat Completions with a role.
+        Some(Reply::Hold(wait)) => {
+            let body = text_events("ok", "stop", usage);
+            let at = events_end(&body, if anthropic { 3 } else { 1 });
+            paused(body, at, wait)
+        }
+        Some(Reply::Stall(wait)) => {
+            let body = text_events("ok", "stop", usage);
+            let at = events_end(&body, if anthropic { 4 } else { 2 });
+            paused(body, at, wait)
+        }
         Some(Reply::Status(status, body)) => {
             let kind = if body.starts_with("data:") { "text/event-stream" } else { "application/json" };
             let retry = (status == 429 && body.parse::<u64>().is_ok()).then(|| body.clone());
@@ -165,7 +177,11 @@ fn broken_blocks(request: &Value) -> Option<&'static str> {
         blocks.filter(|b| b["type"] == kind).filter_map(|b| b[key].as_str().map(str::to_owned)).collect()
     };
     let mut open: Vec<String> = Vec::new();
+    let mut used = std::collections::HashSet::new();
     for message in messages {
+        if !ids(message, "tool_use", "id").into_iter().all(|id| used.insert(id)) {
+            return Some("two tool uses have the same id");
+        }
         let mut results = ids(message, "tool_result", "tool_use_id");
         results.sort();
         open.sort();
@@ -248,9 +264,14 @@ fn broken_off(body: Vec<u8>) -> Response<Body> {
     response(200, "text/event-stream", Body::from_stream(split(&body).chain(failure)))
 }
 
-/// Waits after `before` pieces of the body.
-fn paused(body: Vec<u8>, before: usize, wait: Duration) -> Response<Body> {
-    let at = body.len().min(before * 7);
+/// How many bytes the first `count` events take.
+fn events_end(body: &[u8], count: usize) -> usize {
+    let mut ends = body.windows(2).enumerate().filter(|(_, pair)| pair == b"\n\n");
+    ends.nth(count - 1).map_or(body.len(), |(start, _)| start + 2)
+}
+
+/// Waits after the first `at` bytes of the body.
+fn paused(body: Vec<u8>, at: usize, wait: Duration) -> Response<Body> {
     let rest = split(&body[at..]);
     let pause = futures_util::stream::once(tokio::time::sleep(wait)).filter_map(|()| async { None });
     response(200, "text/event-stream", Body::from_stream(split(&body[..at]).chain(pause).chain(rest)))

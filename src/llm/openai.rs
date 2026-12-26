@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::config::BackendConfig;
 use crate::error::Error;
 use crate::llm::http::{Http, Reading, TIMEOUTS, Timeouts, bad, endpoint, field, take_lines};
-use crate::llm::types::{Completion, Finish, LlmError, OnDelta, Request, estimate, estimate_input, new_call_id};
+use crate::llm::types::{Completion, Finish, LlmError, OnDelta, Request, completion, estimate, estimate_input};
 use crate::store::{Message, Role, ToolCall, Usage};
 
 pub struct OpenAi {
@@ -76,6 +76,9 @@ impl OpenAi {
                     self.line(line, &mut answer, on_delta)?;
                     Ok(answer.done)
                 })?;
+                if !answer.content.is_empty() || !answer.reasoning.is_empty() || !answer.calls.is_empty() {
+                    reading.answer_started();
+                }
             }
         }
         if is_json == Some(true) {
@@ -274,28 +277,8 @@ impl Answer {
             let calls = self.calls.iter().map(|c| estimate(&c.name) + estimate(&c.arguments));
             calls.fold(estimate(&self.content) + estimate(&self.reasoning), u32::saturating_add)
         });
-        let mut calls: Vec<ToolCall> = Vec::with_capacity(self.calls.len());
-        for PartialCall { mut id, name, arguments } in self.calls {
-            if name.is_empty() {
-                return Err(bad("a tool call without a name"));
-            }
-            if id.is_empty() || calls.iter().any(|c| c.id == id) {
-                id = new_call_id();
-            }
-            calls.push(ToolCall { id, name, arguments });
-        }
-        let finish = match ending {
-            Finish::Length => Finish::Length,
-            _ if !calls.is_empty() => Finish::ToolCalls,
-            _ => Finish::Stop,
-        };
-        Ok(Completion {
-            content: self.content,
-            reasoning: Some(self.reasoning).filter(|r| !r.is_empty()),
-            calls,
-            finish,
-            usage: Usage { input, output },
-        })
+        let calls = self.calls.into_iter().map(|PartialCall { id, name, arguments }| ToolCall { id, name, arguments });
+        completion(self.content, self.reasoning, calls.collect(), ending, Usage { input, output })
     }
 }
 

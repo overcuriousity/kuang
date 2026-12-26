@@ -145,6 +145,13 @@ async fn a_slow_start_may_take_longer_than_the_idle_limit() {
 }
 
 #[tokio::test]
+async fn silence_before_the_first_content_is_not_timed() {
+    let server = ModelServer::start().await;
+    server.reply(Reply::Hold(IDLE * 3));
+    assert_eq!(ask(&server).await.0.unwrap().content, "ok");
+}
+
+#[tokio::test]
 async fn silence_after_the_answer_started_times_out() {
     let server = ModelServer::start().await;
     server.reply(Reply::Stall(IDLE * 3));

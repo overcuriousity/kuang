@@ -1,6 +1,6 @@
 //! The Anthropic Messages API.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::config::BackendConfig;
 use crate::error::Error;
 use crate::llm::http::{Http, Reading, TIMEOUTS, Timeouts, bad, endpoint, field, take_lines};
-use crate::llm::types::{Completion, Finish, LlmError, OnDelta, Request, estimate, estimate_input, new_call_id};
+use crate::llm::types::{Completion, Finish, LlmError, OnDelta, Request, completion, estimate, estimate_input};
 use crate::store::{Message, Role, ToolCall, Usage};
 
 const BASE_URL: &str = "https://api.anthropic.com";
@@ -74,6 +74,9 @@ impl Anthropic {
                 self.line(line, &mut answer, on_delta)?;
                 Ok(answer.done)
             })?;
+            if !answer.content.is_empty() || !answer.reasoning.is_empty() || !answer.calls.is_empty() {
+                reading.answer_started();
+            }
         }
         if !answer.done {
             self.line(&buffer, &mut answer, on_delta)?;
@@ -124,17 +127,22 @@ impl Anthropic {
     }
 }
 
-/// The API wants turns that alternate and start with the user; tool results are part of the user's turn.
+/// The API wants turns that alternate and start and end with the user; tool results are part of the user's turn.
 fn wire_messages(messages: &[Message]) -> Vec<Value> {
     let mut wire: Vec<(&str, Vec<Value>)> = Vec::new();
+    let mut ids = CallIds::default();
     for message in messages {
         let text = Some(&message.content).filter(|t| !t.trim().is_empty());
         let text = text.map(|t| json!({"type": "text", "text": t}));
         let (role, blocks): (_, Vec<Value>) = match message.role {
             Role::User => ("user", text.into_iter().collect()),
-            Role::Assistant => ("assistant", text.into_iter().chain(message.tool_calls.iter().map(tool_use)).collect()),
+            Role::Assistant => {
+                ids.open.clear();
+                let calls = message.tool_calls.iter().map(|call| tool_use(call, ids.take(&call.id)));
+                ("assistant", text.into_iter().chain(calls).collect())
+            }
             Role::Tool => {
-                let id = wire_id(message.call_id.as_deref().unwrap_or_default());
+                let id = ids.answer(message.call_id.as_deref().unwrap_or_default());
                 ("user", vec![json!({"type": "tool_result", "tool_use_id": id, "content": message.content})])
             }
         };
@@ -146,16 +154,51 @@ fn wire_messages(messages: &[Message]) -> Vec<Value> {
             _ => wire.push((role, blocks)),
         }
     }
+    let go_on = || ("user", vec![json!({"type": "text", "text": "Continue."})]);
     if wire.first().is_some_and(|(role, _)| *role != "user") {
-        wire.insert(0, ("user", vec![json!({"type": "text", "text": "Continue."})]));
+        wire.insert(0, go_on());
+    }
+    // A blank newest message is left out, and the API takes no request that ends with the model's own turn.
+    if wire.last().is_some_and(|(role, _)| *role != "user") {
+        wire.push(go_on());
     }
     wire.into_iter().map(|(role, content)| json!({"role": role, "content": content})).collect()
 }
 
-fn tool_use(call: &ToolCall) -> Value {
+/// The API wants every tool use of a conversation to have its own id. Local servers count from the start
+/// in every answer, and two ids may become the same once their refused characters are replaced.
+#[derive(Default)]
+struct CallIds<'a> {
+    used: HashSet<String>,
+    /// The calls of the last assistant message that have no result yet, with the id each was sent under.
+    open: Vec<(&'a str, String)>,
+}
+
+impl<'a> CallIds<'a> {
+    fn take(&mut self, id: &'a str) -> String {
+        let base = wire_id(id);
+        let mut unique = base.clone();
+        let mut number = 1;
+        while !self.used.insert(unique.clone()) {
+            number += 1;
+            unique = format!("{base}_{number}");
+        }
+        self.open.push((id, unique.clone()));
+        unique
+    }
+
+    fn answer(&mut self, id: &str) -> String {
+        match self.open.iter().position(|(open, _)| *open == id) {
+            Some(call) => self.open.remove(call).1,
+            None => wire_id(id),
+        }
+    }
+}
+
+fn tool_use(call: &ToolCall, id: String) -> Value {
     // The API takes only an object, and a model may have written anything.
     let input = serde_json::from_str::<Value>(&call.arguments).ok().filter(Value::is_object);
-    json!({"type": "tool_use", "id": wire_id(&call.id), "name": call.name, "input": input.unwrap_or_else(|| json!({}))})
+    json!({"type": "tool_use", "id": id, "name": call.name, "input": input.unwrap_or_else(|| json!({}))})
 }
 
 /// Another backend may have made the id, with characters this API refuses.
@@ -256,32 +299,14 @@ impl Answer {
     }
 
     fn finish(self, req: &Request<'_>, ending: Finish) -> Result<Completion, LlmError> {
-        let mut calls = Vec::with_capacity(self.calls.len());
-        for PartialCall { mut id, name, start, mut arguments } in self.calls {
-            if name.is_empty() {
-                return Err(bad("a tool call without a name"));
-            }
-            if id.is_empty() {
-                id = new_call_id();
-            }
+        let calls = self.calls.into_iter().map(|PartialCall { id, name, start, mut arguments }| {
             if arguments.is_empty() {
                 arguments = if start.is_object() { start.to_string() } else { "{}".into() };
             }
-            calls.push(ToolCall { id, name, arguments });
-        }
+            ToolCall { id, name, arguments }
+        });
         let input = self.input.unwrap_or_else(|| estimate_input(req));
         let output = self.output.unwrap_or_else(|| estimate(&self.content));
-        let finish = match ending {
-            Finish::Length => Finish::Length,
-            _ if !calls.is_empty() => Finish::ToolCalls,
-            _ => Finish::Stop,
-        };
-        Ok(Completion {
-            content: self.content,
-            reasoning: Some(self.reasoning).filter(|r| !r.is_empty()),
-            calls,
-            finish,
-            usage: Usage { input, output },
-        })
+        completion(self.content, self.reasoning, calls.collect(), ending, Usage { input, output })
     }
 }

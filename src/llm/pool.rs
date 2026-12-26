@@ -10,6 +10,7 @@ use crate::llm::types::{Completion, LlmError, Request};
 
 const RATE_LIMIT_WAITS: u32 = 5;
 const FIRST_WAIT: Duration = Duration::from_secs(2);
+const SHORTEST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// A configured backend and the connection to it. Roles that name the same backend share one.
@@ -129,7 +130,10 @@ async fn ask(
         if waits == RATE_LIMIT_WAITS || (has_next && wait > LONGEST_WAIT) {
             return result;
         }
-        tokio::time::sleep(wait.min(LONGEST_WAIT)).await;
+        // A server may answer `retry-after: 0`, which would be asked again at once.
+        let pause = wait.clamp(SHORTEST_WAIT, LONGEST_WAIT);
+        tracing::info!(backend = %named.config.name, wait_ms = pause.as_millis(), "the backend is busy; waiting");
+        tokio::time::sleep(pause).await;
         waits += 1;
         backoff = (backoff * 2).min(LONGEST_WAIT);
     }

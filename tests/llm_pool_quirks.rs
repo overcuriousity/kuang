@@ -8,9 +8,8 @@ use std::time::Duration;
 use kuang::config::Provider;
 use kuang::llm::{LlmError, NamedBackend, Pool, PoolError, Request};
 use kuang::store::Role;
-use support::llm::{backend, config, message, nowhere};
+use support::llm::{Waits, backend, config, message, nowhere, until};
 use support::model_server::{ModelServer, Reply};
-use tokio::time::Instant;
 
 async fn call(pool: &Pool) -> Result<String, PoolError> {
     let messages = [message(Role::User, "Hello")];
@@ -18,20 +17,20 @@ async fn call(pool: &Pool) -> Result<String, PoolError> {
     pool.call(&request, &mut |_| {}).await.map(|(_, name)| name)
 }
 
-/// Moves the paused clock in steps, letting the network run in between, until the call ends.
-async fn drive(pool: Pool) -> (Result<String, PoolError>, Duration) {
-    let started = Instant::now();
+/// Moves the paused clock over each pause the pool begins, and nothing else. Returns the pauses.
+async fn drive(pool: Pool) -> (Result<String, PoolError>, Vec<u64>) {
+    let waits = Waits::record();
     let task = tokio::spawn(async move { call(&pool).await });
+    let mut passed = 0;
     loop {
-        let settling = std::time::Instant::now();
-        while !task.is_finished() && settling.elapsed() < Duration::from_millis(30) {
-            tokio::task::yield_now().await;
-        }
-        if task.is_finished() {
-            return (task.await.unwrap(), started.elapsed());
-        }
-        tokio::time::advance(Duration::from_secs(1)).await;
+        until(|| task.is_finished() || waits.all().len() > passed).await;
+        let Some(wait) = waits.all().get(passed).copied() else {
+            break;
+        };
+        tokio::time::advance(wait + Duration::from_millis(1)).await;
+        passed += 1;
     }
+    (task.await.unwrap(), waits.all().iter().map(Duration::as_secs).collect())
 }
 
 fn busy(server: &ModelServer, times: usize, retry_after: &str) {
@@ -50,11 +49,10 @@ async fn after_five_waits_that_double_the_next_backend_is_asked() {
     let second = ModelServer::start().await;
     busy(&first, 6, "later");
     second.reply(Reply::Text("ok".into()));
-    let (result, waited) = drive(two(&first, &second)).await;
+    let (result, waits) = drive(two(&first, &second)).await;
     assert_eq!(result.unwrap(), "b");
     assert_eq!(first.requests().len(), 6);
-    // 2 + 4 + 8 + 16 + 32
-    assert!((62..=68).contains(&waited.as_secs()), "{waited:?}");
+    assert_eq!(waits, [2, 4, 8, 16, 32]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -63,10 +61,10 @@ async fn a_long_retry_after_moves_on_at_once() {
     let second = ModelServer::start().await;
     busy(&first, 1, "61");
     second.reply(Reply::Text("ok".into()));
-    let (result, waited) = drive(two(&first, &second)).await;
+    let (result, waits) = drive(two(&first, &second)).await;
     assert_eq!(result.unwrap(), "b");
     assert_eq!(first.requests().len(), 1);
-    assert!(waited < Duration::from_secs(2), "{waited:?}");
+    assert_eq!(waits, [0_u64; 0]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -74,9 +72,19 @@ async fn the_last_backend_is_waited_for_at_most_a_minute() {
     let server = ModelServer::start().await;
     busy(&server, 1, "3600");
     server.reply(Reply::Text("ok".into()));
-    let (result, waited) = drive(Pool::new(vec![backend("a", Provider::Openai, server.url())])).await;
+    let (result, waits) = drive(Pool::new(vec![backend("a", Provider::Openai, server.url())])).await;
     assert_eq!(result.unwrap(), "a");
-    assert!((60..=62).contains(&waited.as_secs()), "{waited:?}");
+    assert_eq!(waits, [60]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_of_zero_still_waits_a_second() {
+    let server = ModelServer::start().await;
+    busy(&server, 1, "0");
+    server.reply(Reply::Text("ok".into()));
+    let (result, waits) = drive(Pool::new(vec![backend("a", Provider::Openai, server.url())])).await;
+    assert_eq!(result.unwrap(), "a");
+    assert_eq!(waits, [1]);
 }
 
 #[tokio::test]
