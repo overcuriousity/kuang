@@ -16,6 +16,7 @@ axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 ipnet = { version = "2", features = ["serde"] }
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+matrix-sdk = { version = "0.21", default-features = false, features = ["e2e-encryption", "bundled-sqlite", "rustls-aws-lc-rs"], optional = true }
 rust-embed = { version = "8", features = ["debug-embed"] }
 sd-notify = "0.5"
 serde = { version = "1", features = ["derive"] }
@@ -26,6 +27,9 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = { version = "2", features = ["serde"] }
+
+[features]
+matrix = ["dep:matrix-sdk"]
 
 [dev-dependencies]
 http-body-util = "0.1"
