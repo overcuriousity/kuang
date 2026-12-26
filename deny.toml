@@ -29,6 +29,9 @@ allow = [
   "OFL-1.1",
   "CDLA-Permissive-2.0",
 ]
+# matrix-sdk needs this crate through growable-bloom-filter, and no feature or version avoids it.
+# BSL-1.0 is permissive; it is allowed for this crate only.
+exceptions = [{ crate = "xxhash-rust", allow = ["BSL-1.0"] }]
 
 [bans]
 multiple-versions = "warn"

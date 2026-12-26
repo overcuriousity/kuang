@@ -33,6 +33,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --locked
+      - run: cargo test --locked --features matrix --test matrix
 
   deny:
     runs-on: ubuntu-latest
@@ -85,3 +86,14 @@ jobs:
           name: ${{ env.BIN }}-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/${{ env.BIN }}
           if-no-files-found: error
+      # The binary never calls the Matrix probe, so the linker drops it; the test binary keeps it.
+      - run: cargo zigbuild --release --locked --features matrix --target ${{ matrix.target }} --bin "$BIN" --test matrix
+      - name: Check that the Matrix builds are statically linked
+        run: |
+          dir="target/${{ matrix.target }}/release"
+          probe=$(find "$dir/deps" -maxdepth 1 -type f -executable -name 'matrix-*')
+          [ -n "$probe" ] || { echo "The Matrix test binary was not built."; exit 1; }
+          for bin in "$dir/$BIN" $probe; do
+            file "$bin"
+            file "$bin" | grep -Eq 'statically linked|static-pie linked'
+          done

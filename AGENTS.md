@@ -31,3 +31,4 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.12.2/ma
 | Rule | Deviation | Why | Status |
 |---|---|---|---|
 | OPS-22 | The unit does not set `MemoryDenyWriteExecute`. | Programs the agent runs, such as Node, need writable and executable memory. | accepted |
+| SEC-16 | `deny.toml` allows BSL-1.0 for the crate `xxhash-rust` only. | `matrix-sdk` depends on it, and the licence is permissive. | accepted |
