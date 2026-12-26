@@ -1,0 +1,110 @@
+#![allow(clippy::unwrap_used)]
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+const BACKEND: &str = r#"
+[[app.backends]]
+name = "local"
+provider = "openai"
+base_url = "http://127.0.0.1:11434/v1"
+model = "m"
+
+[app.roles]
+base = ["local"]
+"#;
+
+fn run(dir: &Path, toml: &str) -> Output {
+    let file = dir.join("config.toml");
+    std::fs::write(&file, toml).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kuang"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("KUANG__") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.env("KUANG__DATA_DIR", dir.join("data")).arg("--config").arg(&file).arg("check-config").output().unwrap()
+}
+
+fn config(app: &str, rest: &str) -> String {
+    format!("public_url = \"https://k.example.org\"\nbind = \"127.0.0.1:9123\"\n[app]\n{app}\n{rest}")
+}
+
+fn refusal(toml: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(dir.path(), toml);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
+    String::from_utf8(out.stderr).unwrap()
+}
+
+fn assert_refused(toml: &str, sentence: &str) {
+    let stderr = refusal(toml);
+    assert!(stderr.contains(sentence), "{stderr}");
+}
+
+#[test]
+fn check_config_prints_bind_and_public_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(dir.path(), &config("owner = \"mario\"", BACKEND));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "bind=127.0.0.1:9123\npublic_url=https://k.example.org\n");
+    assert!(!dir.path().join("data").exists());
+}
+
+#[test]
+fn check_config_names_what_is_missing() {
+    assert_refused(&config("", BACKEND), "Set app.owner to your username.");
+}
+
+#[test]
+fn a_role_must_name_a_configured_backend() {
+    let toml = config("owner = \"mario\"", &BACKEND.replace("base = [\"local\"]", "base = [\"x\"]"));
+    assert_refused(&toml, "app.roles.base names x, which is not in app.backends.");
+    let toml = config("owner = \"mario\"", &format!("{BACKEND}compaction = [\"y\"]\n"));
+    assert_refused(&toml, "app.roles.compaction names y, which is not in app.backends.");
+}
+
+#[test]
+fn an_openai_backend_needs_a_base_url() {
+    let toml = config("owner = \"mario\"", &BACKEND.replace("base_url = \"http://127.0.0.1:11434/v1\"\n", ""));
+    assert_refused(&toml, "Set base_url for the backend local");
+}
+
+#[test]
+fn a_permission_must_name_a_known_tool() {
+    let toml = config("owner = \"mario\"", &format!("{BACKEND}\n[app.tools]\nshel = \"deny\""));
+    assert_refused(&toml, "app.tools names shel");
+}
+
+#[test]
+fn a_model_server_and_a_base_role_are_required() {
+    assert_refused(&config("owner = \"mario\"", ""), "Add a model server under app.backends.");
+    let toml = config("owner = \"mario\"", &BACKEND.replace("base = [\"local\"]", "base = []"));
+    assert_refused(&toml, "Set app.roles.base to the name of a backend.");
+}
+
+#[test]
+fn two_backends_cannot_share_a_name() {
+    let second = "[[app.backends]]\nname = \"local\"\nprovider = \"anthropic\"\nmodel = \"n\"\n";
+    let toml = config("owner = \"mario\"", &format!("{second}{BACKEND}"));
+    assert_refused(&toml, "app.backends has two entries named local");
+}
+
+#[test]
+fn an_unknown_time_zone_is_refused() {
+    let toml = config("owner = \"mario\"\ntimezone = \"Mars/Olympus\"", BACKEND);
+    assert_refused(&toml, "app.timezone Mars/Olympus is not a known time zone");
+}
+
+#[test]
+fn a_limit_of_zero_is_refused() {
+    for key in ["rounds", "minutes", "tokens"] {
+        let toml = config("owner = \"mario\"", &format!("{BACKEND}\n[app.limits]\n{key} = 0"));
+        assert_refused(&toml, &format!("Set app.limits.{key} to a number above zero."));
+    }
+}
+
+#[test]
+fn an_unknown_setting_is_refused() {
+    assert_refused(&config("owner = \"mario\"\nownr = \"x\"", BACKEND), "ownr");
+}

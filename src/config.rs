@@ -1,0 +1,256 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use ipnet::IpNet;
+use oc_kit::config::{OcConfig, Secret};
+use serde::Deserialize;
+use url::Url;
+
+use crate::error::Error;
+use crate::tools::defs::TOOL_NAMES;
+
+/// Also the API token prefix.
+pub const APP: &str = "kuang";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Settings {
+    pub owner: String,
+    pub timezone: String,
+    pub language: String,
+    pub backends: Vec<BackendConfig>,
+    pub roles: Roles,
+    pub limits: Limits,
+    pub context: ContextSettings,
+    pub search: Search,
+    pub fetch: Fetch,
+    pub sandbox: SandboxSettings,
+    pub tools: BTreeMap<String, Permission>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            owner: String::new(),
+            timezone: "UTC".into(),
+            language: "en".into(),
+            backends: Vec::new(),
+            roles: Roles::default(),
+            limits: Limits::default(),
+            context: ContextSettings::default(),
+            search: Search::default(),
+            fetch: Fetch::default(),
+            sandbox: SandboxSettings::default(),
+            tools: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendConfig {
+    pub name: String,
+    pub provider: Provider,
+    pub base_url: Option<Url>,
+    pub api_key: Option<Secret>,
+    pub model: String,
+    #[serde(default = "default_context_size")]
+    pub context_size: u32,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default)]
+    pub reasoning: bool,
+}
+
+fn default_context_size() -> u32 {
+    32768
+}
+
+fn default_max_tokens() -> u32 {
+    4096
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Openai,
+    Anthropic,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Roles {
+    pub base: Vec<String>,
+    /// Empty means the same as `base`.
+    pub compaction: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Limits {
+    pub rounds: u32,
+    pub minutes: u32,
+    pub tokens: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { rounds: 30, minutes: 10, tokens: 1_000_000 }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ContextSettings {
+    pub keep_recent: usize,
+}
+
+impl Default for ContextSettings {
+    fn default() -> Self {
+        Self { keep_recent: 10 }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Search {
+    pub searxng_url: Option<Url>,
+    pub duckduckgo: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Fetch {
+    pub allow_private: Vec<IpNet>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SandboxSettings {
+    pub network: bool,
+    pub read_paths: Vec<PathBuf>,
+    pub write_paths: Vec<PathBuf>,
+    pub allow_weaker: bool,
+}
+
+impl Default for SandboxSettings {
+    fn default() -> Self {
+        Self { network: true, read_paths: Vec::new(), write_paths: Vec::new(), allow_weaker: false }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permission {
+    #[default]
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.owner.trim().is_empty() {
+            return refuse("Set app.owner to your username.");
+        }
+        if jiff::tz::TimeZoneDatabase::bundled().get(&self.timezone).is_err() {
+            return refuse(format!(
+                "app.timezone {} is not a known time zone; use a name such as Europe/Berlin.",
+                self.timezone
+            ));
+        }
+        self.validate_backends()?;
+        let Limits { rounds, minutes, tokens } = self.limits;
+        for (name, value) in [("rounds", u64::from(rounds)), ("minutes", u64::from(minutes)), ("tokens", tokens)] {
+            if value == 0 {
+                return refuse(format!("Set app.limits.{name} to a number above zero."));
+            }
+        }
+        if let Some(name) = self.tools.keys().find(|n| !TOOL_NAMES.contains(&n.as_str())) {
+            return refuse(format!(
+                "app.tools names {name}, which is not a tool; use one of {}.",
+                TOOL_NAMES.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_backends(&self) -> Result<(), Error> {
+        if self.backends.is_empty() {
+            return refuse("Add a model server under app.backends.");
+        }
+        let mut names = BTreeSet::new();
+        for b in &self.backends {
+            if !names.insert(b.name.as_str()) {
+                return refuse(format!("app.backends has two entries named {}; give each its own name.", b.name));
+            }
+            if b.provider == Provider::Openai && b.base_url.is_none() {
+                return refuse(format!(
+                    "Set base_url for the backend {}, for example http://127.0.0.1:11434/v1.",
+                    b.name
+                ));
+            }
+        }
+        if self.roles.base.is_empty() {
+            return refuse("Set app.roles.base to the name of a backend.");
+        }
+        for (role, used) in [("base", &self.roles.base), ("compaction", &self.roles.compaction)] {
+            if let Some(name) = used.iter().find(|n| !names.contains(n.as_str())) {
+                return refuse(format!("app.roles.{role} names {name}, which is not in app.backends."));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn refuse(sentence: impl Into<String>) -> Result<(), Error> {
+    Err(Error::Config(sentence.into()))
+}
+
+/// Every configured value that must never appear in a reply or a log.
+pub fn secrets(cfg: &OcConfig, settings: &Settings) -> Vec<String> {
+    let oidc = cfg.auth.oidc.as_ref().map(|o| &o.client_secret);
+    settings
+        .backends
+        .iter()
+        .filter_map(|b| b.api_key.as_ref())
+        .chain(oidc)
+        .map(|s| s.expose().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use oc_kit::config::OidcConfig;
+
+    use super::*;
+
+    #[test]
+    fn secrets_are_the_backend_keys_and_the_oidc_secret() {
+        let backend = |name: &str, api_key: Option<&str>| BackendConfig {
+            name: name.into(),
+            provider: Provider::Anthropic,
+            base_url: None,
+            api_key: api_key.map(Secret::new),
+            model: "m".into(),
+            context_size: default_context_size(),
+            max_tokens: default_max_tokens(),
+            reasoning: false,
+        };
+        let settings = Settings {
+            backends: vec![backend("a", Some("key-a")), backend("b", None), backend("c", Some(""))],
+            ..Settings::default()
+        };
+        let mut cfg = OcConfig::default();
+        cfg.auth.oidc = Some(OidcConfig {
+            issuer: "https://id.example.org".into(),
+            client_id: APP.into(),
+            client_secret: Secret::new("oidc-secret"),
+            scopes: Vec::new(),
+            auto_provision: false,
+            display_name: "SSO".into(),
+        });
+        assert_eq!(secrets(&cfg, &settings), ["key-a", "oidc-secret"]);
+    }
+}

@@ -1,0 +1,67 @@
+# Environment variables override every key as KUANG__SECTION__KEY, for example KUANG__BIND=127.0.0.1:9000.
+# A key ending in _FILE reads the value from a file: KUANG__AUTH__OIDC__CLIENT_SECRET_FILE=/run/secrets/oidc.
+
+# The address users see. Required unless Kuang is reached via localhost.
+# public_url = "https://kuang.example.org"
+# extra_hosts = ["k.example.org"]  # bare host names, no scheme or path; writes still need public_url's origin
+# Plain http on a non-loopback host: cookies lose Secure, passkeys are off. See AIRGAP.md.
+# allow_plain_http = false
+
+bind = "127.0.0.1:8080"
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+# data_dir = "/var/lib/kuang"
+
+[auth]
+local = true
+passkeys = true
+
+# [auth.oidc]
+# issuer = "https://id.example.org/realms/main"
+# client_id = "kuang"
+# client_secret = "file:///run/secrets/oidc-client-secret"
+# auto_provision = false
+# display_name = "Sign in with SSO"
+
+# Kuang does not start without an owner, one backend and roles.base.
+# [app]
+# owner = "you"
+# timezone = "UTC"
+# language = "en"
+
+# [[app.backends]]
+# name = "local"
+# provider = "openai"            # or "anthropic"
+# base_url = "http://127.0.0.1:11434/v1"  # required for openai
+# api_key = "file:///run/secrets/model-key"
+# model = "qwen3:8b"
+# context_size = 32768
+# max_tokens = 4096
+# reasoning = false
+
+# [app.roles]
+# base = ["local"]
+# compaction = []                # empty: the same as base
+
+# [app.limits]
+# rounds = 30
+# minutes = 10
+# tokens = 1000000
+
+# [app.context]
+# keep_recent = 10
+
+# [app.search]
+# searxng_url = "http://127.0.0.1:8888"
+# duckduckgo = false
+
+# [app.fetch]
+# allow_private = ["192.168.1.0/24"]
+
+# [app.sandbox]
+# network = true
+# read_paths = []
+# write_paths = []
+# allow_weaker = false
+
+# [app.tools]                    # allow (default), ask or deny
+# execute_shell = "ask"

@@ -1,0 +1,34 @@
+[Unit]
+Description=kuang
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
+ExecStart=/usr/local/bin/kuang --config /etc/kuang/config.toml serve
+# Secrets stay root-only on disk and reach the service as credentials, e.g. for OIDC:
+# LoadCredential=oidc-secret:/etc/kuang/oidc-secret
+# with client_secret = "file:///run/credentials/kuang.service/oidc-secret" in config.toml
+Restart=on-failure
+DynamicUser=yes
+StateDirectory=kuang
+ConfigurationDirectory=kuang
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
