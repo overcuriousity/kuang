@@ -1,7 +1,7 @@
 //! Tool calls that a model wrote into its text instead of using the tool call field.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use regex::{Captures, Regex};
 use serde_json::{Map, Value, json};
@@ -27,6 +27,10 @@ patterns! {
     BRACKET_END = r"\[/(\w+)\]";
     BRACKET = r"(?is)\[TOOL_CALL\](.*?)\[/TOOL_CALL\]";
     INVOKE = r#"(?is)<\s*invoke\s+name\s*=\s*['"]([^'"]+)['"]\s*>(.*?)</\s*invoke\s*>"#;
+    INVOKE_MARK = r#"(?is)<\s*invoke\s+name\s*=\s*['"]([^'"]+)['"]\s*>|(<\s*parameter\s+name\s*=\s*['"][^'"]+['"]\s*>)|(</\s*parameter\s*>)"#;
+    BRACKET_START = r"(?i)\[TOOL_CALL\]";
+    TAG_START = r"(?i)<\s*(?:\w+:)?\s*(\w+)\s*>|\[(\w+)\]";
+    TAG_END = r"(?:(\w+)\s*>|(\w+)\])$";
     PARAMETER = r#"(?is)<\s*parameter\s+name\s*=\s*['"]([^'"]+)['"]\s*>(.*?)</\s*parameter\s*>"#;
     KEY_VALUE = r#"(\w+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|(\S+))"#;
     CLI_ARGUMENT = r#"--(\w[\w-]*)\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|(\S+))"#;
@@ -38,27 +42,50 @@ patterns! {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rescued {
     pub call: ToolCall,
-    /// The part of the reply the call was read from, byte for byte.
-    pub source: String,
+    /// The part of the reply the call was read from, byte for byte; shared by the calls of one block.
+    pub source: Arc<str>,
 }
 
-/// Whether `source` stands in `outside`, however either one is wrapped or indented.
+/// Text from outside, prepared once to be searched for the sources of many calls.
+pub struct Outside(String);
+
+impl Outside {
+    pub fn new(text: &str) -> Self {
+        Self(without_space(text))
+    }
+
+    /// Whether `source` stands in this text, however either one is wrapped or indented.
+    pub fn quotes(&self, source: &str) -> bool {
+        let source = without_space(source);
+        !source.is_empty() && self.0.contains(&source)
+    }
+}
+
+fn without_space(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// [`Outside::quotes`] for a single call.
 pub fn quoted_from(source: &str, outside: &str) -> bool {
-    let collapsed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let source = collapsed(source);
-    !source.is_empty() && collapsed(outside).contains(&source)
+    Outside::new(outside).quotes(source)
 }
 
 /// The calls written in `content` to tools named in `known`, each only once.
 pub fn rescue(content: &str, known: &[&str]) -> Vec<ToolCall> {
-    rescue_with_source(content, known).into_iter().map(|rescued| rescued.call).collect()
+    scan(content, known, None).calls
 }
 
 pub fn rescue_with_source(content: &str, known: &[&str]) -> Vec<Rescued> {
+    let found = scan(content, known, Some(Vec::new()));
+    let sources = found.sources.unwrap_or_default();
+    found.calls.into_iter().zip(sources).map(|(call, source)| Rescued { call, source }).collect()
+}
+
+fn scan<'a>(content: &str, known: &'a [&'a str], sources: Option<Vec<Arc<str>>>) -> Found<'a> {
+    let mut found = Found { known, seen: HashSet::new(), calls: Vec::new(), sources, block: None };
     if known.is_empty() || !["<", "```", "[/"].iter().any(|marker| content.contains(marker)) {
-        return Vec::new();
+        return found;
     }
-    let mut found = Found { known, seen: HashSet::new(), calls: Vec::new() };
     for m in WRAPPER.captures_iter(content) {
         let body = group(&m, 1);
         if !found.json_body(body, group(&m, 0)) {
@@ -70,18 +97,13 @@ pub fn rescue_with_source(content: &str, known: &[&str]) -> Vec<Rescued> {
     }
     found.minimax_blocks(content);
     found.tool_name_tags(content);
-    for m in BRACKET.captures_iter(content) {
-        let body = group(&m, 1).trim();
-        if !found.arrow_body(body, group(&m, 0)) {
-            found.json_body(body, group(&m, 0));
-        }
-    }
+    found.bracket_blocks(content);
     found.invoke_blocks(content);
     if !found.calls.is_empty() {
-        let names: Vec<&str> = found.calls.iter().map(|c| c.call.name.as_str()).collect();
+        let names: Vec<&str> = found.calls.iter().map(|c| c.name.as_str()).collect();
         tracing::info!(?names, "tool calls were taken from the text of a reply");
     }
-    found.calls
+    found
 }
 
 fn group<'a>(captures: &Captures<'a>, index: usize) -> &'a str {
@@ -91,7 +113,11 @@ fn group<'a>(captures: &Captures<'a>, index: usize) -> &'a str {
 struct Found<'a> {
     known: &'a [&'a str],
     seen: HashSet<(String, String)>,
-    calls: Vec<Rescued>,
+    calls: Vec<ToolCall>,
+    /// One for each call, when they are wanted.
+    sources: Option<Vec<Arc<str>>>,
+    /// Where in the reply the last source was taken from.
+    block: Option<*const str>,
 }
 
 impl Found<'_> {
@@ -104,8 +130,13 @@ impl Found<'_> {
             let mut id = Uuid::new_v4().simple().to_string();
             // The first twelve digits of a version 4 UUID are all random.
             id.truncate(12);
-            let call = ToolCall { id: format!("rescue_{id}"), name: name.to_owned(), arguments };
-            self.calls.push(Rescued { call, source: source.to_owned() });
+            self.calls.push(ToolCall { id: format!("rescue_{id}"), name: name.to_owned(), arguments });
+            if let Some(sources) = &mut self.sources {
+                let same_block = self.block.is_some_and(|block| std::ptr::eq(block, source));
+                let shared = sources.last().filter(|_| same_block).cloned();
+                sources.push(shared.unwrap_or_else(|| source.into()));
+                self.block = Some(source);
+            }
         }
     }
 
@@ -147,16 +178,19 @@ impl Found<'_> {
     fn invoke_blocks(&mut self, body: &str) -> bool {
         let mut held_a_call = false;
         for m in INVOKE.captures_iter(body) {
-            let name = group(&m, 1).trim();
+            let whole = group(&m, 0);
+            let params_end = m.get(2).map_or(0, |p| p.end() - m.get_match().start());
+            let (start, name, params_start) = last_invoke(whole).unwrap_or_default();
+            let name = name.trim();
             if !self.knows(name) {
                 continue;
             }
             let args = PARAMETER
-                .captures_iter(group(&m, 2))
+                .captures_iter(whole.get(params_start..params_end).unwrap_or_default())
                 .map(|p| (group(&p, 1).trim().to_owned(), group(&p, 2).trim().into()))
                 .collect();
             held_a_call = true;
-            self.add_map(name, args, group(&m, 0));
+            self.add_map(name, args, &whole[start..]);
         }
         held_a_call
     }
@@ -181,11 +215,23 @@ impl Found<'_> {
                 continue;
             };
             done = block_end;
+            let (mut start, mut body_start, mut name) = (header.start(), header.end(), name);
+            if !is_one_object(&content[body_start..body_end]) {
+                let later = MINIMAX_START
+                    .captures_iter(&content[header.start()..body_end])
+                    .filter(|later| group(later, 1).eq_ignore_ascii_case(name))
+                    .last();
+                if let Some(later) = later {
+                    let opener = later.get_match();
+                    (start, body_start) = (header.start() + opener.start(), header.start() + opener.end());
+                    name = group(&later, 1);
+                }
+            }
             if !self.knows(name) {
                 continue;
             }
-            let body = content[header.end()..body_end].trim();
-            let source = &content[header.start()..block_end];
+            let body = content[body_start..body_end].trim();
+            let source = &content[start..block_end];
             match serde_json::from_str::<Value>(body) {
                 Ok(value) => self.add(name, as_object(value), source),
                 Err(_) if self.invoke_blocks(body) => {}
@@ -203,11 +249,21 @@ impl Found<'_> {
     fn tool_name_tags(&mut self, content: &str) {
         let Some(tags) = tag_pattern(self.known) else { return };
         for m in tags.captures_iter(content) {
-            let written = m.get(1).or_else(|| m.get(2)).map_or("", |n| n.as_str()).to_lowercase();
+            let whole = group(&m, 0);
+            let body_end = m.get(3).map_or(0, |b| b.end() - m.get_match().start());
+            let mut written = m.get(1).or_else(|| m.get(2)).map_or("", |n| n.as_str());
+            let mut body = group(&m, 3);
+            let mut source = whole;
+            if !is_one_object(body)
+                && let Some((start, end, name)) = last_tag(whole, body_end)
+            {
+                (written, body, source) = (name, &whole[end..body_end], &whole[start..]);
+            }
+            let written = written.to_lowercase();
             let Some(&name) = self.known.iter().find(|n| n.to_lowercase() == written) else { continue };
-            let body = group(&m, 3).trim();
+            let body = body.trim();
             if let Ok(value) = serde_json::from_str::<Value>(body) {
-                self.add(name, as_object(value), group(&m, 0));
+                self.add(name, as_object(value), source);
                 continue;
             }
             let mut args = key_values(body);
@@ -218,7 +274,26 @@ impl Found<'_> {
                 args.insert("input".into(), body.into());
             }
             if !args.is_empty() {
-                self.add_map(name, args, group(&m, 0));
+                self.add_map(name, args, source);
+            }
+        }
+    }
+
+    /// `[TOOL_CALL]…[/TOOL_CALL]`, as arrow notation or JSON.
+    fn bracket_blocks(&mut self, content: &str) {
+        for m in BRACKET.captures_iter(content) {
+            let whole = group(&m, 0);
+            let mut source = whole;
+            let mut body = group(&m, 1);
+            if !is_one_object(body)
+                && let Some(opener) = BRACKET_START.find_iter(whole).last()
+            {
+                let body_end = m.get(1).map_or(0, |b| b.end() - m.get_match().start());
+                (body, source) = (&whole[opener.end()..body_end], &whole[opener.start()..]);
+            }
+            let body = body.trim();
+            if !self.arrow_body(body, source) {
+                self.json_body(body, source);
             }
         }
     }
@@ -242,6 +317,41 @@ impl Found<'_> {
         self.add_map(name, args, source);
         true
     }
+}
+
+/// Where the call inside an `<invoke>` match really starts: its start, its name and where its parameters start.
+/// An opening tag counts unless it stands inside a parameter's value, which its closing tag then shows.
+fn last_invoke(whole: &str) -> Option<(usize, &str, usize)> {
+    let (mut last, mut undecided) = (None, None);
+    for m in INVOKE_MARK.captures_iter(whole) {
+        let mark = m.get_match();
+        match (m.get(1), m.get(2)) {
+            (Some(name), _) if last.is_none() => last = Some((mark.start(), name.as_str(), mark.end())),
+            (Some(name), _) => undecided = Some((mark.start(), name.as_str(), mark.end())),
+            (None, Some(_)) => last = undecided.take().or(last),
+            (None, None) => undecided = None,
+        }
+    }
+    undecided.or(last)
+}
+
+/// The last opening tag before `body_end` with the name of the tag that closes the match: its span and name.
+fn last_tag(whole: &str, body_end: usize) -> Option<(usize, usize, &str)> {
+    let closer = TAG_END.captures(whole)?;
+    let closing = closer.get(1).or_else(|| closer.get(2))?.as_str();
+    TAG_START
+        .captures_iter(&whole[..body_end])
+        .filter_map(|m| {
+            let name = m.get(1).or_else(|| m.get(2))?.as_str();
+            name.eq_ignore_ascii_case(closing).then(|| (m.get_match().start(), m.get_match().end(), name))
+        })
+        .last()
+}
+
+/// Whether a body is one braced object, whose strings may mention tags without starting a call there.
+fn is_one_object(body: &str) -> bool {
+    let body = body.trim();
+    body.starts_with('{') && braced(body).is_some_and(|inner| inner.len() + 2 == body.len())
 }
 
 /// The tag pattern for these tools, built once for each set of them.

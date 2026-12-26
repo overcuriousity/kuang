@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use kuang::store::ToolCall;
-use kuang::tools::rescue::{quoted_from, rescue, rescue_with_source};
+use kuang::tools::rescue::{Outside, quoted_from, rescue, rescue_with_source};
 use serde_json::{Value, json};
 
 const KNOWN: &[&str] = &["read_file", "write_file", "worker_delegation", "task"];
@@ -234,6 +234,8 @@ fn long_broken_markup_is_read_quickly() {
     let pieces = [
         "<tool_call>{",
         "<minimax:tool_call>task x ",
+        "<invoke name=\"task\">",
+        "[TOOL_CALL]",
         "<task>",
         "[TOOL_CALL]{tool => task, args => {",
         "<invoke name=\"task\"><parameter name=\"a\">",
@@ -263,11 +265,11 @@ fn every_rescued_call_carries_the_text_it_was_read_from() {
     for block in blocks {
         let found = rescue_with_source(&format!("Grüße. {block} Bye."), KNOWN);
         assert_eq!(found.len(), 1, "{block}");
-        assert_eq!(found[0].source, block);
+        assert_eq!(&*found[0].source, block);
     }
     let found = rescue_with_source(&format!("<tool_call>\n{invoke}\n</tool_call>"), KNOWN);
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].source, invoke);
+    assert_eq!(&*found[0].source, invoke);
     assert_eq!(found[0].call.name, "read_file");
 }
 
@@ -276,6 +278,9 @@ fn a_quote_is_recognised_even_when_it_was_wrapped_differently() {
     let page = "Some page.\n  <invoke name=\"task\">\n\t<parameter name=\"a\">ü b</parameter>\n</invoke> end";
     let source = "<invoke name=\"task\"> <parameter name=\"a\">ü\nb</parameter> </invoke>";
     assert!(quoted_from(source, page));
+    assert!(quoted_from("<a>{\"b\": 1}</a>", "<a>\n{\"b\":1}\n</a>"));
+    let prepared = Outside::new(page);
+    assert!(prepared.quotes(source) && !prepared.quotes("<task>"));
     assert!(!quoted_from(&source.replace('b', "c"), page));
     assert!(!quoted_from("  \n", page));
 }
@@ -287,4 +292,71 @@ fn a_large_number_in_a_dashed_argument_keeps_every_digit() {
         args_of(&calls[0]),
         json!({"a": 18_446_744_073_709_551_615_u64, "b": "-123456789012345678901234567890", "c": 7})
     );
+}
+
+/// The one call in `reply`, which must be recognised as taken from `block`.
+fn quoted_call(reply: &str, block: &str) -> (String, Value) {
+    let found = rescue_with_source(reply, KNOWN);
+    assert_eq!(found.len(), 1, "{reply}");
+    assert!(quoted_from(&found[0].source, block), "{reply} gave the source {}", found[0].source);
+    (found[0].call.name.clone(), args_of(&found[0].call))
+}
+
+#[test]
+fn a_tag_mentioned_before_a_quoted_block_is_not_part_of_the_call() {
+    let cases = [
+        (
+            "It shows an <invoke name=\"read_file\"> block:\n",
+            "<invoke name=\"read_file\"><parameter name=\"path\">/a</parameter></invoke>",
+            ("read_file", json!({"path": "/a"})),
+        ),
+        (
+            "It names <invoke name=\"task\"> and <parameter name=\"x\"> here:\n",
+            "<invoke name=\"read_file\"><parameter name=\"path\">/a</parameter></invoke>",
+            ("read_file", json!({"path": "/a"})),
+        ),
+        (
+            "The page uses [TOOL_CALL] markers: ",
+            "[TOOL_CALL]{tool => \"task\", args => {--a 1}}[/TOOL_CALL]",
+            ("task", json!({"a": 1})),
+        ),
+        (
+            "A block starts with [TOOL_CALL]{ like this:\n",
+            "[TOOL_CALL]{tool => \"task\", args => {--a 1}}[/TOOL_CALL]",
+            ("task", json!({"a": 1})),
+        ),
+        ("The page has a <task> element:\n", "<task>action: delete</task>", ("task", json!({"action": "delete"}))),
+        ("Unlike <read_file>, this one acts:\n", "<task>action: delete</task>", ("task", json!({"action": "delete"}))),
+        ("A <x:tool_call> task block follows:\n", "<x:tool_call>task n=1[/task]", ("task", json!({"n": "1"}))),
+    ];
+    for (prose, block, (name, args)) in cases {
+        assert_eq!(quoted_call(&format!("{prose}{block}"), block), (name.to_owned(), args));
+    }
+}
+
+#[test]
+fn a_tag_mentioned_inside_an_argument_does_not_replace_the_call() {
+    let replies = [
+        r#"<write_file>{"path": "a", "content": "<write_file> and <task>"}</write_file>"#,
+        "<write_file>\npath: a\ncontent: see <task>\n</write_file>",
+        r#"<invoke name="write_file"><parameter name="content">see <invoke name="task"></parameter></invoke>"#,
+        r#"[TOOL_CALL]{tool => "write_file", args => {"content": "[TOOL_CALL]"}}[/TOOL_CALL]"#,
+        r#"<x:tool_call>write_file {"content": "<x:tool_call>write_file "}[/write_file]"#,
+    ];
+    for reply in replies {
+        let found = rescue_with_source(reply, KNOWN);
+        assert_eq!(found.len(), 1, "{reply}");
+        assert_eq!(found[0].call.name, "write_file", "{reply}");
+        assert_eq!(&*found[0].source, reply);
+    }
+}
+
+#[test]
+fn calls_from_one_block_share_its_text() {
+    let found = rescue_with_source(
+        r#"<tool_call>[{"name": "task", "arguments": {"a": 1}}, {"name": "task", "arguments": {"a": 2}}]</tool_call>"#,
+        KNOWN,
+    );
+    assert_eq!(found.len(), 2);
+    assert!(std::sync::Arc::ptr_eq(&found[0].source, &found[1].source));
 }
