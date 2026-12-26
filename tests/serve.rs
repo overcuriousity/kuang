@@ -223,3 +223,39 @@ async fn a_start_goes_on_with_what_the_last_one_left() {
     assert!(server.wait().unwrap().success());
     assert!(stopping.elapsed() < Duration::from_secs(5), "{:?}", stopping.elapsed());
 }
+
+#[tokio::test]
+async fn a_second_server_on_the_same_data_does_not_start() {
+    let (dir, data) = place();
+    with_an_interrupted_run(&data).await;
+    std::fs::write(dir.path().join("etc/config.toml"), CONFIG).unwrap();
+    let mut first = kuang(dir.path()).arg("serve").stderr(Stdio::null()).spawn().unwrap();
+    let start = Instant::now();
+    while statuses(&data).await.0 == "running" {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pool = kuang::db::open(&data).await.unwrap();
+    // As if the first one were in the middle of the command.
+    sqlx::raw_sql("UPDATE runs SET status = 'running'; UPDATE steps SET status = 'started' WHERE seq = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let second = kuang(dir.path()).arg("serve").output().unwrap();
+
+    let said = String::from_utf8_lossy(&second.stderr);
+    let sentence = format!("Another Kuang server uses the data directory {}; stop it first.", data.display());
+    assert!(!second.status.success() && said.contains(&sentence), "{said}");
+    assert_eq!(statuses(&data).await, ("running".into(), "started".into()));
+    // Accounts can be managed while a server runs.
+    let user = kuang(dir.path()).args(["user", "add", "guest"]).output().unwrap();
+    assert!(user.status.success(), "{}", String::from_utf8_lossy(&user.stderr));
+
+    Command::new("kill").arg(first.id().to_string()).status().unwrap();
+    first.wait().unwrap();
+    assert_eq!(mode(&data.join("kuang.lock")), 0o600);
+    let log = serve(dir.path(), "", || {});
+    assert!(log.contains("Listening on "), "{log}");
+}

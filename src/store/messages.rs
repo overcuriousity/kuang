@@ -20,6 +20,12 @@ impl Store {
     /// Reads both parts at one moment, or a summary made in between would be missed or its messages seen twice.
     async fn conversation(&self, thread: i64, last_run: i64) -> Result<Conversation, Error> {
         let mut tx = self.pool.begin().await?;
+        let user = sqlx::query_scalar!(
+            "SELECT username FROM oc_users WHERE id = (SELECT user_id FROM threads WHERE id = ?)",
+            thread
+        )
+        .fetch_one(&mut *tx)
+        .await?;
         let summary = sqlx::query_as!(
             Summary,
             r#"SELECT content, outside AS "outside: bool" FROM summaries WHERE thread_id = ? AND active"#,
@@ -52,7 +58,7 @@ impl Store {
                 created_at: r.created_at,
             })
             .collect();
-        Ok(Conversation { summary, messages })
+        Ok(Conversation { user, summary, messages })
     }
 
     /// Puts `summary` in the place of the first `count` messages of the thread, of which `last` is the last one, and

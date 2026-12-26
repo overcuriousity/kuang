@@ -103,6 +103,8 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 .map_err(|e| Error::Config(format!("Cannot listen on {}: {e}.", cfg.bind)))?;
             let data = cfg.data_dir(APP);
             db::keep_private(&data)?;
+            // Held until the server has stopped; the port alone does not stop one that listens elsewhere.
+            let _lock = db::lock(&data)?;
             // Once more, because a folder that was closed before may show links that lead elsewhere.
             let policy = confinement(&cfg, &settings, config)?;
             let exe = std::env::current_exe()

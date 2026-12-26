@@ -1,4 +1,4 @@
-use std::fs::{DirBuilder, OpenOptions, Permissions};
+use std::fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -9,6 +9,7 @@ use sqlx::SqlitePool;
 use crate::error::Error;
 
 const FILE: &str = "kuang.sqlite";
+const LOCK: &str = "kuang.lock";
 
 /// Commands in the sandbox cannot open these files, but they can change who else may, or lock Kuang out.
 /// A folder that was there before Kuang may be shared, so its mode stays.
@@ -37,6 +38,21 @@ pub fn keep_private(data_dir: &Path) -> Result<(), Error> {
         set_mode(&data_dir.join(format!("{FILE}{suffix}")), 0o600)?;
     }
     Ok(())
+}
+
+/// Keeps other servers off the data for as long as the file is held, also when this process is killed.
+pub fn lock(data_dir: &Path) -> Result<File, Error> {
+    let path = data_dir.join(LOCK);
+    let unusable = |e: std::io::Error| Error::Config(format!("The file {} cannot be locked: {e}.", path.display()));
+    let file = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&path).map_err(unusable)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::Config(format!(
+            "Another Kuang server uses the data directory {}; stop it first.",
+            data_dir.display()
+        ))),
+        Err(TryLockError::Error(e)) => Err(unusable(e)),
+    }
 }
 
 fn set_mode(path: &Path, mode: u32) -> Result<(), Error> {

@@ -12,3 +12,5 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Messages of one thread are answered in order, and different threads at the same time. A stopped server goes on with them at its next start.
 - Long conversations are summarised before they no longer fit the model. The original messages are kept in the database.
 - Commands in a conversation: `/new`, `/compact`, `/status`, `/good`, `/bad` and `/commands`.
+- Only the owner's conversations can use commands and files. Other users can search the web and read web pages.
+- A second server on the same data directory does not start.

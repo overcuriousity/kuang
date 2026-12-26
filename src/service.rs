@@ -163,7 +163,11 @@ impl Service {
         Ok(Status {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             backends,
-            shell: parts.shell.clone(),
+            shell: if parts.settings.is_owner(&user.username) {
+                parts.shell.clone()
+            } else {
+                Err("Commands are for the owner only.".into())
+            },
             context_used,
             context_size: parts.engine.context_size(),
             open_runs: parts.store.open_run_count(user.id).await?,

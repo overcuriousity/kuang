@@ -121,18 +121,19 @@ impl Engine {
     }
 
     /// A third of what the model that answers has room for, because `fit` cannot shorten what is in the system prompt.
-    fn longest_summary(&self) -> u32 {
+    fn longest_summary(&self, conversation: &Conversation) -> u32 {
         let model = self.parts.base.primary();
-        let fixed = self.context_used(&Conversation { summary: None, messages: Vec::new() });
+        let fixed =
+            self.context_used(&Conversation { user: conversation.user.clone(), summary: None, messages: Vec::new() });
         (model.context_size.saturating_sub(model.max_tokens).saturating_sub(fixed) / 3).max(1)
     }
 
     async fn summarise(&self, conversation: &Conversation, count: usize) -> Summarised {
-        let Conversation { summary: prior, messages } = conversation;
+        let Conversation { summary: prior, messages, .. } = conversation;
         let messages = messages.get(..count).unwrap_or(messages);
         let prompts = &self.parts.prompts;
         let model = self.parts.compaction.primary();
-        let longest = self.longest_summary();
+        let longest = self.longest_summary(conversation);
         let max_tokens = model.max_tokens.min(longest);
         let mut room = model.context_size.saturating_sub(max_tokens).saturating_sub(estimate(&prompts.compaction("")));
         let mut retried = false;

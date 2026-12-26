@@ -59,6 +59,8 @@ pub struct EngineParts {
 pub struct Engine {
     pub(super) parts: EngineParts,
     tools: Vec<ToolDef>,
+    /// For threads of anyone but the owner.
+    guest_tools: Vec<ToolDef>,
 }
 
 impl Engine {
@@ -66,17 +68,23 @@ impl Engine {
         if parts.compaction.is_empty() {
             parts.compaction = parts.base.clone();
         }
-        let tools = parts.path.defs().cloned().collect();
-        Self { parts, tools }
+        let tools = parts.path.defs(true).cloned().collect();
+        let guest_tools = parts.path.defs(false).cloned().collect();
+        Self { parts, tools, guest_tools }
     }
 
     pub(super) fn store(&self) -> &Store {
         &self.parts.store
     }
 
-    /// The tools the model is told about.
+    /// Every tool that a run can have used.
     pub fn tools(&self) -> &[ToolDef] {
         &self.tools
+    }
+
+    /// The tools the model is told about in this conversation.
+    fn tools_in(&self, conversation: &Conversation) -> &[ToolDef] {
+        if self.parts.path.is_owner(&conversation.user) { &self.tools } else { &self.guest_tools }
     }
 
     /// False when the step no longer waits for a decision. The caller then has to wake its thread.
@@ -87,7 +95,10 @@ impl Engine {
     /// The tokens that a request with this conversation takes, by the estimate that `advance` goes by.
     pub fn context_used(&self, conversation: &Conversation) -> u32 {
         let system = self.system(conversation);
-        estimate_input(&Request { messages: &conversation.messages, ..self.request_without_messages(&system) })
+        estimate_input(&Request {
+            messages: &conversation.messages,
+            ..self.request_without_messages(conversation, &system)
+        })
     }
 
     pub fn context_size(&self) -> u32 {
@@ -238,11 +249,12 @@ impl Engine {
     fn system(&self, conversation: &Conversation) -> String {
         let parts = &self.parts;
         let now = OffsetDateTime::now_utc();
-        parts.prompts.system(&self.tools, now, &parts.timezone, conversation.summary.as_ref())
+        parts.prompts.system(self.tools_in(conversation), now, &parts.timezone, conversation.summary.as_ref())
     }
 
-    fn request_without_messages<'a>(&'a self, system: &'a str) -> Request<'a> {
-        Request { system, messages: &[], tools: &self.tools, max_tokens: self.parts.base.primary().max_tokens }
+    fn request_without_messages<'a>(&'a self, conversation: &Conversation, system: &'a str) -> Request<'a> {
+        let max_tokens = self.parts.base.primary().max_tokens;
+        Request { system, messages: &[], tools: self.tools_in(conversation), max_tokens }
     }
 
     async fn request(
@@ -253,7 +265,7 @@ impl Engine {
         let parts = &self.parts;
         let model = parts.base.primary();
         let system = self.system(conversation);
-        let request = self.request_without_messages(&system);
+        let request = self.request_without_messages(conversation, &system);
         let fixed = estimate_input(&request);
         let mut budget = model.context_size.saturating_sub(fixed).saturating_sub(model.max_tokens);
         let mut retried = false;
@@ -322,11 +334,11 @@ impl Engine {
     /// The calls the model wrote into its text, without those it only quotes from outside content, and whether
     /// there are such quotes.
     fn written_calls(&self, text: &str, conversation: &Conversation) -> (Vec<Rescued>, bool) {
-        let known: Vec<&str> = self.tools.iter().map(|tool| tool.name.as_str()).collect();
+        let known: Vec<&str> = self.tools_in(conversation).iter().map(|tool| tool.name.as_str()).collect();
         let mut found = rescue_with_source(text, &known);
         let all = found.len();
         if !found.is_empty() {
-            let Conversation { summary, messages } = conversation;
+            let Conversation { summary, messages, .. } = conversation;
             let messages = messages.iter().filter(|m| m.outside).map(|m| m.content.as_str());
             let summary = summary.iter().filter(|s| s.outside).map(|s| s.content.as_str());
             let outside: Vec<&str> = summary.chain(messages).collect();

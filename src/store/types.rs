@@ -151,6 +151,8 @@ pub struct Summary {
 /// The part of a thread that a model is given.
 #[derive(Debug, Clone)]
 pub struct Conversation {
+    /// The username of the one whose thread it is.
+    pub user: String,
     pub summary: Option<Summary>,
     pub messages: Vec<Message>,
 }

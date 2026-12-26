@@ -22,6 +22,8 @@ use crate::tools::{CANCELLED, Toolbox};
 const DECLINED: &str = "The owner declined this call.";
 const NO_OWNER: &str =
     "This call needs the approval of the owner, who is not part of this conversation; go on without it.";
+/// The others would open the workspace of the owner.
+const GUEST_TOOLS: [&str; 2] = ["search_web", "fetch_url"];
 const LINE_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,9 +69,14 @@ impl ToolPath {
         Self { store, tools, settings, redactor, events }
     }
 
-    /// The tools the model may be told about.
-    pub fn defs(&self) -> impl Iterator<Item = &ToolDef> {
-        self.tools.defs().iter().filter(|def| self.permission(&def.name) != Permission::Deny)
+    /// The tools the model may be told about in a thread of the owner, or of someone else.
+    pub fn defs(&self, owner: bool) -> impl Iterator<Item = &ToolDef> {
+        let allowed = move |def: &&ToolDef| owner || GUEST_TOOLS.contains(&def.name.as_str());
+        self.tools.defs().iter().filter(allowed).filter(|def| self.permission(&def.name) != Permission::Deny)
+    }
+
+    pub fn is_owner(&self, username: &str) -> bool {
+        self.settings.is_owner(username)
     }
 
     /// Nothing guards against a second caller for the same run; there must be only one at a time.
@@ -109,7 +116,8 @@ impl ToolPath {
 
         let name = self.redactor.clean(&call.name);
         let parsed = parse_args(&call.arguments);
-        let checked = self.usable(&call.name).and_then(|def| {
+        let owner = self.is_owner(&self.store.username(run).await?);
+        let checked = self.usable(&call.name, owner).and_then(|def| {
             let args = parsed.as_ref().map_err(Clone::clone)?;
             check_args(def, args)?;
             Ok((def, coerce_args(def, args)))
@@ -149,7 +157,7 @@ impl ToolPath {
             }
             None if self.permission(&def.name) == Permission::Ask => {
                 // Nobody could answer, and the run would wait for ever.
-                if !self.settings.is_owner(&self.store.username(run).await?) {
+                if !owner {
                     self.store.reject_call(run.id, &name, &id, &input, NO_OWNER).await?;
                     return Ok(Outcome::Done);
                 }
@@ -193,9 +201,9 @@ impl ToolPath {
         self.settings.tools.get(name).copied().unwrap_or_default()
     }
 
-    fn usable(&self, name: &str) -> Result<&ToolDef, String> {
-        self.defs().find(|def| def.name == name).ok_or_else(|| {
-            let names: Vec<&str> = self.defs().map(|def| def.name.as_str()).collect();
+    fn usable(&self, name: &str, owner: bool) -> Result<&ToolDef, String> {
+        self.defs(owner).find(|def| def.name == name).ok_or_else(|| {
+            let names: Vec<&str> = self.defs(owner).map(|def| def.name.as_str()).collect();
             if names.is_empty() {
                 format!("The tool {name} is not available; answer without tools.")
             } else {

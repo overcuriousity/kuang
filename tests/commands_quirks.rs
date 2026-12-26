@@ -10,7 +10,7 @@ use kuang::config::Permission;
 use kuang::store::{Origin, Role, RunStatus};
 use oc_kit::OcError;
 use oc_kit::config::Secret;
-use serde_json::json;
+use serde_json::{Value, json};
 use support::compaction::{conversation, long, turn};
 use support::engine::{Fixture, calls, engine, engine_with, reply, run_id};
 use support::llm::nowhere;
@@ -220,15 +220,16 @@ async fn a_late_decision_is_a_conflict() {
 async fn a_guest_can_chat_but_does_not_wait_for_an_approval_that_cannot_come() {
     let f = engine_with(|s| {
         s.owner = "Mario".into();
-        s.tools.insert("write_file".into(), Permission::Ask);
+        s.tools.insert("fetch_url".into(), Permission::Ask);
     })
     .await;
     let (service, guest) = (f.service(), f.user_named("guest").await);
     let thread = f.store.store.thread(guest.id, None, Origin::Web).await.unwrap().id;
-    f.server.reply(calls(&[("write_file", json!({"path": "a.txt", "content": "hello"}))]));
+    let fetch = || calls(&[("fetch_url", json!({"url": f.server.url()}))]);
+    f.server.reply(fetch());
     f.server.reply(Reply::Text("I may not.".into()));
 
-    let run = run_id(service.send(&guest, thread, "write it", None).await.unwrap());
+    let run = run_id(service.send(&guest, thread, "read it", None).await.unwrap());
 
     let run = f.ended(run).await;
     assert_eq!(run.status, RunStatus::Done);
@@ -237,9 +238,65 @@ async fn a_guest_can_chat_but_does_not_wait_for_an_approval_that_cannot_come() {
     assert!(result.content.starts_with("This call needs the approval of the owner"), "{}", result.content);
 
     // The owner is asked, whatever the case of the name in the settings.
-    f.server.reply(calls(&[("write_file", json!({"path": "a.txt", "content": "hello"}))]));
-    let run = run_id(service.send(&f.user().await, f.thread, "write it", None).await.unwrap());
+    f.server.reply(fetch());
+    let run = run_id(service.send(&f.user().await, f.thread, "read it", None).await.unwrap());
     f.waiting_step(run).await;
+}
+
+fn offered(request: &Value) -> Vec<&str> {
+    let tools = request["tools"].as_array().into_iter().flatten();
+    tools.map(|tool| tool["function"]["name"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn only_the_owner_is_offered_the_tools_that_open_the_workspace() {
+    let f = engine_with(|s| s.search.duckduckgo = true).await;
+    let (service, guest) = (f.service(), f.user_named("guest").await);
+    let theirs = f.store.store.thread(guest.id, None, Origin::Web).await.unwrap().id;
+    let mut used = Vec::new();
+    for (user, thread) in [(f.user().await, f.thread), (guest, theirs)] {
+        f.server.reply(Reply::Text("Yes.".into()));
+        f.ended(run_id(service.send(&user, thread, "hi", None).await.unwrap())).await;
+        used.push(service.status(&user, Some(thread)).await.unwrap().context_used);
+    }
+
+    let mut requests = f.server.requests();
+    // Without what asks whether the server is there.
+    requests.retain(|request| request.is_object());
+    let [owner, guest] = &requests[..] else { panic!() };
+    assert_eq!(offered(owner), ["execute_shell", "read_file", "write_file", "search_web", "fetch_url"]);
+    assert_eq!(offered(guest), ["search_web", "fetch_url"]);
+    let prompt = |request: &Value| request["messages"][0]["content"].as_str().unwrap().to_owned();
+    for name in ["execute_shell", "read_file", "write_file"] {
+        assert!(prompt(owner).contains(name) && !prompt(guest).contains(name), "{name}");
+    }
+    assert!(prompt(guest).contains("fetch_url"));
+    assert!(used[1] + 200 < used[0], "{used:?}");
+}
+
+#[tokio::test]
+async fn a_guest_cannot_have_the_other_tools_run() {
+    let f = engine_with(|s| s.search.duckduckgo = true).await;
+    std::fs::write(f.place.workspace.join("secret.txt"), "the secret").unwrap();
+    let (service, guest) = (f.service(), f.user_named("guest").await);
+    let thread = f.store.store.thread(guest.id, None, Origin::Web).await.unwrap().id;
+    f.server.reply(calls(&[
+        ("execute_shell", json!({"command": "touch ran"})),
+        ("read_file", json!({"path": "secret.txt"})),
+        ("write_file", json!({"path": "a.txt", "content": "hello"})),
+    ]));
+    let written = json!({"name": "execute_shell", "arguments": {"command": "touch ran"}});
+    f.server.reply(Reply::Text(format!("<tool_call>{written}</tool_call>")));
+
+    let run = run_id(service.send(&guest, thread, "do it", None).await.unwrap());
+
+    let run = f.ended(run).await;
+    assert_eq!(run.status, RunStatus::Done);
+    let messages = f.messages(&run).await;
+    let results: Vec<_> = messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
+    let refused = |name| format!("The tool {name} is not available; use one of search_web, fetch_url.");
+    assert_eq!(results, ["execute_shell", "read_file", "write_file"].map(refused));
+    assert!(!f.place.workspace.join("ran").exists() && !f.place.workspace.join("a.txt").exists());
 }
 
 #[tokio::test]
