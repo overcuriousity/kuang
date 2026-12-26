@@ -45,6 +45,9 @@ const BURST: u32 = 30;
 /// Each one holds a connection, of which the server has only so many.
 const STREAMS: usize = 16;
 const RECHECK: Duration = Duration::from_secs(60);
+/// What a client that was refused a stream should wait, in seconds.
+const STREAM_RETRY: HeaderValue = HeaderValue::from_static("10");
+const SLOW_COMMAND: &str = "This took too long to wait for. A long /compact may still finish; look again in a moment.";
 
 /// How often an open event stream looks again at the credentials it was opened with. A request extension, so that a
 /// test need not wait a minute.
@@ -131,6 +134,7 @@ fn declare(operation: &mut Operation, write: bool) {
 /// Gives every refusal under /api the one form, also those that come from the layers around the handlers.
 pub async fn json_errors(req: Request, next: Next) -> Response {
     let api = req.uri().path().starts_with("/api/");
+    let messages = req.uri().path().ends_with("/messages");
     let res = next.run(req).await;
     let status = res.status();
     let json = res.headers().get(header::CONTENT_TYPE).is_some_and(|kind| kind == "application/json");
@@ -141,7 +145,8 @@ pub async fn json_errors(req: Request, next: Next) -> Response {
     for name in [header::CONTENT_LENGTH, header::CONTENT_ENCODING, header::CONTENT_TYPE] {
         parts.headers.remove(name);
     }
-    let (_, body) = Json(ErrorBody { error: sentence(status).to_owned() }).into_response().into_parts();
+    let sentence = if messages && status == StatusCode::REQUEST_TIMEOUT { SLOW_COMMAND } else { sentence(status) };
+    let (_, body) = Json(ErrorBody { error: sentence.to_owned() }).into_response().into_parts();
     parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if status == StatusCode::TOO_MANY_REQUESTS {
         // One request is free again after half a second.
@@ -387,7 +392,9 @@ async fn events(
     let receiver = st.service.events(&user, id).await?;
     let Some(place) = streams.claim(user.id) else {
         let sentence = format!("You have {STREAMS} event streams open; close one, then try again.");
-        return Ok(refusal(StatusCode::TOO_MANY_REQUESTS, sentence));
+        let mut refused = refusal(StatusCode::TOO_MANY_REQUESTS, sentence);
+        refused.headers_mut().insert(header::RETRY_AFTER, STREAM_RETRY);
+        return Ok(refused);
     };
     let response =
         sse_response(receiver, move |envelope| (envelope.thread == id).then(|| sse_event(envelope)).flatten());

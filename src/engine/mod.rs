@@ -5,6 +5,7 @@ pub mod prompt;
 mod recover;
 mod runner;
 
+pub(crate) use advance::TEXT_CUT_OFF;
 pub use advance::{Advance, Engine, EngineParts};
 pub use compact::Compacted;
 pub use recover::recover;

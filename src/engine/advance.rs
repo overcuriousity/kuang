@@ -29,7 +29,7 @@ const CALL_CUT_OFF: &str = "Your previous response was cut off (output token lim
 arguments. Please retry — if the content is very large, split it into smaller parts using multiple sequential tool \
 calls.";
 /// Also names tool calls, because one that was written as text is not recognised once its end is missing.
-const TEXT_CUT_OFF: &str = "Your previous response was cut off (output token limit reached). Continue where it \
+pub(crate) const TEXT_CUT_OFF: &str = "Your previous response was cut off (output token limit reached). Continue where it \
 stopped. If it was a tool call, make the whole call again and split very large content into smaller parts using \
 multiple sequential tool calls.";
 

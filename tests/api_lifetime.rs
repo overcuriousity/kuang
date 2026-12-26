@@ -10,6 +10,7 @@ use axum::Extension;
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode, header};
 use kuang::api::Recheck;
+use kuang::config::{BackendConfig, Settings};
 use serde_json::{Value, json};
 use support::api::*;
 use support::llm::until;
@@ -40,11 +41,16 @@ async fn answered(a: &App, token: &str, thread: i64, text: &str) -> Value {
 
 /// A thread with enough in it for `/compact`, and the request that asks for it.
 async fn long_thread() -> (App, ModelServer, String, i64, Request<Body>) {
+    long_thread_with(|_| {}).await
+}
+
+async fn long_thread_with(change: impl FnOnce(&mut Settings)) -> (App, ModelServer, String, i64, Request<Body>) {
     let server = ModelServer::start().await;
     let url = server.url();
     let a = app_with(Default::default(), |s| {
         s.backends[0].base_url = Some(url);
         s.context.keep_recent = 2;
+        change(s);
     })
     .await;
     let token = token(&a, "mario").await;
@@ -107,6 +113,59 @@ async fn a_compaction_may_take_longer_than_other_requests() {
     let res = asked.await.unwrap().unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert!(json(res).await["reply"].as_str().unwrap().starts_with("Shortened the context"));
+}
+
+#[tokio::test]
+async fn a_compaction_that_outlasts_its_request_says_that_it_may_still_finish() {
+    // Each is given up after two minutes of silence, so that together they take longer than the request may.
+    let (a, server, _token, _thread, compact) = long_thread_with(|s| {
+        for name in ["second", "third"] {
+            let backend = BackendConfig { name: name.into(), ..s.backends[0].clone() };
+            s.backends.push(backend);
+            s.roles.base.push(name.into());
+        }
+    })
+    .await;
+    for _ in 0..4 {
+        server.reply(Reply::Hold(Duration::from_secs(1000)));
+    }
+    let asked = tokio::spawn(a.router.clone().oneshot(compact));
+    until(|| server.requests().len() == 3).await;
+
+    tokio::time::pause();
+    for _ in 0..340 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+    until(|| asked.is_finished()).await;
+    tokio::time::resume();
+
+    let (status, sentence) = refusal(asked.await.unwrap().unwrap()).await;
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(sentence, "This took too long to wait for. A long /compact may still finish; look again in a moment.");
+}
+
+#[tokio::test]
+async fn separate_parts_of_an_answer_are_separate_paragraphs() {
+    let (a, server, token) = api_app().await;
+    let thread = thread(&a, &token, "garden").await;
+    // The call is cut off, not the text before it, so what comes next is a new text.
+    server.reply(Reply::Status(
+        200,
+        concat!(
+            r#"{"choices":[{"index":0,"finish_reason":"length","message":{"role":"assistant","content":"I look it up.","#,
+            r#""tool_calls":[{"id":"c1","type":"function","function":{"name":"search_web","arguments":"{\"que"}}]}}]}"#
+        )
+        .into(),
+    ));
+    server.reply(Reply::Truncated("There is nothing ".into()));
+    server.reply(Reply::Text("to find.".into()));
+
+    let detail = answered(&a, &token, thread, "tell me").await;
+
+    assert_eq!(detail["reply"]["text"], "I look it up.\n\nThere is nothing to find.");
 }
 
 #[tokio::test]
@@ -192,7 +251,9 @@ async fn a_user_has_at_most_16_streams_open() {
         open.push(Stream::open(&a, &mario, garden).await);
     }
 
-    let refused = refusal(get(&a, &uri, &mario).await).await;
+    let res = get(&a, &uri, &mario).await;
+    assert_eq!(res.headers()[header::RETRY_AFTER], "10");
+    let refused = refusal(res).await;
 
     let sentence = "You have 16 event streams open; close one, then try again.".to_owned();
     assert_eq!(refused, (StatusCode::TOO_MANY_REQUESTS, sentence));
