@@ -90,3 +90,21 @@ impl App {
 pub async fn body(res: Response<Body>) -> String {
     String::from_utf8(axum::body::to_bytes(res.into_body(), 8 << 20).await.unwrap().to_vec()).unwrap()
 }
+
+pub struct TestStore {
+    pub store: kuang::store::Store,
+    pub pool: sqlx::SqlitePool,
+    pub user: i64,
+    _dir: tempfile::TempDir,
+}
+
+pub async fn store() -> TestStore {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    let user = add_user(&pool, "mario").await;
+    TestStore { store: kuang::store::Store::new(pool.clone()), pool, user, _dir: dir }
+}
+
+pub async fn add_user(pool: &sqlx::SqlitePool, name: &str) -> i64 {
+    oc_kit::identity::users::create(pool, name, name, false, None, now()).await.unwrap().id
+}

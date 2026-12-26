@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE steps SET status = ?, output = ?, backend = ?, tokens_in = ?, tokens_out = ?, outside = ?,\n                                ended_at = ?\n               WHERE id = ? AND ended_at IS NULL AND status IN ('waiting','approved','started','failed')\n               RETURNING run_id, kind AS \"kind: StepKind\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "kind: StepKind",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "kind"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 8
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "e33790fccaefb0121e7b962278f056cdedad38809f05167b76e3101a6a04752f"
+}

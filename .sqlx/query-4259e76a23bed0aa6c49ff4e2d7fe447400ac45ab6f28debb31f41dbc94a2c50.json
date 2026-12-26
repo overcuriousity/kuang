@@ -1,0 +1,146 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO runs (thread_id, kind, status, outside, created_at) VALUES (?, 'chat', 'queued', ?, ?)\n               RETURNING id AS \"id!\", thread_id, status AS \"status: RunStatus\", verdict AS \"verdict: Verdict\", error,\n                         outside AS \"outside: bool\", rounds AS \"rounds: u32\", tokens AS \"tokens: u64\",\n                         active_ms AS \"active_ms: u64\", created_at AS \"created_at: OffsetDateTime\",\n                         ended_at AS \"ended_at: OffsetDateTime\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "thread_id",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "status: RunStatus",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "verdict: Verdict",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "verdict"
+          }
+        }
+      },
+      {
+        "name": "error",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "error"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "rounds: u32",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "rounds"
+          }
+        }
+      },
+      {
+        "name": "tokens: u64",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "tokens"
+          }
+        }
+      },
+      {
+        "name": "active_ms: u64",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "active_ms"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 9,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "ended_at: OffsetDateTime",
+        "ordinal": 10,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "ended_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "4259e76a23bed0aa6c49ff4e2d7fe447400ac45ab6f28debb31f41dbc94a2c50"
+}

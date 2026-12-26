@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT tool_calls AS \"tool_calls: Json<Vec<ToolCall>>\", call_id FROM messages WHERE run_id = ? ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "name": "tool_calls: Json<Vec<ToolCall>>",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "tool_calls"
+          }
+        }
+      },
+      {
+        "name": "call_id",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "call_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "c6177f2cf4b073abf6f80d32e0dd93251cf0e8ff8fc558aaeb50cdd0e2e345bb"
+}

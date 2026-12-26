@@ -1,0 +1,151 @@
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::OffsetDateTime;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub enum Origin {
+    Web,
+    Terminal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub enum RunStatus {
+    Queued,
+    Running,
+    Waiting,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub enum Verdict {
+    Met,
+    NotMet,
+    Blocked,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub enum StepKind {
+    Model,
+    Tool,
+    Check,
+    Compaction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub enum StepStatus {
+    Waiting,
+    Approved,
+    Started,
+    Done,
+    Failed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub enum Role {
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input: u32,
+    pub output: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Thread {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: String,
+    pub origin: Origin,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone)]
+pub struct Run {
+    pub id: i64,
+    pub thread_id: i64,
+    pub status: RunStatus,
+    pub verdict: Verdict,
+    pub error: Option<String>,
+    /// The run has seen content that did not come from its user.
+    pub outside: bool,
+    pub rounds: u32,
+    pub tokens: u64,
+    pub active_ms: u64,
+    pub created_at: OffsetDateTime,
+    pub ended_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Step {
+    pub id: i64,
+    pub run_id: i64,
+    pub seq: i64,
+    pub kind: StepKind,
+    pub status: StepStatus,
+    pub name: String,
+    pub call_id: Option<String>,
+    pub input: Value,
+    pub output: Option<String>,
+    pub backend: Option<String>,
+    pub usage: Usage,
+    pub outside: bool,
+    pub started_at: OffsetDateTime,
+    pub ended_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Message {
+    pub id: i64,
+    pub thread_id: i64,
+    pub run_id: i64,
+    pub role: Role,
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub call_id: Option<String>,
+    pub hidden: bool,
+    pub outside: bool,
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewMessage {
+    pub role: Role,
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub call_id: Option<String>,
+    pub hidden: bool,
+    pub outside: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StepEnd {
+    pub status: StepStatus,
+    pub output: String,
+    pub backend: Option<String>,
+    pub usage: Usage,
+    pub outside: bool,
+    pub elapsed: Duration,
+}

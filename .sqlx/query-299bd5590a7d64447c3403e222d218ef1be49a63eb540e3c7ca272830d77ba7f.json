@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET rounds = rounds + ?, tokens = tokens + ?, active_ms = active_ms + ?,\n                               outside = outside OR ?\n               WHERE id = ? RETURNING thread_id, outside AS \"outside: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "thread_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "outside"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "299bd5590a7d64447c3403e222d218ef1be49a63eb540e3c7ca272830d77ba7f"
+}
