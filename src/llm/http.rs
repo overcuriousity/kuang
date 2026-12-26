@@ -81,6 +81,8 @@ impl Http {
         }
         let client = reqwest::Client::builder()
             .no_proxy()
+            // A server or proxy that compresses an event stream tends to hold its events back.
+            .no_gzip()
             .redirect(reqwest::redirect::Policy::none())
             .default_headers(headers)
             .connect_timeout(timeouts.connect)

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -38,6 +38,10 @@ pub struct Finished {
 impl Sandbox {
     pub fn new(exe: PathBuf, policy: Policy, workspace: PathBuf) -> Self {
         Self { exe, policy, workspace }
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
     }
 
     pub fn shell_available(&self) -> Result<(), Unavailable> {

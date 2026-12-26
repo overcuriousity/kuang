@@ -51,8 +51,8 @@ passkeys = true
 # keep_recent = 10
 
 # [app.search]
-# searxng_url = "http://127.0.0.1:8888"
-# duckduckgo = false
+# searxng_url = "http://127.0.0.1:8888"  # its settings.yml needs json under search.formats
+# duckduckgo = false             # asked alone, or when searxng_url fails; short answers only
 
 # [app.fetch]
 # allow_private = ["192.168.1.0/24"]

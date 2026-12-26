@@ -1,0 +1,86 @@
+//! A toolbox with its own workspace and database, and a web server for it to fetch from.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::Router;
+use axum::extract::Request;
+use axum::middleware::{Next, from_fn};
+use kuang::config::Settings;
+use kuang::tools::{ToolOutput, Toolbox};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use super::TestStore;
+use super::sandbox::{Place, place};
+
+pub struct Tools {
+    pub toolbox: Toolbox,
+    pub place: Place,
+    pub store: TestStore,
+}
+
+pub async fn tools() -> Tools {
+    tools_with(&super::settings()).await
+}
+
+pub async fn tools_with(settings: &Settings) -> Tools {
+    let (place, store) = (place(), super::store().await);
+    let toolbox = Toolbox::new(store.store.clone(), place.sandbox.clone(), settings);
+    Tools { toolbox, place, store }
+}
+
+/// Settings that let `fetch_url` reach these networks.
+pub fn allowing(networks: &[&str]) -> Settings {
+    let mut settings = super::settings();
+    settings.fetch.allow_private = networks.iter().map(|n| n.parse().unwrap()).collect();
+    settings
+}
+
+impl Tools {
+    pub async fn run(&self, name: &str, args: Value) -> ToolOutput {
+        self.run_after(false, name, args).await
+    }
+
+    /// `outside`: whether the run has seen outside content before this call.
+    pub async fn run_after(&self, outside: bool, name: &str, args: Value) -> ToolOutput {
+        self.toolbox.run(name, args.as_object().unwrap(), outside, &CancellationToken::new()).await
+    }
+
+    pub fn names(&self) -> Vec<&str> {
+        self.toolbox.defs().iter().map(|d| d.name.as_str()).collect()
+    }
+}
+
+pub struct Site {
+    pub address: SocketAddr,
+    hits: Arc<AtomicUsize>,
+}
+
+impl Site {
+    pub async fn start(pages: Router) -> Self {
+        Self::on("127.0.0.1", pages).await
+    }
+
+    pub async fn on(ip: &str, pages: Router) -> Self {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let count = from_fn(move |request: Request, next: Next| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            next.run(request)
+        });
+        let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, pages.layer(count)).await.unwrap() });
+        Self { address, hits }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+
+    pub fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}

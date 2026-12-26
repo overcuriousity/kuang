@@ -173,7 +173,7 @@ pub fn build(settings: &SandboxSettings, workspace: &Path, protected: &[PathBuf]
 }
 
 /// Follows symlinks as far as the path exists and keeps the rest as written.
-fn resolve(path: &Path) -> Result<PathBuf, Error> {
+pub(crate) fn resolve(path: &Path) -> Result<PathBuf, Error> {
     let unusable = |why: &str| Error::Config(format!("The path {} cannot be used: {why}.", path.display()));
     let mut existing = std::path::absolute(path).map_err(|e| unusable(&e.to_string()))?;
     let mut missing = Vec::new();

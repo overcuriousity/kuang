@@ -305,3 +305,11 @@ async fn history_and_tools_are_sent_in_the_openai_shape() {
             {"name": "read_file", "description": "Read a file.", "parameters": {"type": "object"}}}])
     );
 }
+
+#[tokio::test]
+async fn a_model_server_is_not_asked_to_compress_its_answer() {
+    let server = ModelServer::start().await;
+    server.reply(Reply::Text("ok".into()));
+    complete(&config(server.url()), &EMPTY).await.unwrap();
+    assert!(!server.seen()[0].1.contains_key(header::ACCEPT_ENCODING));
+}

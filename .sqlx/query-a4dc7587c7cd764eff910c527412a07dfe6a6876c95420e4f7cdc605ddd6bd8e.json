@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM clean_files WHERE path = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "a4dc7587c7cd764eff910c527412a07dfe6a6876c95420e4f7cdc605ddd6bd8e"
+}

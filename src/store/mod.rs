@@ -1,5 +1,6 @@
 //! All SQL lives here. Each change is saved before the engine acts on it.
 
+mod clean_files;
 mod messages;
 mod runs;
 mod threads;

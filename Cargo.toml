@@ -15,6 +15,8 @@ askama = "0.16"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 close_fds = "0.3"
+encoding_rs = "0.8"
+html-escape = "0.3"
 ipnet = { version = "2", features = ["serde"] }
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 jsonschema = { version = "0.20", default-features = false }
@@ -22,13 +24,14 @@ landlock = "0.4"
 libc = "0.2"
 matrix-sdk = { version = "0.21", default-features = false, features = ["e2e-encryption", "bundled-sqlite", "rustls-aws-lc-rs"], optional = true }
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
 rust-embed = { version = "8", features = ["debug-embed"] }
 rustix = { version = "1", features = ["event", "fs", "process"] }
 sd-notify = "0.5"
 seccompiler = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate", "time", "json"] }
 thiserror = "2"
 time = "0.3"
@@ -43,6 +46,7 @@ uuid = { version = "1", features = ["v4"] }
 matrix = ["dep:matrix-sdk"]
 
 [dev-dependencies]
+flate2 = "1"
 futures-util = "0.3"
 oc-check = { git = "https://github.com/overcuriousity/overcuriousity-dev-manifest", tag = "v2026.12.2" }
 tempfile = "3"
