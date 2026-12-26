@@ -8,6 +8,7 @@ mod types;
 
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
+pub(crate) use runs::STOPPED_WHILE_RUNNING;
 pub use types::*;
 
 use crate::error::Error;

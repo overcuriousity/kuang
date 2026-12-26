@@ -2,6 +2,7 @@
 
 pub mod llm;
 pub mod model_server;
+pub mod path;
 pub mod sandbox;
 pub mod tools;
 

@@ -2,6 +2,7 @@ pub mod args;
 pub mod defs;
 mod files;
 mod html;
+pub mod path;
 pub mod redact;
 pub mod rescue;
 mod shell;

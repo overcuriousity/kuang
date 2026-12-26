@@ -1,0 +1,262 @@
+//! The one way a tool call is carried out, however it was produced.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use regex::Regex;
+use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::Permission;
+use crate::error::Error;
+use crate::store::{
+    NewMessage, Role, Run, RunStatus, STOPPED_WHILE_RUNNING, StepEnd, StepKind, StepStatus, Store, ToolCall, Usage,
+};
+use crate::tools::Toolbox;
+use crate::tools::args::{check_args, coerce_args, parse_args};
+use crate::tools::defs::ToolDef;
+use crate::tools::redact::Redactor;
+
+const DECLINED: &str = "The owner declined this call.";
+const CANCELLED_READ: &str = "This call was cancelled.";
+const LINE_CHARS: usize = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The call has its result, which may be a refusal or an error.
+    Done,
+    NeedsApproval,
+    /// The run was stopped; nothing more is to be done for this call.
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    Started,
+    Delta(String),
+    DraftDropped,
+    ToolStarted { step: i64, line: String },
+    ToolEnded { step: i64, ok: bool },
+    ApprovalNeeded { step: i64, line: String },
+    Reply { message: i64, markdown: String },
+    Ended { status: RunStatus, error: Option<String> },
+}
+
+#[derive(Debug, Clone)]
+pub struct Envelope {
+    pub thread: i64,
+    pub run: i64,
+    pub event: Event,
+}
+
+pub type Events = oc_kit::sse::Broadcaster<Envelope>;
+
+pub struct ToolPath {
+    store: Store,
+    tools: Toolbox,
+    permissions: BTreeMap<String, Permission>,
+    redactor: Redactor,
+    events: Events,
+}
+
+impl ToolPath {
+    pub fn new(
+        store: Store,
+        tools: Toolbox,
+        permissions: BTreeMap<String, Permission>,
+        redactor: Redactor,
+        events: Events,
+    ) -> Self {
+        Self { store, tools, permissions, redactor, events }
+    }
+
+    pub async fn execute(&self, run: &Run, call: &ToolCall, cancel: &CancellationToken) -> Result<Outcome, Error> {
+        if cancel.is_cancelled() {
+            return Ok(Outcome::Cancelled);
+        }
+        match self.carry_out(run, call, cancel).await {
+            Err(Error::RunEnded) => Ok(Outcome::Cancelled),
+            done => done,
+        }
+    }
+
+    /// False when the step no longer waits for a decision, so that this one changed nothing.
+    pub async fn decide(&self, step: i64, allow: bool) -> Result<bool, Error> {
+        if allow {
+            return self.store.approve_step(step).await;
+        }
+        let Some((run, thread)) = self.store.decline_step(step, DECLINED).await? else { return Ok(false) };
+        self.events.send(Envelope { thread, run, event: Event::ToolEnded { step, ok: false } });
+        Ok(true)
+    }
+
+    async fn carry_out(&self, run: &Run, call: &ToolCall, cancel: &CancellationToken) -> Result<Outcome, Error> {
+        // Only an open step can be this call's: some servers give the same id again in a later answer.
+        let open = self.store.open_steps(run.id).await?;
+        let earlier = open.iter().find(|s| s.kind == StepKind::Tool && s.call_id.as_deref() == Some(&call.id));
+        let approved = match earlier.map(|step| (step.id, step.status)) {
+            None => None,
+            Some((id, StepStatus::Approved)) => Some(id),
+            Some((_, StepStatus::Waiting)) => return Ok(Outcome::NeedsApproval),
+            // It may be running or have run, so it is never run from here.
+            Some(_) => return Err(Error::Impossible),
+        };
+
+        let name = self.redactor.clean(&call.name);
+        let parsed = parse_args(&call.arguments);
+        let checked = self.usable(&call.name).and_then(|def| {
+            let args = parsed.as_ref().map_err(Clone::clone)?;
+            check_args(def, args)?;
+            Ok((def, coerce_args(def, args)))
+        });
+        let input = match (&checked, parsed) {
+            (Ok((_, args)), _) => Value::Object(args.clone()),
+            (Err(_), Ok(args)) => Value::Object(args),
+            (Err(_), Err(_)) => Value::String(call.arguments.clone()),
+        };
+        let input = self.redacted(&input);
+
+        let (def, args) = match checked {
+            Ok(checked) => checked,
+            Err(sentence) => {
+                let step = match approved {
+                    Some(step) => step,
+                    None => self.begin(run, StepStatus::Failed, &name, call, &input).await?,
+                };
+                let sentence = self.redactor.clean(&sentence);
+                let end = ended(StepStatus::Failed, sentence.clone(), false, Duration::ZERO);
+                let saved = self.store.end_step(step, end, vec![answer(&call.id, sentence, false)]).await?;
+                return Ok(if saved { Outcome::Done } else { Outcome::Cancelled });
+            }
+        };
+        let line = line(&def.name, &input);
+
+        let step = match approved {
+            Some(step) => {
+                if !self.store.start_step(step).await? {
+                    return Ok(Outcome::Cancelled);
+                }
+                step
+            }
+            None if self.permission(&def.name) == Permission::Ask => {
+                let step = self.begin(run, StepStatus::Waiting, &name, call, &input).await?;
+                self.send(run, Event::ApprovalNeeded { step, line });
+                return Ok(Outcome::NeedsApproval);
+            }
+            None => self.begin(run, StepStatus::Started, &name, call, &input).await?,
+        };
+        self.send(run, Event::ToolStarted { step, line });
+
+        // Read now, because an earlier call of the same answer may have brought outside content in.
+        let run_outside = self.store.run(run.id).await?.outside;
+        let began = Instant::now();
+        let output = self.tools.run(&def.name, &args, run_outside, cancel).await;
+        let elapsed = began.elapsed();
+
+        let interrupted = !output.ok && cancel.is_cancelled();
+        let (status, text, outside) = match (interrupted, def.read_only) {
+            (true, true) => (StepStatus::Failed, CANCELLED_READ.to_owned(), false),
+            (true, false) => (StepStatus::Unknown, STOPPED_WHILE_RUNNING.to_owned(), false),
+            (false, _) => {
+                let status = if output.ok { StepStatus::Done } else { StepStatus::Failed };
+                (status, self.redactor.clean(&output.text), output.outside)
+            }
+        };
+        let content = if outside { marked(&def.name, &text) } else { text.clone() };
+        let end = ended(status, text, outside, elapsed);
+        if !self.store.end_step(step, end, vec![answer(&call.id, content, outside)]).await? {
+            return Ok(Outcome::Cancelled);
+        }
+        self.send(run, Event::ToolEnded { step, ok: status == StepStatus::Done });
+        Ok(if interrupted { Outcome::Cancelled } else { Outcome::Done })
+    }
+
+    fn permission(&self, name: &str) -> Permission {
+        self.permissions.get(name).copied().unwrap_or_default()
+    }
+
+    fn usable(&self, name: &str) -> Result<&ToolDef, String> {
+        let allowed = || self.tools.defs().iter().filter(|def| self.permission(&def.name) != Permission::Deny);
+        allowed().find(|def| def.name == name).ok_or_else(|| {
+            let names: Vec<&str> = allowed().map(|def| def.name.as_str()).collect();
+            if names.is_empty() {
+                format!("The tool {name} is not available; answer without tools.")
+            } else {
+                format!("The tool {name} is not available; use one of {}.", names.join(", "))
+            }
+        })
+    }
+
+    async fn begin(
+        &self,
+        run: &Run,
+        status: StepStatus,
+        name: &str,
+        call: &ToolCall,
+        input: &Value,
+    ) -> Result<i64, Error> {
+        let step = self.store.begin_step(run.id, StepKind::Tool, status, name, Some(&call.id), input).await?;
+        Ok(step.id)
+    }
+
+    fn send(&self, run: &Run, event: Event) {
+        self.events.send(Envelope { thread: run.thread_id, run: run.id, event });
+    }
+
+    fn redacted(&self, value: &Value) -> Value {
+        match value {
+            Value::String(text) => self.redactor.clean(text).into(),
+            Value::Number(number) => {
+                let text = number.to_string();
+                let clean = self.redactor.clean(&text);
+                if clean == text { value.clone() } else { clean.into() }
+            }
+            Value::Array(items) => items.iter().map(|item| self.redacted(item)).collect(),
+            Value::Object(entries) => Value::Object(
+                entries
+                    .iter()
+                    .map(|(key, item)| (self.redactor.clean(key), self.redacted(item)))
+                    .collect::<Map<_, _>>(),
+            ),
+            Value::Null | Value::Bool(_) => value.clone(),
+        }
+    }
+}
+
+/// Wraps content from elsewhere so that the model can tell it apart; the text cannot end the wrapping itself.
+pub fn marked(source: &str, text: &str) -> String {
+    #[expect(clippy::expect_used, reason = "the pattern is a constant, and the tests of this module's users use it")]
+    static CLOSING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<(\s*/\s*outside)").expect("a valid pattern"));
+    let text: Cow<'_, str> = CLOSING.replace_all(text, "&lt;$1");
+    format!("<outside source=\"{source}\">{text}</outside>")
+}
+
+fn line(name: &str, args: &Value) -> String {
+    let main = ["command", "path", "url", "query"].iter().find_map(|key| args[key].as_str());
+    let text = main.map_or_else(|| name.to_owned(), |main| format!("{name}: {main}"));
+    let words: Vec<&str> =
+        text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|word| !word.is_empty()).collect();
+    let mut line = words.join(" ");
+    if line.chars().count() > LINE_CHARS {
+        line = line.chars().take(LINE_CHARS - 1).collect();
+        line.push('…');
+    }
+    line
+}
+
+fn ended(status: StepStatus, output: String, outside: bool, elapsed: Duration) -> StepEnd {
+    StepEnd { status, output, backend: None, usage: Usage::default(), outside, elapsed }
+}
+
+fn answer(call_id: &str, content: String, outside: bool) -> NewMessage {
+    NewMessage {
+        role: Role::Tool,
+        content,
+        tool_calls: Vec::new(),
+        call_id: Some(call_id.to_owned()),
+        hidden: false,
+        outside,
+    }
+}

@@ -9,7 +9,7 @@ use super::{NewMessage, Role, Run, RunStatus, Step, StepEnd, StepKind, StepStatu
 use crate::error::Error;
 
 const NOT_DONE: &str = "Not done: the run was stopped.";
-const STOPPED_WHILE_RUNNING: &str =
+pub(crate) const STOPPED_WHILE_RUNNING: &str =
     "The call was stopped while it ran. It may or may not have happened. Check before repeating it.";
 
 impl Store {
@@ -212,6 +212,32 @@ impl Store {
         if !matches!(end.status, StepStatus::Done | StepStatus::Failed | StepStatus::Unknown) {
             return Err(Error::Impossible);
         }
+        Ok(self.close_step(step, end, messages, false).await?.is_some())
+    }
+
+    /// Ends a step that waits for a decision as failed, with `reason` as the result of its call. Gives the ids of its
+    /// run and thread, or nothing when it no longer waits.
+    pub async fn decline_step(&self, step: i64, reason: &str) -> Result<Option<(i64, i64)>, Error> {
+        let end = StepEnd {
+            status: StepStatus::Failed,
+            output: reason.to_owned(),
+            backend: None,
+            usage: Usage::default(),
+            outside: false,
+            elapsed: std::time::Duration::ZERO,
+        };
+        self.close_step(step, end, Vec::new(), true).await
+    }
+
+    /// `decline` ends only a waiting step and answers its call in the same transaction, so that no other decision
+    /// and no start can come in between.
+    async fn close_step(
+        &self,
+        step: i64,
+        end: StepEnd,
+        mut messages: Vec<NewMessage>,
+        decline: bool,
+    ) -> Result<Option<(i64, i64)>, Error> {
         let outside = end.outside || messages.iter().any(|m| m.outside);
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
@@ -221,7 +247,8 @@ impl Store {
                                 outside = ?6, ended_at = ?7
                WHERE id = ?8 AND ended_at IS NULL
                      AND (status = 'started' OR (?1 = 'failed' AND status IN ('waiting','approved','failed')))
-               RETURNING run_id, kind AS "kind: StepKind""#,
+                     AND (?9 = 0 OR status = 'waiting')
+               RETURNING run_id, kind AS "kind: StepKind", call_id, output AS "output!""#,
             end.status,
             end.output,
             end.backend,
@@ -229,13 +256,24 @@ impl Store {
             end.usage.output,
             outside,
             now,
-            step
+            step,
+            decline
         )
         .fetch_optional(&mut *tx)
         .await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
+        if decline {
+            messages.push(NewMessage {
+                role: Role::Tool,
+                content: ended.output,
+                tool_calls: Vec::new(),
+                call_id: ended.call_id,
+                hidden: false,
+                outside: false,
+            });
+        }
         let rounds = u32::from(ended.kind == StepKind::Model);
         let tokens = i64::from(end.usage.input) + i64::from(end.usage.output);
         let elapsed = i64::try_from(end.elapsed.as_millis()).unwrap_or(i64::MAX);
@@ -256,7 +294,7 @@ impl Store {
         }
         touch(&mut tx, run.thread_id, now).await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(Some((ended.run_id, run.thread_id)))
     }
 
     /// Closes the run, its unfinished steps and its open tool calls. False when the run had already ended.

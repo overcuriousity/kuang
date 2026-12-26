@@ -1,0 +1,75 @@
+//! A tool path with one run to make calls in.
+
+use kuang::config::Permission;
+use kuang::store::{NewMessage, Origin, Role, Run, StepStatus, ToolCall};
+use kuang::tools::Toolbox;
+use kuang::tools::path::{Envelope, Event, Events, Outcome, ToolPath};
+use kuang::tools::redact::Redactor;
+use serde_json::Value;
+use tokio::sync::broadcast::Receiver;
+use tokio_util::sync::CancellationToken;
+
+use super::TestStore;
+use super::sandbox::{Place, place};
+use super::tools::allowing;
+
+pub const KEY: &str = "sk-test-0123456789abcdef";
+
+pub struct Fixture {
+    pub path: ToolPath,
+    pub store: TestStore,
+    pub place: Place,
+    pub run: Run,
+    events: Receiver<Envelope>,
+}
+
+pub async fn fixture(permissions: &[(&str, Permission)]) -> Fixture {
+    let (place, store) = (place(), super::store().await);
+    let settings = allowing(&["127.0.0.0/8"]);
+    let toolbox = Toolbox::new(store.store.clone(), place.sandbox.clone(), &settings);
+    let events = Events::new(64);
+    let receiver = events.subscribe();
+    let permissions = permissions.iter().map(|(name, permission)| ((*name).to_owned(), *permission)).collect();
+    let path = ToolPath::new(store.store.clone(), toolbox, permissions, Redactor::new([KEY.to_owned()]), events);
+    let thread = store.store.thread(store.user, Some("a"), Origin::Web).await.unwrap();
+    let first = NewMessage {
+        role: Role::User,
+        content: "go".into(),
+        tool_calls: Vec::new(),
+        call_id: None,
+        hidden: false,
+        outside: false,
+    };
+    let run = store.store.enqueue(thread.id, first).await.unwrap();
+    Fixture { path, store, place, run, events: receiver }
+}
+
+pub fn call(id: &str, name: &str, args: Value) -> ToolCall {
+    ToolCall { id: id.into(), name: name.into(), arguments: args.to_string() }
+}
+
+impl Fixture {
+    pub async fn execute(&self, call: &ToolCall) -> Outcome {
+        self.path.execute(&self.run, call, &CancellationToken::new()).await.unwrap()
+    }
+
+    pub async fn statuses(&self) -> Vec<String> {
+        let query = "SELECT status FROM steps WHERE kind = 'tool' OR status = 'unknown' ORDER BY seq";
+        sqlx::query_scalar(query).fetch_all(&self.store.pool).await.unwrap()
+    }
+
+    pub async fn open(&self) -> Vec<(i64, StepStatus)> {
+        let steps = self.store.store.open_steps(self.run.id).await.unwrap();
+        steps.iter().map(|step| (step.id, step.status)).collect()
+    }
+
+    /// The tool messages, as call id and content.
+    pub async fn results(&self) -> Vec<(String, String)> {
+        let messages = self.store.store.context(&self.run).await.unwrap();
+        messages.into_iter().filter_map(|m| m.call_id.map(|id| (id, m.content))).collect()
+    }
+
+    pub fn events(&mut self) -> Vec<Event> {
+        std::iter::from_fn(|| self.events.try_recv().ok()).map(|envelope| envelope.event).collect()
+    }
+}
