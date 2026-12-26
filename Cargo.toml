@@ -35,7 +35,6 @@ matrix = ["dep:matrix-sdk"]
 
 [dev-dependencies]
 futures-util = "0.3"
-http-body-util = "0.1"
 oc-check = { git = "https://github.com/overcuriousity/overcuriousity-dev-manifest", tag = "v2026.12.2" }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

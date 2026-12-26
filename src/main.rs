@@ -82,7 +82,12 @@ async fn run(cli: Cli) -> Result<(), Error> {
         }
         Command::User(UserCommand::SetPassword { username }) => {
             let (_, _, pool) = open(config).await?;
-            let user = users::by_username(&pool, &username).await?.ok_or(OcError::NotFound)?;
+            let Some(user) = users::by_username(&pool, &username).await? else {
+                return Err(OcError::BadRequest(format!(
+                    "There is no user named {username}. Create the account with `kuang user add {username}`."
+                ))
+                .into());
+            };
             let pw = password::generate(20);
             users::set_password(&pool, user.id, &pw).await?;
             println!("New password for {username} (shown once): {pw}");

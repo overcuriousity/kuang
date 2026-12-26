@@ -122,7 +122,7 @@ allow_plain_http = true
 public_url = "http://kuang.lan"
 ```
 
-Keep nginx in front on port 80, or skip it and bind the kuang to the LAN with `bind = "0.0.0.0:8080"` and `public_url = "http://kuang.lan:8080"`.
+Keep nginx in front on port 80, or skip it and bind Kuang to the LAN with `bind = "0.0.0.0:8080"` and `public_url = "http://kuang.lan:8080"`.
 
 ## Build from source without network
 

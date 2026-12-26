@@ -160,6 +160,11 @@ impl Settings {
             ));
         }
         self.validate_backends()?;
+        if let Some(url) = &self.search.searxng_url
+            && !is_http(url)
+        {
+            return refuse("app.search.searxng_url must start with http:// or https://.");
+        }
         let Limits { rounds, minutes, tokens } = self.limits;
         for (name, value) in [("rounds", u64::from(rounds)), ("minutes", u64::from(minutes)), ("tokens", tokens)] {
             if value == 0 {
@@ -181,6 +186,9 @@ impl Settings {
         }
         let mut names = BTreeSet::new();
         for b in &self.backends {
+            if b.name.trim().is_empty() {
+                return refuse("Give every entry in app.backends a name.");
+            }
             if !names.insert(b.name.as_str()) {
                 return refuse(format!("app.backends has two entries named {}; give each its own name.", b.name));
             }
@@ -190,6 +198,7 @@ impl Settings {
                     b.name
                 ));
             }
+            b.validate()?;
         }
         if self.roles.base.is_empty() {
             return refuse("Set app.roles.base to the name of a backend.");
@@ -201,6 +210,29 @@ impl Settings {
         }
         Ok(())
     }
+}
+
+impl BackendConfig {
+    fn validate(&self) -> Result<(), Error> {
+        let name = &self.name;
+        if self.base_url.as_ref().is_some_and(|url| !is_http(url)) {
+            return refuse(format!("base_url of the backend {name} must start with http:// or https://."));
+        }
+        if self.model.trim().is_empty() {
+            return refuse(format!("Set model for the backend {name}."));
+        }
+        if self.context_size == 0 {
+            return refuse(format!("Set context_size for the backend {name} to a number above zero."));
+        }
+        if self.max_tokens >= self.context_size {
+            return refuse(format!("Set max_tokens for the backend {name} below its context_size."));
+        }
+        Ok(())
+    }
+}
+
+fn is_http(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
 }
 
 fn refuse(sentence: impl Into<String>) -> Result<(), Error> {

@@ -108,3 +108,30 @@ fn a_limit_of_zero_is_refused() {
 fn an_unknown_setting_is_refused() {
     assert_refused(&config("owner = \"mario\"\nownr = \"x\"", BACKEND), "ownr");
 }
+
+#[test]
+fn an_address_that_is_not_http_is_refused() {
+    let toml = config("owner = \"mario\"", &BACKEND.replace("http://127.0.0.1:11434/v1", "localhost:11434/v1"));
+    assert_refused(&toml, "base_url of the backend local must start with http:// or https://.");
+    let toml = config("owner = \"mario\"", &format!("{BACKEND}\n[app.search]\nsearxng_url = \"ftp://search.lan\""));
+    assert_refused(&toml, "app.search.searxng_url must start with http:// or https://.");
+}
+
+#[test]
+fn a_backend_needs_a_name_and_a_model() {
+    let toml = config("owner = \"mario\"", &BACKEND.replace("name = \"local\"", "name = \" \""));
+    assert_refused(&toml, "Give every entry in app.backends a name.");
+    let toml = config("owner = \"mario\"", &BACKEND.replace("model = \"m\"", "model = \"\""));
+    assert_refused(&toml, "Set model for the backend local.");
+}
+
+#[test]
+fn an_answer_must_fit_inside_the_context() {
+    let with = |lines: &str| {
+        config("owner = \"mario\"", &BACKEND.replace("model = \"m\"", &format!("model = \"m\"\n{lines}")))
+    };
+    assert_refused(&with("context_size = 0"), "Set context_size for the backend local to a number above zero.");
+    for lines in ["context_size = 4096", "context_size = 2000\nmax_tokens = 2001"] {
+        assert_refused(&with(lines), "Set max_tokens for the backend local below its context_size.");
+    }
+}
