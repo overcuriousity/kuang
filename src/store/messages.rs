@@ -35,19 +35,20 @@ impl Store {
         Ok(rows.into_iter().map(Message::from).collect())
     }
 
-    pub async fn last_message(&self, run: &Run) -> Result<Option<Message>, Error> {
-        let row = sqlx::query_as!(
+    /// Every message of the run, in order, also those that are archived.
+    pub async fn run_messages(&self, run: &Run) -> Result<Vec<Message>, Error> {
+        let rows = sqlx::query_as!(
             MessageRow,
             r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
                       tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
                       outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
-               FROM messages WHERE thread_id = ? AND run_id = ? ORDER BY id DESC LIMIT 1"#,
+               FROM messages WHERE thread_id = ? AND run_id = ? ORDER BY id"#,
             run.thread_id,
             run.id
         )
-        .fetch_optional(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
-        Ok(row.map(Message::from))
+        Ok(rows.into_iter().map(Message::from).collect())
     }
 
     /// Reads both parts at one moment, or a summary made in between would be missed or its messages seen twice.

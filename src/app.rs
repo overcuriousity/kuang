@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::State;
@@ -30,6 +31,10 @@ use crate::web;
 #[derive(RustEmbed)]
 #[folder = "assets/"]
 struct Files;
+
+/// For the routes under a thread. `/compact` answers only once the model has, and a model server is given up after
+/// five minutes.
+const THREADS_TIMEOUT: Duration = Duration::from_secs(330);
 
 /// How many events a page or a client may fall behind.
 const EVENTS: usize = 1024;
@@ -98,6 +103,9 @@ pub async fn build(
         .merge(asset_router())
         .merge(assets_router);
     let limits = Limits { body_bytes: 1024 * 1024, ..Limits::default() };
+    let threads = Limits { timeout: THREADS_TIMEOUT, ..limits.clone() };
+    // The kit matches by the start of the path, so the thread's id cannot be left open to name one route.
+    let limits = Limits { overrides: vec![("/api/v1/threads", threads)], ..limits };
     // Outermost, so that what the security layers refuse is answered in JSON too.
     let app = secure(app, &dep, &cfg.trusted_proxies, limits).layer(axum::middleware::from_fn(api::json_errors));
     Ok((app, st))

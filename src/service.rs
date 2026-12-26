@@ -56,8 +56,15 @@ pub struct Status {
 pub struct RunDetail {
     pub run: Run,
     pub steps: Vec<Step>,
-    /// The answer of the run, once the model has given it.
-    pub reply: Option<Message>,
+    /// The answer of the run, as far as the model has given it.
+    pub reply: Option<Answer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// The last of the messages that the text is made of.
+    pub message: i64,
+    pub text: String,
 }
 
 pub struct ServiceParts {
@@ -130,8 +137,7 @@ impl Service {
         // The run first: an answer is saved before its run ends, so a run that is done is never without it.
         let run = store.owned_run(user.id, run).await?;
         let steps = store.steps(run.id).await?;
-        let last = store.last_message(&run).await?;
-        let reply = last.filter(|message| message.role == Role::Assistant && message.tool_calls.is_empty());
+        let reply = answer(store.run_messages(&run).await?);
         Ok(RunDetail { run, steps, reply })
     }
 
@@ -262,7 +268,11 @@ impl Service {
                 let service = self.clone();
                 return to_the_end(async move { service.start_over(thread).await }).await;
             }
-            Command::Compact => self.compact(thread).await?,
+            Command::Compact => {
+                let service = self.clone();
+                // It takes as long as the model does, and a client may give up before that.
+                to_the_end(async move { service.compact(thread).await }).await?
+            }
             Command::Status => self.status(user, Some(thread)).await?.to_string(),
             Command::Good => self.rate(thread, Verdict::Met).await?.to_owned(),
             Command::Bad => self.rate(thread, Verdict::NotMet).await?.to_owned(),
@@ -323,6 +333,23 @@ impl fmt::Display for Status {
         writeln!(f, "Context: {} of {} tokens", self.context_used, self.context_size)?;
         write!(f, "Open runs: {}", self.open_runs)
     }
+}
+
+/// What the model has said since it last had a tool result or a message of the user. An answer that was cut off and
+/// continued is several messages, with hidden requests to go on between them.
+fn answer(messages: Vec<Message>) -> Option<Answer> {
+    let parts: Vec<Message> = messages
+        .into_iter()
+        .rev()
+        .take_while(|message| match message.role {
+            Role::Assistant => message.tool_calls.is_empty(),
+            Role::User => message.hidden,
+            Role::Tool => false,
+        })
+        .filter(|message| message.role == Role::Assistant)
+        .collect();
+    let message = parts.first()?.id;
+    Some(Answer { message, text: parts.into_iter().rev().map(|part| part.content).collect() })
 }
 
 fn message(content: String, hidden: bool, outside: bool) -> NewMessage {

@@ -502,7 +502,7 @@ impl From<RunDetail> for RunView {
             created_at: run.created_at,
             ended_at: run.ended_at,
             steps: steps.into_iter().map(StepView::from).collect(),
-            reply: reply.map(|message| ReplyView { message: message.id, text: message.content }),
+            reply: reply.map(|answer| ReplyView { message: answer.message, text: answer.text }),
         }
     }
 }
