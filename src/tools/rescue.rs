@@ -24,6 +24,7 @@ macro_rules! patterns {
 patterns! {
     WRAPPER = r"(?is)<\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>(.*?)(?:<\s*/\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>|\[/\w+\])";
     WRAPPER_TAG = r"(?i)<\s*/?\s*(?:\w+:)?\s*(?:tool|function)_calls?\s*>|\[/?TOOL_CALL\]";
+    EMPTY_WRAPPER = r"(?i)<\s*(?:\w+:)?\s*(?:tool|function)_calls?\s*>\s*<\s*/\s*(?:\w+:)?\s*(?:tool|function)_calls?\s*>";
     FENCE = r"(?is)```(?:tool_call|json|tool)\s*\n(.*?)```";
     MINIMAX_START = r"(?i)<\s*\w+:\s*tool_call\s*>\s*(\w+)\s+";
     BRACKET_END = r"\[/(\w+)\]";
@@ -82,14 +83,16 @@ pub fn rescue_with_source(content: &str, known: &[&str]) -> Vec<Rescued> {
     found.calls.into_iter().zip(sources).map(|(call, source)| Rescued { call, source }).collect()
 }
 
-/// What is left of the text a reply was made of, once the calls read from it are taken out.
-pub fn without_calls(content: &str, calls: &[Rescued]) -> String {
+/// What is left of a reply once `calls` are taken out of it. `others_stay` says that it also has calls that are to
+/// remain readable, so that their tags must not go.
+pub fn without_calls(content: &str, calls: &[Rescued], others_stay: bool) -> String {
     let mut text = content.to_owned();
     for call in calls {
         text = text.replace(&*call.source, "");
     }
     // The source can be only what stood inside a wrapper.
-    WRAPPER_TAG.replace_all(&text, "").trim().to_owned()
+    let wrapper = if others_stay { &EMPTY_WRAPPER } else { &WRAPPER_TAG };
+    wrapper.replace_all(&text, "").trim().to_owned()
 }
 
 fn scan<'a>(content: &str, known: &'a [&'a str], sources: Option<Vec<Arc<str>>>) -> Found<'a> {

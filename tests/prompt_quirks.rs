@@ -229,3 +229,27 @@ fn an_unusable_prompt_file_is_an_error_that_names_it() {
         assert!(error.contains(name), "{error}");
     }
 }
+
+fn notice() -> Message {
+    Message { hidden: true, ..message(Role::User, "Your previous response was cut off.") }
+}
+
+#[test]
+fn a_hidden_message_does_not_take_the_place_of_the_newest_user_message() {
+    let question = "why? ".repeat(600);
+    let messages = vec![message(Role::User, question.clone()), message(Role::Assistant, "x".repeat(6000)), notice()];
+    assert_eq!(fit(messages, 1300)[0].content, question);
+}
+
+#[test]
+fn a_cut_off_answer_does_not_count_as_the_answer_to_a_result() {
+    let mut result = message(Role::Tool, "x".repeat(30_000));
+    result.call_id = Some("a".into());
+    let messages =
+        vec![message(Role::User, "read it"), call("{}"), result, message(Role::Assistant, "It says"), notice()];
+    let fitted = fit(messages.clone(), 2000);
+    assert!(fitted[2].content.starts_with("xxx"), "{}", fitted[2].content);
+
+    let whole = fit(messages[..4].to_vec(), 2000);
+    assert_eq!(whole[2].content, LEFT_OUT);
+}

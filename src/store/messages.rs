@@ -43,10 +43,10 @@ pub(super) async fn insert(
     message: &NewMessage,
     run_outside: bool,
     now: OffsetDateTime,
-) -> Result<(), Error> {
+) -> Result<i64, Error> {
     let tool_calls = (!message.tool_calls.is_empty()).then_some(Json(&message.tool_calls));
     let outside = message.outside || run_outside;
-    sqlx::query!(
+    let done = sqlx::query!(
         "INSERT INTO messages (thread_id, run_id, role, content, tool_calls, call_id, hidden, outside, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         thread,
@@ -61,7 +61,7 @@ pub(super) async fn insert(
     )
     .execute(db)
     .await?;
-    Ok(())
+    Ok(done.last_insert_rowid())
 }
 
 /// Call ids without a result, matched in order because some servers repeat ids between answers.

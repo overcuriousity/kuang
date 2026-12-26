@@ -145,8 +145,12 @@ async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: Heade
     }
 }
 
-/// What a real server refuses: a call without its result directly after it, or a result without a call.
+/// What a real server refuses: a call without its result directly after it, a result without a call, or, with the chat
+/// templates of some models, two user messages in a row.
 fn broken_history(request: &Value) -> Option<&'static str> {
+    if request["messages"].as_array()?.windows(2).any(|w| w[0]["role"] == "user" && w[1]["role"] == "user") {
+        return Some("two neighbouring messages are from the user");
+    }
     let mut open: Vec<&Value> = Vec::new();
     for message in request["messages"].as_array()? {
         if message["role"] == "tool" {

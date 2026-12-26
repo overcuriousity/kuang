@@ -313,3 +313,22 @@ async fn a_model_server_is_not_asked_to_compress_its_answer() {
     complete(&config(server.url()), &EMPTY).await.unwrap();
     assert!(!server.seen()[0].1.contains_key(header::ACCEPT_ENCODING));
 }
+
+#[tokio::test]
+async fn neighbouring_user_messages_are_sent_as_one() {
+    let server = ModelServer::start().await;
+    server.reply(Reply::Text("ok".into()));
+    let user = |text: &str| message(Role::User, text, Vec::new(), None);
+    let answer = message(Role::Assistant, "yes", Vec::new(), None);
+    let messages = [user("one"), user("two"), answer, user("three")];
+    complete(&config(server.url()), &Request { messages: &messages, ..EMPTY }).await.unwrap();
+    let sent = &server.requests()[0]["messages"];
+    assert_eq!(
+        *sent,
+        json!([
+            {"role": "user", "content": "one\n\ntwo"},
+            {"role": "assistant", "content": "yes"},
+            {"role": "user", "content": "three"},
+        ])
+    );
+}

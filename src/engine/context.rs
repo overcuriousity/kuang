@@ -20,7 +20,10 @@ pub fn fit(mut messages: Vec<Message>, budget: u32) -> Vec<Message> {
     let mut total: u64 = messages.iter().map(size).sum();
 
     // A result the model has not answered yet is kept in part, or it would only ask for it again.
-    let answered = messages.iter().rposition(|m| m.role == Role::Assistant).unwrap_or(0);
+    // An answer with a hidden message after it was cut off, so it does not count.
+    let cut_off = |index: usize| messages.get(index + 1).is_some_and(|m| m.role == Role::User && m.hidden);
+    let mut answers = messages.iter().enumerate().rev().filter(|(_, m)| m.role == Role::Assistant);
+    let answered = answers.find(|(index, _)| !cut_off(*index)).map_or(0, |(index, _)| index);
     for message in messages.iter_mut().take(answered).filter(|m| m.role == Role::Tool) {
         if total <= budget {
             return messages;
@@ -32,7 +35,7 @@ pub fn fit(mut messages: Vec<Message>, budget: u32) -> Vec<Message> {
         }
     }
 
-    let newest = messages.iter().rposition(|m| m.role == Role::User);
+    let newest = messages.iter().rposition(|m| m.role == Role::User && !m.hidden);
     // Every round starts from these, so that a notice counts all that is gone and no cut is made of a cut.
     let original = messages.clone();
     let mut cap = u32::try_from(budget / 2).unwrap_or(u32::MAX).max(SMALLEST);

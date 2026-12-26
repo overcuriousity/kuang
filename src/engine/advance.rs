@@ -87,6 +87,12 @@ impl Engine {
         if cancel.is_cancelled() {
             return Ok(Advance::Again);
         }
+        let context = store.context(&run).await?;
+        let own = || context.iter().filter(|message| message.run_id == run.id);
+        // Before the limits, because nothing is missing from an answer that uses up the last of one.
+        if own().next_back().is_some_and(|m| m.role == Role::Assistant && m.tool_calls.is_empty()) {
+            return self.end(&run, RunStatus::Done, None).await;
+        }
         if let Some(sentence) = self.limit_reached(&run) {
             return self.end(&run, RunStatus::Failed, Some(&sentence)).await;
         }
@@ -103,17 +109,12 @@ impl Engine {
             self.send(&run, Event::Started);
         }
 
-        let context = store.context(&run).await?;
-        let own = || context.iter().filter(|message| message.run_id == run.id);
         if let Some(call) = first_open_call(own()) {
             return match self.parts.path.execute(&run, call, cancel).await? {
                 Outcome::Done => Ok(Advance::Again),
                 Outcome::NeedsApproval => self.wait(&run).await,
                 Outcome::Cancelled => self.standing(run.id).await,
             };
-        }
-        if own().next_back().is_some_and(|message| message.role == Role::Assistant) {
-            return self.end(&run, RunStatus::Done, None).await;
         }
         if own().rev().take_while(|message| message.hidden && message.content == CONTINUE).count() >= EMPTY_ANSWERS {
             return self.end(&run, RunStatus::Failed, Some(NOTHING)).await;
@@ -186,16 +187,17 @@ impl Engine {
         end.usage = completion.usage;
         let answer = self.saved_form(completion, context);
         end.output = answer.text;
-        let replied = answer.messages.iter().any(|m| m.role == Role::Assistant && !m.content.is_empty());
-        let saved = parts.store.end_step(step.id, end, answer.messages).await?;
-        if answer.rescued || !(replied && saved) {
+        let shown = |m: &NewMessage| m.role == Role::Assistant && !m.content.is_empty();
+        // An answer has one assistant message at most, and it comes first.
+        let reply = answer.messages.first().filter(|m| shown(m)).map(|m| m.content.clone());
+        let saved = parts.store.end_step_with_ids(step.id, end, answer.messages).await;
+        let reply = reply.zip(saved.as_ref().ok().and_then(|ids| ids.as_ref()?.first().copied()));
+        if answer.rescued || reply.is_none() {
             draft.discard();
         }
-        if replied && saved {
-            let own = parts.store.context(run).await?.into_iter().rev();
-            if let Some(reply) = own.into_iter().find(|m| m.run_id == run.id && m.role == Role::Assistant) {
-                self.send(run, Event::Reply { message: reply.id, markdown: reply.content });
-            }
+        saved?;
+        if let Some((markdown, message)) = reply {
+            self.send(run, Event::Reply { message, markdown });
         }
         self.standing(run.id).await
     }
@@ -205,8 +207,8 @@ impl Engine {
         let model = parts.base.primary();
         let system = parts.prompts.system(&self.tools, OffsetDateTime::now_utc(), &parts.timezone, None);
         let request = Request { system: &system, messages: &[], tools: &self.tools, max_tokens: model.max_tokens };
-        let taken = estimate_input(&request).saturating_add(model.max_tokens);
-        let mut budget = model.context_size.saturating_sub(taken);
+        let fixed = estimate_input(&request);
+        let mut budget = model.context_size.saturating_sub(fixed).saturating_sub(model.max_tokens);
         let mut retried = false;
         loop {
             let messages = fit(context.to_vec(), budget);
@@ -215,7 +217,8 @@ impl Engine {
                 // The estimate was too low, or the server has less room than its settings say.
                 Err(PoolError { error: LlmError::ContextTooLarge, .. }) if !retried => {
                     retried = true;
-                    budget /= 2;
+                    // Half of what was sent, as that may have been far below the budget.
+                    budget = budget.min(estimate_input(&request).saturating_sub(fixed)) / 2;
                 }
                 Err(error) => return Err(error),
                 Ok(answered) => {
@@ -240,10 +243,10 @@ impl Engine {
         };
         let mut content = text.clone();
         let mut calls = completion.calls;
-        let found = if calls.is_empty() { self.written_calls(&text, context) } else { Vec::new() };
+        let (found, quotes) = if calls.is_empty() { self.written_calls(&text, context) } else { (Vec::new(), false) };
         let rescued = !found.is_empty();
         if rescued {
-            content = without_calls(&text, &found);
+            content = without_calls(&text, &found, quotes);
             calls = found.into_iter().map(|found| found.call).collect();
         }
         if content.trim().is_empty() {
@@ -268,16 +271,19 @@ impl Engine {
         Answer { text, messages, rescued }
     }
 
-    /// The calls the model wrote into its text, without those it only quotes from outside content.
-    fn written_calls(&self, text: &str, context: &[Message]) -> Vec<Rescued> {
+    /// The calls the model wrote into its text, without those it only quotes from outside content, and whether
+    /// there are such quotes.
+    fn written_calls(&self, text: &str, context: &[Message]) -> (Vec<Rescued>, bool) {
         let known: Vec<&str> = self.tools.iter().map(|tool| tool.name.as_str()).collect();
         let mut found = rescue_with_source(text, &known);
+        let all = found.len();
         if !found.is_empty() {
             let outside: Vec<&str> = context.iter().filter(|m| m.outside).map(|m| m.content.as_str()).collect();
             let outside = Outside::new(&outside.join("\n"));
             found.retain(|found| !outside.quotes(&found.source));
         }
-        found
+        let quotes = found.len() < all;
+        (found, quotes)
     }
 
     async fn end(&self, run: &Run, status: RunStatus, error: Option<&str>) -> Result<Advance, Error> {

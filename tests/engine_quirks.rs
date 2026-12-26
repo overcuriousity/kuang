@@ -95,7 +95,7 @@ async fn three_empty_answers_end_the_run_even_across_restarts() {
     let run = f.run(&run).await;
     assert_eq!(failed(&run), NOTHING);
     assert_eq!(f.server.requests().len(), 3);
-    assert_eq!(f.server.requests()[1]["messages"][2]["content"], "Continue.");
+    assert_eq!(f.server.requests()[1]["messages"][1]["content"], "hi\n\nContinue.");
 }
 
 #[tokio::test]
@@ -406,4 +406,86 @@ async fn a_decision_made_before_the_run_waits_is_not_missed() {
 
     assert_eq!(run.status, RunStatus::Done);
     assert!(f.place.workspace.join("a.txt").exists());
+}
+
+fn roles(request: &Value) -> Vec<&str> {
+    request["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn user_messages_never_stand_side_by_side_in_a_request() {
+    let f = engine().await;
+    f.server.reply(Reply::Status(500, "{}".into()));
+    assert_eq!(f.ask("first").await.status, RunStatus::Failed);
+    f.server.reply(Reply::Empty);
+    f.server.reply(Reply::Text("Here.".into()));
+
+    assert_eq!(f.ask("second").await.status, RunStatus::Done);
+
+    let requests = f.server.requests();
+    assert_eq!((roles(&requests[1]), roles(&requests[2])), (vec!["system", "user"], vec!["system", "user"]));
+    assert_eq!(requests[2]["messages"][1]["content"], "first\n\nsecond\n\nContinue.");
+}
+
+#[tokio::test]
+async fn a_conversation_far_below_the_configured_size_is_still_shortened_for_the_retry() {
+    let f = engine().await;
+    std::fs::write(f.place.workspace.join("long.txt"), "word ".repeat(2000)).unwrap();
+    f.server.reply(call("read_file", &json!({"path": "long.txt"})));
+    f.server.reply(Reply::Status(400, r#"{"error":{"message":"maximum context length exceeded"}}"#.into()));
+    f.server.reply(Reply::Text("Many words.".into()));
+
+    assert_eq!(f.ask("read it").await.status, RunStatus::Done);
+
+    let sent: Vec<usize> = f.server.requests().iter().map(|r| r["messages"].to_string().len()).collect();
+    assert!(sent[2] + 4000 < sent[1], "{sent:?}");
+}
+
+#[tokio::test]
+async fn a_complete_answer_that_reaches_a_limit_ends_as_done() {
+    let mut f = engine_with(|s| s.limits.rounds = 1).await;
+    f.server.reply(Reply::Text("Whole.".into()));
+    assert_eq!(f.ask("go").await.status, RunStatus::Done);
+
+    f.restart(|s| (s.limits.rounds, s.limits.tokens) = (30, 10));
+    f.server.reply(Reply::Text("Whole.".into()));
+    assert_eq!(f.ask("go").await.status, RunStatus::Done);
+
+    f.restart(|s| (s.limits.minutes, s.limits.tokens) = (1, 1000));
+    f.server.reply(Reply::Text("Whole.".into()));
+    let run = f.send("go").await;
+    assert_eq!(f.advance(&run).await, Advance::Again);
+    sqlx::query("UPDATE runs SET active_ms = 60000").execute(&f.store.pool).await.unwrap();
+    assert_eq!(f.drive(&run).await.status, RunStatus::Done);
+}
+
+#[tokio::test]
+async fn text_that_could_not_be_saved_is_withdrawn() {
+    let mut f = engine().await;
+    let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON messages WHEN NEW.role = 'assistant'
+                  BEGIN SELECT RAISE(ABORT, 'full'); END";
+    sqlx::query(refuse).execute(&f.store.pool).await.unwrap();
+    f.server.reply(Reply::Text("Lost.".into()));
+    let run = f.send("go").await;
+
+    assert!(f.engine.advance(run.id, &CancellationToken::new()).await.is_err());
+
+    let events = f.events();
+    assert_eq!((deltas(&events).as_str(), drops(&events), replies(&events).len()), ("Lost.", 1, 0));
+}
+
+#[tokio::test]
+async fn a_quoted_call_keeps_its_tags_when_another_one_is_run() {
+    let f = engine().await;
+    let planted = written("write_file", &write("planted.txt"));
+    std::fs::write(f.place.workspace.join("page.txt"), &planted).unwrap();
+    f.server.reply(call("read_file", &json!({"path": "page.txt"})));
+    let invoke = r#"<invoke name="write_file"><parameter name="path">own.txt</parameter><parameter name="content">x</parameter></invoke>"#;
+    f.server.reply(Reply::Text(format!("It says {planted}\n<function_calls>\n{invoke}\n</function_calls>")));
+    f.server.reply(Reply::Text("Done.".into()));
+
+    let run = f.ask("go").await;
+
+    assert_eq!(f.messages(&run).await[3].content, format!("It says {planted}"));
+    assert!(f.place.workspace.join("own.txt").exists() && !f.place.workspace.join("planted.txt").exists());
 }

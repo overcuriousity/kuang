@@ -40,7 +40,7 @@ impl OpenAi {
 
     fn body(&self, req: &Request<'_>) -> Value {
         let system = (!req.system.is_empty()).then(|| json!({"role": "system", "content": req.system}));
-        let messages: Vec<Value> = system.into_iter().chain(req.messages.iter().map(wire_message)).collect();
+        let messages: Vec<Value> = system.into_iter().chain(wire_messages(req.messages)).collect();
         let mut body = json!({
             "model": self.model,
             "messages": messages,
@@ -139,6 +139,19 @@ impl OpenAi {
             _ => Err(self.http.stopped_early(reason)),
         }
     }
+}
+
+/// Neighbouring user messages become one, because the chat templates of some models refuse two in a row.
+fn wire_messages(messages: &[Message]) -> Vec<Value> {
+    let same_turn = |a: &Message, b: &Message| a.role == Role::User && b.role == Role::User;
+    let turns = messages.chunk_by(same_turn).map(|turn| match turn {
+        [message] => wire_message(message),
+        turn => {
+            let texts: Vec<&str> = turn.iter().map(|m| m.content.as_str()).collect();
+            json!({"role": "user", "content": texts.join("\n\n")})
+        }
+    });
+    turns.collect()
 }
 
 fn wire_message(m: &Message) -> Value {

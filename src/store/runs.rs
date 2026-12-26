@@ -12,6 +12,13 @@ const NOT_DONE: &str = "Not done: the run was stopped.";
 pub(crate) const STOPPED_WHILE_RUNNING: &str =
     "The call was stopped while it ran. It may or may not have happened. Check before repeating it.";
 
+struct Closed {
+    run: i64,
+    thread: i64,
+    /// The ids of the messages saved with the step, in order.
+    messages: Vec<i64>,
+}
+
 impl Store {
     pub async fn enqueue(&self, thread: i64, first: NewMessage) -> Result<Run, Error> {
         let now = OffsetDateTime::now_utc();
@@ -260,10 +267,20 @@ impl Store {
     /// Saves the result of a step and its messages. False, with nothing saved, when the step has already ended or
     /// cannot end this way from where it is: only a started call can be done or unknown.
     pub async fn end_step(&self, step: i64, end: StepEnd, messages: Vec<NewMessage>) -> Result<bool, Error> {
+        Ok(self.end_step_with_ids(step, end, messages).await?.is_some())
+    }
+
+    /// As [`Store::end_step`], but gives the ids of the messages, or nothing where that gives false.
+    pub async fn end_step_with_ids(
+        &self,
+        step: i64,
+        end: StepEnd,
+        messages: Vec<NewMessage>,
+    ) -> Result<Option<Vec<i64>>, Error> {
         if !matches!(end.status, StepStatus::Done | StepStatus::Failed | StepStatus::Unknown) {
             return Err(Error::Impossible);
         }
-        Ok(self.close_step(step, end, messages, None).await?.is_some())
+        Ok(self.close_step(step, end, messages, None).await?.map(|closed| closed.messages))
     }
 
     /// Ends a step that waits for a decision as failed, with `reason` as the result of its call. Gives the ids of its
@@ -277,7 +294,7 @@ impl Store {
             outside: false,
             elapsed: std::time::Duration::ZERO,
         };
-        self.close_step(step, end, Vec::new(), Some(reason)).await
+        Ok(self.close_step(step, end, Vec::new(), Some(reason)).await?.map(|closed| (closed.run, closed.thread)))
     }
 
     /// `decline`, the reason for declining, ends only a waiting step and answers its call in the same transaction, so that no other decision
@@ -288,7 +305,7 @@ impl Store {
         end: StepEnd,
         mut messages: Vec<NewMessage>,
         decline: Option<&str>,
-    ) -> Result<Option<(i64, i64)>, Error> {
+    ) -> Result<Option<Closed>, Error> {
         let outside = end.outside || messages.iter().any(|m| m.outside);
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
@@ -341,12 +358,13 @@ impl Store {
         )
         .fetch_one(&mut *tx)
         .await?;
+        let mut ids = Vec::with_capacity(messages.len());
         for message in &messages {
-            insert(&mut tx, run.thread_id, ended.run_id, message, run.outside, now).await?;
+            ids.push(insert(&mut tx, run.thread_id, ended.run_id, message, run.outside, now).await?);
         }
         touch(&mut tx, run.thread_id, now).await?;
         tx.commit().await?;
-        Ok(Some((ended.run_id, run.thread_id)))
+        Ok(Some(Closed { run: ended.run_id, thread: run.thread_id, messages: ids }))
     }
 
     /// Closes the run, its unfinished steps and its open tool calls. False when the run had already ended.
