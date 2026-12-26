@@ -33,14 +33,18 @@ fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+/// With the usual umask, and a time limit in case it says nothing.
+fn kuang(dir: &Path) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "umask 022; exec timeout 20 \"$@\"", "sh", env!("CARGO_BIN_EXE_kuang")]);
+    cmd.env("KUANG__DATA_DIR", dir.join("data")).arg("--config").arg(dir.join("etc/config.toml"));
+    cmd
+}
+
 /// Runs the server until it listens or gives up, then `check`, and returns the log.
 fn serve(dir: &Path, more: &str, check: impl FnOnce()) -> String {
-    let file = dir.join("etc/config.toml");
-    std::fs::write(&file, format!("{CONFIG}{more}")).unwrap();
-    // Without `timeout`, a server that says nothing would block this test.
-    let mut cmd = Command::new("timeout");
-    cmd.args(["20", env!("CARGO_BIN_EXE_kuang")]).env("KUANG__DATA_DIR", dir.join("data"));
-    let mut server = cmd.arg("--config").arg(&file).arg("serve").stderr(Stdio::piped()).spawn().unwrap();
+    std::fs::write(dir.join("etc/config.toml"), format!("{CONFIG}{more}")).unwrap();
+    let mut server = kuang(dir).arg("serve").stderr(Stdio::piped()).spawn().unwrap();
     let mut log = String::new();
     for line in BufReader::new(server.stderr.take().unwrap()).lines().map_while(Result::ok) {
         log.push_str(&line);
@@ -98,4 +102,57 @@ fn a_refused_configuration_changes_nothing() {
     assert!(log.contains("app.sandbox.read_paths has /var"), "{log}");
     assert_eq!(mode(&data), 0o755);
     assert_eq!(std::fs::read(data.join("kuang.sqlite")).unwrap(), b"");
+}
+
+#[test]
+fn a_new_database_is_private_even_in_an_open_folder() {
+    let (dir, data) = place();
+    std::fs::create_dir(&data).unwrap();
+    set_mode(&data, 0o755);
+    let log = serve(dir.path(), "", || {
+        for name in ["kuang.sqlite", "kuang.sqlite-wal", "kuang.sqlite-shm"] {
+            assert_eq!(mode(&data.join(name)), 0o600, "{name}");
+        }
+    });
+    assert!(log.contains("Listening on "), "{log}");
+}
+
+#[test]
+fn adding_a_user_creates_a_private_database() {
+    let (dir, data) = place();
+    std::fs::write(dir.path().join("etc/config.toml"), CONFIG).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    set_mode(&data, 0o755);
+    let out = kuang(dir.path()).args(["user", "add", "mario"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(mode(&data.join("kuang.sqlite")), 0o600);
+}
+
+#[test]
+fn a_data_directory_that_was_closed_is_opened_again() {
+    for closed in [0o000, 0o600, 0o500] {
+        let (dir, data) = place();
+        std::fs::create_dir_all(data.join("workspace")).unwrap();
+        std::fs::write(data.join("kuang.sqlite"), "").unwrap();
+        set_mode(&data, closed);
+        let log = serve(dir.path(), "", || {});
+        let after = mode(&data);
+        // Otherwise the folder could not be removed.
+        set_mode(&data, 0o700);
+        assert!(log.contains("Listening on "), "{closed:o}: {log}");
+        assert_eq!(after, 0o700);
+    }
+}
+
+#[test]
+fn a_closed_folder_without_data_of_kuang_stays_closed() {
+    let (dir, data) = place();
+    std::fs::create_dir(&data).unwrap();
+    set_mode(&data, 0o055);
+    let log = serve(dir.path(), "", || {});
+    let after = mode(&data);
+    set_mode(&data, 0o700);
+    assert_eq!(after, 0o055);
+    assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+    assert!(!log.contains("Listening on ") && log.contains("data directory"), "{log}");
 }

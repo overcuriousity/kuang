@@ -1,6 +1,6 @@
-use std::fs::Permissions;
+use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use oc_kit::OcError;
@@ -10,28 +10,68 @@ use crate::error::Error;
 
 const FILE: &str = "kuang.sqlite";
 
-/// Commands in the sandbox cannot open these files, but they can change who else may.
+/// Commands in the sandbox cannot open these files, but they can change who else may, or lock Kuang out.
 /// A folder that was there before Kuang may be shared, so its mode stays.
 pub fn keep_private(data_dir: &Path) -> Result<(), Error> {
-    let private = |path: &Path, mode| {
-        std::fs::set_permissions(path, Permissions::from_mode(mode)).or_else(|e| match e.kind() {
-            ErrorKind::NotFound => Ok(()),
-            _ => Err(Error::Config(format!("Make sure {} belongs to the user who runs Kuang: {e}.", path.display()))),
-        })
-    };
-    let ours = !data_dir.exists() || data_dir.join(FILE).exists();
-    std::fs::create_dir_all(data_dir)
-        .map_err(|e| Error::Config(format!("The data directory {} cannot be created: {e}.", data_dir.display())))?;
-    if ours {
-        private(data_dir, 0o700)?;
+    if !data_dir.exists() {
+        return create_folder(data_dir);
+    }
+    let database = data_dir.join(FILE);
+    let meta = data_dir.metadata().map_err(|e| not_ours(data_dir, &e))?;
+    let mode = meta.permissions().mode() & 0o7777;
+    let closed = mode & 0o700 != 0o700 && meta.uid() == rustix::process::geteuid().as_raw();
+    if closed {
+        // Only an open folder shows whether the database is in it.
+        set_mode(data_dir, mode | 0o700)?;
+    }
+    if database.exists() {
+        set_mode(data_dir, 0o700)?;
+    } else if closed {
+        set_mode(data_dir, mode)?;
+        return Err(Error::Config(format!(
+            "Kuang may not use the data directory {}; give its owner all permissions with chmod u+rwx.",
+            data_dir.display()
+        )));
     }
     for suffix in ["", "-wal", "-shm"] {
-        private(&data_dir.join(format!("{FILE}{suffix}")), 0o600)?;
+        set_mode(&data_dir.join(format!("{FILE}{suffix}")), 0o600)?;
     }
     Ok(())
 }
 
+fn set_mode(path: &Path, mode: u32) -> Result<(), Error> {
+    match std::fs::set_permissions(path, Permissions::from_mode(mode)) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(not_ours(path, &e)),
+        _ => Ok(()),
+    }
+}
+
+fn not_ours(path: &Path, error: &std::io::Error) -> Error {
+    Error::Config(format!("Make sure {} belongs to the user who runs Kuang: {error}.", path.display()))
+}
+
+fn create_folder(data_dir: &Path) -> Result<(), Error> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(data_dir)
+        .map_err(|e| Error::Config(format!("The data directory {} cannot be created: {e}.", data_dir.display())))
+}
+
+/// SQLite would create the file with the usual mode, and gives its other files the mode of this one.
+fn create_database(data_dir: &Path) -> Result<(), Error> {
+    create_folder(data_dir)?;
+    let file = data_dir.join(FILE);
+    match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+            Err(Error::Config(format!("The database {} cannot be created: {e}.", file.display())))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub async fn open(data_dir: &Path) -> Result<SqlitePool, Error> {
+    create_database(data_dir)?;
     let pool = oc_kit::db::connect(data_dir, FILE).await?;
     oc_kit::db::migrate_kit(&pool).await?;
     let mut app = sqlx::migrate!("./migrations");
