@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::store::ToolCall;
-use crate::tools::args::parse_args;
+use crate::tools::args::{parse_args, read_json};
 use crate::tools::defs::WORKER_DELEGATION;
 
 /// In a text, a tag of this name is more likely to be about something else unless an object of arguments is in it.
@@ -30,7 +30,11 @@ patterns! {
     WRAPPER = r"(?is)<\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>(.*?)(?:<\s*/\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>|\[/\w+\])";
     WRAPPER_TAG = r"(?i)<\s*/?\s*(?:\w+:)?\s*(?:tool|function)_calls?\s*>|\[/?TOOL_CALL\]";
     EMPTY_WRAPPER = r"(?i)<\s*(?:\w+:)?\s*(?:tool|function)_calls?\s*>\s*<\s*/\s*(?:\w+:)?\s*(?:tool|function)_calls?\s*>";
-    FENCE = r"(?is)```(?:tool_call|json|tool)\s*\n(.*?)```";
+    VALUE_WRAPPER = r"(?i)(<\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>)|(```(?:tool_call|json|tool)\s*\n)|\[TOOL_CALL\]";
+    TAG_WRAPPER_END = r"(?i)<\s*/\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>|\[/\w+\]";
+    FENCE_END = r"```";
+    BRACKET_WRAPPER_END = r"(?i)\[/TOOL_CALL\]";
+    VALUE_START = r#"^(?:\{\s*(?:["'}]|\w+\s*(?::|=>))|\[\s*[\[{"\]\d])"#;
     MINIMAX_START = r"(?i)<\s*\w+:\s*tool_call\s*>\s*(\w+)\s+";
     BRACKET_END = r"\[/(\w+)\]";
     BRACKET = r"(?is)\[TOOL_CALL\](.*?)\[/TOOL_CALL\]";
@@ -149,21 +153,13 @@ fn outermost<'t>(content: &str, mut written: Vec<Written<'t>>) -> Vec<Written<'t
 }
 
 fn scan<'t>(content: &'t str, known: &[&str], others: &[&str]) -> Vec<Written<'t>> {
-    let mut found = Found { known, others, calls: Vec::new() };
+    let mut found = Found { known, others, calls: Vec::new(), searches: SEARCHES };
     if (known.is_empty() && others.is_empty()) || !["<", "```", "[/"].iter().any(|marker| content.contains(marker)) {
         return found.calls;
     }
+    found.wrapped_values(content);
     for m in WRAPPER.captures_iter(content) {
-        let body = group(&m, 1);
-        if !found.json_body(body, group(&m, 0)) {
-            found.invoke_blocks(body);
-        }
-    }
-    for m in FENCE.captures_iter(content) {
-        // Data can look like this too.
-        let others = std::mem::take(&mut found.others);
-        found.json_body(group(&m, 1), group(&m, 0));
-        found.others = others;
+        found.invoke_blocks(group(&m, 1));
     }
     found.minimax_blocks(content);
     found.tool_name_tags(content);
@@ -180,7 +176,12 @@ struct Found<'a, 't> {
     known: &'a [&'a str],
     others: &'a [&'a str],
     calls: Vec<Written<'t>>,
+    /// How many more values without an end are searched for one.
+    searches: u32,
 }
+
+/// Each takes the rest of the text, and a broken reply can hold very many.
+const SEARCHES: u32 = 100;
 
 impl<'t> Found<'_, 't> {
     fn knows(&self, name: &str) -> bool {
@@ -197,9 +198,64 @@ impl<'t> Found<'_, 't> {
         self.add(name, Value::Object(args).to_string(), source);
     }
 
+    /// Records something that is no call, so that nothing in it is taken for one either.
+    fn add_nothing(&mut self, source: &'t str) {
+        self.calls.push(Written { name: String::new(), arguments: String::new(), source });
+    }
+
+    /// Where the JSON object or list ends that begins at `start`, whether it can be read or not.
+    fn value_end(&mut self, text: &str, start: usize) -> Option<usize> {
+        if self.searches == 0 {
+            return None;
+        }
+        let end = value_length(&text[start..]).map(|length| start + length);
+        self.searches -= u32::from(end.is_none());
+        end
+    }
+
+    /// `<tool_call>…</tool_call>`, a fence or `[TOOL_CALL]…[/TOOL_CALL]` with JSON in it. Whatever is wrong with the
+    /// JSON, nothing in it is a call of its own.
+    fn wrapped_values(&mut self, content: &'t str) {
+        let mut done = 0;
+        for m in VALUE_WRAPPER.captures_iter(content) {
+            let start = m.get_match().start();
+            let body = content[m.get_match().end()..].trim_start();
+            if start < done || !VALUE_START.is_match(body) {
+                continue;
+            }
+            let fence = m.get(2).is_some();
+            let closer = match m.get(1) {
+                Some(_) => &TAG_WRAPPER_END,
+                None if fence => &FENCE_END,
+                None => &BRACKET_WRAPPER_END,
+            };
+            let body_start = content.len() - body.len();
+            let value = self.value_end(content, body_start);
+            let after = value.map_or(body_start, |end| content.len() - content[end..].trim_start().len());
+            let closed = closer.find_at(content, after);
+            let directly = value.zip(closed).filter(|(_, closed)| closed.start() == after).map(|(end, _)| end);
+            let readable = value.filter(|end| read_json(&content[body_start..*end]).is_some());
+            done = match (directly, readable, closed) {
+                (Some(_), _, Some(closed)) | (None, None, Some(closed)) => closed.end(),
+                (_, Some(end), _) => end,
+                _ => content.len(),
+            };
+            let source = &content[start..done];
+            // Data can look like this too.
+            let others = if fence { std::mem::take(&mut self.others) } else { self.others };
+            let is_call = directly.is_some_and(|end| self.json_body(&content[body_start..end], source));
+            if fence {
+                self.others = others;
+            }
+            if !is_call {
+                self.add_nothing(source);
+            }
+        }
+    }
+
     /// `{"name": …, "arguments": …}`, `{"function": {…}}` or a list of either; `true` if it held a call.
     fn json_body(&mut self, body: &str, source: &'t str) -> bool {
-        let Ok(data) = serde_json::from_str::<Value>(body.trim()) else { return false };
+        let Some(data) = read_json(body.trim()) else { return false };
         let items = match data {
             Value::Array(items) => items,
             item => vec![item],
@@ -254,10 +310,20 @@ impl<'t> Found<'_, 't> {
                 (args, marks[end].end)
             };
             let name = opener.name.trim();
+            let source = &body[start..call_end];
+            if args.is_empty() && has_parameter(&marks[index..end]) || !args.is_empty() && !self.knows(name) {
+                self.add_nothing(source);
+            }
             if self.knows(name) {
                 held_a_call = true;
-                self.add_map(name, args, &body[start..call_end]);
+                self.add_map(name, args, source);
             }
+        }
+        // Without an end it takes all of the text, so that nothing it quotes is run.
+        let rest = marks.get(from..).unwrap_or_default();
+        let begun = rest.windows(2).find(|pair| matches!(pair[0].tag, Tag::Invoke(_)) && has_parameter(&pair[1..]));
+        if let Some([invoke, _]) = begun {
+            self.add_nothing(&body[invoke.start..]);
         }
         held_a_call
     }
@@ -277,8 +343,13 @@ impl<'t> Found<'_, 't> {
                 continue;
             }
             let name = group(&m, 1);
-            let Some(closers) = ends.get(&name.to_lowercase()) else { continue };
-            let Some(&(body_end, block_end)) = closers.get(closers.partition_point(|c| c.0 < header.end())) else {
+            let closers = ends.get(&name.to_lowercase());
+            let closer = closers.and_then(|closers| closers.get(closers.partition_point(|c| c.0 < header.end())));
+            let Some(&(body_end, block_end)) = closer else {
+                if VALUE_START.is_match(&content[header.end()..]) {
+                    self.add_nothing(&content[header.start()..]);
+                    done = content.len();
+                }
                 continue;
             };
             done = block_end;
@@ -294,20 +365,21 @@ impl<'t> Found<'_, 't> {
                     name = group(&later, 1);
                 }
             }
-            if !self.knows(name) {
-                continue;
-            }
             let body = content[body_start..body_end].trim();
             let source = &content[start..block_end];
-            match serde_json::from_str::<Value>(body) {
-                Ok(value) => self.add(name, as_object(value), source),
-                Err(_) if self.invoke_blocks(body) => {}
-                Err(_) => {
-                    let args = key_values(body);
-                    if !args.is_empty() {
-                        self.add_map(name, args, source);
+            let is_value = VALUE_START.is_match(body);
+            match read_json(body) {
+                Some(value) if self.knows(name) => self.add(name, as_object(value), source),
+                None if !is_value && self.knows(name) => {
+                    if !self.invoke_blocks(body) {
+                        let args = key_values(body);
+                        if !args.is_empty() {
+                            self.add_map(name, args, source);
+                        }
                     }
                 }
+                _ if is_value => self.add_nothing(source),
+                _ => {}
             }
         }
     }
@@ -318,30 +390,58 @@ impl<'t> Found<'_, 't> {
         let tags = name_tags(content, &names);
         let mut rest = self.objects(content, &tags);
         // Without an object in it, the tag of any other tool is just text.
-        rest.retain(|tag| self.known.contains(&tag.name) && !PLAIN_WORDS.contains(&tag.name));
+        rest.retain(|tag| self.known.contains(&tag.name));
+        let (plain, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|tag| PLAIN_WORDS.contains(&tag.name));
         self.texts(content, &rest);
+        for (tag, end) in plain.iter().zip(own_ends(&plain)) {
+            let Some(end) = end.map(|end| plain[end]) else { continue };
+            // It is no call, but it is clear enough what it was meant to be.
+            if tag.name == WORKER_DELEGATION || FIRST_ARGUMENT.is_match(&content[tag.end..end.start]) {
+                self.add_nothing(&content[tag.start..end.end]);
+            }
+        }
     }
 
     /// Takes the tags with one object in them, which can mention any tag, and gives the tags outside of those.
     fn objects<'n>(&mut self, content: &'t str, tags: &[NameTag<'n>]) -> Vec<NameTag<'n>> {
-        let braces = matching_braces(content);
+        let own_ends = own_ends(tags);
         let mut rest = Vec::new();
         let mut next = 0;
         while let Some(&tag) = tags.get(next) {
+            let own_end = own_ends[next].map(|end| tags[end]);
             next += 1;
-            let Some((body, end)) = object_in(content, tags, tag, &braces) else {
+            let body = content[tag.end..].trim_start();
+            if tag.closes || !body.starts_with('{') || !VALUE_START.is_match(body) {
                 rest.push(tag);
                 continue;
-            };
-            let plain = PLAIN_WORDS.contains(&tag.name);
-            let source = &content[tag.start..end.end];
-            match parse_args(body) {
-                Ok(args) if self.known.contains(&tag.name) => self.add_map(tag.name, args, source),
-                Err(_) if self.known.contains(&tag.name) && !plain => self.add_text(tag.name, body, source, false),
-                // What it says about calls is still no call.
-                _ => self.calls.push(Written { name: String::new(), arguments: body.to_owned(), source }),
             }
-            next += tags[next..].partition_point(|tag| tag.start < end.end);
+            let start = content.len() - body.len();
+            let object = self.value_end(content, start);
+            let args = object.and_then(|end| parse_args(&content[start..end]).ok().map(|args| (args, end)));
+            let known = self.known.contains(&tag.name);
+            let done = match (args, own_end) {
+                (Some((args, end)), _) if let Some(closing) = closing_at(content, tags, tag, end) => {
+                    let source = &content[tag.start..closing.end];
+                    if known {
+                        self.add_map(tag.name, args, source);
+                    } else {
+                        // What it says about calls is still no call.
+                        self.add_nothing(source);
+                    }
+                    closing.end
+                }
+                // Read as text, so that the model is told what is wrong.
+                (_, Some(_)) if known && !PLAIN_WORDS.contains(&tag.name) => {
+                    rest.push(tag);
+                    continue;
+                }
+                (args, own_end) => {
+                    let end = own_end.map(|end| end.end).or(args.map(|(_, end)| end)).unwrap_or(content.len());
+                    self.add_nothing(&content[tag.start..end]);
+                    end
+                }
+            };
+            next += tags[next..].partition_point(|tag| tag.start < done);
         }
         rest
     }
@@ -387,7 +487,7 @@ impl<'t> Found<'_, 't> {
         }
     }
 
-    /// `[TOOL_CALL]…[/TOOL_CALL]`, as arrow notation or JSON.
+    /// `[TOOL_CALL]…[/TOOL_CALL]` with arrow notation in it.
     fn bracket_blocks(&mut self, content: &'t str) {
         for m in BRACKET.captures_iter(content) {
             let whole = group(&m, 0);
@@ -400,30 +500,30 @@ impl<'t> Found<'_, 't> {
                 (body, source) = (&whole[opener.end()..body_end], &whole[opener.start()..]);
             }
             let body = body.trim();
-            if !self.arrow_body(body, source) {
-                self.json_body(body, source);
-            }
+            self.arrow_body(body, source);
         }
     }
 
-    /// `{tool => "name", args => {…}}`; `true` if it named a known tool.
-    fn arrow_body(&mut self, body: &str, source: &'t str) -> bool {
+    /// `{tool => "name", args => {…}}`
+    fn arrow_body(&mut self, body: &str, source: &'t str) {
         let Some(name) = ARROW_TOOL.captures(body).map(|m| group(&m, 1)).filter(|n| self.knows(n)) else {
-            return false;
+            return;
         };
         let args = ARROW_ARGS.find(body).and_then(|m| braced(&body[m.end() - 1..]));
         let Some(inner) = args else {
             self.add_map(name, Map::new(), source);
-            return true;
+            return;
         };
-        let mut args = serde_json::from_str::<Map<String, Value>>(&format!("{{{inner}}}")).unwrap_or_default();
+        let mut args = match read_json(&format!("{{{inner}}}")) {
+            Some(Value::Object(args)) => args,
+            _ => Map::new(),
+        };
         for parse in [cli_arguments, key_values, colon_lines] {
             if args.is_empty() {
                 args = parse(inner.trim());
             }
         }
         self.add_map(name, args, source);
-        true
     }
 }
 
@@ -440,6 +540,10 @@ enum Tag<'a> {
     Parameter(&'a str),
     ParameterEnd,
     InvokeEnd,
+}
+
+fn has_parameter(marks: &[Mark<'_>]) -> bool {
+    marks.iter().any(|mark| matches!(mark.tag, Tag::Parameter(_)))
 }
 
 fn invoke_marks(text: &str) -> Vec<Mark<'_>> {
@@ -555,43 +659,35 @@ fn name_tags<'n>(content: &str, names: &[&'n str]) -> Vec<NameTag<'n>> {
     tags.captures_iter(content).filter_map(tag).collect()
 }
 
-/// The object directly after an opening tag and the closing tag directly after that.
-fn object_in<'t, 'n>(
-    content: &'t str,
-    tags: &[NameTag<'n>],
-    tag: NameTag<'n>,
-    braces: &HashMap<usize, usize>,
-) -> Option<(&'t str, NameTag<'n>)> {
-    let body = content[tag.end..].trim_start();
-    if tag.closes || !body.starts_with('{') {
-        return None;
-    }
-    let start = content.len() - body.len();
-    let mut objects = serde_json::Deserializer::from_str(body).into_iter::<IgnoredAny>();
-    // Counting braces is for objects that are not quite JSON; it is misled by a brace inside a string.
-    let end = match objects.next() {
-        Some(Ok(_)) => start + objects.byte_offset(),
-        _ => *braces.get(&start)?,
-    };
+/// The closing tag directly after an object that ends at `end`. Some models use the name of another tool for it.
+fn closing_at<'n>(content: &str, tags: &[NameTag<'n>], tag: NameTag<'n>, end: usize) -> Option<NameTag<'n>> {
     let after = content.len() - content[end..].trim_start().len();
-    let closing = tags.get(tags.partition_point(|tag| tag.start < after))?;
+    let closing = *tags.get(tags.partition_point(|tag| tag.start < after))?;
     let mixed_up = ![tag.name, closing.name].iter().any(|name| PLAIN_WORDS.contains(name));
-    let ends = closing.start == after && closing.closes && (closing.name == tag.name || mixed_up);
-    ends.then(|| (&content[start..end], *closing))
+    (closing.start == after && closing.closes && (closing.name == tag.name || mixed_up)).then_some(closing)
 }
 
-/// Where each opening brace is closed, by counting. Looked up once for the whole text, so that many unfinished objects
-/// do not each search the rest of it.
-fn matching_braces(text: &str) -> HashMap<usize, usize> {
-    let (mut open, mut closed) = (Vec::new(), HashMap::new());
+/// The length of the object or list that the text begins with. It need not be quite JSON, but brackets in its strings do
+/// not count.
+fn value_length(text: &str) -> Option<usize> {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
     for (at, byte) in text.bytes().enumerate() {
         match byte {
-            b'{' => open.push(at),
-            b'}' => closed.extend(open.pop().map(|start| (start, at + 1))),
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            _ if in_string => {}
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
             _ => {}
         }
     }
-    closed
+    None
 }
 
 /// For each opening tag, which tag of the same name closes it. A mere mention is not closed by the end of a later call.

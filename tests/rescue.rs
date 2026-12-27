@@ -482,6 +482,47 @@ fn of_nested_calls_only_the_outer_one_counts() {
             "write_file",
             r#"<invoke name="write_file"><parameter name="content"><execute_shell>ls</execute_shell></parameter></invoke>"#,
         ),
+        (
+            "write_file",
+            "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"a\",\"content\":\"one\n<execute_shell>command: ls</execute_shell>\"}}</tool_call>",
+        ),
+        (
+            "write_file",
+            "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"content\":\"</tool_call>\n} <execute_shell>command: ls</execute_shell>\"}}</tool_call>",
+        ),
+        (
+            "write_file",
+            "<tool_call>[{\"name\":\"write_file\",\"arguments\":{\"content\":\"one\n<execute_shell>command: ls</execute_shell>\"}}]</tool_call>",
+        ),
+        (
+            "worker_delegation",
+            "<tool_call>{\"name\":\"worker_delegation\",\"arguments\":{\"objective\":\"one\n<execute_shell>command: ls</execute_shell>\"}}</tool_call>",
+        ),
+        (
+            "write_file",
+            "```json\n{\"name\":\"write_file\",\"arguments\":{\"content\":\"one\n```\n<execute_shell>command: ls</execute_shell>\"}}\n```",
+        ),
+        (
+            "worker_delegation",
+            "```json\n{\"name\":\"worker_delegation\",\"arguments\":{\"objective\":\"one\n<execute_shell>command: ls</execute_shell>\"}}\n```",
+        ),
+        (
+            "write_file",
+            "[TOOL_CALL]{\"name\":\"write_file\",\"arguments\":{\"content\":\"one\n<execute_shell>command: ls</execute_shell>\"}}[/TOOL_CALL]",
+        ),
+        (
+            "write_file",
+            "[TOOL_CALL]{tool => \"write_file\", args => {\"content\": \"one\n<execute_shell>command: ls</execute_shell>\"}}[/TOOL_CALL]",
+        ),
+        (
+            "write_file",
+            "<x:tool_call>write_file {\"content\":\"one\n<execute_shell>command: ls</execute_shell>\"}[/write_file]",
+        ),
+        (
+            "write_file",
+            "<write_file>{\"path\":\"a\",\"content\":\"one\n} <execute_shell>ls</execute_shell>\"}</write_file>",
+        ),
+        ("write_file", r#"<write_file>{"path":"a","content":"<execute_shell>ls</execute_shell>"</write_file>"#),
     ];
     for (name, reply) in cases {
         let found = rescue_with_source(reply, ALL, &[]);
@@ -532,6 +573,31 @@ fn a_block_quoted_after_a_mentioned_tag_gives_it_no_arguments() {
 
 #[test]
 fn what_stands_in_a_call_that_cannot_be_read_or_made_is_not_a_call() {
+    let shell = "<execute_shell>command: ls</execute_shell>";
+    for text in [
+        format!("<write_file>{{\"path\":\"a\",\"content\":\"{shell}\"}}"),
+        format!("<write_file>{{\"path\":\"a\",\"content\":\"{shell}\"}}</tool_call>"),
+        format!("<write_file>{{\"path\":\"a\",\"content\":\"{shell}"),
+        format!("<worker_delegation>{{\"objective\":\"{shell}"),
+        format!("<invoke name=\"write_file\"><parameter name=\"content\">{shell}</parameter>"),
+        format!("<invoke name=\"write_file\"><parameter name=\"content\">{shell}"),
+        format!("<invoke name=\"nothing\"><parameter name=\"content\">{shell}</parameter></invoke>"),
+        format!("<worker_delegation>objective: Try {shell}</worker_delegation>"),
+        format!("<worker_delegation>Try {shell}</worker_delegation>"),
+        format!("<task>content: Try {shell}</task>"),
+        format!("<tool_call>{{\"name\":\"nothing\",\"arguments\":{{\"a\":\"{shell}\"}}}}</tool_call>"),
+        format!("<tool_call>{{\"name\":\"write_file\",\"arguments\":{{\"content\":\"{shell}\"}}}}"),
+        format!("<tool_call>{{\"name\":\"write_file\",\"arguments\":{{\"content\":\"{shell}"),
+        format!("<tool_call>{{\"name\": write_file, \"content\":\"{shell}\"}}</tool_call>"),
+        format!("```json\n{{\"name\":\"write_file\",\"arguments\":{{\"content\":\"{shell}"),
+        format!("[TOOL_CALL]{{tool => \"write_file\", args => {{\"content\": \"{shell}"),
+        format!("<x:tool_call>write_file {{\"content\":\"{shell}\"}}"),
+        format!("<x:tool_call>nothing {{\"content\":\"{shell}\"}}[/nothing]"),
+    ] {
+        assert!(rescue(&text, ALL).is_empty(), "{text}");
+    }
+    let unfinished = format!("<invoke name=\"write_file\"><parameter name=\"content\">{shell}</invoke>");
+    assert_eq!(names(&rescue(&unfinished, ALL)), ["write_file"]);
     let broken = r#"<worker_delegation>{"objective": say "<execute_shell>ls</execute_shell>"}</worker_delegation>"#;
     assert!(rescue(broken, ALL).is_empty());
     let other = r#"<write_file>{"content": "<read_file>{}</read_file>"}</write_file>"#;
@@ -539,11 +605,33 @@ fn what_stands_in_a_call_that_cannot_be_read_or_made_is_not_a_call() {
 }
 
 #[test]
+fn a_wrapper_around_tags_or_a_broken_call_before_it_does_not_hide_a_call() {
+    let shell = "<execute_shell>command: ls</execute_shell>";
+    for text in [
+        format!("<tool_call>{shell}</tool_call>"),
+        format!("<task>First {shell}</task>"),
+        format!("A block starts with <tool_call>{{ or <write_file>{{ like this. {shell}"),
+        format!("<tool_call>{{\"name\": write_file}}</tool_call> {shell}"),
+        format!("```json\n{{\"a\": 1, // one\n\"b\": 2}}\n```\n{shell}"),
+    ] {
+        assert_eq!(names(&rescue(&text, ALL)), ["execute_shell"], "{text}");
+    }
+}
+
+#[test]
 fn many_nested_tags_are_read_quickly() {
     let started = std::time::Instant::now();
-    for unit in
-        ["<task>{", "<task>{\"a\":", "<write_file>", "<write_file>{", "<write_file>{\"a\": \"", "<write_file>a</task>"]
-    {
+    for unit in [
+        "<task>{",
+        "<task>{\"a\":",
+        "<write_file>",
+        "<write_file>{",
+        "<write_file>{\"a\": \"",
+        "<write_file>a</task>",
+        "<tool_call>{\"a\": \"",
+        "<x:tool_call>write_file {\"",
+        "<tool_call>{\"a\": \"</tool_call>\"\"",
+    ] {
         rescue(&format!("{}{}", unit.repeat(20_000), "}</write_file>".repeat(20_000)), ALL);
     }
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());

@@ -32,6 +32,11 @@ pub fn parse_args(raw: &str) -> Result<Map<String, Value>, String> {
     })
 }
 
+/// Any JSON value, also with raw line breaks inside its strings.
+pub(super) fn read_json(text: &str) -> Option<Value> {
+    serde_json::from_str(text).or_else(|_| serde_json::from_str(&with_controls_escaped(text))).ok()
+}
+
 fn without_fences(text: &str) -> &str {
     let Some(inner) = text.strip_prefix("```") else { return text };
     let inner = inner.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
