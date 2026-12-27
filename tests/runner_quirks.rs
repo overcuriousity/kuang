@@ -337,8 +337,10 @@ async fn a_decision_is_carried_out_when_its_sender_has_gone() {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let open = f.store.store.open_steps(run).await.unwrap();
         if open.iter().any(|step| step.status == StepStatus::Waiting) {
-            // Dropped before anything was decided.
-            service.decide(&alice, step, true).await.unwrap();
+            // Dropped before anything was decided, or the database is still at it: a statement goes on without its caller.
+            if let Err(error) = service.decide(&alice, step, true).await {
+                assert_eq!(error.to_string(), "This call has already been decided.");
+            }
         }
         eventually(&f, polls, |runs| runs.iter().all(|status| status == "done")).await;
     }
