@@ -67,7 +67,6 @@ summary:hover { color: var(--color-fg-primary); }
 .kg-settings[open] { flex: 1 0 100%; }
 .kg-settings > form { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-3); max-height: 35dvh; padding: var(--space-3) 0; overflow: auto; }
 .kg-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(14rem, 100%), 1fr)); gap: var(--space-3); width: 100%; align-items: start; }
-.kg-fields > p { grid-column: 1 / -1; }
 
 .kg-talk { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: auto; }
 .kg-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; }
@@ -155,9 +154,13 @@ summary:hover { color: var(--color-fg-primary); }
 .kg-talk:has(.kg-settings[open]) .kg-workers { max-height: 18dvh; }
 .kg-workers summary { padding: var(--space-1) 0; }
 .kg-workers .kg-approval { border-top: 0; }
+/* A long call fills the whole strip, and this still tells what else there is. */
+.kg-count { position: sticky; top: 0; z-index: 1; padding: var(--space-1) 0; background: var(--color-bg-base); font-weight: 500; }
 #kg-worker-rows > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 var(--space-3); padding: var(--space-1) 0; border-top: 1px solid var(--color-border-subtle); }
 .kg-worker__about { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--space-3); }
-.kg-worker__objective { grid-row: 2; overflow: hidden; color: var(--color-fg-secondary); text-overflow: ellipsis; white-space: nowrap; }
+.kg-worker__for { grid-row: 2; display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
+.kg-worker__for > a { flex: none; }
+.kg-worker__objective { overflow: hidden; color: var(--color-fg-secondary); text-overflow: ellipsis; white-space: nowrap; }
 #kg-worker-rows form { grid-area: 1 / 2 / 3 / 3; }
 .kg-note { max-height: 16rem; padding: var(--space-2) 0; overflow: auto; border-top: 1px solid var(--color-border-subtle); }
 .kg-composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2); }
@@ -186,9 +189,8 @@ summary:hover { color: var(--color-fg-primary); }
 .kg-facts, .kg-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); }
 .kg-facts > * { min-width: 0; overflow-wrap: anywhere; }
 .kg-buttons { gap: var(--space-2); align-items: flex-start; }
-.kg-sure > summary { width: auto; color: var(--color-fg-primary); list-style: none; }
-.kg-sure > summary::-webkit-details-marker { display: none; }
-.kg-sure > form { display: flex; align-items: center; gap: var(--space-3); padding-top: var(--space-2); }
+.kg-pages { display: flex; gap: var(--space-4); }
+.oc-notice > form { margin-left: auto; }
 .kg-add > form { padding: var(--space-3) 0; }
 .kg-choice { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); min-width: 0; margin: 0; padding: 0; border: 0; }
 .kg-choice > legend { padding: 0 0 var(--space-1); color: var(--color-fg-secondary); font-weight: 500; }
@@ -233,6 +235,6 @@ form:has([value="interval"]:checked) .kg-for--interval { display: grid; }
   }
   /* Any other display takes the triangle away. */
   summary:not(.oc-btn) { display: list-item; min-height: var(--target-touch); padding: var(--space-3) 0; }
-  .kg-choice > label, .kg-facts > a, .kg-worker__about > a, .oc-facts a, .kg-step > a, .kg-ask a { min-height: var(--target-touch); display: inline-flex; align-items: center; }
+  .kg-choice > label, .kg-facts > a, .kg-worker__about > a, .kg-worker__for > a, .kg-pages > a, .oc-facts a, .kg-step > a, .kg-ask a { min-height: var(--target-touch); display: inline-flex; align-items: center; }
   .kg-threads > a { flex: none; }
 }

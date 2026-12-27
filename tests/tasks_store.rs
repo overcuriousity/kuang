@@ -529,6 +529,57 @@ async fn a_paused_task_does_not_fire_and_goes_on_from_now_when_resumed() {
 }
 
 #[tokio::test]
+async fn a_deleted_task_comes_back_paused_if_it_has_times_and_else_as_it_was() {
+    let f = fixture().await;
+    let goal = || NewTask { schedule: None, ..f.reminder(daily()) };
+    let (timed, active, paused) = (f.add(f.reminder(daily())).await, f.add(goal()).await, f.add(goal()).await);
+    let (done, done_goal) = (f.add(f.reminder(daily())).await, f.add(goal()).await);
+    f.t.store.pause_task(paused).await.unwrap();
+    for task in [done, done_goal] {
+        f.t.store.complete_task(task, "It rained.", false).await.unwrap();
+    }
+    let ended = f.task(done).await.ended_at;
+    for (task, status) in [
+        (timed, TaskStatus::Paused),
+        (active, TaskStatus::Active),
+        (paused, TaskStatus::Paused),
+        (done, TaskStatus::Completed),
+        (done_goal, TaskStatus::Completed),
+    ] {
+        assert!(!f.t.store.restore_task(task).await.unwrap(), "it was not deleted");
+        f.t.store.delete_task(task).await.unwrap();
+        assert!(f.t.store.restore_task(task).await.unwrap());
+        assert_eq!(f.task(task).await.status, status, "{task}");
+    }
+    assert_eq!((f.task(done).await.ended_at, f.task(done).await.reason.as_deref()), (ended, Some("It rained.")));
+    assert_eq!(f.task(timed).await.ended_at, None);
+    assert!(!f.t.store.restore_task(999).await.unwrap());
+
+    // Its time has come while it was away, and it waits for somebody to resume it.
+    assert!(f.fire("2026-12-28 09:00").await.touched.is_empty());
+    assert!(f.t.store.resume_task(timed, at("2026-12-28 10:00"), ZONE).await.unwrap());
+    assert_eq!(f.task(timed).await.next_at, Some(at("2026-12-29 09:00")));
+}
+
+#[tokio::test]
+async fn no_more_than_a_hundred_tasks_are_active_after_one_was_brought_back() {
+    let f = fixture().await;
+    let goal = || NewTask { schedule: None, ..f.reminder(daily()) };
+    let (first, timed) = (f.add(goal()).await, f.add(f.reminder(daily())).await);
+    for task in [first, timed] {
+        f.t.store.delete_task(task).await.unwrap();
+    }
+    for _ in 0..100 {
+        f.add(goal()).await;
+    }
+    let sentence = "There are already 100 active tasks; complete or delete some first.";
+    assert_eq!(refusal(f.t.store.restore_task(first).await), sentence);
+    assert_eq!(f.t.store.task(first).await.unwrap().unwrap().status, TaskStatus::Deleted);
+    // One that comes back paused takes no place.
+    assert!(f.t.store.restore_task(timed).await.unwrap());
+}
+
+#[tokio::test]
 async fn a_resumed_interval_keeps_its_beat_and_its_window() {
     let f = fixture().await;
     let schedule = Schedule::Interval { seconds: 7200, window: Some((clock(9, 0), clock(18, 0))) };

@@ -150,6 +150,7 @@ async fn every_route_is_in_the_openapi_document() {
             "POST /api/v1/steps/{id}/decision",
             "POST /api/v1/tasks/{id}/complete",
             "POST /api/v1/tasks/{id}/pause",
+            "POST /api/v1/tasks/{id}/restore",
             "POST /api/v1/tasks/{id}/resume",
             "POST /api/v1/threads",
             "POST /api/v1/threads/{id}/messages",
@@ -251,6 +252,7 @@ fn routes(thread: i64, task: i64, worker: i64, workflow: i64) -> Vec<(&'static s
         ("POST", format!("/tasks/{task}/pause"), None),
         ("POST", format!("/tasks/{task}/resume"), None),
         ("POST", format!("/tasks/{task}/complete"), None),
+        ("POST", format!("/tasks/{task}/restore"), None),
         ("DELETE", format!("/tasks/{task}"), None),
         ("GET", format!("/threads/{thread}/workers"), None),
         ("GET", format!("/workflows/{workflow}"), None),
@@ -474,6 +476,27 @@ async fn a_task_is_refused_with_a_sentence_for_a_person() {
     }
     let tasks = json(get(&a, "/api/v1/tasks", &token).await).await;
     assert_eq!((tasks.as_array().unwrap().len(), &tasks[0]["content"]), (1, &json!("Prune")));
+}
+
+#[tokio::test]
+async fn a_deleted_task_is_brought_back() {
+    let (a, _server, token) = api_app().await;
+    let eve = self::token(&a, "eve").await;
+    let (_, task, ..) = background(&a, "alice").await;
+    let uri = format!("/api/v1/tasks/{task}");
+    call(&a, "DELETE", &uri, &token, None).await;
+    assert_eq!(get(&a, &format!("{uri}/restore"), &token).await.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(refused(&a, &eve, ("POST", format!("/tasks/{task}/restore"), None)).await.0, StatusCode::FORBIDDEN);
+    // Twice, because the first answer can be lost.
+    for _ in 0..2 {
+        let back = json(call(&a, "POST", &format!("{uri}/restore"), &token, None).await).await;
+        assert_eq!((&back["id"], &back["status"]), (&json!(task), &json!("paused")));
+    }
+
+    let (_, other, ..) = background(&a, "eve").await;
+    Store::new(a.st.pool.clone()).delete_task(other).await.unwrap();
+    let answer = refused(&a, &token, ("POST", format!("/tasks/{other}/restore"), None)).await;
+    assert_eq!(answer.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

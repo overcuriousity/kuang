@@ -39,6 +39,13 @@ struct StripView {
     approvals: Vec<Html>,
 }
 
+impl StripView {
+    fn count(&self) -> String {
+        let count = self.workers.len();
+        if count == 1 { "1 worker".into() } else { format!("{count} workers") }
+    }
+}
+
 struct Row {
     id: i64,
     workflow: i64,

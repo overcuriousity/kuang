@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"all: u32\" FROM tasks t JOIN threads h ON h.id = t.thread_id\n               WHERE h.user_id = ? AND t.status = 'completed'",
+  "describe": {
+    "columns": [
+      {
+        "name": "all: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dc50256e0ea0471728aefab54b05380acb0292d0c2f413144ed432eb19996714"
+}

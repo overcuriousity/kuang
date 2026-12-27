@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { addDelta, atBottom, follow, newest, place, refusal, sends } from "./chat.js";
+import { addDelta, atBottom, follow, newest, place, refusal, sends, teller } from "./chat.js";
 
 // As much of a page as chat.js touches.
 class Element {
@@ -27,6 +27,7 @@ class Element {
   insertAdjacentHTML(_, html) {
     this.text += html;
   }
+  dispatchEvent() {}
   hasAttribute() {
     return this.keyed;
   }
@@ -135,7 +136,7 @@ function strip(steps, rows) {
   const boxes = steps.map((step) => new Element(`step-${step}`, "", [new Element(`allow-${step}`)]));
   const list = Object.entries(rows).map(([n, text]) => new Element(`worker-${n}`, text, [new Element(`cancel-${n}`)]));
   const keyed = (id, children) => new Element(id, "", children, true);
-  const count = new Element("kg-worker-count", String(list.length));
+  const count = new Element("kg-worker-summary", String(list.length));
   const details = keyed("kg-worker-list", [count, keyed("kg-worker-rows", list)]);
   return keyed("kg-workers", list.length ? [keyed("kg-approvals", boxes), details] : []);
 }
@@ -156,7 +157,7 @@ test("a refresh of the workers leaves alone what has not changed", () => {
   assert.equal(body.find("worker-1").text, "Done");
   assert.deepEqual(body.find("kg-approvals").children.map(({ id }) => id), ["step-7", "step-9"]);
   assert.deepEqual(body.find("kg-worker-rows").children.map(({ id }) => id), ["worker-1", "worker-2", "worker-3"]);
-  assert.equal(body.find("kg-worker-count").text, "3");
+  assert.equal(body.find("kg-worker-summary").text, "3");
 });
 
 test("workers come and go, and focus never stays on one that is gone", () => {
@@ -176,6 +177,57 @@ test("the note about the settings comes with the answer to their form", () => {
   body.append(new Element("kg-settings-note"));
   place([new Element("kg-settings-note", "Saved.")], true);
   assert.equal(body.find("kg-settings-note").text, "Saved.");
+});
+
+test("a setting that has changed is shown, and what is typed in another field stays", () => {
+  const field = (name, was, text) => Object.assign(new Element(`field-${name}`, text), { dataset: { was } });
+  const fields = (...children) => new Element("kg-settings-fields", "", children, true);
+  const body = page();
+  // As menu.js or the user has changed it since.
+  body.append(fields(field("lite", "default", "changed"), field("backend", "default", "changed")));
+  const lite = body.find("field-lite");
+  place([fields(field("lite", "default", "as sent"), field("backend", "large", "as sent"))], true);
+  assert.equal(body.find("field-lite"), lite);
+  assert.equal(body.find("field-lite").text, "changed");
+  assert.equal(body.find("field-backend").text, "as sent");
+});
+
+const soon = () => new Promise((done) => setTimeout(done, 5));
+
+test("messages that come while the server is being told are told too", async () => {
+  let last = 1;
+  const told = [];
+  const answers = [];
+  const tell = teller(() => last, (message) => (told.push(message), new Promise((done) => answers.push(done))), 0);
+  tell();
+  await soon();
+  assert.deepEqual(told, [], "the page was loaded with it");
+  last = 2;
+  tell();
+  await soon();
+  for (last of [3, 4]) tell();
+  await soon();
+  assert.deepEqual(told, [2]);
+  answers[0](true);
+  await soon();
+  assert.deepEqual(told, [2, 4]);
+  answers[1](true);
+  await soon();
+  assert.deepEqual(told, [2, 4]);
+});
+
+test("a message that the server was not told of is told with the next one", async () => {
+  let last = 1;
+  const told = [];
+  const tell = teller(() => last, async (message) => told.push(message) > 1, 0);
+  last = 2;
+  tell();
+  await soon();
+  assert.deepEqual(told, [2]);
+  last = 3;
+  tell();
+  await soon();
+  assert.deepEqual(told, [2, 3]);
 });
 
 test("the last message is known whatever the order of the turns", () => {

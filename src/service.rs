@@ -345,6 +345,29 @@ impl Service {
         self.parts.store.owned_task(user.id, task).await
     }
 
+    /// The task if it is deleted, and can be brought back.
+    pub async fn deleted_task(&self, user: &User, task: i64) -> Result<Task, Error> {
+        self.check_owner(user)?;
+        let task = self.parts.store.owned_or_deleted_task(user.id, task).await?;
+        if task.status == TaskStatus::Deleted { Ok(task) } else { Err(OcError::NotFound.into()) }
+    }
+
+    /// Changes nothing when it is not deleted.
+    pub async fn restore_task(&self, user: &User, task: i64) -> Result<Task, Error> {
+        self.check_owner(user)?;
+        let task = self.parts.store.owned_or_deleted_task(user.id, task).await?;
+        if self.parts.store.restore_task(task.id).await? {
+            self.parts.engine.send_background(task.thread_id);
+        }
+        self.task(user, task.id).await
+    }
+
+    /// The one that ended last first, and how many there are in all.
+    pub async fn completed_tasks(&self, user: &User, skip: u32, most: u32) -> Result<(Vec<Task>, u32), Error> {
+        self.check_owner(user)?;
+        self.parts.store.completed_tasks(user.id, skip, most).await
+    }
+
     /// The time zone of every schedule.
     pub fn timezone(&self) -> &str {
         &self.parts.settings.timezone

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE tasks SET status = 'deleted', deleted_from = status, ended_at = COALESCE(ended_at, ?)\n             WHERE id = ? AND status <> 'deleted'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "cc1874cb1d756c2a891e498b5036090cf7575465687969d5ac85e04c8015d0f2"
+}

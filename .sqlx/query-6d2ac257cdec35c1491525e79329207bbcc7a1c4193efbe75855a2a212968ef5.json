@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT t.id AS \"id!\" FROM tasks t JOIN threads h ON h.id = t.thread_id\n               WHERE t.id = ? AND h.user_id = ? AND t.status <> 'deleted'",
+  "query": "SELECT t.id AS \"id!\" FROM tasks t JOIN threads h ON h.id = t.thread_id\n               WHERE h.user_id = ? AND t.status = 'completed'\n               ORDER BY julianday(t.ended_at) DESC, t.id DESC LIMIT ? OFFSET ?",
   "describe": {
     "columns": [
       {
@@ -16,11 +16,11 @@
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 3
     },
     "nullable": [
       false
     ]
   },
-  "hash": "36eec0bded42d5d7835adf311459bcb73e7f1cbd157569c13ea52a19d4811ef1"
+  "hash": "6d2ac257cdec35c1491525e79329207bbcc7a1c4193efbe75855a2a212968ef5"
 }

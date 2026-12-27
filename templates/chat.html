@@ -18,18 +18,7 @@
       <details class="kg-settings" id="kg-settings"{% if settings.refused.is_some() %} open{% endif %}>
         <summary>Settings of this thread</summary>
         <form method="post" action="/threads/{{ thread.id }}/settings">
-          <div class="kg-fields">
-          {%- for field in settings.fields %}
-          {%- match field %}
-          {%- when SettingField::Choice(select) %}
-            {{ select }}
-          {%- when SettingField::Number { name, label, hint, value } %}
-            <div class="oc-field"><label for="set-{{ name }}">{{ label }}</label><input class="oc-input" id="set-{{ name }}" name="{{ name }}" value="{{ value }}" inputmode="numeric" autocomplete="off" aria-describedby="hint-{{ name }}"><span class="oc-micro oc-secondary" id="hint-{{ name }}">{{ hint }}</span></div>
-          {%- when SettingField::Hint(text) %}
-            <p class="oc-micro oc-secondary">{{ text }}</p>
-          {%- endmatch %}
-          {%- endfor %}
-          </div>
+          {{ settings.fields }}
           {%- if settings.refused.is_some() %}
           {{ settings.note() }}
           {%- else %}

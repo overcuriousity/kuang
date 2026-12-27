@@ -74,6 +74,7 @@ pub fn router() -> Router<AppState> {
         .routes(routes!(pause_task))
         .routes(routes!(resume_task))
         .routes(routes!(complete_task))
+        .routes(routes!(restore_task))
         .routes(routes!(workflow))
         .routes(routes!(cancel_worker))
         .routes(routes!(run))
@@ -188,10 +189,7 @@ impl From<OcError> for ApiError {
 
 impl From<Error> for ApiError {
     fn from(e: Error) -> Self {
-        Self(match e {
-            Error::TaskState(sentence) => OcError::Conflict(sentence),
-            e => e.into(),
-        })
+        Self(e.into())
     }
 }
 
@@ -479,6 +477,15 @@ async fn delete_task(
 ) -> Result<StatusCode, ApiError> {
     st.service.task_action(&user, id, TaskAction::Delete).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Bring a deleted task back. One with a schedule comes back paused, any other as it was.
+#[utoipa::path(post, path = "/tasks/{id}/restore", params(("id" = i64, Path)),
+    responses((status = 200, body = TaskView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 422, description = "The thread has too many active tasks.", body = ErrorBody)))]
+async fn restore_task(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<TaskView> {
+    let task = st.service.restore_task(&user, id).await?;
+    Ok(Json(TaskView::new(task, st.service.timezone())))
 }
 
 /// The workers of a thread that are under way and the last 20 that have ended, the oldest first.

@@ -20,6 +20,7 @@ use super::errors::signed_out;
 use super::turn::turn;
 use super::workflows::strip;
 use super::{Ctx, Fields, Hx, Id, workbench};
+use crate::commands::{self, Command, Input};
 use crate::engine::to_the_end;
 use crate::error::Error;
 use crate::service::Sent;
@@ -76,7 +77,7 @@ struct Outcome {
 }
 
 struct SettingsForm {
-    fields: Vec<SettingField>,
+    fields: Html,
     refused: Option<String>,
 }
 
@@ -86,16 +87,24 @@ impl SettingsForm {
     }
 }
 
-enum SettingField {
+#[derive(Template)]
+#[template(path = "settings.html")]
+struct SettingFields {
+    fields: Vec<SettingField>,
+}
+
+struct SettingField {
+    name: &'static str,
+    /// What is saved, as the form sends it back, so that saving changes only what the user has changed.
+    was: String,
+    control: Control,
+    /// The value that was chosen, if there is no such one any more.
+    lost: Option<String>,
+}
+
+enum Control {
     Choice(Select),
-    Number {
-        name: &'static str,
-        label: &'static str,
-        hint: String,
-        value: String,
-    },
-    /// Something to know about the field before it.
-    Hint(String),
+    Number { label: &'static str, hint: String, value: String },
 }
 
 /// The messages that were sent from a page, so that a second press of the button does not send one twice.
@@ -196,7 +205,10 @@ async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: O
     if before.is_none() {
         st.service.see(user, id, last).await?;
     }
-    let unread = st.service.unread_threads(user).await?;
+    let mut unread = st.service.unread_threads(user).await?;
+    // Something can have come since, and the page is about to bring it.
+    unread.retain(|thread| *thread != id);
+    let (typed, refused) = outcome.settings.map_or_else(Default::default, |(typed, sentence)| (typed, Some(sentence)));
     let threads = st.service.threads(user).await?.into_iter().map(|thread| {
         let is_unread = unread.contains(&thread.id);
         (thread, is_unread)
@@ -205,7 +217,7 @@ async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: O
         threads: threads.collect(),
         unread: !unread.is_empty(),
         owner: st.service.is_owner(user),
-        settings: settings_form(st, user, id, outcome.settings).await?,
+        settings: SettingsForm { fields: setting_fields(st, user, id, &typed).await?, refused },
         turns,
         workers: strip(st, user, id).await?.html,
         stop: stop(st, user, id).await?,
@@ -258,14 +270,13 @@ async fn turns(
     Ok((Html::raw(html), last.unwrap_or_default()))
 }
 
-/// `refused` are the values that were not taken, and why.
-async fn settings_form(
+/// `typed` are the values that have been changed in the form but could not be saved.
+async fn setting_fields(
     st: &AppState,
     user: &User,
     thread: i64,
-    refused: Option<(BTreeMap<String, String>, String)>,
-) -> Result<SettingsForm, Error> {
-    let (typed, refused) = refused.map_or_else(Default::default, |(typed, sentence)| (typed, Some(sentence)));
+    typed: &BTreeMap<String, String>,
+) -> Result<Html, Error> {
     let mut fields = Vec::new();
     for setting in st.service.settings(user, thread).await? {
         let name = setting.name.as_str();
@@ -277,27 +288,43 @@ async fn settings_form(
             SettingName::PlainCalls => "Calls in plain words",
         };
         let usual = st.service.default_setting(setting.name);
-        let own = (setting.source == Source::Thread).then_some(setting.value);
-        let value = typed.get(name).cloned().or(own);
-        if setting.name == SettingName::InlineRounds {
-            let hint = format!("0 is no limit. Empty is the default, {usual}.");
-            fields.push(SettingField::Number { name, label, hint, value: value.unwrap_or_default() });
-            continue;
-        }
-        let mut options = vec![("default".to_owned(), format!("Default ({usual})"))];
-        options.extend(st.service.setting_values(setting.name).into_iter().map(|value| (value.into(), value.into())));
-        fields.push(SettingField::Choice(Select {
-            name: name.into(),
-            label: label.into(),
-            options,
-            selected: value.unwrap_or_else(|| "default".into()),
-            attrs: HxAttrs::new(),
-        }));
-        if let Source::AppForLost(_, lost) = setting.source {
-            fields.push(SettingField::Hint(format!("{lost}, which was chosen here, is no longer configured.")));
+        let is_number = setting.name == SettingName::InlineRounds;
+        let was = match setting.source {
+            Source::Thread => setting.value,
+            _ if is_number => String::new(),
+            _ => "default".to_owned(),
+        };
+        let value = typed.get(name).unwrap_or(&was).clone();
+        let control = if is_number {
+            Control::Number { label, hint: format!("0 is no limit. Empty is the default, {usual}."), value }
+        } else {
+            let values = st.service.setting_values(setting.name).into_iter();
+            let mut options = vec![("default".to_owned(), format!("Default ({usual})"))];
+            options.extend(values.map(|value| (value.into(), value.into())));
+            Control::Choice(Select {
+                name: name.into(),
+                label: label.into(),
+                options,
+                selected: value,
+                attrs: HxAttrs::new(),
+            })
+        };
+        let lost = if let Source::AppForLost(_, lost) = setting.source { Some(lost.to_string()) } else { None };
+        fields.push(SettingField { name, was, control, lost });
+    }
+    Ok(Html::render(&SettingFields { fields }))
+}
+
+/// The fields that are not as they were when the page was made. The others may have been changed elsewhere since.
+fn changed_in(mut form: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let names: Vec<String> = form.keys().filter_map(|name| Some(name.strip_prefix("was_")?.to_owned())).collect();
+    for name in names {
+        let was = form.remove(&format!("was_{name}"));
+        if form.get(&name).map(|value| value.trim()) == was.as_deref() {
+            form.remove(&name);
         }
     }
-    Ok(SettingsForm { fields, refused })
+    form
 }
 
 async fn change_settings(
@@ -305,12 +332,16 @@ async fn change_settings(
     ctx: Ctx,
     Hx(hx): Hx,
     Id(id): Id,
-    Fields(typed): Fields<BTreeMap<String, String>>,
+    Fields(form): Fields<BTreeMap<String, String>>,
 ) -> Result<Response, OcError> {
+    let typed = changed_in(form);
     let value = |text: &String| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
     let changes: Vec<_> = typed.iter().map(|(name, text)| (name.clone(), value(text))).collect();
     match st.service.set_all(&ctx.user, id, &changes).await.map_err(OcError::from) {
-        Ok(_) if hx => Ok(settings_note(None).into_response()),
+        Ok(_) if hx => {
+            let fields = setting_fields(&st, &ctx.user, id, &BTreeMap::new()).await?;
+            Ok(Html::join([fields, settings_note(None)]).into_response())
+        }
         Ok(_) => Ok(Redirect::to(&format!("/threads/{id}")).into_response()),
         Err(OcError::Unprocessable(sentence)) => {
             let refused = if hx {
@@ -450,7 +481,13 @@ async fn send(
             Ok(Html::join([turn, key()]).into_response())
         }
         Ok(Sent::Run(run)) => Ok(Redirect::to(&format!("/threads/{id}#run-{run}")).into_response()),
-        Ok(Sent::Reply(reply)) if hx => Ok(Html::join([note(&reply), key()]).into_response()),
+        Ok(Sent::Reply(reply)) if hx => {
+            let mut pieces = vec![note(&reply), key()];
+            if matches!(commands::parse(&text), Input::Command(Command::Set(_))) {
+                pieces.push(setting_fields(&st, user, id, &BTreeMap::new()).await?);
+            }
+            Ok(Html::join(pieces).into_response())
+        }
         Ok(Sent::Reply(reply)) => page(&st, &ctx, id, None, Outcome { note: note(&reply), ..Outcome::default() }).await,
         Err(error) => {
             let error = OcError::from(error);

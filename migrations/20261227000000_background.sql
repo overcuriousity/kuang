@@ -84,9 +84,12 @@ CREATE TABLE tasks (
   failures INTEGER NOT NULL DEFAULT 0,  -- in a row, of autonomous runs
   last_fired_at TEXT, last_result TEXT, reason TEXT,
   asked_run INTEGER REFERENCES runs(id), asked_message INTEGER, asked_call TEXT,
-  created_at TEXT NOT NULL, ended_at TEXT, UNIQUE (asked_run, asked_message, asked_call));
+  created_at TEXT NOT NULL, ended_at TEXT,
+  deleted_from TEXT,             -- the status that it had before it was deleted
+  UNIQUE (asked_run, asked_message, asked_call));
 CREATE INDEX tasks_due ON tasks(next_at) WHERE status = 'active' AND next_at IS NOT NULL;
 CREATE INDEX tasks_active ON tasks(thread_id) WHERE status = 'active';
+CREATE INDEX tasks_completed ON tasks(thread_id) WHERE status = 'completed';
 CREATE TABLE workflows (
   id INTEGER PRIMARY KEY, thread_id INTEGER NOT NULL REFERENCES threads(id),  -- the chat thread it belongs to
   parent_run INTEGER REFERENCES runs(id),   -- NULL when a task started it

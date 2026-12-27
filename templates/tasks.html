@@ -1,8 +1,12 @@
 <div class="kg-page oc-stack">
   <div class="oc-page-head"><h1 class="oc-text-page">Tasks</h1></div>
+  {%- if let Some(text) = refused %}
+  <p class="oc-notice oc-notice--danger" role="alert">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
+  {%- endif %}
   {%- if groups.is_empty() %}
   <p class="oc-secondary">No tasks yet. Add one below, or ask Kuang for one in the chat.</p>
   {%- endif %}
+  {%- if let Some(form) = form %}
   <details class="kg-add" id="add-task"{% if form.is_open %} open{% endif %}>
     <summary>Add a task</summary>
     {%- if let Some(threads) = form.threads %}
@@ -46,9 +50,10 @@
     <p class="oc-secondary">A task belongs to a chat. <a href="/">Open the first chat</a>, then come back.</p>
     {%- endif %}
   </details>
+  {%- endif %}
   {%- for group in groups %}
   <section aria-labelledby="{{ group.id }}">
-    <h2 class="oc-text-section" id="{{ group.id }}">{{ group.name }} <span class="oc-muted">{{ group.tasks.len() }}</span></h2>
+    <h2 class="oc-text-section" id="{{ group.id }}">{{ group.name }} <span class="oc-muted">{{ group.count }}</span></h2>
     <ul class="kg-tasks" role="list">
     {%- for task in group.tasks %}
       <li id="task-{{ task.id }}">
@@ -91,12 +96,21 @@
           {%- if task.status != TaskStatus::Completed %}
           <form method="post" action="/tasks/{{ task.id }}/complete"><button type="submit" class="oc-btn">Complete<span class="oc-sr-only"> task {{ task.id }}</span></button></form>
           {%- endif %}
-          <details class="kg-sure"><summary class="oc-btn">Delete<span class="oc-sr-only"> task {{ task.id }}</span></summary>
-            <form method="post" action="/tasks/{{ task.id }}/delete"><span>Delete task {{ task.id }}?</span><button type="submit" class="oc-btn oc-btn--danger">Delete it</button></form></details>
+          <form method="post" action="/tasks/{{ task.id }}/delete"><button type="submit" class="oc-btn">Delete<span class="oc-sr-only"> task {{ task.id }}</span></button></form>
         </div>
       </li>
     {%- endfor %}
     </ul>
   </section>
   {%- endfor %}
+  {%- if newer.is_some() || older.is_some() %}
+  <nav class="kg-pages" aria-label="Completed tasks">
+    {%- if let Some(href) = newer %}
+    <a href="{{ href }}">Newer</a>
+    {%- endif %}
+    {%- if let Some(href) = older %}
+    <a href="{{ href }}">Older completed tasks</a>
+    {%- endif %}
+  </nav>
+  {%- endif %}
 </div>

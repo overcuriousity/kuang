@@ -253,7 +253,7 @@ async fn a_task_is_paused_resumed_completed_and_deleted_with_its_buttons() {
         ("pause", TaskStatus::Paused, format!("/tasks#task-{task}")),
         ("resume", TaskStatus::Active, format!("/tasks#task-{task}")),
         ("complete", TaskStatus::Completed, format!("/tasks#task-{task}")),
-        ("delete", TaskStatus::Deleted, "/tasks".into()),
+        ("delete", TaskStatus::Deleted, format!("/tasks?deleted={task}")),
     ] {
         let done = g.press(&format!("/tasks/{task}/{action}"), "").await;
         assert_eq!(location(&done), place, "{action}");
@@ -284,16 +284,130 @@ async fn a_task_that_cannot_be_resumed_says_why_where_it_stands() {
 }
 
 #[tokio::test]
-async fn deleting_a_task_asks_first() {
+async fn a_deleted_task_is_gone_at_once_and_can_be_brought_back() {
+    let mut g = garden().await;
+    let task = g.task(&format!("Water <the> beans {}", "x".repeat(200)), TaskMode::Reminder).await;
+    let notice = |html: &str| html.contains("Deleted '") || html.contains("/restore\"");
+    assert!(!notice(&g.page("/tasks").await));
+    assert!(!notice(&g.page(&format!("/tasks?deleted={task}")).await), "it is not deleted");
+
+    let deleted = g.press(&format!("/tasks/{task}/delete"), "").await;
+
+    let place = location(&deleted).to_owned();
+    assert_eq!((place.as_str(), g.status(task).await), (&*format!("/tasks?deleted={task}"), TaskStatus::Deleted));
+    let html = g.page(&place).await;
+    let undo = between(&html, "data-oc-autohide=\"6000\"", "</form>");
+    assert!(undo.contains("Deleted 'Water &#60;the&#62; beans") && undo.contains("Undo"), "{undo}");
+    assert!(undo.contains(&format!("action=\"/tasks/{task}/restore\"")) && undo.contains("x…'"), "{undo}");
+    assert!(!html.contains(&format!("id=\"task-{task}\"")), "{html}");
+
+    let back = g.press(&format!("/tasks/{task}/restore"), "").await;
+    assert_eq!((location(&back), g.status(task).await), (&*format!("/tasks#task-{task}"), TaskStatus::Paused));
+    assert!(!notice(&g.page(&place).await));
+
+    // Neither of these is told anything of it.
+    g.press(&format!("/tasks/{task}/delete"), "").await;
+    assert_eq!(g.a.get("/tasks?deleted=x").await.status(), StatusCode::NOT_FOUND);
+    assert!(!notice(&g.page("/tasks?deleted=999").await));
+    guest(&mut g).await;
+    assert_eq!(g.press(&format!("/tasks/{task}/restore"), "").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(g.status(task).await, TaskStatus::Deleted);
+}
+
+#[tokio::test]
+async fn a_task_that_cannot_be_brought_back_says_why() {
+    let g = garden().await;
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+         INSERT INTO tasks (thread_id, content, mode, created_at) SELECT ?, 'Rest', 'reminder', ? FROM n",
+    )
+    .bind(g.thread)
+    .bind(OffsetDateTime::now_utc())
+    .execute(&g.a.st.pool)
+    .await
+    .unwrap();
+    g.press("/tasks/1/delete", "").await;
+    g.press("/tasks", &format!("thread={}&content=One+more&execution_mode=reminder", g.thread)).await;
+
+    let refused = g.press("/tasks/1/restore", "").await;
+
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let html = body(refused).await;
+    assert!(html.contains("There are already 100 active tasks; complete or delete some first."), "{html}");
+}
+
+#[tokio::test]
+async fn a_task_that_has_ended_meanwhile_is_a_conflict_as_in_the_api() {
     let g = garden().await;
     let task = g.task("Water the beans", TaskMode::Reminder).await;
+    g.store.complete_task(task, "It rained.", false).await.unwrap();
+
+    let refused = g.press(&format!("/tasks/{task}/pause"), "").await;
+
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let html = body(refused).await;
+    let row = between(&html, &format!("id=\"task-{task}\""), "</li>");
+    assert!(row.contains("has been completed; add a new one instead."), "{row}");
+}
+
+#[tokio::test]
+async fn only_the_latest_completed_tasks_are_on_the_first_page() {
+    let g = garden().await;
+    let open = g.task("Still open", TaskMode::Reminder).await;
+    let mut done = Vec::new();
+    for n in 0..45 {
+        let task = g.task(&format!("Done {n}"), TaskMode::Reminder).await;
+        g.store.complete_task(task, "It rained.", false).await.unwrap();
+        done.push(task);
+    }
+    // The order in which they ended counts, and not that in which they were added.
+    g.store.delete_task(done[44]).await.unwrap();
+    done.pop();
+    done.reverse();
+    let shown = |html: &str| -> Vec<i64> {
+        html.split("<li id=\"task-").skip(1).map(|row| row.split_once('"').unwrap().0.parse().unwrap()).collect()
+    };
 
     let html = g.page("/tasks").await;
+    assert_eq!(shown(&html), [&[open], &done[..20]].concat());
+    assert!(between(&html, "id=\"completed\"", "</h2>").contains("44"), "{html}");
+    assert!(html.contains("href=\"/tasks?page=2\"") && !html.contains("page=0") && !html.contains("page=1\""));
+    let html = g.page("/tasks?page=2").await;
+    assert_eq!(shown(&html), done[20..40]);
+    assert!(html.contains("href=\"/tasks?page=3\"") && html.contains("href=\"/tasks\""), "{html}");
+    let html = g.page("/tasks?page=3").await;
+    assert_eq!(shown(&html), done[40..]);
+    assert!(!html.contains("page=4"), "{html}");
+    for nowhere in ["4", "0", "x", "-1", "99999999999999999999", "4000000000"] {
+        assert_eq!(g.a.get(&format!("/tasks?page={nowhere}")).await.status(), StatusCode::NOT_FOUND, "{nowhere}");
+    }
 
-    let question = between(&html, "<details class=\"kg-sure\"", "</details>");
-    assert!(question.contains(&format!("Delete task {task}?")) && question.contains("/delete\""), "{question}");
-    assert_eq!(html.matches("/delete\"").count(), 1, "{html}");
-    assert!(!question.split_once('>').unwrap().0.contains("open"), "{question}");
+    // What is said about one that is not on the page is not lost.
+    let refused = body(g.press(&format!("/tasks/{}/pause", done[43]), "").await).await;
+    assert!(refused.contains("has been completed; add a new one instead."), "{refused}");
+}
+
+#[tokio::test]
+async fn a_task_that_has_run_says_so_in_words() {
+    let g = garden().await;
+    let task = g.task("Water the beans", TaskMode::Reminder).await;
+    g.store.complete_task(task, "fired", false).await.unwrap();
+    let html = g.page("/tasks").await;
+    let row = between(&html, &format!("id=\"task-{task}\""), "</li>");
+    assert!(row.contains("It was due and has run.") && !row.contains("fired"), "{row}");
+}
+
+#[tokio::test]
+async fn line_breaks_of_a_form_are_saved_as_everywhere_else() {
+    let g = garden().await;
+    let fields = format!(
+        "thread={}&content=Beans%0D%0Aand+peas&execution_mode=autonomous_notify&ai_prompt=Look%0D%0Aat+them&profile=researcher\
+         &schedule_type=daily&at=09%3A00",
+        g.thread
+    );
+    g.press("/tasks", &fields).await;
+    let task = only_task(&g).await;
+    assert_eq!((task.content.as_str(), task.prompt.as_deref()), ("Beans\nand peas", Some("Look\nat them")));
 }
 
 async fn only_task(g: &Garden) -> kuang::store::Task {
@@ -447,6 +561,9 @@ async fn a_call_of_a_worker_waits_in_the_chat_in_full() {
         assert!(box_.contains(&whole) && box_.contains("a.txt"), "{box_}");
         assert!(box_.contains(&format!("id=\"allow-{step}\"")) && box_.contains(&format!("/runs/{worker}")), "{box_}");
         assert!(strip(&html).contains("Waits for approval"));
+        // Whoever sees only the start of a long call still knows what else there is.
+        let count = strip(&html).find("1 worker, 1 waiting for approval");
+        assert!(count.is_some() && count < strip(&html).find("id=\"kg-approvals\""), "{html}");
     }
     assert_eq!(said, ("say".into(), format!("Worker {worker} asks for approval. write_file: a.txt")));
 
@@ -566,7 +683,7 @@ async fn the_settings_of_a_thread_are_changed_in_its_page() {
     let res = g.a.post(&uri, "backend=default&inline_rounds=").await;
     assert_eq!(res.status(), StatusCode::OK);
     let note = body(res).await;
-    assert!(note.starts_with("<p") && note.contains("id=\"kg-settings-note\"") && note.contains("Saved."), "{note}");
+    assert!(note.contains("id=\"kg-settings-note\"") && note.contains("Saved."), "{note}");
     let saved = g.store.settings(g.thread).await.unwrap();
     assert_eq!((saved.backend, saved.lite, saved.inline_rounds), (None, Some(true), None));
 }
@@ -589,6 +706,58 @@ async fn a_setting_that_is_refused_is_shown_at_the_form() {
     assert_eq!(g.store.settings(g.thread).await.unwrap(), kuang::store::ThreadSettings::default());
 }
 
+/// What a browser sends for the form of the settings on this page once these fields have been changed.
+fn submitted(page: &str, changes: &[(&str, &str)]) -> String {
+    let form = between(page, "id=\"kg-settings-fields\"", "id=\"kg-save-settings\"");
+    let fields = ["backend", "language", "lite", "inline_rounds", "plain_calls"].map(|name| {
+        let was = between(form, &format!("name=\"was_{name}\" value=\""), "\">").rsplit('"').next().unwrap();
+        let value = changes.iter().find(|(changed, _)| *changed == name).map_or(was, |(_, value)| value);
+        format!("{name}={value}&was_{name}={was}")
+    });
+    fields.join("&")
+}
+
+#[tokio::test]
+async fn saving_the_settings_changes_only_what_was_changed_in_the_form() {
+    let g = garden().await;
+    let uri = format!("/threads/{}/settings", g.thread);
+    let old = g.chat().await;
+    g.store.change_settings(g.thread, |s| (s.lite, s.inline_rounds) = (Some(true), Some(7))).await.unwrap();
+
+    let saved = g.a.post(&uri, &submitted(&old, &[("backend", "large")])).await;
+
+    assert_eq!(saved.status(), StatusCode::OK);
+    let own = g.store.settings(g.thread).await.unwrap();
+    assert_eq!((own.backend.as_deref(), own.lite, own.inline_rounds), (Some("large"), Some(true), Some(7)));
+    // With the answer, the form knows what is saved, so the next change counts from there.
+    let fields = body(saved).await;
+    assert!(fields.contains("name=\"was_lite\" value=\"on\"") && fields.contains("Saved."), "{fields}");
+    assert!(fields.contains("<option value=\"large\" selected>") && fields.contains("data-was=\"7\""), "{fields}");
+
+    // A value that is refused does not bring the others back to what they were either.
+    let refused = g.press(&uri, &submitted(&old, &[("inline_rounds", "many")])).await;
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let html = body(refused).await;
+    assert!(html.contains("name=\"was_inline_rounds\" value=\"7\"") && html.contains("value=\"many\""), "{html}");
+    let form = between(&html, "id=\"field-lite\"", "</select>");
+    assert!(form.contains("<option value=\"on\" selected>"), "{form}");
+    g.press(&uri, &submitted(&html, &[("inline_rounds", "")])).await;
+    let own = g.store.settings(g.thread).await.unwrap();
+    assert_eq!((own.backend.as_deref(), own.lite, own.inline_rounds), (Some("large"), Some(true), None));
+}
+
+#[tokio::test]
+async fn the_answer_to_set_brings_the_form_of_the_settings() {
+    let g = garden().await;
+    let uri = format!("/threads/{}/messages", g.thread);
+    let answer = body(g.a.post(&uri, "text=%2Fset+lite+on").await).await;
+    assert!(answer.contains("id=\"kg-note\""), "{answer}");
+    let form = between(&answer, "id=\"field-lite\"", "</select>");
+    assert!(form.contains("<option value=\"on\" selected>") && form.contains("data-was=\"on\""), "{form}");
+    let answer = body(g.a.post(&uri, "text=%2Fcommands").await).await;
+    assert!(!answer.contains("kg-settings-fields"), "{answer}");
+}
+
 fn marked(page: &str, thread: i64) -> bool {
     let list = between(page, "id=\"kg-threads\"", "</nav>");
     between(list, &format!("href=\"/threads/{thread}\""), "</a>").contains("kg-unread")
@@ -604,8 +773,8 @@ async fn a_thread_with_new_messages_is_marked_until_it_is_opened() {
     let (run, _) = g.answered(shed, "Look here.").await;
     assert!(marked(&g.chat().await, shed));
 
-    // A page of older messages does not show the new ones.
-    g.page(&format!("/threads/{shed}?before={run}")).await;
+    // A page of older messages does not show the new ones, but whoever reads it has the thread open.
+    assert!(!marked(&g.page(&format!("/threads/{shed}?before={run}")).await, shed));
     assert!(marked(&g.chat().await, shed));
     let html = g.page(&format!("/threads/{shed}")).await;
     assert!(!marked(&html, shed), "{html}");

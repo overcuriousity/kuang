@@ -50,18 +50,22 @@ function refocus(gone) {
 }
 
 // Only answers to requests bring these.
-const OF_ANSWERS = ["kg-key", "kg-settings-note"];
+const OF_ANSWERS = ["kg-key", "kg-settings-note", "kg-settings-fields"];
 
 function replace(old, element) {
   const focused = old.contains(document.activeElement) && document.activeElement;
   old.replaceWith(element);
   globalThis.htmx.process(element);
+  // For menu.js, which gives a list its own look after a swap by htmx.
+  element.dispatchEvent(new CustomEvent("htmx:afterSwap", { bubbles: true }));
   if (focused?.id) refocus(focused);
 }
 
 // Changes only the children that are not as they were, and leaves the element itself. So whoever reads or presses one of
 // them is not disturbed by the others, and what is open or scrolled stays as it is.
 export function sync(old, element) {
+  // A field of the settings. What the user has done with it since, and menu.js, does not make it another one.
+  if (element.dataset.was !== undefined && element.dataset.was === old.dataset.was) return;
   if (!old.hasAttribute("data-keyed")) {
     if (!old.isEqualNode(element)) replace(old, element);
     return;
@@ -104,6 +108,28 @@ export function newest(turns) {
   return Math.max(0, ...[...turns.children].map((turn) => Number(turn.dataset.last ?? 0)));
 }
 
+// Gives a function to call whenever the page may have got something new. `report` tells the server the last message, and
+// gives whether that went well. If not, it is told with the next change.
+export function teller(last, report, wait) {
+  // What the page was loaded with is known to be seen.
+  let told = last();
+  let telling = false;
+  const tell = () => {
+    if (telling || last() <= told) return;
+    telling = true;
+    setTimeout(async () => {
+      const message = last();
+      const done = await report(message);
+      telling = false;
+      if (!done) return;
+      told = message;
+      // More can have come in the meantime.
+      tell();
+    }, wait);
+  };
+  return tell;
+}
+
 // The number of the run stands before the text.
 export function addDelta(data) {
   const at = data.indexOf(" ");
@@ -126,24 +152,15 @@ function start() {
 
   scroller.scrollTop = scroller.scrollHeight;
 
-  // What the page was loaded with is known to be seen. A request that fails is made again with the next change.
-  let told = newest(document.getElementById("kg-turns"));
-  let telling;
-  const tell = () => {
-    const last = () => newest(document.getElementById("kg-turns"));
-    if (telling || last() <= told) return;
-    telling = setTimeout(async () => {
-      const message = last();
-      try {
-        const body = new URLSearchParams({ message });
-        const answer = await fetch(scroller.dataset.seen, { method: "POST", body });
-        if (answer.ok) told = message;
-      } catch {
-        // The stream is about to end too, and tells when the server is back.
-      }
-      telling = undefined;
-    }, 500);
+  const report = async (message) => {
+    try {
+      return (await fetch(scroller.dataset.seen, { method: "POST", body: new URLSearchParams({ message }) })).ok;
+    } catch {
+      // The stream is about to end too, and tells when the server is back.
+      return false;
+    }
   };
+  const tell = teller(() => newest(document.getElementById("kg-turns")), report, 500);
 
   document.addEventListener("htmx:sseBeforeMessage", (event) => {
     event.preventDefault();

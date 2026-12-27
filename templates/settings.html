@@ -1,0 +1,16 @@
+<div class="kg-fields" id="kg-settings-fields" data-keyed>
+{%- for field in fields %}
+<div id="field-{{ field.name }}" data-was="{{ field.was }}">
+  <input type="hidden" name="was_{{ field.name }}" value="{{ field.was }}">
+  {%- match field.control %}
+  {%- when Control::Choice(select) %}
+  {{ select }}
+  {%- when Control::Number { label, hint, value } %}
+  <div class="oc-field"><label for="set-{{ field.name }}">{{ label }}</label><input class="oc-input" id="set-{{ field.name }}" name="{{ field.name }}" value="{{ value }}" inputmode="numeric" autocomplete="off" aria-describedby="hint-{{ field.name }}"><span class="oc-micro oc-secondary" id="hint-{{ field.name }}">{{ hint }}</span></div>
+  {%- endmatch %}
+  {%- if let Some(lost) = field.lost %}
+  <p class="oc-micro oc-secondary">{{ lost }}, which was chosen here, is no longer configured.</p>
+  {%- endif %}
+</div>
+{%- endfor %}
+</div>

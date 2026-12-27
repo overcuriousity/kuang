@@ -32,8 +32,7 @@ impl From<Error> for OcError {
             Error::Config(m) => OcError::Config(m),
             Error::Database(e) => e.into(),
             e @ Error::RunEnded => OcError::Conflict(e.to_string()),
-            // A page shows it beside the task, like any other refusal. The API makes a conflict of it.
-            Error::TaskState(m) => OcError::Unprocessable(m),
+            Error::TaskState(m) => OcError::Conflict(m),
             e @ (Error::Impossible | Error::Sandbox(_)) => OcError::internal(e),
             Error::Kit(e) => e,
         }

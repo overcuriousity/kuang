@@ -250,13 +250,67 @@ impl Store {
     pub async fn delete_task(&self, id: i64) -> Result<bool, Error> {
         let now = OffsetDateTime::now_utc();
         let done = sqlx::query!(
-            "UPDATE tasks SET status = 'deleted', ended_at = COALESCE(ended_at, ?) WHERE id = ? AND status <> 'deleted'",
+            "UPDATE tasks SET status = 'deleted', deleted_from = status, ended_at = COALESCE(ended_at, ?)
+             WHERE id = ? AND status <> 'deleted'",
             now,
             id
         )
         .execute(&self.pool)
         .await?;
         Ok(self.changed(done.rows_affected() == 1))
+    }
+
+    /// Brings a deleted task back: paused if it has times, some of which may have passed, and otherwise as it was. False
+    /// when it is not deleted.
+    pub async fn restore_task(&self, id: i64) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        let deleted = sqlx::query!(
+            r#"SELECT thread_id, schedule IS NOT NULL AS "timed!: bool", deleted_from AS "was: TaskStatus"
+               FROM tasks WHERE id = ? AND status = 'deleted'"#,
+            id
+        );
+        let Some(task) = deleted.fetch_optional(&mut *tx).await? else { return Ok(false) };
+        let status = match task.was {
+            Some(TaskStatus::Completed) => TaskStatus::Completed,
+            Some(TaskStatus::Active) if !task.timed => TaskStatus::Active,
+            _ => TaskStatus::Paused,
+        };
+        if status == TaskStatus::Active {
+            check_room(&mut tx, task.thread_id).await?;
+        }
+        sqlx::query!(
+            "UPDATE tasks SET status = ?1, deleted_from = NULL, ended_at = CASE WHEN ?1 = 'completed' THEN ended_at END
+             WHERE id = ?2",
+            status,
+            id
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(self.changed(true))
+    }
+
+    /// The completed tasks of the user, the one that ended last first, and how many there are in all.
+    pub async fn completed_tasks(&self, user: i64, skip: u32, most: u32) -> Result<(Vec<Task>, u32), Error> {
+        let mut tx = self.pool.begin().await?;
+        let ids = sqlx::query_scalar!(
+            r#"SELECT t.id AS "id!" FROM tasks t JOIN threads h ON h.id = t.thread_id
+               WHERE h.user_id = ? AND t.status = 'completed'
+               ORDER BY julianday(t.ended_at) DESC, t.id DESC LIMIT ? OFFSET ?"#,
+            user,
+            most,
+            skip
+        );
+        let mut tasks = Vec::new();
+        for id in ids.fetch_all(&mut *tx).await? {
+            tasks.extend(find(&mut tx, id).await?.map(Task::from));
+        }
+        let all = sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "all: u32" FROM tasks t JOIN threads h ON h.id = t.thread_id
+               WHERE h.user_id = ? AND t.status = 'completed'"#,
+            user
+        );
+        Ok((tasks, all.fetch_one(&mut *tx).await?))
     }
 
     /// The next one due first, those without a time last.
@@ -302,10 +356,15 @@ impl Store {
 
     /// Not found when it is deleted.
     pub async fn owned_task(&self, user: i64, id: i64) -> Result<Task, Error> {
+        let task = self.owned_or_deleted_task(user, id).await?;
+        if task.status == TaskStatus::Deleted { Err(OcError::NotFound.into()) } else { Ok(task) }
+    }
+
+    pub async fn owned_or_deleted_task(&self, user: i64, id: i64) -> Result<Task, Error> {
         let mut tx = self.pool.begin().await?;
         let owned = sqlx::query!(
             r#"SELECT t.id AS "id!" FROM tasks t JOIN threads h ON h.id = t.thread_id
-               WHERE t.id = ? AND h.user_id = ? AND t.status <> 'deleted'"#,
+               WHERE t.id = ? AND h.user_id = ?"#,
             id,
             user
         )

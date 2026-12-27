@@ -17,7 +17,7 @@ use crate::error::Error;
 use crate::tools::path::marked;
 use crate::tools::shorten;
 
-const FIRED: &str = "fired";
+pub(crate) const FIRED: &str = "fired";
 /// More than this, and a reminder says when it was due.
 const LATE: Duration = Duration::minutes(5);
 /// More than this, and the work of a task is no longer done.
@@ -26,7 +26,7 @@ const RESULT_CHARS: usize = 1_500;
 /// In a row.
 const MOST_FAILURES: u32 = 5;
 const DEFAULT_PROFILE: &str = "full_worker";
-const NOT_RUN: &str = "not run";
+pub(crate) const NOT_RUN: &str = "not run";
 
 /// A message to the user that no model has written. It is a run of its own, which has ended already, so that it stays
 /// out of every other one.

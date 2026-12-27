@@ -90,8 +90,13 @@ async fn every_rendered_page_passes_the_html_rules() {
         .await
         .unwrap();
 
+    let args = json!({"content": "Gone <i>"});
+    let gone = service.add_task(&user, garden, args.as_object().unwrap().clone()).await.unwrap().id;
+    store.delete_task(gone).await.unwrap();
+
     let mut pages = vec![
         ("/tasks".to_owned(), "<h3>Plan</h3>"),
+        (format!("/tasks?deleted={gone}"), "Deleted 'Gone &#60;i&#62;'"),
         (format!("/workflows/{workflow}"), "Waits for other workers"),
         (format!("/runs/{}", workers[0]), "dig &#60;i&#62;"),
         (format!("/threads/{empty}"), "id=\"kg-worker-rows\""),
@@ -135,6 +140,7 @@ async fn every_rendered_page_passes_the_html_rules() {
     }
     let command = format!("/threads/{garden}/messages");
     check(&command, &body(a.post(&command, "text=/commands").await).await);
+    check(&command, &body(a.post(&command, "text=/set+lite+on").await).await);
     a.cookie.clear();
     let form = a.req("POST", &command).header(header::ACCEPT, "text/html");
     let form = form.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body("text=kept".into()).unwrap();
