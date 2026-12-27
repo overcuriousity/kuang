@@ -305,7 +305,7 @@ async fn send(
 }
 
 fn sse_event(envelope: &Envelope) -> Option<SseEvent> {
-    let event = EventKind::from(envelope.event.clone());
+    let event = EventKind::of(envelope.event.clone())?;
     let name = event.name();
     let data = serde_json::to_string(&EventData { thread: envelope.thread, run: envelope.run, event });
     data.ok().map(|data| SseEvent { name, data })

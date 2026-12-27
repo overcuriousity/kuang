@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use oc_kit::OcError;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::{Advance, Engine};
 use crate::error::Error;
-use crate::store::{Run, RunStatus};
+use crate::store::{Run, RunKind, RunStatus};
 
 /// A cancelled command has five seconds to end before it is given up.
 const LET_GO: Duration = Duration::from_secs(10);
@@ -28,6 +29,8 @@ pub struct Runner {
 struct Inner {
     engine: Arc<Engine>,
     state: Mutex<State>,
+    /// For the workers that run at the same time.
+    places: Semaphore,
     stopping: CancellationToken,
 }
 
@@ -55,7 +58,8 @@ struct Current {
 impl Runner {
     /// Must come after `recover`, which gives the threads.
     pub fn start(engine: Arc<Engine>, open_threads: Vec<i64>) -> Self {
-        let inner = Inner { engine, state: Mutex::default(), stopping: CancellationToken::new() };
+        let places = Semaphore::new(engine.parts.workers.parallel as usize);
+        let inner = Inner { engine, state: Mutex::default(), places, stopping: CancellationToken::new() };
         let runner = Self { inner: Arc::new(inner) };
         for thread in open_threads {
             runner.wake(thread);
@@ -150,7 +154,13 @@ impl Inner {
             if let Some(busy) = self.state().busy.get_mut(&thread) {
                 busy.current = Some(Current { run: run.id, cancel: cancel.clone(), let_go: let_go.clone() });
             }
-            let ended = self.drive(&run, &cancel).await;
+            let ended = tokio::select! {
+                biased;
+                () = self.stopping.cancelled() => false,
+                () = cancel.cancelled() => false,
+                // Given back when the run ends or waits, so that a worker does not keep out those it waits for.
+                _place = self.place(&run) => self.drive(&run, &cancel).await,
+            };
             let cancelled = {
                 let mut state = self.state();
                 if let Some(busy) = state.busy.get_mut(&thread) {
@@ -165,6 +175,14 @@ impl Inner {
             if !ended && !cancelled {
                 return;
             }
+        }
+    }
+
+    /// Nothing for a run that needs none.
+    async fn place(&self, run: &Run) -> Option<SemaphorePermit<'_>> {
+        match run.kind {
+            RunKind::Worker => self.places.acquire().await.ok(),
+            RunKind::Chat | RunKind::Notice | RunKind::Nightly => None,
         }
     }
 

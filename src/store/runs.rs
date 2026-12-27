@@ -180,7 +180,15 @@ impl Store {
             | RunStatus::Cancelled
             | RunStatus::Skipped => return Err(Error::Impossible),
         };
-        Ok(done.rows_affected() == 1)
+        Ok(self.changed(done.rows_affected() == 1))
+    }
+
+    /// Nudges the keeper if something was changed, which it passes on.
+    pub(super) fn changed(&self, changed: bool) -> bool {
+        if changed {
+            self.nudge();
+        }
+        changed
     }
 
     /// Why nothing can be added to a run that is not open.
@@ -234,6 +242,7 @@ impl Store {
             return Err(self.not_open(run).await?);
         };
         tx.commit().await?;
+        self.changed(status == StepStatus::Waiting);
         Ok(Step {
             id: row.id,
             run_id: run,
@@ -336,7 +345,7 @@ impl Store {
         )
         .execute(&self.pool)
         .await?;
-        Ok(done.rows_affected() == 1)
+        Ok(self.changed(done.rows_affected() == 1))
     }
 
     /// False when the step is not approved or its run has ended, so that the call must not be run.
@@ -394,6 +403,7 @@ impl Store {
         let mut tx = self.write().await?;
         let closed = close_step(&mut tx, step, end, messages, decline).await?;
         tx.commit().await?;
+        self.changed(decline.is_some() && closed.is_some());
         Ok(closed)
     }
 
@@ -457,7 +467,7 @@ impl Store {
         }
         touch(&mut tx, ended.thread_id, now).await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(self.changed(true))
     }
 }
 

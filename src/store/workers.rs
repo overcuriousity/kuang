@@ -74,6 +74,17 @@ impl WorkerState {
     }
 }
 
+/// What a chat shows of a worker while it is under way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Standing {
+    /// The chat thread it belongs to.
+    pub thread: i64,
+    pub worker: i64,
+    pub status: RunStatus,
+    /// The step that waits for the owner. There is one at most, because calls are made one after the other.
+    pub approval: Option<i64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Spawned {
     New(i64),
@@ -94,6 +105,7 @@ impl Store {
         let mut tx = self.write().await?;
         let spawned = spawn_in(&mut tx, &worker, OffsetDateTime::now_utc()).await?;
         tx.commit().await?;
+        self.nudge();
         Ok(spawned)
     }
 
@@ -115,6 +127,7 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         workers.sort_unstable();
+        self.nudge();
         Ok(workers)
     }
 
@@ -128,7 +141,7 @@ impl Store {
         )
         .execute(&self.pool)
         .await?;
-        Ok(done.rows_affected() > 0)
+        Ok(self.changed(done.rows_affected() > 0))
     }
 
     /// Whether the run has started workers whose report it still has to wait for or to take.
@@ -196,6 +209,19 @@ impl Store {
             workers.extend(find(&mut tx, id).await?);
         }
         Ok(workers)
+    }
+
+    /// The workers of all workflows that have not ended.
+    pub async fn standings(&self) -> Result<Vec<Standing>, Error> {
+        Ok(sqlx::query_as!(
+            Standing,
+            r#"SELECT f.thread_id AS "thread!", w.run_id AS "worker!", r.status AS "status: RunStatus",
+                      (SELECT MIN(id) FROM steps WHERE run_id = w.run_id AND status = 'waiting') AS "approval: i64"
+               FROM workflows f JOIN workers w ON w.workflow_id = f.id JOIN runs r ON r.id = w.run_id
+               WHERE f.status = 'open'"#
+        )
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// The earliest start time that a worker waits for. One that also waits for something else is left out, because

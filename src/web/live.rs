@@ -111,6 +111,8 @@ impl Live {
                 error.or_else(|| (status == RunStatus::Cancelled).then(|| "The answer was stopped.".into()))
             }
             Event::ApprovalNeeded { line, .. } => Some(format!("Kuang asks for approval. {line}")),
+            // The page has no place for it yet.
+            Event::Background => return Ok(Vec::new()),
             Event::Queued | Event::Started | Event::ToolStarted { .. } | Event::ToolEnded { .. } => None,
         };
         let (st, user) = (&self.st, &self.user);

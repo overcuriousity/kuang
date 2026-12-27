@@ -488,6 +488,11 @@ impl Engine {
         self.send(run, Event::Queued);
     }
 
+    /// Says that the workers of the chat thread have changed.
+    pub(crate) fn send_background(&self, thread: i64) {
+        self.parts.events.send(Envelope { thread, run: 0, event: Event::Background });
+    }
+
     pub(super) fn send_ended(&self, run: &Run, status: RunStatus, error: Option<&str>) {
         self.send(run, Event::Ended { status, error: error.map(str::to_owned) });
     }
@@ -512,7 +517,8 @@ impl Engine {
             | Event::Started
             | Event::ToolStarted { .. }
             | Event::ToolEnded { .. }
-            | Event::ApprovalNeeded { .. } => {}
+            | Event::ApprovalNeeded { .. }
+            | Event::Background => {}
         }
         self.parts.events.send(Envelope { thread: run.thread_id, run: run.id, event });
     }

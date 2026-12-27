@@ -18,16 +18,28 @@ pub use types::*;
 pub(crate) use workers::DEEPEST;
 pub use workers::*;
 
+use crate::background::keeper::Nudge;
 use crate::error::Error;
 
 #[derive(Debug, Clone)]
 pub struct Store {
     pool: SqlitePool,
+    /// Here, so that no change that concerns the keeper can be made without it.
+    nudge: Nudge,
 }
 
 impl Store {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self { pool, nudge: Nudge::default() }
+    }
+
+    /// Has the keeper look at the workers. Whatever changes them through the store does so itself.
+    pub fn nudge(&self) {
+        self.nudge.nudge();
+    }
+
+    pub(crate) async fn nudged(&self) {
+        self.nudge.nudged().await;
     }
 
     /// A deferred transaction that reads and then writes fails at once when another writer got in between.

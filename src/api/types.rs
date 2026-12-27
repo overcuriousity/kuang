@@ -182,11 +182,10 @@ impl EventKind {
             Self::Ended { .. } => "ended",
         }
     }
-}
 
-impl From<Event> for EventKind {
-    fn from(event: Event) -> Self {
-        match event {
+    /// Nothing for an event that clients are not sent.
+    pub(super) fn of(event: Event) -> Option<Self> {
+        Some(match event {
             Event::Queued => Self::Queued,
             Event::Started => Self::Started,
             Event::Delta(text) => Self::Delta { text },
@@ -196,7 +195,8 @@ impl From<Event> for EventKind {
             Event::ApprovalNeeded { step, line } => Self::ApprovalNeeded { step, line },
             Event::Reply { message, markdown } => Self::Reply { message, markdown },
             Event::Ended { status, error } => Self::Ended { status, error },
-        }
+            Event::Background => return None,
+        })
     }
 }
 

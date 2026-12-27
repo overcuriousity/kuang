@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use oc_kit::OcError;
 use oc_kit::identity::users::User;
@@ -10,6 +10,7 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
+use crate::background::keeper::{Keeper, KeeperParts};
 use crate::commands::{self, Command, Input};
 use crate::config::Settings;
 use crate::engine::prompt::Prompts;
@@ -76,13 +77,15 @@ pub struct ServiceParts {
 #[derive(Clone)]
 pub struct Service {
     parts: Arc<ServiceParts>,
+    /// Empty until `resume`.
+    keeper: Arc<OnceLock<Keeper>>,
     /// Cancelled once nothing more will happen.
     closing: CancellationToken,
 }
 
 impl Service {
     pub fn new(parts: ServiceParts) -> Self {
-        Self { parts: Arc::new(parts), closing: CancellationToken::new() }
+        Self { parts: Arc::new(parts), keeper: Arc::default(), closing: CancellationToken::new() }
     }
 
     pub fn is_owner(&self, user: &User) -> bool {
@@ -298,11 +301,19 @@ impl Service {
         for thread in recover(&self.parts.store, self.parts.engine.tools()).await? {
             self.parts.runner.wake(thread);
         }
+        let ServiceParts { store, engine, runner, .. } = &*self.parts;
+        self.keeper.get_or_init(|| {
+            Keeper::start(KeeperParts { store: store.clone(), engine: engine.clone(), runner: runner.clone() })
+        });
         Ok(())
     }
 
     /// To be called before the process ends.
     pub async fn shutdown(&self) {
+        // First, so that it starts nothing new.
+        if let Some(keeper) = self.keeper.get() {
+            keeper.shutdown().await;
+        }
         self.parts.runner.shutdown().await;
         self.closing.cancel();
     }

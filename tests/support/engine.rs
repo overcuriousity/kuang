@@ -145,6 +145,37 @@ impl Fixture {
         recover(&self.store.store, &defs()).await.unwrap()
     }
 
+    /// The server stops and starts again, up to where it goes on by itself.
+    pub async fn restarted(&mut self) -> Service {
+        self.store.reopen().await;
+        self.restart(|_| {});
+        let service = self.service();
+        service.resume().await.unwrap();
+        service
+    }
+
+    /// The hidden messages of the chat, which are the reports it was given.
+    pub async fn reports(&self) -> Vec<String> {
+        let query = "SELECT content FROM messages WHERE thread_id = ? AND hidden ORDER BY id";
+        sqlx::query_scalar(query).bind(self.thread).fetch_all(&self.store.pool).await.unwrap()
+    }
+
+    /// The run that was given the first report of the chat, once it has ended.
+    pub async fn reported(&self) -> Run {
+        let query =
+            "SELECT r.id FROM workflows w JOIN runs r ON r.id = w.report_run WHERE r.thread_id = ? ORDER BY r.id";
+        let start = Instant::now();
+        loop {
+            let found: Option<i64> =
+                sqlx::query_scalar(query).bind(self.thread).fetch_optional(&self.store.pool).await.unwrap();
+            if let Some(run) = found {
+                return self.ended(run).await;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "there is no report");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Advances until `reached`, then drops the call, as if the server had stopped at that moment.
     pub async fn stop_during(&self, run: &Run, reached: impl Future<Output = ()>) {
         let token = CancellationToken::new();

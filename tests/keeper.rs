@@ -1,0 +1,531 @@
+//! The loop that starts workers, wakes those who wait for them and gives their reports.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use kuang::background::keeper::{Keeper, KeeperParts};
+use kuang::config::Permission;
+use kuang::engine::Runner;
+use kuang::service::Service;
+use kuang::store::{NewMessage, NewWorker, Parent, Role, Run, RunStatus, Spawned, Store, Which};
+use kuang::tools::path::Event;
+use serde_json::{Value, json};
+use support::api::{Stream, api_app, thread};
+use support::engine::{Fixture, calls, engine, engine_with, run_id, until};
+use support::model_server::Reply;
+use support::sandbox::{parent, pids, unique_sleep, until_running};
+use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+
+fn asked(parent: i64, objective: &str) -> NewWorker {
+    NewWorker {
+        parent: Parent::Call { run: parent, message: 1, call: objective.into() },
+        objective: objective.into(),
+        context: None,
+        profile: "full_worker".into(),
+        seconds: 300,
+        needs: Vec::new(),
+        not_before: None,
+        run_if_failed: false,
+        outside: false,
+    }
+}
+
+fn message(text: &str) -> NewMessage {
+    NewMessage {
+        role: Role::User,
+        content: text.into(),
+        tool_calls: Vec::new(),
+        call_id: None,
+        hidden: false,
+        outside: false,
+    }
+}
+
+async fn add(store: &Store, worker: NewWorker) -> i64 {
+    let Spawned::New(run) = store.spawn(worker).await.unwrap() else { panic!("spawned before") };
+    run
+}
+
+/// The user's message and the workers it asks for. Nothing of it has been answered yet.
+async fn chat_with<const N: usize>(f: &Fixture, objectives: [&str; N]) -> (Run, [i64; N]) {
+    let chat = f.send("go").await;
+    let mut workers = [0; N];
+    for (worker, objective) in workers.iter_mut().zip(objectives) {
+        *worker = add(&f.store.store, asked(chat.id, objective)).await;
+    }
+    (chat, workers)
+}
+
+/// One more worker that needs all of these, whatever becomes of them, so that there is one report in the end.
+async fn joined(f: &Fixture, chat: &Run, workers: &[i64]) -> i64 {
+    let last = NewWorker { needs: workers.to_vec(), run_if_failed: true, ..asked(chat.id, "Sum it up") };
+    add(&f.store.store, last).await
+}
+
+/// Answers the message that asked for the workers. No keeper may be there yet, so that no worker takes the answer.
+async fn answer(f: &Fixture, chat: &Run) {
+    f.server.reply(Reply::Text("I have asked them.".into()));
+    assert_eq!(f.drive(chat).await.status, RunStatus::Done);
+}
+
+async fn resumed(f: &Fixture) -> Service {
+    let service = f.service();
+    service.resume().await.unwrap();
+    service
+}
+
+async fn status(f: &Fixture, run: i64) -> RunStatus {
+    f.store.store.run(run).await.unwrap().status
+}
+
+/// What the model was told, without the system prompt.
+fn said(request: &Value) -> Vec<&str> {
+    request["messages"].as_array().unwrap()[1..].iter().map(|m| m["content"].as_str().unwrap()).collect()
+}
+
+fn write(path: &str) -> Reply {
+    calls(&[("write_file", json!({"path": path, "content": "x"}))])
+}
+
+#[tokio::test]
+async fn two_workers_and_one_that_needs_both_end_in_one_report() {
+    let f = engine().await;
+    let (chat, [one, two]) = chat_with(&f, ["Find moss", "Find fern"]).await;
+    let sum = add(&f.store.store, NewWorker { needs: vec![one, two], ..asked(chat.id, "Compare them") }).await;
+    answer(&f, &chat).await;
+    for text in ["Moss is soft.", "Fern is tall.", "Fern is taller.", "Take the fern."] {
+        f.server.reply(Reply::Text(text.into()));
+    }
+
+    let _service = resumed(&f).await;
+
+    let report = f.reported().await;
+    assert_eq!(report.status, RunStatus::Done, "{report:?}");
+    assert_eq!(f.last(&report).await.content, "Take the fern.");
+    for run in [one, two, sum] {
+        assert_eq!(status(&f, run).await, RunStatus::Done);
+    }
+    let requests = f.server.requests();
+    assert_eq!(requests.len(), 5);
+    let of_sum = said(&requests[3])[0];
+    assert!(of_sum.starts_with("Compare them"), "{of_sum}");
+    assert!(of_sum.contains("Moss is soft.") && of_sum.contains("Fern is tall."), "{of_sum}");
+    let reports = f.reports().await;
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].contains("Fern is taller."), "{reports:?}");
+}
+
+#[tokio::test]
+async fn no_more_workers_run_than_allowed() {
+    let f = engine_with(|s| s.workers.parallel = 2).await;
+    let (chat, workers) = chat_with(&f, ["a", "b", "c", "d", "e"]).await;
+    joined(&f, &chat, &workers).await;
+    answer(&f, &chat).await;
+    let go = CancellationToken::new();
+    for _ in &workers {
+        f.server.reply(Reply::Once(go.clone(), "Done.".into()));
+    }
+    f.server.reply(Reply::Text("Five times done.".into()));
+    f.server.reply(Reply::Text("All five are done.".into()));
+
+    let _service = resumed(&f).await;
+
+    until(|| f.server.requests().len() == 3).await;
+    for run in workers {
+        f.once(run, |status| status != RunStatus::Held).await;
+    }
+    // Long enough for a third one to ask, if it could.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.server.requests().len(), 3, "the chat and two workers");
+    go.cancel();
+    for run in workers {
+        assert_eq!(f.ended(run).await.status, RunStatus::Done);
+    }
+    assert_eq!(f.last(&f.reported().await).await.content, "All five are done.");
+    assert_eq!(f.server.most_at_once(), 2);
+    assert_eq!(f.server.requests().len(), 8);
+}
+
+#[tokio::test]
+async fn a_parent_that_waits_does_not_take_a_place() {
+    let f = engine_with(|s| s.workers.parallel = 1).await;
+    let (chat, [lead]) = chat_with(&f, ["Lead"]).await;
+    let child = add(&f.store.store, asked(lead, "Look")).await;
+    answer(&f, &chat).await;
+    for text in ["I wait for it.", "Moss.", "It is moss.", "Moss, then."] {
+        f.server.reply(Reply::Text(text.into()));
+    }
+
+    let _service = resumed(&f).await;
+
+    assert_eq!(f.last(&f.reported().await).await.content, "Moss, then.");
+    assert_eq!((status(&f, lead).await, status(&f, child).await), (RunStatus::Done, RunStatus::Done));
+    let requests = f.server.requests();
+    assert_eq!(said(&requests[2])[0].lines().next(), Some("Look"));
+    assert!(said(&requests[3]).last().unwrap().contains("Moss."), "the lead is given the report");
+    assert_eq!(f.server.most_at_once(), 1);
+}
+
+#[tokio::test]
+async fn a_worker_waiting_for_approval_does_not_take_a_place() {
+    let f = engine_with(|s| {
+        s.workers.parallel = 1;
+        s.tools.insert("write_file".into(), Permission::Ask);
+    })
+    .await;
+    let (chat, [asking, other]) = chat_with(&f, ["Write", "Look"]).await;
+    joined(&f, &chat, &[asking, other]).await;
+    answer(&f, &chat).await;
+    f.server.reply(write("a.txt"));
+    f.server.reply(Reply::Text("Moss.".into()));
+
+    let service = resumed(&f).await;
+
+    // Either of them can be the first to ask the model.
+    until(|| f.server.requests().len() == 3).await;
+    let is_waiting = f.store.store.run(asking).await.unwrap().status == RunStatus::Waiting;
+    let (asking, other) = if is_waiting { (asking, other) } else { (other, asking) };
+    let step = f.waiting_step(asking).await;
+    assert_eq!(f.ended(other).await.status, RunStatus::Done);
+    f.server.reply(Reply::Text("Written.".into()));
+    f.server.reply(Reply::Text("Written, and moss.".into()));
+    f.server.reply(Reply::Text("Both are done.".into()));
+    service.decide(&f.user().await, step, true).await.unwrap();
+    assert_eq!(f.ended(asking).await.status, RunStatus::Done);
+    assert_eq!(f.last(&f.reported().await).await.content, "Both are done.");
+}
+
+#[tokio::test]
+async fn a_message_and_a_report_are_answered_one_after_the_other() {
+    let f = engine().await;
+    let (service, alice) = (resumed(&f).await, f.user().await);
+    let first_may_end = CancellationToken::new();
+    f.server.reply(Reply::Once(first_may_end.clone(), "A worker looks.".into()));
+    let first = run_id(service.send(&alice, f.thread, "Find moss.", None).await.unwrap());
+    until(|| f.server.requests().len() == 1).await;
+
+    // The report becomes due while the first answer is being written, and then there is another message.
+    f.server.reply(Reply::Text("Moss.".into()));
+    let worker = add(&f.store.store, asked(first, "Dig")).await;
+    assert!(f.store.store.hand_over(first).await.unwrap());
+    assert_eq!(f.ended(worker).await.status, RunStatus::Done);
+    let start = Instant::now();
+    while f.reports().await.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10), "there is no report");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let second = run_id(service.send(&alice, f.thread, "And fern?", None).await.unwrap());
+    f.server.reply(Reply::Text("It is moss.".into()));
+    f.server.reply(Reply::Text("Fern too.".into()));
+    assert_eq!(status(&f, first).await, RunStatus::Running);
+    assert_eq!(f.server.requests().len(), 2, "both wait for the first answer");
+    first_may_end.cancel();
+
+    let report = f.reported().await;
+    assert!(first < report.id && report.id < second);
+    assert_eq!(f.last(&report).await.content, "It is moss.");
+    let second = f.ended(second).await;
+    assert_eq!(f.last(&second).await.content, "Fern too.");
+    let requests = f.server.requests();
+    assert_eq!(requests.len(), 4);
+    let of_report = said(&requests[2]);
+    assert_eq!(of_report[..2], ["Find moss.", "A worker looks."]);
+    assert!(of_report.len() == 3 && of_report[2].contains("Moss."), "{of_report:?}");
+    let of_second = said(&requests[3]);
+    assert_eq!(of_second[..3], of_report);
+    assert_eq!(of_second[3..], ["It is moss.", "And fern?"]);
+}
+
+#[tokio::test]
+async fn a_worker_waiting_for_a_place_can_be_cancelled() {
+    let f = engine_with(|s| s.workers.parallel = 1).await;
+    let (chat, workers) = chat_with(&f, ["a", "b", "c"]).await;
+    joined(&f, &chat, &workers).await;
+    answer(&f, &chat).await;
+    let go = CancellationToken::new();
+    f.server.reply(Reply::Once(go.clone(), "Done.".into()));
+    f.server.reply(Reply::Text("One of three.".into()));
+    f.server.reply(Reply::Text("One is done.".into()));
+    let service = resumed(&f).await;
+    until(|| f.server.requests().len() == 2).await;
+    // Any of them can be the one that got the place.
+    let mut waiting = Vec::new();
+    for run in workers {
+        if f.once(run, |status| status != RunStatus::Held).await.status == RunStatus::Queued {
+            waiting.push(run);
+        }
+    }
+    let [second, third] = waiting[..] else { panic!("{waiting:?}") };
+    let busy = workers.into_iter().find(|run| !waiting.contains(run)).unwrap();
+
+    // One through the runner, the other through the keeper.
+    let alice = f.user().await;
+    let cancelled = service.cancel(&alice, second);
+    tokio::time::timeout(Duration::from_secs(5), cancelled).await.expect("it waits for a place").unwrap();
+    assert_eq!(f.store.store.cancel_workers(f.thread, Which::One(third)).await.unwrap(), [third]);
+
+    assert_eq!(status(&f, second).await, RunStatus::Cancelled);
+    assert_eq!(f.ended(third).await.status, RunStatus::Cancelled);
+    assert_eq!(status(&f, busy).await, RunStatus::Running);
+    go.cancel();
+    assert_eq!(f.last(&f.reported().await).await.content, "One is done.");
+    assert_eq!(f.server.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn a_stop_of_the_server_does_not_wait_for_the_keeper() {
+    let f = engine().await;
+    let service = resumed(&f).await;
+    // Until it sleeps.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let began = Instant::now();
+    service.shutdown().await;
+
+    assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+    let (chat, [worker]) = chat_with(&f, ["Dig"]).await;
+    answer(&f, &chat).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(status(&f, worker).await, RunStatus::Held, "it has stopped");
+}
+
+#[tokio::test]
+async fn a_stop_of_the_server_does_not_wait_for_a_place() {
+    let f = engine_with(|s| s.workers.parallel = 1).await;
+    let (chat, [one, two]) = chat_with(&f, ["a", "b"]).await;
+    answer(&f, &chat).await;
+    let go = CancellationToken::new();
+    f.server.reply(Reply::Once(go.clone(), "Done.".into()));
+    let service = resumed(&f).await;
+    until(|| f.server.requests().len() == 2).await;
+    f.once(two, |status| status != RunStatus::Held).await;
+
+    let (began, stopping) = (Instant::now(), service.shutdown());
+    let ((), ()) = tokio::join!(stopping, async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        go.cancel();
+    });
+
+    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    let mut statuses = [status(&f, one).await, status(&f, two).await];
+    statuses.sort_by_key(|status| *status == RunStatus::Queued);
+    assert_eq!(statuses, [RunStatus::Running, RunStatus::Queued]);
+    assert_eq!(f.server.requests().len(), 2);
+}
+
+/// Goes on again at the latest when the test ends.
+struct Frozen(u32);
+
+impl Frozen {
+    fn new(pid: u32) -> Self {
+        Self::signal(pid, "-STOP");
+        Self(pid)
+    }
+
+    fn signal(pid: u32, signal: &str) {
+        assert!(Command::new("kill").args([signal, &pid.to_string()]).status().unwrap().success());
+    }
+}
+
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        Self::signal(self.0, "-CONT");
+    }
+}
+
+#[tokio::test]
+async fn the_others_go_on_while_a_worker_is_slow_to_stop() {
+    let f = engine().await;
+    let (chat, [slow]) = chat_with(&f, ["Sleep"]).await;
+    answer(&f, &chat).await;
+    let sleep = unique_sleep();
+    f.server.reply(calls(&[("execute_shell", json!({"command": format!("{sleep}; true"), "timeout": 120}))]));
+    let (service, alice) = (resumed(&f).await, f.user().await);
+    until_running(&sleep, 1).await;
+    // The one that would end the command, two above it.
+    let frozen = Frozen::new(parent(parent(pids(&sleep)[0])));
+    f.store.store.cancel_workers(f.thread, Which::One(slow)).await.unwrap();
+    f.ended(slow).await;
+
+    let go = CancellationToken::new();
+    f.server.reply(Reply::Once(go.clone(), "A worker looks.".into()));
+    let message = run_id(service.send(&alice, f.thread, "Find moss.", None).await.unwrap());
+    f.once(message, |status| status == RunStatus::Running).await;
+    until(|| f.server.requests().len() == 3).await;
+    f.server.reply(Reply::Text("Moss.".into()));
+    let other = add(&f.store.store, asked(message, "Dig")).await;
+    f.store.store.hand_over(message).await.unwrap();
+
+    assert_eq!(f.ended(other).await.status, RunStatus::Done);
+    let let_go = tokio::time::timeout(Duration::from_millis(20), service.cancel(&alice, slow));
+    assert!(let_go.await.is_err(), "the slow one is no longer worked on");
+    drop(frozen);
+    until_running(&sleep, 0).await;
+    go.cancel();
+}
+
+#[tokio::test]
+async fn an_error_is_tried_again_after_a_while_and_at_once_on_a_nudge() {
+    let f = engine().await;
+    let (chat, [broken, fine]) = chat_with(&f, ["broken", "fine"]).await;
+    answer(&f, &chat).await;
+    let trigger = "CREATE TRIGGER broken BEFORE INSERT ON messages WHEN new.content LIKE 'broken%'
+                   BEGIN SELECT RAISE(ABORT, 'broken'); END";
+    sqlx::query(trigger).execute(&f.store.pool).await.unwrap();
+    f.server.reply(Reply::Text("Fine.".into()));
+    let _service = resumed(&f).await;
+    assert_eq!(f.ended(fine).await.status, RunStatus::Done);
+    assert_eq!(status(&f, broken).await, RunStatus::Held);
+
+    f.server.reply(Reply::Text("Whole again.".into()));
+    f.server.reply(Reply::Text("Both are fine.".into()));
+    sqlx::query("DROP TRIGGER broken").execute(&f.store.pool).await.unwrap();
+    f.store.store.nudge();
+
+    let start = Instant::now();
+    assert_eq!(f.ended(broken).await.status, RunStatus::Done);
+    assert!(start.elapsed() < Duration::from_secs(4), "it has not waited for the next try");
+    f.reported().await;
+
+    // Without a nudge.
+    sqlx::query(trigger).execute(&f.store.pool).await.unwrap();
+    let (chat, [broken]) = chat_with(&f, ["broken"]).await;
+    f.server.reply(Reply::Text("Asked.".into()));
+    f.drive(&chat).await;
+    // Until it has failed and sleeps. If that takes longer, the test only takes longer too.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    f.server.reply(Reply::Text("Whole again.".into()));
+    f.server.reply(Reply::Text("Fine.".into()));
+    sqlx::query("DROP TRIGGER broken").execute(&f.store.pool).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+    assert_eq!(f.ended(broken).await.status, RunStatus::Done);
+}
+
+#[tokio::test]
+async fn a_worker_with_a_start_time_starts_then() {
+    let f = engine().await;
+    let chat = f.send("go").await;
+    let at = OffsetDateTime::now_utc() + Duration::from_millis(1200);
+    let worker = add(&f.store.store, NewWorker { not_before: Some(at), ..asked(chat.id, "Dig") }).await;
+    answer(&f, &chat).await;
+    f.server.reply(Reply::Text("Moss.".into()));
+    f.server.reply(Reply::Text("It is moss.".into()));
+
+    let _service = resumed(&f).await;
+
+    f.once(worker, |status| status != RunStatus::Held).await;
+    let released = OffsetDateTime::now_utc();
+    assert!(released >= at, "{released} {at}");
+    assert!(released - at < Duration::from_secs(10), "it does not wait for the next look at the clock");
+    assert_eq!(f.last(&f.reported().await).await.content, "It is moss.");
+}
+
+/// How often the chat was told of its workers until nothing more came.
+async fn told(f: &mut Fixture) -> usize {
+    let (mut count, mut quiet, start) = (0, 0, Instant::now());
+    while count == 0 || quiet < 10 {
+        assert!(start.elapsed() < Duration::from_secs(10), "nobody was told");
+        let envelopes = f.envelopes();
+        let told: Vec<_> = envelopes.iter().filter(|e| matches!(e.event, Event::Background)).collect();
+        assert!(told.iter().all(|e| e.thread == f.thread), "{told:?}");
+        quiet = if envelopes.is_empty() { quiet + 1 } else { 0 };
+        count += told.len();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    count
+}
+
+#[tokio::test]
+async fn the_chat_is_told_whenever_its_workers_change() {
+    let mut f = engine_with(|s| {
+        s.tools.insert("write_file".into(), Permission::Ask);
+    })
+    .await;
+    let (service, alice) = (resumed(&f).await, f.user().await);
+    let chat = f.send("go").await;
+    let lead = add(&f.store.store, asked(chat.id, "Lead")).await;
+    told(&mut f).await;
+
+    let go = CancellationToken::new();
+    f.server.reply(Reply::Once(go.clone(), "I wait.".into()));
+    f.store.store.hand_over(chat.id).await.unwrap();
+    f.once(lead, |status| status == RunStatus::Running).await;
+    assert!(told(&mut f).await <= 3, "once for each change at most");
+
+    let child = add(&f.store.store, asked(lead, "Write")).await;
+    told(&mut f).await;
+
+    f.server.reply(write("a.txt"));
+    go.cancel();
+    let step = f.waiting_step(child).await;
+    told(&mut f).await;
+
+    f.server.reply(Reply::Text("Not written.".into()));
+    f.server.reply(Reply::Text("It was not to be.".into()));
+    service.decide(&alice, step, false).await.unwrap();
+    assert_eq!(f.ended(lead).await.status, RunStatus::Done);
+    told(&mut f).await;
+}
+
+#[tokio::test]
+async fn a_chat_without_open_workers_is_told_nothing_of_them() {
+    let mut f = engine().await;
+    let (service, alice) = (resumed(&f).await, f.user().await);
+    f.server.reply(Reply::Text("Hello.".into()));
+
+    let run = run_id(service.send(&alice, f.thread, "Hi", None).await.unwrap());
+    f.ended(run).await;
+    f.store.store.nudge();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(!f.events().iter().any(|event| matches!(event, Event::Background)));
+}
+
+#[tokio::test]
+async fn pages_and_clients_go_on_although_they_are_told_of_workers() {
+    let (mut a, server, token) = api_app().await;
+    a.sign_in("alice").await;
+    let thread = thread(&a, &token, "a").await;
+    let alice = oc_kit::identity::users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
+    let store = Store::new(a.st.pool.clone());
+    let chat = store.enqueue(thread, message("go")).await.unwrap().id;
+    add(&store, asked(chat, "Dig")).await;
+    // Whether the chat or the worker asks first.
+    let go = CancellationToken::new();
+    server.reply(Reply::Once(go.clone(), "I have asked.".into()));
+    server.reply(Reply::Once(go.clone(), "I have asked.".into()));
+    server.reply(Reply::Text("It is moss.".into()));
+    let mut events = a.st.service.events(&alice, thread).await.unwrap();
+    let mut client = Stream::open(&a, &token, thread).await;
+    let mut page = Stream::read(a.get(&format!("/threads/{thread}/live")).await);
+
+    a.st.service.resume().await.unwrap();
+
+    let heard = async { while !matches!(events.recv().await.unwrap().event, Event::Background) {} };
+    tokio::time::timeout(Duration::from_secs(10), heard).await.expect("nobody was told");
+    go.cancel();
+    let names: Vec<String> = client.until_ended().await.into_iter().map(|(name, _)| name).collect();
+    assert!(names.contains(&"reply".to_owned()) && !names.contains(&"background".to_owned()), "{names:?}");
+    loop {
+        let (name, data) = page.next().await.expect("the page was cut off");
+        if name == "say" && data == "Kuang: I have asked." {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_keeper_can_be_stopped_twice() {
+    let f = engine().await;
+    let runner = Runner::start(f.engine.clone(), Vec::new());
+    let keeper = Keeper::start(KeeperParts { store: f.store.store.clone(), engine: f.engine.clone(), runner });
+    tokio::join!(keeper.shutdown(), keeper.shutdown());
+    keeper.shutdown().await;
+}

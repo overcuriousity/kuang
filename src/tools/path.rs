@@ -42,11 +42,29 @@ pub enum Event {
     Started,
     Delta(String),
     DraftDropped,
-    ToolStarted { step: i64, line: String },
-    ToolEnded { step: i64, ok: bool },
-    ApprovalNeeded { step: i64, line: String },
-    Reply { message: i64, markdown: String },
-    Ended { status: RunStatus, error: Option<String> },
+    ToolStarted {
+        step: i64,
+        line: String,
+    },
+    ToolEnded {
+        step: i64,
+        ok: bool,
+    },
+    ApprovalNeeded {
+        step: i64,
+        line: String,
+    },
+    Reply {
+        message: i64,
+        markdown: String,
+    },
+    Ended {
+        status: RunStatus,
+        error: Option<String>,
+    },
+    /// The workers of the thread have changed, or an approval that one of them waits for. It belongs to no run, so its
+    /// envelope names 0.
+    Background,
 }
 
 #[derive(Debug, Clone)]

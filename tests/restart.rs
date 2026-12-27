@@ -10,12 +10,14 @@ use axum::Router;
 use axum::routing::get;
 use kuang::config::Permission;
 use kuang::engine::Advance;
-use kuang::store::{Message, RunStatus};
+use kuang::engine::prompt::WorkerTexts;
+use kuang::store::{Changes, Message, NewWorker, Parent, Run, RunStatus, Spawned};
 use serde_json::json;
 use support::engine::{Fixture, calls, engine, engine_with, until};
 use support::model_server::Reply;
 use support::sandbox::{running, unique_sleep, until_running};
 use support::tools::Site;
+use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 const STOPPED: &str =
@@ -204,4 +206,87 @@ async fn cancelling_stops_the_command_and_answers_open_calls() {
     let next = f.ask("are you there?").await;
     assert_eq!(next.status, RunStatus::Done);
     assert_eq!(f.last(&next).await.content, "Still here.");
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stopped {
+    Held,
+    Queued,
+    Running,
+    Unreported,
+    ReportQueued,
+}
+
+async fn settle(f: &Fixture) -> Changes {
+    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap()
+}
+
+/// A worker that an answered message has asked for, brought to where the server is to stop.
+async fn worker_until(f: &Fixture, stopped: Stopped) -> Run {
+    let chat = f.send("Find moss.").await;
+    let worker = NewWorker {
+        parent: Parent::Call { run: chat.id, message: 1, call: "dig".into() },
+        objective: "Dig".into(),
+        context: None,
+        profile: "full_worker".into(),
+        seconds: 300,
+        needs: Vec::new(),
+        not_before: None,
+        run_if_failed: false,
+        outside: false,
+    };
+    let Spawned::New(worker) = f.store.store.spawn(worker).await.unwrap() else { panic!("spawned before") };
+    f.server.reply(Reply::Text("I have asked a worker.".into()));
+    assert_eq!(f.drive(&chat).await.status, RunStatus::Done);
+    if stopped >= Stopped::Queued {
+        settle(f).await;
+    }
+    let worker = f.store.store.run(worker).await.unwrap();
+    if stopped == Stopped::Running {
+        f.server.reply(Reply::Slow(Duration::from_secs(60)));
+        f.stop_during(&worker, until(|| f.server.requests().len() == 2)).await;
+    }
+    if stopped >= Stopped::Unreported {
+        f.server.reply(Reply::Text("Moss.".into()));
+        assert_eq!(f.drive(&worker).await.status, RunStatus::Done);
+    }
+    if stopped == Stopped::ReportQueued {
+        assert_eq!(settle(f).await.queued.len(), 1);
+    }
+    f.run(&worker).await
+}
+
+#[tokio::test]
+async fn a_workflow_goes_on_after_a_restart() {
+    for (stopped, status) in [
+        (Stopped::Held, RunStatus::Held),
+        (Stopped::Queued, RunStatus::Queued),
+        (Stopped::Running, RunStatus::Running),
+        (Stopped::Unreported, RunStatus::Done),
+        (Stopped::ReportQueued, RunStatus::Done),
+    ] {
+        let mut f = engine().await;
+        let worker = worker_until(&f, stopped).await;
+        assert_eq!(worker.status, status, "{stopped:?}");
+        assert_eq!(f.reports().await.len(), usize::from(stopped == Stopped::ReportQueued));
+        if stopped < Stopped::Unreported {
+            f.server.reply(Reply::Text("Moss.".into()));
+        }
+        f.server.reply(Reply::Text("It is moss.".into()));
+
+        let service = f.restarted().await;
+
+        let report = f.reported().await;
+        assert_eq!(report.status, RunStatus::Done, "{stopped:?}: {report:?}");
+        assert_eq!(f.last(&report).await.content, "It is moss.", "{stopped:?}");
+        assert_eq!(f.run(&worker).await.status, RunStatus::Done);
+        service.shutdown().await;
+        // Another start finds nothing left to do.
+        let service = f.restarted().await;
+        service.shutdown().await;
+        let reports = f.reports().await;
+        assert_eq!(reports.len(), 1, "{stopped:?}: {reports:?}");
+        assert!(reports[0].contains("Moss."), "{stopped:?}: {reports:?}");
+        assert_eq!(f.server.requests().len(), if stopped == Stopped::Running { 4 } else { 3 }, "{stopped:?}");
+    }
 }
