@@ -233,16 +233,17 @@ async fn a_draft_is_dropped_when_the_backend_changes() {
     .await;
     let mut stream = live(&a, thread).await;
     server.reply(Reply::Cut(700));
-    server.reply(Reply::Text("From the second one.".into()));
+    // Slow enough that its draft is seen before its reply is saved.
+    server.reply(Reply::Stall(Duration::from_millis(700)));
     let run = run_in(&send(&a, thread, "hello").await);
 
-    let pieces = until_shown(&mut stream, "<p>From the second one.</p>").await;
+    let pieces = until_shown(&mut stream, "<p>ok</p>").await;
 
     let first = pieces.iter().position(|(name, _)| name == "delta").unwrap();
     let dropped = first + pieces[first..].iter().position(|(name, _)| name == "turn").unwrap();
     assert!(dropped + 1 < pieces.len());
     assert!(pieces[dropped].1.contains(&format!("id=\"kg-draft-{run}\"></p>")), "{}", pieces[dropped].1);
-    assert_eq!(written(&pieces[dropped..], run), "From the second one.");
+    assert_eq!(written(&pieces[dropped..], run), "ok");
 }
 
 #[tokio::test]
@@ -332,6 +333,12 @@ async fn only_the_owner_gets_buttons_to_decide_with() {
     let hers = thread(&a, "eve").await;
     server.reply(Reply::Text("Hello.".into()));
     let run = run_in(&send(&a, hers, "hello").await);
+    let answered = async {
+        while !body(a.get(&format!("/runs/{run}")).await).await.contains("Answered") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), answered).await.unwrap();
     // Such a call is never left to wait in the thread of someone else, but its user can stop being the owner.
     sqlx::query("UPDATE runs SET status = 'waiting' WHERE id = ?").bind(run).execute(&a.st.pool).await.unwrap();
     sqlx::query(
@@ -342,6 +349,19 @@ async fn only_the_owner_gets_buttons_to_decide_with() {
     .execute(&a.st.pool)
     .await
     .unwrap();
+
+    // The step is saved before the run is, and the page can be made in between.
+    for status in ["running", "waiting"] {
+        sqlx::query("UPDATE runs SET status = ? WHERE id = ?")
+            .bind(status)
+            .bind(run)
+            .execute(&a.st.pool)
+            .await
+            .unwrap();
+        assert!(!page(&a, hers).await.contains("Working"), "{status}");
+        let run = body(a.get(&format!("/runs/{run}")).await).await;
+        assert!(run.contains("Waits for approval in the thread"), "{status}: {run}");
+    }
 
     let html = page(&a, hers).await;
 
@@ -482,6 +502,26 @@ async fn a_browser_without_javascript_can_read_and_send() {
     assert!(body(res).await.contains("Write a message first.</span>"));
     let res = submit("/threads", "").await;
     assert!(res.headers()[header::LOCATION].to_str().unwrap().starts_with("/threads/"));
+}
+
+#[tokio::test]
+async fn an_address_that_cannot_be_read_is_no_page() {
+    let (a, _server, thread) = chat().await;
+    for uri in ["/threads/abc", "/runs/abc", "/threads/99999999999999999999", &format!("/threads/{thread}?before=abc")]
+    {
+        let res = a.get(uri).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri}");
+        assert!(body(res).await.contains("Page not found."), "{uri}");
+    }
+    for uri in ["/threads/abc/messages", "/runs/abc/cancel", "/steps/abc/decision", "/threads/abc/live"] {
+        let res =
+            if uri.ends_with("live") { a.get(uri).await } else { a.post(uri, "text=a&allow=true&thread=1").await };
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri}");
+        assert!(!body(res).await.contains("parse"), "{uri}");
+    }
+    let res = a.post("/steps/1/decision", "allow=perhaps").await;
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body(res).await, "The request could not be read; check the address and the body.");
 }
 
 #[tokio::test]

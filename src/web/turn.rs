@@ -70,13 +70,18 @@ pub(super) fn turn(turn: &Turn, owner: bool, draft: &str) -> Html {
         draft: writes.then_some(draft),
         waiting: match run.status {
             RunStatus::Queued => Some("Waiting to start"),
-            RunStatus::Running => Some("Working"),
+            RunStatus::Running if !waits(&turn.steps) => Some("Working"),
             _ => None,
         },
         stopped: run.status == RunStatus::Cancelled,
         error: run.error.as_deref(),
         steps: open || !turn.steps.is_empty(),
     })
+}
+
+/// Whether a call waits for the owner. Its step is saved, and told of, a moment before the status of the run.
+pub(super) fn waits(steps: &[Step]) -> bool {
+    steps.iter().any(|step| step.status == StepStatus::Waiting)
 }
 
 /// The answers and the calls in the order they came.

@@ -148,7 +148,9 @@ pub async fn worded_refusals(req: Request, next: Next) -> Response {
 
 pub(crate) fn sentence(status: StatusCode) -> &'static str {
     match status {
-        StatusCode::BAD_REQUEST => "The request could not be read; check the address and the body.",
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY | StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+            "The request could not be read; check the address and the body."
+        }
         StatusCode::FORBIDDEN => "This request came from another site and was blocked.",
         StatusCode::NOT_FOUND => "Not found.",
         StatusCode::METHOD_NOT_ALLOWED => {

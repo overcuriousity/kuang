@@ -2,7 +2,7 @@
 
 use askama::Template;
 use axum::Router;
-use axum::extract::{Form, Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -11,8 +11,8 @@ use oc_kit::ui::{CopyButton, Fact, Facts, Html, Icon, Page};
 use serde::Deserialize;
 use time::OffsetDateTime;
 
-use super::turn::{input, step_state, visible};
-use super::{Ctx, Hx, workbench};
+use super::turn::{input, step_state, visible, waits};
+use super::{Ctx, Fields, Hx, Id, workbench};
 use crate::engine::prompt::zoned;
 use crate::service::RunDetail;
 use crate::state::AppState;
@@ -63,14 +63,14 @@ impl From<Step> for StepView {
     }
 }
 
-async fn run(State(st): State<AppState>, ctx: Ctx, Path(id): Path<i64>) -> Result<Page, OcError> {
+async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, OcError> {
     let RunDetail { run, steps, .. } = st.service.run(&ctx.user, id).await?;
     let thread = st.service.thread(&ctx.user, run.thread_id).await?;
     let place = format!("/threads/{}", thread.id);
     let status = match run.status {
         RunStatus::Queued => "Waiting to start",
-        RunStatus::Running => "Under way",
-        RunStatus::Waiting => "Waits for approval in the thread",
+        RunStatus::Running if !waits(&steps) => "Under way",
+        RunStatus::Running | RunStatus::Waiting => "Waits for approval in the thread",
         RunStatus::Done => "Answered",
         RunStatus::Failed => "Failed",
         RunStatus::Cancelled => "Stopped",
@@ -117,14 +117,14 @@ async fn decide(
     State(st): State<AppState>,
     ctx: Ctx,
     Hx(hx): Hx,
-    Path(id): Path<i64>,
-    Form(decision): Form<Decision>,
+    Id(id): Id,
+    Fields(decision): Fields<Decision>,
 ) -> Result<Response, OcError> {
     st.service.decide(&ctx.user, id, decision.allow).await?;
     Ok(done(hx, decision.thread))
 }
 
-async fn cancel(State(st): State<AppState>, ctx: Ctx, Hx(hx): Hx, Path(id): Path<i64>) -> Result<Response, OcError> {
+async fn cancel(State(st): State<AppState>, ctx: Ctx, Hx(hx): Hx, Id(id): Id) -> Result<Response, OcError> {
     st.service.cancel(&ctx.user, id).await?;
     Ok(done(hx, st.service.turn(&ctx.user, id).await?.run.thread_id))
 }

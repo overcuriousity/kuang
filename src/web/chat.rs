@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use askama::Template;
 use axum::Router;
-use axum::extract::rejection::FormRejection;
-use axum::extract::{Form, Path, Query, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, State};
 use axum::http::{HeaderName, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -18,8 +18,7 @@ use sha2::{Digest, Sha256};
 
 use super::errors::signed_out;
 use super::turn::turn;
-use super::{Ctx, Hx, workbench};
-use crate::api::sentence;
+use super::{Ctx, Fields, Hx, Id, workbench};
 use crate::engine::to_the_end;
 use crate::error::Error;
 use crate::service::Sent;
@@ -145,10 +144,11 @@ struct Before {
 async fn thread(
     State(st): State<AppState>,
     ctx: Ctx,
-    Path(id): Path<i64>,
-    Query(query): Query<Before>,
+    Id(id): Id,
+    query: Result<Query<Before>, QueryRejection>,
 ) -> Result<Response, OcError> {
-    page(&st, &ctx, id, query.before, Outcome::default()).await
+    let Query(Before { before }) = query.map_err(|_| OcError::NotFound)?;
+    page(&st, &ctx, id, before, Outcome::default()).await
 }
 
 async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: Outcome) -> Result<Response, OcError> {
@@ -254,12 +254,12 @@ async fn send(
     State(st): State<AppState>,
     ctx: Result<Ctx, Response>,
     Hx(hx): Hx,
-    Path(id): Path<i64>,
-    form: Result<Form<Message>, FormRejection>,
+    Id(id): Id,
+    form: Result<Fields<Message>, Response>,
 ) -> Result<Response, OcError> {
     let message = match (&ctx, form) {
-        (_, Ok(Form(message))) => message,
-        (Ok(_), Err(rejected)) => return Ok((rejected.status(), sentence(rejected.status())).into_response()),
+        (_, Ok(Fields(message))) => message,
+        (Ok(_), Err(rejected)) => return Ok(rejected),
         (Err(_), Err(_)) => Message::default(),
     };
     // Browsers send the line breaks of a text field as CRLF.

@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::request::Parts;
 use axum::http::{HeaderName, StatusCode, header};
 use axum::response::sse::{Event as Piece, KeepAlive, Sse};
@@ -18,9 +18,9 @@ use oc_kit::ui::Html;
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::Ctx;
 use super::chat::{Drafts, context, everything, stop};
 use super::turn::turn;
+use super::{Ctx, Id};
 use crate::error::Error;
 use crate::state::AppState;
 use crate::store::RunStatus;
@@ -35,7 +35,7 @@ pub fn routes() -> Router<AppState> {
 
 /// The events are `thread`, the whole body, first and whenever some were lost; `turn`, one run as it is now; `delta`,
 /// the number of a run and more text of its draft; and `say`, for screen readers. All but the last are HTML.
-async fn live(State(st): State<AppState>, ctx: Ctx, Path(id): Path<i64>, parts: Parts) -> Result<Response, OcError> {
+async fn live(State(st): State<AppState>, ctx: Ctx, Id(id): Id, parts: Parts) -> Result<Response, OcError> {
     let (events, drafts) = st.service.follow(&ctx.user, id).await?;
     let Some(place) = st.streams.claim(ctx.user.id) else {
         let retry = [(header::RETRY_AFTER, streams::RETRY_AFTER)];

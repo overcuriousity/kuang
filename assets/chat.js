@@ -41,18 +41,26 @@ function insert(turn) {
   else turns.append(turn);
 }
 
+// A button can be gone after it was pressed. Whoever works with the keyboard then goes on from the step that it was
+// about, or else from the message box.
+function refocus(gone) {
+  const step = gone.closest("[id^='step-']")?.id;
+  const next = [gone.id, step, "kg-text"].map((id) => id && document.getElementById(id)).find(Boolean);
+  next?.focus({ preventScroll: true });
+}
+
 // Puts each element where the one with its id is. An answer to a request may be older than what the stream has brought
 // since, so with `onlyNew` it changes nothing that is there but the key, which only such an answer brings.
 export function place(elements, onlyNew) {
   for (const element of elements) {
     const old = document.getElementById(element.id);
     if (old?.isEqualNode(element) || (old && onlyNew && element.id !== "kg-key")) continue;
-    const focused = old?.contains(document.activeElement) ? document.activeElement.id : "";
+    const focused = old?.contains(document.activeElement) && document.activeElement;
     if (old) old.replaceWith(element);
     else if (element.id === "kg-note") document.getElementById("kg-notes").append(element);
     else insert(element);
     globalThis.htmx.process(element);
-    if (focused) document.getElementById(focused)?.focus();
+    if (focused?.id) refocus(focused);
   }
 }
 

@@ -66,6 +66,15 @@ fn a_table_keeps_its_alignment_without_inline_styles() {
 }
 
 #[test]
+fn an_address_in_angle_brackets_becomes_a_mail_link() {
+    let link =
+        |to: &str, text: &str| format!("<p><a href=\"mailto:{to}\" rel=\"noopener noreferrer\">{text}</a></p>\n");
+    assert_eq!(html("<a@b.c>"), link("a@b.c", "a@b.c"));
+    // It names one recipient and nothing else.
+    assert_eq!(html("<a?cc=%x&d#e@b.c>"), link("a%3Fcc=%25x%26d%23e@b.c", "a?cc=%x&amp;d#e@b.c"));
+}
+
+#[test]
 fn headings_in_a_reply_stay_below_those_of_the_page() {
     assert_eq!(html("# a\n\n###### b"), "<h3>a</h3>\n<h6>b</h6>\n");
 }

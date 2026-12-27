@@ -5,7 +5,7 @@ use std::mem::take;
 
 use html_escape::{encode_double_quoted_attribute, encode_text};
 use oc_kit::ui::{CopyButton, Html};
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag};
 
 /// Beyond these, the text is shown as it is. A short table or list can otherwise become a page no browser can hold.
 const LONGEST: usize = 512 * 1024;
@@ -116,6 +116,11 @@ impl Writer {
             Tag::Strong => ("<strong>", "</strong>"),
             Tag::Strikethrough => ("<del>", "</del>"),
             // The page may not load a picture from elsewhere.
+            Tag::Link { link_type: LinkType::Email, dest_url, .. } => {
+                // In such a link, these would begin a field of the message or an escape.
+                let to = dest_url.replace('%', "%25").replace('?', "%3F").replace('&', "%26").replace('#', "%23");
+                return self.link(&format!("mailto:{to}"));
+            }
             Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => return self.link(&dest_url),
             Tag::FootnoteDefinition(_)
             | Tag::DefinitionList

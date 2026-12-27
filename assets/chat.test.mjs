@@ -28,7 +28,14 @@ class Element {
     this.text += html;
   }
   isEqualNode(other) {
-    return this.id === other.id && this.text === other.text && this.children.length === other.children.length;
+    const same = this.id === other.id && this.text === other.text && this.children.length === other.children.length;
+    return same && this.children.every((child, n) => child.isEqualNode(other.children[n]));
+  }
+  closest() {
+    return this.id.startsWith("step-") ? this : (this.parent?.closest() ?? null);
+  }
+  focus() {
+    globalThis.document.activeElement = this;
   }
   find(id) {
     return this.id === id ? this : this.children.map((child) => child.find(id)).find(Boolean);
@@ -89,6 +96,32 @@ test("the answer to a command goes to the notes", () => {
   place([new Element("kg-note", "Noted.")], true);
   assert.deepEqual(shown(body), ["run-1"]);
   assert.equal(body.find("kg-notes").children[0].text, "Noted.");
+});
+
+const waitingStep = () => new Element("run-1", "", [new Element("step-7", "", [new Element("allow-7")])]);
+
+test("focus stays on what it was on", () => {
+  const body = page(waitingStep());
+  body.find("allow-7").focus();
+  const again = waitingStep();
+  again.text = "changed";
+  place([again], false);
+  assert.equal(document.activeElement, again.find("allow-7"));
+});
+
+test("after a decision, focus moves to the step that was decided", () => {
+  const body = page(waitingStep());
+  body.find("allow-7").focus();
+  place([new Element("run-1", "", [new Element("step-7", "done")])], false);
+  assert.equal(document.activeElement, body.find("step-7"));
+});
+
+test("focus moves to the message box when its button goes away", () => {
+  const body = page();
+  body.find("kg-stop").append(new Element("kg-stop-run"));
+  body.find("kg-stop-run").focus();
+  place([new Element("kg-stop", "gone")], false);
+  assert.equal(document.activeElement, body.find("kg-text"));
 });
 
 test("text of the draft goes to the run that writes it", () => {
