@@ -422,7 +422,7 @@ async fn end_of_task(
         RunStatus::Cancelled => "Cancelled.",
         _ => worker.error.as_deref().unwrap_or("The reason is not known."),
     };
-    let task = firing::take_result(db, task, result, outside, now).await?;
+    let task = firing::take_result(db, task, status, result, outside, now).await?;
 
     let untold = match status {
         RunStatus::Cancelled => true,
@@ -432,7 +432,14 @@ async fn end_of_task(
     if untold {
         return Ok(Changes { touched: vec![task.thread_id], ..Changes::default() });
     }
+    let paused = match status {
+        RunStatus::Done => None,
+        _ => firing::pause_failing(db, &task, result, now).await?,
+    };
     if task.mode == TaskMode::AutonomousSilent {
+        if let Some(paused) = paused {
+            return Ok(paused);
+        }
         let text = format!("{} failed: {result}", task.name());
         return firing::tell(db, &task, text, now).await;
     }
@@ -444,7 +451,9 @@ async fn end_of_task(
     let run = runs::queue(db, task.thread_id, &report, 1, now).await?;
     touch(db, task.thread_id, now).await?;
     sqlx::query!("UPDATE workflows SET report_run = ? WHERE id = ?", run.id, workflow).execute(db).await?;
-    Ok(Changes::queued(run, task.thread_id))
+    let mut change = paused.unwrap_or_default();
+    change.add(Changes::queued(run, task.thread_id));
+    Ok(change)
 }
 
 fn report(workflow: i64, members: &[WorkerState], texts: &WorkerTexts) -> NewMessage {

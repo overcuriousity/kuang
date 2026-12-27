@@ -63,6 +63,7 @@ impl Keeper {
             stopping: HashSet::new(),
             standings: Vec::new(),
             next_look: Instant::now() + LONGEST,
+            aligned: false,
         };
         let task = tokio::spawn({
             let stopping = stopping.clone();
@@ -96,6 +97,8 @@ struct Rounds {
     standings: Vec<Standing>,
     /// For workers left behind.
     next_look: Instant,
+    /// The times of the tasks are those of the present time zone.
+    aligned: bool,
 }
 
 /// With a panic as an error, so that it does not end the loop.
@@ -198,8 +201,10 @@ impl Rounds {
         // First, because a task is left out as long as its last workflow is open. The workers of those that fire are
         // released in the next round, which `fire_due` asks for.
         let settled = store.settle(now, &WorkerTexts).await;
-        let fired = store.fire_due(now, &settings.timezone, settings.workers.seconds, &settings.profile_names()).await;
-        let (mut changes, mut failed) = (Changes::default(), None);
+        let aligned = if self.aligned { Ok(()) } else { store.realign_tasks(now, &settings.timezone).await };
+        self.aligned = aligned.is_ok();
+        let fired = store.fire_due(now, settings).await;
+        let (mut changes, mut failed) = (Changes::default(), aligned.err());
         for done in [settled, fired] {
             match done {
                 Ok(more) => changes.add(more),

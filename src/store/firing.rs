@@ -10,6 +10,8 @@ use super::workers::spawn_in;
 use super::{
     Changes, NewMessage, NewWorker, Parent, Role, Run, RunKind, RunStatus, Store, TaskMode, TaskStatus, Verdict,
 };
+use crate::background::schedule::Schedule;
+use crate::config::Settings;
 use crate::engine::prompt::{quoted, zoned};
 use crate::error::Error;
 use crate::tools::path::marked;
@@ -21,6 +23,8 @@ const LATE: Duration = Duration::minutes(5);
 /// More than this, and the work of a task is no longer done.
 const TOO_LATE: Duration = Duration::hours(24);
 const RESULT_CHARS: usize = 1_500;
+/// In a row.
+const MOST_FAILURES: u32 = 5;
 const DEFAULT_PROFILE: &str = "full_worker";
 const NOT_RUN: &str = "not run";
 
@@ -47,15 +51,48 @@ impl Store {
         .await?)
     }
 
-    /// Fires every task whose time has come, each once, however many of its times have passed. A worker for one gets
-    /// `seconds`; `profiles` are those that there are. Fails only when there is nothing to do for the caller.
-    pub async fn fire_due(
-        &self,
-        now: OffsetDateTime,
-        timezone: &str,
-        seconds: u32,
-        profiles: &[&str],
-    ) -> Result<Changes, Error> {
+    /// To be called after a start and before anything is fired, because the time zone can be another one now, and the
+    /// clock may have been ahead. A time that has passed stays as it is, or what was missed would be lost. Gives the
+    /// first error once every task that can be changed is.
+    pub async fn realign_tasks(&self, now: OffsetDateTime, timezone: &str) -> Result<(), Error> {
+        let ahead = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM tasks WHERE status = 'active' AND next_at IS NOT NULL
+               AND julianday(next_at) > julianday(?)"#,
+            now
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut failed = None;
+        for task in ahead {
+            if let Err(error) = self.realign(task, now, timezone).await {
+                tracing::warn!(task, %error, "the next time of this task cannot be set");
+                failed = failed.or(Some(error));
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    async fn realign(&self, id: i64, now: OffsetDateTime, timezone: &str) -> Result<(), Error> {
+        let mut tx = self.write().await?;
+        let task = match find(&mut tx, id).await {
+            Ok(Some(task)) if task.status == TaskStatus::Active => task,
+            Ok(_) => return Ok(()),
+            // `fire_due` pauses it.
+            Err(Error::Database(sqlx::Error::ColumnDecode { .. })) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let schedule = task.schedule.as_deref().and_then(read);
+        // A single time comes out as it was.
+        let next = schedule.and_then(|schedule| schedule.next(now, task.created_at, timezone));
+        if let Some(next) = next.filter(|_| task.next_at.is_some_and(|time| time > now)) {
+            sqlx::query!("UPDATE tasks SET next_at = ? WHERE id = ?", next, id).execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+
+    /// Fires every task whose time has come, each once, however many of its times have passed. Fails only when there is nothing to do for the caller.
+    pub async fn fire_due(&self, now: OffsetDateTime, settings: &Settings) -> Result<Changes, Error> {
         let now = now.to_offset(UtcOffset::UTC);
         let due = sqlx::query_scalar!(
             r#"SELECT id AS "id!" FROM tasks WHERE status = 'active' AND next_at IS NOT NULL
@@ -66,7 +103,7 @@ impl Store {
         .await?;
         let (mut changes, mut failed) = (Changes::default(), None);
         for task in due {
-            match self.fire(task, now, timezone, seconds, profiles).await {
+            match self.fire(task, now, settings).await {
                 Ok(change) => changes.add(change),
                 Err(error) => {
                     tracing::warn!(task, %error, "this task cannot be fired");
@@ -80,19 +117,23 @@ impl Store {
     }
 
     /// One transaction, so that the task is either due still or has fired.
-    async fn fire(
-        &self,
-        id: i64,
-        now: OffsetDateTime,
-        timezone: &str,
-        seconds: u32,
-        profiles: &[&str],
-    ) -> Result<Changes, Error> {
+    async fn fire(&self, id: i64, now: OffsetDateTime, settings: &Settings) -> Result<Changes, Error> {
         let mut tx = self.write().await?;
+        let user = sqlx::query_scalar!(
+            "SELECT username FROM oc_users
+             WHERE id = (SELECT user_id FROM threads WHERE id = (SELECT thread_id FROM tasks WHERE id = ?))",
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !settings.is_owner(&user) {
+            // In silence, because a notice would be there for a model to read that works for somebody else now.
+            let task = pause(&mut tx, id, "its user is no longer the owner").await?;
+            tx.commit().await?;
+            return Ok(Changes { touched: vec![task.thread_id], ..Changes::default() });
+        }
         let change = match find(&mut tx, id).await {
-            Ok(Some(task)) if task.status == TaskStatus::Active => {
-                fire_in(&mut tx, task, now, timezone, seconds, profiles).await?
-            }
+            Ok(Some(task)) if task.status == TaskStatus::Active => fire_in(&mut tx, task, now, settings).await?,
             Ok(_) => return Ok(Changes::default()),
             Err(Error::Database(sqlx::Error::ColumnDecode { .. })) => pause_unreadable(&mut tx, id, now).await?,
             Err(error) => return Err(error),
@@ -113,16 +154,16 @@ async fn fire_in(
     db: &mut SqliteConnection,
     task: TaskRow,
     now: OffsetDateTime,
-    timezone: &str,
-    seconds: u32,
-    profiles: &[&str],
+    settings: &Settings,
 ) -> Result<Changes, Error> {
+    let timezone = settings.timezone.as_str();
     // It can have been changed since the caller looked.
     let Some(due) = task.next_at.filter(|due| *due <= now) else { return Ok(Changes::default()) };
     let Some(schedule) = task.schedule.as_deref().and_then(read) else {
         return pause_unreadable(db, task.id, now).await;
     };
     let next = schedule.next(now, task.created_at, timezone);
+    let due = last_missed(&schedule, due, now, task.created_at, timezone);
     let (late, was_due) = (now - due, local(due, timezone));
     let content = &task.content;
 
@@ -153,7 +194,7 @@ async fn fire_in(
                 Some((_, last_result)) => (After { last_result, ..After::default() }, None),
                 None => {
                     let profile = task.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
-                    if !profiles.contains(&profile) {
+                    if settings.profile(profile).is_none() {
                         let why = format!("there is no profile {profile} any more");
                         return pause_broken(db, task.id, &why, "Give it another one", now).await;
                     }
@@ -162,7 +203,7 @@ async fn fire_in(
                         objective: objective(&task, timezone),
                         context: None,
                         profile: profile.to_owned(),
-                        seconds,
+                        seconds: settings.workers.seconds,
                         needs: Vec::new(),
                         not_before: None,
                         run_if_failed: false,
@@ -180,6 +221,27 @@ async fn fire_in(
         Some(text) => tell(db, &task.subject(), text, now).await,
         None => Ok(Changes { touched: vec![task.thread_id], ..Changes::default() }),
     }
+}
+
+/// The last time that has passed, if it is within the last day, and `due` otherwise, which is the first one.
+fn last_missed(
+    schedule: &Schedule,
+    due: OffsetDateTime,
+    now: OffsetDateTime,
+    start: OffsetDateTime,
+    timezone: &str,
+) -> OffsetDateTime {
+    let earliest = now - TOO_LATE;
+    // A second before it, because `next` leaves out the time that it is given.
+    let mut after = due.max(earliest - Duration::SECOND);
+    let mut last = due;
+    while let Some(time) = schedule.next(after, start, timezone).filter(|time| *time <= now) {
+        after = time;
+        if time >= earliest {
+            last = time;
+        }
+    }
+    last
 }
 
 /// What a firing leaves behind.
@@ -256,17 +318,51 @@ async fn pause_broken(
     remedy: &str,
     now: OffsetDateTime,
 ) -> Result<Changes, Error> {
-    let task = sqlx::query_as!(
+    let task = pause(db, task, why).await?;
+    let text = format!("Task {} is paused, because {why}. {remedy} and resume it: {}", task.id, task.content);
+    tell(db, &task, text, now).await
+}
+
+/// For a fault of the task and not because somebody asked for it.
+async fn pause(db: &mut SqliteConnection, task: i64, why: &str) -> Result<Subject, Error> {
+    Ok(sqlx::query_as!(
         Subject,
         r#"UPDATE tasks SET status = 'paused', reason = ?, next_at = NULL WHERE id = ?
            RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode", outside AS "outside: bool""#,
         why,
         task
     )
-    .fetch_one(&mut *db)
+    .fetch_one(db)
+    .await?)
+}
+
+/// Pauses a task whose worker has just failed with `error`, if it has failed too often. It would go on using up tokens
+/// with nobody there to notice.
+pub(super) async fn pause_failing(
+    db: &mut SqliteConnection,
+    task: &Subject,
+    error: &str,
+    now: OffsetDateTime,
+) -> Result<Option<Changes>, Error> {
+    let why = format!("it failed {MOST_FAILURES} times in a row");
+    let paused = sqlx::query!(
+        "UPDATE tasks SET status = 'paused', reason = ? WHERE id = ? AND status = 'active' AND failures >= ?",
+        why,
+        task.id,
+        MOST_FAILURES
+    )
+    .execute(&mut *db)
     .await?;
-    let text = format!("Task {} is paused, because {why}. {remedy} and resume it: {}", task.id, task.content);
-    tell(db, &task, text, now).await
+    if paused.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let text = format!(
+        "Task {} is paused, because {why}, the last time with: {}. Resume it once the cause is gone: {}",
+        task.id,
+        error.trim_end_matches('.'),
+        task.content
+    );
+    tell(db, task, text, now).await.map(Some)
 }
 
 /// What others need to know of a task. It can be read also when the times of the task cannot.
@@ -285,10 +381,11 @@ impl Subject {
     }
 }
 
-/// Saves what came of the last firing, and completes the task if there is none to come.
+/// Saves what came of the last firing, whose worker ended with this status, and completes the task if there is none to come.
 pub(super) async fn take_result(
     db: &mut SqliteConnection,
     task: i64,
+    status: RunStatus,
     result: &str,
     outside: bool,
     now: OffsetDateTime,
@@ -305,10 +402,13 @@ pub(super) async fn take_result(
     .await?;
     Ok(sqlx::query_as!(
         Subject,
-        r#"UPDATE tasks SET last_result = ?, outside = outside OR ? WHERE id = ?
+        r#"UPDATE tasks SET last_result = ?, outside = outside OR ?,
+                            failures = CASE ? WHEN 'done' THEN 0 WHEN 'cancelled' THEN failures ELSE failures + 1 END
+           WHERE id = ?
            RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode", outside AS "outside: bool""#,
         result,
         outside,
+        status,
         task
     )
     .fetch_one(db)

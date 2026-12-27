@@ -780,7 +780,7 @@ async fn a_run_that_ended_just_before_the_server_stopped_does_not_keep_its_task_
     };
     let store = f.store.store.clone();
     store.add_task(task, ago(150), "UTC").await.unwrap();
-    store.fire_due(ago(90), "UTC", 300, &["full_worker"]).await.unwrap();
+    store.fire_due(ago(90), &f.settings).await.unwrap();
     let first = store.settle(ago(90), &WorkerTexts).await.unwrap().queued.remove(0);
     f.server.reply(Reply::Text("The moss is dry.".into()));
     f.drive(&first).await;
@@ -791,4 +791,32 @@ async fn a_run_that_ended_just_before_the_server_stopped_does_not_keep_its_task_
     until(|| f.server.requests().len() == 2).await;
     let requests = f.server.requests();
     assert!(said(&requests[1])[0].ends_with("Last result: The moss is dry."), "{:?}", said(&requests[1]));
+}
+
+#[tokio::test]
+async fn a_start_with_another_time_zone_moves_the_tasks() {
+    let mut f = engine().await;
+    let schedule = Schedule::Daily { at: "12:00".parse().unwrap() };
+    let task = NewTask {
+        thread: f.thread,
+        content: "Water the moss".into(),
+        schedule: Some(schedule.clone()),
+        mode: TaskMode::Reminder,
+        prompt: None,
+        profile: None,
+        outside: false,
+        asked: None,
+    };
+    let now = OffsetDateTime::now_utc();
+    f.store.store.add_task(task, now, "UTC").await.unwrap();
+    f.settings.timezone = "Pacific/Honolulu".into();
+
+    let _service = f.restarted().await;
+
+    let start = Instant::now();
+    while f.store.store.next_due().await.unwrap() != schedule.next(OffsetDateTime::now_utc(), now, "Pacific/Honolulu") {
+        assert!(start.elapsed() < Duration::from_secs(10), "it was not moved");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(f.store.store.visible_messages(f.thread, 0, 100).await.unwrap().is_empty());
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE tasks SET last_result = ?, outside = outside OR ? WHERE id = ?\n           RETURNING id AS \"id!\", thread_id, content, mode AS \"mode: TaskMode\", outside AS \"outside: bool\"",
+  "query": "UPDATE tasks SET last_result = ?, outside = outside OR ?,\n                            failures = CASE ? WHEN 'done' THEN 0 WHEN 'cancelled' THEN failures ELSE failures + 1 END\n           WHERE id = ?\n           RETURNING id AS \"id!\", thread_id, content, mode AS \"mode: TaskMode\", outside AS \"outside: bool\"",
   "describe": {
     "columns": [
       {
@@ -60,7 +60,7 @@
       }
     ],
     "parameters": {
-      "Right": 3
+      "Right": 4
     },
     "nullable": [
       false,
@@ -70,5 +70,5 @@
       false
     ]
   },
-  "hash": "b7f5975b7cb8178065b8e6776f04384b4bb44fe9951eb81d93bd30dee141cfe8"
+  "hash": "c9fe3c4281a2accc1e100a1b64600d2c7f234e3db539a44eb7fab8838fb92d58"
 }

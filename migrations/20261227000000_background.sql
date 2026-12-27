@@ -76,7 +76,9 @@ CREATE TABLE tasks (
   schedule TEXT,                 -- JSON of Schedule; NULL for a goal without a time
   mode TEXT NOT NULL CHECK (mode IN ('reminder','autonomous_notify','autonomous_silent')),
   prompt TEXT, profile TEXT, outside INTEGER NOT NULL DEFAULT 0,
-  next_at TEXT, fired INTEGER NOT NULL DEFAULT 0, last_fired_at TEXT, last_result TEXT, reason TEXT,
+  next_at TEXT, fired INTEGER NOT NULL DEFAULT 0,
+  failures INTEGER NOT NULL DEFAULT 0,  -- in a row, of autonomous runs
+  last_fired_at TEXT, last_result TEXT, reason TEXT,
   asked_run INTEGER REFERENCES runs(id), asked_message INTEGER, asked_call TEXT,
   created_at TEXT NOT NULL, ended_at TEXT, UNIQUE (asked_run, asked_message, asked_call));
 CREATE INDEX tasks_due ON tasks(next_at) WHERE status = 'active' AND next_at IS NOT NULL;

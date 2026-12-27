@@ -17,7 +17,6 @@ use time::{Duration, OffsetDateTime};
 use tokio_util::sync::CancellationToken;
 
 const TOOL: &str = "task";
-const PROFILES: [&str; 4] = ["file_worker", "full_worker", "orchestrator", "researcher"];
 
 /// Has the run make these calls in one answer and gives what each of them was told.
 async fn say(f: &Fixture, run: &Run, asked: &[Value]) -> Vec<String> {
@@ -738,7 +737,7 @@ async fn a_task_from_outside_content_stays_marked() {
 
     let store = &f.store.store;
     let due = OffsetDateTime::now_utc() + Duration::hours(24);
-    store.fire_due(due, "UTC", 300, &PROFILES).await.unwrap();
+    store.fire_due(due, &f.settings).await.unwrap();
     let worker = store.workers_in(f.thread, false).await.unwrap().pop().unwrap();
     assert!(worker.run.outside && worker.objective == "Sum up the new mail.");
 }

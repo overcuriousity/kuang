@@ -6,9 +6,10 @@ mod support;
 
 use std::time::Duration;
 
-use jiff::civil::Time;
+use jiff::civil::{Time, Weekday};
 use kuang::Error;
 use kuang::background::schedule::Schedule;
+use kuang::config::Settings;
 use kuang::engine::prompt::WorkerTexts;
 use kuang::store::{
     Added, AskedBy, Changes, Message, NewMessage, NewTask, Origin, Role, Run, RunKind, RunStatus, StepEnd, StepKind,
@@ -16,23 +17,24 @@ use kuang::store::{
 };
 use oc_kit::OcError;
 use serde_json::json;
-use support::{TestStore, add_user, store};
+use support::{TestStore, add_user, settings, store};
 use time::OffsetDateTime;
 
 /// One hour ahead of UTC in winter.
 const ZONE: &str = "Europe/Berlin";
-const PROFILES: [&str; 2] = ["full_worker", "researcher"];
 const LEFT_OUT: &str = "Left out on 2026-12-28 09:00, because the run before had not ended.";
 
 struct Fixture {
     t: TestStore,
     thread: i64,
+    settings: Settings,
 }
 
 async fn fixture() -> Fixture {
     let t = store().await;
     let thread = t.store.thread(t.user, Some("a"), Origin::Web).await.unwrap().id;
-    Fixture { t, thread }
+    let settings = Settings { timezone: ZONE.into(), ..settings() };
+    Fixture { t, thread, settings }
 }
 
 /// In local time.
@@ -51,6 +53,11 @@ fn clock(hour: i8, minute: i8) -> Time {
 
 fn daily() -> Schedule {
     Schedule::Daily { at: clock(9, 0) }
+}
+
+/// On Sundays, of which the first is the day on which the tests begin.
+fn weekly() -> Schedule {
+    Schedule::Weekly { day: Weekday::Sunday, at: clock(9, 0) }
 }
 
 fn message(role: Role, content: &str) -> NewMessage {
@@ -102,7 +109,7 @@ impl Fixture {
     }
 
     async fn try_fire(&self, now: &str) -> Result<Changes, Error> {
-        self.t.store.fire_due(at(now), ZONE, 300, &PROFILES).await
+        self.t.store.fire_due(at(now), &self.settings).await
     }
 
     async fn fire(&self, now: &str) -> Changes {
@@ -299,25 +306,51 @@ async fn a_single_time_that_comes_while_the_run_before_is_open_is_not_lost_in_si
 #[tokio::test]
 async fn a_reminder_more_than_a_day_late_is_still_delivered_once() {
     let f = fixture().await;
-    let id = f.add(f.reminder(daily())).await;
+    let id = f.add(f.reminder(weekly())).await;
     f.add(f.reminder(once("2026-12-27 10:00"))).await;
-    f.fire("2026-12-30 12:00").await;
-    f.fire("2026-12-30 12:01").await;
+    // Three Sundays are missed, and none of them in the last 24 hours.
+    f.fire("2027-01-13 12:00").await;
+    f.fire("2027-01-13 12:01").await;
     let told = ["09:00", "10:00"].map(|time| format!("Reminder, due at 2026-12-27 {time}: Water the moss"));
     assert_eq!(f.seen().await, told);
     let task = f.task(id).await;
-    assert_eq!((task.fired, task.next_at), (1, Some(at("2026-12-31 09:00"))));
+    assert_eq!((task.fired, task.next_at), (1, Some(at("2027-01-17 09:00"))));
 }
 
 #[tokio::test]
 async fn a_repeating_autonomous_task_more_than_a_day_late_goes_on_with_its_next_time() {
     let f = fixture().await;
-    let id = f.add(f.autonomous(daily(), TaskMode::AutonomousNotify)).await;
+    let id = f.add(f.autonomous(weekly(), TaskMode::AutonomousNotify)).await;
     f.fire("2026-12-28 09:01").await;
     assert_eq!((f.workers().await.len(), f.seen().await.len()), (0, 0));
     let task = f.task(id).await;
     assert_eq!((task.status, task.fired, task.last_fired_at), (TaskStatus::Active, 0, None));
-    assert_eq!(task.next_at, Some(at("2026-12-29 09:00")));
+    assert_eq!(task.next_at, Some(at("2027-01-03 09:00")));
+}
+
+#[tokio::test]
+async fn how_late_a_task_is_counts_from_the_last_time_it_missed() {
+    let f = fixture().await;
+    let id = f.add(f.autonomous(daily(), TaskMode::AutonomousNotify)).await;
+    f.add(f.reminder(daily())).await;
+    f.fire("2026-12-30 09:06").await;
+    assert_eq!(f.workers().await.len(), 1);
+    assert_eq!(f.seen().await, ["Reminder, due at 2026-12-30 09:00: Water the moss"]);
+    let task = f.task(id).await;
+    assert_eq!((task.fired, task.next_at), (1, Some(at("2026-12-31 09:00"))));
+    f.add(f.reminder(daily())).await;
+    f.fire("2026-12-31 09:03").await;
+    assert_eq!(f.seen().await[1..], ["Reminder: Water the moss", "Reminder: Water the moss"]);
+}
+
+#[tokio::test]
+async fn every_minute_of_a_long_stop_counts_as_one_time() {
+    let f = fixture().await;
+    let window = Some((clock(0, 0), clock(23, 59)));
+    f.add(f.reminder(Schedule::Interval { seconds: 60, window })).await;
+    f.fire("2027-12-27 08:00").await;
+    f.fire("2027-12-27 08:00").await;
+    assert_eq!(f.seen().await, ["Reminder: Water the moss"]);
 }
 
 #[tokio::test]
@@ -349,7 +382,7 @@ async fn several_missed_times_count_as_one() {
     f.add(f.autonomous(hourly, TaskMode::AutonomousNotify)).await;
     f.fire("2026-12-27 14:30").await;
     f.fire("2026-12-27 14:31").await;
-    assert_eq!(f.seen().await, ["Reminder, due at 2026-12-27 09:00: Water the moss"]);
+    assert_eq!(f.seen().await, ["Reminder, due at 2026-12-27 14:00: Water the moss"]);
     assert_eq!(f.workers().await.len(), 1);
     assert_eq!(f.task(id).await.next_at, Some(at("2026-12-27 15:00")));
 }
@@ -772,4 +805,170 @@ async fn a_change_leaves_alone_what_it_does_not_name() {
     assert!(task.ended_at.is_some());
     f.fire("2026-12-28 07:00").await;
     assert_eq!((f.workers().await.len(), f.seen().await.len()), (0, 0));
+}
+
+/// As after a start with this time zone.
+async fn started_in(f: &mut Fixture, zone: &str, now: &str) {
+    f.settings.timezone = zone.into();
+    f.t.store.realign_tasks(at(now), zone).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_daily_task_keeps_its_local_time_when_the_time_zone_moves_east() {
+    let mut f = fixture().await;
+    let Added::New(id) = f.t.store.add_task(f.reminder(daily()), at("2026-12-27 08:00"), "UTC").await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(f.task(id).await.next_at, Some(at("2026-12-27 10:00")));
+
+    started_in(&mut f, ZONE, "2026-12-27 08:30").await;
+
+    assert_eq!(f.task(id).await.next_at, Some(at("2026-12-27 09:00")));
+    f.fire("2026-12-27 09:00").await;
+    f.fire("2026-12-27 10:00").await;
+    assert_eq!(f.seen().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_daily_task_keeps_its_local_time_when_the_time_zone_moves_west() {
+    let mut f = fixture().await;
+    let id = f.add(f.reminder(daily())).await;
+
+    started_in(&mut f, "UTC", "2026-12-27 08:30").await;
+
+    // 09:00 in UTC.
+    assert_eq!(f.task(id).await.next_at, Some(at("2026-12-27 10:00")));
+    f.fire("2026-12-27 09:00").await;
+    assert!(f.seen().await.is_empty());
+    f.fire("2026-12-27 10:00").await;
+    assert_eq!(f.seen().await.len(), 1);
+    assert_eq!(f.task(id).await.next_at, Some(at("2026-12-28 10:00")));
+}
+
+#[tokio::test]
+async fn a_start_after_the_clock_was_ahead_brings_the_tasks_back() {
+    let mut f = fixture().await;
+    let id = f.add(f.reminder(daily())).await;
+    f.fire("2027-02-20 09:00").await;
+    assert_eq!(f.task(id).await.next_at, Some(at("2027-02-21 09:00")));
+
+    started_in(&mut f, ZONE, "2026-12-27 08:30").await;
+
+    assert_eq!(f.task(id).await.next_at, Some(at("2026-12-27 09:00")));
+}
+
+#[tokio::test]
+async fn a_start_leaves_alone_what_is_missed_single_paused_or_unreadable() {
+    let mut f = fixture().await;
+    let missed = f.add(f.reminder(daily())).await;
+    let later = NewTask { schedule: Some(Schedule::Daily { at: clock(12, 0) }), ..f.reminder(daily()) };
+    let (single, paused) = (f.add(f.reminder(once("2026-12-27 12:00"))).await, f.add(later.clone()).await);
+    f.t.store.pause_task(paused).await.unwrap();
+    let broken = f.add(later.clone()).await;
+    f.sql("UPDATE tasks SET schedule = '{}' WHERE id = ?", broken).await;
+    let unreadable = f.add(later.clone()).await;
+    f.sql("UPDATE tasks SET created_at = 'then' WHERE id = ?", unreadable).await;
+    let moved = f.add(later).await;
+
+    started_in(&mut f, "UTC", "2026-12-27 09:30").await;
+
+    assert_eq!(f.task(missed).await.next_at, Some(at("2026-12-27 09:00")));
+    for id in [single, paused, broken] {
+        assert_eq!(f.task(id).await.next_at, Some(at("2026-12-27 12:00")));
+    }
+    assert_eq!(f.task(moved).await.next_at, Some(at("2026-12-27 13:00")));
+}
+
+#[tokio::test]
+async fn a_task_of_someone_who_is_no_longer_the_owner_is_paused_in_silence() {
+    let mut f = fixture().await;
+    let reminder = f.add(f.reminder(daily())).await;
+    let autonomous = f.add(f.autonomous(daily(), TaskMode::AutonomousNotify)).await;
+    let broken = f.add(f.reminder(daily())).await;
+    f.sql("UPDATE tasks SET schedule = '{}' WHERE id = ?", broken).await;
+    f.settings.owner = "bob".into();
+
+    let changes = f.fire("2026-12-27 09:00").await;
+
+    assert_eq!(changes.touched, [f.thread]);
+    assert!(changes.notices.is_empty() && f.workers().await.is_empty() && f.runs().await.is_empty());
+    for id in [reminder, autonomous, broken] {
+        let task = f.task(id).await;
+        assert_eq!(task.status, TaskStatus::Paused);
+        assert_eq!(task.reason.as_deref(), Some("its user is no longer the owner"));
+    }
+    assert_eq!(f.t.store.next_due().await.unwrap(), None);
+}
+
+/// Fires the task on this day of January and has its worker fail.
+async fn failed_on(f: &Fixture, day: u8) -> Changes {
+    f.fire(&format!("2027-01-{day:02} 09:00")).await;
+    f.fail(f.started(&format!("2027-01-{day:02} 09:00")).await, "Stopped after 300 seconds.").await;
+    f.settle(&format!("2027-01-{day:02} 09:06")).await
+}
+
+#[tokio::test]
+async fn an_autonomous_task_that_fails_five_times_in_a_row_is_paused() {
+    for mode in [TaskMode::AutonomousNotify, TaskMode::AutonomousSilent] {
+        let f = fixture().await;
+        let id = f.add(f.autonomous(daily(), mode)).await;
+        for day in 1..=4 {
+            failed_on(&f, day).await;
+            assert_eq!(f.task(id).await.failures, u32::from(day));
+        }
+        assert_eq!(f.task(id).await.status, TaskStatus::Active);
+
+        let changes = failed_on(&f, 5).await;
+
+        let task = f.task(id).await;
+        assert_eq!((task.status, task.reason.as_deref()), (TaskStatus::Paused, Some("it failed 5 times in a row")));
+        let [notice] = &changes.notices[..] else { panic!("{changes:?}") };
+        let told = format!(
+            "Task {id} is paused, because it failed 5 times in a row, the last time with: Stopped after 300 seconds. \
+             Resume it once the cause is gone: Water the moss"
+        );
+        assert_eq!(notice.text, told);
+        // What the last one had written is still passed on.
+        assert_eq!(changes.queued.len(), usize::from(mode == TaskMode::AutonomousNotify));
+        assert_eq!(changes.touched, [f.thread]);
+        f.fire("2027-01-06 09:00").await;
+        assert_eq!(f.workers().await.len(), 5);
+
+        assert!(f.t.store.resume_task(id, at("2027-01-06 10:00"), ZONE).await.unwrap());
+        assert_eq!(f.task(id).await.failures, 0);
+        failed_on(&f, 7).await;
+        assert_eq!(f.task(id).await.status, TaskStatus::Active);
+    }
+}
+
+#[tokio::test]
+async fn a_success_ends_a_row_of_failures_and_a_cancellation_does_not() {
+    let f = fixture().await;
+    let id = f.add(f.autonomous(daily(), TaskMode::AutonomousSilent)).await;
+    failed_on(&f, 1).await;
+    f.fire("2027-01-02 09:00").await;
+    let worker = f.started("2027-01-02 09:00").await;
+    assert!(f.t.store.end_run(worker, RunStatus::Cancelled, None).await.unwrap());
+    f.settle("2027-01-02 09:01").await;
+    assert_eq!(f.task(id).await.failures, 1);
+    for (day, text) in [(3, "[NO_ACTION]"), (5, "Dry.")] {
+        f.fire(&format!("2027-01-0{day} 09:00")).await;
+        f.finish(f.started(&format!("2027-01-0{day} 09:00")).await, text).await;
+        f.settle(&format!("2027-01-0{day} 09:01")).await;
+        assert_eq!(f.task(id).await.failures, 0);
+        failed_on(&f, day + 1).await;
+        assert_eq!(f.task(id).await.failures, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_task_that_cannot_be_moved_at_the_start_does_not_keep_the_others_from_it() {
+    let f = fixture().await;
+    let ids = [f.add(f.reminder(daily())).await, f.add(f.reminder(daily())).await];
+    let trigger =
+        "CREATE TRIGGER broken BEFORE UPDATE ON tasks WHEN old.id = 1 BEGIN SELECT RAISE(ABORT, 'broken'); END";
+    sqlx::query(trigger).execute(&f.t.pool).await.unwrap();
+    assert!(f.t.store.realign_tasks(at("2026-12-27 08:30"), "UTC").await.is_err());
+    assert_eq!(f.task(ids[0]).await.next_at, Some(at("2026-12-27 09:00")));
+    assert_eq!(f.task(ids[1]).await.next_at, Some(at("2026-12-27 10:00")));
 }
