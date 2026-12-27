@@ -6,7 +6,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use landlock::{
     RulesetCreatedAttr, RulesetStatus, Scope,
 };
 use rustix::event::{PollFd, PollFlags, Timespec};
-use rustix::fs::{CWD, Mode, OFlags, ResolveFlags};
+use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, WaitOptions};
 use seccompiler::{
@@ -306,11 +306,17 @@ fn ruleset(policy: &Policy, abi: ABI) -> Result<RulesetCreated, landlock::Rulese
 }
 
 /// The policy holds resolved paths, so a symlink here was put in by an earlier command to widen the sandbox.
+/// `openat2` could refuse links by itself, but systemd hides it from services with a dynamic user.
 fn open_rule(path: &Path) -> Option<(OwnedFd, bool)> {
-    let flags = OFlags::PATH | OFlags::CLOEXEC;
-    let fd = rustix::fs::openat2(CWD, path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS).ok()?;
-    let kind = rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&fd).ok()?.st_mode);
-    Some((fd, kind.is_dir()))
+    let flags = OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let mut fd = rustix::fs::open("/", flags, Mode::empty()).ok()?;
+    for name in path.strip_prefix("/").ok()?.components() {
+        let Component::Normal(name) = name else { return None };
+        // With these flags a link is opened itself, and nothing can be opened below it.
+        fd = rustix::fs::openat(&fd, name, flags, Mode::empty()).ok()?;
+    }
+    let kind = FileType::from_raw_mode(rustix::fs::fstat(&fd).ok()?.st_mode);
+    (!kind.is_symlink()).then_some((fd, kind.is_dir()))
 }
 
 /// Refuses what Landlock leaves open: calls that change another process of the same user without a

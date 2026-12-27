@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use kuang::Error;
 use kuang::config::SandboxSettings;
 use kuang::sandbox::{Finished, Op, Sandbox, policy};
+use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 use support::{Place, parent, pids, place, place_with, running, text, unique_sleep, until_running};
 use tokio_util::sync::CancellationToken;
 
@@ -430,4 +431,23 @@ async fn a_cancelled_command_stops() {
     let done = done.unwrap();
     assert_eq!((done.code, done.timed_out), (None, false));
     assert_eq!(running(&sleep), 0);
+}
+
+/// systemd does this to every service with a dynamic user, because its filter cannot look into the arguments of the call.
+#[test]
+fn a_command_runs_where_openat2_is_missing() {
+    let p = place();
+    let done = std::thread::spawn(move || {
+        let missing = SeccompAction::Errno(libc::ENOSYS.cast_unsigned());
+        let calls = BTreeMap::from([(libc::SYS_openat2, Vec::new())]);
+        let arch = std::env::consts::ARCH.try_into().unwrap();
+        let filter: BpfProgram =
+            SeccompFilter::new(calls, SeccompAction::Allow, missing, arch).unwrap().try_into().unwrap();
+        // This holds for the thread and what it starts.
+        seccompiler::apply_filter(&filter).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(p.shell("echo hi > a.txt; cat a.txt"))
+    });
+    let done = done.join().unwrap();
+    assert_eq!(text(&done.stdout), "hi\n", "{}", text(&done.stderr));
 }
