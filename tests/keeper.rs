@@ -639,6 +639,31 @@ async fn workers_cancelled_before_the_start_begin_no_other_step() {
 }
 
 #[tokio::test]
+async fn one_that_cannot_be_ended_before_the_start_does_not_let_the_other_cancelled_ones_begin() {
+    let mut f = engine_with(|s| s.workers.parallel = 32).await;
+    let names = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"];
+    let (chat, workers) = chat_with(&f, names).await;
+    answer(&f, &chat).await;
+    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    f.store.store.cancel_workers(f.thread, Which::All).await.unwrap();
+    let broken = workers[0];
+    let trigger = format!(
+        "CREATE TRIGGER broken BEFORE UPDATE ON runs WHEN new.status = 'cancelled' AND old.id = {broken}
+         BEGIN SELECT RAISE(ABORT, 'broken'); END"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(trigger)).execute(&f.store.pool).await.unwrap();
+    f.envelopes();
+
+    let _service = f.restarted().await;
+
+    for run in &workers[1..] {
+        assert_eq!(f.ended(*run).await.status, RunStatus::Cancelled);
+    }
+    let begun = f.envelopes().iter().filter(|e| matches!(e.event, Event::Started) && e.run != broken).count();
+    assert_eq!(begun, 0);
+}
+
+#[tokio::test]
 async fn a_running_worker_is_stopped_with_the_one_that_started_it() {
     let f = engine().await;
     let (chat, [lead]) = chat_with(&f, ["Lead"]).await;

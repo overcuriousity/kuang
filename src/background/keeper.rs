@@ -123,15 +123,21 @@ impl Rounds {
     }
 
     /// Ends the workers whose end was asked for before the server stopped, while nothing works on any run yet. Those that
-    /// they have started are found once they have ended.
+    /// they have started are found once they have ended. One that cannot be ended yet leaves none of the list out.
     async fn stop_first(&self) -> Result<(), Error> {
         loop {
             let stop = self.parts.store.to_stop().await?;
             if stop.is_empty() {
                 return Ok(());
             }
+            let mut failed = None;
             for run in stop {
-                self.parts.runner.cancel(run).await?;
+                if let Err(error) = self.parts.runner.cancel(run).await {
+                    failed = failed.or(Some(error));
+                }
+            }
+            if let Some(error) = failed {
+                return Err(error);
             }
         }
     }
