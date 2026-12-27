@@ -269,11 +269,13 @@ main() {
       mv "/etc/$app/config.toml.new" "/etc/$app/config.toml"
       say "Wrote /etc/$app/config.toml"
     fi
-    # Until the service has answered, a next run goes on here instead of updating.
+    # Until the service has answered or has data, a next run goes on here instead of updating.
     : >"/etc/$app/.installing"
     stage_unit
-    install -m 0644 "$work/unit" "$unit"
-    sum_of "$unit" >"/etc/$app/.unit.sha256"
+    # The sum comes first, or an update after an interruption would take the unit for an edited one.
+    sum_of "$work/unit" >"/etc/$app/.unit.sha256"
+    install -m 0644 "$work/unit" "$unit.new"
+    mv "$unit.new" "$unit"
     systemctl daemon-reload
     if ! systemctl enable "$app" || ! systemctl restart "$app" || ! wait_healthy "$cc_bind" "$cc_url"; then
       die "$app did not become healthy. See: journalctl -u $app -n 50"
@@ -283,6 +285,24 @@ main() {
     say_add_user
   }
 
+  # DynamicUser keeps StateDirectory under /var/lib/private.
+  find_state() {
+    state=""
+    for d in "/var/lib/private/$app" "/var/lib/$app"; do
+      if [ -d "$d" ]; then state=$d; break; fi
+    done
+  }
+
+  # A first install that only its marker still calls unfinished has something to lose, so it gets an update.
+  in_use() {
+    find_state
+    { [ -n "$state" ] && [ -f "$state/$app.sqlite" ]; } || systemctl is-active --quiet "$app"
+  }
+
+  healthy() {
+    systemctl is-active --quiet "$app" && check_config "$bin" "/etc/$app/config.toml" && wait_healthy "$cc_bind" "$cc_url"
+  }
+
   backup() {
     mkdir -p "/var/backups/$app"
     chmod 0700 "/var/backups/$app"
@@ -290,24 +310,20 @@ main() {
     bdir="/var/backups/$app/$stamp"
     n=1
     until mkdir "$bdir" 2>/dev/null; do
-      [ -e "$bdir" ] || die "Cannot create $bdir; nothing changed; $old keeps running."
+      [ -e "$bdir" ] || die "Cannot create $bdir; $unchanged."
       n=$((n + 1))
       bdir="/var/backups/$app/$stamp-$n"
     done
     trap 'rm -rf "$bdir"; systemctl start "$app" || true; die "Interrupted during the backup; nothing changed."' INT TERM HUP
     # Stopped first so the SQLite files, WAL included, are consistent.
     systemctl stop "$app"
-    # DynamicUser keeps StateDirectory under /var/lib/private.
-    state=""
-    for d in "/var/lib/private/$app" "/var/lib/$app"; do
-      if [ -d "$d" ]; then state=$d; break; fi
-    done
+    find_state
     if ! { cp -a "$bin" "$bdir/$app" && cp -a "$unit" "$bdir/$app.service" &&
       { [ ! -f "/etc/$app/.unit.sha256" ] || cp -a "/etc/$app/.unit.sha256" "$bdir/unit.sha256"; } &&
       { [ -z "$state" ] || cp -a "$state" "$bdir/state"; }; }; then
       rm -rf "$bdir"
       systemctl start "$app" || true
-      die "Backup to $bdir failed; nothing changed; $old keeps running."
+      die "Backup to $bdir failed; $unchanged."
     fi
     # dash runs no EXIT trap on a fatal signal, so an interrupted update rolls back here.
     new_ran=0
@@ -378,7 +394,7 @@ main() {
   update() {
     check_config "$bundle/$app" "/etc/$app/config.toml" || {
       cat "$work/check.out" >&2
-      die "check-config of $version refused /etc/$app/config.toml; nothing changed; $old keeps running."
+      die "check-config of $version refused /etc/$app/config.toml; $unchanged."
     }
     backup
     replace || rollback
@@ -394,6 +410,7 @@ main() {
     prune_backups || echo "Warning: could not prune old backups in /var/backups/$app." >&2
     say "Updated $app from $old to $version."
     summary
+    [ "$unfinished" = 0 ] || say_add_user
   }
 
   archive=""
@@ -448,21 +465,31 @@ main() {
     version=$("$bundle/$app" --version 2>/dev/null | cut -d' ' -f2)
     [ -n "$version" ] || die "Cannot run $bundle/$app (wrong architecture, or $work is mounted noexec; set TMPDIR elsewhere)."
     unit="/etc/systemd/system/$app.service"
-    if [ ! -f "$unit" ] || [ -f "/etc/$app/.installing" ]; then
+    unfinished=0
+    [ ! -f "/etc/$app/.installing" ] || unfinished=1
+    if [ ! -f "$unit" ] || { [ "$unfinished" = 1 ] && ! in_use; }; then
       first_install
     else
+      rm -f "/etc/$app/.installing"
       [ -x "$bin" ] || die "$unit exists but $bin does not; restore it or remove the unit."
       old=$("$bin" --version 2>/dev/null | cut -d' ' -f2)
       [ -n "$old" ] || die "Cannot run $bin to read the installed version."
       force=$(env_of FORCE)
-      if [ "$old" = "$version" ] && [ "$force" != 1 ]; then
+      if healthy; then was_healthy=1; else was_healthy=0; fi
+      if [ "$old" = "$version" ] && [ "$was_healthy" = 1 ] && [ "$force" != 1 ]; then
         say "$app is already at $version; set ${envp}_FORCE=1 to reinstall."
+        [ "$unfinished" = 0 ] || say_add_user
         exit 0
       fi
       # Migrations ignore unknown ones, so an older binary would start quietly on a newer schema.
       # Versions are CalVer without pre-release suffixes, so sort -V orders them.
       if [ "$old" != "$version" ] && [ "$(printf '%s\n%s\n' "$old" "$version" | sort -V | head -n 1)" = "$version" ] && [ "$force" != 1 ]; then
         die "downgrade from $old to $version; set ${envp}_FORCE=1 to do it anyway."
+      fi
+      unchanged="nothing changed; $old keeps running"
+      if [ "$was_healthy" = 0 ]; then
+        unchanged="nothing changed; $old still needs a repair"
+        say "$app $old is not running or does not answer. It is backed up, then $version is started in its place."
       fi
       update
     fi
