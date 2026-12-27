@@ -35,8 +35,8 @@ passkeys = true
 # [[app.backends]]
 # name = "local"
 # provider = "openai"            # or "anthropic"
-# base_url = "http://127.0.0.1:11434/v1"  # required for openai
-# api_key = "file:///run/secrets/model-key"
+# base_url = "http://127.0.0.1:11434/v1"  # required for openai; no user name or password in it
+# api_key = "file:///run/secrets/model-key"  # one under 8 characters is not hidden in replies and logs
 # model = "qwen3:8b"
 # context_size = 32768
 # max_tokens = 4096

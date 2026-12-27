@@ -203,3 +203,17 @@ fn accounts_that_are_made_at_sign_in_bring_a_warning() {
         assert_eq!(stderr.is_empty(), !auto, "{stderr}");
     }
 }
+
+#[test]
+fn an_address_with_a_password_is_refused_without_repeating_it() {
+    let backend = |user: &str| BACKEND.replace("127.0.0.1", &format!("{user}@127.0.0.1"));
+    let search = |user: &str| format!("{BACKEND}\n[app.search]\nsearxng_url = \"http://{user}@search.lan\"");
+    for user in ["me:hunter2", ":hunter2", "hunter2"] {
+        let said = refusal(&config("owner = \"alice\"", &backend(user)));
+        assert!(said.contains("base_url of the backend local must not have a user name or password"), "{said}");
+        assert!(!said.contains("hunter2"), "{said}");
+        let said = refusal(&config("owner = \"alice\"", &search(user)));
+        assert!(said.contains("app.search.searxng_url must not have a user name or password"), "{said}");
+        assert!(!said.contains("hunter2"), "{said}");
+    }
+}

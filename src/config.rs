@@ -160,10 +160,15 @@ impl Settings {
             ));
         }
         self.validate_backends()?;
-        if let Some(url) = &self.search.searxng_url
-            && !is_http(url)
-        {
-            return refuse("app.search.searxng_url must start with http:// or https://.");
+        if let Some(url) = &self.search.searxng_url {
+            if !is_http(url) {
+                return refuse("app.search.searxng_url must start with http:// or https://.");
+            }
+            if has_login(url) {
+                return refuse(
+                    "app.search.searxng_url must not have a user name or password in it; leave that part out.",
+                );
+            }
         }
         let Limits { rounds, minutes, tokens } = self.limits;
         for (name, value) in [("rounds", u64::from(rounds)), ("minutes", u64::from(minutes)), ("tokens", tokens)] {
@@ -223,6 +228,11 @@ impl BackendConfig {
         if self.base_url.as_ref().is_some_and(|url| !is_http(url)) {
             return refuse(format!("base_url of the backend {name} must start with http:// or https://."));
         }
+        if self.base_url.as_ref().is_some_and(has_login) {
+            return refuse(format!(
+                "base_url of the backend {name} must not have a user name or password in it; use api_key for a key."
+            ));
+        }
         if self.model.trim().is_empty() {
             return refuse(format!("Set model for the backend {name}."));
         }
@@ -238,6 +248,10 @@ impl BackendConfig {
 
 fn is_http(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
+}
+
+fn has_login(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
 }
 
 fn refuse(sentence: impl Into<String>) -> Result<(), Error> {
