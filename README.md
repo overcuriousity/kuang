@@ -16,6 +16,8 @@ curl -fsSL https://github.com/overcuriousity/kuang/releases/latest/download/inst
 
 It asks for your username, the model server and its key, starts the service, and prints how to add your account. The same command updates later and rolls back when the new version does not start. [AIRGAP.md](AIRGAP.md) covers machines without network, https and the installer's variables; [config.example.toml](config.example.toml) lists every setting.
 
+The log (`journalctl -u kuang`) keeps up to 200 characters of a model server's own error message, which can quote a part of the conversation.
+
 For the terminal, create an API token on the account page, then:
 
 ```sh
