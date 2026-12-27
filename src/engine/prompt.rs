@@ -120,6 +120,11 @@ impl Prompts {
         find(language).or_else(|| find(FALLBACK_LANGUAGE)).map_or("", |(_, text)| text)
     }
 
+    /// Those that a new conversation can begin in.
+    pub fn languages(&self) -> Vec<&'static str> {
+        self.seeds.iter().map(|(language, _)| *language).collect()
+    }
+
     pub fn compaction(&self, history: &str) -> String {
         self.compaction.replace(HISTORY, history)
     }

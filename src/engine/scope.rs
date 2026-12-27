@@ -3,7 +3,7 @@
 use crate::config::Limits;
 use crate::engine::Engine;
 use crate::error::Error;
-use crate::store::{DEEPEST, Run, RunKind, Worker};
+use crate::store::{DEEPEST, Run, RunKind, ThreadSettings, Worker};
 
 #[derive(Debug, Clone)]
 pub struct Scope {
@@ -18,7 +18,12 @@ pub struct Scope {
     /// A worker's time is not among them, because it is counted in seconds and can be extended.
     pub limits: Limits,
     pub worker: Option<Worker>,
+    /// The backend that is asked first, if the thread has one of its own.
+    pub backend: Option<String>,
+    /// The thread does without workers.
     pub lite: bool,
+    /// After how many rounds of calls a chat has to give the rest to workers; 0 is no limit.
+    pub inline_rounds: u32,
     /// The model describes its calls about tasks and workers in plain words.
     pub plain_calls: bool,
 }
@@ -34,12 +39,19 @@ impl Scope {
             profile: None,
             limits,
             worker: None,
+            backend: None,
             lite: false,
+            inline_rounds: 0,
             plain_calls: false,
         }
     }
 
     pub fn can_start_workers(&self) -> bool {
+        self.may_have_started_workers() && !self.lite
+    }
+
+    /// Also when the thread has become lite since.
+    pub(super) fn may_have_started_workers(&self) -> bool {
         self.owner && self.depth < DEEPEST
     }
 
@@ -51,18 +63,30 @@ impl Scope {
 }
 
 impl Engine {
-    pub(super) fn scope_of_chats(&self, owner: bool) -> Scope {
-        Scope { plain_calls: self.parts.plain_calls, ..Scope::chat(owner, self.parts.limits.clone()) }
+    pub(super) async fn scope_of_chats(&self, thread: i64, owner: bool) -> Result<Scope, Error> {
+        let parts = &self.parts;
+        let ThreadSettings { backend, lite, inline_rounds, plain_calls, language: _ } =
+            parts.store.settings(thread).await?;
+        Ok(Scope {
+            backend,
+            lite: lite.unwrap_or_default(),
+            inline_rounds: inline_rounds.unwrap_or(parts.workers.inline_rounds),
+            plain_calls: plain_calls.unwrap_or(parts.plain_calls),
+            ..Scope::chat(owner, parts.limits.clone())
+        })
     }
 
     pub(super) async fn scope(&self, run: &Run) -> Result<Scope, Error> {
         let parts = &self.parts;
         let owner = parts.path.is_owner(&parts.store.username(run).await?);
-        let chat = Scope { kind: run.kind, hops: run.hops, ..self.scope_of_chats(owner) };
+        let of_chat = async |thread| -> Result<Scope, Error> {
+            Ok(Scope { kind: run.kind, hops: run.hops, ..self.scope_of_chats(thread, owner).await? })
+        };
         if run.kind != RunKind::Worker {
-            return Ok(chat);
+            return of_chat(run.thread_id).await;
         }
         let worker = parts.store.worker(run.id).await?.ok_or(Error::Impossible)?;
+        let chat = of_chat(worker.thread).await?;
         let limits = Limits { rounds: parts.workers.rounds, minutes: u32::MAX, tokens: parts.limits.tokens };
         Ok(Scope { depth: worker.depth, profile: Some(worker.profile.clone()), limits, worker: Some(worker), ..chat })
     }

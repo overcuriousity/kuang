@@ -5,12 +5,85 @@ mod support;
 use std::time::Duration;
 
 use kuang::Error;
+use kuang::background::schedule::Schedule;
 use kuang::config::Permission;
-use kuang::store::{Origin, RunStatus, StepKind, StepStatus, Verdict};
+use kuang::engine::prompt::WorkerTexts;
+use kuang::store::{
+    Asker, NewTask, NewWorker, Origin, Parent, RunStatus, Spawned, StepKind, StepStatus, TaskMode, TaskStatus, Verdict,
+};
 use oc_kit::OcError;
 use serde_json::json;
-use support::engine::{calls, engine, engine_with, reply, run_id, until};
+use support::engine::{Fixture, calls, engine, engine_with, reply, run_id, until};
 use support::model_server::Reply;
+use time::OffsetDateTime;
+
+const OWNER_ONLY: &str = "This command is for the owner only.";
+
+async fn say(f: &Fixture, text: &str) -> String {
+    reply(f.service().send(&f.user().await, f.thread, text, None).await.unwrap())
+}
+
+fn worker(parent: Parent, objective: &str) -> NewWorker {
+    NewWorker {
+        parent,
+        objective: objective.into(),
+        context: None,
+        profile: "full_worker".into(),
+        seconds: 300,
+        needs: Vec::new(),
+        not_before: None,
+        run_if_failed: false,
+        outside: false,
+    }
+}
+
+async fn spawn(f: &Fixture, worker: NewWorker) -> i64 {
+    let Spawned::New(run) = f.store.store.spawn(worker).await.unwrap() else { panic!("spawned before") };
+    run
+}
+
+fn asked_by(run: i64, objective: &str) -> Parent {
+    Parent::Call { run, message: 1, call: objective.into() }
+}
+
+async fn settle(f: &Fixture) {
+    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+}
+
+/// Workers that an answer has started and that nothing works on yet.
+async fn workers<const N: usize>(f: &Fixture, objectives: [&str; N]) -> [i64; N] {
+    let chat = f.send("go").await;
+    let mut workers = [0; N];
+    for (number, objective) in workers.iter_mut().zip(objectives) {
+        *number = spawn(f, worker(asked_by(chat.id, objective), objective)).await;
+    }
+    f.server.reply(Reply::Text("They are at it.".into()));
+    f.drive(&chat).await;
+    settle(f).await;
+    workers
+}
+
+async fn task_in(f: &Fixture, thread: i64, content: &str, mode: TaskMode) -> i64 {
+    let task = NewTask {
+        thread,
+        content: content.into(),
+        schedule: Some(Schedule::Daily { at: "09:00".parse().unwrap() }),
+        mode,
+        prompt: None,
+        profile: None,
+        outside: false,
+        asked: None,
+    };
+    let kuang::store::Added::New(id) = f.store.store.add_task(task, OffsetDateTime::now_utc(), "UTC").await.unwrap()
+    else {
+        panic!("added before")
+    };
+    id
+}
+
+async fn status(f: &Fixture, run: i64) -> RunStatus {
+    f.store.store.run(run).await.unwrap().status
+}
 
 #[tokio::test]
 async fn new_starts_empty_and_greets() {
@@ -133,4 +206,252 @@ async fn only_the_owner_can_approve_a_call() {
 
     assert_eq!(f.ended(run).await.status, RunStatus::Done);
     assert_eq!(std::fs::read_to_string(f.place.workspace.join("a.txt")).unwrap(), "hello");
+}
+
+#[tokio::test]
+async fn tasks_are_listed_and_changed_by_their_number() {
+    let f = engine().await;
+    assert_eq!(say(&f, "/tasks").await, "There are no active or paused tasks in this thread.");
+    let water = task_in(&f, f.thread, "Water the moss", TaskMode::Reminder).await;
+    let feed = task_in(&f, f.thread, "Feed Tom", TaskMode::Reminder).await;
+    let other = f.store.store.thread(f.store.user, Some("b"), Origin::Web).await.unwrap().id;
+    task_in(&f, other, "Of another thread", TaskMode::Reminder).await;
+    let status = async |id| f.store.store.task(id).await.unwrap().unwrap().status;
+
+    let list = say(&f, "/tasks").await;
+    let lines: Vec<_> = list.lines().collect();
+    assert_eq!(lines.len(), 2, "{list}");
+    assert!(lines[0].starts_with(&format!("Task {water}, active, daily at 09:00, next on ")), "{list}");
+    assert!(lines[0].ends_with(": Water the moss") && lines[1].ends_with(": Feed Tom"), "{list}");
+
+    assert_eq!(say(&f, &format!("/tasks pause {water}")).await, format!("Paused task {water}: Water the moss."));
+    assert_eq!(status(water).await, TaskStatus::Paused);
+    assert_eq!(say(&f, &format!("/tasks pause {water}")).await, format!("Task {water} is paused already."));
+    assert!(say(&f, "/tasks").await.contains(&format!("Task {water}, paused, daily at 09:00: Water the moss")));
+
+    let said = say(&f, &format!("/tasks resume {water}")).await;
+    assert!(said.starts_with(&format!("Resumed task {water}: Water the moss, daily at 09:00, next on ")), "{said}");
+    assert_eq!(status(water).await, TaskStatus::Active);
+
+    assert_eq!(say(&f, &format!("/Tasks Complete {water}")).await, format!("Completed task {water}: Water the moss."));
+    assert_eq!(status(water).await, TaskStatus::Completed);
+    assert_eq!(
+        say(&f, &format!("/tasks resume {water}")).await,
+        format!("Task {water} has been completed; add a new one instead.")
+    );
+
+    assert_eq!(say(&f, &format!("/tasks delete {feed}")).await, format!("Deleted task {feed}: Feed Tom."));
+    assert_eq!(status(feed).await, TaskStatus::Deleted);
+    assert_eq!(say(&f, "/tasks").await, "There are no active or paused tasks in this thread.");
+    for gone in [feed, 99] {
+        assert_eq!(
+            say(&f, &format!("/tasks pause {gone}")).await,
+            format!("You have no task {gone}; /tasks lists those of this thread.")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_task_of_someone_else_is_not_found() {
+    let f = engine().await;
+    let guest = f.user_named("guest").await;
+    let theirs = f.store.store.thread(guest.id, None, Origin::Web).await.unwrap().id;
+    let task = task_in(&f, theirs, "Theirs", TaskMode::Reminder).await;
+
+    let said = say(&f, &format!("/tasks delete {task}")).await;
+
+    assert_eq!(said, format!("You have no task {task}; /tasks lists those of this thread."));
+    assert_eq!(f.store.store.task(task).await.unwrap().unwrap().status, TaskStatus::Active);
+}
+
+#[tokio::test]
+async fn workers_are_listed_and_cancelled_by_number_or_all_at_once() {
+    let f = engine().await;
+    assert_eq!(say(&f, "/workers").await, "There are no workers in this conversation.");
+    let [one, two, three] = workers(&f, ["Find moss", "Find fern", "Find oak"]).await;
+
+    let list = say(&f, "/workers").await;
+    let lines: Vec<_> = list.lines().collect();
+    assert_eq!(lines.len(), 3, "{list}");
+    assert!(lines[0].starts_with(&format!("Worker {one}, queued, asked for ")), "{list}");
+    assert!(lines[0].ends_with(" ago: Find moss"), "{list}");
+
+    assert_eq!(
+        say(&f, "/workers cancel 99").await,
+        format!("There is no running worker 99; the running ones are {one}, {two}, {three}.")
+    );
+    assert_eq!(say(&f, &format!("/workers cancel {two}")).await, format!("Cancelled worker {two}."));
+    let service = f.service();
+    // The runs are ended by the keeper.
+    for run in [one, three] {
+        assert_eq!(status(&f, run).await, RunStatus::Queued);
+    }
+    assert_eq!(say(&f, "/Workers cancel ALL").await, format!("Cancelled workers {one}, {two} and {three}."));
+    service.resume().await.unwrap();
+    for run in [one, two, three] {
+        assert_eq!(f.ended(run).await.status, RunStatus::Cancelled);
+    }
+    assert_eq!(say(&f, "/workers cancel all").await, "There is no running worker.");
+    assert_eq!(
+        say(&f, &format!("/workers cancel {two}")).await,
+        format!("Worker {two} has already ended (cancelled).")
+    );
+}
+
+#[tokio::test]
+async fn a_command_with_a_wrong_part_says_what_it_takes() {
+    let f = engine().await;
+    let task = task_in(&f, f.thread, "Water the moss", TaskMode::Reminder).await;
+    let tasks = "Send /tasks on its own, or with pause, resume, complete or delete and the number of a task, such as \
+                 /tasks pause 7.";
+    for text in ["/tasks all", "/tasks pause", "/tasks pause moss", "/tasks 1", "/tasks delete 1 2", "/tasks pause -1"]
+    {
+        assert_eq!(say(&f, text).await, tasks, "{text}");
+    }
+    let workers =
+        "Send /workers on its own, or with cancel and the number of a worker or all, such as /workers cancel 12.";
+    for text in ["/workers 12", "/workers cancel", "/workers cancel twelve", "/workers cancel 12 13"] {
+        assert_eq!(say(&f, text).await, workers, "{text}");
+    }
+    assert_eq!(say(&f, "/restart now").await, "Send /restart on its own, without any text after it.");
+    assert_eq!(f.store.store.task(task).await.unwrap().unwrap().status, TaskStatus::Active);
+}
+
+/// The hidden messages of the chat that are reports.
+async fn reports(f: &Fixture) -> Vec<String> {
+    f.reports().await.into_iter().filter(|text| text.starts_with("[WORK")).collect()
+}
+
+#[tokio::test]
+async fn new_ends_the_workers_of_the_conversation_without_a_report() {
+    let mut f = engine().await;
+    let [done, open] = workers(&f, ["Find moss", "Find fern"]).await;
+    // Both in one workflow, so that a report would tell of the one that is done.
+    sqlx::query("UPDATE workers SET workflow_id = (SELECT MIN(id) FROM workflows)")
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM workflows WHERE id NOT IN (SELECT workflow_id FROM workers)")
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    f.store.store.end_run(done, RunStatus::Done, None).await.unwrap();
+    // A task has started a worker of its own, which has started another one.
+    let task = task_in(&f, f.thread, "Water the moss", TaskMode::AutonomousNotify).await;
+    let of_task = spawn(&f, worker(Parent::Task { task }, "Water it")).await;
+    let below = spawn(&f, worker(asked_by(of_task, "Fetch water"), "Fetch water")).await;
+    settle(&f).await;
+    f.server.reply(Reply::Text("Kuang is ready.".into()));
+
+    // Without a keeper, so the server might as well have been killed right after.
+    let greeting = run_id(f.service().send(&f.user().await, f.thread, "/new", None).await.unwrap());
+    f.ended(greeting).await;
+
+    let known = f.store.store.known_workers(Asker::Chat(f.thread)).await.unwrap();
+    assert_eq!(known.iter().map(|known| known.worker).collect::<Vec<_>>(), [of_task]);
+    assert!(say(&f, "/workers").await.starts_with(&format!("Worker {of_task}, ")));
+    for text in ["Yes.", "Yes.", "It is watered.", "All is watered."] {
+        f.server.reply(Reply::Text(text.into()));
+    }
+    let _service = f.restarted().await;
+    assert_eq!(f.ended(open).await.status, RunStatus::Cancelled);
+    assert_eq!(f.ended(of_task).await.status, RunStatus::Done);
+    let report = f.reported().await;
+    assert_eq!(report.status, RunStatus::Done);
+    let told = reports(&f).await;
+    assert!(told.len() == 1 && told[0].starts_with(&format!("[WORKER {of_task} DONE]")), "{told:?}");
+    assert_eq!(status(&f, below).await, RunStatus::Done);
+    assert_eq!(f.store.store.task(task).await.unwrap().unwrap().status, TaskStatus::Active);
+}
+
+#[tokio::test]
+async fn new_that_was_killed_in_the_middle_leaves_no_report_to_come() {
+    let mut f = engine().await;
+    let [done, open] = workers(&f, ["Find moss", "Find fern"]).await;
+    let sum = NewWorker { needs: vec![done, open], run_if_failed: true, ..worker(asked_by(1, "Sum up"), "Sum up") };
+    sqlx::query("UPDATE runs SET status = 'running' WHERE id = 1").execute(&f.store.pool).await.unwrap();
+    let sum = spawn(&f, sum).await;
+    sqlx::query("UPDATE runs SET status = 'done' WHERE id = 1").execute(&f.store.pool).await.unwrap();
+    f.store.store.end_run(done, RunStatus::Done, None).await.unwrap();
+    // The conversation cannot be put away, as if the server had been killed before that.
+    sqlx::query(
+        "CREATE TRIGGER stop BEFORE UPDATE OF archived_at ON messages BEGIN SELECT RAISE(ABORT, 'killed'); END",
+    )
+    .execute(&f.store.pool)
+    .await
+    .unwrap();
+    assert!(f.service().send(&f.user().await, f.thread, "/new", None).await.is_err());
+    sqlx::query("DROP TRIGGER stop").execute(&f.store.pool).await.unwrap();
+
+    let _service = f.restarted().await;
+
+    for run in [open, sum] {
+        assert_eq!(f.ended(run).await.status, RunStatus::Cancelled);
+    }
+    let start = std::time::Instant::now();
+    let open_workflows = "SELECT COUNT(*) FROM workflows WHERE status = 'open'";
+    while sqlx::query_scalar::<_, i64>(open_workflows).fetch_one(&f.store.pool).await.unwrap() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(reports(&f).await, Vec::<String>::new());
+    assert!(f.store.store.known_workers(Asker::Chat(f.thread)).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_worker_that_is_started_while_new_stops_the_answer_goes_too() {
+    let mut f = engine().await;
+    let chat = f.send("go").await;
+    // It comes in once the workers of the thread have been cancelled and the answer has not ended yet.
+    sqlx::query(
+        "CREATE TRIGGER late AFTER UPDATE OF status ON runs WHEN NEW.status = 'cancelled' AND NEW.kind = 'chat' BEGIN
+           INSERT INTO threads (id, user_id, name, origin, created_at, updated_at)
+             SELECT 900, user_id, 'Worker', 'worker', created_at, created_at FROM threads WHERE id = NEW.thread_id;
+           INSERT INTO runs (id, thread_id, kind, status, created_at) VALUES (900, 900, 'worker', 'held', NEW.created_at);
+           INSERT INTO workflows (id, thread_id, parent_run, created_at) VALUES (900, NEW.thread_id, NEW.id, NEW.created_at);
+           INSERT INTO workers (run_id, workflow_id, parent_run, depth, profile, objective, seconds, ready)
+             VALUES (900, 900, NEW.id, 1, 'full_worker', 'Late', 300, 1);
+         END",
+    )
+    .execute(&f.store.pool)
+    .await
+    .unwrap();
+    f.server.reply(Reply::Text("Kuang is ready.".into()));
+
+    let greeting = run_id(f.service().send(&f.user().await, f.thread, "/new", None).await.unwrap());
+
+    f.ended(greeting).await;
+    assert_eq!(status(&f, chat.id).await, RunStatus::Cancelled);
+    let _service = f.restarted().await;
+    assert_eq!(f.ended(900).await.status, RunStatus::Cancelled);
+    assert!(f.store.store.known_workers(Asker::Chat(f.thread)).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restart_is_only_for_a_server_that_systemd_starts_again() {
+    let f = engine().await;
+    assert_eq!(say(&f, "/restart").await, "Kuang does not run under systemd here, so restart it yourself.");
+}
+
+#[tokio::test]
+async fn a_guest_is_told_of_the_commands_that_a_guest_can_use() {
+    let f = engine().await;
+    let (service, guest) = (f.service(), f.user_named("guest").await);
+    let thread = f.store.store.thread(guest.id, None, Origin::Web).await.unwrap().id;
+    let of_guest = async |text| reply(service.send(&guest, thread, text, None).await.unwrap());
+    let names = |list: String| -> Vec<String> {
+        list.lines().map(|line| line.split([':', ' ']).next().unwrap().to_owned()).collect()
+    };
+
+    let everyone = ["/new", "/compact", "/status", "/good", "/bad"];
+    let list = of_guest("/commands").await;
+    assert!(!list.contains("lite"), "{list}");
+    assert_eq!(names(list), [&everyone[..], &["/set", "/commands"]].concat());
+    assert_eq!(
+        names(say(&f, "/commands").await),
+        [&everyone[..], &["/tasks", "/workers", "/set", "/restart", "/commands"]].concat()
+    );
+    for text in ["/tasks", "/tasks pause 1", "/tasks nonsense", "/workers", "/workers cancel all", "/restart"] {
+        assert_eq!(of_guest(text).await, OWNER_ONLY, "{text}");
+    }
 }

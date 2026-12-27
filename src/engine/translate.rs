@@ -106,10 +106,11 @@ impl Engine {
         let prompt = parts.prompts.translation(tool, &numbers, now, &parts.timezone, description);
         let mut messages = vec![question(prompt.ok_or(Error::Impossible)?)];
         let mut backend = None;
+        let backends = self.role(&parts.translation, scope);
         for _ in 0..ATTEMPTS {
-            let max_tokens = parts.translation.primary().max_tokens;
+            let max_tokens = backends.primary().max_tokens;
             let request = Request { system: "", messages: &messages, tools: &[], max_tokens };
-            let (completion, name) = match parts.translation.call(&request, &mut |_| {}).await {
+            let (completion, name) = match backends.call(&request, &mut |_| {}).await {
                 Ok(answered) => answered,
                 Err(error) => {
                     let sentence = match error.error {

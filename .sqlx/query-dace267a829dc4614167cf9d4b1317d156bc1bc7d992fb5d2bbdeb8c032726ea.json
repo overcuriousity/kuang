@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE workers SET cancel = 1\n           WHERE workflow_id IN (SELECT id FROM workflows WHERE thread_id = ?1 AND (NOT ?3 OR dropped))\n           AND (?2 IS NULL OR run_id = ?2)\n           AND EXISTS (SELECT 1 FROM runs WHERE id = workers.run_id\n                       AND status IN ('held','queued','running','waiting'))\n           RETURNING run_id AS \"run_id!\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dace267a829dc4614167cf9d4b1317d156bc1bc7d992fb5d2bbdeb8c032726ea"
+}

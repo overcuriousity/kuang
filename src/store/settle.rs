@@ -368,7 +368,7 @@ async fn end_workflow(
     pass: &mut Pass,
 ) -> Result<Option<Changes>, Error> {
     let through = sqlx::query!(
-        r#"SELECT f.id AS "id!", f.thread_id, f.parent_run, f.task_id
+        r#"SELECT f.id AS "id!", f.thread_id, f.parent_run, f.task_id, f.dropped AS "dropped: bool"
            FROM workflows f INDEXED BY workflows_open
            WHERE f.status = 'open' AND NOT EXISTS (
              SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id
@@ -397,7 +397,7 @@ async fn end_workflow(
         return Ok(Some(change));
     }
     let mut members = members(db, workflow.id).await?;
-    if members.iter().all(|member| member.status == RunStatus::Cancelled) {
+    if workflow.dropped || members.iter().all(|member| member.status == RunStatus::Cancelled) {
         return Ok(Some(change));
     }
     for member in &mut members {

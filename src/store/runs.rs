@@ -216,6 +216,18 @@ impl Store {
         .await?)
     }
 
+    /// How many answers of the run before this message had calls in them.
+    pub async fn rounds_of_calls(&self, run: i64, message: i64) -> Result<u32, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "count: u32" FROM messages
+               WHERE run_id = ? AND id < ? AND role = 'assistant' AND tool_calls IS NOT NULL"#,
+            run,
+            message
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// For what a run is given besides its messages.
     pub async fn mark_outside(&self, run: i64) -> Result<(), Error> {
         sqlx::query!("UPDATE runs SET outside = 1 WHERE id = ?", run).execute(&self.pool).await?;

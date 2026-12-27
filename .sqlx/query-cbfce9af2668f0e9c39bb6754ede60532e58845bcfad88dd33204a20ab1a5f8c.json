@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT f.id AS \"id!\", f.thread_id, f.parent_run, f.task_id\n           FROM workflows f INDEXED BY workflows_open\n           WHERE f.status = 'open' AND NOT EXISTS (\n             SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id\n             WHERE w.workflow_id = f.id AND r.status IN ('held','queued','running','waiting'))\n           ORDER BY f.id",
+  "query": "SELECT f.id AS \"id!\", f.thread_id, f.parent_run, f.task_id, f.dropped AS \"dropped: bool\"\n           FROM workflows f INDEXED BY workflows_open\n           WHERE f.status = 'open' AND NOT EXISTS (\n             SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id\n             WHERE w.workflow_id = f.id AND r.status IN ('held','queued','running','waiting'))\n           ORDER BY f.id",
   "describe": {
     "columns": [
       {
@@ -46,6 +46,17 @@
             "name": "task_id"
           }
         }
+      },
+      {
+        "name": "dropped: bool",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "dropped"
+          }
+        }
       }
     ],
     "parameters": {
@@ -55,8 +66,9 @@
       false,
       false,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "77836b1c517b52c2752ac7f6eac81c8da4995d6b9ff0685d83e8c4c2dfe0838c"
+  "hash": "cbfce9af2668f0e9c39bb6754ede60532e58845bcfad88dd33204a20ab1a5f8c"
 }

@@ -22,6 +22,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
+/// How the server ends for a restart. systemd takes it for a failure, after which the unit starts it again.
+const RESTART: u8 = 75;
 /// For the requests that are still being answered once no run is worked on any more.
 const LAST_REQUESTS: Duration = Duration::from_secs(2);
 
@@ -93,7 +95,7 @@ async fn start(cli: Cli) -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     match run(cli).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             if let Error::Kit(OcError::Internal(detail)) = &e {
                 tracing::error!(%detail, "internal error");
@@ -104,16 +106,16 @@ async fn start(cli: Cli) -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<(), Error> {
+async fn run(cli: Cli) -> Result<ExitCode, Error> {
     let config = cli.config.as_deref();
     match cli.command.unwrap_or(Command::Serve) {
-        Command::CheckConfig => check_config(config),
+        Command::CheckConfig => check_config(config).map(|()| ExitCode::SUCCESS),
         Command::Serve => {
             // First, because a signal that comes before this ends the process as if it had crashed.
             let stopping = stop_on_signal()?;
             tokio::select! {
                 biased;
-                () = stopping.cancelled() => Ok(()),
+                () = stopping.cancelled() => Ok(ExitCode::SUCCESS),
                 ready = prepare(config) => serve(ready?, stopping.clone()).await,
             }
         }
@@ -124,7 +126,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
             let name = display_name.unwrap_or_else(|| username.clone());
             users::create(&pool, &username, &name, admin, Some(&pw), OffsetDateTime::now_utc()).await?;
             println!("Created {username} in {}. Password (shown once): {pw}", data.display());
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::User(UserCommand::SetPassword { username }) => {
             let (pool, data) = open(config).await?;
@@ -137,7 +139,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
             let pw = password::generate(20);
             users::set_password(&pool, user.id, &pw).await?;
             println!("Changed {username} in {}. New password (shown once): {pw}", data.display());
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
@@ -298,7 +300,7 @@ async fn prepare(config: Option<&Path>) -> Result<Ready, Error> {
     Ok(Ready { listener, router, service, origin, _lock: lock })
 }
 
-async fn serve(ready: Ready, stopping: CancellationToken) -> Result<(), Error> {
+async fn serve(ready: Ready, stopping: CancellationToken) -> Result<ExitCode, Error> {
     let Ready { listener, router, service, origin, _lock } = ready;
     // Only now, so that a start that fails has begun nothing.
     service.resume().await?;
@@ -306,17 +308,25 @@ async fn serve(ready: Ready, stopping: CancellationToken) -> Result<(), Error> {
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     spawn_watchdog();
     let app = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
-    let server = axum::serve(listener, app).with_graceful_shutdown(stopping.clone().cancelled_owned());
+    let ending = CancellationToken::new();
+    // It still answers the requests it has begun, so the one that asked for a restart too.
+    let server = axum::serve(listener, app).with_graceful_shutdown(ending.clone().cancelled_owned());
     let server = tokio::spawn(server.into_future());
-    stopping.cancelled().await;
+    tokio::select! {
+        () = stopping.cancelled() => {},
+        () = service.restarting() => tracing::info!("The owner has asked for a restart"),
+    }
+    ending.cancel();
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
     service.shutdown().await;
     // Not for longer, because a page that follows a thread keeps its connection open.
     match tokio::time::timeout(LAST_REQUESTS, server).await {
-        Ok(Ok(served)) => served.map_err(|e| OcError::internal(e).into()),
-        Ok(Err(e)) => Err(OcError::internal(e).into()),
-        Err(_) => Ok(()),
+        Ok(Ok(served)) => served.map_err(OcError::internal)?,
+        Ok(Err(e)) => return Err(OcError::internal(e).into()),
+        Err(_) => {}
     }
+    // Whoever stops the server while it restarts wants it to stay down.
+    Ok(if stopping.is_cancelled() { ExitCode::SUCCESS } else { ExitCode::from(RESTART) })
 }
 
 fn spawn_watchdog() {

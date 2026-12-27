@@ -3,6 +3,7 @@ use sqlx::types::Json;
 use time::OffsetDateTime;
 
 use super::threads::touch;
+use super::workers::drop_in;
 use super::{Answer, Conversation, Message, NewMessage, Role, Run, StepEnd, Store, Summary, ToolCall, runs};
 use crate::engine::{TEXT_CUT_OFF, asks_to_go_on};
 use crate::error::Error;
@@ -169,8 +170,8 @@ impl Store {
         Ok(true)
     }
 
-    /// Archives the conversation and queues the first run of a new one. Nothing is changed, and nothing returned,
-    /// while a run of the thread has not ended.
+    /// Archives the conversation, drops its workers and queues the first run of a new one. Nothing is changed, and
+    /// nothing returned, while a run of the thread has not ended.
     pub async fn start_over(&self, thread: i64, first: NewMessage) -> Result<Option<Run>, Error> {
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
@@ -187,9 +188,11 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         drop_summary(&mut tx, thread).await?;
+        drop_in(&mut tx, thread).await?;
         let run = runs::queue(&mut tx, thread, &first, 0, now).await?;
         touch(&mut tx, thread, now).await?;
         tx.commit().await?;
+        self.nudge();
         Ok(Some(run))
     }
 }

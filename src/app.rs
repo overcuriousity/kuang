@@ -70,6 +70,7 @@ pub fn service(
         base: pool(&settings.roles.base),
         compaction: pool(&settings.roles.compaction),
         translation: pool(&settings.roles.translation),
+        backends: backends.clone(),
         plain_calls: settings.plain_calls.enabled,
         path: ToolPath::new(store.clone(), tools, settings.clone(), redactor.clone(), events.clone()),
         prompts: prompts.clone(),
@@ -81,7 +82,9 @@ pub fn service(
         timezone: settings.timezone.clone(),
     }));
     let runner = Runner::start(engine.clone(), Vec::new());
-    Ok(Service::new(ServiceParts { store, engine, runner, settings, prompts, backends, shell }))
+    // systemd gives it to everything it starts.
+    let supervised = std::env::var_os("INVOCATION_ID").is_some();
+    Ok(Service::new(ServiceParts { store, engine, runner, settings, prompts, backends, shell, supervised }))
 }
 
 pub async fn build(

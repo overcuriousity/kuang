@@ -994,6 +994,8 @@ async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
         ("workers_in", "WHERE f.thread_id = ?1 AND (NOT ?2 OR r.status"),
         ("open_worker_count", "SELECT COUNT(*) AS \"count: u32\" FROM workers"),
         ("cancel_workers", "UPDATE workers SET cancel = 1"),
+        ("drop_workers", "UPDATE workflows SET dropped = 1"),
+        ("rounds_of_calls", "SELECT COUNT(*) AS \"count: u32\" FROM messages"),
         ("add_task", "SELECT COUNT(*) AS \"count: u32\" FROM tasks"),
         ("open_worker_of", "WHERE f.thread_id = ? AND f.task_id = ?"),
     ];

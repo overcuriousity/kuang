@@ -1,22 +1,23 @@
 //! One step of a run at a time, decided from what is saved, so that a restart is just another call.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ContextSettings, Limits, Workers};
+use crate::config::{BackendConfig, ContextSettings, Limits, Workers};
 use crate::engine::answer::{CONTINUE, TEXT_CUT_OFF, asks_to_go_on};
 use crate::engine::prompt::{Prompts, TaskList, WorkerTexts, is_report};
 use crate::engine::scope::Scope;
 use crate::error::Error;
-use crate::llm::{Pool, Request, estimate_input};
+use crate::llm::{NamedBackend, Pool, Request, estimate_input};
 use crate::store::{
     Conversation, Message, Notice, Role, Run, RunKind, RunStatus, Step, StepStatus, Store, Summary, TaskFilter,
     TaskStatus, ToolCall, Worker,
 };
+use crate::tools::Toolbox;
 use crate::tools::defs::{TASK, ToolDef};
 use crate::tools::path::{Envelope, Event, Events, Outcome, ToolPath};
 use crate::tools::redact::Redactor;
@@ -42,6 +43,8 @@ pub struct EngineParts {
     pub compaction: Pool,
     /// Empty means the same as `base`.
     pub translation: Pool,
+    /// Every configured one, for threads that have one of their own.
+    pub backends: Vec<Arc<NamedBackend>>,
     pub plain_calls: bool,
     pub path: ToolPath,
     pub prompts: Prompts,
@@ -70,12 +73,7 @@ struct Listed {
 }
 
 impl Engine {
-    pub fn new(mut parts: EngineParts) -> Self {
-        for role in [&mut parts.compaction, &mut parts.translation] {
-            if role.is_empty() {
-                *role = parts.base.clone();
-            }
-        }
+    pub fn new(parts: EngineParts) -> Self {
         Self { parts, drafts: Mutex::default(), listed: Mutex::default() }
     }
 
@@ -102,7 +100,19 @@ impl Engine {
     }
 
     fn frame<'a>(&self, scope: &'a Scope, tasks: Option<TaskList>, time: OffsetDateTime) -> Frame<'a> {
-        Frame { scope, tools: self.parts.path.shown(scope), tasks, time }
+        Frame { scope, base: self.base(scope), tools: self.parts.path.shown(scope), tasks, time }
+    }
+
+    /// The backends that answer in a run. One that is no longer configured is left out.
+    fn base(&self, scope: &Scope) -> Pool {
+        let EngineParts { base, backends, .. } = &self.parts;
+        let own = scope.backend.as_ref().and_then(|name| backends.iter().find(|named| named.config.name == *name));
+        own.map_or_else(|| base.clone(), |own| base.led_by(own))
+    }
+
+    /// The backends of another role, which are those that answer unless it has some of its own.
+    pub(super) fn role(&self, role: &Pool, scope: &Scope) -> Pool {
+        if role.is_empty() { self.base(scope) } else { role.clone() }
     }
 
     /// As the next run of a chat thread would have it.
@@ -145,8 +155,8 @@ impl Engine {
     }
 
     /// Of a chat thread, whichever run of it is next.
-    pub(super) fn chat_scope(&self, conversation: &Conversation) -> Scope {
-        self.scope_of_chats(self.parts.path.is_owner(&conversation.user))
+    pub(super) async fn chat_scope(&self, thread: i64, conversation: &Conversation) -> Result<Scope, Error> {
+        self.scope_of_chats(thread, self.parts.path.is_owner(&conversation.user)).await
     }
 
     /// False when the step no longer waits for a decision. The caller then has to wake its thread.
@@ -156,7 +166,7 @@ impl Engine {
 
     /// The tokens that a request with the conversation of a chat thread takes, by the estimate that `advance` goes by.
     pub async fn context_used(&self, thread: i64, conversation: &Conversation) -> Result<u32, Error> {
-        let scope = self.chat_scope(conversation);
+        let scope = self.chat_scope(thread, conversation).await?;
         Ok(self.used(&self.chat_frame(&scope, thread).await?, conversation))
     }
 
@@ -169,9 +179,15 @@ impl Engine {
         self.parts.base.primary().context_size
     }
 
-    /// The model that is asked first.
-    pub fn model(&self) -> &str {
-        &self.parts.base.primary().model
+    /// The backend that is asked first in a chat thread.
+    pub async fn primary_in(&self, thread: i64) -> Result<BackendConfig, Error> {
+        // The backend is the same whoever the user is.
+        let scope = self.scope_of_chats(thread, false).await?;
+        Ok(self.base(&scope).primary().clone())
+    }
+
+    pub(crate) fn toolbox(&self) -> &Toolbox {
+        self.parts.path.toolbox()
     }
 
     /// Does the next step of the run and saves it. The caller makes sure that no other call for this run is under
@@ -258,9 +274,9 @@ impl Engine {
         let tasks = self.tasks_of(&run, &scope).await?;
         let frame = self.frame(&scope, tasks, opening.map_or(run.created_at, |message| message.created_at));
         if let Some(part) = self.to_summarise(&run, &frame, &conversation).await? {
-            return self.shorten(&run, &conversation, part, cancel).await;
+            return self.shorten(&run, &scope, &conversation, part, cancel).await;
         }
-        if scope.can_start_workers() {
+        if scope.may_have_started_workers() {
             store.hand_over(run.id).await?;
         }
         self.ask_model(&run, &frame, &conversation, cancel).await
@@ -346,7 +362,7 @@ impl Engine {
     }
 
     pub(super) fn request_without_messages<'a>(&self, frame: &'a Frame<'_>, system: &'a str) -> Request<'a> {
-        let max_tokens = self.parts.base.primary().max_tokens;
+        let max_tokens = frame.base.primary().max_tokens;
         Request { system, messages: &[], tools: &frame.tools, max_tokens }
     }
 
@@ -413,6 +429,7 @@ impl Engine {
 /// What a request holds besides the conversation.
 pub(super) struct Frame<'a> {
     pub(super) scope: &'a Scope,
+    pub(super) base: Pool,
     pub(super) tools: Vec<ToolDef>,
     pub(super) tasks: Option<TaskList>,
     /// What the model is told the time is.

@@ -240,7 +240,7 @@ impl Store {
         .await?)
     }
 
-    /// The oldest first.
+    /// The oldest first, without those of a conversation that has been started over.
     pub async fn known_workers(&self, asker: Asker) -> Result<Vec<Known>, Error> {
         let (chat, parent) = match asker {
             Asker::Chat(thread) => (Some(thread), None),
@@ -251,7 +251,7 @@ impl Store {
             r#"SELECT w.run_id AS "worker!", w.objective, r.status AS "status: RunStatus", r.outside AS "outside: bool",
                       r.created_at AS "created_at: OffsetDateTime", r.ended_at AS "ended_at: OffsetDateTime"
                FROM workers w JOIN runs r ON r.id = w.run_id JOIN workflows f ON f.id = w.workflow_id
-               WHERE (f.thread_id = ?1 AND w.depth = 1) OR w.parent_run = ?2 ORDER BY w.run_id"#,
+               WHERE ((f.thread_id = ?1 AND w.depth = 1) OR w.parent_run = ?2) AND NOT f.dropped ORDER BY w.run_id"#,
             chat,
             parent
         )
@@ -261,24 +261,19 @@ impl Store {
 
     /// Asks for the end of workers of the chat thread and gives those that have not ended yet.
     pub async fn cancel_workers(&self, thread: i64, which: Which) -> Result<Vec<i64>, Error> {
-        let one = match which {
-            Which::All => None,
-            Which::One(run) => Some(run),
-        };
-        let mut workers = sqlx::query_scalar!(
-            r#"UPDATE workers SET cancel = 1
-               WHERE workflow_id IN (SELECT id FROM workflows WHERE thread_id = ?1) AND (?2 IS NULL OR run_id = ?2)
-               AND EXISTS (SELECT 1 FROM runs WHERE id = workers.run_id
-                           AND status IN ('held','queued','running','waiting'))
-               RETURNING run_id AS "run_id!""#,
-            thread,
-            one
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        workers.sort_unstable();
+        let workers = cancel_in(&mut *self.pool.acquire().await?, thread, which, false).await?;
         self.nudge();
         Ok(workers)
+    }
+
+    /// Ends the workers that the conversation of the chat thread has started, without a report and for good, also when
+    /// some of them are done already. Those of tasks go on, because the tasks do too.
+    pub async fn drop_workers(&self, thread: i64) -> Result<(), Error> {
+        let mut tx = self.write().await?;
+        drop_in(&mut tx, thread).await?;
+        tx.commit().await?;
+        self.nudge();
+        Ok(())
     }
 
     /// Lets the workers start that this run has asked for. False when there are no new ones, or when the run has ended:
@@ -399,6 +394,48 @@ impl Store {
         .await?;
         Ok(times.into_iter().min())
     }
+}
+
+/// As [`Store::drop_workers`].
+pub(super) async fn drop_in(db: &mut SqliteConnection, thread: i64) -> Result<(), Error> {
+    sqlx::query!(
+        "UPDATE workflows SET dropped = 1 WHERE thread_id = ? AND NOT dropped AND task_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM workers w JOIN workflows f ON f.id = w.workflow_id
+                         WHERE w.run_id = workflows.parent_run AND f.task_id IS NOT NULL)",
+        thread
+    )
+    .execute(&mut *db)
+    .await?;
+    cancel_in(db, thread, Which::All, true).await?;
+    Ok(())
+}
+
+/// As [`Store::cancel_workers`], or only for workers that are dropped.
+async fn cancel_in(
+    db: &mut SqliteConnection,
+    thread: i64,
+    which: Which,
+    dropped_only: bool,
+) -> Result<Vec<i64>, Error> {
+    let one = match which {
+        Which::All => None,
+        Which::One(run) => Some(run),
+    };
+    let mut workers = sqlx::query_scalar!(
+        r#"UPDATE workers SET cancel = 1
+           WHERE workflow_id IN (SELECT id FROM workflows WHERE thread_id = ?1 AND (NOT ?3 OR dropped))
+           AND (?2 IS NULL OR run_id = ?2)
+           AND EXISTS (SELECT 1 FROM runs WHERE id = workers.run_id
+                       AND status IN ('held','queued','running','waiting'))
+           RETURNING run_id AS "run_id!""#,
+        thread,
+        one,
+        dropped_only
+    )
+    .fetch_all(db)
+    .await?;
+    workers.sort_unstable();
+    Ok(workers)
 }
 
 /// Where a new worker belongs.

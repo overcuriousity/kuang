@@ -222,12 +222,12 @@ pub(super) async fn context(st: &AppState, user: &User, thread: i64) -> Result<H
         source = "<span class=\"kg-context\" id=\"kg-context\">{{ percent }}% of context · {{ model }}</span>\n",
         ext = "html"
     )]
-    struct Context<'a> {
+    struct Context {
         percent: u64,
-        model: &'a str,
+        model: String,
     }
     let percent = st.service.context_percent(user, thread).await?;
-    Ok(Html::render(&Context { percent, model: st.service.model() }))
+    Ok(Html::render(&Context { percent, model: st.service.model(user, thread).await? }))
 }
 
 fn key() -> Html {

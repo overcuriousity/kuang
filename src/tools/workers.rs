@@ -14,7 +14,7 @@ use crate::tools::{Caller, Refusal, ToolOutput, Toolbox, and, text_arg};
 
 pub(super) const DEFAULT_PROFILE: &str = "full_worker";
 /// A report run has one more than the run whose workers it is about.
-const MOST_HOPS: u32 = 5;
+pub(super) const MOST_HOPS: u32 = 5;
 const LAST_ENDED: usize = 5;
 /// In one chat thread.
 const MOST_OPEN: u32 = 20;
@@ -266,7 +266,8 @@ impl Toolbox {
         names.into_iter().flatten().filter_map(Value::as_str).collect()
     }
 
-    async fn cancel(&self, which: Which, thread: i64, known: &[Known]) -> Result<ToolOutput, Refusal> {
+    /// `known` are the workers that the one who asks can name.
+    pub(crate) async fn cancel(&self, which: Which, thread: i64, known: &[Known]) -> Result<ToolOutput, Refusal> {
         let running: Vec<i64> = known.iter().filter(|w| !w.status.has_ended()).map(|w| w.worker).collect();
         if let Which::One(worker) = which
             && let Some(ended) = known.iter().find(|known| known.worker == worker && known.status.has_ended())
@@ -310,7 +311,8 @@ fn recent(known: &[Known]) -> Vec<&Known> {
     recent
 }
 
-fn status(known: &[Known], now: OffsetDateTime) -> ToolOutput {
+/// The open ones and the last that have ended.
+pub(crate) fn status(known: &[Known], now: OffsetDateTime) -> ToolOutput {
     let recent = recent(known);
     if recent.is_empty() {
         return ToolOutput::done(NO_WORKERS);

@@ -90,6 +90,7 @@ CREATE TABLE workflows (
   task_id INTEGER REFERENCES tasks(id),
   status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','ended')),
   report_run INTEGER REFERENCES runs(id),   -- the run that was given the report
+  dropped INTEGER NOT NULL DEFAULT 0,       -- its conversation was started over: no report, and nobody may name its workers
   created_at TEXT NOT NULL, ended_at TEXT);
 CREATE INDEX workflows_open ON workflows(thread_id) WHERE status = 'open';
 CREATE INDEX workflows_thread ON workflows(thread_id);

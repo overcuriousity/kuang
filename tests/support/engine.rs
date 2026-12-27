@@ -58,15 +58,17 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
     let redactor = Redactor::new([KEY.to_owned()]);
     let tools = Toolbox::new(store.clone(), place.sandbox.clone(), settings, redactor.clone());
     let path = ToolPath::new(store.clone(), tools, settings.clone().into(), redactor.clone(), events.clone());
+    let backends: Vec<_> = settings.backends.iter().map(|b| Arc::new(NamedBackend::new(b).unwrap())).collect();
     let pool = |names: &[String]| {
-        let named = |name: &String| settings.backends.iter().find(|b| b.name == *name).unwrap();
-        Pool::new(names.iter().map(|name| Arc::new(NamedBackend::new(named(name)).unwrap())).collect())
+        let named = |name: &String| backends.iter().find(|b| b.config.name == *name).unwrap().clone();
+        Pool::new(names.iter().map(named).collect())
     };
     Engine::new(EngineParts {
         store,
         base: pool(&settings.roles.base),
         compaction: pool(&settings.roles.compaction),
         translation: pool(&settings.roles.translation),
+        backends: backends.clone(),
         plain_calls: settings.plain_calls.enabled,
         path,
         prompts: Prompts::load(place.workspace.parent().unwrap()).unwrap(),
@@ -101,6 +103,7 @@ impl Fixture {
             prompts: Prompts::load(self.place.workspace.parent().unwrap()).unwrap(),
             backends,
             shell: self.place.sandbox.shell_available().map_err(|reason| reason.to_string()),
+            supervised: false,
         })
     }
 

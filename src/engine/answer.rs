@@ -101,8 +101,7 @@ impl Engine {
         conversation: &Conversation,
         draft: &mut Writing<'_>,
     ) -> Result<(Completion, String), PoolError> {
-        let parts = &self.parts;
-        let model = parts.base.primary();
+        let model = frame.base.primary();
         let system = self.system(frame, conversation.summary.as_ref());
         let request = self.request_without_messages(frame, &system);
         let fixed = estimate_input(&request);
@@ -111,7 +110,7 @@ impl Engine {
         loop {
             let messages = fit(conversation.messages.clone(), budget);
             let request = Request { messages: &messages, ..request };
-            match parts.base.call(&request, &mut |progress| draft.take(progress)).await {
+            match frame.base.call(&request, &mut |progress| draft.take(progress)).await {
                 // The estimate was too low, or the server has less room than its settings say.
                 Err(PoolError { error: LlmError::ContextTooLarge, .. }) if !retried => {
                     retried = true;

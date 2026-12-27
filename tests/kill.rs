@@ -1,4 +1,4 @@
-//! The real server, ended by a real SIGKILL while a command runs.
+//! The real server, ended by a real SIGKILL while a command runs, or by `/restart`.
 
 #![allow(clippy::unwrap_used)]
 
@@ -76,7 +76,14 @@ base = ["local"]
 
     /// Without a wrapper around it, so that the signal reaches the server itself.
     async fn start(&self) -> Running {
-        let server = Command::new(env!("CARGO_BIN_EXE_kuang"))
+        self.start_with(None).await
+    }
+
+    /// `invocation` is what systemd gives to every service it starts.
+    async fn start_with(&self, invocation: Option<&str>) -> Running {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_kuang"));
+        server.env_remove("INVOCATION_ID").envs(invocation.map(|id| ("INVOCATION_ID", id)));
+        let server = server
             .env("KUANG__DATA_DIR", self.dir.path().join("data"))
             .arg("--config")
             .arg(self.dir.path().join("etc/config.toml"))
@@ -160,4 +167,81 @@ async fn a_killed_server_continues_its_run() {
     assert_eq!(text(&std::fs::read(workspace.join("begun")).unwrap()), "x\n");
     assert!(!workspace.join("finished").exists());
     assert_eq!(pids(&sleep), Vec::<u32>::new());
+}
+
+#[tokio::test]
+async fn restart_ends_the_server_with_75_once_its_reply_is_out() {
+    let model = ModelServer::start().await;
+    let server = Server::new(&model).await;
+    model.reply(Reply::Slow(Duration::from_secs(60)));
+    let mut running = server.start_with(Some("0123456789abcdef0123456789abcdef")).await;
+    let thread = server.ask("threads", Some(json!({"origin": "terminal"}))).await["id"].clone();
+    let messages = format!("threads/{thread}/messages");
+    // A page that follows the thread, and an answer that is under way.
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let events = http.get(format!("http://{}/api/v1/threads/{thread}/events", server.address));
+    let events = events.bearer_auth(&server.token).send().await.unwrap().error_for_status().unwrap();
+    let sent = server.ask(&messages, Some(json!({"text": "Go."}))).await;
+    while model.requests().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let said = server.ask(&messages, Some(json!({"text": "/restart"}))).await;
+
+    assert_eq!(said, json!({"reply": "Kuang restarts now and is back in a moment."}));
+    let asked = Instant::now();
+    let status = loop {
+        if let Some(status) = running.try_wait().unwrap() {
+            break status;
+        }
+        assert!(asked.elapsed() < Duration::from_secs(15));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(status.code(), Some(75));
+    // The stream has ended by itself.
+    events.bytes().await.unwrap();
+
+    // A stop as after SIGTERM: the next start goes on with the answer.
+    model.reply(Reply::Text("Here I am.".into()));
+    let mut second = server.start_with(Some("0123456789abcdef0123456789abcdef")).await;
+    let start = Instant::now();
+    while server.ask(&format!("runs/{}", sent["run"]), None).await["status"] != "done" {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // A stop by the user is no failure, which systemd would answer with a start.
+    Command::new("kill").arg(second.id().to_string()).status().unwrap();
+    assert_eq!(second.wait().unwrap().code(), Some(0));
+}
+
+#[tokio::test]
+async fn a_stop_by_the_user_wins_over_a_restart() {
+    let model = ModelServer::start().await;
+    let server = Server::new(&model).await;
+    // A step that does not end by itself keeps the server for ten seconds after it was asked to end.
+    model.reply(Reply::Slow(Duration::from_secs(60)));
+    let mut running = server.start_with(Some("0123456789abcdef0123456789abcdef")).await;
+    let thread = server.ask("threads", Some(json!({"origin": "terminal"}))).await["id"].clone();
+    let messages = format!("threads/{thread}/messages");
+    server.ask(&messages, Some(json!({"text": "Go."}))).await;
+    while model.requests().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let said = server.ask(&messages, Some(json!({"text": "/restart"}))).await;
+    assert_eq!(said["reply"], "Kuang restarts now and is back in a moment.");
+
+    Command::new("kill").arg(running.id().to_string()).status().unwrap();
+
+    assert_eq!(running.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+fn the_unit_starts_the_server_again_after_a_restart_and_not_after_a_stop() {
+    let unit = include_str!("../deploy/kuang.service");
+    let value = |name: &str| unit.lines().filter_map(|line| line.split_once('=')).find(|(key, _)| *key == name);
+    // After `systemctl stop`, systemd starts nothing, whatever this says.
+    assert_eq!(value("Restart"), Some(("Restart", "on-failure")));
+    for other in ["SuccessExitStatus", "RestartPreventExitStatus"] {
+        assert_eq!(value(other), None, "75 has to count as a failure");
+    }
 }

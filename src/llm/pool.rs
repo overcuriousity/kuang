@@ -71,6 +71,12 @@ impl Pool {
         self.backends.is_empty()
     }
 
+    /// The same backends after this one.
+    pub fn led_by(&self, first: &Arc<NamedBackend>) -> Self {
+        let others = self.backends.iter().filter(|other| other.config.name != first.config.name);
+        Self { backends: std::iter::once(first).chain(others).cloned().collect() }
+    }
+
     /// Must not be called on an empty pool.
     pub fn primary(&self) -> &BackendConfig {
         &self.backends[0].config

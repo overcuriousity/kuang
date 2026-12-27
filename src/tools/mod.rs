@@ -152,7 +152,7 @@ impl Toolbox {
 }
 
 /// Why a call about workers or tasks did nothing.
-enum Refusal {
+pub(crate) enum Refusal {
     Told(Cow<'static, str>),
     Failed(Error),
 }
@@ -168,6 +168,16 @@ impl Refusal {
                 }
                 ToolOutput::failed(not_possible)
             }
+        }
+    }
+}
+
+/// For a person who has asked for it.
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Told(sentence) => OcError::Unprocessable(sentence.into_owned()).into(),
+            Refusal::Failed(error) => error,
         }
     }
 }

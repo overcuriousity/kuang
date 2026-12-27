@@ -13,11 +13,13 @@ use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::sandbox::LEFT_RUNNING;
 use crate::store::{
-    NewMessage, Role, Run, RunStatus, STOPPED_WHILE_RUNNING, StepEnd, StepKind, StepStatus, Store, ToolCall, Usage,
+    NewMessage, Role, Run, RunKind, RunStatus, STOPPED_WHILE_RUNNING, StepEnd, StepKind, StepStatus, Store, ToolCall,
+    Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
 use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
+use crate::tools::workers::MOST_HOPS;
 use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox, translate};
 
 const DECLINED: &str = "The owner declined this call.";
@@ -89,6 +91,10 @@ impl ToolPath {
         Self { store, tools, settings, redactor, events }
     }
 
+    pub(crate) fn toolbox(&self) -> &Toolbox {
+        &self.tools
+    }
+
     /// Every tool that some run can have used.
     pub fn tools(&self) -> &[ToolDef] {
         self.tools.defs()
@@ -120,6 +126,24 @@ impl ToolPath {
             && scope.profile.as_ref().is_none_or(of_profile)
             && (tool != WORKER_DELEGATION || scope.can_start_workers())
             && self.permission(tool) != Permission::Deny
+    }
+
+    /// Why the run has to leave this call to workers, which only one that could start some can.
+    async fn limited(&self, run: &Run, scope: &Scope, message: i64, tool: &str) -> Result<Option<String>, Error> {
+        let limit = scope.inline_rounds;
+        let counts = limit > 0
+            && ![WORKER_DELEGATION, TASK].contains(&tool)
+            && scope.kind != RunKind::Worker
+            && scope.hops < MOST_HOPS
+            && self.defs(scope).any(|def| def.name == WORKER_DELEGATION);
+        if !counts || self.store.rounds_of_calls(run.id, message).await? < limit {
+            return Ok(None);
+        }
+        let rounds = if limit == 1 { "round" } else { "rounds" };
+        Ok(Some(format!(
+            "This answer has made {limit} {rounds} of calls; give the rest to worker_delegation in one piece and end \
+             your answer."
+        )))
     }
 
     pub(crate) fn has_profile(&self, name: &str) -> bool {
@@ -202,7 +226,12 @@ impl ToolPath {
             self.send(run, Event::ToolEnded { step, ok: true });
             return Ok(Outcome::Done);
         }
+        // What the owner has approved is not taken back.
+        let limited = if approved.is_none() { self.limited(run, scope, message, &call.name).await? } else { None };
         let checked = self.usable(&call.name, scope).and_then(|def| {
+            if let Some(sentence) = limited {
+                return Err(sentence);
+            }
             let args = parsed.as_ref().map_err(Clone::clone)?;
             if scope.plain_calls && translate::describes(&def.name, args) {
                 return Err(translate::NOT_ALONE.into());

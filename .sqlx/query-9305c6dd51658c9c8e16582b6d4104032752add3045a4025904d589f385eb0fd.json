@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE workflows SET dropped = 1 WHERE thread_id = ? AND NOT dropped AND task_id IS NULL\n         AND NOT EXISTS (SELECT 1 FROM workers w JOIN workflows f ON f.id = w.workflow_id\n                         WHERE w.run_id = workflows.parent_run AND f.task_id IS NOT NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "9305c6dd51658c9c8e16582b6d4104032752add3045a4025904d589f385eb0fd"
+}

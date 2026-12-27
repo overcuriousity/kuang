@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT w.run_id AS \"worker!\", w.objective, r.status AS \"status: RunStatus\", r.outside AS \"outside: bool\",\n                      r.created_at AS \"created_at: OffsetDateTime\", r.ended_at AS \"ended_at: OffsetDateTime\"\n               FROM workers w JOIN runs r ON r.id = w.run_id JOIN workflows f ON f.id = w.workflow_id\n               WHERE (f.thread_id = ?1 AND w.depth = 1) OR w.parent_run = ?2 ORDER BY w.run_id",
+  "query": "SELECT w.run_id AS \"worker!\", w.objective, r.status AS \"status: RunStatus\", r.outside AS \"outside: bool\",\n                      r.created_at AS \"created_at: OffsetDateTime\", r.ended_at AS \"ended_at: OffsetDateTime\"\n               FROM workers w JOIN runs r ON r.id = w.run_id JOIN workflows f ON f.id = w.workflow_id\n               WHERE ((f.thread_id = ?1 AND w.depth = 1) OR w.parent_run = ?2) AND NOT f.dropped ORDER BY w.run_id",
   "describe": {
     "columns": [
       {
@@ -82,5 +82,5 @@
       true
     ]
   },
-  "hash": "9921b34b6fbc56f67792341f1c5e30b02b1b00fdecf912511fee7d5ef1b077f9"
+  "hash": "aa3fccdfdd9f8d0617bf749e8a8039550bacca7070504b263732fe7930780ac9"
 }

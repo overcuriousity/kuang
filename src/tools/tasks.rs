@@ -443,14 +443,25 @@ impl Toolbox {
         caller: Caller<'_>,
         now: OffsetDateTime,
     ) -> Result<ToolOutput, Refusal> {
-        let (store, timezone) = (&self.store, &self.timezone);
-        let task = store.task(id).await?.filter(|task| task.thread_id == thread);
+        let task = self.store.task(id).await?.filter(|task| task.thread_id == thread);
         let Some(task) = task.filter(|task| task.status != TaskStatus::Deleted || act == Act::Delete) else {
             return Err(self.unknown(id, thread).await?);
         };
+        self.apply(&task, act, caller.outside, now).await
+    }
+
+    /// Does this to a task that the one who asks may change. `outside`: what is asked for may have come from outside.
+    pub(crate) async fn apply(
+        &self,
+        task: &Task,
+        act: Act,
+        outside: bool,
+        now: OffsetDateTime,
+    ) -> Result<ToolOutput, Refusal> {
+        let (store, timezone, id) = (&self.store, &self.timezone, task.id);
         let mut effect = String::new();
         if matches!(act, Act::Pause | Act::Complete(_) | Act::Delete)
-            && let Some(worker) = store.open_worker_of(thread, id).await?
+            && let Some(worker) = store.open_worker_of(task.thread_id, id).await?
         {
             effect = format!(" Its worker {worker} goes on and may still report.");
         }
@@ -463,20 +474,20 @@ impl Toolbox {
             (_, TaskStatus::Completed | TaskStatus::Deleted) => {
                 return Err(format!("Task {id} has been completed; add a new one instead.").into());
             }
-            (Act::Complete(reason), _) => ("Completed", store.complete_task(id, &reason, caller.outside).await?),
+            (Act::Complete(reason), _) => ("Completed", store.complete_task(id, &reason, outside).await?),
             (Act::Pause, TaskStatus::Paused) => return already("is paused"),
             (Act::Pause, TaskStatus::Active) => ("Paused", store.pause_task(id).await?),
             (Act::Resume, TaskStatus::Active) => return already("is active"),
             (Act::Resume, TaskStatus::Paused) => ("Resumed", store.resume_task(id, now, timezone).await?),
             (Act::Update(edit), _) => {
                 let names_worker = edit.mode.is_some() || edit.profile.is_some();
-                let mut change = edit.change(&task, now, timezone)?;
+                let mut change = edit.change(task, now, timezone)?;
                 if names_worker && change.mode.unwrap_or(task.mode) != TaskMode::Reminder {
                     let profile = change.profile.as_ref().unwrap_or(&task.profile);
                     self.usable_profile(profile.as_deref())?;
                 }
-                change.outside = caller.outside;
-                effect = effects(&change, &task);
+                change.outside = outside;
+                effect = effects(&change, task);
                 ("Changed", store.change_task(id, change, now, timezone).await?)
             }
         };
@@ -556,7 +567,7 @@ pub(crate) fn standing(task: &Task, timezone: &str) -> String {
     text
 }
 
-fn list(mut tasks: Vec<Task>, filter: TaskFilter, timezone: &str) -> ToolOutput {
+pub(crate) fn list(mut tasks: Vec<Task>, filter: TaskFilter, timezone: &str) -> ToolOutput {
     if tasks.is_empty() {
         let status = match filter {
             TaskFilter::All => String::new(),
