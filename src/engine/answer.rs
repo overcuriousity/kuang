@@ -1,0 +1,260 @@
+//! Asks the model for the next answer of a run, shows it while it is written, and saves it.
+
+use std::time::Instant;
+
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use crate::engine::advance::{Advance, CANCELLED, Engine, Frame};
+use crate::engine::context::fit;
+use crate::error::Error;
+use crate::llm::{Completion, Finish, LlmError, PoolError, Progress, Request, estimate_input};
+use crate::store::{
+    Conversation, NewMessage, Role, Run, RunKind, RunStatus, StepEnd, StepKind, StepStatus, ToolCall, Usage,
+};
+use crate::tools::defs::TOOL_NAMES;
+use crate::tools::path::Event;
+use crate::tools::redact::RedactStream;
+use crate::tools::rescue::{Outside, Rescued, rescue_with_source, without_calls};
+
+pub(super) const CONTINUE: &str = "Continue.";
+const CALL_CUT_OFF: &str = "Your previous response was cut off (output token limit reached) while generating tool call \
+arguments. Please retry — if the content is very large, split it into smaller parts using multiple sequential tool \
+calls.";
+/// Also names tool calls, because one that was written as text is not recognised once its end is missing.
+pub(crate) const TEXT_CUT_OFF: &str = "Your previous response was cut off (output token limit reached). Continue where it \
+stopped. If it was a tool call, make the whole call again and split very large content into smaller parts using \
+multiple sequential tool calls.";
+
+/// Whether a hidden message only has the model go on with the answer it has begun.
+pub(crate) fn asks_to_go_on(text: &str) -> bool {
+    [CONTINUE, CALL_CUT_OFF, TEXT_CUT_OFF].contains(&text)
+}
+
+impl Engine {
+    pub(super) async fn ask_model(
+        &self,
+        run: &Run,
+        frame: &Frame<'_>,
+        conversation: &Conversation,
+        cancel: &CancellationToken,
+    ) -> Result<Advance, Error> {
+        let parts = &self.parts;
+        let input = json!({"messages": conversation.messages.len()});
+        let step = parts.store.begin_step(run.id, StepKind::Model, StepStatus::Started, "model", None, &input).await?;
+        let began = Instant::now();
+        let mut draft = Writing { engine: self, run, stream: parts.redactor.stream(), shown: false };
+        let answered = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            answered = self.request(frame, conversation, &mut draft) => Some(answered),
+        };
+
+        let mut end = StepEnd {
+            status: StepStatus::Failed,
+            output: CANCELLED.to_owned(),
+            backend: None,
+            usage: Usage::default(),
+            outside: false,
+            elapsed: began.elapsed(),
+        };
+        let (completion, backend) = match answered {
+            None => {
+                draft.discard();
+                parts.store.end_step(step.id, end, Vec::new()).await?;
+                return self.standing(run.id).await;
+            }
+            Some(Err(error)) => {
+                draft.discard();
+                let sentence = parts.redactor.clean(&error.to_string());
+                end.output.clone_from(&sentence);
+                end.backend = Some(error.backend).filter(|name| !name.is_empty());
+                parts.store.end_step(step.id, end, Vec::new()).await?;
+                return self.end(run, RunStatus::Failed, Some(&sentence)).await;
+            }
+            Some(Ok(answered)) => answered,
+        };
+
+        end.status = StepStatus::Done;
+        end.backend = Some(backend);
+        end.usage = completion.usage;
+        let answer = self.saved_form(completion, frame, conversation);
+        end.output = answer.text;
+        let shown = |m: &NewMessage| m.role == Role::Assistant && !m.content.is_empty();
+        // An answer has one assistant message at most, and it comes first.
+        let reply = answer.messages.first().filter(|m| shown(m)).map(|m| m.content.clone());
+        let saved = parts.store.end_step_with_ids(step.id, end, answer.messages).await;
+        let reply = reply.zip(saved.as_ref().ok().and_then(|ids| ids.as_ref()?.first().copied()));
+        if answer.rescued || reply.is_none() {
+            draft.discard();
+        }
+        saved?;
+        if let Some((markdown, message)) = reply {
+            self.send(run, Event::Reply { message, markdown });
+        }
+        self.standing(run.id).await
+    }
+
+    async fn request(
+        &self,
+        frame: &Frame<'_>,
+        conversation: &Conversation,
+        draft: &mut Writing<'_>,
+    ) -> Result<(Completion, String), PoolError> {
+        let parts = &self.parts;
+        let model = parts.base.primary();
+        let system = self.system(frame, conversation.summary.as_ref());
+        let request = self.request_without_messages(frame, &system);
+        let fixed = estimate_input(&request);
+        let mut budget = model.context_size.saturating_sub(fixed).saturating_sub(model.max_tokens);
+        let mut retried = false;
+        loop {
+            let messages = fit(conversation.messages.clone(), budget);
+            let request = Request { messages: &messages, ..request };
+            match parts.base.call(&request, &mut |progress| draft.take(progress)).await {
+                // The estimate was too low, or the server has less room than its settings say.
+                Err(PoolError { error: LlmError::ContextTooLarge, .. }) if !retried => {
+                    retried = true;
+                    // Half of what was sent, as that may have been far below the budget.
+                    budget = budget.min(estimate_input(&request).saturating_sub(fixed)) / 2;
+                }
+                Err(error) => return Err(error),
+                Ok(answered) => {
+                    // What is held back at a cut can be the first part of a secret.
+                    if answered.0.finish != Finish::Length {
+                        draft.show_rest();
+                    }
+                    return Ok(answered);
+                }
+            }
+        }
+    }
+
+    fn saved_form(&self, completion: Completion, frame: &Frame<'_>, conversation: &Conversation) -> Answer {
+        let redactor = &self.parts.redactor;
+        let cut_off = completion.finish == Finish::Length;
+        let text = if cut_off {
+            // The same text that was shown, so without the first part of a secret at its end.
+            redactor.stream().push(&completion.content)
+        } else {
+            redactor.clean(&completion.content)
+        };
+        let mut content = text.clone();
+        let mut calls = completion.calls;
+        let (found, quotes) =
+            if calls.is_empty() { self.written_calls(&text, frame, conversation) } else { (Vec::new(), false) };
+        let rescued = !found.is_empty();
+        if rescued {
+            content = without_calls(&text, &found, quotes);
+            calls = found.into_iter().map(|found| found.call).collect();
+        }
+        if content.trim().is_empty() {
+            content.clear();
+        }
+        let calls: Vec<ToolCall> = calls
+            .into_iter()
+            .map(|call| ToolCall {
+                id: redactor.clean(&call.id),
+                name: redactor.clean(&call.name),
+                arguments: redactor.clean(&call.arguments),
+            })
+            .collect();
+
+        let messages = match (content.is_empty(), calls.is_empty()) {
+            (true, true) => vec![hidden(CONTINUE)],
+            (true, false) if cut_off => vec![hidden(CALL_CUT_OFF)],
+            (false, false) if cut_off => vec![assistant(content, Vec::new()), hidden(CALL_CUT_OFF)],
+            (false, true) if cut_off => vec![assistant(content, Vec::new()), hidden(TEXT_CUT_OFF)],
+            _ => vec![assistant(content, calls)],
+        };
+        Answer { text, messages, rescued }
+    }
+
+    /// The calls the model wrote into its text, without those it only quotes from outside content, and whether
+    /// there are such quotes.
+    fn written_calls(&self, text: &str, frame: &Frame<'_>, conversation: &Conversation) -> (Vec<Rescued>, bool) {
+        let known: Vec<&str> = frame.tools.iter().map(|tool| tool.name.as_str()).collect();
+        let others: Vec<&str> = match frame.scope.kind {
+            // Its text is its result, so a call that it may not make has to be refused and not passed on.
+            RunKind::Worker => TOOL_NAMES.into_iter().filter(|name| !known.contains(name)).collect(),
+            RunKind::Chat | RunKind::Notice | RunKind::Nightly => Vec::new(),
+        };
+        let mut found = rescue_with_source(text, &known, &others);
+        let all = found.len();
+        if !found.is_empty() {
+            let Conversation { summary, messages, .. } = conversation;
+            let messages = messages.iter().filter(|m| m.outside).map(|m| m.content.as_str());
+            let summary = summary.iter().filter(|s| s.outside).map(|s| s.content.as_str());
+            let tasks = frame.tasks.iter().filter(|tasks| tasks.outside).map(|tasks| tasks.text.as_str());
+            let outside: Vec<&str> = summary.chain(messages).chain(tasks).collect();
+            let outside = Outside::new(&outside.join("\n"));
+            found.retain(|found| !outside.quotes(&found.source));
+        }
+        let quotes = found.len() < all;
+        (found, quotes)
+    }
+}
+
+struct Answer {
+    /// All the model wrote, with the calls that were taken out of it.
+    text: String,
+    messages: Vec<NewMessage>,
+    rescued: bool,
+}
+
+/// The text of an answer as it is shown before it is saved.
+struct Writing<'a> {
+    engine: &'a Engine,
+    run: &'a Run,
+    stream: RedactStream,
+    shown: bool,
+}
+
+impl Writing<'_> {
+    fn take(&mut self, progress: Progress<'_>) {
+        match progress {
+            Progress::Delta(text) => {
+                let text = self.stream.push(text);
+                self.show(text);
+            }
+            Progress::Restarted => {
+                self.stream = self.engine.parts.redactor.stream();
+                self.shown = false;
+                self.engine.send(self.run, Event::DraftDropped);
+            }
+        }
+    }
+
+    fn show_rest(&mut self) {
+        let rest = std::mem::replace(&mut self.stream, self.engine.parts.redactor.stream()).finish();
+        self.show(rest);
+    }
+
+    fn show(&mut self, text: String) {
+        if !text.is_empty() {
+            self.shown = true;
+            self.engine.send(self.run, Event::Delta(text));
+        }
+    }
+
+    fn discard(&mut self) {
+        if std::mem::take(&mut self.shown) {
+            self.engine.send(self.run, Event::DraftDropped);
+        }
+    }
+}
+
+fn assistant(content: String, tool_calls: Vec<ToolCall>) -> NewMessage {
+    NewMessage { role: Role::Assistant, content, tool_calls, call_id: None, hidden: false, outside: false }
+}
+
+fn hidden(text: &str) -> NewMessage {
+    NewMessage {
+        role: Role::User,
+        content: text.to_owned(),
+        tool_calls: Vec::new(),
+        call_id: None,
+        hidden: true,
+        outside: false,
+    }
+}

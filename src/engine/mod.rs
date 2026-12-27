@@ -1,4 +1,5 @@
 mod advance;
+mod answer;
 mod compact;
 pub mod context;
 pub mod prompt;
@@ -7,7 +8,7 @@ mod runner;
 pub mod scope;
 
 pub use advance::{Advance, Engine, EngineParts};
-pub(crate) use advance::{TEXT_CUT_OFF, asks_to_go_on};
+pub(crate) use answer::{TEXT_CUT_OFF, asks_to_go_on};
 pub use compact::Compacted;
 pub(crate) use recover::INTERRUPTED;
 pub use recover::recover;
