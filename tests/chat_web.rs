@@ -670,3 +670,17 @@ async fn a_message_that_is_too_long_is_refused_with_a_sentence() {
     assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(body(res).await, "The request is too large; send at most 1 MiB.");
 }
+
+#[tokio::test]
+async fn a_message_with_an_endless_key_is_refused() {
+    let (a, server, thread) = chat().await;
+    let uri = format!("/threads/{thread}/messages");
+
+    let refused = a.post(&uri, &format!("text=hello&key={}", "k".repeat(65))).await;
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(server.requests().is_empty());
+
+    server.reply(Reply::Text("Hi.".into()));
+    let sent = a.post(&uri, &format!("text=hello&key={}", "k".repeat(64))).await;
+    assert_eq!(sent.status(), StatusCode::OK);
+}

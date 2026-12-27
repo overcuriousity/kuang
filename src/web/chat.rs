@@ -30,6 +30,8 @@ pub(super) type Drafts = HashMap<i64, String>;
 
 /// How many of the last messages are known again when they come a second time.
 const SENT_KEYS: usize = 1000;
+/// The keys that the pages send are shorter, and a long one would only fill the memory.
+const KEY_BYTES: usize = 64;
 const HX_REFRESH: HeaderName = HeaderName::from_static("hx-refresh");
 
 pub fn routes() -> Router<AppState> {
@@ -273,6 +275,11 @@ async fn send(
         }
         Err(refused) => return Ok(refused),
     };
+    if message.key.len() > KEY_BYTES {
+        return Err(OcError::Unprocessable(
+            "The key of this message is too long; reload the page and send it again.".into(),
+        ));
+    }
     let user = &ctx.user;
     let Some(claim) = st.sent.claim(user.id, &message.key, id, &text) else {
         return Ok(if hx {
