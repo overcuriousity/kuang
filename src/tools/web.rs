@@ -25,14 +25,22 @@ const DUCKDUCKGO: &str = "https://api.duckduckgo.com/";
 
 /// The tools that use the network. A failure is a sentence for the model.
 pub(super) struct Web {
-    /// Connects only to addresses that are public or allowed.
-    guarded: Client,
+    owner: Reach,
+    /// Without the networks in `allow_private`, which may hold what only the owner should see.
+    guest: Reach,
     /// For the search server, which the owner chose.
     trusted: Client,
-    allowed: Arc<[IpNet]>,
     searxng: Option<Url>,
     duckduckgo: Option<Url>,
     redactor: Redactor,
+}
+
+/// Connects only to addresses that are public or allowed.
+struct Reach {
+    client: Client,
+    allowed: Arc<[IpNet]>,
+    /// What to do about an address on a private network, as the second half of a sentence.
+    advice: &'static str,
 }
 
 struct Page {
@@ -49,15 +57,19 @@ struct Hit {
 
 impl Web {
     pub(super) fn new(settings: &Settings, redactor: Redactor) -> Result<Self, reqwest::Error> {
-        let allowed: Arc<[IpNet]> = settings.fetch.allow_private.clone().into();
         let client = || {
             // Redirects are followed by hand, because each new address needs its own check.
             Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).user_agent(USER_AGENT)
         };
+        let reach = |allowed: &[IpNet], advice| {
+            let allowed: Arc<[IpNet]> = allowed.into();
+            let names = CheckedNames { allowed: allowed.clone() };
+            Ok::<_, reqwest::Error>(Reach { client: client().dns_resolver(Arc::new(names)).build()?, allowed, advice })
+        };
         Ok(Self {
-            guarded: client().dns_resolver(Arc::new(CheckedNames { allowed: allowed.clone() })).build()?,
+            owner: reach(&settings.fetch.allow_private, FOR_OWNER)?,
+            guest: reach(&[], FOR_GUEST)?,
             trusted: client().build()?,
-            allowed,
             searxng: settings.search.searxng_url.clone(),
             duckduckgo: DUCKDUCKGO.parse().ok().filter(|_| settings.search.duckduckgo),
             redactor,
@@ -68,14 +80,24 @@ impl Web {
         self.searxng.is_some() || self.duckduckgo.is_some()
     }
 
-    pub(super) async fn fetch_url(&self, args: &Map<String, Value>, cancel: &CancellationToken) -> ToolOutput {
+    fn reach(&self, owner: bool) -> &Reach {
+        if owner { &self.owner } else { &self.guest }
+    }
+
+    pub(super) async fn fetch_url(
+        &self,
+        args: &Map<String, Value>,
+        owner: bool,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
         let max_chars = number_arg(args, "max_chars", MAX_CHARS as u64, MAX_CHARS as u64) as usize;
         let work = async {
             let url: Url = text_arg(args, "url")
                 .trim()
                 .parse()
                 .map_err(|_| "This is not a full address; call fetch_url again with one that starts with https://.")?;
-            let page = self.get(url, None, "text/html,application/xhtml+xml,text/plain,*/*;q=0.8").await?;
+            let page =
+                self.get(url, self.reach(owner), None, "text/html,application/xhtml+xml,text/plain,*/*;q=0.8").await?;
             // Converting a large page keeps a processor busy for a moment.
             let text = tokio::task::spawn_blocking(move || page.into_text())
                 .await
@@ -85,35 +107,41 @@ impl Web {
         outcome(within_limits(work, FETCH_TOO_SLOW, cancel).await)
     }
 
-    pub(super) async fn search_web(&self, args: &Map<String, Value>, cancel: &CancellationToken) -> ToolOutput {
+    pub(super) async fn search_web(
+        &self,
+        args: &Map<String, Value>,
+        owner: bool,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
+        let reach = self.reach(owner);
         let query = text_arg(args, "query");
         let max = number_arg(args, "max_results", 5, MAX_RESULTS) as usize;
         let mut found = Err("Search is not set up; continue without it.".to_owned());
         if let Some(server) = &self.searxng {
-            found = within_limits(self.ask_searxng(server, query), SEARCH_TOO_SLOW, cancel).await;
+            found = within_limits(self.ask_searxng(server, query, reach), SEARCH_TOO_SLOW, cancel).await;
         }
         if let (Err(reason), Some(server), false) = (&found, &self.duckduckgo, cancel.is_cancelled()) {
             if self.searxng.is_some() {
                 tracing::warn!(%reason, "the search server failed, so DuckDuckGo is asked");
             }
-            found = within_limits(self.ask_duckduckgo(server, query), SEARCH_TOO_SLOW, cancel).await;
+            found = within_limits(self.ask_duckduckgo(server, query, reach), SEARCH_TOO_SLOW, cancel).await;
         }
         outcome(found.map(|hits| listed(&hits, max, &self.redactor)))
     }
 
-    async fn ask_searxng(&self, server: &Url, query: &str) -> Result<Vec<Hit>, String> {
+    async fn ask_searxng(&self, server: &Url, query: &str, reach: &Reach) -> Result<Vec<Hit>, String> {
         let mut url = server.clone();
         if let Ok(mut path) = url.path_segments_mut() {
             path.pop_if_empty().push("search");
         }
         url.query_pairs_mut().extend_pairs([("q", query), ("format", "json"), ("categories", "general")]);
-        let data = self.json(url, Some(server)).await?;
+        let data = self.json(url, reach, Some(server)).await?;
         let results = data["results"].as_array().ok_or(NOT_JSON)?;
         Ok(results.iter().map(|r| Hit::new(&r["title"], &r["url"], &r["content"])).collect())
     }
 
     /// The instant answer service, which needs no key; it knows topics rather than pages.
-    async fn ask_duckduckgo(&self, server: &Url, query: &str) -> Result<Vec<Hit>, String> {
+    async fn ask_duckduckgo(&self, server: &Url, query: &str, reach: &Reach) -> Result<Vec<Hit>, String> {
         let mut url = server.clone();
         url.query_pairs_mut().extend_pairs([
             ("q", query),
@@ -121,7 +149,7 @@ impl Web {
             ("no_html", "1"),
             ("skip_disambig", "1"),
         ]);
-        let data = self.json(url, None).await?;
+        let data = self.json(url, reach, None).await?;
         if !data.is_object() {
             return Err(NOT_JSON.into());
         }
@@ -133,8 +161,8 @@ impl Web {
         Ok(hits.filter(|hit| !hit.url.is_empty() && !hit.snippet.is_empty()).collect())
     }
 
-    async fn json(&self, url: Url, trusted: Option<&Url>) -> Result<Value, String> {
-        let page = self.get(url, trusted, "application/json").await.map_err(|reason| {
+    async fn json(&self, url: Url, reach: &Reach, trusted: Option<&Url>) -> Result<Value, String> {
+        let page = self.get(url, reach, trusted, "application/json").await.map_err(|reason| {
             let reason = reason.split(';').next().unwrap_or_default();
             format!("Search failed: {reason}; try again later or continue without it.")
         })?;
@@ -142,16 +170,16 @@ impl Web {
     }
 
     /// `trusted` is a server whose address is not checked, as long as the request stays on it.
-    async fn get(&self, mut url: Url, trusted: Option<&Url>, accept: &str) -> Result<Page, String> {
+    async fn get(&self, mut url: Url, reach: &Reach, trusted: Option<&Url>, accept: &str) -> Result<Page, String> {
         for _ in 0..=MAX_REDIRECTS {
             let client = if trusted.is_some_and(|server| server.origin() == url.origin()) {
                 &self.trusted
             } else {
-                self.check(&url)?;
-                &self.guarded
+                reach.check(&url)?;
+                &reach.client
             };
             let host = url.host_str().unwrap_or_default().to_owned();
-            let failed = |error: reqwest::Error| failure(&host, &error);
+            let failed = |error: reqwest::Error| failure(&host, reach.advice, &error);
             let mut response = client.get(url.clone()).header(ACCEPT, accept).send().await.map_err(failed)?;
             let status = response.status();
             if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
@@ -180,7 +208,9 @@ impl Web {
         }
         Err(format!("This address redirects more than {MAX_REDIRECTS} times; try another one."))
     }
+}
 
+impl Reach {
     /// A literal address never reaches the resolver, so it is checked here.
     fn check(&self, url: &Url) -> Result<(), String> {
         if !matches!(url.scheme(), "http" | "https") {
@@ -194,7 +224,7 @@ impl Web {
             Some(Host::Ipv6(ip)) => IpAddr::V6(ip),
             _ => return Ok(()),
         };
-        if may_connect(ip, &self.allowed) { Ok(()) } else { Err(private(&ip.to_string())) }
+        if may_connect(ip, &self.allowed) { Ok(()) } else { Err(private(&ip.to_string(), self.advice)) }
     }
 }
 
@@ -292,18 +322,19 @@ fn embedded(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::new(a, b, c, d))
 }
 
-fn private(host: &str) -> String {
-    format!(
-        "{host} is on a private network, which is not allowed; use a public address, or ask the user to add the \
-         network to app.fetch.allow_private."
-    )
+const FOR_OWNER: &str = "which is not allowed; use a public address, or ask the user to add the network to \
+                         app.fetch.allow_private.";
+const FOR_GUEST: &str = "which is not allowed; use a public address.";
+
+fn private(host: &str, advice: &str) -> String {
+    format!("{host} is on a private network, {advice}")
 }
 
-fn failure(host: &str, error: &reqwest::Error) -> String {
+fn failure(host: &str, advice: &str, error: &reqwest::Error) -> String {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(inner) = cause {
         if inner.is::<PrivateName>() {
-            return private(host);
+            return private(host, advice);
         }
         cause = inner.source();
     }
@@ -404,7 +435,7 @@ mod tests {
         settings.fetch.allow_private = vec!["127.0.0.0/8".parse().unwrap()];
         let web = Web { duckduckgo: Some(duckduckgo), ..Web::new(&settings, Redactor::new([])).unwrap() };
         let args = json!({"query": "tea", "max_results": 3});
-        web.search_web(args.as_object().unwrap(), &CancellationToken::new()).await
+        web.search_web(args.as_object().unwrap(), true, &CancellationToken::new()).await
     }
 
     fn instant_answer() -> Value {

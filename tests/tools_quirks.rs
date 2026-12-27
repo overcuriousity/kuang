@@ -12,7 +12,7 @@ use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 use serde_json::json;
 use support::llm::Waits;
 use support::sandbox::{running, unique_sleep, until_running};
-use support::tools::{allowing, tools, tools_with};
+use support::tools::{OWNER, allowing, tools, tools_with};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
@@ -114,7 +114,7 @@ async fn a_cancelled_write_changes_nothing() {
     let cancel = CancellationToken::new();
     cancel.cancel();
     let args = json!({"path": "a.txt", "content": "x"});
-    let done = t.toolbox.run("write_file", args.as_object().unwrap(), false, &cancel).await;
+    let done = t.toolbox.run("write_file", args.as_object().unwrap(), OWNER, &cancel).await;
     assert_eq!((done.text.as_str(), done.ok), ("This call was cancelled.", false));
     assert!(!t.place.workspace.join("a.txt").exists());
 }
@@ -166,7 +166,7 @@ async fn a_cancelled_command_is_stopped() {
     let (cancel, sleep) = (CancellationToken::new(), unique_sleep());
     let args = json!({"command": sleep});
     let started = Instant::now();
-    let (done, ()) = tokio::join!(t.toolbox.run("execute_shell", args.as_object().unwrap(), false, &cancel), async {
+    let (done, ()) = tokio::join!(t.toolbox.run("execute_shell", args.as_object().unwrap(), OWNER, &cancel), async {
         until_running(&sleep, 1).await;
         cancel.cancel();
     });

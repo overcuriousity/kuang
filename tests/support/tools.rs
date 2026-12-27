@@ -9,12 +9,14 @@ use axum::extract::Request;
 use axum::middleware::{Next, from_fn};
 use kuang::config::Settings;
 use kuang::tools::redact::Redactor;
-use kuang::tools::{ToolOutput, Toolbox};
+use kuang::tools::{Caller, ToolOutput, Toolbox};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::TestStore;
 use super::sandbox::{Place, place};
+
+pub const OWNER: Caller = Caller { owner: true, outside: false };
 
 pub struct Tools {
     pub toolbox: Toolbox,
@@ -46,7 +48,8 @@ impl Tools {
 
     /// `outside`: whether the run has seen outside content before this call.
     pub async fn run_after(&self, outside: bool, name: &str, args: Value) -> ToolOutput {
-        self.toolbox.run(name, args.as_object().unwrap(), outside, &CancellationToken::new()).await
+        let caller = Caller { outside, ..OWNER };
+        self.toolbox.run(name, args.as_object().unwrap(), caller, &CancellationToken::new()).await
     }
 
     pub fn names(&self) -> Vec<&str> {

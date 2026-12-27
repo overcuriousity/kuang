@@ -4,6 +4,8 @@ mod support;
 
 use std::time::Duration;
 
+use axum::Router;
+use axum::response::Redirect;
 use kuang::Error;
 use kuang::commands::{Command, Input, parse};
 use kuang::config::Permission;
@@ -16,6 +18,7 @@ use support::engine::{Fixture, calls, engine, engine_with, reply, run_id};
 use support::llm::nowhere;
 use support::model_server::{ModelServer, Reply};
 use support::path::KEY;
+use support::tools::Site;
 
 async fn say(f: &Fixture, text: &str) -> String {
     reply(f.service().send(&f.user().await, f.thread, text, None).await.unwrap())
@@ -306,4 +309,51 @@ async fn a_command_may_come_with_a_blank_attachment() {
         let sent = f.service().send(&f.user().await, f.thread, "/good", Some(blank)).await.unwrap();
         assert_eq!(reply(sent), "There is no finished answer to rate yet.");
     }
+}
+
+/// The results of these calls in a run of the owner, then in one of a guest.
+async fn for_both(f: &Fixture, wanted: &[(&str, Value)]) -> [Vec<String>; 2] {
+    let (service, guest) = (f.service(), f.user_named("guest").await);
+    let theirs = f.store.store.thread(guest.id, None, Origin::Web).await.unwrap().id;
+    let mut results = [Vec::new(), Vec::new()];
+    for ((user, thread), results) in [(f.user().await, f.thread), (guest, theirs)].into_iter().zip(&mut results) {
+        f.server.reply(calls(wanted));
+        f.server.reply(Reply::Text("Done.".into()));
+        let run = f.ended(run_id(service.send(&user, thread, "go", None).await.unwrap())).await;
+        assert_eq!(run.status, RunStatus::Done);
+        let messages = f.messages(&run).await;
+        results.extend(messages.into_iter().filter(|m| m.role == Role::Tool).map(|m| m.content));
+    }
+    results
+}
+
+#[tokio::test]
+async fn only_the_owner_reads_pages_on_an_allowed_private_network() {
+    let site = Site::start(Router::new().fallback(|| async { "the wiki" })).await;
+    let f = engine().await;
+    let urls = [site.url("/"), format!("http://localhost:{}/", site.address.port())];
+
+    let [owner, guest] = for_both(&f, &urls.map(|url| ("fetch_url", json!({"url": url})))).await;
+
+    assert!(owner.len() == 2 && owner.iter().all(|result| result.contains("the wiki")), "{owner:?}");
+    let refused = "is on a private network, which is not allowed; use a public address.";
+    assert!(guest.len() == 2 && guest.iter().all(|result| result.contains(refused)), "{guest:?}");
+    assert_eq!(site.hits(), 2);
+}
+
+#[tokio::test]
+async fn a_guest_can_use_the_search_server_but_is_not_led_to_a_private_address_by_it() {
+    let found = json!({"results": [{"title": "Tea", "url": "https://t.example/", "content": "A drink."}]}).to_string();
+    let answers = Router::new().fallback(move || async move { found });
+    let direct = Site::start(answers.clone()).await;
+    let elsewhere = Site::start(answers).await;
+    let target = elsewhere.url("/");
+    let leading = Site::start(Router::new().fallback(move || async move { Redirect::temporary(&target) })).await;
+    for (server, guest_finds) in [(&direct, true), (&leading, false)] {
+        let f = engine_with(|s| s.search.searxng_url = Some(server.url("/").parse().unwrap())).await;
+        let [owner, guest] = for_both(&f, &[("search_web", json!({"query": "tea"}))]).await;
+        assert!(owner[0].contains("A drink."), "{owner:?}");
+        assert_eq!(guest[0].contains("A drink."), guest_finds, "{guest:?}");
+    }
+    assert_eq!(elsewhere.hits(), 1);
 }

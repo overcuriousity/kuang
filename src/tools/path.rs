@@ -17,7 +17,7 @@ use crate::store::{
 use crate::tools::args::{check_args, coerce_args, parse_args};
 use crate::tools::defs::ToolDef;
 use crate::tools::redact::Redactor;
-use crate::tools::{CANCELLED, Toolbox};
+use crate::tools::{CANCELLED, Caller, Toolbox};
 
 const DECLINED: &str = "The owner declined this call.";
 const NO_OWNER: &str =
@@ -171,9 +171,9 @@ impl ToolPath {
         self.send(run, Event::ToolStarted { step, line });
 
         // Read now, because an earlier call of the same answer may have brought outside content in.
-        let run_outside = self.store.run(run.id).await?.outside;
+        let caller = Caller { owner, outside: self.store.run(run.id).await?.outside };
         let began = Instant::now();
-        let output = self.tools.run(&def.name, &args, run_outside, cancel).await;
+        let output = self.tools.run(&def.name, &args, caller, cancel).await;
         let elapsed = began.elapsed();
 
         let interrupted = !output.ok && cancel.is_cancelled();

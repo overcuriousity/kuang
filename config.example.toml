@@ -54,6 +54,8 @@ passkeys = true
 # searxng_url = "http://127.0.0.1:8888"  # its settings.yml needs json under search.formats
 # duckduckgo = false             # asked alone, or when searxng_url fails; short answers only
 
+# Private networks that fetch_url may read, in the owner's conversations only. Guests reach public addresses, and the
+# search server above through search_web.
 # [app.fetch]
 # allow_private = ["192.168.1.0/24"]
 

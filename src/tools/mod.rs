@@ -43,6 +43,15 @@ pub struct Toolbox {
     redactor: Redactor,
 }
 
+/// What a tool has to know about the run that calls it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caller {
+    /// The run belongs to the owner and not to a guest.
+    pub owner: bool,
+    /// The run has seen outside content, which then may be in what it writes.
+    pub outside: bool,
+}
+
 impl Toolbox {
     pub fn new(store: Store, sandbox: Sandbox, settings: &Settings, redactor: Redactor) -> Self {
         let web = Web::new(settings, redactor.clone())
@@ -72,12 +81,11 @@ impl Toolbox {
         &self.defs
     }
 
-    /// `run_outside` says whether the run has seen outside content, which then may be in what it writes.
     pub async fn run(
         &self,
         name: &str,
         args: &Map<String, Value>,
-        run_outside: bool,
+        caller: Caller,
         cancel: &CancellationToken,
     ) -> ToolOutput {
         let Some(def) = self.defs.iter().find(|def| def.name == name) else {
@@ -91,9 +99,9 @@ impl Toolbox {
         match (name, &self.web) {
             ("execute_shell", _) => self.execute_shell(&args, cancel).await,
             ("read_file", _) => self.read_file(&args, cancel).await,
-            ("write_file", _) => self.write_file(&args, run_outside, cancel).await,
-            ("search_web", Some(web)) => web.search_web(&args, cancel).await,
-            ("fetch_url", Some(web)) => web.fetch_url(&args, cancel).await,
+            ("write_file", _) => self.write_file(&args, caller.outside, cancel).await,
+            ("search_web", Some(web)) => web.search_web(&args, caller.owner, cancel).await,
+            ("fetch_url", Some(web)) => web.fetch_url(&args, caller.owner, cancel).await,
             _ => ToolOutput::failed(format!("The tool {name} cannot be used; choose another one.")),
         }
     }

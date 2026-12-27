@@ -10,7 +10,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 - Server with sign-in, account page with API tokens, `check-config`, `user add` and `user set-password`.
 - Sandbox for commands and file access. Its settings are under `[app.sandbox]`, and `check-config` checks them.
-- Tools for commands, files, web search and web pages. Search is off until `[app.search]` is set, and private networks are refused unless `[app.fetch]` lists them.
+- Tools for commands, files, web search and web pages. Search is off until `[app.search]` is set, and private networks are refused unless `[app.fetch]` lists them, and always for guests.
 - Messages of one thread are answered in order, and different threads at the same time. A stopped server goes on with them at its next start.
 - Long conversations are summarised before they no longer fit the model. The original messages are kept in the database.
 - Commands in a conversation: `/new`, `/compact`, `/status`, `/good`, `/bad` and `/commands`.
