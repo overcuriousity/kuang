@@ -549,6 +549,23 @@ async fn a_second_ctrl_c_does_not_wait_for_the_run_to_stop() {
     assert!(start.elapsed() < Duration::from_secs(3), "{shown}");
 }
 
+#[tokio::test]
+async fn an_edited_login_file_is_checked_like_a_new_address() {
+    let s = setup().await;
+    let good = std::fs::read_to_string(s.login_file()).unwrap();
+    let url = format!("http://{}", s.host);
+    for bad in [format!("http://mario:hunter2@{}", s.host), "http://kuang.invalid".into(), format!("{url}/path")] {
+        std::fs::write(s.login_file(), good.replace(&url, &bad)).unwrap();
+        for args in [&["status"][..], &["chat", "go"]] {
+            let out = s.run(args, None).await;
+            assert_eq!(code(&out), 1, "{bad}");
+            assert!(stderr(&out).contains("run `kuang login`"), "{}", stderr(&out));
+            assert!(!stderr(&out).contains("hunter2") && !stderr(&out).contains("reached"), "{}", stderr(&out));
+        }
+    }
+    assert!(s.model.requests().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn input_that_does_not_end_is_explained() {
     let s = setup().await;

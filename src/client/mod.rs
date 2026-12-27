@@ -142,7 +142,7 @@ async fn login(url: &str, allow_plain_http: bool) -> Result<(), Error> {
     if token.is_empty() {
         return Err(Error::Usage("No token was given; create one on the account page of the server.".into()));
     }
-    let login = Login { server, token };
+    let login = Login { server, token, allow_plain_http };
     let me: Me = Server::new(&login)?.me().await?;
     login.save()?;
     Screen::new().print(&format!("Signed in to {origin} as {}.\n", terminal::one_line(&me.username)))

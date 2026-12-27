@@ -15,6 +15,8 @@ use super::Error;
 pub(super) struct Login {
     pub(super) server: Url,
     pub(super) token: String,
+    #[serde(default)]
+    pub(super) allow_plain_http: bool,
 }
 
 impl Login {
@@ -27,9 +29,15 @@ impl Login {
             _ => trouble("read", &file, &error),
         })?;
         // The parser's own message would quote the line, which can be the one with the token.
-        toml::from_str(&text).map_err(|_| {
-            Error::Failed(format!("{} is damaged; run `kuang login` again to replace it.", file.display()))
-        })
+        Self::parse(&text)
+            .ok_or_else(|| Error::Failed(format!("{} cannot be used; run `kuang login` again.", file.display())))
+    }
+
+    /// Nothing also when the address is one that `kuang login` would refuse, because the file can have been edited.
+    fn parse(text: &str) -> Option<Self> {
+        let login: Self = toml::from_str(text).ok()?;
+        address(login.server.as_str(), login.allow_plain_http).ok()?;
+        Some(login)
     }
 
     pub(super) fn save(&self) -> Result<(), Error> {
@@ -102,8 +110,22 @@ fn trouble(what: &str, file: &Path, error: &std::io::Error) -> Error {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_login_remembers_whether_plain_http_was_allowed() {
+        for (server, allow_plain_http, usable) in [
+            ("http://192.168.1.2", true, true),
+            ("http://192.168.1.2", false, false),
+            ("https://a:b@k.example.org", true, false),
+        ] {
+            let login = Login { server: server.parse().unwrap(), token: "t".into(), allow_plain_http };
+            assert_eq!(Login::parse(&toml::to_string(&login).unwrap()).is_some(), usable, "{server}");
+        }
+        assert!(Login::parse("server = \"http://192.168.1.2\"\ntoken = \"t\"").is_none());
+    }
 
     #[test]
     fn a_token_goes_only_to_the_start_of_an_https_or_local_address() {
