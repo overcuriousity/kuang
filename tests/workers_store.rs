@@ -143,6 +143,19 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn the_threads_of_all_open_workers_that_have_started_are_busy() {
+    let f = fixture().await;
+    let mut threads = Vec::new();
+    for status in ["held", "queued", "running", "waiting", "done"] {
+        let worker = f.spawn(status, &[]).await;
+        let query = "UPDATE runs SET status = ? WHERE id = ?";
+        sqlx::query(query).bind(status).bind(worker).execute(&f.t.pool).await.unwrap();
+        threads.push(f.thread_of(worker).await);
+    }
+    assert_eq!(f.t.store.busy_worker_threads().await.unwrap(), threads[1..4]);
+}
+
+#[tokio::test]
 async fn a_worker_starts_only_after_the_answer_that_asked_for_it_is_through() {
     let f = fixture().await;
     let worker = f.spawn("Find it", &[]).await;

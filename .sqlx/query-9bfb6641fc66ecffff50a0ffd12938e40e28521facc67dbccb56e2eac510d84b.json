@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT thread_id FROM runs WHERE kind = 'worker' AND status IN ('queued','running') ORDER BY id",
+  "query": "SELECT thread_id FROM runs WHERE kind = 'worker' AND status IN ('queued','running','waiting')\n             ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "701c2de66c3db42270cd6fa71029783831966b1fba802a6136921d0975f9d631"
+  "hash": "9bfb6641fc66ecffff50a0ffd12938e40e28521facc67dbccb56e2eac510d84b"
 }

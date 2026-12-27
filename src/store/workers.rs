@@ -266,10 +266,11 @@ impl Store {
         Ok(workers)
     }
 
-    /// The threads of workers that are queued or running.
+    /// The threads of workers that have started and not ended.
     pub async fn busy_worker_threads(&self) -> Result<Vec<i64>, Error> {
         Ok(sqlx::query_scalar!(
-            "SELECT thread_id FROM runs WHERE kind = 'worker' AND status IN ('queued','running') ORDER BY id"
+            "SELECT thread_id FROM runs WHERE kind = 'worker' AND status IN ('queued','running','waiting')
+             ORDER BY id"
         )
         .fetch_all(&self.pool)
         .await?)
