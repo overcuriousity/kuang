@@ -32,6 +32,8 @@ pub enum Command {
     /// Remove the address and the token from this computer.
     Logout,
     /// Talk to Kuang. With a message, print the answer and exit.
+    ///
+    /// Text piped in without MESSAGE counts as your own words, so pipe text from elsewhere together with a MESSAGE.
     Chat {
         /// Open or create the thread of this name instead of the last one used in a terminal.
         #[arg(long, value_name = "NAME")]

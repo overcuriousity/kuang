@@ -23,6 +23,8 @@ kuang login https://kuang.example.org
 kuang chat
 ```
 
+Text piped into `kuang chat` without a message counts as your own words, so pipe text from elsewhere together with one: `kuang chat "summarise this" <page.txt`.
+
 ## What commands can do
 
 Commands run without a terminal in `/var/lib/kuang/workspace`. They can write there and in the service's own `/tmp`, read the system's programs, and use the network. They cannot read the configuration, the keys or the database. `[app.sandbox]` adds folders or turns the network off, and `[app.tools]` makes a tool ask first or turns it off.

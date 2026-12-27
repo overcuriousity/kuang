@@ -747,3 +747,12 @@ async fn an_answer_survives_a_killed_server() {
     assert_eq!((code(&out), stdout(&out)), (0, "ok, this is the whole answer.\n"), "{}", stderr(&out));
     assert_eq!(stderr(&out), "· The connection broke; trying again.\n");
 }
+
+#[test]
+fn the_help_says_whose_words_piped_text_is_taken_for() {
+    let out = Command::new(env!("CARGO_BIN_EXE_kuang")).args(["chat", "--help"]).output().unwrap();
+    let help = String::from_utf8(out.stdout).unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+    let sentence = "Text piped in without MESSAGE counts as your own words, so pipe text from elsewhere together with a \
+        MESSAGE.";
+    assert!(help.contains(sentence), "{help}");
+}
