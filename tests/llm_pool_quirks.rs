@@ -8,6 +8,7 @@ use std::time::Duration;
 use kuang::config::Provider;
 use kuang::llm::{LlmError, NamedBackend, Pool, PoolError, Request};
 use kuang::store::Role;
+use serde_json::json;
 use support::llm::{Waits, backend, config, message, nowhere, until};
 use support::model_server::{ModelServer, Reply};
 
@@ -112,4 +113,31 @@ async fn a_backend_is_not_asked_for_more_tokens_than_it_is_set_to_give() {
     small.max_tokens = 7;
     call(&Pool::new(vec![Arc::new(NamedBackend::new(&small).unwrap())])).await.unwrap();
     assert_eq!(server.requests()[0]["max_tokens"], 7);
+}
+
+#[tokio::test]
+async fn a_refusal_is_logged_without_what_the_server_repeats_of_the_conversation() {
+    let log = Waits::record();
+    let server = ModelServer::start().await;
+    let pool = Pool::new(vec![backend("a", Provider::Openai, server.url())]);
+    let messages = [message(Role::User, "Hello")];
+    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100 };
+    let long = "x".repeat(5000);
+    for (status, body) in [
+        (400, json!({"error": {"message": "bad\nfield", "type": "invalid_request"}, "input": "my diary"}).to_string()),
+        (404, json!({"object": "error", "message": "no such model", "messages": ["my diary"]}).to_string()),
+        (403, json!({"detail": [{"msg": "wrong", "input": "my diary"}]}).to_string()),
+        (405, "my diary".to_owned()),
+        (422, json!({"error": {"message": long, "type": long}}).to_string()),
+    ] {
+        server.reply(Reply::Status(status, body));
+        pool.call(&request, &mut |_| {}).await.unwrap_err();
+        assert!(log.text().contains(&format!("status={status}")), "{}", log.text());
+    }
+    let text = log.text();
+    for part in ["bad field", "invalid_request", "no such model"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains("diary"), "{text}");
+    assert!(text.contains(&"x".repeat(200)) && !text.contains(&"x".repeat(201)), "{text}");
 }

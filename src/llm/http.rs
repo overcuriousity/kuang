@@ -28,7 +28,6 @@ const CONTEXT_TOO_LARGE_PHRASES: [&str; 11] = [
 
 const PROBE: Duration = Duration::from_secs(2);
 const ERROR_BODY_BYTES: usize = 64 * 1024;
-const ERROR_LOG_CHARS: usize = 2000;
 const ERROR_MESSAGE_CHARS: usize = 200;
 
 #[derive(Clone, Copy)]
@@ -142,6 +141,7 @@ impl Http {
 
     /// Server text that goes into a sentence: one line, without the key, not too long.
     fn quoted(&self, text: &str) -> String {
+        // Before the cut, so that no part of a key survives it.
         let text = self.without_key(text);
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         shortened(&text, ERROR_MESSAGE_CHARS)
@@ -163,9 +163,9 @@ impl Http {
             }
         }
         let body = String::from_utf8_lossy(&body);
-        // Redact before shortening, so that no part of a key survives the cut.
-        let shown = shortened(&self.without_key(&body), ERROR_LOG_CHARS);
-        tracing::warn!(status = status.as_u16(), body = %shown, "the model server refused a request");
+        // Not the whole body, because some servers repeat the request in it.
+        let (kind, reason) = self.named_error(&body);
+        tracing::warn!(status = status.as_u16(), kind, reason, "the model server refused a request");
         match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => LlmError::Unauthorized,
             StatusCode::TOO_MANY_REQUESTS => LlmError::RateLimited { retry_after },
@@ -173,6 +173,14 @@ impl Http {
             StatusCode::BAD_REQUEST if says_context_too_large(&body) => LlmError::ContextTooLarge,
             _ => LlmError::Status(status.as_u16()),
         }
+    }
+
+    /// The type and the message of an error, as far as the body has them where servers usually put them.
+    fn named_error(&self, body: &str) -> (Option<String>, Option<String>) {
+        let body: Value = serde_json::from_str(body).unwrap_or_default();
+        let error = body.get("error").unwrap_or(&body);
+        let text = |value: &Value| value.as_str().map(|text| self.quoted(text));
+        (text(&error["type"]), text(&error["message"]).or_else(|| text(error)))
     }
 
     fn without_key(&self, text: &str) -> String {
