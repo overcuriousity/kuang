@@ -12,7 +12,7 @@ use crate::tools::defs::{ToolDef, WORKER_DELEGATION};
 use crate::tools::path::{marked, one_line, without_marks};
 use crate::tools::{Caller, Refusal, ToolOutput, Toolbox, and, text_arg};
 
-pub(super) const DEFAULT_PROFILE: &str = "full_worker";
+pub(crate) const DEFAULT_PROFILE: &str = "full_worker";
 /// A report run has one more than the run whose workers it is about.
 pub(super) const MOST_HOPS: u32 = 5;
 const LAST_ENDED: usize = 5;

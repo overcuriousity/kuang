@@ -590,7 +590,7 @@ async fn a_line_marks_where_a_new_conversation_starts() {
 
     assert!(html.contains("<p>One.</p>"));
     assert_eq!(html.matches("kg-divider").count(), 1);
-    let turn = between(&html, &format!("id=\"run-{run}\">"), "</section>");
+    let turn = between(&html, &format!("id=\"run-{run}\""), "</section>");
     assert!(turn.contains("New conversation") && turn.contains("<p>Welcome.</p>"), "{turn}");
     // What the model was asked is not from the user.
     assert!(!turn.contains(">You<"), "{turn}");

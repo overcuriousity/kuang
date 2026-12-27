@@ -146,6 +146,17 @@ impl Service {
         self.parts.store.owned_thread(user.id, id).await
     }
 
+    /// Those with something that the user has not seen.
+    pub async fn unread_threads(&self, user: &User) -> Result<Vec<i64>, Error> {
+        self.parts.store.unread_threads(user.id).await
+    }
+
+    /// The user has seen the thread up to this message.
+    pub async fn see(&self, user: &User, thread: i64, message: i64) -> Result<(), Error> {
+        self.parts.store.owned_thread(user.id, thread).await?;
+        self.parts.store.see(thread, message).await
+    }
+
     /// At most [`MESSAGE_PAGE`] of the messages after the message `after`, the oldest first.
     pub async fn messages(&self, user: &User, thread: i64, after: i64) -> Result<Vec<Message>, Error> {
         self.parts.store.owned_thread(user.id, thread).await?;
@@ -254,7 +265,6 @@ impl Service {
         name: &str,
         value: Option<&'a str>,
     ) -> Result<(SettingName, Option<&'a str>), Error> {
-        let ServiceParts { settings, prompts, .. } = &*self.parts;
         let value = value.filter(|value| !value.eq_ignore_ascii_case("default"));
         let Some(setting) = SettingName::ALL.into_iter().find(|known| known.as_str() == name.to_lowercase()) else {
             let names: Vec<&str> = self.setting_names(user).into_iter().map(SettingName::as_str).collect();
@@ -263,12 +273,7 @@ impl Service {
         if !setting.for_guests() {
             self.check_owner(user)?;
         }
-        let names: Vec<&str> = match setting {
-            SettingName::Backend => settings.backends.iter().map(|backend| backend.name.as_str()).collect(),
-            SettingName::Language => prompts.languages(),
-            SettingName::Lite | SettingName::PlainCalls => vec!["on", "off"],
-            SettingName::InlineRounds => Vec::new(),
-        };
+        let names = self.setting_values(setting);
         let known = |value: &str| match setting {
             SettingName::Backend => names.contains(&value),
             SettingName::Language => names.contains(&value.to_lowercase().as_str()),
@@ -287,6 +292,22 @@ impl Service {
             "" => format!("Give a value for {name}; use {possible}."),
             value => format!("{name} cannot be {value}; use {possible}."),
         }))
+    }
+
+    /// All that a setting can be, besides the default. Nothing where any number will do.
+    pub fn setting_values(&self, setting: SettingName) -> Vec<&str> {
+        let ServiceParts { settings, prompts, .. } = &*self.parts;
+        match setting {
+            SettingName::Backend => settings.backends.iter().map(|backend| backend.name.as_str()).collect(),
+            SettingName::Language => prompts.languages(),
+            SettingName::Lite | SettingName::PlainCalls => vec!["on", "off"],
+            SettingName::InlineRounds => Vec::new(),
+        }
+    }
+
+    /// What a setting is where the thread has none of its own.
+    pub fn default_setting(&self, setting: SettingName) -> String {
+        ThreadSettings::default().setting(setting, &self.parts.settings).value
     }
 
     fn setting_names(&self, user: &User) -> Vec<SettingName> {
@@ -329,6 +350,12 @@ impl Service {
         &self.parts.settings.timezone
     }
 
+    /// The open workers that tasks of the user have started, each after its task.
+    pub async fn open_workers_of_tasks(&self, user: &User) -> Result<Vec<(i64, i64)>, Error> {
+        self.check_owner(user)?;
+        self.parts.store.open_workers_of_tasks(user.id).await
+    }
+
     /// Says what was done, which may be nothing when the task was in that state already.
     pub async fn task_action(&self, user: &User, task: i64, action: TaskAction) -> Result<String, Error> {
         let task = self.task(user, task).await?;
@@ -362,6 +389,30 @@ impl Service {
         self.check_owner(user)?;
         self.parts.store.owned_thread(user.id, thread).await?;
         self.with_approvals(self.parts.store.recent_workers(thread, LAST_ENDED).await?).await
+    }
+
+    /// As [`Service::recent_workers`], without those that have ended.
+    pub async fn open_workers(&self, user: &User, thread: i64) -> Result<Vec<WorkerDetail>, Error> {
+        self.check_owner(user)?;
+        self.parts.store.owned_thread(user.id, thread).await?;
+        self.with_approvals(self.parts.store.recent_workers(thread, 0).await?).await
+    }
+
+    /// Nothing when the run is not one of a worker.
+    pub async fn worker(&self, user: &User, run: i64) -> Result<Option<Worker>, Error> {
+        self.parts.store.owned_run(user.id, run).await?;
+        self.parts.store.worker(run).await
+    }
+
+    /// What a worker that has ended has answered, or written last.
+    pub async fn worker_text(&self, user: &User, run: i64) -> Result<Option<String>, Error> {
+        self.parts.store.owned_run(user.id, run).await?;
+        self.parts.store.worker_text(run).await
+    }
+
+    /// The run of a step.
+    pub async fn run_of_step(&self, user: &User, step: i64) -> Result<Run, Error> {
+        self.parts.store.run_of_step(user.id, step).await
     }
 
     pub async fn workflow(&self, user: &User, id: i64) -> Result<(Workflow, Vec<WorkerDetail>), Error> {

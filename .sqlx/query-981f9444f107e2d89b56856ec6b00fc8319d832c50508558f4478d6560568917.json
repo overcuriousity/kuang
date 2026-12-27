@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE threads SET seen_message = new.id\n             FROM (SELECT MAX(id) AS id FROM messages\n                   WHERE thread_id = ?1 AND id <= ?2 AND role = 'assistant' AND NOT hidden) new\n             WHERE threads.id = ?1 AND seen_message < new.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "981f9444f107e2d89b56856ec6b00fc8319d832c50508558f4478d6560568917"
+}

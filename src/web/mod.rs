@@ -4,7 +4,9 @@ pub mod errors;
 mod live;
 pub mod markdown;
 mod runs;
+mod tasks;
 mod turn;
+mod workflows;
 
 use std::convert::Infallible;
 
@@ -25,10 +27,25 @@ use serde::de::DeserializeOwned;
 pub use chat::SentKeys;
 
 use crate::api::sentence;
+use crate::error::Error;
 use crate::state::{AppState, BRANDING};
 
 pub fn routes() -> Router<AppState> {
-    Router::new().merge(chat::routes()).merge(live::routes()).merge(runs::routes()).merge(account::routes())
+    Router::new()
+        .merge(chat::routes())
+        .merge(live::routes())
+        .merge(runs::routes())
+        .merge(tasks::routes())
+        .merge(workflows::routes())
+        .merge(account::routes())
+}
+
+/// For pages that only the owner has: to anyone else they do not exist.
+fn owners_only(error: Error) -> OcError {
+    match error.into() {
+        OcError::Forbidden => OcError::NotFound,
+        other => other,
+    }
 }
 
 /// Everything a signed-in page needs to render its shell.

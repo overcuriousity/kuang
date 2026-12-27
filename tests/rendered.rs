@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::http::header;
 use kuang::config::Permission;
-use kuang::store::Origin;
+use kuang::store::{NewMessage, NewWorker, Origin, Parent, Role, Spawned, StepKind, StepStatus, Store};
 use oc_kit::assets::AssetSet;
 use oc_kit::config::OcConfig;
 use oc_kit::identity::users;
@@ -21,6 +21,11 @@ use support::{app_with, body};
 
 const REPLY: &str = "# Plan\n\nSome *text* with `code` and <b class=\"x\">markup</b>.\n\n| a | b |\n|--:|---|\n| 1 | 2 |\n\n\
 ```sh\nls\n```\n\n- one\n- [two](javascript:x)\n\n> quoted\n\n1. first\n\n***\n![cat](mailto:cat@example.org)";
+
+fn text(content: &str) -> NewMessage {
+    let (tool_calls, content) = (Vec::new(), content.into());
+    NewMessage { role: Role::User, content, tool_calls, call_id: None, hidden: false, outside: false }
+}
 
 #[tokio::test]
 async fn every_rendered_page_passes_the_html_rules() {
@@ -52,7 +57,44 @@ async fn every_rendered_page_passes_the_html_rules() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    let store = Store::new(a.st.pool.clone());
+    let parent = store.enqueue(empty, text("go")).await.unwrap().id;
+    let mut workers = Vec::new();
+    for objective in ["dig <i>", "plant"] {
+        let worker = NewWorker {
+            parent: Parent::Call { run: parent, message: 1, call: objective.into() },
+            objective: objective.into(),
+            context: None,
+            profile: "full_worker".into(),
+            seconds: 300,
+            needs: workers.clone(),
+            not_before: None,
+            run_if_failed: false,
+            outside: false,
+        };
+        let Spawned::New(worker) = store.spawn(worker).await.unwrap() else { panic!("spawned before") };
+        workers.push(worker);
+    }
+    sqlx::query("UPDATE runs SET status = 'waiting' WHERE id = ?").bind(workers[0]).execute(&a.st.pool).await.unwrap();
+    let call = json!({"path": "<i>", "content": "\u{202e}"});
+    let (kind, status) = (StepKind::Tool, StepStatus::Waiting);
+    store.begin_step(workers[0], kind, status, "write_file", Some("c"), &call).await.unwrap();
+    let workflow = store.worker(workers[0]).await.unwrap().unwrap().workflow;
+    let args = json!({"content": "Rest <i>", "schedule_type": "daily", "at": "09:00",
+                      "execution_mode": "autonomous_notify", "ai_prompt": "Rest"});
+    let task = service.add_task(&user, garden, args.as_object().unwrap().clone()).await.unwrap().id;
+    sqlx::query("UPDATE tasks SET last_result = ? WHERE id = ?")
+        .bind(REPLY)
+        .bind(task)
+        .execute(&a.st.pool)
+        .await
+        .unwrap();
+
     let mut pages = vec![
+        ("/tasks".to_owned(), "<h3>Plan</h3>"),
+        (format!("/workflows/{workflow}"), "Waits for other workers"),
+        (format!("/runs/{}", workers[0]), "dig &#60;i&#62;"),
+        (format!("/threads/{empty}"), "id=\"kg-worker-rows\""),
         ("/".to_owned(), "kg-chat"),
         (format!("/threads/{garden}"), "id=\"allow-"),
         (format!("/threads/{garden}?before={}", runs[2]), "<h3>Plan</h3>"),
@@ -62,7 +104,7 @@ async fn every_rendered_page_passes_the_html_rules() {
         ("/runs/999".into(), "Page not found."),
     ];
     // Without it, the stream opens and none of its events reaches the page.
-    pages.push((format!("/threads/{empty}"), "sse-swap=\"thread,turn,delta,say\""));
+    pages.push((format!("/threads/{empty}"), "sse-swap=\"thread,turn,delta,workers,say\""));
     pages.extend(runs.iter().map(|run| (format!("/runs/{run}"), "kg-step__name")));
     let mut findings = Vec::new();
     let mut check = |uri: &str, html: &str| {
@@ -80,6 +122,17 @@ async fn every_rendered_page_passes_the_html_rules() {
     }
     let live = format!("/threads/{garden}/live");
     check(&live, &Stream::read(a.get(&live).await).next().await.unwrap().1);
+    let live = format!("/threads/{empty}/live");
+    check(&live, &Stream::read(a.get(&live).await).next().await.unwrap().1);
+    let refused =
+        [("/tasks".to_owned(), format!("thread={garden}")), (format!("/threads/{garden}/settings"), "lite=x".into())];
+    for (uri, form) in refused {
+        let press = a.req("POST", &uri).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        let res = a.send(press.body(form.into()).unwrap()).await;
+        assert_eq!(res.status(), 422, "{uri}");
+        check(&uri, &body(res).await);
+        check(&uri, &body(a.post(&uri, "lite=x").await).await);
+    }
     let command = format!("/threads/{garden}/messages");
     check(&command, &body(a.post(&command, "text=/commands").await).await);
     a.cookie.clear();

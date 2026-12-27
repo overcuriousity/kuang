@@ -194,6 +194,18 @@ impl Store {
     }
 }
 
+impl Store {
+    /// As [`WorkerState::text`].
+    pub async fn worker_text(&self, run: i64) -> Result<Option<String>, Error> {
+        let mut tx = self.pool.begin().await?;
+        let mut worker = state(&mut tx, run).await?;
+        if worker.status.has_ended() {
+            read_text(&mut tx, &mut worker).await?;
+        }
+        Ok(worker.text)
+    }
+}
+
 /// Without its text.
 async fn state(db: &mut SqliteConnection, worker: i64) -> Result<WorkerState, Error> {
     let run = runs::find(db, worker).await?.ok_or(Error::Impossible)?;

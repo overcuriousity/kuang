@@ -1,0 +1,102 @@
+<div class="kg-page oc-stack">
+  <div class="oc-page-head"><h1 class="oc-text-page">Tasks</h1></div>
+  {%- if groups.is_empty() %}
+  <p class="oc-secondary">No tasks yet. Add one below, or ask Kuang for one in the chat.</p>
+  {%- endif %}
+  <details class="kg-add" id="add-task"{% if form.is_open %} open{% endif %}>
+    <summary>Add a task</summary>
+    {%- if let Some(threads) = form.threads %}
+    <form class="oc-form" method="post" action="/tasks">
+      <input type="hidden" name="key" value="{{ form.key }}">
+      {%- if let Some(text) = form.refused %}
+      <p class="oc-notice oc-notice--danger" role="alert">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
+      {%- endif %}
+      <div class="oc-field"><label for="task-content">Task</label><textarea class="oc-input" id="task-content" name="content" rows="2" required>{{ form.draft.content }}</textarea></div>
+      {{ threads }}
+      <fieldset class="kg-choice">
+        <legend>When</legend>
+        <label><input type="radio" name="schedule_type" value=""{% if form.draft.is("") %} checked{% endif %}>No time, a goal</label>
+        <label><input type="radio" name="schedule_type" value="once"{% if form.draft.is("once") %} checked{% endif %}>Once</label>
+        <label><input type="radio" name="schedule_type" value="daily"{% if form.draft.is("daily") %} checked{% endif %}>Every day</label>
+        <label><input type="radio" name="schedule_type" value="weekly"{% if form.draft.is("weekly") %} checked{% endif %}>Every week</label>
+        <label><input type="radio" name="schedule_type" value="monthly"{% if form.draft.is("monthly") %} checked{% endif %}>Every month</label>
+        <label><input type="radio" name="schedule_type" value="interval"{% if form.draft.is("interval") %} checked{% endif %}>At an interval</label>
+      </fieldset>
+      <div class="kg-for kg-for--weekly">{{ form.days }}</div>
+      <div class="kg-for kg-for--monthly oc-field"><label for="task-day">Day of the month</label><input class="oc-input" id="task-day" name="day_of_month" value="{{ form.draft.day_of_month }}" inputmode="numeric" autocomplete="off" aria-describedby="task-day-hint"><span class="oc-micro oc-secondary" id="task-day-hint">1 to 31. A shorter month has it on its last day.</span></div>
+      <div class="kg-for kg-for--at oc-field"><label for="task-at">Time</label><input class="oc-input" id="task-at" name="at" value="{{ form.draft.at }}" autocomplete="off" aria-describedby="task-at-hint"><span class="oc-micro oc-secondary" id="task-at-hint"><span class="kg-for kg-for--once">Such as tomorrow 09:00, in 10 minutes or 2027-03-28T09:00.</span><span class="kg-for kg-for--clock">Such as 09:00.</span> The time zone is {{ timezone }}.</span></div>
+      <div class="kg-for kg-for--interval kg-fields">
+        <div class="oc-field"><label for="task-every">Every</label><input class="oc-input" id="task-every" name="every" value="{{ form.draft.every }}" inputmode="numeric" autocomplete="off"></div>
+        {{ form.units }}
+        <div class="oc-field"><label for="task-from">Not before (optional)</label><input class="oc-input" id="task-from" name="window_start" value="{{ form.draft.window_start }}" autocomplete="off" aria-describedby="task-window-hint"></div>
+        <div class="oc-field"><label for="task-to">Not after (optional)</label><input class="oc-input" id="task-to" name="window_end" value="{{ form.draft.window_end }}" autocomplete="off" aria-describedby="task-window-hint"></div>
+        <p class="oc-micro oc-secondary" id="task-window-hint">Times of day such as 08:00 and 20:00. The time zone is {{ timezone }}.</p>
+      </div>
+      <fieldset class="kg-choice">
+        <legend>What happens then</legend>
+        <label><input type="radio" name="execution_mode" value="reminder"{% if form.draft.does("reminder") %} checked{% endif %}>Kuang reminds you</label>
+        <label><input type="radio" name="execution_mode" value="autonomous_notify"{% if form.draft.does("autonomous_notify") %} checked{% endif %}>A worker does it and reports</label>
+        <label><input type="radio" name="execution_mode" value="autonomous_silent"{% if form.draft.does("autonomous_silent") %} checked{% endif %}>A worker does it and reports only failures</label>
+      </fieldset>
+      <div class="kg-for kg-for--worker oc-field"><label for="task-prompt">What the worker is to do</label><textarea class="oc-input" id="task-prompt" name="ai_prompt" rows="4" aria-describedby="task-prompt-hint">{{ form.draft.ai_prompt }}</textarea><span class="oc-micro oc-secondary" id="task-prompt-hint">It does not see the chat, so name everything it needs.</span></div>
+      <div class="kg-for kg-for--worker">{{ form.profiles }}</div>
+      <div><button type="submit" class="oc-btn oc-btn--primary">Add task</button></div>
+    </form>
+    {%- else %}
+    <p class="oc-secondary">A task belongs to a chat. <a href="/">Open the first chat</a>, then come back.</p>
+    {%- endif %}
+  </details>
+  {%- for group in groups %}
+  <section aria-labelledby="{{ group.id }}">
+    <h2 class="oc-text-section" id="{{ group.id }}">{{ group.name }} <span class="oc-muted">{{ group.tasks.len() }}</span></h2>
+    <ul class="kg-tasks" role="list">
+    {%- for task in group.tasks %}
+      <li id="task-{{ task.id }}">
+        <p class="kg-text kg-task__content">{{ task.content }}</p>
+        {%- if let Some(text) = task.refused %}
+        <p class="oc-notice oc-notice--danger" role="alert">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
+        {%- endif %}
+        <p class="kg-facts oc-secondary">
+          <span>Task {{ task.id }}</span>
+          <span>{% if let Some(when) = task.when %}{{ when }}{% else %}no time{% endif %}</span>
+          {%- if let Some(next) = task.next %}
+          <span>Next: {{ next }}</span>
+          {%- endif %}
+          {%- if let Some(mode) = task.mode %}
+          <span>{{ mode }}, with {{ task.profile }}</span>
+          {%- endif %}
+          {%- if let Some(worker) = task.worker %}
+          <a class="oc-link--data" href="/runs/{{ worker }}">Worker {{ worker }} is at it</a>
+          {%- endif %}
+          <a class="oc-link--data" href="/threads/{{ task.thread }}">{{ task.thread_name }}</a>
+        </p>
+        {%- if let Some(reason) = task.reason %}
+        <p class="kg-text oc-secondary">Reason: {{ reason }}</p>
+        {%- endif %}
+        {%- if let Some(prompt) = task.prompt %}
+        <details><summary>What the worker does</summary><p class="kg-text">{{ prompt }}</p></details>
+        {%- endif %}
+        {%- if let Some(result) = task.result %}
+        <details><summary>Last result{% if let Some(last) = task.last %}, from {{ last }}{% endif %}</summary><div class="oc-prose kg-reply">{{ result }}</div></details>
+        {%- else if let Some(last) = task.last %}
+        <p class="oc-secondary">Last: {{ last }}</p>
+        {%- endif %}
+        <div class="kg-buttons">
+          {%- if task.status == TaskStatus::Active %}
+          <form method="post" action="/tasks/{{ task.id }}/pause"><button type="submit" class="oc-btn">Pause<span class="oc-sr-only"> task {{ task.id }}</span></button></form>
+          {%- endif %}
+          {%- if task.status == TaskStatus::Paused %}
+          <form method="post" action="/tasks/{{ task.id }}/resume"><button type="submit" class="oc-btn">Resume<span class="oc-sr-only"> task {{ task.id }}</span></button></form>
+          {%- endif %}
+          {%- if task.status != TaskStatus::Completed %}
+          <form method="post" action="/tasks/{{ task.id }}/complete"><button type="submit" class="oc-btn">Complete<span class="oc-sr-only"> task {{ task.id }}</span></button></form>
+          {%- endif %}
+          <details class="kg-sure"><summary class="oc-btn">Delete<span class="oc-sr-only"> task {{ task.id }}</span></summary>
+            <form method="post" action="/tasks/{{ task.id }}/delete"><span>Delete task {{ task.id }}?</span><button type="submit" class="oc-btn oc-btn--danger">Delete it</button></form></details>
+        </div>
+      </li>
+    {%- endfor %}
+    </ul>
+  </section>
+  {%- endfor %}
+</div>

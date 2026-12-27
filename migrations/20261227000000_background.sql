@@ -71,6 +71,7 @@ CREATE INDEX runs_held ON runs(id) WHERE status = 'held';
 CREATE INDEX messages_active ON messages(thread_id, run_id, id) WHERE archived_at IS NULL;
 -- Pages show archived messages too, which the index of the active ones does not hold.
 CREATE INDEX messages_run ON messages(run_id, id);
+CREATE INDEX messages_told ON messages(thread_id, id) WHERE role = 'assistant' AND NOT hidden;
 
 CREATE TABLE tasks (
   id INTEGER PRIMARY KEY, thread_id INTEGER NOT NULL REFERENCES threads(id),

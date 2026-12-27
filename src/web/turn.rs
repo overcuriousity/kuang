@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 use super::markdown::to_html;
 use crate::engine::TEXT_CUT_OFF;
 use crate::store::{Beginning, Message, Role, RunStatus, Step, StepKind, StepStatus, Turn};
-use crate::tools::path::{HIDDEN, line};
+use crate::tools::path::{HIDDEN, line, one_line};
 
 const ATTACHMENT: (&str, &str) = ("<outside source=\"attachment\">", "</outside>");
 
@@ -18,6 +18,8 @@ const ATTACHMENT: (&str, &str) = ("<outside source=\"attachment\">", "</outside>
 #[template(path = "message.html")]
 struct TurnView<'a> {
     id: i64,
+    /// The last message in it, which the page tells the server once it has it.
+    last: i64,
     divider: Option<&'static str>,
     asked: Vec<Asked<'a>>,
     parts: Vec<Html>,
@@ -39,13 +41,14 @@ struct Asked<'a> {
 #[template(path = "activity.html")]
 struct Activity {
     id: i64,
-    thread: i64,
     line: String,
     status: StepStatus,
     tool: String,
     /// The names and values of what the tool is called with.
     input: Vec<(Html, Html)>,
     owner: bool,
+    /// The one that asks, if it is not the chat itself.
+    worker: Option<i64>,
 }
 
 /// `draft` is what the model has written of an answer that is not saved yet, in the run that is under way.
@@ -59,6 +62,7 @@ pub(super) fn turn(turn: &Turn, owner: bool, draft: &str) -> Html {
     let asked = turn.messages.iter().filter(|message| message.role == Role::User && !message.hidden);
     Html::render(&TurnView {
         id: run.id,
+        last: turn.messages.iter().map(|message| message.id).max().unwrap_or_default(),
         divider: turn.begins.map(|why| match why {
             Beginning::Summarised => "Earlier messages are summarised",
             Beginning::StartedOver => "New conversation",
@@ -90,8 +94,14 @@ fn parts(turn: &Turn, owner: bool) -> Vec<Html> {
         let html = format!("<div class=\"oc-prose kg-reply\" id=\"message-{id}\">{text}</div>");
         parts.push((at, Html::raw(html)));
     }
-    for step in turn.steps.iter().filter(|step| matches!(step.kind, StepKind::Tool | StepKind::Compaction)) {
-        parts.push((step.started_at, activity(step, turn.run.thread_id, owner)));
+    let is_shown = |step: &&Step| match step.kind {
+        StepKind::Tool | StepKind::Compaction => true,
+        // The calls that a successful one has made are shown themselves.
+        StepKind::Translation => step.status == StepStatus::Failed,
+        StepKind::Model | StepKind::Check => false,
+    };
+    for step in turn.steps.iter().filter(is_shown) {
+        parts.push((step.started_at, activity(step, owner)));
     }
     // Stable, so that an answer stays before the calls it asked for when the clock saw no time between them.
     parts.sort_by_key(|(at, _)| *at);
@@ -117,16 +127,27 @@ fn answers(messages: &[Message]) -> Vec<(i64, OffsetDateTime, String)> {
     answers
 }
 
-fn activity(step: &Step, thread: i64, owner: bool) -> Html {
-    let compaction = step.kind == StepKind::Compaction;
+fn activity(step: &Step, owner: bool) -> Html {
+    asks(step, owner, None)
+}
+
+/// A step, or the whole call when it waits for the owner. `worker` is the one that makes it.
+pub(super) fn asks(step: &Step, owner: bool, worker: Option<i64>) -> Html {
+    let said = |name: &str| step.input[name].as_str().unwrap_or_default();
     Html::render(&Activity {
         id: step.id,
-        thread,
-        line: if compaction { "Summarise earlier messages".into() } else { line(&step.name, &step.input) },
+        line: match step.kind {
+            StepKind::Compaction => "Summarise earlier messages".into(),
+            StepKind::Translation => {
+                one_line(&format!("Translate a call of {}: {}", said("tool"), said("description")))
+            }
+            StepKind::Model | StepKind::Tool | StepKind::Check => line(&step.name, &step.input),
+        },
         status: step.status,
         tool: step.name.clone(),
         input: if step.status == StepStatus::Waiting { input(&step.input) } else { Vec::new() },
         owner,
+        worker,
     })
 }
 

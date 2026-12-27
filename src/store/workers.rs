@@ -248,6 +248,19 @@ impl Store {
         .await?)
     }
 
+    /// The open workers that tasks of the user have started, each after its task.
+    pub async fn open_workers_of_tasks(&self, user: i64) -> Result<Vec<(i64, i64)>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT f.task_id AS "task!", w.run_id AS "worker!" FROM workflows f INDEXED BY workflows_open
+               JOIN threads h ON h.id = f.thread_id JOIN workers w ON w.workflow_id = f.id
+               WHERE f.status = 'open' AND f.task_id IS NOT NULL AND h.user_id = ?"#,
+            user
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| (row.task, row.worker)).collect())
+    }
+
     /// The workers that the calls in this message of the run have started so far. `among` are the ids of those that count,
     /// as [`Store::described_with`] gives them.
     pub async fn spawned_in(&self, run: i64, message: i64, among: Option<&str>) -> Result<Vec<i64>, Error> {

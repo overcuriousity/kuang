@@ -85,6 +85,33 @@ impl Store {
         .await?
         .ok_or(Error::Kit(OcError::NotFound))
     }
+
+    /// The chat threads of the user in which there is something after the last message that they have seen.
+    pub async fn unread_threads(&self, user: i64) -> Result<Vec<i64>, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM threads t WHERE user_id = ? AND origin <> 'worker'
+               AND EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.id > t.seen_message
+                           AND m.role = 'assistant' AND NOT m.hidden AND m.content <> '')"#,
+            user
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The user has seen the thread up to this message. One that does not exist yet cannot have been seen.
+    pub async fn see(&self, thread: i64, message: i64) -> Result<(), Error> {
+        sqlx::query!(
+            "UPDATE threads SET seen_message = new.id
+             FROM (SELECT MAX(id) AS id FROM messages
+                   WHERE thread_id = ?1 AND id <= ?2 AND role = 'assistant' AND NOT hidden) new
+             WHERE threads.id = ?1 AND seen_message < new.id",
+            thread,
+            message
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 async fn free_name(db: &mut SqliteConnection, user: i64, now: OffsetDateTime) -> Result<String, Error> {

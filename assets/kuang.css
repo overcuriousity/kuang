@@ -1,3 +1,5 @@
+/* Text for screen readers is placed absolutely; without a base in each scroller it makes the document scroll. */
+.kg-page, .kg-scroll, .kg-workers { position: relative; }
 .kg-page {
   flex: 1 1 auto;
   min-height: 0;
@@ -22,7 +24,7 @@
 }
 
 .kg-threads {
-  position: static;
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
@@ -49,8 +51,25 @@
 .kg-threads a:hover { background: var(--color-bg-hover); color: var(--color-fg-primary); }
 .kg-threads a[aria-current="page"] { background: var(--color-bg-active); color: var(--color-fg-primary); font-weight: 500; }
 .kg-narrow { display: none; flex: none; }
+.kg-unread {
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  margin-left: var(--space-2);
+  border-radius: 50%;
+  background: var(--color-accent);
+}
 
-.kg-talk { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.kg-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--space-2); flex: none; padding: var(--space-1) var(--space-4); border-bottom: 1px solid var(--color-border-subtle); }
+summary { width: fit-content; color: var(--color-fg-secondary); cursor: pointer; }
+summary:hover { color: var(--color-fg-primary); }
+.kg-settings { min-width: 0; }
+.kg-settings[open] { flex: 1 0 100%; }
+.kg-settings > form { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-3); max-height: 35dvh; padding: var(--space-3) 0; overflow: auto; }
+.kg-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(14rem, 100%), 1fr)); gap: var(--space-3); width: 100%; align-items: start; }
+.kg-fields > p { grid-column: 1 / -1; }
+
+.kg-talk { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: auto; }
 .kg-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; }
 .kg-column { width: 100%; max-width: 60rem; margin: 0 auto; padding: 0 var(--space-4); }
 .kg-turns:has(.kg-turn) ~ .kg-empty { display: none; }
@@ -130,6 +149,16 @@
 .kg-table td { border-bottom: 1px solid var(--color-border-subtle); }
 
 .kg-foot { padding-top: var(--space-2); padding-bottom: var(--space-3); border-top: 1px solid var(--color-border-subtle); }
+.kg-workers { max-height: 40dvh; margin-bottom: var(--space-2); overflow: auto; overscroll-behavior: contain; border-bottom: 1px solid var(--color-border-subtle); }
+.kg-workers:not(:has(li)) { display: none; }
+/* Or the message field would be pushed off a small screen. */
+.kg-talk:has(.kg-settings[open]) .kg-workers { max-height: 18dvh; }
+.kg-workers summary { padding: var(--space-1) 0; }
+.kg-workers .kg-approval { border-top: 0; }
+#kg-worker-rows > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 var(--space-3); padding: var(--space-1) 0; border-top: 1px solid var(--color-border-subtle); }
+.kg-worker__about { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--space-3); }
+.kg-worker__objective { grid-row: 2; overflow: hidden; color: var(--color-fg-secondary); text-overflow: ellipsis; white-space: nowrap; }
+#kg-worker-rows form { grid-area: 1 / 2 / 3 / 3; }
 .kg-note { max-height: 16rem; padding: var(--space-2) 0; overflow: auto; border-top: 1px solid var(--color-border-subtle); }
 .kg-composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2); }
 .kg-composer > form { display: contents; }
@@ -148,6 +177,32 @@
 .kg-run > li { display: flex; flex-direction: column; gap: var(--space-2); }
 .kg-step { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); padding-bottom: var(--space-2); border-bottom: 1px solid var(--color-border); font-size: var(--text-ui); font-weight: 400; }
 .kg-step__name { font-weight: 600; }
+.oc-facts > dd { overflow-wrap: anywhere; }
+.oc-facts > .kg-needs { flex-wrap: wrap; gap: 0 var(--space-3); }
+
+.kg-tasks > li { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3) 0; border-bottom: 1px solid var(--color-border-subtle); }
+.kg-tasks > li:target { outline: 1px solid var(--color-accent); outline-offset: -1px; }
+.kg-task__content { font-size: var(--text-ui); font-weight: 500; }
+.kg-facts, .kg-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); }
+.kg-facts > * { min-width: 0; overflow-wrap: anywhere; }
+.kg-buttons { gap: var(--space-2); align-items: flex-start; }
+.kg-sure > summary { width: auto; color: var(--color-fg-primary); list-style: none; }
+.kg-sure > summary::-webkit-details-marker { display: none; }
+.kg-sure > form { display: flex; align-items: center; gap: var(--space-3); padding-top: var(--space-2); }
+.kg-add > form { padding: var(--space-3) 0; }
+.kg-choice { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); min-width: 0; margin: 0; padding: 0; border: 0; }
+.kg-choice > legend { padding: 0 0 var(--space-1); color: var(--color-fg-secondary); font-weight: 500; }
+.kg-choice > label { display: inline-flex; align-items: center; gap: var(--space-2); }
+.kg-choice input { flex: none; margin: 0; accent-color: var(--color-accent); }
+/* Only the fields that belong to what is chosen; the server leaves out the others too. */
+.kg-for { display: none; }
+form:has(:is([value="once"], [value="daily"], [value="weekly"], [value="monthly"]):checked) .kg-for--at,
+form:has([value="weekly"]:checked) .kg-for--weekly,
+form:has([value="monthly"]:checked) .kg-for--monthly,
+form:has([value^="autonomous"]:checked) .kg-for--worker { display: flex; }
+form:has([value="once"]:checked) .kg-for--once,
+form:has(:is([value="daily"], [value="weekly"], [value="monthly"]):checked) .kg-for--clock { display: inline; }
+form:has([value="interval"]:checked) .kg-for--interval { display: grid; }
 
 @container app (min-width: 100rem) {
   .kg-chat { grid-template-columns: 20rem minmax(0, 1fr); }
@@ -156,7 +211,7 @@
 @container app (max-width: 48rem) {
   .oc-shell--workbench { grid-template-columns: minmax(0, 1fr); }
   .kg-chat { grid-template-columns: minmax(0, 1fr); }
-  .kg-narrow { display: flex; }
+  .kg-narrow { display: inline-flex; }
   .kg-threads:not(:popover-open) { display: none; }
   .kg-threads {
     position: fixed;
@@ -177,5 +232,7 @@
     min-height: var(--target-touch);
   }
   /* Any other display takes the triangle away. */
-  .kg-said summary { display: list-item; min-height: var(--target-touch); padding: var(--space-3) 0; }
+  summary:not(.oc-btn) { display: list-item; min-height: var(--target-touch); padding: var(--space-3) 0; }
+  .kg-choice > label, .kg-facts > a, .kg-worker__about > a, .oc-facts a, .kg-step > a, .kg-ask a { min-height: var(--target-touch); display: inline-flex; align-items: center; }
+  .kg-threads > a { flex: none; }
 }

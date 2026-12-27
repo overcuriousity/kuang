@@ -987,7 +987,8 @@ async fn runs_that_end_while_the_store_settles_lose_nothing() {
 
 #[tokio::test]
 async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
-    // Of what runs and tools ask for, by a part of each query. Those of every round of the keeper name their index.
+    // Of what runs and tools ask for, by a part of each query. Those of every round of the keeper name their index,
+    // and so does the one for the page of tasks.
     let of_runs = [
         ("open_children", "FROM workflows f WHERE parent_run = ? AND (status = 'open'"),
         ("take_reports", "FROM workflows f WHERE parent_run = ? AND status = 'ended'"),
@@ -1001,12 +1002,12 @@ async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
         ("open_worker_of", "WHERE f.thread_id = ? AND f.task_id = ?"),
     ];
     let f = fixture().await;
-    let (mut of_keeper, mut found) = (0, Vec::new());
+    let (mut naming_one, mut found) = (0, Vec::new());
     for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.sqlx")).unwrap() {
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
         let query = saved["query"].as_str().unwrap();
         if query.contains("INDEXED BY") {
-            of_keeper += 1;
+            naming_one += 1;
         } else if let Some((name, _)) = of_runs.iter().find(|(_, part)| query.contains(part)) {
             found.push(*name);
         } else {
@@ -1021,7 +1022,7 @@ async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
             );
         }
     }
-    assert_eq!(of_keeper, 7);
+    assert_eq!(naming_one, 8);
     found.sort_unstable();
     let mut wanted = of_runs.map(|(name, _)| name);
     wanted.sort_unstable();

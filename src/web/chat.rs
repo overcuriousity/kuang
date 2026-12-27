@@ -1,6 +1,6 @@
 //! The page of a thread and the ways to change one.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use askama::Template;
@@ -12,18 +12,19 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use oc_kit::OcError;
 use oc_kit::identity::User;
-use oc_kit::ui::{Html, Icon, StatusBar};
+use oc_kit::ui::{Html, HxAttrs, Icon, Select, StatusBar};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::errors::signed_out;
 use super::turn::turn;
+use super::workflows::strip;
 use super::{Ctx, Fields, Hx, Id, workbench};
 use crate::engine::to_the_end;
 use crate::error::Error;
 use crate::service::Sent;
 use crate::state::AppState;
-use crate::store::{Origin, Thread};
+use crate::store::{Origin, SettingName, Source, Thread};
 
 /// What the model has written so far of answers that are not saved yet, by run.
 pub(super) type Drafts = HashMap<i64, String>;
@@ -40,14 +41,21 @@ pub fn routes() -> Router<AppState> {
         .route("/threads", post(new_thread))
         .route("/threads/{id}", get(thread))
         .route("/threads/{id}/messages", post(send))
+        .route("/threads/{id}/settings", post(change_settings))
+        .route("/threads/{id}/seen", post(seen))
 }
 
 #[derive(Template)]
 #[template(path = "chat.html")]
 struct Chat {
     thread: Thread,
-    threads: Vec<Thread>,
+    threads: Vec<(Thread, bool)>,
+    /// Another thread has something new.
+    unread: bool,
+    owner: bool,
+    settings: SettingsForm,
     turns: Html,
+    workers: Html,
     stop: Html,
     key: Html,
     note: Html,
@@ -63,6 +71,31 @@ struct Outcome {
     note: Html,
     error: Option<String>,
     text: String,
+    /// The settings that were refused, and why.
+    settings: Option<(BTreeMap<String, String>, String)>,
+}
+
+struct SettingsForm {
+    fields: Vec<SettingField>,
+    refused: Option<String>,
+}
+
+impl SettingsForm {
+    fn note(&self) -> Html {
+        settings_note(self.refused.as_deref())
+    }
+}
+
+enum SettingField {
+    Choice(Select),
+    Number {
+        name: &'static str,
+        label: &'static str,
+        hint: String,
+        value: String,
+    },
+    /// Something to know about the field before it.
+    Hint(String),
 }
 
 /// The messages that were sent from a page, so that a second press of the button does not send one twice.
@@ -79,7 +112,7 @@ struct SentKey {
 }
 
 /// Forgotten again when it is dropped, unless the message was sent.
-struct Claim {
+pub(super) struct Claim {
     keys: SentKeys,
     sent: SentKey,
     kept: bool,
@@ -87,7 +120,7 @@ struct Claim {
 
 impl SentKeys {
     /// Nothing when the user has sent this very message before.
-    fn claim(&self, user: i64, key: &str, thread: i64, text: &str) -> Option<Claim> {
+    pub(super) fn claim(&self, user: i64, key: &str, thread: i64, text: &str) -> Option<Claim> {
         let digest = Sha256::new().chain_update(thread.to_be_bytes()).chain_update(text).finalize().into();
         let new = SentKey { user, key: key.to_owned(), digest };
         // Without a key, nothing tells a repeat from a message that is meant.
@@ -111,7 +144,7 @@ impl SentKeys {
 }
 
 impl Claim {
-    fn keep(mut self) {
+    pub(super) fn keep(mut self) {
         self.kept = true;
     }
 }
@@ -159,10 +192,22 @@ async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: O
     let trail = [(format!("/threads/{id}"), thread.name.clone())];
     let title = thread.name.clone();
     // The stream brings the draft. Without JavaScript nothing would put the answer in its place.
-    let turns = turns(st, user, id, before, &HashMap::new()).await?;
+    let (turns, last) = turns(st, user, id, before, &HashMap::new()).await?;
+    if before.is_none() {
+        st.service.see(user, id, last).await?;
+    }
+    let unread = st.service.unread_threads(user).await?;
+    let threads = st.service.threads(user).await?.into_iter().map(|thread| {
+        let is_unread = unread.contains(&thread.id);
+        (thread, is_unread)
+    });
     let body = Html::render(&Chat {
-        threads: st.service.threads(user).await?,
+        threads: threads.collect(),
+        unread: !unread.is_empty(),
+        owner: st.service.is_owner(user),
+        settings: settings_form(st, user, id, outcome.settings).await?,
         turns,
+        workers: strip(st, user, id).await?.html,
         stop: stop(st, user, id).await?,
         key: key(),
         note: outcome.note,
@@ -184,13 +229,20 @@ async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: O
 /// The whole body of the thread, as the stream sends it after every connect.
 pub(super) async fn everything(st: &AppState, user: &User, thread: i64, drafts: &Drafts) -> Result<Html, Error> {
     Ok(Html::join([
-        turns(st, user, thread, None, drafts).await?,
+        turns(st, user, thread, None, drafts).await?.0,
         stop(st, user, thread).await?,
         context(st, user, thread).await?,
     ]))
 }
 
-async fn turns(st: &AppState, user: &User, thread: i64, before: Option<i64>, drafts: &Drafts) -> Result<Html, Error> {
+/// Also gives the last message that is among them.
+async fn turns(
+    st: &AppState,
+    user: &User,
+    thread: i64,
+    before: Option<i64>,
+    drafts: &Drafts,
+) -> Result<(Html, i64), Error> {
     let (turns, earlier) = st.service.turns(user, thread, before.unwrap_or(i64::MAX)).await?;
     let owner = st.service.is_owner(user);
     let mut html = String::from("<div class=\"kg-turns\" id=\"kg-turns\">\n");
@@ -202,7 +254,103 @@ async fn turns(st: &AppState, user: &User, thread: i64, before: Option<i64>, dra
         html.push_str(turn(one, owner, drafts.get(&one.run.id).map_or("", String::as_str)).as_str());
     }
     html.push_str("</div>\n");
-    Ok(Html::raw(html))
+    let last = turns.iter().flat_map(|turn| &turn.messages).map(|message| message.id).max();
+    Ok((Html::raw(html), last.unwrap_or_default()))
+}
+
+/// `refused` are the values that were not taken, and why.
+async fn settings_form(
+    st: &AppState,
+    user: &User,
+    thread: i64,
+    refused: Option<(BTreeMap<String, String>, String)>,
+) -> Result<SettingsForm, Error> {
+    let (typed, refused) = refused.map_or_else(Default::default, |(typed, sentence)| (typed, Some(sentence)));
+    let mut fields = Vec::new();
+    for setting in st.service.settings(user, thread).await? {
+        let name = setting.name.as_str();
+        let label = match setting.name {
+            SettingName::Backend => "Backend",
+            SettingName::Language => "Language of the greeting",
+            SettingName::Lite => "Lite, without workers",
+            SettingName::InlineRounds => "Rounds of tool calls in an answer",
+            SettingName::PlainCalls => "Calls in plain words",
+        };
+        let usual = st.service.default_setting(setting.name);
+        let own = (setting.source == Source::Thread).then_some(setting.value);
+        let value = typed.get(name).cloned().or(own);
+        if setting.name == SettingName::InlineRounds {
+            let hint = format!("0 is no limit. Empty is the default, {usual}.");
+            fields.push(SettingField::Number { name, label, hint, value: value.unwrap_or_default() });
+            continue;
+        }
+        let mut options = vec![("default".to_owned(), format!("Default ({usual})"))];
+        options.extend(st.service.setting_values(setting.name).into_iter().map(|value| (value.into(), value.into())));
+        fields.push(SettingField::Choice(Select {
+            name: name.into(),
+            label: label.into(),
+            options,
+            selected: value.unwrap_or_else(|| "default".into()),
+            attrs: HxAttrs::new(),
+        }));
+        if let Source::AppForLost(_, lost) = setting.source {
+            fields.push(SettingField::Hint(format!("{lost}, which was chosen here, is no longer configured.")));
+        }
+    }
+    Ok(SettingsForm { fields, refused })
+}
+
+async fn change_settings(
+    State(st): State<AppState>,
+    ctx: Ctx,
+    Hx(hx): Hx,
+    Id(id): Id,
+    Fields(typed): Fields<BTreeMap<String, String>>,
+) -> Result<Response, OcError> {
+    let value = |text: &String| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
+    let changes: Vec<_> = typed.iter().map(|(name, text)| (name.clone(), value(text))).collect();
+    match st.service.set_all(&ctx.user, id, &changes).await.map_err(OcError::from) {
+        Ok(_) if hx => Ok(settings_note(None).into_response()),
+        Ok(_) => Ok(Redirect::to(&format!("/threads/{id}")).into_response()),
+        Err(OcError::Unprocessable(sentence)) => {
+            let refused = if hx {
+                settings_note(Some(&sentence)).into_response()
+            } else {
+                let outcome = Outcome { settings: Some((typed, sentence)), ..Outcome::default() };
+                page(&st, &ctx, id, None, outcome).await?
+            };
+            Ok((StatusCode::UNPROCESSABLE_ENTITY, refused).into_response())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// What came of the last change, for the form of the settings.
+fn settings_note(refused: Option<&str>) -> Html {
+    let (kind, icon, text) = match refused {
+        Some(sentence) => ("danger", Icon::Danger, sentence),
+        None => ("success", Icon::Success, "Saved."),
+    };
+    Html::raw(format!(
+        "<p class=\"oc-notice oc-notice--{kind}\" id=\"kg-settings-note\">{icon}<span class=\"oc-notice__text\">{}</span></p>\n",
+        html_escape::encode_text(text)
+    ))
+}
+
+#[derive(Deserialize)]
+struct Seen {
+    message: i64,
+}
+
+/// An open page tells that it has got the messages up to this one. That they were sent to it does not say so.
+async fn seen(
+    State(st): State<AppState>,
+    ctx: Ctx,
+    Id(id): Id,
+    Fields(Seen { message }): Fields<Seen>,
+) -> Result<StatusCode, OcError> {
+    st.service.see(&ctx.user, id, message).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The button that stops the run under way, in an element that is there without one too.

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT f.task_id AS \"task!\", w.run_id AS \"worker!\" FROM workflows f INDEXED BY workflows_open\n               JOIN threads h ON h.id = f.thread_id JOIN workers w ON w.workflow_id = f.id\n               WHERE f.status = 'open' AND f.task_id IS NOT NULL AND h.user_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "task!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "name": "worker!",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "76900779c72b2670f7e4779764f89c59bf71968537bc3bc708e3defc42ccab91"
+}

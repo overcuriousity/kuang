@@ -233,7 +233,7 @@ fn complete_timing(timing: &mut Map<String, Value>, schedule: &Schedule, timezon
 }
 
 /// The arguments that belong to a schedule of this kind.
-fn parts_of(kind: &str) -> Option<&'static [&'static str]> {
+pub(crate) fn parts_of(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
         "once" | "daily" => &["at"],
         "weekly" => &["at", "day_of_week"],

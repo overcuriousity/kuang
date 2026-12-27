@@ -1,5 +1,8 @@
 <div class="kg-page oc-stack">
   <div class="oc-page-head"><h1 class="oc-text-page">Run {{ id }}</h1></div>
+  {%- if let Some(text) = objective %}
+  <p class="kg-text">{{ text }}</p>
+  {%- endif %}
   {{ facts }}
   {%- if let Some(text) = error %}
   <p class="oc-notice oc-notice--danger">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
