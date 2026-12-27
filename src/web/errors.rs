@@ -15,8 +15,13 @@ fn page(st: &AppState, status: StatusCode, message: &str, reference: Option<&str
         "<div class=\"kg-page oc-empty\"><p class=\"oc-text-section\">{}</p>{reference}<a href=\"/\">Back to chat</a></div>",
         askama::filters::escape(message, askama::filters::Html).map(|s| s.to_string()).unwrap_or_default()
     ));
+    signed_out(st, status, message, body)
+}
+
+/// A page for someone whose session is not known.
+pub(super) fn signed_out(st: &AppState, status: StatusCode, title: &str, body: Html) -> Response {
     let top = TopBar::new(BRANDING, "/", Prefs::default(), None);
-    let mut page = Page::new(message, Profile::Workbench, top, body, PrefsSource::Local);
+    let mut page = Page::new(title, Profile::Workbench, top, body, PrefsSource::Local);
     page.extra_css = vec![st.assets.url("kuang.css")];
     (status, page).into_response()
 }

@@ -1,0 +1,9 @@
+<div class="kg-page oc-stack">
+  <div class="oc-page-head"><h1 class="oc-text-page">Message not sent</h1></div>
+  <p class="oc-notice oc-notice--danger" role="alert">{{ Icon::Danger }}<span class="oc-notice__text">Your session has ended. Sign in, then come back and send the message. <a href="/auth/sign-in?next=/threads/{{ thread }}" target="_blank" rel="noopener">Sign in in a new tab</a></span></p>
+  <form class="oc-stack" method="post" action="/threads/{{ thread }}/messages">
+    <input type="hidden" name="key" value="{{ key }}">
+    <div class="oc-field"><label for="kg-text">Message</label><textarea class="oc-input" id="kg-text" name="text" rows="6" required>{{ text }}</textarea></div>
+    <div><button type="submit" class="oc-btn oc-btn--primary">Send</button></div>
+  </form>
+</div>

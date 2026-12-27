@@ -14,10 +14,13 @@ use oc_kit::OcError;
 use oc_kit::identity::User;
 use oc_kit::ui::{Html, Icon, StatusBar};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
+use super::errors::signed_out;
 use super::turn::turn;
 use super::{Ctx, Hx, workbench};
 use crate::api::sentence;
+use crate::engine::to_the_end;
 use crate::error::Error;
 use crate::service::Sent;
 use crate::state::AppState;
@@ -63,29 +66,60 @@ struct Outcome {
 
 /// The messages that were sent from a page, so that a second press of the button does not send one twice.
 #[derive(Clone, Default)]
-pub struct SentKeys(Arc<Mutex<VecDeque<(i64, String)>>>);
+pub struct SentKeys(Arc<Mutex<VecDeque<SentKey>>>);
+
+#[derive(Clone, PartialEq, Eq)]
+struct SentKey {
+    user: i64,
+    key: String,
+    /// Of the thread and the text. After a lost response the text can be edited, which makes it another message under
+    /// the same key.
+    digest: [u8; 32],
+}
+
+/// Forgotten again when it is dropped, unless the message was sent.
+struct Claim {
+    keys: SentKeys,
+    sent: SentKey,
+    kept: bool,
+}
 
 impl SentKeys {
-    /// False when the user has sent this one before.
-    fn claim(&self, user: i64, key: &str) -> bool {
+    /// Nothing when the user has sent this very message before.
+    fn claim(&self, user: i64, key: &str, thread: i64, text: &str) -> Option<Claim> {
+        let digest = Sha256::new().chain_update(thread.to_be_bytes()).chain_update(text).finalize().into();
+        let new = SentKey { user, key: key.to_owned(), digest };
+        // Without a key, nothing tells a repeat from a message that is meant.
+        if key.is_empty() {
+            return Some(Claim { keys: self.clone(), sent: new, kept: true });
+        }
         let mut sent = self.lock();
-        if sent.iter().any(|(by, known)| *by == user && known == key) {
-            return false;
+        if sent.contains(&new) {
+            return None;
         }
         if sent.len() == SENT_KEYS {
             sent.pop_front();
         }
-        sent.push_back((user, key.to_owned()));
-        true
+        sent.push_back(new.clone());
+        Some(Claim { keys: self.clone(), sent: new, kept: false })
     }
 
-    /// After a failure, so that the same message can be sent again.
-    fn release(&self, user: i64, key: &str) {
-        self.lock().retain(|(by, known)| *by != user || known != key);
-    }
-
-    fn lock(&self) -> MutexGuard<'_, VecDeque<(i64, String)>> {
+    fn lock(&self) -> MutexGuard<'_, VecDeque<SentKey>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Claim {
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.keys.lock().retain(|sent| *sent != self.sent);
+        }
     }
 }
 
@@ -198,7 +232,7 @@ fn key() -> Html {
     Html::raw(format!("<input type=\"hidden\" name=\"key\" id=\"kg-key\" value=\"{}\">\n", uuid::Uuid::new_v4()))
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Message {
     #[serde(default)]
     text: String,
@@ -207,28 +241,54 @@ struct Message {
     key: String,
 }
 
+/// For a browser without JavaScript whose session has ended.
+#[derive(Template)]
+#[template(path = "signed_out.html")]
+struct NotSent {
+    thread: i64,
+    key: String,
+    text: String,
+}
+
 async fn send(
     State(st): State<AppState>,
-    ctx: Ctx,
+    ctx: Result<Ctx, Response>,
     Hx(hx): Hx,
     Path(id): Path<i64>,
     form: Result<Form<Message>, FormRejection>,
 ) -> Result<Response, OcError> {
-    let message = match form {
-        Ok(Form(message)) => message,
-        Err(rejected) => return Ok((rejected.status(), sentence(rejected.status())).into_response()),
+    let message = match (&ctx, form) {
+        (_, Ok(Form(message))) => message,
+        (Ok(_), Err(rejected)) => return Ok((rejected.status(), sentence(rejected.status())).into_response()),
+        (Err(_), Err(_)) => Message::default(),
+    };
+    // Browsers send the line breaks of a text field as CRLF.
+    let text = message.text.replace("\r\n", "\n");
+    let ctx = match ctx {
+        Ok(ctx) => ctx,
+        // To the sign-in, which the text would not survive.
+        Err(refused) if refused.status().is_redirection() && !text.is_empty() => {
+            let body = Html::render(&NotSent { thread: id, key: message.key, text });
+            return Ok(signed_out(&st, StatusCode::UNAUTHORIZED, "Message not sent", body));
+        }
+        Err(refused) => return Ok(refused),
     };
     let user = &ctx.user;
-    if !message.key.is_empty() && !st.sent.claim(user.id, &message.key) {
+    let Some(claim) = st.sent.claim(user.id, &message.key, id, &text) else {
         return Ok(if hx {
             [(HX_REFRESH, "true")].into_response()
         } else {
             Redirect::to(&format!("/threads/{id}")).into_response()
         });
-    }
-    // Browsers send the line breaks of a text field as CRLF.
-    let text = message.text.replace("\r\n", "\n");
-    match st.service.send(user, id, &text, None).await {
+    };
+    let (service, sender, message) = (st.service.clone(), user.clone(), text.clone());
+    // The claim goes along, because the message can still be saved when nobody waits for the response any more.
+    let sent = to_the_end(async move {
+        let sent = service.send(&sender, id, &message, None).await?;
+        claim.keep();
+        Ok(sent)
+    });
+    match sent.await {
         Ok(Sent::Run(run)) if hx => {
             let turn = turn(&st.service.turn(user, run).await?, st.service.is_owner(user), "");
             // Without the Stop button: this may arrive after the run has ended, and the stream brings the button.
@@ -238,7 +298,6 @@ async fn send(
         Ok(Sent::Reply(reply)) if hx => Ok(Html::join([note(&reply), key()]).into_response()),
         Ok(Sent::Reply(reply)) => page(&st, &ctx, id, None, Outcome { note: note(&reply), ..Outcome::default() }).await,
         Err(error) => {
-            st.sent.release(user.id, &message.key);
             let error = OcError::from(error);
             let status = error.status();
             if hx || !(status == StatusCode::UNPROCESSABLE_ENTITY || status == StatusCode::CONFLICT) {

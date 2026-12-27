@@ -83,6 +83,9 @@ async fn every_rendered_page_passes_the_html_rules() {
     let command = format!("/threads/{garden}/messages");
     check(&command, &body(a.post(&command, "text=/commands").await).await);
     a.cookie.clear();
+    let form = a.req("POST", &command).header(header::ACCEPT, "text/html");
+    let form = form.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body("text=kept".into()).unwrap();
+    check("ended session", &body(a.send(form).await).await);
     check("sign-in", &body(a.get("/auth/sign-in").await).await);
     assert!(findings.is_empty(), "{}", findings.join("\n"));
 }

@@ -21,7 +21,7 @@
     {%- if live %}
     <div class="kg-column kg-foot">
       <div id="kg-notes" aria-live="polite">{{ note }}</div>
-      <div class="oc-notice oc-notice--danger" id="kg-error" role="alert"{% if error.is_none() %} hidden{% endif %}>{{ Icon::Danger }}<span class="oc-notice__text">{{ error.as_deref().unwrap_or_default() }}</span></div>
+      <div class="oc-notice oc-notice--danger" id="kg-error" role="alert"{% if error.is_none() %} hidden{% endif %}>{{ Icon::Danger }}<span class="oc-notice__text">{{ error.as_deref().unwrap_or_default() }}</span><a id="kg-sign-in" href="/auth/sign-in?next=/threads/{{ thread.id }}" target="_blank" rel="noopener" hidden>Sign in in a new tab</a></div>
       <div class="kg-composer">
         <form method="post" action="/threads/{{ thread.id }}/messages">
           {{ key }}

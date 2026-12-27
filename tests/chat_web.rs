@@ -121,16 +121,16 @@ async fn a_sent_message_appears_and_its_reply_streams() {
     assert!(sent.contains("<p class=\"kg-text\">what is due?</p>"), "{sent}");
     let run = run_in(&sent);
 
-    let pieces = until_shown(&mut stream, "<strong>things</strong>").await;
+    let pieces = until_shown(&mut stream, "Kuang: Two").await;
     assert!(!sent.contains("kg-stop"), "{sent}");
     let draft = written(&pieces, run);
     assert_eq!(draft, "Two **things** are &lt;due&gt;.");
-    let (name, turn) = pieces.last().unwrap();
+    let [.., (name, turn), said] = pieces.as_slice() else { panic!("{pieces:?}") };
     assert_eq!(name, "turn");
     assert_eq!(run_in(turn), run);
     assert!(turn.contains("Two <strong>things</strong> are &lt;due&gt;.") && !turn.contains("kg-draft"), "{turn}");
     assert_eq!(turn.matches("id=\"message-").count(), 2, "{turn}");
-    assert_eq!(stream.next().await.unwrap(), ("say".into(), "Kuang: Two **things** are <due>.".into()));
+    assert_eq!(*said, ("say".into(), "Kuang: Two **things** are <due>.".into()));
 
     let (_, last) = until_shown(&mut stream, "kg-context").await.pop().unwrap();
     assert!(!last.contains("Stop</button>") && !last.contains("Working"), "{last}");
@@ -364,6 +364,75 @@ async fn a_message_is_sent_once_however_often_the_button_is_pressed() {
     assert!(!first.contains(&key) && first.contains("id=\"kg-key\""), "{first}");
     ended(&a, run_in(&first)).await;
     assert_eq!(page(&a, thread).await.matches("<p class=\"kg-text\">hello</p>").count(), 1);
+}
+
+#[tokio::test]
+async fn an_edited_message_is_sent_with_a_key_that_was_used() {
+    let (a, server, garden) = chat().await;
+    let user = users::by_username(&a.st.pool, "mario").await.unwrap().unwrap();
+    let other = a.st.service.open_thread(&user, Some("other"), Origin::Web).await.unwrap().id;
+    for _ in 0..3 {
+        server.reply(Reply::Text("Yes.".into()));
+    }
+    for (thread, text) in [(garden, "hello"), (garden, "hello again"), (other, "hello")] {
+        let sent = a.post(&format!("/threads/{thread}/messages"), &format!("text={text}&key=k")).await;
+        assert!(sent.headers().get("hx-refresh").is_none(), "{text}");
+        assert!(body(sent).await.contains(&format!("<p class=\"kg-text\">{text}</p>")));
+    }
+    let again = a.post(&format!("/threads/{garden}/messages"), "text=hello again&key=k").await;
+    assert_eq!(again.headers()["hx-refresh"], "true");
+}
+
+#[tokio::test]
+async fn a_message_whose_response_was_lost_is_there_once() {
+    let (a, server, thread) = chat().await;
+    server.reply(Reply::Text("Yes.".into()));
+    let uri = format!("/threads/{thread}/messages");
+    let busy = a.st.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let lost = tokio::time::timeout(Duration::from_millis(300), a.post(&uri, "text=hello&key=k")).await;
+    assert!(lost.is_err());
+    busy.rollback().await.unwrap();
+
+    let again = a.post(&uri, "text=hello&key=k").await;
+
+    assert_eq!(again.headers()["hx-refresh"], "true");
+    let user = users::by_username(&a.st.pool, "mario").await.unwrap().unwrap();
+    for _ in 0..100 {
+        if !a.st.service.turns(&user, thread, i64::MAX).await.unwrap().0.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(page(&a, thread).await.matches("<p class=\"kg-text\">hello</p>").count(), 1);
+}
+
+#[tokio::test]
+async fn a_message_sent_after_the_session_ended_is_kept() {
+    let (mut a, _server, thread) = chat().await;
+    let sign_in = format!("href=\"/auth/sign-in?next=/threads/{thread}\" target=\"_blank\"");
+    let html = page(&a, thread).await;
+    assert!(html.contains(&sign_in), "{html}");
+    a.cookie.clear();
+    let r = a
+        .req("POST", &format!("/threads/{thread}/messages"))
+        .header(header::ACCEPT, "text/html")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+
+    let res = a.send(r.body("text=a+%3Cb%3E%0D%0Along+one&key=k".to_owned().into()).unwrap()).await;
+
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let html = body(res).await;
+    assert!(html.contains("name=\"text\"") && html.contains("a &#60;b&#62;\nlong one</textarea>"), "{html}");
+    assert!(html.contains(&sign_in) && html.contains(&format!("action=\"/threads/{thread}/messages\"")), "{html}");
+    assert!(html.contains("Your session has ended.") && !html.contains("garden"), "{html}");
+}
+
+#[tokio::test]
+async fn signing_in_after_a_button_leads_to_a_page() {
+    let (mut a, _server, _) = chat().await;
+    a.cookie.clear();
+    let press = a.req("POST", "/runs/1/cancel").header(header::ACCEPT, "text/html").body("".into()).unwrap();
+    assert_eq!(a.send(press).await.headers()[header::LOCATION], "/auth/sign-in?next=%2F");
 }
 
 #[tokio::test]

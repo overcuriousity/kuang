@@ -2,6 +2,7 @@
 
 const NOT_REACHED = "Kuang cannot be reached. Check the connection, then try again.";
 const NOT_DONE = "That did not work. Load the page again, then try again.";
+const ENDED = "Your session has ended. Sign in, then come back and try again.";
 const NEAR = 32;
 
 export function sends(event) {
@@ -10,6 +11,11 @@ export function sends(event) {
 
 export function atBottom({ scrollTop, scrollHeight, clientHeight }) {
   return scrollHeight - scrollTop - clientHeight <= NEAR;
+}
+
+export function refusal(status, type, body) {
+  const signIn = status === 401;
+  return { sentence: signIn ? ENDED : (type?.startsWith("text/plain") && body) || NOT_DONE, signIn };
 }
 
 // Runs `change` and stays at the end of the conversation if that is where the reader was.
@@ -62,8 +68,11 @@ function start() {
   const send = document.getElementById("kg-send");
   const error = document.getElementById("kg-error");
 
-  const fail = (sentence) => {
+  const signInLink = document.getElementById("kg-sign-in");
+
+  const fail = ({ sentence, signIn }) => {
     error.querySelector("span").textContent = sentence;
+    signInLink.hidden = !signIn;
     error.hidden = false;
   };
 
@@ -93,13 +102,20 @@ function start() {
   document.addEventListener("htmx:afterRequest", (event) => {
     if (event.detail.elt === send) text.readOnly = false;
   });
-  document.addEventListener("htmx:sendError", () => fail(NOT_REACHED));
+  document.addEventListener("htmx:sendError", () => fail({ sentence: NOT_REACHED, signIn: false }));
+  const refused = (xhr) => fail(refusal(xhr.status, xhr.getResponseHeader("content-type"), xhr.responseText));
+  // htmx would leave the page for the sign-in, and what is in the message box would be gone.
+  document.addEventListener("htmx:beforeOnLoad", (event) => {
+    const { xhr } = event.detail;
+    if (xhr.status !== 401) return;
+    event.preventDefault();
+    refused(xhr);
+  });
   document.addEventListener("htmx:beforeSwap", (event) => {
     const { xhr, requestConfig } = event.detail;
     event.detail.shouldSwap = false;
     if (xhr.status >= 400) {
-      const worded = xhr.getResponseHeader("content-type")?.startsWith("text/plain");
-      fail((worded && xhr.responseText) || NOT_DONE);
+      refused(xhr);
       return;
     }
     place(parsed(xhr.responseText), true);

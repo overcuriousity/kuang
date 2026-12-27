@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { addDelta, atBottom, follow, place, sends } from "./chat.js";
+import { addDelta, atBottom, follow, place, refusal, sends } from "./chat.js";
 
 // As much of a page as chat.js touches.
 class Element {
@@ -96,6 +96,20 @@ test("text of the draft goes to the run that writes it", () => {
   addDelta("1  things\nare");
   addDelta("2 lost");
   assert.equal(body.find("kg-draft-1").text, "Two things\nare");
+});
+
+test("a refusal is told in the words of the server, if it has any", () => {
+  assert.deepEqual(refusal(422, "text/plain; charset=utf-8", "Write a message first."), {
+    sentence: "Write a message first.",
+    signIn: false,
+  });
+  assert.match(refusal(502, "text/html", "<h1>Bad gateway</h1>").sentence, /^That did not work\./);
+});
+
+test("after the session has ended, a refusal comes with a way to sign in", () => {
+  const { sentence, signIn } = refusal(401, "text/plain", "Sign in first.");
+  assert.equal(sentence, "Your session has ended. Sign in, then come back and try again.");
+  assert.equal(signIn, true);
 });
 
 test("Enter sends the message", () => {

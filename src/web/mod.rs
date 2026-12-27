@@ -10,10 +10,12 @@ use std::convert::Infallible;
 
 use axum::Router;
 use axum::extract::FromRequestParts;
+use axum::http::Method;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use oc_kit::auth::CurrentUser;
 use oc_kit::identity::User;
+use oc_kit::identity::extract::AuthRejection;
 use oc_kit::prefs::{PagePrefs, Prefs, PrefsSource};
 use oc_kit::ui::{Html, Page, Profile, TopBar};
 
@@ -36,8 +38,12 @@ impl FromRequestParts<AppState> for Ctx {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
-        let CurrentUser(user) =
-            CurrentUser::from_request_parts(parts, st).await.map_err(IntoResponse::into_response)?;
+        let user = CurrentUser::from_request_parts(parts, st).await.map_err(|refused| match refused {
+            // The address of an action is no page to come back to.
+            AuthRejection::SignIn { .. } if parts.method != Method::GET => AuthRejection::SignIn { next: "/".into() },
+            refused => refused,
+        });
+        let CurrentUser(user) = user.map_err(IntoResponse::into_response)?;
         let PagePrefs(prefs, source) =
             PagePrefs::from_request_parts(parts, st).await.map_err(IntoResponse::into_response)?;
         Ok(Ctx { user, prefs, source })
