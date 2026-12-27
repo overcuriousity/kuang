@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE tasks SET status = 'paused', reason = ?, next_at = NULL WHERE id = ?\n           RETURNING id AS \"id!\", thread_id, content, mode AS \"mode: TaskMode\", outside AS \"outside: bool\"",
+  "query": "UPDATE tasks SET status = 'paused', reason = ?, next_at = NULL WHERE id = ? AND status = 'active'\n           RETURNING id AS \"id!\", thread_id, content, mode AS \"mode: TaskMode\", outside AS \"outside: bool\"",
   "describe": {
     "columns": [
       {
@@ -70,5 +70,5 @@
       false
     ]
   },
-  "hash": "11718d760d566fbbef86bb0afb1a782d07510f44381da2a9511516eefcfa2e43"
+  "hash": "b532d9368a5f5977d8fa082a6fe70b25bbbcab5f3f1868fb2b40a3e1900f486f"
 }

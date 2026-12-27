@@ -900,6 +900,33 @@ async fn a_task_of_someone_who_is_no_longer_the_owner_is_paused_in_silence() {
     assert_eq!(f.t.store.next_due().await.unwrap(), None);
 }
 
+#[tokio::test]
+async fn a_task_that_ends_while_others_fire_is_not_paused() {
+    for (owner, schedule) in [("bob", None), ("alice", Some("{}")), ("bob", Some("{}"))] {
+        let mut f = fixture().await;
+        let first = f.add(f.reminder(daily())).await;
+        let second = f.add(f.reminder(daily())).await;
+        if let Some(schedule) = schedule {
+            for id in [first, second] {
+                let query = "UPDATE tasks SET created_at = 'then', schedule = ?2 WHERE id = ?1";
+                sqlx::query(query).bind(id).bind(schedule).execute(&f.t.pool).await.unwrap();
+            }
+        }
+        let ends = format!(
+            "CREATE TRIGGER ends AFTER UPDATE OF status ON tasks WHEN NEW.id = {first}
+             BEGIN UPDATE tasks SET status = 'deleted' WHERE id = {second}; END"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(ends)).execute(&f.t.pool).await.unwrap();
+        f.settings.owner = owner.into();
+
+        f.fire("2026-12-27 09:00").await;
+
+        let query = "SELECT status FROM tasks ORDER BY id";
+        let status: Vec<String> = sqlx::query_scalar(query).fetch_all(&f.t.pool).await.unwrap();
+        assert_eq!(status, ["paused", "deleted"], "{owner} {schedule:?}");
+    }
+}
+
 /// Fires the task on this day of January and has its worker fail.
 async fn failed_on(f: &Fixture, day: u8) -> Changes {
     f.fire(&format!("2027-01-{day:02} 09:00")).await;

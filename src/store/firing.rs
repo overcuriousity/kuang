@@ -128,9 +128,10 @@ impl Store {
         .await?;
         if !settings.is_owner(&user) {
             // In silence, because a notice would be there for a model to read that works for somebody else now.
-            let task = pause(&mut tx, id, "its user is no longer the owner").await?;
+            let paused = pause(&mut tx, id, "its user is no longer the owner").await?;
             tx.commit().await?;
-            return Ok(Changes { touched: vec![task.thread_id], ..Changes::default() });
+            let touched = paused.map(|task| task.thread_id).into_iter().collect();
+            return Ok(Changes { touched, ..Changes::default() });
         }
         let change = match find(&mut tx, id).await {
             Ok(Some(task)) if task.status == TaskStatus::Active => fire_in(&mut tx, task, now, settings).await?,
@@ -318,21 +319,21 @@ async fn pause_broken(
     remedy: &str,
     now: OffsetDateTime,
 ) -> Result<Changes, Error> {
-    let task = pause(db, task, why).await?;
+    let Some(task) = pause(db, task, why).await? else { return Ok(Changes::default()) };
     let text = format!("Task {} is paused, because {why}. {remedy} and resume it: {}", task.id, task.content);
     tell(db, &task, text, now).await
 }
 
-/// For a fault of the task and not because somebody asked for it.
-async fn pause(db: &mut SqliteConnection, task: i64, why: &str) -> Result<Subject, Error> {
+/// For a fault of the task and not because somebody asked for it. Nothing when it is no longer active.
+async fn pause(db: &mut SqliteConnection, task: i64, why: &str) -> Result<Option<Subject>, Error> {
     Ok(sqlx::query_as!(
         Subject,
-        r#"UPDATE tasks SET status = 'paused', reason = ?, next_at = NULL WHERE id = ?
+        r#"UPDATE tasks SET status = 'paused', reason = ?, next_at = NULL WHERE id = ? AND status = 'active'
            RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode", outside AS "outside: bool""#,
         why,
         task
     )
-    .fetch_one(db)
+    .fetch_optional(db)
     .await?)
 }
 
