@@ -32,7 +32,10 @@ async fn a_token_can_send_a_message_and_follow_the_reply() {
 
     let detail = json(get(&a, &format!("/api/v1/runs/{run}"), &token).await).await;
     assert_eq!((&detail["status"], &detail["thread"]), (&json!("done"), &json!(thread)));
-    assert_eq!(detail["reply"], json!({"message": reply["message"], "text": "Two things are due."}));
+    assert_eq!(
+        detail["reply"],
+        json!({"message": reply["message"], "text": "Two things are due.", "continues": false})
+    );
     let step = &detail["steps"][0];
     assert_eq!((&step["kind"], &step["status"], &step["backend"]), (&json!("model"), &json!("done"), &json!("local")));
     assert!(step["duration_ms"].as_i64().unwrap() >= 0);

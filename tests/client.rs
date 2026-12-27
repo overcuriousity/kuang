@@ -630,6 +630,33 @@ async fn only_a_closed_pipe_is_silent() {
     }
 }
 
+#[tokio::test]
+async fn the_parts_of_an_answer_stand_apart_only_when_the_second_is_a_new_start() {
+    let s = setup().await;
+    let chunk = |delta: Value, reason: Value| {
+        format!("data: {}\n\n", json!({"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}))
+    };
+    let call = json!({"index": 0, "id": "c", "type": "function",
+        "function": {"name": "write_file", "arguments": "{\"path\": \"a"}});
+    let cut_call = [
+        chunk(json!({"content": "I will write it."}), Value::Null),
+        chunk(json!({"tool_calls": [call]}), Value::Null),
+        chunk(json!({}), json!("length")),
+        "data: [DONE]\n\n".into(),
+    ];
+    let cases = [
+        (Reply::Status(200, cut_call.concat()), "I will write it.\n\nok"),
+        (Reply::Truncated("Half ".into()), "Half ok"),
+    ];
+    for (first, whole) in cases {
+        s.model.reply(first);
+        // Still being written when the client decides what to put between the two.
+        s.model.reply(Reply::Stall(Duration::from_secs(1)));
+        let (code, shown) = Terminal::open(&s, "chat go").end().await;
+        assert_eq!((code, shown), (0, format!("{whole}\n")));
+    }
+}
+
 const CONFIG: &str = r#"
 [app]
 owner = "mario"

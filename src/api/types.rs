@@ -203,6 +203,8 @@ pub(super) struct RunView {
 pub(super) struct ReplyView {
     pub(super) message: i64,
     pub(super) text: String,
+    /// The text was cut off and the next message goes on in the middle of it. Any other one starts after a blank line.
+    pub(super) continues: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -262,7 +264,11 @@ impl From<RunDetail> for RunView {
             created_at: run.created_at,
             ended_at: run.ended_at,
             steps: steps.into_iter().map(StepView::from).collect(),
-            reply: reply.map(|answer| ReplyView { message: answer.message, text: answer.text }),
+            reply: reply.map(|answer| ReplyView {
+                message: answer.message,
+                text: answer.text,
+                continues: answer.continues,
+            }),
         }
     }
 }

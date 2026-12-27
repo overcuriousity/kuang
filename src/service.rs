@@ -67,6 +67,8 @@ pub struct Answer {
     /// The last of the messages that the text is made of.
     pub message: i64,
     pub text: String,
+    /// The text was cut off, and the next message goes on in the middle of it.
+    pub continues: bool,
 }
 
 pub struct ServiceParts {
@@ -409,6 +411,9 @@ fn answer(messages: Vec<Message>) -> Option<Answer> {
         }
         answer.message = part.id;
         answer.text.push_str(&part.content);
+    }
+    if let Some(answer) = &mut answer {
+        answer.continues = continued;
     }
     answer
 }

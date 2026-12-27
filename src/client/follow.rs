@@ -290,10 +290,19 @@ impl<'a> Follower<'a> {
             self.catch_up(run, answer);
             self.show(outcome == Some(Outcome::Done))?;
         } else if let Some(draft) = draft {
-            if answer.is_empty() || rest(&self.text.saved, answer).is_none() {
-                self.catch_up_calls(run);
-                self.start_over();
-                self.screen.end_line();
+            match rest(&self.text.saved, answer).filter(|_| !answer.is_empty()) {
+                None => {
+                    self.catch_up_calls(run);
+                    self.start_over();
+                    self.screen.end_line();
+                }
+                // The draft may have been saved since.
+                Some(more) => {
+                    let continues = run.reply.as_ref().is_some_and(|reply| reply.continues);
+                    if if more.is_empty() { !continues } else { more.starts_with(BETWEEN) } {
+                        self.text.save(BETWEEN);
+                    }
+                }
             }
             self.text.push(&draft);
             self.show(false)?;
@@ -391,6 +400,9 @@ impl<'a> Follower<'a> {
         Ok(())
     }
 }
+
+/// What the server puts between two messages of one answer, unless the second goes on in the middle of the first.
+const BETWEEN: &str = "\n\n";
 
 /// As the events give it, so that a call looks the same either way.
 fn line(step: &Step) -> String {

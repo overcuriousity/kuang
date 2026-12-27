@@ -74,6 +74,8 @@ pub(super) struct Step {
 pub(super) struct Reply {
     pub(super) message: i64,
     pub(super) text: String,
+    #[serde(default)]
+    pub(super) continues: bool,
 }
 
 pub(super) enum Heard {
