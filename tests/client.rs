@@ -549,6 +549,42 @@ async fn a_second_ctrl_c_does_not_wait_for_the_run_to_stop() {
     assert!(start.elapsed() < Duration::from_secs(3), "{shown}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn input_that_does_not_end_is_explained() {
+    let s = setup().await;
+    let mut command = s.command();
+    command.args(["chat", "go"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut said = child.stderr.take().unwrap();
+    let line = tokio::task::spawn_blocking(move || {
+        let mut start = [0; 60];
+        said.read_exact(&mut start).map(|()| String::from_utf8_lossy(&start).into_owned())
+    });
+    let line = tokio::time::timeout(Duration::from_secs(10), line).await;
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let line = line.expect("nothing is said").unwrap().unwrap();
+    assert!(line.contains("standard input"), "{line}");
+}
+
+#[tokio::test]
+async fn only_a_closed_pipe_is_silent() {
+    let s = setup().await;
+    let full = || std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let (reader, closed) = std::io::pipe().unwrap();
+    drop(reader);
+    for (output, sentence) in [(Stdio::from(full()), "The output cannot be written"), (Stdio::from(closed), "")] {
+        s.model.reply(text("Two things."));
+        let mut command = s.command();
+        command.args(["chat", "go"]).stdin(Stdio::null()).stdout(output).stderr(Stdio::piped());
+        let out = tokio::task::spawn_blocking(move || command.spawn().unwrap().wait_with_output().unwrap());
+        let out = out.await.unwrap();
+        assert_eq!(code(&out), 1);
+        assert_eq!(stderr(&out).lines().count(), usize::from(!sentence.is_empty()), "{}", stderr(&out));
+        assert!(stderr(&out).contains(sentence), "{}", stderr(&out));
+    }
+}
+
 const CONFIG: &str = r#"
 [app]
 owner = "mario"

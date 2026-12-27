@@ -366,7 +366,7 @@ impl<'a> Follower<'a> {
         match outcome {
             Outcome::Done => {
                 if !self.screen.live {
-                    self.screen.print(answer)?;
+                    self.screen.print_whole(answer)?;
                 }
                 self.screen.end_line();
             }

@@ -15,6 +15,8 @@ const INPUT_BYTES: u64 = 800_000;
 const ARRIVAL: Duration = Duration::from_secs(5);
 /// The server gives a command it stops ten seconds to end.
 const STOPPING: Duration = Duration::from_secs(15);
+/// How long the standard input may take before its reader says what it waits for.
+const QUIET: Duration = Duration::from_secs(3);
 const RETRY: Duration = Duration::from_millis(500);
 /// A terminal keeps no more than this of a line and drops the rest without a word.
 const LINE_BYTES: usize = 4095;
@@ -26,12 +28,7 @@ pub(super) async fn chat(
 ) -> Result<Outcome, Error> {
     let server = Server::new(&Login::load()?)?;
     let piped = !std::io::stdin().is_terminal();
-    let input = if piped {
-        let too_long = || Error::Failed("The input is too long; send at most 200000 characters.".into());
-        interrupts.guard(async { terminal::piped(INPUT_BYTES).await?.ok_or_else(too_long) }).await?
-    } else {
-        String::new()
-    };
+    let input = if piped { interrupts.guard(input()).await? } else { String::new() };
     let talk = message.is_none() && !piped;
     let (text, attachment) = match message {
         Some(message) => (message, Some(input).filter(|input| !input.trim().is_empty())),
@@ -47,6 +44,21 @@ pub(super) async fn chat(
         return chat.talk().await;
     }
     chat.turn(&text, attachment.as_deref()).await
+}
+
+/// The standard input, which is not a terminal.
+async fn input() -> Result<String, Error> {
+    let input = terminal::piped(INPUT_BYTES);
+    tokio::pin!(input);
+    let read = match tokio::time::timeout(QUIET, &mut input).await {
+        Ok(read) => read?,
+        Err(_) => {
+            // A script or a service can hand down an input that never ends.
+            terminal::say("Still reading the message from standard input; add </dev/null if none is meant.");
+            input.await?
+        }
+    };
+    read.ok_or_else(|| Error::Failed("The input is too long; send at most 200000 characters.".into()))
 }
 
 async fn open(server: &Server, name: Option<&str>) -> Result<Thread, Error> {
@@ -123,8 +135,7 @@ impl Chat<'_> {
         let run = match sent {
             Sent::Run { run } => run,
             Sent::Reply { reply } => {
-                screen.print(&reply)?;
-                screen.end_line();
+                screen.print_whole(&reply)?;
                 return Ok(Outcome::Done);
             }
         };

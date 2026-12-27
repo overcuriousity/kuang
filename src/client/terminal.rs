@@ -115,9 +115,17 @@ impl Screen {
             self.end_line();
         }
         let mut out = io::stdout().lock();
-        out.write_all(text.as_bytes()).and_then(|()| out.flush()).map_err(|_| Error::Closed)?;
+        out.write_all(text.as_bytes()).and_then(|()| out.flush()).map_err(|error| match error.kind() {
+            io::ErrorKind::BrokenPipe => Error::Closed,
+            _ => Error::Failed(format!("The output cannot be written: {error}.")),
+        })?;
         self.cursor = if text.ends_with('\n') { Cursor::LineStart } else { Cursor::InAnswer };
         Ok(())
+    }
+
+    /// A text that ends its line, in one go, so that an error in any of it is noticed.
+    pub(super) fn print_whole(&mut self, text: &str) -> Result<(), Error> {
+        self.print(&format!("{text}{}", if text.is_empty() || text.ends_with('\n') { "" } else { "\n" }))
     }
 
     pub(super) fn end_line(&mut self) {
