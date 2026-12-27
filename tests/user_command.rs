@@ -18,8 +18,12 @@ base = ["local"]
 "#;
 
 fn user(dir: &Path, data: &Path, args: &[&str]) -> Output {
+    user_with(dir, CONFIG, data, args)
+}
+
+fn user_with(dir: &Path, config: &str, data: &Path, args: &[&str]) -> Output {
     let file = dir.join("config.toml");
-    std::fs::write(&file, CONFIG).unwrap();
+    std::fs::write(&file, config).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kuang"));
     for (k, _) in std::env::vars() {
         if k.starts_with("KUANG__") {
@@ -63,4 +67,13 @@ fn a_data_directory_that_may_not_be_entered_is_named_as_such() {
         assert!(!out.status.success() && stderr.contains(&sentence), "{stderr}");
     }
     assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+}
+
+#[test]
+fn accounts_can_be_managed_where_the_secrets_of_the_service_are_out_of_reach() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "model = \"m\"\napi_key = \"file:///run/credentials/kuang.service/model-key\"";
+    let out =
+        user_with(dir.path(), &CONFIG.replace("model = \"m\"", secret), &dir.path().join("data"), &["add", "bob"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }

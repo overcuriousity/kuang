@@ -162,14 +162,10 @@ fn check_config(config: Option<&Path>) -> Result<(), Error> {
     Ok(())
 }
 
-fn configuration(config: Option<&Path>) -> Result<(OcConfig, Settings), Error> {
-    let cfg: OcConfig = load(APP, config)?;
-    let settings = settings(&cfg)?;
-    Ok((cfg, settings))
-}
-
+/// For the commands about accounts. They run outside the service, which may be the only one to have its secrets.
 async fn open(config: Option<&Path>) -> Result<SqlitePool, Error> {
-    let (cfg, _) = configuration(config)?;
+    let cfg: OcConfig = load_for_check(APP, config)?;
+    settings(&cfg)?;
     db::open(&cfg.data_dir(APP)).await
 }
 
@@ -184,7 +180,8 @@ struct Ready {
 }
 
 async fn prepare(config: Option<&Path>) -> Result<Ready, Error> {
-    let (cfg, settings) = configuration(config)?;
+    let cfg: OcConfig = load(APP, config)?;
+    let settings = settings(&cfg)?;
     confinement(&cfg, &settings, config)?;
     // Before anything is touched, so that a second server started by mistake fails here.
     let listener =
