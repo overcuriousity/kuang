@@ -4,6 +4,24 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Added
+
+- Workers do longer work in the background, also several that wait for each other, and Kuang reports once all have ended. `[app.workers]` sets their time and number, `[app.profiles.<name>]` their tools.
+- Tasks: goals, reminders, and work that a worker does once, daily, weekly, monthly or at an interval. Their times follow `app.timezone`.
+- Pages for tasks and for each workflow. The chat page shows its workers and their calls that wait for approval, and marks threads with something new.
+- A deleted task can be brought back at once with Undo, and for 30 days from the Tasks page.
+- `kuang tasks` lists the tasks of all threads.
+- Commands in a conversation: `/tasks`, `/workers`, `/set` and `/restart`. `/restart` needs the systemd service and systemd 248 or later.
+- Settings for each thread: model server, language, without workers, rounds of tool calls in an answer, and calls in plain words.
+- `[app.plain_calls]` lets small models describe tasks and workers in plain words. `app.roles.translation` names the model that turns them into calls.
+- The API has routes for tasks, workers, workflows, the runs and the settings of a thread.
+
+### Changed
+
+- After three rounds of tool calls, an answer in the owner's threads gives the rest to a worker. `inline_rounds = 0` under `[app.workers]` keeps it as it was.
+- `kuang chat` shows reports, reminders and questions while it waits at the prompt. A question there is answered with the number of the call, such as `y 38`.
+- `/new` also ends the workers of the conversation before.
+
 ## [2026.12.0] - 2026-12-27
 
 ### Added

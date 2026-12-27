@@ -27,6 +27,48 @@ kuang chat
 
 Text piped into `kuang chat` without a message counts as your own words, so pipe text from elsewhere together with one: `kuang chat "summarise this" <page.txt`.
 
+## Workers
+
+Longer work goes to workers. They run in the background while you go on chatting, and one can wait for the results of others. Once all workers of a job have ended, Kuang tells you what they found. A stop of the server loses none of this: the work goes on at the next start.
+
+The chat page shows the workers with what each is doing, and a call of a worker that needs your approval. In the chat, `/workers` lists them, and `/workers cancel all` stops them. In the terminal you approve a call by its number, such as `y 38`.
+
+By default three workers run at the same time. Each has five minutes and can get as much again three times. `[app.workers]` changes this, and also after how many rounds of tool calls an answer has to give the rest to a worker. `[app.profiles.<name>]` says which tools a kind of worker has:
+
+```toml
+[app.profiles.news_worker]
+tools = ["search_web", "fetch_url", "write_file"]
+```
+
+## Tasks
+
+A task is a goal without a time, a reminder, or work that a worker does when it is due: once, every day, week or month, or at an interval. Ask for one in the chat, or add it on the Tasks page:
+
+```sh
+kuang chat "Remind me tomorrow at 09:00 to water the plants"
+```
+
+- The times are those of `app.timezone`, which is UTC until you set it.
+- If the server was off, a reminder comes late and says when it was due. Work that is more than a day late is left out.
+- A task whose worker fails five times in a row is paused, and Kuang tells you.
+- A deleted task can be brought back on the Tasks page for 30 days.
+
+`/tasks` lists the tasks of a chat, and `/tasks pause 2` pauses one; `resume`, `complete` and `delete` work the same way.
+
+### In the terminal
+
+`kuang tasks` lists the active and the paused tasks of all chats with the time each is due next. `--all` adds the completed ones, and `--json` is for scripts.
+
+## Settings of a thread
+
+A thread can differ from the configuration. `/set` lists its settings, `/set inline_rounds 5` changes one, and `/set inline_rounds default` takes it back; the chat page has them under "Settings of this thread".
+
+- `backend`: the model server that is asked first.
+- `language`: the language in which `/new` greets.
+- `lite`: `on` leaves workers out and does everything in the answer itself.
+- `inline_rounds`: rounds of tool calls in an answer before the rest goes to a worker; 0 is no limit.
+- `plain_calls`: `on` lets the model describe tasks and workers in plain words, which a second request turns into a call. It helps small models that get many arguments wrong.
+
 ## What commands can do
 
 Commands run without a terminal in `/var/lib/kuang/workspace`. They can write there and in the service's own `/tmp`, read the system's programs, and use the network, which includes this machine's own ports and the local network. They cannot read the configuration, the keys or the database. `[app.sandbox]` adds folders or turns the network off, and `[app.tools]` makes a tool ask first or turns it off.

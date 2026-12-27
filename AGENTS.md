@@ -16,7 +16,18 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.12.2/ma
 
 - `src/` one crate: the server and the command line in one binary.
 - `templates/`, `assets/` pages, CSS and JavaScript.
+- `prompts/` what the models are told; built into the binary, and replaced by files of the same names in `<data_dir>/prompts`.
 - `tests/` integration tests; run them as a normal user, not as root.
+
+## Background work
+
+A worker is a run in a hidden thread of its own; the tables `workflows`, `workers`, `worker_needs` and `tasks` say how runs belong together. `thread_settings` has what a thread sets for itself.
+
+- Only the keeper (`src/background/keeper.rs`) calls `Store::settle` and `Store::fire_due`: it releases, skips and stops workers, gives chats their reports, and fires tasks. Only the runner (`src/engine/runner.rs`) calls `Engine::advance`.
+- Each change of theirs is one transaction and finds out from the tables what is due, so that a kill at any moment neither loses nor repeats it. `tests/kill.rs` checks that.
+- Clones of a `Store` share the nudge that wakes the keeper. Clone the one there is; what a second `Store::new` changes is only seen up to a minute later.
+- What becomes due by itself needs its time in `Rounds::next_time`. Functions that depend on the time take `now`.
+- `prompts/` holds the prompts; the sentences around reports and results are in `src/engine/prompt.rs`. A change of the arguments of `task` or `worker_delegation` also concerns `prompts/translate_*.txt`, whose examples the tests carry out.
 
 ## Commands
 
