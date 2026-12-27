@@ -4,6 +4,7 @@
 
 mod support;
 
+use std::ops::{Deref, DerefMut};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,30 @@ use kuang::config::APP;
 use serde_json::{Value, json};
 use support::model_server::{ModelServer, Reply};
 use support::sandbox::{parent, pids, text, until_running};
+
+/// Does not outlive a failed assertion.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Deref for Running {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl DerefMut for Running {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
 
 struct Server {
     address: String,
@@ -50,14 +75,15 @@ base = ["local"]
     }
 
     /// Without a wrapper around it, so that the signal reaches the server itself.
-    async fn start(&self) -> Child {
-        let mut server = Command::new(env!("CARGO_BIN_EXE_kuang"))
+    async fn start(&self) -> Running {
+        let server = Command::new(env!("CARGO_BIN_EXE_kuang"))
             .env("KUANG__DATA_DIR", self.dir.path().join("data"))
             .arg("--config")
             .arg(self.dir.path().join("etc/config.toml"))
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let mut server = Running(server);
         let start = Instant::now();
         while std::net::TcpStream::connect(&self.address).is_err() {
             assert_eq!(server.try_wait().unwrap(), None);

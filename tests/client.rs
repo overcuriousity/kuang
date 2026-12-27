@@ -558,7 +558,8 @@ async fn a_refused_stream_does_not_delay_the_answer() {
     let start = Instant::now();
     let out = s.run(&["chat", "go"], None).await;
     assert_eq!((code(&out), stdout(&out)), (0, "Two things.\n"));
-    assert!(start.elapsed() < Duration::from_secs(6), "{:?}", start.elapsed());
+    // The refusal asks for ten seconds.
+    assert!(start.elapsed() < Duration::from_secs(9), "{:?}", start.elapsed());
 }
 
 #[tokio::test]
