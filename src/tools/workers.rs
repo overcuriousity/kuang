@@ -26,6 +26,8 @@ const NO_TARGET: &str = "Give target as the number of a worker, such as 12, or a
 const TARGET_IS_FOR_CANCEL: &str = "target is only for the action cancel; leave it out or set action to cancel.";
 const NONE_BEFORE: &str = "No worker was started before this one in the same answer; name the ones to wait for in \
 depends_on, or leave depends_on_previous out.";
+const NONE_DESCRIBED: &str = "This description has no worker before this one; describe steps that need each other in \
+one call, or give the numbers of the workers to wait for.";
 const REFUSED_BEFORE: &str = "A worker that this answer asked for before this one was refused, so this one was not \
 started either; ask for both again.";
 const TOO_MANY_OPEN: &str = "There are already 20 open workers; wait for their results or cancel some.";
@@ -210,12 +212,14 @@ impl Toolbox {
             );
         }
         if order.depends_on_previous {
-            if self.store.refused_spawn(caller.run, WORKER_DELEGATION, INTERRUPTED).await? {
+            let described = self.store.described_with(caller.run, caller.call).await?;
+            let among = described.as_deref();
+            if self.store.refused_spawn(caller.run, WORKER_DELEGATION, INTERRUPTED, among).await? {
                 return Err(REFUSED_BEFORE.into());
             }
-            let before = self.store.spawned_in(caller.run, caller.message).await?;
+            let before = self.store.spawned_in(caller.run, caller.message, among).await?;
             if before.is_empty() {
-                return Err(NONE_BEFORE.into());
+                return Err(if among.is_some() { NONE_DESCRIBED } else { NONE_BEFORE }.into());
             }
             needs.extend(before);
         }

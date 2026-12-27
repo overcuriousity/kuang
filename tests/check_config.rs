@@ -67,6 +67,8 @@ fn a_role_must_name_a_configured_backend() {
     assert_refused(&toml, "app.roles.base names x, which is not in app.backends.");
     let toml = config("owner = \"alice\"", &format!("{BACKEND}compaction = [\"y\"]\n"));
     assert_refused(&toml, "app.roles.compaction names y, which is not in app.backends.");
+    let toml = config("owner = \"alice\"", &format!("{BACKEND}translation = [\"z\"]\n"));
+    assert_refused(&toml, "app.roles.translation names z, which is not in app.backends.");
 }
 
 #[test]

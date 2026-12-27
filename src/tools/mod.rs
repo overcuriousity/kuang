@@ -7,6 +7,7 @@ pub mod redact;
 pub mod rescue;
 mod shell;
 pub mod tasks;
+pub mod translate;
 mod web;
 pub mod workers;
 

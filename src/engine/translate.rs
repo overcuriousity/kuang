@@ -1,0 +1,177 @@
+//! Has a model turn a call in plain words into calls with arguments, before anything is done with it.
+
+use std::time::Instant;
+
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+
+use crate::engine::advance::{Advance, CANCELLED, Engine};
+use crate::engine::compact::question;
+use crate::engine::scope::Scope;
+use crate::error::Error;
+use crate::llm::{Finish, LlmError, Request};
+use crate::store::{
+    Asker, Message, NewMessage, Role, Run, StepEnd, StepKind, StepStatus, TaskFilter, TaskStatus, ToolCall, Usage,
+};
+use crate::tools::defs::{TASK, ToolDef};
+use crate::tools::translate::{Translated, calls, list_of_tasks, read};
+
+/// How often a model is asked for one description.
+const ATTEMPTS: u32 = 2;
+const AGAIN: &str = "That cannot be used. Answer with the JSON only: one object with the arguments of a call, or an \
+array of such objects.";
+const NOT_UNDERSTOOD: &str = "This call could not be understood; make it again in simpler words, with one thing in each \
+call.";
+const TOO_LONG: &str = "This description is too long to be translated; say it in fewer words.";
+
+struct Translation {
+    /// The arguments of the calls, or the answer to the call that was described.
+    made: Result<Vec<Map<String, Value>>, String>,
+    backend: Option<String>,
+    usage: Usage,
+}
+
+impl Engine {
+    /// The step that puts calls with arguments in the place of `call`, or answers it when that cannot be done. `message`
+    /// holds the call.
+    #[expect(clippy::too_many_arguments, reason = "all of them say which call it is")]
+    pub(super) async fn translate(
+        &self,
+        run: &Run,
+        scope: &Scope,
+        message: &Message,
+        call: &ToolCall,
+        tool: &ToolDef,
+        description: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Advance, Error> {
+        let (store, redactor) = (&self.parts.store, &self.parts.redactor);
+        // Reading the JSON can have uncovered one that was written with escapes.
+        let description = redactor.clean(description);
+        let input = json!({"tool": tool.name, "description": description});
+        let (kind, started) = (StepKind::Translation, StepStatus::Started);
+        let step = store.begin_step(run.id, kind, started, "translation", Some(&call.id), &input).await?;
+        let began = Instant::now();
+        let translated = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            translated = self.translation(run, scope, tool, &description) => Some(translated?),
+        };
+        let mut end = StepEnd {
+            status: StepStatus::Failed,
+            output: CANCELLED.to_owned(),
+            backend: None,
+            usage: Usage::default(),
+            outside: false,
+            elapsed: began.elapsed(),
+        };
+        let Some(Translation { made, backend, usage }) = translated else {
+            store.end_step(step.id, end, Vec::new()).await?;
+            return self.standing(run.id).await;
+        };
+        (end.backend, end.usage) = (backend, usage);
+        match made {
+            Ok(arguments) => {
+                let arguments = arguments.into_iter().map(|args| redactor.clean(&Value::Object(args).to_string()));
+                let calls = calls(call, arguments.collect(), &message.tool_calls, |id| redactor.clean(id));
+                end.status = StepStatus::Done;
+                // `Store::described_with` looks for the ids.
+                end.output = Value::from_iter(calls.iter().map(shown)).to_string();
+                store.replace_call(step.id, end, message.id, call, &calls).await?;
+            }
+            Err(sentence) => {
+                let sentence = redactor.clean(&sentence);
+                end.output.clone_from(&sentence);
+                store.end_step(step.id, end, vec![result(call, sentence)]).await?;
+            }
+        }
+        self.standing(run.id).await
+    }
+
+    async fn translation(
+        &self,
+        run: &Run,
+        scope: &Scope,
+        tool: &ToolDef,
+        description: &str,
+    ) -> Result<Translation, Error> {
+        let mut usage = Usage::default();
+        if let Some(args) = list_of_tasks(&tool.name, description) {
+            return Ok(Translation { made: Ok(vec![args]), backend: None, usage });
+        }
+        let parts = &self.parts;
+        let numbers = self.numbers(run, scope, tool).await?;
+        let now = OffsetDateTime::now_utc();
+        let prompt = parts.prompts.translation(tool, &numbers, now, &parts.timezone, description);
+        let mut messages = vec![question(prompt.ok_or(Error::Impossible)?)];
+        let mut backend = None;
+        for _ in 0..ATTEMPTS {
+            let max_tokens = parts.translation.primary().max_tokens;
+            let request = Request { system: "", messages: &messages, tools: &[], max_tokens };
+            let (completion, name) = match parts.translation.call(&request, &mut |_| {}).await {
+                Ok(answered) => answered,
+                Err(error) => {
+                    let sentence = match error.error {
+                        // Its own sentence is about the conversation.
+                        LlmError::ContextTooLarge => TOO_LONG.to_owned(),
+                        _ => format!("The call could not be translated. {error}"),
+                    };
+                    let backend = Some(error.backend).filter(|name| !name.is_empty());
+                    return Ok(Translation { made: Err(sentence), backend, usage });
+                }
+            };
+            backend = Some(name);
+            usage.input = usage.input.saturating_add(completion.usage.input);
+            usage.output = usage.output.saturating_add(completion.usage.output);
+            // One that was cut off can lack calls, however complete it looks.
+            match read(&completion.content).filter(|_| completion.finish != Finish::Length) {
+                Some(Translated::Calls(calls)) => return Ok(Translation { made: Ok(calls), backend, usage }),
+                Some(Translated::Refused(sentence)) => {
+                    return Ok(Translation { made: Err(sentence), backend, usage });
+                }
+                None => {}
+            }
+            messages.push(Message { role: Role::Assistant, ..question(parts.redactor.clean(&completion.content)) });
+            messages.push(question(AGAIN.to_owned()));
+        }
+        Ok(Translation { made: Err(NOT_UNDERSTOOD.to_owned()), backend, usage })
+    }
+
+    /// A sentence with the numbers of the tasks or workers that a call of the run may name.
+    async fn numbers(&self, run: &Run, scope: &Scope, tool: &ToolDef) -> Result<String, Error> {
+        let store = &self.parts.store;
+        let (what, numbers): (_, Vec<i64>) = if tool.name == TASK {
+            let thread = scope.worker.as_ref().map_or(run.thread_id, |worker| worker.thread);
+            let tasks = store.tasks_in(thread, TaskFilter::Only(TaskStatus::Active)).await?;
+            ("active tasks", tasks.iter().map(|task| task.id).collect())
+        } else {
+            let asker = if scope.worker.is_some() { Asker::Worker(run.id) } else { Asker::Chat(run.thread_id) };
+            let known = store.known_workers(asker).await?;
+            let open = known.iter().filter(|worker| !worker.status.has_ended());
+            ("open workers", open.map(|worker| worker.worker).collect())
+        };
+        if numbers.is_empty() {
+            return Ok(format!("There are no {what}."));
+        }
+        let numbers: Vec<String> = numbers.iter().map(i64::to_string).collect();
+        Ok(format!("Numbers of the {what}: {}.", numbers.join(", ")))
+    }
+}
+
+/// A call as the output of the step has it.
+fn shown(call: &ToolCall) -> Value {
+    let arguments = serde_json::from_str(&call.arguments).unwrap_or_else(|_| Value::from(call.arguments.as_str()));
+    json!({"id": call.id, "arguments": arguments})
+}
+
+fn result(call: &ToolCall, content: String) -> NewMessage {
+    NewMessage {
+        role: Role::Tool,
+        content,
+        tool_calls: Vec::new(),
+        call_id: Some(call.id.clone()),
+        hidden: false,
+        outside: false,
+    }
+}

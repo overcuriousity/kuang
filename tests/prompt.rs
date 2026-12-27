@@ -136,11 +136,18 @@ fn a_prompt_file_on_disk_replaces_the_built_in_one() {
     std::fs::write(data.path().join("prompts/worker.txt"), "My own worker.\n").unwrap();
     std::fs::write(data.path().join("prompts/compaction.txt"), "Shorter: {history}\n").unwrap();
     std::fs::write(data.path().join("prompts/seed/de.txt"), "Hallo.\n").unwrap();
+    let translation = "{numbers} {now}\n{description}\n{arguments}\n";
+    std::fs::write(data.path().join("prompts/translate_task.txt"), translation).unwrap();
     let prompts = prompts(data.path());
     let system = prompts.system(&defs(), now(), "UTC", None, None);
     assert!(system.starts_with("My own base.\n\n# Outside content\n\n"), "{system}");
     let worker = prompts.worker(&defs(), now(), "UTC", None);
     assert!(worker.starts_with("My own worker.\n\n# Outside content\n\n"), "{worker}");
+    let text = |tool: &str| prompts.translation(&only(&[tool])[0], "No tasks.", now(), "UTC", "Rest");
+    let own = text("task").unwrap();
+    assert!(own.starts_with("No tasks. Saturday, 2026-12-26 23:30 (UTC, UTC+00:00)\nRest\n- action ("), "{own}");
+    assert!(text("worker_delegation").unwrap().starts_with("You translate a description"));
+    assert!(text("fetch_url").is_none());
     assert_eq!(prompts.compaction("USER: {history}"), "Shorter: USER: {history}");
     assert_eq!(prompts.seed("de"), "Hallo.");
     assert_eq!(prompts.seed("fr"), built_in().seed("fr"));

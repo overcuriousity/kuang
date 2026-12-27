@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT run_id AS \"run_id!\" FROM workers WHERE parent_run = ? AND asked_message = ? ORDER BY run_id",
+  "query": "SELECT run_id AS \"run_id!\" FROM workers WHERE parent_run = ?1 AND asked_message = ?2\n               AND (?3 IS NULL OR asked_call IN (SELECT value FROM json_each(?3))) ORDER BY run_id",
   "describe": {
     "columns": [
       {
@@ -16,11 +16,11 @@
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 3
     },
     "nullable": [
       false
     ]
   },
-  "hash": "f50d00e9a156dbaf0db35c1c2fb770fde3bb5cbd7a2ac40daa8ae1b55968e6fc"
+  "hash": "feaac397c7c83db2dd070b736c6eb9e018192938c6f2af040eecab0f0f54c67e"
 }

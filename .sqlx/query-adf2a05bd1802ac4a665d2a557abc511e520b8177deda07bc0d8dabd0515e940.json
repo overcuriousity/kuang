@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT call_id AS \"call_id!\" FROM steps\n               WHERE run_id = ? AND status = 'started' AND ended_at IS NULL AND call_id IS NOT NULL",
+  "query": "SELECT call_id AS \"call_id!\" FROM steps\n               WHERE run_id = ? AND kind = 'tool' AND status = 'started' AND ended_at IS NULL AND call_id IS NOT NULL",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       true
     ]
   },
-  "hash": "e96e522fb6b3213a32972842c2b90ca416edd5b666aef840c87f62ae92b537e4"
+  "hash": "adf2a05bd1802ac4a665d2a557abc511e520b8177deda07bc0d8dabd0515e940"
 }

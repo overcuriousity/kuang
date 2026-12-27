@@ -27,6 +27,7 @@ pub struct Settings {
     pub sandbox: SandboxSettings,
     pub tools: BTreeMap<String, Permission>,
     pub workers: Workers,
+    pub plain_calls: PlainCalls,
     /// With the built-in ones.
     #[serde(deserialize_with = "profiles")]
     pub profiles: BTreeMap<String, Profile>,
@@ -47,6 +48,7 @@ impl Default for Settings {
             sandbox: SandboxSettings::default(),
             tools: BTreeMap::new(),
             workers: Workers::default(),
+            plain_calls: PlainCalls::default(),
             profiles: built_in_profiles(),
         }
     }
@@ -104,6 +106,8 @@ pub struct Roles {
     pub base: Vec<String>,
     /// Empty means the same as `base`.
     pub compaction: Vec<String>,
+    /// Empty means the same as `base`.
+    pub translation: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -177,6 +181,13 @@ impl Default for Workers {
     fn default() -> Self {
         Self { seconds: 300, extensions: 3, rounds: 60, parallel: 3, inline_rounds: 3 }
     }
+}
+
+/// Calls that the model describes in plain words, for models that get many arguments wrong.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PlainCalls {
+    pub enabled: bool,
 }
 
 /// What a worker is for, as far as its tools say so.
@@ -311,7 +322,8 @@ impl Settings {
         if self.roles.base.is_empty() {
             return refuse("Set app.roles.base to the name of a backend.");
         }
-        for (role, used) in [("base", &self.roles.base), ("compaction", &self.roles.compaction)] {
+        let Roles { base, compaction, translation } = &self.roles;
+        for (role, used) in [("base", base), ("compaction", compaction), ("translation", translation)] {
             if let Some(name) = used.iter().find(|n| !names.contains(n.as_str())) {
                 return refuse(format!("app.roles.{role} names {name}, which is not in app.backends."));
             }

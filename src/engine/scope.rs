@@ -19,12 +19,24 @@ pub struct Scope {
     pub limits: Limits,
     pub worker: Option<Worker>,
     pub lite: bool,
+    /// The model describes its calls about tasks and workers in plain words.
+    pub plain_calls: bool,
 }
 
 impl Scope {
     /// Of a chat run that a user began.
     pub fn chat(owner: bool, limits: Limits) -> Self {
-        Self { owner, kind: RunKind::Chat, depth: 0, hops: 0, profile: None, limits, worker: None, lite: false }
+        Self {
+            owner,
+            kind: RunKind::Chat,
+            depth: 0,
+            hops: 0,
+            profile: None,
+            limits,
+            worker: None,
+            lite: false,
+            plain_calls: false,
+        }
     }
 
     pub fn can_start_workers(&self) -> bool {
@@ -39,10 +51,14 @@ impl Scope {
 }
 
 impl Engine {
+    pub(super) fn scope_of_chats(&self, owner: bool) -> Scope {
+        Scope { plain_calls: self.parts.plain_calls, ..Scope::chat(owner, self.parts.limits.clone()) }
+    }
+
     pub(super) async fn scope(&self, run: &Run) -> Result<Scope, Error> {
         let parts = &self.parts;
         let owner = parts.path.is_owner(&parts.store.username(run).await?);
-        let chat = Scope { kind: run.kind, hops: run.hops, ..Scope::chat(owner, parts.limits.clone()) };
+        let chat = Scope { kind: run.kind, hops: run.hops, ..self.scope_of_chats(owner) };
         if run.kind != RunKind::Worker {
             return Ok(chat);
         }

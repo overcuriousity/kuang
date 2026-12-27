@@ -69,6 +69,8 @@ pub fn service(
         store: store.clone(),
         base: pool(&settings.roles.base),
         compaction: pool(&settings.roles.compaction),
+        translation: pool(&settings.roles.translation),
+        plain_calls: settings.plain_calls.enabled,
         path: ToolPath::new(store.clone(), tools, settings.clone(), redactor.clone(), events.clone()),
         prompts: prompts.clone(),
         limits: settings.limits.clone(),

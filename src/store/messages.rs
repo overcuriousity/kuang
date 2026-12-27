@@ -140,6 +140,35 @@ impl Store {
         Ok(true)
     }
 
+    /// Ends the translation of a call and puts what was made of it in the place of the call. False, with nothing changed,
+    /// when the step has ended.
+    pub async fn replace_call(
+        &self,
+        step: i64,
+        end: StepEnd,
+        message: i64,
+        call: &ToolCall,
+        calls: &[ToolCall],
+    ) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        if runs::close_step(&mut tx, step, end, Vec::new(), None).await?.is_none() {
+            return Ok(false);
+        }
+        let saved = sqlx::query_scalar!(
+            r#"SELECT tool_calls AS "tool_calls: Json<Vec<ToolCall>>" FROM messages WHERE id = ?"#,
+            message
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut saved = saved.map(|calls| calls.0).unwrap_or_default();
+        let at = saved.iter().position(|saved| saved == call).ok_or(Error::Impossible)?;
+        saved.splice(at..=at, calls.iter().cloned());
+        let saved = Json(saved);
+        sqlx::query!("UPDATE messages SET tool_calls = ? WHERE id = ?", saved, message).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Archives the conversation and queues the first run of a new one. Nothing is changed, and nothing returned,
     /// while a run of the thread has not ended.
     pub async fn start_over(&self, thread: i64, first: NewMessage) -> Result<Option<Run>, Error> {

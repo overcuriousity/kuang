@@ -7,10 +7,10 @@ use time::OffsetDateTime;
 
 use crate::error::Error;
 use crate::store::{RunStatus, Summary, Task, WorkerState};
-use crate::tools::defs::{TOOL_NAMES, ToolDef};
+use crate::tools::defs::{TASK, TOOL_NAMES, ToolDef, WORKER_DELEGATION};
 use crate::tools::path::{marked, one_line, without_marks};
-use crate::tools::shorten;
 use crate::tools::tasks::standing;
+use crate::tools::{shorten, translate};
 
 /// Of the text that a worker is given from each one it needs.
 const RESULT_CHARS: usize = 8_000;
@@ -21,9 +21,20 @@ const REASON_CHARS: usize = 500;
 const MOST_TASKS: usize = 20;
 
 const HISTORY: &str = "{history}";
+const ARGUMENTS: &str = "{arguments}";
+const NOW: &str = "{now}";
+const NUMBERS: &str = "{numbers}";
+const DESCRIPTION: &str = "{description}";
 const OUTSIDE_SECTION: &str = "outside content";
+/// What a section requires that is only for calls described in plain words, or only for the others.
+const PLAIN: &str = "plain_calls";
+const STRUCTURED: &str = "structured_calls";
 const BASE: &str = include_str!("../../prompts/base.txt");
 const WORKER: &str = include_str!("../../prompts/worker.txt");
+const TRANSLATIONS: [(&str, &str); 2] = [
+    (TASK, include_str!("../../prompts/translate_task.txt")),
+    (WORKER_DELEGATION, include_str!("../../prompts/translate_worker_delegation.txt")),
+];
 const FALLBACK_LANGUAGE: &str = "en";
 const SEEDS: [(&str, &str); 7] = [
     ("de", include_str!("../../prompts/seed/de.txt")),
@@ -40,6 +51,8 @@ pub struct Prompts {
     base: Vec<Section>,
     worker: Vec<Section>,
     compaction: String,
+    /// By the tool whose calls they are for.
+    translations: Vec<(&'static str, String)>,
     seeds: Vec<(&'static str, String)>,
 }
 
@@ -60,10 +73,21 @@ impl Prompts {
         let worker = system_prompt(&dir.join("worker.txt"), WORKER)?;
 
         let path = dir.join("compaction.txt");
-        let compaction = read(&path, include_str!("../../prompts/compaction.txt"))?;
-        if !compaction.contains(HISTORY) {
-            return Err(unusable(&path, "lacks {history}; add it where the conversation belongs"));
-        }
+        let compaction =
+            template(&path, include_str!("../../prompts/compaction.txt"), &[(HISTORY, "the conversation belongs")])?;
+
+        let places = [
+            (ARGUMENTS, "the arguments of the tool belong"),
+            (NOW, "the current time belongs"),
+            (NUMBERS, "the numbers of tasks or workers belong"),
+            (DESCRIPTION, "the description belongs"),
+        ];
+        let translations = TRANSLATIONS
+            .iter()
+            .map(|(tool, built_in)| {
+                Ok((*tool, template(&dir.join(format!("translate_{tool}.txt")), built_in, &places)?))
+            })
+            .collect::<Result<_, Error>>()?;
 
         let seeds = SEEDS
             .iter()
@@ -72,7 +96,7 @@ impl Prompts {
                 Ok((*language, text))
             })
             .collect::<Result<_, Error>>()?;
-        Ok(Self { base, worker, compaction, seeds })
+        Ok(Self { base, worker, compaction, translations, seeds })
     }
 
     pub fn system(
@@ -99,6 +123,35 @@ impl Prompts {
     pub fn compaction(&self, history: &str) -> String {
         self.compaction.replace(HISTORY, history)
     }
+
+    /// For the model that turns a description into calls of this tool. `numbers` is a sentence with those of the tasks or
+    /// workers that the call may name. Nothing for a tool that is not described.
+    pub fn translation(
+        &self,
+        tool: &ToolDef,
+        numbers: &str,
+        now: OffsetDateTime,
+        timezone: &str,
+        description: &str,
+    ) -> Option<String> {
+        let (_, text) = self.translations.iter().find(|(name, _)| *name == tool.name)?;
+        // The description last, because it can have any text in it.
+        Some(
+            text.replace(ARGUMENTS, &translate::arguments(tool))
+                .replace(NOW, &local(now, timezone))
+                .replace(NUMBERS, numbers)
+                .replace(DESCRIPTION, description),
+        )
+    }
+}
+
+/// A prompt with places in it that are filled in later, each with what belongs there.
+fn template(path: &Path, built_in: &str, places: &[(&str, &str)]) -> Result<String, Error> {
+    let text = read(path, built_in)?;
+    match places.iter().find(|(place, _)| !text.contains(place)) {
+        Some((place, what)) => Err(unusable(path, &format!("lacks {place}; add it where {what}"))),
+        None => Ok(text),
+    }
 }
 
 fn system_prompt(path: &Path, built_in: &str) -> Result<Vec<Section>, Error> {
@@ -106,9 +159,10 @@ fn system_prompt(path: &Path, built_in: &str) -> Result<Vec<Section>, Error> {
     if prompt.is_empty() {
         return Err(unusable(path, "has no text in it; add some or remove the file"));
     }
-    let known = |word: &&str| ["always", "tools"].contains(word) || TOOL_NAMES.contains(word);
+    let known = |word: &&str| ["always", "tools", PLAIN, STRUCTURED].contains(word) || TOOL_NAMES.contains(word);
     if let Some(word) = prompt.iter().flat_map(|s| &s.requires).flat_map(|r| r.split('|')).find(|word| !known(word)) {
-        let what = format!("requires {word}, which is not known; use always, tools or a tool name");
+        let what =
+            format!("requires {word}, which is not known; use always, tools, {PLAIN}, {STRUCTURED} or a tool name");
         return Err(unusable(path, &what));
     }
     // It guards against what tools bring in, so a file of the user's own cannot drop it.
@@ -127,9 +181,12 @@ fn assembled(
     summary: Option<&Summary>,
     tasks: Option<&TaskList>,
 ) -> String {
+    let plain = tools.iter().any(translate::is_plain);
     let has_one = |name: &str| match name {
         "always" => true,
         "tools" => !tools.is_empty(),
+        PLAIN => plain,
+        STRUCTURED => !plain,
         name => tools.iter().any(|tool| tool.name == name),
     };
     let has = |names: &String| names.split('|').any(has_one);

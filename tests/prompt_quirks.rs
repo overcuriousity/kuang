@@ -225,6 +225,9 @@ fn an_unusable_prompt_file_is_an_error_that_names_it() {
         ("compaction.txt", b" \n"),
         ("seed/ja.txt", b"\xff\xfe"),
         ("compaction.txt", b"No place for it."),
+        ("translate_task.txt", b""),
+        ("translate_task.txt", b"{arguments} {numbers} {description}"),
+        ("translate_worker_delegation.txt", b"{arguments} {now} {numbers}"),
         ("base.txt", b"<!-- section: core requires: always -->\n"),
     ] {
         let data = tempfile::tempdir().unwrap();

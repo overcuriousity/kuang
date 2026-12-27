@@ -6,6 +6,7 @@ pub mod prompt;
 mod recover;
 mod runner;
 pub mod scope;
+mod translate;
 
 pub use advance::{Advance, Engine, EngineParts};
 pub(crate) use answer::{TEXT_CUT_OFF, asks_to_go_on};

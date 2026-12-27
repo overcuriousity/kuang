@@ -18,7 +18,7 @@ use crate::store::{
 use crate::tools::args::{check_args, coerce_args, parse_args};
 use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
-use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox};
+use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox, translate};
 
 const DECLINED: &str = "The owner declined this call.";
 const NO_OWNER: &str =
@@ -94,7 +94,19 @@ impl ToolPath {
         self.tools.defs()
     }
 
-    /// The tools the model is told about in a run, and the only ones it can call.
+    /// The tools as the model is told of them in a run.
+    pub(crate) fn shown(&self, scope: &Scope) -> Vec<ToolDef> {
+        let plain = |def: &ToolDef| scope.plain_calls.then(|| translate::plain(def)).flatten();
+        self.defs(scope).map(|def| plain(def).unwrap_or_else(|| def.clone())).collect()
+    }
+
+    /// The tool and what is to be done with it, for a call that has to be translated before it can be made.
+    pub(crate) fn described(&self, scope: &Scope, call: &ToolCall) -> Option<(&ToolDef, String)> {
+        let description = translate::description(call).filter(|_| scope.plain_calls)?;
+        Some((self.defs(scope).find(|def| def.name == call.name)?, description))
+    }
+
+    /// The tools that can be called in a run, with all their arguments.
     pub fn defs(&self, scope: &Scope) -> impl Iterator<Item = &ToolDef> {
         self.tools.defs_at(scope.depth).filter(|def| self.may_use(scope, &def.name))
     }
@@ -192,6 +204,9 @@ impl ToolPath {
         }
         let checked = self.usable(&call.name, scope).and_then(|def| {
             let args = parsed.as_ref().map_err(Clone::clone)?;
+            if scope.plain_calls && translate::describes(&def.name, args) {
+                return Err(translate::NOT_ALONE.into());
+            }
             check_args(def, args)?;
             Ok((def, coerce_args(def, args)))
         });

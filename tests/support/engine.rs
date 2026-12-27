@@ -66,6 +66,8 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
         store,
         base: pool(&settings.roles.base),
         compaction: pool(&settings.roles.compaction),
+        translation: pool(&settings.roles.translation),
+        plain_calls: settings.plain_calls.enabled,
         path,
         prompts: Prompts::load(place.workspace.parent().unwrap()).unwrap(),
         limits: settings.limits.clone(),

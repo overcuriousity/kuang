@@ -40,6 +40,9 @@ pub struct EngineParts {
     pub base: Pool,
     /// Empty means the same as `base`.
     pub compaction: Pool,
+    /// Empty means the same as `base`.
+    pub translation: Pool,
+    pub plain_calls: bool,
     pub path: ToolPath,
     pub prompts: Prompts,
     pub limits: Limits,
@@ -68,8 +71,10 @@ struct Listed {
 
 impl Engine {
     pub fn new(mut parts: EngineParts) -> Self {
-        if parts.compaction.is_empty() {
-            parts.compaction = parts.base.clone();
+        for role in [&mut parts.compaction, &mut parts.translation] {
+            if role.is_empty() {
+                *role = parts.base.clone();
+            }
         }
         Self { parts, drafts: Mutex::default(), listed: Mutex::default() }
     }
@@ -97,7 +102,7 @@ impl Engine {
     }
 
     fn frame<'a>(&self, scope: &'a Scope, tasks: Option<TaskList>, time: OffsetDateTime) -> Frame<'a> {
-        Frame { scope, tools: self.parts.path.defs(scope).cloned().collect(), tasks, time }
+        Frame { scope, tools: self.parts.path.shown(scope), tasks, time }
     }
 
     /// As the next run of a chat thread would have it.
@@ -141,7 +146,7 @@ impl Engine {
 
     /// Of a chat thread, whichever run of it is next.
     pub(super) fn chat_scope(&self, conversation: &Conversation) -> Scope {
-        Scope::chat(self.parts.path.is_owner(&conversation.user), self.parts.limits.clone())
+        self.scope_of_chats(self.parts.path.is_owner(&conversation.user))
     }
 
     /// False when the step no longer waits for a decision. The caller then has to wake its thread.
@@ -229,7 +234,10 @@ impl Engine {
         }
 
         if let Some((message, call)) = first_open_call(own()) {
-            return match self.parts.path.execute(&run, &scope, message, call, cancel).await? {
+            if let Some((tool, description)) = self.parts.path.described(&scope, call) {
+                return self.translate(&run, &scope, message, call, tool, &description, cancel).await;
+            }
+            return match self.parts.path.execute(&run, &scope, message.id, call, cancel).await? {
                 Outcome::Done => Ok(Advance::Again),
                 Outcome::NeedsApproval => self.wait(&run).await,
                 Outcome::Cancelled => self.standing(run.id).await,
@@ -439,10 +447,10 @@ fn is_waiting(step: &Step) -> bool {
 }
 
 /// With the message that holds it. Matched in order, because some servers repeat ids between answers.
-fn first_open_call<'a>(messages: impl Iterator<Item = &'a Message>) -> Option<(i64, &'a ToolCall)> {
-    let mut open: Vec<(i64, &ToolCall)> = Vec::new();
+fn first_open_call<'a>(messages: impl Iterator<Item = &'a Message>) -> Option<(&'a Message, &'a ToolCall)> {
+    let mut open: Vec<(&Message, &ToolCall)> = Vec::new();
     for message in messages {
-        open.extend(message.tool_calls.iter().map(|call| (message.id, call)));
+        open.extend(message.tool_calls.iter().map(|call| (message, call)));
         if let Some(at) = message.call_id.as_ref().and_then(|id| open.iter().position(|(_, call)| call.id == *id)) {
             open.remove(at);
         }

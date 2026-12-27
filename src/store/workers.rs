@@ -157,18 +157,45 @@ impl Store {
         Ok(added_by(&mut db, run, message, call).await?.map(Made::Task))
     }
 
-    /// Whether a call for a worker in the last answer of the run came to nothing. `interrupted` is the output of a step
+    /// The ids of all the calls that were made of the same description as this one of the last answer, in a list as JSON.
+    /// Nothing when the model made the call itself.
+    pub async fn described_with(&self, run: i64, call: &str) -> Result<Option<String>, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT (SELECT json_group_array(json_extract(value, '$.id')) FROM json_each(steps.output)) AS "ids!: String"
+               FROM steps WHERE run_id = ?1 AND kind = 'translation' AND status = 'done'
+               AND seq > (SELECT COALESCE(MAX(seq), 0) FROM steps WHERE run_id = ?1 AND kind = 'model')
+               -- The output of any other step need not be JSON, and the conditions are checked in any order.
+               AND EXISTS (SELECT 1 FROM json_each(CASE WHEN kind = 'translation' AND status = 'done' THEN output END)
+                           WHERE json_extract(value, '$.id') = ?2) LIMIT 1"#,
+            run,
+            call
+        )
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Whether a call for a worker in the last answer of the run came to nothing, also one that could not be translated.
+    /// `among` are the ids that count, as [`Store::described_with`] gives them. `interrupted` is the output of a step
     /// whose call was made again.
-    pub async fn refused_spawn(&self, run: i64, tool: &str, interrupted: &str) -> Result<bool, Error> {
+    pub async fn refused_spawn(
+        &self,
+        run: i64,
+        tool: &str,
+        interrupted: &str,
+        among: Option<&str>,
+    ) -> Result<bool, Error> {
         let refused = sqlx::query!(
             r#"SELECT id AS "id!" FROM steps
-               WHERE run_id = ?1 AND kind = 'tool' AND name = ?2 AND status = 'failed' AND output IS NOT ?3
+               WHERE run_id = ?1 AND status = 'failed' AND output IS NOT ?3
+               AND CASE kind WHEN 'tool' THEN name WHEN 'translation' THEN json_extract(input, '$.tool') END = ?2
+               AND (?4 IS NULL OR call_id IN (SELECT value FROM json_each(?4)))
                AND COALESCE(json_extract(input, '$.action'), 'spawn') NOT IN ('status','cancel')
                AND seq > (SELECT COALESCE(MAX(seq), 0) FROM steps WHERE run_id = ?1 AND kind = 'model')
                LIMIT 1"#,
             run,
             tool,
-            interrupted
+            interrupted,
+            among
         )
         .fetch_optional(&self.pool)
         .await?;
@@ -199,12 +226,15 @@ impl Store {
         .await?)
     }
 
-    /// The workers that the calls in this message of the run have started so far.
-    pub async fn spawned_in(&self, run: i64, message: i64) -> Result<Vec<i64>, Error> {
+    /// The workers that the calls in this message of the run have started so far. `among` are the ids of those that count,
+    /// as [`Store::described_with`] gives them.
+    pub async fn spawned_in(&self, run: i64, message: i64, among: Option<&str>) -> Result<Vec<i64>, Error> {
         Ok(sqlx::query_scalar!(
-            r#"SELECT run_id AS "run_id!" FROM workers WHERE parent_run = ? AND asked_message = ? ORDER BY run_id"#,
+            r#"SELECT run_id AS "run_id!" FROM workers WHERE parent_run = ?1 AND asked_message = ?2
+               AND (?3 IS NULL OR asked_call IN (SELECT value FROM json_each(?3))) ORDER BY run_id"#,
             run,
-            message
+            message,
+            among
         )
         .fetch_all(&self.pool)
         .await?)

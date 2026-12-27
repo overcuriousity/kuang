@@ -139,18 +139,25 @@ impl Store {
         Ok(done.rows_affected() == 1)
     }
 
-    /// How many steps of this call ended with `output` since a call with this id last had an answer. Some servers give
-    /// the same id to another call later.
-    pub async fn interrupted_attempts(&self, run: i64, call_id: &str, output: &str) -> Result<u32, Error> {
+    /// How many steps of this kind for this call ended with `output` since a call with this id last had an answer. Some
+    /// servers give the same id to another call later.
+    pub async fn interrupted_attempts(
+        &self,
+        run: i64,
+        kind: StepKind,
+        call_id: &str,
+        output: &str,
+    ) -> Result<u32, Error> {
         Ok(sqlx::query_scalar!(
             r#"SELECT COUNT(*) AS "count: u32" FROM steps
-               WHERE run_id = ?1 AND kind = 'tool' AND status = 'failed' AND call_id = ?2 AND output = ?3
+               WHERE run_id = ?1 AND kind = ?4 AND status = 'failed' AND call_id = ?2 AND output = ?3
                AND seq > (SELECT COALESCE(MAX(seq), 0) FROM steps
-                          WHERE run_id = ?1 AND kind = 'tool' AND call_id = ?2 AND ended_at IS NOT NULL
+                          WHERE run_id = ?1 AND kind = ?4 AND call_id = ?2 AND ended_at IS NOT NULL
                           AND (status <> 'failed' OR output <> ?3))"#,
             run,
             call_id,
-            output
+            output,
+            kind
         )
         .fetch_one(&self.pool)
         .await?)
@@ -451,7 +458,7 @@ impl Store {
         };
         let mut running = sqlx::query_scalar!(
             r#"SELECT call_id AS "call_id!" FROM steps
-               WHERE run_id = ? AND status = 'started' AND ended_at IS NULL AND call_id IS NOT NULL"#,
+               WHERE run_id = ? AND kind = 'tool' AND status = 'started' AND ended_at IS NULL AND call_id IS NOT NULL"#,
             run
         )
         .fetch_all(&mut *tx)

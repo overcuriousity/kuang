@@ -37,7 +37,7 @@ pub(super) fn read_json(text: &str) -> Option<Value> {
     serde_json::from_str(text).or_else(|_| serde_json::from_str(&with_controls_escaped(text))).ok()
 }
 
-fn without_fences(text: &str) -> &str {
+pub(super) fn without_fences(text: &str) -> &str {
     let Some(inner) = text.strip_prefix("```") else { return text };
     let inner = inner.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
     inner.strip_suffix("```").unwrap_or(inner).trim()

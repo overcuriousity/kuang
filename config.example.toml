@@ -45,6 +45,7 @@ passkeys = true
 # [app.roles]
 # base = ["local"]
 # compaction = []                # empty: the same as base
+# translation = []               # empty: the same as base; only used with app.plain_calls
 
 # [app.limits]
 # rounds = 30
@@ -78,6 +79,9 @@ passkeys = true
 # rounds = 60                    # model calls of one worker, all extensions together
 # parallel = 3                   # workers that run at the same time, 1 to 32
 # inline_rounds = 3              # rounds of tool calls in an answer before the rest goes to a worker; 0: no limit
+
+# [app.plain_calls]
+# enabled = false                # the model describes calls of task and worker_delegation in plain words
 
 # The tools of each kind of worker. These four are built in; one of the same name replaces it, and others can be added.
 # [app.profiles.researcher]
