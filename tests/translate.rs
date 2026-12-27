@@ -8,9 +8,12 @@ use std::time::Duration;
 
 use kuang::config::{BackendConfig, Permission, Provider, Settings};
 use kuang::engine::Advance;
-use kuang::store::{Role, Run, RunStatus, Step, StepKind, StepStatus, Task, TaskFilter, TaskStatus, Worker};
+use kuang::store::{Role, Run, RunStatus, Step, StepKind, StepStatus, Task, TaskFilter, TaskMode, TaskStatus, Worker};
+use kuang::tools::args::{check_args, coerce_args};
+use kuang::tools::defs::defs;
 use kuang::tools::translate::{Translated, read};
-use serde_json::{Value, json};
+use kuang::tools::{tasks, workers};
+use serde_json::{Map, Value, json};
 use support::engine::{Fixture, calls, engine_with, failed, until};
 use support::model_server::{ModelServer, Reply};
 use support::path::KEY;
@@ -352,8 +355,80 @@ async fn the_translator_is_given_what_it_needs_and_nothing_of_the_conversation()
     asked(&f, WORKER, "What is running?", &json!({"action": "status"})).await;
     assert!(prompt(&f, 7).contains(&format!("Numbers of the open workers: {worker}.")), "{}", prompt(&f, 7));
     asked(&f, TASK, "The moss is wet", &json!({"action": "complete", "task_id": id, "reason": "It is wet."})).await;
-    assert!(prompt(&f, 10).contains(&format!("Numbers of the active tasks: {id}.")), "{}", prompt(&f, 10));
+    assert!(prompt(&f, 10).contains(&format!("Numbers of the active tasks: {id} (reminder).")), "{}", prompt(&f, 10));
     assert_eq!(tasks(&f).await[0].status, TaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn a_new_time_for_an_autonomous_task_leaves_its_work_as_it_is() {
+    let f = plain().await;
+    let work = json!({"action": "add", "content": "News", "schedule_type": "daily", "at": "08:00",
+                      "execution_mode": "autonomous_notify", "ai_prompt": "Sum up the news."});
+    asked(&f, TASK, "Sum up the news every day", &work).await;
+    let id = tasks(&f).await[0].id;
+    let weekly = json!({"action": "update", "task_id": id, "schedule_type": "weekly", "day_of_week": "mon",
+                        "at": "09:00"});
+    asked(&f, TASK, "Change it to every Monday at 9", &weekly).await;
+    let text = prompt(&f, 4);
+    assert!(text.contains(&format!("Numbers of the active tasks: {id} (autonomous).")), "{text}");
+    assert!(!text.contains("Sum up the news."), "{text}");
+    let task = tasks(&f).await.remove(0);
+    assert_eq!((task.mode, task.prompt.as_deref()), (TaskMode::AutonomousNotify, Some("Sum up the news.")));
+}
+
+/// The descriptions in the examples of a prompt, each with the answers to it.
+fn examples(prompt: &'static str) -> Vec<(&'static str, Vec<Translated>)> {
+    let (_, text) = prompt.split_once("# Examples\n").unwrap();
+    let (text, _) = text.split_once("# Now\n").unwrap();
+    let blocks = text.split("\n\n").map(str::trim).filter(|block| block.starts_with('"'));
+    let of_block = |block: &'static str| {
+        let (description, answers) = block.split_once('\n').unwrap();
+        (description, answers.lines().map(|line| read(line).unwrap_or_else(|| panic!("{line}"))).collect())
+    };
+    blocks.map(of_block).collect()
+}
+
+/// The arguments of every call in the examples, once the tool has taken them.
+fn taken(tool: &str, prompt: &'static str, reads: impl Fn(&Map<String, Value>) -> Result<(), String>) -> Vec<Value> {
+    let def = defs().into_iter().find(|def| def.name == tool).unwrap();
+    let mut taken = Vec::new();
+    for (description, answers) in examples(prompt) {
+        for answer in answers {
+            let Translated::Calls(calls) = answer else { continue };
+            for args in calls {
+                let said = check_args(&def, &args).and_then(|()| reads(&coerce_args(&def, &args)));
+                assert_eq!(said, Ok(()), "{description}: {args:?}");
+                taken.push(Value::Object(args));
+            }
+        }
+    }
+    taken
+}
+
+#[test]
+fn the_tools_take_every_example_of_the_prompts() {
+    let (task, worker) =
+        (include_str!("../prompts/translate_task.txt"), include_str!("../prompts/translate_worker_delegation.txt"));
+    // The time that the examples name.
+    for prompt in [task, worker] {
+        assert!(prompt.contains("In these it is Monday, 2026-03-02 10:00."));
+    }
+    let now = time::macros::datetime!(2026-03-02 10:00 UTC);
+
+    let calls = taken(TASK, task, |args| tasks::Asked::read(args, now, "UTC").map(drop));
+    let updates: Vec<&Value> = calls.iter().filter(|args| args["action"] == "update").collect();
+    let weekly = json!({"action": "update", "task_id": 7, "schedule_type": "weekly", "day_of_week": "mon",
+                        "at": "09:00"});
+    assert!(calls.len() > 12 && updates.contains(&&weekly), "{calls:?}");
+    assert!(updates.iter().all(|args| args["execution_mode"].is_null()), "{updates:?}");
+
+    let calls = taken(WORKER, worker, |args| workers::Asked::read(args, now, "UTC").map(drop));
+    assert!(calls.len() > 9 && calls.iter().any(|args| args["context"].is_array()), "{calls:?}");
+    let asks = |(_, answers): &(&str, Vec<Translated>)| {
+        matches!(&answers[..], [Translated::Refused(question)]
+            if question.contains("Give its number") && question.contains("both steps in one call"))
+    };
+    assert!(examples(worker).iter().any(asks), "a step whose results come from elsewhere");
 }
 
 #[tokio::test]
@@ -487,7 +562,9 @@ async fn a_worker_is_not_started_after_one_that_was_refused() {
     f.server.reply(answer(&json!([{"objective": "c"}, {"objective": "d", "depends_on_previous": true}])));
     f.server.reply(Reply::Text("Started.".into()));
     let run = f.ask("go").await;
-    assert_eq!(results(&f, &run).await[..2], ["What?", REFUSED]);
+    let unknown = "A call before this one in the same answer could not be translated, so this worker was not started \
+                   either; make both calls again.";
+    assert_eq!(results(&f, &run).await[..2], ["What?", unknown], "it may have asked for the status only");
     let started: Vec<String> = workers(&f).await.into_iter().map(|worker| worker.objective).collect();
     assert_eq!(started, ["c", "d"], "what other descriptions ask for does not matter to this one");
 }

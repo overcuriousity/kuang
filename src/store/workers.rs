@@ -7,7 +7,7 @@ use time::{OffsetDateTime, UtcOffset};
 use super::messages::insert;
 use super::tasks::added_by;
 use super::threads::touch;
-use super::{NewMessage, Role, Run, RunKind, RunStatus, Store, runs};
+use super::{NewMessage, Role, Run, RunKind, RunStatus, StepKind, Store, runs};
 use crate::error::Error;
 
 /// Workers can start workers, but those cannot.
@@ -174,7 +174,8 @@ impl Store {
         .await?)
     }
 
-    /// Whether a call for a worker in the last answer of the run came to nothing, also one that could not be translated.
+    /// The step of a call for a worker in the last answer of the run that came to nothing: `Tool` if it was refused, and
+    /// `Translation` if it could not be translated, so that it may have asked for something else than a worker.
     /// `among` are the ids that count, as [`Store::described_with`] gives them. `interrupted` is the output of a step
     /// whose call was made again.
     pub async fn refused_spawn(
@@ -183,23 +184,22 @@ impl Store {
         tool: &str,
         interrupted: &str,
         among: Option<&str>,
-    ) -> Result<bool, Error> {
-        let refused = sqlx::query!(
-            r#"SELECT id AS "id!" FROM steps
+    ) -> Result<Option<StepKind>, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT kind AS "kind: StepKind" FROM steps
                WHERE run_id = ?1 AND status = 'failed' AND output IS NOT ?3
                AND CASE kind WHEN 'tool' THEN name WHEN 'translation' THEN json_extract(input, '$.tool') END = ?2
                AND (?4 IS NULL OR call_id IN (SELECT value FROM json_each(?4)))
                AND COALESCE(json_extract(input, '$.action'), 'spawn') NOT IN ('status','cancel')
                AND seq > (SELECT COALESCE(MAX(seq), 0) FROM steps WHERE run_id = ?1 AND kind = 'model')
-               LIMIT 1"#,
+               ORDER BY kind = 'tool' DESC LIMIT 1"#,
             run,
             tool,
             interrupted,
             among
         )
         .fetch_optional(&self.pool)
-        .await?;
-        Ok(refused.is_some())
+        .await?)
     }
 
     /// How many workers of a chat thread have not ended, those of the second level among them.

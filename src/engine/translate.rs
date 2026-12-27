@@ -12,7 +12,8 @@ use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::llm::{Finish, LlmError, Request};
 use crate::store::{
-    Asker, Message, NewMessage, Role, Run, StepEnd, StepKind, StepStatus, TaskFilter, TaskStatus, ToolCall, Usage,
+    Asker, Message, NewMessage, Role, Run, StepEnd, StepKind, StepStatus, TaskFilter, TaskMode, TaskStatus, ToolCall,
+    Usage,
 };
 use crate::tools::defs::{TASK, ToolDef};
 use crate::tools::translate::{Translated, calls, list_of_tasks, read};
@@ -142,20 +143,21 @@ impl Engine {
     /// A sentence with the numbers of the tasks or workers that a call of the run may name.
     async fn numbers(&self, run: &Run, scope: &Scope, tool: &ToolDef) -> Result<String, Error> {
         let store = &self.parts.store;
-        let (what, numbers): (_, Vec<i64>) = if tool.name == TASK {
+        let (what, numbers): (_, Vec<String>) = if tool.name == TASK {
             let thread = scope.worker.as_ref().map_or(run.thread_id, |worker| worker.thread);
             let tasks = store.tasks_in(thread, TaskFilter::Only(TaskStatus::Active)).await?;
-            ("active tasks", tasks.iter().map(|task| task.id).collect())
+            // The text of a task can be from outside, so only its kind is told.
+            let kind = |mode| if mode == TaskMode::Reminder { "reminder" } else { "autonomous" };
+            ("active tasks", tasks.iter().map(|task| format!("{} ({})", task.id, kind(task.mode))).collect())
         } else {
             let asker = if scope.worker.is_some() { Asker::Worker(run.id) } else { Asker::Chat(run.thread_id) };
             let known = store.known_workers(asker).await?;
             let open = known.iter().filter(|worker| !worker.status.has_ended());
-            ("open workers", open.map(|worker| worker.worker).collect())
+            ("open workers", open.map(|worker| worker.worker.to_string()).collect())
         };
         if numbers.is_empty() {
             return Ok(format!("There are no {what}."));
         }
-        let numbers: Vec<String> = numbers.iter().map(i64::to_string).collect();
         Ok(format!("Numbers of the {what}: {}.", numbers.join(", ")))
     }
 }

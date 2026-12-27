@@ -6,7 +6,7 @@ use time::{Duration, OffsetDateTime};
 use crate::background::when::moment;
 use crate::config::Settings;
 use crate::engine::INTERRUPTED;
-use crate::store::{Asker, Known, NewWorker, Parent, RunStatus, Spawned, Which};
+use crate::store::{Asker, Known, NewWorker, Parent, RunStatus, Spawned, StepKind, Which};
 use crate::tools::args::{WORKER, reference};
 use crate::tools::defs::{ToolDef, WORKER_DELEGATION};
 use crate::tools::path::{marked, one_line, without_marks};
@@ -30,6 +30,8 @@ const NONE_DESCRIBED: &str = "This description has no worker before this one; de
 one call, or give the numbers of the workers to wait for.";
 const REFUSED_BEFORE: &str = "A worker that this answer asked for before this one was refused, so this one was not \
 started either; ask for both again.";
+const UNKNOWN_BEFORE: &str = "A call before this one in the same answer could not be translated, so this worker was \
+not started either; make both calls again.";
 const TOO_MANY_OPEN: &str = "There are already 20 open workers; wait for their results or cancel some.";
 const NO_NUMBERS: &str = "Give depends_on as a list of numbers, such as [12, 13].";
 const NO_TEXTS: &str = "Give context as a list of texts.";
@@ -214,8 +216,8 @@ impl Toolbox {
         if order.depends_on_previous {
             let described = self.store.described_with(caller.run, caller.call).await?;
             let among = described.as_deref();
-            if self.store.refused_spawn(caller.run, WORKER_DELEGATION, INTERRUPTED, among).await? {
-                return Err(REFUSED_BEFORE.into());
+            if let Some(step) = self.store.refused_spawn(caller.run, WORKER_DELEGATION, INTERRUPTED, among).await? {
+                return Err(if step == StepKind::Translation { UNKNOWN_BEFORE } else { REFUSED_BEFORE }.into());
             }
             let before = self.store.spawned_in(caller.run, caller.message, among).await?;
             if before.is_empty() {
