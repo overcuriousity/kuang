@@ -104,9 +104,20 @@ fn a_text_that_means_a_flag_or_a_list_is_taken_for_one() {
     let given = json!({"texts": "[\"one\", \"two\"]", "numbers": "[6, 7]"});
     assert_eq!(coerced(given).unwrap(), json!({"texts": ["one", "two"], "numbers": [6, 7]}));
     assert_eq!(coerced(json!({"texts": "5"})).unwrap(), json!({"texts": ["5"]}));
-    for wrong in
-        [json!({"sure": "maybe"}), json!({"numbers": "4 and 5"}), json!({"numbers": null}), json!({"texts": 5})]
-    {
+    let given = json!({"texts": "[1, 2]", "numbers": [3.0, "4", 5e0], "sure": null});
+    assert_eq!(coerced(given).unwrap(), json!({"texts": ["[1, 2]"], "numbers": [3, 4, 5]}));
+    let error = coerced(json!({"numbers": ["moss"]})).unwrap_err();
+    assert!(error.contains("'numbers/0'") && error.contains("such as [12, 13]"), "{error}");
+    for wrong in [
+        json!({"numbers": [1e30]}),
+        json!({"numbers": [18_446_744_073_709_551_615_u64]}),
+        json!({"numbers": [1.5]}),
+        json!({"numbers": [null]}),
+        json!({"colour": null}),
+    ] {
+        assert!(coerced(wrong.clone()).is_err(), "{wrong}");
+    }
+    for wrong in [json!({"sure": "maybe"}), json!({"numbers": "4 and 5"}), json!({"texts": 5})] {
         assert!(coerced(wrong.clone()).is_err(), "{wrong}");
     }
 }
