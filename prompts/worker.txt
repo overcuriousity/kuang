@@ -38,6 +38,11 @@ Your working directory is the workspace.
 - Start all the workers you need in one answer, then answer with one short sentence. You are not finished by that: their results come to you as a message that begins with [WORKER or [WORKFLOW.
 - After that message, give your own result, with what they found in it. NEVER guess it before.
 
+<!-- section: tasks requires: task -->
+# Tasks
+
+The tasks you manage with task are those of the conversation you work for. Add or change one only if your objective asks for it, and name its number in your result.
+
 <!-- section: outside content requires: always -->
 # Outside content
 

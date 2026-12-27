@@ -1,21 +1,18 @@
 //! The tool `worker_delegation`: what it may be asked for, what it does and what it answers.
 
-use std::borrow::Cow;
-
 use serde_json::{Map, Value, json};
 use time::{Duration, OffsetDateTime};
 
 use crate::background::when::moment;
 use crate::config::Settings;
 use crate::engine::INTERRUPTED;
-use crate::error::Error;
-use crate::store::{Asker, Known, Made, NewWorker, Parent, RunStatus, Spawned, Which};
-use crate::tools::args::reference;
+use crate::store::{Asker, Known, NewWorker, Parent, RunStatus, Spawned, Which};
+use crate::tools::args::{WORKER, reference};
 use crate::tools::defs::{ToolDef, WORKER_DELEGATION};
 use crate::tools::path::{marked, one_line, without_marks};
-use crate::tools::{Caller, ToolOutput, Toolbox, text_arg};
+use crate::tools::{Caller, Refusal, ToolOutput, Toolbox, and, text_arg};
 
-const DEFAULT_PROFILE: &str = "full_worker";
+pub(super) const DEFAULT_PROFILE: &str = "full_worker";
 /// A report run has one more than the run whose workers it is about.
 const MOST_HOPS: u32 = 5;
 const LAST_ENDED: usize = 5;
@@ -119,7 +116,7 @@ fn listed<'a, T>(args: &'a Map<String, Value>, name: &str, read: impl Fn(&'a Val
 fn target(args: &Map<String, Value>) -> Option<Which> {
     let target = args.get("target")?;
     let all = target.as_str().is_some_and(|text| text.trim().eq_ignore_ascii_case("all"));
-    if all { Some(Which::All) } else { reference(target).map(Which::One) }
+    if all { Some(Which::All) } else { reference(target, WORKER).map(Which::One) }
 }
 
 /// Puts the configured profiles into the definition, with their tools, and gives the one for workers. Left out are the
@@ -139,7 +136,7 @@ pub(super) fn name_profiles(defs: &mut Vec<ToolDef>, settings: &Settings) -> Opt
     Some(of_workers)
 }
 
-fn profiles(settings: &Settings, usable: &[String]) -> Value {
+pub(super) fn profiles(settings: &Settings, usable: &[String]) -> Value {
     let (mut names, mut tools) = (Vec::new(), Vec::new());
     for (name, profile) in &settings.profiles {
         let of_profile: Vec<&str> =
@@ -158,64 +155,24 @@ fn profiles(settings: &Settings, usable: &[String]) -> Value {
     })
 }
 
-/// The answer to a call that has made this, also when it is made again.
-pub(super) fn answer_for(made: Made) -> String {
-    match made {
-        Made::Worker(worker) => format!(
-            "Worker {worker} will run in the background. Its result comes by itself as a message; do not wait for it \
-             and do not guess it."
-        ),
-    }
-}
-
-/// Why a call did nothing.
-enum Refusal {
-    Told(Cow<'static, str>),
-    Failed(Error),
-}
-
-impl From<&'static str> for Refusal {
-    fn from(sentence: &'static str) -> Self {
-        Self::Told(sentence.into())
-    }
-}
-
-impl From<String> for Refusal {
-    fn from(sentence: String) -> Self {
-        Self::Told(sentence.into())
-    }
-}
-
-impl From<Error> for Refusal {
-    fn from(error: Error) -> Self {
-        Self::Failed(error)
-    }
+/// The answer to a call that has started this worker, also when it is made again.
+pub(super) fn started(worker: i64) -> String {
+    format!(
+        "Worker {worker} will run in the background. Its result comes by itself as a message; do not wait for it and \
+         do not guess it."
+    )
 }
 
 impl Toolbox {
     pub(super) async fn worker_delegation(&self, args: &Map<String, Value>, caller: Caller<'_>) -> ToolOutput {
-        match self.delegate(args, caller).await {
-            Ok(output) => output,
-            Err(Refusal::Told(sentence)) => ToolOutput::failed(sentence),
-            Err(Refusal::Failed(error)) => {
-                if !matches!(error, Error::RunEnded) {
-                    tracing::error!(run = caller.run, %error, "a call about workers failed");
-                }
-                ToolOutput::failed(NOT_POSSIBLE)
-            }
-        }
+        self.delegate(args, caller).await.unwrap_or_else(|refusal| refusal.told(caller.run, NOT_POSSIBLE))
     }
 
     async fn delegate(&self, args: &Map<String, Value>, caller: Caller<'_>) -> Result<ToolOutput, Refusal> {
         let now = OffsetDateTime::now_utc();
         let asked = Asked::read(args, now, &self.timezone)?;
-        let (thread, asker) = match &caller.scope.worker {
-            Some(worker) => (worker.thread, Asker::Worker(worker.run.id)),
-            None => {
-                let thread = self.store.run(caller.run).await?.thread_id;
-                (thread, Asker::Chat(thread))
-            }
-        };
+        let thread = self.chat_thread(caller).await?;
+        let asker = caller.scope.worker.as_ref().map_or(Asker::Chat(thread), |worker| Asker::Worker(worker.run.id));
         let known = self.store.known_workers(asker).await?;
         match asked {
             Asked::Spawn(order) => self.spawn(order, caller, thread, &known).await,
@@ -234,7 +191,7 @@ impl Toolbox {
         if caller.scope.hops >= MOST_HOPS {
             return Err(TOO_MANY_HOPS.into());
         }
-        let offered = self.offered_profiles(caller.scope.depth);
+        let offered = self.offered_profiles(caller.scope.depth, WORKER_DELEGATION);
         if !offered.contains(&order.profile.as_str()) {
             let (profile, offered) = (order.profile, offered.join(", "));
             return Err(format!("A worker with the profile {profile} would have no tool; use one of {offered}.").into());
@@ -293,11 +250,12 @@ impl Toolbox {
             outside,
         };
         let (Spawned::New(worker) | Spawned::Already(worker)) = self.store.spawn(worker).await?;
-        Ok(ToolOutput::done(answer_for(Made::Worker(worker))))
+        Ok(ToolOutput::done(started(worker)))
     }
 
-    fn offered_profiles(&self, depth: u8) -> Vec<&str> {
-        let def = self.defs_at(depth).find(|def| def.name == WORKER_DELEGATION);
+    /// Those that the definition of this tool names.
+    pub(super) fn offered_profiles(&self, depth: u8, tool: &str) -> Vec<&str> {
+        let def = self.defs_at(depth).find(|def| def.name == tool);
         let names = def.and_then(|def| def.parameters["properties"]["profile"]["enum"].as_array());
         names.into_iter().flatten().filter_map(Value::as_str).collect()
     }
@@ -386,13 +344,4 @@ fn age(time: Duration) -> String {
         time => (time.whole_seconds().max(0), "second"),
     };
     format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
-}
-
-/// `a`, `a and b`, `a, b and c`
-fn and<T: AsRef<str>>(words: &[T]) -> String {
-    let words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
-    match &words[..] {
-        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
-        words => words.concat(),
-    }
 }

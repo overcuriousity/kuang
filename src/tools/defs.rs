@@ -1,8 +1,11 @@
 use serde_json::{Value, json};
 
+use crate::background::schedule::{LONGEST_INTERVAL, SHORTEST_INTERVAL};
+
 pub const TOOL_NAMES: [&str; 7] =
-    ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", WORKER_DELEGATION, "task"];
+    ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", WORKER_DELEGATION, TASK];
 pub(crate) const WORKER_DELEGATION: &str = "worker_delegation";
+pub(crate) const TASK: &str = "task";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDef {
@@ -141,6 +144,77 @@ pub fn defs() -> Vec<ToolDef> {
                         "description": "Only for cancel: the number of a worker, or all.",
                     },
                 },
+            }),
+            read_only: false,
+            repeatable: true,
+            outside: true,
+        },
+        ToolDef {
+            name: TASK.into(),
+            description: "Manage the tasks of this conversation: goals, reminders and scheduled actions. Actions: \
+                          add, update, complete, pause, resume, delete, list. Example: {\"action\": \"add\", \
+                          \"content\": \"Check email\", \"schedule_type\": \"daily\", \"at\": \"09:00\"}"
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "update", "complete", "pause", "resume", "delete", "list"],
+                        "description": "What to do.",
+                    },
+                    "content": text("What the task is, for add and update. A reminder gives it to the user word for word."),
+                    "task_id": number("Number of the task, for update, complete, pause, resume and delete."),
+                    "reason": text("Required for complete: what shows that the task is truly finished."),
+                    "status": {
+                        "type": "string",
+                        "enum": ["active", "paused", "completed", "all"],
+                        "description": "For list: which tasks (default: active).",
+                    },
+                    "schedule_type": {
+                        "type": "string",
+                        "enum": ["once", "daily", "weekly", "monthly", "interval"],
+                        "description": "Leave it out for a goal without a time. An update that has it replaces the \
+                                        whole schedule.",
+                    },
+                    "at": text(
+                        "Required for once, daily, weekly and monthly. For once such as `2026-12-28T09:00`, `tomorrow \
+                         09:00` or `in 10 minutes`, otherwise HH:MM.",
+                    ),
+                    "day_of_week": {
+                        "type": "string",
+                        "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+                        "description": "Required for weekly.",
+                    },
+                    "day_of_month": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 31,
+                        "description": "Required for monthly. A shorter month has it on its last day.",
+                    },
+                    "interval_seconds": {
+                        "type": "integer",
+                        "minimum": SHORTEST_INTERVAL,
+                        "maximum": LONGEST_INTERVAL,
+                        "description": "Required for interval.",
+                    },
+                    "window_start": text("For interval: earliest time of day, HH:MM. Only with window_end."),
+                    "window_end": text("For interval: latest time of day, HH:MM. Only with window_start."),
+                    "execution_mode": {
+                        "type": "string",
+                        "enum": ["reminder", "autonomous_notify", "autonomous_silent"],
+                        "description": "reminder gives the user the content (default). autonomous_notify has a worker \
+                                        do ai_prompt and tells the user the result. autonomous_silent does the same \
+                                        and tells the user only of a failure.",
+                    },
+                    "ai_prompt": text(
+                        "Required for the autonomous modes and only for them: what the worker is to do each time. It \
+                         does not see this conversation, so name everything it needs.",
+                    ),
+                    // `Toolbox` puts the configured ones in.
+                    "profile": text("Which tools the worker has."),
+                },
+                "required": ["action"],
             }),
             read_only: false,
             repeatable: true,

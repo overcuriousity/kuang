@@ -196,6 +196,25 @@ impl Store {
         Ok(if self.run(run).await?.status.has_ended() { Error::RunEnded } else { Error::Impossible })
     }
 
+    /// The number of the last step in which the run has done something to tasks with this tool, 0 if there is none.
+    pub async fn last_task_step(&self, run: i64, tool: &str) -> Result<i64, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT COALESCE(MAX(seq), 0) AS "seq!: i64" FROM steps
+               WHERE run_id = ? AND kind = 'tool' AND name = ? AND status = 'done'
+               AND json_extract(input, '$.action') IS NOT 'list'"#,
+            run,
+            tool
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// For what a run is given besides its messages.
+    pub async fn mark_outside(&self, run: i64) -> Result<(), Error> {
+        sqlx::query!("UPDATE runs SET outside = 1 WHERE id = ?", run).execute(&self.pool).await?;
+        Ok(())
+    }
+
     /// Fails for a run that has ended, so that nothing new happens in it.
     pub async fn begin_step(
         &self,

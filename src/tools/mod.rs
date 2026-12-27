@@ -6,20 +6,24 @@ pub mod path;
 pub mod redact;
 pub mod rescue;
 mod shell;
+pub mod tasks;
 mod web;
 pub mod workers;
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
+use oc_kit::OcError;
 use regex::Regex;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Permission, Settings};
 use crate::engine::scope::Scope;
+use crate::error::Error;
 use crate::sandbox::Sandbox;
-use crate::store::Store;
-use crate::tools::defs::{ToolDef, WORKER_DELEGATION};
+use crate::store::{Made, Store};
+use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::web::Web;
 
@@ -86,6 +90,8 @@ impl Toolbox {
             usable && settings.tools.get(&def.name) != Some(&Permission::Deny)
         });
         let delegation_of_workers = workers::name_profiles(&mut defs, settings);
+        // After it, because it can take a tool away.
+        tasks::name_profiles(&mut defs, settings);
         let (timezone, worker_seconds) = (settings.timezone.clone(), settings.workers.seconds);
         Self { store, sandbox, web, defs, redactor, delegation_of_workers, timezone, worker_seconds }
     }
@@ -122,8 +128,76 @@ impl Toolbox {
             ("search_web", Some(web)) => web.search_web(&args, caller.scope.owner, cancel).await,
             ("fetch_url", Some(web)) => web.fetch_url(&args, caller.scope.owner, cancel).await,
             (WORKER_DELEGATION, _) => self.worker_delegation(&args, caller).await,
+            (TASK, _) => self.task(&args, caller).await,
             _ => ToolOutput::failed(format!("The tool {name} cannot be used; choose another one.")),
         }
+    }
+
+    /// The answer to a call that has made this before.
+    async fn answer_for(&self, made: Made) -> Result<ToolOutput, Error> {
+        match made {
+            Made::Worker(worker) => Ok(ToolOutput::done(workers::started(worker))),
+            Made::Task(task) => self.added(task).await,
+        }
+    }
+
+    /// Where the workers and tasks of the caller belong.
+    async fn chat_thread(&self, caller: Caller<'_>) -> Result<i64, Error> {
+        match &caller.scope.worker {
+            Some(worker) => Ok(worker.thread),
+            None => Ok(self.store.run(caller.run).await?.thread_id),
+        }
+    }
+}
+
+/// Why a call about workers or tasks did nothing.
+enum Refusal {
+    Told(Cow<'static, str>),
+    Failed(Error),
+}
+
+impl Refusal {
+    /// `not_possible` is what the model is told of an error that is not its own.
+    fn told(self, run: i64, not_possible: &'static str) -> ToolOutput {
+        match self {
+            Self::Told(sentence) => ToolOutput::failed(sentence),
+            Self::Failed(error) => {
+                if !matches!(error, Error::RunEnded) {
+                    tracing::error!(run, %error, "a call about workers or tasks failed");
+                }
+                ToolOutput::failed(not_possible)
+            }
+        }
+    }
+}
+
+impl From<&'static str> for Refusal {
+    fn from(sentence: &'static str) -> Self {
+        Self::Told(sentence.into())
+    }
+}
+
+impl From<String> for Refusal {
+    fn from(sentence: String) -> Self {
+        Self::Told(sentence.into())
+    }
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Kit(OcError::Unprocessable(sentence)) => Self::Told(sentence.into()),
+            error => Self::Failed(error),
+        }
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`
+fn and<T: AsRef<str>>(words: &[T]) -> String {
+    let words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
+    match &words[..] {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        words => words.concat(),
     }
 }
 

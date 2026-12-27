@@ -64,8 +64,8 @@ fn with_controls_escaped(text: &str) -> String {
 }
 
 /// The arguments with `"5"` turned into `5` wherever the schema wants an integer, `"true"` into `true`, and a single
-/// value into a list of one. In a list of numbers, a worker can be named as in `"worker 5"`. A `null` for an argument
-/// that can be left out says that it is.
+/// value into a list of one. In a list of numbers, a worker can be named as in `"worker 5"`, and in `task_id` a task as
+/// in `"task 5"`. A `null` for an argument that can be left out says that it is.
 pub fn coerce_args(def: &ToolDef, args: &Map<String, Value>) -> Map<String, Value> {
     let mut args = args.clone();
     let names = def.parameters["required"].as_array();
@@ -76,7 +76,11 @@ pub fn coerce_args(def: &ToolDef, args: &Map<String, Value>) -> Map<String, Valu
         let given = value.as_str();
         match schema["type"].as_str() {
             Some("integer") => {
-                if let Some(number) = given.map_or_else(|| whole(value), |text| text.parse().ok()) {
+                let number = match name.strip_suffix("_id") {
+                    Some(kind) => reference(value, kind),
+                    None => given.map_or_else(|| whole(value), |text| text.parse().ok()),
+                };
+                if let Some(number) = number {
                     *value = number.into();
                 }
             }
@@ -90,7 +94,7 @@ pub fn coerce_args(def: &ToolDef, args: &Map<String, Value>) -> Map<String, Valu
                 let mut items = listed(value.take(), numbers);
                 if numbers {
                     for item in &mut items {
-                        if let Some(number) = reference(item) {
+                        if let Some(number) = reference(item, WORKER) {
                             *item = number.into();
                         }
                     }
@@ -125,11 +129,14 @@ fn whole(value: &Value) -> Option<i64> {
     })
 }
 
-/// The number in `12`, `12.0`, `"12"` or `"worker 12"`.
-pub(crate) fn reference(value: &Value) -> Option<i64> {
+/// How [`reference`] knows a worker.
+pub(super) const WORKER: &str = "worker";
+
+/// The number in `12`, `12.0`, `"12"` or, for something of this `kind`, `"worker 12"`.
+pub(super) fn reference(value: &Value, kind: &str) -> Option<i64> {
     let Some(text) = value.as_str() else { return whole(value) };
     let text = text.trim().to_lowercase();
-    text.strip_prefix("worker").unwrap_or(&text).trim().parse().ok()
+    text.strip_prefix(kind).unwrap_or(&text).trim().parse().ok()
 }
 
 pub fn check_args(def: &ToolDef, args: &Map<String, Value>) -> Result<(), String> {

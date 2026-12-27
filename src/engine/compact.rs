@@ -41,7 +41,7 @@ impl Engine {
             return Ok(Compacted::NothingToCut);
         };
         let scope = self.chat_scope(&before);
-        let Some(longest) = self.longest_summary(&self.frame(&scope, OffsetDateTime::now_utc())) else {
+        let Some(longest) = self.longest_summary(&self.chat_frame(&scope, thread).await?) else {
             return Ok(Compacted::Failed(NO_ROOM.to_owned()));
         };
         let made = self.summarise(&before, count, longest).await;
@@ -60,7 +60,8 @@ impl Engine {
             return Ok(Compacted::Failed(CHANGED.to_owned()));
         }
         let after = store.thread_context(thread).await?;
-        Ok(Compacted::Done { from: self.context_used(&before), to: self.context_used(&after) })
+        let (from, to) = (self.context_used(thread, &before).await?, self.context_used(thread, &after).await?);
+        Ok(Compacted::Done { from, to })
     }
 
     /// How many messages to summarise before the model is asked, and in how many tokens, if it is needed and possible.

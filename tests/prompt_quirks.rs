@@ -174,7 +174,7 @@ fn the_outside_content_section_cannot_be_left_out() {
         let data = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(data.path().join("prompts")).unwrap();
         std::fs::write(data.path().join("prompts/base.txt"), base).unwrap();
-        let text = Prompts::load(data.path()).unwrap().system(&[], OffsetDateTime::UNIX_EPOCH, "UTC", None);
+        let text = Prompts::load(data.path()).unwrap().system(&[], OffsetDateTime::UNIX_EPOCH, "UTC", None, None);
         assert_eq!(text.matches(sentence).count(), usize::from(!own), "{text}");
         assert_eq!(text.contains("My own warning."), own, "{text}");
     }

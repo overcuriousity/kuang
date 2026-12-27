@@ -87,7 +87,7 @@ async fn status_names_every_backend_without_its_key_and_without_using_tokens() {
     let shown = say(&f, "/status").await;
 
     assert!(began.elapsed() < Duration::from_secs(4));
-    let used = f.engine.context_used(&conversation(&f).await);
+    let used = f.engine.context_used(f.thread, &conversation(&f).await).await.unwrap();
     let shell = f.place.sandbox.shell_available().map_or_else(|why| why.to_string(), |()| "available".into());
     let expected = [
         format!("Version: {}", env!("CARGO_PKG_VERSION")),
@@ -124,19 +124,19 @@ async fn compact_shortens_a_thread_and_says_by_how_much() {
     f.restart(|s| s.context.keep_recent = 2);
     turn(&f, &long("My cat is called Tom.", 2000), "Noted.").await;
     turn(&f, "And my dog Rex.", "Noted too.").await;
-    let before = f.engine.context_used(&conversation(&f).await);
+    let before = f.engine.context_used(f.thread, &conversation(&f).await).await.unwrap();
 
     f.server.reply(Reply::Status(500, "{}".into()));
     assert_eq!(say(&f, "/compact").await, "The model server answered with status 500. Check its log.");
     f.server.reply(Reply::Empty);
     let unusable = "The model gave no usable summary; send /compact again, or /new to start empty.";
     assert_eq!(say(&f, "/compact").await, unusable);
-    assert_eq!(f.engine.context_used(&conversation(&f).await), before);
+    assert_eq!(f.engine.context_used(f.thread, &conversation(&f).await).await.unwrap(), before);
 
     f.server.reply(Reply::Text("- Cat: Tom".into()));
     let said = say(&f, "/compact").await;
 
-    let after = f.engine.context_used(&conversation(&f).await);
+    let after = f.engine.context_used(f.thread, &conversation(&f).await).await.unwrap();
     assert!(before > after + 1900, "{before} {after}");
     assert_eq!(said, format!("Shortened the context from {before} to {after} tokens."));
     assert_eq!(conversation(&f).await.messages.len(), 2);
@@ -269,7 +269,7 @@ async fn only_the_owner_is_offered_the_tools_that_open_the_workspace() {
     let [owner, guest] = &requests[..] else { panic!() };
     assert_eq!(
         offered(owner),
-        ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", "worker_delegation"]
+        ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", "worker_delegation", "task"]
     );
     assert_eq!(offered(guest), ["search_web", "fetch_url"]);
     let prompt = |request: &Value| request["messages"][0]["content"].as_str().unwrap().to_owned();

@@ -141,15 +141,9 @@ impl Store {
             Some(AskedBy { run, message, call }) => (Some(run), Some(message), Some(call)),
             None => (None, None, None),
         };
-        let before = sqlx::query_scalar!(
-            r#"SELECT id AS "id!" FROM tasks WHERE asked_run = ? AND asked_message = ? AND asked_call = ?"#,
-            run,
-            message,
-            call
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(before) = before {
+        if let (Some(run), Some(message), Some(call)) = (run, message, &call)
+            && let Some(before) = added_by(&mut tx, run, message, call).await?
+        {
             return Ok(Added::Already(before));
         }
         let next = task.schedule.as_ref().map(|schedule| next_time(schedule, now, now, timezone)).transpose()?;
@@ -307,6 +301,11 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(Task::from).collect())
+    }
+
+    /// Also one that is deleted.
+    pub async fn task(&self, id: i64) -> Result<Option<Task>, Error> {
+        Ok(find(&mut *self.pool.acquire().await?, id).await?.map(Task::from))
     }
 
     /// Not found when it is deleted.
@@ -716,6 +715,22 @@ impl From<TaskRow> for Task {
             ended_at: r.ended_at,
         }
     }
+}
+
+pub(super) async fn added_by(
+    db: &mut SqliteConnection,
+    run: i64,
+    message: i64,
+    call: &str,
+) -> Result<Option<i64>, Error> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT id AS "id!" FROM tasks WHERE asked_run = ? AND asked_message = ? AND asked_call = ?"#,
+        run,
+        message,
+        call
+    )
+    .fetch_optional(db)
+    .await?)
 }
 
 async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<TaskRow>, Error> {

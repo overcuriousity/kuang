@@ -5,6 +5,7 @@ use sqlx::SqliteConnection;
 use time::{OffsetDateTime, UtcOffset};
 
 use super::messages::insert;
+use super::tasks::added_by;
 use super::threads::touch;
 use super::{NewMessage, Role, Run, RunKind, RunStatus, Store, runs};
 use crate::error::Error;
@@ -116,6 +117,7 @@ pub enum Spawned {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Made {
     Worker(i64),
+    Task(i64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +151,10 @@ impl Store {
             .await?
             .unwrap_or_default(),
         };
-        Ok(spawned_by(&mut db, run, message, call).await?.map(Made::Worker))
+        if let Some(worker) = spawned_by(&mut db, run, message, call).await? {
+            return Ok(Some(Made::Worker(worker)));
+        }
+        Ok(added_by(&mut db, run, message, call).await?.map(Made::Task))
     }
 
     /// Whether a call for a worker in the last answer of the run came to nothing. `interrupted` is the output of a step

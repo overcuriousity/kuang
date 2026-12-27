@@ -11,15 +11,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{ContextSettings, Limits, Workers};
 use crate::engine::context::fit;
-use crate::engine::prompt::{Prompts, WorkerTexts, is_report};
+use crate::engine::prompt::{Prompts, TaskList, WorkerTexts, is_report};
 use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::llm::{Completion, Finish, LlmError, Pool, PoolError, Progress, Request, estimate_input};
 use crate::store::{
     Conversation, Message, NewMessage, Notice, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus,
-    Store, Summary, ToolCall, Usage, Worker,
+    Store, Summary, TaskFilter, TaskStatus, ToolCall, Usage, Worker,
 };
-use crate::tools::defs::{TOOL_NAMES, ToolDef};
+use crate::tools::defs::{TASK, TOOL_NAMES, ToolDef};
 use crate::tools::path::{Envelope, Event, Events, Outcome, ToolPath};
 use crate::tools::redact::{RedactStream, Redactor};
 use crate::tools::rescue::{Outside, Rescued, rescue_with_source, without_calls};
@@ -71,6 +71,15 @@ pub struct Engine {
     pub(super) parts: EngineParts,
     /// What the model has written so far, by run, for those who come in the middle of an answer.
     drafts: Mutex<HashMap<i64, Draft>>,
+    /// The tasks that the last run of each chat thread was told of.
+    listed: Mutex<HashMap<i64, Listed>>,
+}
+
+struct Listed {
+    run: i64,
+    /// The last step in which the run has changed a task.
+    changed: i64,
+    tasks: Option<TaskList>,
 }
 
 impl Engine {
@@ -78,7 +87,7 @@ impl Engine {
         if parts.compaction.is_empty() {
             parts.compaction = parts.base.clone();
         }
-        Self { parts, drafts: Mutex::default() }
+        Self { parts, drafts: Mutex::default(), listed: Mutex::default() }
     }
 
     /// Everything that happens in any thread from now on.
@@ -103,8 +112,47 @@ impl Engine {
         self.parts.path.tools()
     }
 
-    pub(super) fn frame<'a>(&self, scope: &'a Scope, time: OffsetDateTime) -> Frame<'a> {
-        Frame { scope, tools: self.parts.path.defs(scope).cloned().collect(), time }
+    fn frame<'a>(&self, scope: &'a Scope, tasks: Option<TaskList>, time: OffsetDateTime) -> Frame<'a> {
+        Frame { scope, tools: self.parts.path.defs(scope).cloned().collect(), tasks, time }
+    }
+
+    /// As the next run of a chat thread would have it.
+    pub(super) async fn chat_frame<'a>(&self, scope: &'a Scope, thread: i64) -> Result<Frame<'a>, Error> {
+        Ok(self.frame(scope, self.active_tasks(scope, thread).await?, OffsetDateTime::now_utc()))
+    }
+
+    fn lists_tasks(&self, scope: &Scope) -> bool {
+        scope.kind != RunKind::Worker && self.parts.path.may_use(scope, TASK)
+    }
+
+    async fn active_tasks(&self, scope: &Scope, thread: i64) -> Result<Option<TaskList>, Error> {
+        if !self.lists_tasks(scope) {
+            return Ok(None);
+        }
+        let tasks = self.parts.store.tasks_in(thread, TaskFilter::Only(TaskStatus::Active)).await?;
+        Ok(TaskList::new(&tasks, &self.parts.timezone))
+    }
+
+    /// The tasks as they were when the run began or last changed one itself. Whatever else happens to them meanwhile
+    /// must not change its system prompt.
+    async fn tasks_of(&self, run: &Run, scope: &Scope) -> Result<Option<TaskList>, Error> {
+        if !self.lists_tasks(scope) {
+            return Ok(None);
+        }
+        let changed = self.parts.store.last_task_step(run.id, TASK).await?;
+        {
+            let listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(known) = listed.get(&run.thread_id).filter(|l| l.run == run.id && l.changed == changed) {
+                return Ok(known.tasks.clone());
+            }
+        }
+        let tasks = self.active_tasks(scope, run.thread_id).await?;
+        if tasks.as_ref().is_some_and(|tasks| tasks.outside) {
+            self.parts.store.mark_outside(run.id).await?;
+        }
+        let listed = Listed { run: run.id, changed, tasks: tasks.clone() };
+        self.listed.lock().unwrap_or_else(PoisonError::into_inner).insert(run.thread_id, listed);
+        Ok(tasks)
     }
 
     /// Of a chat thread, whichever run of it is next.
@@ -118,9 +166,9 @@ impl Engine {
     }
 
     /// The tokens that a request with the conversation of a chat thread takes, by the estimate that `advance` goes by.
-    pub fn context_used(&self, conversation: &Conversation) -> u32 {
+    pub async fn context_used(&self, thread: i64, conversation: &Conversation) -> Result<u32, Error> {
         let scope = self.chat_scope(conversation);
-        self.used(&self.frame(&scope, OffsetDateTime::now_utc()), conversation)
+        Ok(self.used(&self.chat_frame(&scope, thread).await?, conversation))
     }
 
     pub(super) fn used(&self, frame: &Frame<'_>, conversation: &Conversation) -> u32 {
@@ -215,7 +263,8 @@ impl Engine {
         // Not the time of this round: a changed system prompt makes a model server read the whole conversation again. A
         // worker may have been held for days, so for one it is the time when it was given its message.
         let opening = own().next().filter(|_| scope.kind == RunKind::Worker);
-        let frame = self.frame(&scope, opening.map_or(run.created_at, |message| message.created_at));
+        let tasks = self.tasks_of(&run, &scope).await?;
+        let frame = self.frame(&scope, tasks, opening.map_or(run.created_at, |message| message.created_at));
         if let Some(part) = self.to_summarise(&run, &frame, &conversation).await? {
             return self.shorten(&run, &conversation, part, cancel).await;
         }
@@ -362,7 +411,7 @@ impl Engine {
         match frame.scope.kind {
             RunKind::Worker => prompts.worker(&frame.tools, frame.time, timezone, summary),
             RunKind::Chat | RunKind::Notice | RunKind::Nightly => {
-                prompts.system(&frame.tools, frame.time, timezone, summary)
+                prompts.system(&frame.tools, frame.time, timezone, summary, frame.tasks.as_ref())
             }
         }
     }
@@ -462,7 +511,8 @@ impl Engine {
             let Conversation { summary, messages, .. } = conversation;
             let messages = messages.iter().filter(|m| m.outside).map(|m| m.content.as_str());
             let summary = summary.iter().filter(|s| s.outside).map(|s| s.content.as_str());
-            let outside: Vec<&str> = summary.chain(messages).collect();
+            let tasks = frame.tasks.iter().filter(|tasks| tasks.outside).map(|tasks| tasks.text.as_str());
+            let outside: Vec<&str> = summary.chain(messages).chain(tasks).collect();
             let outside = Outside::new(&outside.join("\n"));
             found.retain(|found| !outside.quotes(&found.source));
         }
@@ -534,6 +584,7 @@ impl Engine {
 pub(super) struct Frame<'a> {
     scope: &'a Scope,
     tools: Vec<ToolDef>,
+    tasks: Option<TaskList>,
     /// What the model is told the time is.
     time: OffsetDateTime,
 }

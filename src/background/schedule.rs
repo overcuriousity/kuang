@@ -8,7 +8,10 @@ use time::{Duration, OffsetDateTime};
 use super::when::{local_time, utc};
 use crate::engine::prompt::zoned;
 
-const SHORTEST_INTERVAL: u32 = 60;
+/// In seconds, as the next one.
+pub(crate) const SHORTEST_INTERVAL: u32 = 60;
+/// A year. The tool takes nothing longer.
+pub(crate) const LONGEST_INTERVAL: u32 = 31_536_000;
 
 /// Saved as JSON in the database, so a change of its form needs a migration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

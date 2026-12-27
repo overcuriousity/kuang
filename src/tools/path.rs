@@ -16,10 +16,9 @@ use crate::store::{
     NewMessage, Role, Run, RunStatus, STOPPED_WHILE_RUNNING, StepEnd, StepKind, StepStatus, Store, ToolCall, Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
-use crate::tools::defs::{ToolDef, WORKER_DELEGATION};
+use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
-use crate::tools::workers::answer_for;
-use crate::tools::{CANCELLED, Caller, Toolbox};
+use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox};
 
 const DECLINED: &str = "The owner declined this call.";
 const NO_OWNER: &str =
@@ -181,9 +180,11 @@ impl ToolPath {
                 None => self.begin(run, StepStatus::Started, &name, &id, &input).await?,
             };
             self.send(run, Event::ToolStarted { step, line: line(&name, &input) });
-            let text = answer_for(made);
-            let end = ended(StepStatus::Done, text.clone(), false, Duration::ZERO);
-            if !self.store.end_step(step, end, vec![answer(&id, text, false)]).await? {
+            let ToolOutput { text, outside, .. } = self.tools.answer_for(made).await?;
+            let text = self.redactor.clean(&text);
+            let content = if outside { marked(&name, &text) } else { text.clone() };
+            let end = ended(StepStatus::Done, text, outside, Duration::ZERO);
+            if !self.store.end_step(step, end, vec![answer(&id, content, outside)]).await? {
                 return Ok(Outcome::Cancelled);
             }
             self.send(run, Event::ToolEnded { step, ok: true });
@@ -356,6 +357,9 @@ fn pattern(pattern: &str) -> Regex {
 
 /// One short line that shows every character, so that nobody approves something else than what is run.
 pub(crate) fn line(name: &str, args: &Value) -> String {
+    if name == TASK {
+        return one_line(&task_line(args));
+    }
     let main = ["command", "path", "url", "query", "objective", "action"].iter().find_map(|key| args[key].as_str());
     let mut text = main.map_or_else(|| name.to_owned(), |main| format!("{name}: {main}"));
     match &args["target"] {
@@ -366,12 +370,31 @@ pub(crate) fn line(name: &str, args: &Value) -> String {
     one_line(&text)
 }
 
-/// The start of a text, with every hidden character shown.
-pub(crate) fn one_line(text: &str) -> String {
+fn task_line(args: &Value) -> String {
+    let mut text = format!("{TASK}: {}", args["action"].as_str().unwrap_or_default());
+    match &args["task_id"] {
+        Value::Null => {}
+        id => text.push_str(&format!(" {id}")),
+    }
+    if let Some(content) = args["content"].as_str() {
+        text.push_str(&format!(" {content}"));
+    }
+    if let Some(prompt) = args["ai_prompt"].as_str() {
+        text.push_str(&format!("; ai_prompt: {prompt}"));
+    }
+    text
+}
+
+/// A text without line breaks, with every hidden character shown.
+pub(crate) fn flat(text: &str) -> String {
     let words: Vec<&str> =
         text.split(|c: char| c.is_ascii_whitespace() || c.is_control()).filter(|word| !word.is_empty()).collect();
-    let line = words.join(" ");
-    let mut line = escaped(&line);
+    escaped(&words.join(" "))
+}
+
+/// The start of what [`flat`] gives.
+pub(crate) fn one_line(text: &str) -> String {
+    let mut line = flat(text);
     if line.chars().count() > LINE_CHARS {
         line = line.chars().take(LINE_CHARS - 1).collect();
         line.push('…');

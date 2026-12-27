@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use kuang::tools::args::{check_args, coerce_args, parse_args};
-use kuang::tools::defs::ToolDef;
+use kuang::tools::defs::{ToolDef, defs};
 use serde_json::{Map, Value, json};
 
 fn object(value: Value) -> Map<String, Value> {
@@ -120,4 +120,21 @@ fn a_text_that_means_a_flag_or_a_list_is_taken_for_one() {
     for wrong in [json!({"sure": "maybe"}), json!({"numbers": "4 and 5"}), json!({"texts": 5})] {
         assert!(coerced(wrong.clone()).is_err(), "{wrong}");
     }
+}
+
+#[test]
+fn a_task_can_be_named_by_its_number_or_with_the_word_before_it() {
+    let def = defs().into_iter().find(|def| def.name == "task").unwrap();
+    let asked = |id: Value| json!({"action": "pause", "task_id": id}).as_object().unwrap().clone();
+    for id in [json!(7), json!(7.0), json!("7"), json!("task 7"), json!(" Task 7 ")] {
+        assert_eq!(check_args(&def, &asked(id.clone())), Ok(()), "{id}");
+        assert_eq!(coerce_args(&def, &asked(id))["task_id"], 7);
+    }
+    for id in [json!("worker 7"), json!("the first"), json!(7.5)] {
+        let sentence = check_args(&def, &asked(id)).unwrap_err();
+        assert!(sentence.contains("'task_id': value is not of type \"integer\""), "{sentence}");
+    }
+    let def = defs().into_iter().find(|def| def.name == "worker_delegation").unwrap();
+    let asked = json!({"objective": "a", "depends_on": ["task 7"]}).as_object().unwrap().clone();
+    assert!(check_args(&def, &asked).is_err(), "a task is no worker");
 }

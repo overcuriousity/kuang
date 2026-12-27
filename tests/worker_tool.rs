@@ -846,6 +846,8 @@ async fn a_needed_worker_that_has_failed_already_is_named() {
 async fn a_profile_without_a_usable_tool_is_neither_offered_nor_taken() {
     let f = engine_with(|s| {
         s.profiles.insert("full_worker".into(), Profile { tools: vec!["search_web".into()] });
+        // With it, an orchestrator of the second level would have a tool.
+        s.tools.insert("task".into(), Permission::Deny);
     })
     .await;
     let chat = f.send("go").await;

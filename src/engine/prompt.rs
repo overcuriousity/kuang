@@ -6,15 +6,19 @@ use std::path::Path;
 use time::OffsetDateTime;
 
 use crate::error::Error;
-use crate::store::{RunStatus, Summary, WorkerState};
+use crate::store::{RunStatus, Summary, Task, WorkerState};
 use crate::tools::defs::{TOOL_NAMES, ToolDef};
 use crate::tools::path::{marked, one_line, without_marks};
 use crate::tools::shorten;
+use crate::tools::tasks::standing;
 
 /// Of the text that a worker is given from each one it needs.
 const RESULT_CHARS: usize = 8_000;
 const REPORT_CHARS: usize = 30_000;
 const REASON_CHARS: usize = 500;
+
+/// In the system prompt.
+const MOST_TASKS: usize = 20;
 
 const HISTORY: &str = "{history}";
 const OUTSIDE_SECTION: &str = "outside content";
@@ -71,13 +75,20 @@ impl Prompts {
         Ok(Self { base, worker, compaction, seeds })
     }
 
-    pub fn system(&self, tools: &[ToolDef], now: OffsetDateTime, timezone: &str, summary: Option<&Summary>) -> String {
-        assembled(&self.base, tools, now, timezone, summary)
+    pub fn system(
+        &self,
+        tools: &[ToolDef],
+        now: OffsetDateTime,
+        timezone: &str,
+        summary: Option<&Summary>,
+        tasks: Option<&TaskList>,
+    ) -> String {
+        assembled(&self.base, tools, now, timezone, summary, tasks)
     }
 
     /// As [`Prompts::system`], for a worker.
     pub fn worker(&self, tools: &[ToolDef], now: OffsetDateTime, timezone: &str, summary: Option<&Summary>) -> String {
-        assembled(&self.worker, tools, now, timezone, summary)
+        assembled(&self.worker, tools, now, timezone, summary, None)
     }
 
     pub fn seed(&self, language: &str) -> &str {
@@ -114,6 +125,7 @@ fn assembled(
     now: OffsetDateTime,
     timezone: &str,
     summary: Option<&Summary>,
+    tasks: Option<&TaskList>,
 ) -> String {
     let has = |name: &String| match name.as_str() {
         "always" => true,
@@ -124,9 +136,42 @@ fn assembled(
     if let Some(summary) = summary {
         parts.push(format!("# Summary of the earlier conversation\n\n{}", summary_text(summary)));
     }
+    parts.extend(tasks.map(|tasks| tasks.text.clone()));
     // Last, so that a model server can reuse what it has cached of the text before.
     parts.push(format!("Current date and time: {}", local(now, timezone)));
     parts.join("\n\n")
+}
+
+/// The section of the system prompt with the active tasks of a chat.
+#[derive(Debug, Clone)]
+pub struct TaskList {
+    pub text: String,
+    /// One of the tasks may have been written with outside content in view.
+    pub outside: bool,
+}
+
+impl TaskList {
+    /// `tasks` are active and in the order in which they are due. Nothing when there are none.
+    pub fn new(tasks: &[Task], timezone: &str) -> Option<Self> {
+        if tasks.is_empty() {
+            return None;
+        }
+        let mut text =
+            "# Active tasks\n\nThe next one due comes first. What is due is done by itself, so act on a task \
+                        only when the user asks for it.\n"
+                .to_owned();
+        let shown = &tasks[..tasks.len().min(MOST_TASKS)];
+        for task in shown {
+            // On one line, so that it cannot pass for a part of this prompt.
+            let content = quoted(&task.content);
+            let content = if task.outside { marked(&format!("task {}", task.id), &content) } else { content };
+            text.push_str(&format!("\n- Task {}{}: {content}", task.id, standing(task, timezone)));
+        }
+        if tasks.len() > shown.len() {
+            text.push_str(&format!("\n… and {} more; use task with action list.", tasks.len() - shown.len()));
+        }
+        Some(Self { text, outside: shown.iter().any(|task| task.outside) })
+    }
 }
 
 /// A summary as a model is given it.
