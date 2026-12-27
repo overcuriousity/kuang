@@ -13,12 +13,12 @@ use support::model_server::Reply;
 #[tokio::test]
 async fn a_second_message_waits_for_the_first_and_both_are_answered() {
     let f = engine().await;
-    let (service, mario) = (f.service(), f.user().await);
+    let (service, alice) = (f.service(), f.user().await);
     f.server.reply(Reply::Slow(Duration::from_millis(300)));
     f.server.reply(Reply::Text("Second answer.".into()));
 
-    let first = run_id(service.send(&mario, f.thread, "first", None).await.unwrap());
-    let second = run_id(service.send(&mario, f.thread, "second", None).await.unwrap());
+    let first = run_id(service.send(&alice, f.thread, "first", None).await.unwrap());
+    let second = run_id(service.send(&alice, f.thread, "second", None).await.unwrap());
 
     until(|| f.server.requests().len() == 1).await;
     assert_eq!(f.store.store.run(first).await.unwrap().status, RunStatus::Running);
@@ -40,13 +40,13 @@ async fn a_second_message_waits_for_the_first_and_both_are_answered() {
 #[tokio::test]
 async fn two_threads_run_side_by_side() {
     let f = engine().await;
-    let (service, mario) = (f.service(), f.user().await);
-    let other = f.store.store.thread(mario.id, Some("b"), Origin::Web).await.unwrap().id;
+    let (service, alice) = (f.service(), f.user().await);
+    let other = f.store.store.thread(alice.id, Some("b"), Origin::Web).await.unwrap().id;
     f.server.reply(Reply::Slow(Duration::from_millis(500)));
     f.server.reply(Reply::Slow(Duration::from_millis(500)));
 
-    let first = run_id(service.send(&mario, f.thread, "one", None).await.unwrap());
-    let second = run_id(service.send(&mario, other, "two", None).await.unwrap());
+    let first = run_id(service.send(&alice, f.thread, "one", None).await.unwrap());
+    let second = run_id(service.send(&alice, other, "two", None).await.unwrap());
 
     until(|| f.server.requests().len() == 2).await;
     for run in [first, second] {
@@ -63,15 +63,15 @@ async fn a_waiting_run_does_not_block_other_threads() {
         s.tools.insert("write_file".into(), Permission::Ask);
     })
     .await;
-    let (service, mario) = (f.service(), f.user().await);
-    let other = f.store.store.thread(mario.id, Some("b"), Origin::Web).await.unwrap().id;
+    let (service, alice) = (f.service(), f.user().await);
+    let other = f.store.store.thread(alice.id, Some("b"), Origin::Web).await.unwrap().id;
     f.server.reply(calls(&[("write_file", json!({"path": "a.txt", "content": "hello"}))]));
-    let waiting = run_id(service.send(&mario, f.thread, "write it", None).await.unwrap());
+    let waiting = run_id(service.send(&alice, f.thread, "write it", None).await.unwrap());
     let step = f.waiting_step(waiting).await;
-    let behind = run_id(service.send(&mario, f.thread, "and then?", None).await.unwrap());
+    let behind = run_id(service.send(&alice, f.thread, "and then?", None).await.unwrap());
 
     f.server.reply(Reply::Text("Here.".into()));
-    let beside = run_id(service.send(&mario, other, "are you there?", None).await.unwrap());
+    let beside = run_id(service.send(&alice, other, "are you there?", None).await.unwrap());
 
     assert_eq!(f.ended(beside).await.status, RunStatus::Done);
     assert_eq!(f.store.store.run(waiting).await.unwrap().status, RunStatus::Waiting);
@@ -79,7 +79,7 @@ async fn a_waiting_run_does_not_block_other_threads() {
 
     f.server.reply(Reply::Text("Written.".into()));
     f.server.reply(Reply::Text("Nothing more.".into()));
-    service.decide(&mario, step, true).await.unwrap();
+    service.decide(&alice, step, true).await.unwrap();
     for run in [waiting, behind] {
         assert_eq!(f.ended(run).await.status, RunStatus::Done);
     }

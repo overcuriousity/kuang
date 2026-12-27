@@ -54,7 +54,7 @@ impl Server {
             r#"
 bind = "{address}"
 [app]
-owner = "mario"
+owner = "alice"
 [[app.backends]]
 name = "local"
 provider = "openai"
@@ -67,7 +67,7 @@ base = ["local"]
         );
         std::fs::write(dir.path().join("etc/config.toml"), config).unwrap();
         let pool = kuang::db::open(&dir.path().join("data")).await.unwrap();
-        let user = support::add_user(&pool, "mario").await;
+        let user = support::add_user(&pool, "alice").await;
         let now = time::OffsetDateTime::now_utc();
         let token = oc_kit::identity::tokens::mint(&pool, user, "test", APP, now).await.unwrap().1;
         pool.close().await;

@@ -50,7 +50,7 @@ fn assert_refused(toml: &str, sentence: &str) {
 #[test]
 fn check_config_prints_bind_and_public_url() {
     let dir = tempdir();
-    let out = run(dir.path(), &config("owner = \"mario\"", BACKEND));
+    let out = run(dir.path(), &config("owner = \"alice\"", BACKEND));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "bind=127.0.0.1:9123\npublic_url=https://k.example.org\n");
     assert!(!dir.path().join("data").exists());
@@ -63,77 +63,77 @@ fn check_config_names_what_is_missing() {
 
 #[test]
 fn a_role_must_name_a_configured_backend() {
-    let toml = config("owner = \"mario\"", &BACKEND.replace("base = [\"local\"]", "base = [\"x\"]"));
+    let toml = config("owner = \"alice\"", &BACKEND.replace("base = [\"local\"]", "base = [\"x\"]"));
     assert_refused(&toml, "app.roles.base names x, which is not in app.backends.");
-    let toml = config("owner = \"mario\"", &format!("{BACKEND}compaction = [\"y\"]\n"));
+    let toml = config("owner = \"alice\"", &format!("{BACKEND}compaction = [\"y\"]\n"));
     assert_refused(&toml, "app.roles.compaction names y, which is not in app.backends.");
 }
 
 #[test]
 fn an_openai_backend_needs_a_base_url() {
-    let toml = config("owner = \"mario\"", &BACKEND.replace("base_url = \"http://127.0.0.1:11434/v1\"\n", ""));
+    let toml = config("owner = \"alice\"", &BACKEND.replace("base_url = \"http://127.0.0.1:11434/v1\"\n", ""));
     assert_refused(&toml, "Set base_url for the backend local");
 }
 
 #[test]
 fn a_permission_must_name_a_known_tool() {
-    let toml = config("owner = \"mario\"", &format!("{BACKEND}\n[app.tools]\nshel = \"deny\""));
+    let toml = config("owner = \"alice\"", &format!("{BACKEND}\n[app.tools]\nshel = \"deny\""));
     assert_refused(&toml, "app.tools names shel");
 }
 
 #[test]
 fn a_model_server_and_a_base_role_are_required() {
-    assert_refused(&config("owner = \"mario\"", ""), "Add a model server under app.backends.");
-    let toml = config("owner = \"mario\"", &BACKEND.replace("base = [\"local\"]", "base = []"));
+    assert_refused(&config("owner = \"alice\"", ""), "Add a model server under app.backends.");
+    let toml = config("owner = \"alice\"", &BACKEND.replace("base = [\"local\"]", "base = []"));
     assert_refused(&toml, "Set app.roles.base to the name of a backend.");
 }
 
 #[test]
 fn two_backends_cannot_share_a_name() {
     let second = "[[app.backends]]\nname = \"local\"\nprovider = \"anthropic\"\nmodel = \"n\"\n";
-    let toml = config("owner = \"mario\"", &format!("{second}{BACKEND}"));
+    let toml = config("owner = \"alice\"", &format!("{second}{BACKEND}"));
     assert_refused(&toml, "app.backends has two entries named local");
 }
 
 #[test]
 fn an_unknown_time_zone_is_refused() {
-    let toml = config("owner = \"mario\"\ntimezone = \"Mars/Olympus\"", BACKEND);
+    let toml = config("owner = \"alice\"\ntimezone = \"Mars/Olympus\"", BACKEND);
     assert_refused(&toml, "app.timezone Mars/Olympus is not a known time zone");
 }
 
 #[test]
 fn a_limit_of_zero_is_refused() {
     for key in ["rounds", "minutes", "tokens"] {
-        let toml = config("owner = \"mario\"", &format!("{BACKEND}\n[app.limits]\n{key} = 0"));
+        let toml = config("owner = \"alice\"", &format!("{BACKEND}\n[app.limits]\n{key} = 0"));
         assert_refused(&toml, &format!("Set app.limits.{key} to a number above zero."));
     }
 }
 
 #[test]
 fn an_unknown_setting_is_refused() {
-    assert_refused(&config("owner = \"mario\"\nownr = \"x\"", BACKEND), "ownr");
+    assert_refused(&config("owner = \"alice\"\nownr = \"x\"", BACKEND), "ownr");
 }
 
 #[test]
 fn an_address_that_is_not_http_is_refused() {
-    let toml = config("owner = \"mario\"", &BACKEND.replace("http://127.0.0.1:11434/v1", "localhost:11434/v1"));
+    let toml = config("owner = \"alice\"", &BACKEND.replace("http://127.0.0.1:11434/v1", "localhost:11434/v1"));
     assert_refused(&toml, "base_url of the backend local must start with http:// or https://.");
-    let toml = config("owner = \"mario\"", &format!("{BACKEND}\n[app.search]\nsearxng_url = \"ftp://search.lan\""));
+    let toml = config("owner = \"alice\"", &format!("{BACKEND}\n[app.search]\nsearxng_url = \"ftp://search.lan\""));
     assert_refused(&toml, "app.search.searxng_url must start with http:// or https://.");
 }
 
 #[test]
 fn a_backend_needs_a_name_and_a_model() {
-    let toml = config("owner = \"mario\"", &BACKEND.replace("name = \"local\"", "name = \" \""));
+    let toml = config("owner = \"alice\"", &BACKEND.replace("name = \"local\"", "name = \" \""));
     assert_refused(&toml, "Give every entry in app.backends a name.");
-    let toml = config("owner = \"mario\"", &BACKEND.replace("model = \"m\"", "model = \"\""));
+    let toml = config("owner = \"alice\"", &BACKEND.replace("model = \"m\"", "model = \"\""));
     assert_refused(&toml, "Set model for the backend local.");
 }
 
 #[test]
 fn an_answer_must_fit_inside_the_context() {
     let with = |lines: &str| {
-        config("owner = \"mario\"", &BACKEND.replace("model = \"m\"", &format!("model = \"m\"\n{lines}")))
+        config("owner = \"alice\"", &BACKEND.replace("model = \"m\"", &format!("model = \"m\"\n{lines}")))
     };
     assert_refused(&with("context_size = 0"), "Set context_size for the backend local to a number above zero.");
     for lines in ["context_size = 4096", "context_size = 2000\nmax_tokens = 2001"] {
@@ -143,14 +143,14 @@ fn an_answer_must_fit_inside_the_context() {
 
 #[test]
 fn a_sandbox_path_that_would_expose_the_data_directory_is_refused() {
-    let toml = config("owner = \"mario\"", &format!("{BACKEND}\n[app.sandbox]\nread_paths = [\"/var\"]"));
+    let toml = config("owner = \"alice\"", &format!("{BACKEND}\n[app.sandbox]\nread_paths = [\"/var\"]"));
     assert_refused(&toml, "app.sandbox.read_paths has /var, which would let commands reach ");
 }
 
 #[test]
 fn a_data_directory_that_commands_could_use_is_refused() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let out = run(dir.path(), &config("owner = \"mario\"", BACKEND));
+    let out = run(dir.path(), &config("owner = \"alice\"", BACKEND));
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(!out.status.success());
     assert!(stderr.contains("Commands can use everything in /tmp, so "), "{stderr}");
@@ -165,8 +165,8 @@ fn a_sandbox_path_that_would_expose_a_secret_file_is_refused() {
     std::fs::write(secrets.join("key"), "k").unwrap();
     let sandbox = format!("[app.sandbox]\nread_paths = [\"{}\"]", secrets.display());
     let key = format!("model = \"m\"\napi_key = \"file://{}/key\"", secrets.display());
-    let with_key = config("owner = \"mario\"", &format!("{}\n{sandbox}", BACKEND.replace("model = \"m\"", &key)));
-    let without = config("owner = \"mario\"", &format!("{BACKEND}\n{sandbox}"));
+    let with_key = config("owner = \"alice\"", &format!("{}\n{sandbox}", BACKEND.replace("model = \"m\"", &key)));
+    let without = config("owner = \"alice\"", &format!("{BACKEND}\n{sandbox}"));
 
     let etc = dir.path().join("etc");
     let check = |toml: &str, secret: Option<&str>| {

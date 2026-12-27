@@ -172,12 +172,12 @@ async fn a_run_can_be_cancelled_while_its_context_is_summarised() {
     let f = engine(1000).await;
     turn(&f, &long("My cat is called Tom.", 400), "Noted.").await;
     turn(&f, &long("And my dog Rex.", 400), "Noted too.").await;
-    let (service, mario) = (f.service(), f.user().await);
+    let (service, alice) = (f.service(), f.user().await);
     f.server.reply(Reply::Slow(Duration::from_secs(60)));
-    let run = run_id(service.send(&mario, f.thread, &long("Who is Rex?", 200), None).await.unwrap());
+    let run = run_id(service.send(&alice, f.thread, &long("Who is Rex?", 200), None).await.unwrap());
     until(|| f.server.requests().len() == 3).await;
 
-    service.cancel(&mario, run).await.unwrap();
+    service.cancel(&alice, run).await.unwrap();
 
     let run = f.store.store.run(run).await.unwrap();
     assert_eq!(run.status, RunStatus::Cancelled);

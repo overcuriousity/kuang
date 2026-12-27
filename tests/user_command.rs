@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 const CONFIG: &str = r#"
 public_url = "https://k.example.org"
 [app]
-owner = "mario"
+owner = "alice"
 [[app.backends]]
 name = "local"
 provider = "openai"
@@ -146,8 +146,8 @@ fn the_printed_command_can_be_pasted_into_a_shell() {
     let config = with_key(Path::new("/run/credentials/kuang.service/model-key"));
     let file = dir.path().join("config.toml").display().to_string();
     // systemd-run replaces variables too, and `$$` is its way to write a dollar sign.
-    let name = ["--display-name", "Mario 'M' $HOME"];
-    let quoted = r"--display-name 'Mario '\''M'\'' $$HOME'";
+    let name = ["--display-name", "Alice 'M' $HOME"];
+    let quoted = r"--display-name 'Alice '\''M'\'' $$HOME'";
     for (given, printed) in [
         (&["--config=config.toml", "user", "add", "bob"][..], format!("--config={file} user add bob {quoted}")),
         (

@@ -93,7 +93,7 @@ run() {
   code=0
   # shellcheck disable=SC2016 # expanded by the inner shell
   env PATH="$work/bin:$real" TMPDIR="$root/tmp" STOP_AT="${2:-0}" STOP_WHEN="${3:-before}" STOP_BY="${STOP_BY:-TERM}" \
-    KUANG_ASSUME_DEFAULTS=1 KUANG_OWNER=mario KUANG_MODEL=m KUANG_MODEL_KEY="$key" \
+    KUANG_ASSUME_DEFAULTS=1 KUANG_OWNER=alice KUANG_MODEL=m KUANG_MODEL_KEY="$key" \
     sh -c 'echo $$ >"$1"; exec sh "$2" --archive "$3" --system' sh "$work/pid" "$work/install.sh" "$work/$1.tar.gz" \
     >"$work/out" 2>&1 </dev/null || code=$?
 }

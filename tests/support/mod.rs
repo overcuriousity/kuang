@@ -32,7 +32,7 @@ pub struct App {
 }
 
 pub fn settings() -> Settings {
-    let mut s = Settings { owner: "mario".into(), ..Settings::default() };
+    let mut s = Settings { owner: "alice".into(), ..Settings::default() };
     s.backends.push(BackendConfig {
         name: "local".into(),
         provider: Provider::Openai,
@@ -55,7 +55,7 @@ pub async fn app() -> App {
 pub async fn app_with(cfg: OcConfig, change: impl FnOnce(&mut Settings)) -> App {
     let dir = tempfile::tempdir().unwrap();
     let pool = kuang::db::open(dir.path()).await.unwrap();
-    oc_kit::identity::users::create(&pool, "mario", "Mario", true, Some("pw-mario-12345"), now()).await.unwrap();
+    oc_kit::identity::users::create(&pool, "alice", "Alice", true, Some("pw-alice-12345"), now()).await.unwrap();
     let mut settings = self::settings();
     change(&mut settings);
     let host = cfg.deployment().unwrap().origin.trim_start_matches("http://").to_owned();
@@ -69,7 +69,7 @@ pub async fn app_with(cfg: OcConfig, change: impl FnOnce(&mut Settings)) -> App 
 
 pub async fn signed_in() -> App {
     let mut a = app().await;
-    a.sign_in("mario").await;
+    a.sign_in("alice").await;
     a
 }
 
@@ -143,7 +143,7 @@ pub struct TestStore {
 pub async fn store() -> TestStore {
     let dir = tempfile::tempdir().unwrap();
     let pool = kuang::db::open(dir.path()).await.unwrap();
-    let user = add_user(&pool, "mario").await;
+    let user = add_user(&pool, "alice").await;
     TestStore { store: kuang::store::Store::new(pool.clone()), pool, user, _dir: dir }
 }
 

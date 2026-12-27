@@ -15,9 +15,9 @@ use support::model_server::Reply;
 #[tokio::test]
 async fn new_starts_empty_and_greets() {
     let f = engine().await;
-    let (service, mario) = (f.service(), f.user().await);
+    let (service, alice) = (f.service(), f.user().await);
     f.server.reply(Reply::Text("Noted.".into()));
-    let old = run_id(service.send(&mario, f.thread, "My cat is called Tom.", None).await.unwrap());
+    let old = run_id(service.send(&alice, f.thread, "My cat is called Tom.", None).await.unwrap());
     f.ended(old).await;
     sqlx::query("INSERT INTO summaries (thread_id, content, outside, created_at) VALUES (?, 'A dog, Rex.', 1, '')")
         .bind(f.thread)
@@ -25,12 +25,12 @@ async fn new_starts_empty_and_greets() {
         .await
         .unwrap();
     f.server.reply(Reply::Slow(Duration::from_secs(60)));
-    let slow = run_id(service.send(&mario, f.thread, "What else?", None).await.unwrap());
-    let queued = run_id(service.send(&mario, f.thread, "And then?", None).await.unwrap());
+    let slow = run_id(service.send(&alice, f.thread, "What else?", None).await.unwrap());
+    let queued = run_id(service.send(&alice, f.thread, "And then?", None).await.unwrap());
     until(|| f.server.requests().len() == 2).await;
 
     f.server.reply(Reply::Text("Kuang is ready.".into()));
-    let greeting = run_id(service.send(&mario, f.thread, "/new", None).await.unwrap());
+    let greeting = run_id(service.send(&alice, f.thread, "/new", None).await.unwrap());
 
     let run = f.ended(greeting).await;
     assert_eq!(run.status, RunStatus::Done);
@@ -58,20 +58,20 @@ async fn new_starts_empty_and_greets() {
 #[tokio::test]
 async fn good_and_bad_set_the_verdict_of_the_last_run() {
     let f = engine().await;
-    let (service, mario) = (f.service(), f.user().await);
-    let say = async |text| reply(service.send(&mario, f.thread, text, None).await.unwrap());
+    let (service, alice) = (f.service(), f.user().await);
+    let say = async |text| reply(service.send(&alice, f.thread, text, None).await.unwrap());
     assert_eq!(say("/good").await, "There is no finished answer to rate yet.");
     let mut runs = Vec::new();
     for text in ["one", "two"] {
         f.server.reply(Reply::Text("Yes.".into()));
-        runs.push(run_id(service.send(&mario, f.thread, text, None).await.unwrap()));
+        runs.push(run_id(service.send(&alice, f.thread, text, None).await.unwrap()));
         f.ended(runs[runs.len() - 1]).await;
     }
     f.server.reply(Reply::Slow(Duration::from_secs(60)));
-    runs.push(run_id(service.send(&mario, f.thread, "three", None).await.unwrap()));
+    runs.push(run_id(service.send(&alice, f.thread, "three", None).await.unwrap()));
     // Stopped before it began, so there is nothing in it to rate.
-    let queued = run_id(service.send(&mario, f.thread, "four", None).await.unwrap());
-    service.cancel(&mario, queued).await.unwrap();
+    let queued = run_id(service.send(&alice, f.thread, "four", None).await.unwrap());
+    service.cancel(&alice, queued).await.unwrap();
     runs.push(queued);
     let verdicts = async || {
         let mut verdicts = Vec::new();
@@ -91,15 +91,15 @@ async fn good_and_bad_set_the_verdict_of_the_last_run() {
 #[tokio::test]
 async fn a_path_at_the_start_is_not_a_command() {
     let f = engine().await;
-    let (service, mario) = (f.service(), f.user().await);
+    let (service, alice) = (f.service(), f.user().await);
     f.server.reply(Reply::Text("Then fill it.".into()));
 
-    let run = run_id(service.send(&mario, f.thread, "/etc/hosts is empty", None).await.unwrap());
+    let run = run_id(service.send(&alice, f.thread, "/etc/hosts is empty", None).await.unwrap());
 
     let run = f.ended(run).await;
     assert_eq!(run.status, RunStatus::Done);
     assert_eq!(f.messages(&run).await[0].content, "/etc/hosts is empty");
-    let answer = reply(service.send(&mario, f.thread, "/etc is empty", None).await.unwrap());
+    let answer = reply(service.send(&alice, f.thread, "/etc is empty", None).await.unwrap());
     assert_eq!(answer, "Unknown command. /commands lists them.");
     assert_eq!(f.server.requests().len(), 1);
 }
@@ -110,11 +110,11 @@ async fn only_the_owner_can_approve_a_call() {
         s.tools.insert("write_file".into(), Permission::Ask);
     })
     .await;
-    let (service, mario, guest) = (f.service(), f.user().await, f.user_named("guest").await);
+    let (service, alice, guest) = (f.service(), f.user().await, f.user_named("guest").await);
     let write = json!({"path": "a.txt", "content": "hello"});
     f.server.reply(calls(&[("write_file", write.clone())]));
     f.server.reply(Reply::Text("Written.".into()));
-    let run = run_id(service.send(&mario, f.thread, "write it", None).await.unwrap());
+    let run = run_id(service.send(&alice, f.thread, "write it", None).await.unwrap());
     let step = f.waiting_step(run).await;
 
     let refused = service.decide(&guest, step, true).await;
@@ -129,7 +129,7 @@ async fn only_the_owner_can_approve_a_call() {
     assert!(matches!(refused, Err(Error::Kit(OcError::Forbidden))), "{refused:?}");
     assert!(!f.place.workspace.join("a.txt").exists());
 
-    service.decide(&mario, step, true).await.unwrap();
+    service.decide(&alice, step, true).await.unwrap();
 
     assert_eq!(f.ended(run).await.status, RunStatus::Done);
     assert_eq!(std::fs::read_to_string(f.place.workspace.join("a.txt")).unwrap(), "hello");

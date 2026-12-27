@@ -53,7 +53,7 @@ async fn long_thread_with(change: impl FnOnce(&mut Settings)) -> (App, ModelServ
         change(s);
     })
     .await;
-    let token = token(&a, "mario").await;
+    let token = token(&a, "alice").await;
     let thread = thread(&a, &token, "garden").await;
     for _ in 0..2 {
         server.reply(Reply::Text("Noted.".into()));
@@ -208,7 +208,7 @@ async fn a_stream_ends_when_its_token_is_revoked() {
     holds(&mut stream).await;
 
     let id = token.strip_prefix("kuang_").unwrap().split_once('.').unwrap().0;
-    let user = oc_kit::identity::users::by_username(&a.st.pool, "mario").await.unwrap().unwrap();
+    let user = oc_kit::identity::users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
     oc_kit::identity::tokens::revoke(&a.st.pool, user.id, id, time::OffsetDateTime::now_utc()).await.unwrap();
 
     assert_eq!(stream.next().await, None);
@@ -217,7 +217,7 @@ async fn a_stream_ends_when_its_token_is_revoked() {
 #[tokio::test]
 async fn a_stream_ends_when_its_session_is_signed_out() {
     let a = rechecking(signed_in().await);
-    let token = token(&a, "mario").await;
+    let token = token(&a, "alice").await;
     let thread = thread(&a, &token, "garden").await;
     let mut stream = Stream::read(a.get(&format!("/api/v1/threads/{thread}/events")).await);
     holds(&mut stream).await;
@@ -234,7 +234,7 @@ async fn a_stream_ends_when_its_account_is_disabled() {
     let thread = thread(&a, &token, "garden").await;
     let mut stream = Stream::open(&a, &token, thread).await;
 
-    let user = oc_kit::identity::users::by_username(&a.st.pool, "mario").await.unwrap().unwrap();
+    let user = oc_kit::identity::users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
     oc_kit::identity::users::disable(&a.st.pool, user.id, time::OffsetDateTime::now_utc()).await.unwrap();
 
     assert_eq!(stream.next().await, None);
@@ -242,16 +242,16 @@ async fn a_stream_ends_when_its_account_is_disabled() {
 
 #[tokio::test]
 async fn a_user_has_at_most_16_streams_open() {
-    let (a, _server, mario) = api_app().await;
+    let (a, _server, alice) = api_app().await;
     let eve = token(&a, "eve").await;
-    let (garden, hers) = (thread(&a, &mario, "garden").await, thread(&a, &eve, "garden").await);
+    let (garden, hers) = (thread(&a, &alice, "garden").await, thread(&a, &eve, "garden").await);
     let uri = format!("/api/v1/threads/{garden}/events");
     let mut open = Vec::new();
     for _ in 0..16 {
-        open.push(Stream::open(&a, &mario, garden).await);
+        open.push(Stream::open(&a, &alice, garden).await);
     }
 
-    let res = get(&a, &uri, &mario).await;
+    let res = get(&a, &uri, &alice).await;
     assert_eq!(res.headers()[header::RETRY_AFTER], "10");
     let refused = refusal(res).await;
 
@@ -259,7 +259,7 @@ async fn a_user_has_at_most_16_streams_open() {
     assert_eq!(refused, (StatusCode::TOO_MANY_REQUESTS, sentence));
     Stream::open(&a, &eve, hers).await;
     open.pop();
-    Stream::open(&a, &mario, garden).await;
+    Stream::open(&a, &alice, garden).await;
 }
 
 #[tokio::test]

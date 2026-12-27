@@ -334,9 +334,9 @@ mod tests {
             reason("/etc/kuang/config.toml", false).as_deref(),
             Some("/etc/kuang/config.toml belongs to the service")
         );
-        assert!(reason("/home/mario/kuang.toml", true).is_some());
+        assert!(reason("/home/alice/kuang.toml", true).is_some());
         assert!(not_of_this_user(None, true).is_some());
-        for own in ["/home/mario/kuang.toml", "/etc/kuang-mario/config.toml", "config.toml"] {
+        for own in ["/home/alice/kuang.toml", "/etc/kuang-alice/config.toml", "config.toml"] {
             assert_eq!(reason(own, false), None);
         }
         assert_eq!(not_of_this_user(None, false), None);

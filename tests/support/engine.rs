@@ -102,7 +102,7 @@ impl Fixture {
     }
 
     pub async fn user(&self) -> User {
-        self.user_named("mario").await
+        self.user_named("alice").await
     }
 
     /// Created if there is none of this name.

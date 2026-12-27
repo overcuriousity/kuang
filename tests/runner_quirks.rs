@@ -87,26 +87,26 @@ async fn every_ended_run_is_said_to_have_ended_once() {
         s.tools.insert("write_file".into(), Permission::Ask);
     })
     .await;
-    let (service, mario) = (f.service(), f.user().await);
+    let (service, alice) = (f.service(), f.user().await);
     f.server.reply(Reply::Text("Done.".into()));
-    let done = run_id(service.send(&mario, f.thread, "one", None).await.unwrap());
+    let done = run_id(service.send(&alice, f.thread, "one", None).await.unwrap());
     f.ended(done).await;
     f.server.reply(calls(&[("write_file", json!({"path": "a.txt", "content": "hello"}))]));
-    let waiting = run_id(service.send(&mario, f.thread, "two", None).await.unwrap());
+    let waiting = run_id(service.send(&alice, f.thread, "two", None).await.unwrap());
     f.waiting_step(waiting).await;
-    let queued = run_id(service.send(&mario, f.thread, "three", None).await.unwrap());
-    let slow = run_id(service.send(&mario, f.thread, "four", None).await.unwrap());
+    let queued = run_id(service.send(&alice, f.thread, "three", None).await.unwrap());
+    let slow = run_id(service.send(&alice, f.thread, "four", None).await.unwrap());
 
-    service.cancel(&mario, queued).await.unwrap();
+    service.cancel(&alice, queued).await.unwrap();
     // Until the task of the thread has ended, because only a wake can then start the run behind.
     tokio::time::sleep(Duration::from_millis(100)).await;
     f.server.reply(Reply::Stall(Duration::from_secs(60)));
-    service.cancel(&mario, waiting).await.unwrap();
+    service.cancel(&alice, waiting).await.unwrap();
     until(|| f.server.requests().len() == 3).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let twice = tokio::join!(service.cancel(&mario, slow), service.cancel(&mario, slow));
+    let twice = tokio::join!(service.cancel(&alice, slow), service.cancel(&alice, slow));
     assert!(twice.0.is_ok() && twice.1.is_ok());
-    service.cancel(&mario, done).await.unwrap();
+    service.cancel(&alice, done).await.unwrap();
 
     for (run, status) in [
         (done, RunStatus::Done),
@@ -122,15 +122,15 @@ async fn every_ended_run_is_said_to_have_ended_once() {
 #[tokio::test]
 async fn cancelling_waits_until_the_command_is_gone_and_the_next_message_is_answered() {
     let f = engine().await;
-    let (service, mario) = (f.service(), f.user().await);
+    let (service, alice) = (f.service(), f.user().await);
     let sleep = unique_sleep();
     f.server.reply(calls(&[("execute_shell", json!({"command": sleep, "timeout": 120}))]));
     f.server.reply(Reply::Text("Next.".into()));
-    let run = run_id(service.send(&mario, f.thread, "go", None).await.unwrap());
-    let next = run_id(service.send(&mario, f.thread, "and now?", None).await.unwrap());
+    let run = run_id(service.send(&alice, f.thread, "go", None).await.unwrap());
+    let next = run_id(service.send(&alice, f.thread, "and now?", None).await.unwrap());
     until_running(&sleep, 1).await;
 
-    service.cancel(&mario, run).await.unwrap();
+    service.cancel(&alice, run).await.unwrap();
 
     assert_eq!(running(&sleep), 0);
     assert_eq!(f.store.store.run(run).await.unwrap().status, RunStatus::Cancelled);
@@ -158,17 +158,17 @@ async fn a_cancellation_is_carried_out_when_its_caller_has_gone() {
 #[tokio::test]
 async fn a_run_that_cannot_be_saved_fails_and_the_thread_goes_on() {
     let mut f = engine().await;
-    let (service, mario) = (f.service(), f.user().await);
+    let (service, alice) = (f.service(), f.user().await);
     refuse(&f, "no_answers", "INSERT ON messages WHEN NEW.role = 'assistant'").await;
     f.server.reply(Reply::Text("Lost.".into()));
-    let lost = run_id(service.send(&mario, f.thread, "one", None).await.unwrap());
+    let lost = run_id(service.send(&alice, f.thread, "one", None).await.unwrap());
 
     let run = f.ended(lost).await;
 
     assert!(failed(&run).starts_with("The database could not be used."), "{:?}", run.error);
     sqlx::query("DROP TRIGGER no_answers").execute(&f.store.pool).await.unwrap();
     f.server.reply(Reply::Text("Saved.".into()));
-    let next = run_id(service.send(&mario, f.thread, "two", None).await.unwrap());
+    let next = run_id(service.send(&alice, f.thread, "two", None).await.unwrap());
     assert_eq!(f.ended(next).await.status, RunStatus::Done);
     service.shutdown().await;
     assert_eq!(endings(&mut f, &[lost, next]), [(1, true); 2]);
@@ -177,11 +177,11 @@ async fn a_run_that_cannot_be_saved_fails_and_the_thread_goes_on() {
 #[tokio::test]
 async fn a_thread_whose_run_cannot_even_be_ended_rests_until_it_is_woken() {
     let f = engine().await;
-    let (service, mario) = (f.service(), f.user().await);
+    let (service, alice) = (f.service(), f.user().await);
     refuse(&f, "no_answers", "INSERT ON messages WHEN NEW.role = 'assistant'").await;
     refuse(&f, "no_ends", "UPDATE ON runs WHEN NEW.ended_at IS NOT NULL").await;
     f.server.reply(Reply::Text("Lost.".into()));
-    let lost = run_id(service.send(&mario, f.thread, "one", None).await.unwrap());
+    let lost = run_id(service.send(&alice, f.thread, "one", None).await.unwrap());
     until(|| f.server.requests().len() == 1).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(f.server.requests().len(), 1);
@@ -190,7 +190,7 @@ async fn a_thread_whose_run_cannot_even_be_ended_rests_until_it_is_woken() {
     sqlx::query("DROP TRIGGER no_answers").execute(&f.store.pool).await.unwrap();
     sqlx::query("DROP TRIGGER no_ends").execute(&f.store.pool).await.unwrap();
     f.server.reply(Reply::Text("Saved.".into()));
-    let next = run_id(service.send(&mario, f.thread, "two", None).await.unwrap());
+    let next = run_id(service.send(&alice, f.thread, "two", None).await.unwrap());
 
     assert_eq!(f.ended(next).await.status, RunStatus::Done);
     let lost = f.ended(lost).await;
@@ -215,10 +215,10 @@ async fn a_panic_costs_only_the_run_it_happens_in() {
 #[tokio::test]
 async fn a_shutdown_lets_the_step_end_and_begins_no_other() {
     let mut f = engine().await;
-    let (service, mario) = (f.service(), f.user().await);
+    let (service, alice) = (f.service(), f.user().await);
     f.server.reply(calls(&[("execute_shell", json!({"command": "sleep 0.3; echo ran >> marker"}))]));
     f.server.reply(Reply::Text("Ran.".into()));
-    let run = run_id(service.send(&mario, f.thread, "go", None).await.unwrap());
+    let run = run_id(service.send(&alice, f.thread, "go", None).await.unwrap());
     until(|| f.server.requests().len() == 1).await;
     while f.store.store.open_steps(run).await.unwrap().iter().all(|s| s.name != "execute_shell") {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -228,7 +228,7 @@ async fn a_shutdown_lets_the_step_end_and_begins_no_other() {
 
     let run = f.store.store.run(run).await.unwrap();
     assert_eq!(f.steps(&run).await, ["model done", "tool done"]);
-    let behind = run_id(service.send(&mario, f.thread, "more", None).await.unwrap());
+    let behind = run_id(service.send(&alice, f.thread, "more", None).await.unwrap());
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(f.server.requests().len(), 1);
 
@@ -243,9 +243,9 @@ async fn a_shutdown_lets_the_step_end_and_begins_no_other() {
 #[tokio::test]
 async fn a_shutdown_drops_a_step_that_takes_too_long() {
     let mut f = engine().await;
-    let (service, mario) = (f.service(), f.user().await);
+    let (service, alice) = (f.service(), f.user().await);
     f.server.reply(Reply::Slow(Duration::from_secs(120)));
-    let run = run_id(service.send(&mario, f.thread, "go", None).await.unwrap());
+    let run = run_id(service.send(&alice, f.thread, "go", None).await.unwrap());
     until(|| f.server.requests().len() == 1).await;
 
     tokio::time::pause();
@@ -266,10 +266,10 @@ async fn a_shutdown_drops_a_step_that_takes_too_long() {
 #[tokio::test]
 async fn a_dropped_step_stops_its_command() {
     let f = engine().await;
-    let (service, mario) = (f.service(), f.user().await);
+    let (service, alice) = (f.service(), f.user().await);
     let sleep = unique_sleep();
     f.server.reply(calls(&[("execute_shell", json!({"command": sleep, "timeout": 120}))]));
-    run_id(service.send(&mario, f.thread, "go", None).await.unwrap());
+    run_id(service.send(&alice, f.thread, "go", None).await.unwrap());
     until_running(&sleep, 1).await;
 
     tokio::time::pause();
@@ -310,9 +310,9 @@ async fn eventually(f: &Fixture, polls: usize, reached: impl Fn(&[String]) -> bo
 #[tokio::test]
 async fn a_message_is_answered_when_its_sender_has_gone() {
     let f = engine_with(|s| s.limits.rounds = 0).await;
-    let (service, mario) = (f.service(), f.user().await);
+    let (service, alice) = (f.service(), f.user().await);
     for polls in 1..30 {
-        abandon(service.send(&mario, f.thread, "Still there?", None), polls).await;
+        abandon(service.send(&alice, f.thread, "Still there?", None), polls).await;
         eventually(&f, polls, |runs| runs.iter().all(|status| status == "failed")).await;
     }
     assert!(!statuses(&f).await.is_empty());
@@ -324,21 +324,21 @@ async fn a_decision_is_carried_out_when_its_sender_has_gone() {
         s.tools.insert("write_file".into(), Permission::Ask);
     })
     .await;
-    let (service, mario) = (f.service(), f.user().await);
+    let (service, alice) = (f.service(), f.user().await);
     let write = json!({"path": "a.txt", "content": "hello"});
     for polls in 1..20 {
         f.server.reply(calls(&[("write_file", write.clone())]));
-        let run = run_id(service.send(&mario, f.thread, "write it", None).await.unwrap());
+        let run = run_id(service.send(&alice, f.thread, "write it", None).await.unwrap());
         let step = f.waiting_step(run).await;
         f.server.reply(Reply::Text("Written.".into()));
 
-        abandon(service.decide(&mario, step, polls % 2 == 0), polls).await;
+        abandon(service.decide(&alice, step, polls % 2 == 0), polls).await;
 
         tokio::time::sleep(Duration::from_millis(20)).await;
         let open = f.store.store.open_steps(run).await.unwrap();
         if open.iter().any(|step| step.status == StepStatus::Waiting) {
             // Dropped before anything was decided.
-            service.decide(&mario, step, true).await.unwrap();
+            service.decide(&alice, step, true).await.unwrap();
         }
         eventually(&f, polls, |runs| runs.iter().all(|status| status == "done")).await;
     }
@@ -350,15 +350,15 @@ async fn a_call_that_was_decided_before_is_carried_out_when_it_is_decided_again(
         s.tools.insert("write_file".into(), Permission::Ask);
     })
     .await;
-    let (service, mario) = (f.service(), f.user().await);
+    let (service, alice) = (f.service(), f.user().await);
     f.server.reply(calls(&[("write_file", json!({"path": "a.txt", "content": "hello"}))]));
     f.server.reply(Reply::Text("Written.".into()));
-    let run = run_id(service.send(&mario, f.thread, "write it", None).await.unwrap());
+    let run = run_id(service.send(&alice, f.thread, "write it", None).await.unwrap());
     let step = f.waiting_step(run).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(f.store.store.approve_step(step).await.unwrap());
 
-    assert!(service.decide(&mario, step, true).await.is_err());
+    assert!(service.decide(&alice, step, true).await.is_err());
 
     assert_eq!(f.ended(run).await.status, RunStatus::Done);
 }
@@ -368,12 +368,12 @@ async fn new_is_done_in_full_or_not_at_all() {
     let mut in_full = 0;
     for polls in 1..30 {
         let f = engine_with(|s| s.limits.rounds = 0).await;
-        let (service, mario) = (f.service(), f.user().await);
+        let (service, alice) = (f.service(), f.user().await);
         // Never woken, so only `/new` can end them.
         f.send("One").await;
         f.send("Two").await;
 
-        abandon(service.send(&mario, f.thread, "/new", None), polls).await;
+        abandon(service.send(&alice, f.thread, "/new", None), polls).await;
 
         // The first may get its turn before it is cancelled.
         eventually(&f, polls, |runs| {

@@ -94,7 +94,7 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
     });
     let router = app.router.clone().layer(breaking);
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let token = token(&app, "mario").await;
+    let token = token(&app, "alice").await;
     let s = Setup {
         app,
         model,
@@ -225,7 +225,7 @@ async fn a_named_thread_is_shared_with_the_web() {
     assert_eq!(threads[0]["name"], "garden");
     let messages = s.json(&format!("/api/v1/threads/{}/messages", threads[0]["id"])).await;
     assert_eq!(messages[1]["content"], "Water the beans.");
-    s.app.sign_in("mario").await;
+    s.app.sign_in("alice").await;
     let page = support::body(s.app.get(&format!("/threads/{}", threads[0]["id"])).await).await;
     assert!(page.contains("what now?") && page.contains("Water the beans."), "{page}");
 }
@@ -583,7 +583,7 @@ async fn an_edited_login_file_is_checked_like_a_new_address() {
     let s = setup().await;
     let good = std::fs::read_to_string(s.login_file()).unwrap();
     let url = format!("http://{}", s.host);
-    for bad in [format!("http://mario:hunter2@{}", s.host), "http://kuang.invalid".into(), format!("{url}/path")] {
+    for bad in [format!("http://alice:hunter2@{}", s.host), "http://kuang.invalid".into(), format!("{url}/path")] {
         std::fs::write(s.login_file(), good.replace(&url, &bad)).unwrap();
         for args in [&["status"][..], &["chat", "go"]] {
             let out = s.run(args, None).await;
@@ -682,7 +682,7 @@ async fn the_token_goes_to_no_redirect_target_and_no_proxy() {
 
 const CONFIG: &str = r#"
 [app]
-owner = "mario"
+owner = "alice"
 [[app.backends]]
 name = "local"
 provider = "openai"
@@ -714,7 +714,7 @@ async fn an_answer_survives_a_killed_server() {
     std::fs::write(folder.path().join("config.toml"), config).unwrap();
     std::fs::create_dir(folder.path().join("data")).unwrap();
     let pool = kuang::db::open(&folder.path().join("data")).await.unwrap();
-    let user = support::add_user(&pool, "mario").await;
+    let user = support::add_user(&pool, "alice").await;
     let now = time::OffsetDateTime::now_utc();
     let token = oc_kit::identity::tokens::mint(&pool, user, "test", kuang::config::APP, now).await.unwrap().1;
     pool.close().await;

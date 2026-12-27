@@ -15,7 +15,7 @@ pub async fn api_app() -> (App, ModelServer, String) {
     let server = ModelServer::start().await;
     let url = server.url();
     let a = app_with(OcConfig::default(), |s| s.backends[0].base_url = Some(url)).await;
-    let token = token(&a, "mario").await;
+    let token = token(&a, "alice").await;
     (a, server, token)
 }
 

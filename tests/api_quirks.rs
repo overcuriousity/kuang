@@ -125,7 +125,7 @@ async fn a_write_with_a_cookie_has_to_come_from_this_site() {
     let res = a.send(write(Some("http://localhost:8080"))).await;
     assert_eq!(res.status(), StatusCode::OK);
     let me = a.get("/api/v1/me").await;
-    assert_eq!(body(me).await, r#"{"username":"mario","owner":true}"#);
+    assert_eq!(body(me).await, r#"{"username":"alice","owner":true}"#);
 }
 
 #[tokio::test]
@@ -206,7 +206,7 @@ async fn a_waiting_call_is_shown_in_full_and_decided_once() {
         s.tools.insert("write_file".into(), Permission::Ask);
     })
     .await;
-    let token = token(&a, "mario").await;
+    let token = token(&a, "alice").await;
     let thread = thread(&a, &token, "garden").await;
     let mut stream = Stream::open(&a, &token, thread).await;
     let content = "long ".repeat(100);
@@ -279,9 +279,9 @@ async fn the_status_shows_no_key() {
         s.backends[0].api_key = Some(Secret::new("sk-very-secret"));
     })
     .await;
-    let (mario, eve) = (token(&a, "mario").await, token(&a, "eve").await);
-    let thread = thread(&a, &mario, "garden").await;
-    let res = get(&a, &format!("/api/v1/status?thread={thread}"), &mario).await;
+    let (alice, eve) = (token(&a, "alice").await, token(&a, "eve").await);
+    let thread = thread(&a, &alice, "garden").await;
+    let res = get(&a, &format!("/api/v1/status?thread={thread}"), &alice).await;
     let text = body(res).await;
     assert!(!text.contains("sk-very-secret"), "{text}");
     let status: Value = serde_json::from_str(&text).unwrap();

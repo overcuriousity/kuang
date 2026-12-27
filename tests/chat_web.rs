@@ -31,8 +31,8 @@ async fn chat_with(change: impl FnOnce(&mut Settings)) -> (App, ModelServer, i64
         change(s);
     })
     .await;
-    a.sign_in("mario").await;
-    let thread = thread(&a, "mario").await;
+    a.sign_in("alice").await;
+    let thread = thread(&a, "alice").await;
     (a, server, thread)
 }
 
@@ -76,7 +76,7 @@ async fn ended(a: &App, run: i64) -> RunStatus {
 }
 
 async fn reached(a: &App, run: i64, wanted: impl Fn(RunStatus) -> bool) -> RunStatus {
-    let user = users::by_username(&a.st.pool, "mario").await.unwrap().unwrap();
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
     for _ in 0..400 {
         let status = a.st.service.turn(&user, run).await.unwrap().run.status;
         if wanted(status) {
@@ -389,7 +389,7 @@ async fn a_message_is_sent_once_however_often_the_button_is_pressed() {
 #[tokio::test]
 async fn an_edited_message_is_sent_with_a_key_that_was_used() {
     let (a, server, garden) = chat().await;
-    let user = users::by_username(&a.st.pool, "mario").await.unwrap().unwrap();
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
     let other = a.st.service.open_thread(&user, Some("other"), Origin::Web).await.unwrap().id;
     for _ in 0..3 {
         server.reply(Reply::Text("Yes.".into()));
@@ -416,7 +416,7 @@ async fn a_message_whose_response_was_lost_is_there_once() {
     let again = a.post(&uri, "text=hello&key=k").await;
 
     assert_eq!(again.headers()["hx-refresh"], "true");
-    let user = users::by_username(&a.st.pool, "mario").await.unwrap().unwrap();
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
     for _ in 0..100 {
         if !a.st.service.turns(&user, thread, i64::MAX).await.unwrap().0.is_empty() {
             break;
@@ -633,7 +633,7 @@ async fn a_long_thread_shows_its_newest_turns_and_a_way_to_the_others() {
 #[tokio::test]
 async fn attached_text_is_told_apart_and_folded() {
     let (a, server, thread) = chat().await;
-    let user = users::by_username(&a.st.pool, "mario").await.unwrap().unwrap();
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
     server.reply(Reply::Text("ok".into()));
     a.st.service.send(&user, thread, "read this", Some("<script>x</script>")).await.unwrap();
     let html = page(&a, thread).await;

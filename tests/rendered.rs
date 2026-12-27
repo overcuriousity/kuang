@@ -31,8 +31,8 @@ async fn every_rendered_page_passes_the_html_rules() {
         s.tools.insert("execute_shell".into(), Permission::Ask);
     })
     .await;
-    a.sign_in("mario").await;
-    let user = users::by_username(&a.st.pool, "mario").await.unwrap().unwrap();
+    a.sign_in("alice").await;
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
     let service = &a.st.service;
     let garden = service.open_thread(&user, Some("garden <i>"), Origin::Web).await.unwrap().id;
     let empty = service.open_thread(&user, Some("empty"), Origin::Web).await.unwrap().id;

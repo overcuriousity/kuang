@@ -24,7 +24,7 @@ INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, started_at)
 const CONFIG: &str = r#"
 bind = "127.0.0.1:0"
 [app]
-owner = "mario"
+owner = "alice"
 [[app.backends]]
 name = "local"
 provider = "openai"
@@ -139,7 +139,7 @@ fn adding_a_user_creates_a_private_database() {
     std::fs::write(dir.path().join("etc/config.toml"), CONFIG).unwrap();
     std::fs::create_dir(&data).unwrap();
     set_mode(&data, 0o755);
-    let out = kuang(dir.path()).args(["user", "add", "mario"]).output().unwrap();
+    let out = kuang(dir.path()).args(["user", "add", "alice"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(mode(&data.join("kuang.sqlite")), 0o600);
 }
@@ -176,7 +176,7 @@ fn a_closed_folder_without_data_of_kuang_stays_closed() {
 async fn with_an_interrupted_run(data: &Path) {
     let pool = kuang::db::open(data).await.unwrap();
     let now = time::OffsetDateTime::now_utc();
-    oc_kit::identity::users::create(&pool, "mario", "Mario", true, None, now).await.unwrap();
+    oc_kit::identity::users::create(&pool, "alice", "Alice", true, None, now).await.unwrap();
     sqlx::raw_sql(INTERRUPTED).execute(&pool).await.unwrap();
     pool.close().await;
 }
