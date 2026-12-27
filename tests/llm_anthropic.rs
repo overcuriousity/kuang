@@ -41,7 +41,7 @@ async fn a_tool_result_becomes_a_user_block() {
         messages[2],
         json!({"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": "toolu_1", "content": "one"},
-            {"type": "tool_result", "tool_use_id": "toolu_2", "content": "two"},
+            {"type": "tool_result", "tool_use_id": "toolu_2", "content": "two", "cache_control": {"type": "ephemeral"}},
         ]})
     );
     assert_eq!(messages.as_array().unwrap().len(), 3);
@@ -53,7 +53,13 @@ async fn neighbouring_user_messages_are_merged() {
     let messages = sent(&history).await["messages"].clone();
     assert_eq!(messages[0]["role"], "user");
     assert_eq!(messages[1]["role"], "assistant");
-    assert_eq!(messages[2]["content"], json!([{"type": "text", "text": "One."}, {"type": "text", "text": "Two."}]));
+    assert_eq!(
+        messages[2]["content"],
+        json!([
+            {"type": "text", "text": "One."},
+            {"type": "text", "text": "Two.", "cache_control": {"type": "ephemeral"}},
+        ])
+    );
     assert_eq!(messages.as_array().unwrap().len(), 3);
 }
 
@@ -67,4 +73,38 @@ async fn the_system_prompt_and_tools_are_marked_for_caching() {
     assert_eq!(body["tools"][1]["input_schema"], json!({"type": "object"}));
     assert_eq!(body["max_tokens"], 100);
     assert_eq!(body["stream"], true);
+}
+
+#[tokio::test]
+async fn only_the_end_of_the_conversation_is_marked_and_never_an_empty_block() {
+    let marked = |body: &Value| -> Vec<(usize, usize)> {
+        let messages = body["messages"].as_array().unwrap().iter().enumerate();
+        let blocks = messages.flat_map(|(m, message)| {
+            message["content"].as_array().unwrap().iter().enumerate().map(move |(b, block)| ((m, b), block))
+        });
+        blocks.filter(|(_, block)| block.get("cache_control").is_some()).map(|(at, _)| at).collect()
+    };
+    let read = || [message(Role::User, "Read both."), calling("", &["toolu_1", "toolu_2"])];
+
+    let mut history = read().to_vec();
+    history.extend([result("toolu_1", "one"), result("toolu_2", "")]);
+    let body = sent(&history).await;
+    assert_eq!(marked(&body), [(2, 0)]);
+    // The API takes four marks at most.
+    assert_eq!(body.to_string().matches("cache_control").count(), 3);
+
+    let mut history = read().to_vec();
+    history.extend([result("toolu_1", ""), result("toolu_2", " ")]);
+    assert_eq!(marked(&sent(&history).await), []);
+}
+
+#[tokio::test]
+async fn a_question_that_is_asked_once_is_not_marked() {
+    let server = ModelServer::anthropic().await;
+    server.reply(Reply::Text("ok".into()));
+    let messages = [message(Role::User, "Summarise this.")];
+    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100 };
+    let named = backend("claude", Provider::Anthropic, server.url());
+    named.backend.complete(&request, &mut |_| {}).await.unwrap();
+    assert!(!server.requests()[0].to_string().contains("cache_control"));
 }

@@ -49,10 +49,17 @@ impl Anthropic {
 
     fn body(&self, req: &Request<'_>) -> Value {
         let mark = json!({"type": "ephemeral"});
+        let mut messages = wire_messages(req.messages);
+        // Without a system prompt it is a question on its own, which no later request begins with.
+        if !req.system.is_empty()
+            && let Some(block) = messages.last_mut().and_then(last_with_content)
+        {
+            block["cache_control"] = mark.clone();
+        }
         let mut body = json!({
             "model": self.model,
             "max_tokens": req.max_tokens,
-            "messages": wire_messages(req.messages),
+            "messages": messages,
             "stream": true,
         });
         if !req.system.is_empty() {
@@ -167,6 +174,12 @@ fn wire_messages(messages: &[Message]) -> Vec<Value> {
         wire.push(go_on());
     }
     wire.into_iter().map(|(role, content)| json!({"role": role, "content": content})).collect()
+}
+
+/// The API refuses a mark on an empty block. The last message has only texts, which are never blank, and tool results.
+fn last_with_content(message: &mut Value) -> Option<&mut Value> {
+    let blank = |block: &Value| block["content"].as_str().is_some_and(|text| text.trim().is_empty());
+    message["content"].as_array_mut()?.iter_mut().rfind(|block| !blank(block))
 }
 
 /// The API wants every tool use of a conversation to have its own id. Local servers count from the start
