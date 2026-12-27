@@ -515,7 +515,7 @@ async fn pages_and_clients_go_on_although_they_are_told_of_workers() {
     tokio::time::timeout(Duration::from_secs(10), heard).await.expect("nobody was told");
     go.cancel();
     let names: Vec<String> = client.until_ended().await.into_iter().map(|(name, _)| name).collect();
-    assert!(names.contains(&"reply".to_owned()) && !names.contains(&"background".to_owned()), "{names:?}");
+    assert!(names.contains(&"reply".to_owned()) && names.contains(&"background".to_owned()), "{names:?}");
     loop {
         let (name, data) = page.next().await.expect("the page was cut off");
         if name == "say" && data == "Kuang: I have asked." {

@@ -65,6 +65,40 @@ impl Store {
         .await?)
     }
 
+    /// The runs of a thread after the run `after`, the oldest first.
+    pub async fn runs_after(&self, thread: i64, after: i64, limit: u32) -> Result<Vec<Run>, Error> {
+        Ok(sqlx::query_as!(
+            Run,
+            r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
+                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
+                      created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
+               FROM runs WHERE thread_id = ? AND id > ? ORDER BY id LIMIT ?"#,
+            thread,
+            after,
+            limit
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The runs of a thread that have not ended, and the newest one.
+    pub async fn latest_runs(&self, thread: i64) -> Result<Vec<Run>, Error> {
+        let mut tx = self.pool.begin().await?;
+        let ids = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM (SELECT id FROM runs WHERE thread_id = ?1 ORDER BY id DESC LIMIT 1)
+               UNION SELECT id FROM runs WHERE thread_id = ?1 AND status IN ('queued','running','waiting') ORDER BY 1"#,
+            thread
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut runs = Vec::with_capacity(ids.len());
+        for id in ids {
+            runs.extend(find(&mut tx, id).await?);
+        }
+        Ok(runs)
+    }
+
     /// How many runs in all threads of the user have not ended.
     pub async fn open_run_count(&self, user: i64) -> Result<u32, Error> {
         Ok(sqlx::query_scalar!(

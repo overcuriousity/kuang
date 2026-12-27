@@ -46,6 +46,8 @@ pub struct Worker {
     pub workflow: i64,
     /// The chat thread it belongs to, not its own.
     pub thread: i64,
+    /// The one that has started it.
+    pub task: Option<i64>,
     pub parent_run: Option<i64>,
     pub depth: u8,
     pub profile: String,
@@ -54,6 +56,26 @@ pub struct Worker {
     pub extensions: u32,
     pub needs: Vec<i64>,
     pub not_before: Option<OffsetDateTime>,
+}
+
+/// Workers that are linked by what they need.
+#[derive(Debug, Clone)]
+pub struct Workflow {
+    pub id: i64,
+    /// The chat thread it belongs to.
+    pub thread: i64,
+    /// Nothing when a task has started it.
+    pub parent_run: Option<i64>,
+    pub task: Option<i64>,
+    pub ended: bool,
+    /// The run that was given the report.
+    pub report_run: Option<i64>,
+    /// Its conversation was started over, so nobody is told of it.
+    pub dropped: bool,
+    pub created_at: OffsetDateTime,
+    pub ended_at: Option<OffsetDateTime>,
+    /// The oldest first.
+    pub workers: Vec<Worker>,
 }
 
 /// What others are told of a worker.
@@ -349,11 +371,59 @@ impl Store {
         )
         .fetch_all(&mut *tx)
         .await?;
-        let mut workers = Vec::with_capacity(ids.len());
-        for id in ids {
-            workers.extend(find(&mut tx, id).await?);
-        }
-        Ok(workers)
+        found(&mut tx, ids).await
+    }
+
+    /// The workers of every level in a chat thread that have not ended, and the `ended` ones that ended last, the oldest
+    /// first. Without those of a conversation that has been started over.
+    pub async fn recent_workers(&self, thread: i64, ended: u32) -> Result<Vec<Worker>, Error> {
+        let mut tx = self.pool.begin().await?;
+        // Stored times drop trailing zeros, so their text does not sort by time.
+        let ids = sqlx::query_scalar!(
+            r#"SELECT w.run_id AS "run_id!" FROM workflows f JOIN workers w ON w.workflow_id = f.id
+               JOIN runs r ON r.id = w.run_id
+               WHERE f.thread_id = ?1 AND NOT f.dropped AND (r.ended_at IS NULL OR w.run_id IN (
+                 SELECT v.run_id FROM workflows g JOIN workers v ON v.workflow_id = g.id JOIN runs o ON o.id = v.run_id
+                 WHERE g.thread_id = ?1 AND NOT g.dropped AND o.ended_at IS NOT NULL
+                 ORDER BY julianday(o.ended_at) DESC, o.id DESC LIMIT ?2))
+               ORDER BY w.run_id"#,
+            thread,
+            ended
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        found(&mut tx, ids).await
+    }
+
+    pub async fn owned_workflow(&self, user: i64, id: i64) -> Result<Workflow, Error> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query!(
+            r#"SELECT f.id AS "id!", f.thread_id, f.parent_run, f.task_id, f.status = 'ended' AS "ended!: bool",
+                      f.report_run, f.dropped AS "dropped: bool", f.created_at AS "created_at: OffsetDateTime",
+                      f.ended_at AS "ended_at: OffsetDateTime"
+               FROM workflows f JOIN threads h ON h.id = f.thread_id WHERE f.id = ? AND h.user_id = ?"#,
+            id,
+            user
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Kit(OcError::NotFound))?;
+        let ids =
+            sqlx::query_scalar!(r#"SELECT run_id AS "run_id!" FROM workers WHERE workflow_id = ? ORDER BY run_id"#, id)
+                .fetch_all(&mut *tx)
+                .await?;
+        Ok(Workflow {
+            id: row.id,
+            thread: row.thread_id,
+            parent_run: row.parent_run,
+            task: row.task_id,
+            ended: row.ended,
+            report_run: row.report_run,
+            dropped: row.dropped,
+            created_at: row.created_at,
+            ended_at: row.ended_at,
+            workers: found(&mut tx, ids).await?,
+        })
     }
 
     /// The threads of workers that have started and not ended.
@@ -616,9 +686,17 @@ async fn take_longer_chain(
     Ok(())
 }
 
+async fn found(db: &mut SqliteConnection, runs: Vec<i64>) -> Result<Vec<Worker>, Error> {
+    let mut workers = Vec::with_capacity(runs.len());
+    for run in runs {
+        workers.extend(find(db, run).await?);
+    }
+    Ok(workers)
+}
+
 async fn find(db: &mut SqliteConnection, run: i64) -> Result<Option<Worker>, Error> {
     let Some(row) = sqlx::query!(
-        r#"SELECT w.workflow_id, f.thread_id, w.parent_run, w.depth AS "depth: u8", w.profile, w.objective,
+        r#"SELECT w.workflow_id, f.thread_id, f.task_id, w.parent_run, w.depth AS "depth: u8", w.profile, w.objective,
                   w.seconds AS "seconds: u32", w.extensions AS "extensions: u32",
                   w.not_before AS "not_before: OffsetDateTime"
            FROM workers w JOIN workflows f ON f.id = w.workflow_id WHERE w.run_id = ?"#,
@@ -633,6 +711,7 @@ async fn find(db: &mut SqliteConnection, run: i64) -> Result<Option<Worker>, Err
         run: runs::find(db, run).await?.ok_or(Error::Impossible)?,
         workflow: row.workflow_id,
         thread: row.thread_id,
+        task: row.task_id,
         parent_run: row.parent_run,
         depth: row.depth,
         profile: row.profile,

@@ -25,6 +25,8 @@ const UNUSED: Duration = Duration::from_secs(5);
 /// Longer waits after a 429 are left to the user.
 const LONGEST_WAIT: Duration = Duration::from_secs(15);
 pub(super) const WAITS: u32 = 3;
+/// How many runs the server gives at once.
+pub(super) const PAGE: usize = 200;
 const BODY_BYTES: usize = 64 << 20;
 const REFUSAL_BYTES: usize = 64 << 10;
 const REFUSAL_CHARS: usize = 500;
@@ -66,6 +68,37 @@ pub(super) enum RunStatus {
     Open,
 }
 
+impl RunStatus {
+    pub(super) fn has_ended(self) -> bool {
+        match self {
+            Self::Queued | Self::Open => false,
+            Self::Done | Self::Failed | Self::Cancelled | Self::Skipped => true,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct RunLine {
+    pub(super) id: i64,
+    pub(super) status: RunStatus,
+    /// No message of the user has led to it.
+    pub(super) unasked: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Worker {
+    pub(super) run: i64,
+    pub(super) approval: Option<Approval>,
+}
+
+/// A call that waits for the owner.
+#[derive(Deserialize)]
+pub(super) struct Approval {
+    pub(super) step: i64,
+    pub(super) line: String,
+    pub(super) input: Value,
+}
+
 #[derive(Deserialize)]
 pub(super) struct Run {
     pub(super) status: RunStatus,
@@ -102,6 +135,8 @@ pub(super) enum Heard {
 
 #[derive(Deserialize)]
 struct Envelope {
+    /// `background` belongs to none.
+    #[serde(default)]
     run: i64,
     #[serde(flatten)]
     event: Event,
@@ -133,6 +168,8 @@ pub(super) enum Event {
         markdown: String,
     },
     Ended,
+    /// The workers or the tasks of the thread have changed.
+    Background,
     #[serde(other)]
     Unknown,
 }
@@ -201,6 +238,21 @@ impl Server {
 
     pub(super) async fn run(&self, run: i64) -> Result<Run, Error> {
         self.read(&format!("/runs/{run}"), &[]).await
+    }
+
+    /// Without `after`, those that have not ended and the newest one.
+    pub(super) async fn runs(&self, thread: i64, after: Option<i64>) -> Result<Vec<RunLine>, Error> {
+        let after = after.map(|after| after.to_string());
+        let query: Vec<(&str, &str)> = after.iter().map(|after| ("after", after.as_str())).collect();
+        self.read(&format!("/threads/{thread}/runs"), &query).await
+    }
+
+    pub(super) async fn workers(&self, thread: i64) -> Result<Vec<Worker>, Error> {
+        self.read(&format!("/threads/{thread}/workers"), &[]).await
+    }
+
+    pub(super) async fn tasks(&self, all: bool) -> Result<Value, Error> {
+        self.read("/tasks", if all { &[("status", "all")] } else { &[] }).await
     }
 
     /// Answers once nothing works on the run any more.
@@ -399,6 +451,8 @@ mod tests {
         assert!(matches!(parse(later), Some(Heard::Event { run: 2, event: Event::Unknown })));
         let delta = "event: delta\ndata: {\"thread\":1,\"run\":2,\"type\":\"delta\",\"text\":\"a\\nb\"}\n\n";
         assert!(matches!(parse(delta), Some(Heard::Event { event: Event::Delta { text }, .. }) if text == "a\nb"));
+        let background = "event: background\ndata: {\"thread\":1,\"type\":\"background\"}\n\n";
+        assert!(matches!(parse(background), Some(Heard::Event { run: 0, event: Event::Background })));
         let ended =
             "event: ended\ndata: {\"thread\":1,\"run\":2,\"type\":\"ended\",\"status\":\"x\",\"error\":null}\n\n";
         assert!(matches!(parse(ended), Some(Heard::Event { event: Event::Ended, .. })));

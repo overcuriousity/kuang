@@ -992,6 +992,7 @@ async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
         ("open_children", "FROM workflows f WHERE parent_run = ? AND (status = 'open'"),
         ("take_reports", "FROM workflows f WHERE parent_run = ? AND status = 'ended'"),
         ("workers_in", "WHERE f.thread_id = ?1 AND (NOT ?2 OR r.status"),
+        ("recent_workers", "WHERE f.thread_id = ?1 AND NOT f.dropped AND (r.ended_at"),
         ("open_worker_count", "SELECT COUNT(*) AS \"count: u32\" FROM workers"),
         ("cancel_workers", "UPDATE workers SET cancel = 1"),
         ("drop_workers", "UPDATE workflows SET dropped = 1"),

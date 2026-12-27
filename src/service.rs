@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use oc_kit::OcError;
 use oc_kit::identity::users::User;
+use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -19,8 +20,8 @@ use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
 use crate::llm::NamedBackend;
 use crate::store::{
-    Answer, Asker, Known, Message, NewMessage, Origin, Role, Run, Setting, SettingName, Step, Store, Task, TaskFilter,
-    TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, answer,
+    Answer, Asker, Known, Message, NewMessage, Origin, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus,
+    Store, Task, TaskFilter, TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer,
 };
 use crate::tools::path::{Envelope, marked};
 use crate::tools::tasks::{self, Act};
@@ -28,9 +29,11 @@ use crate::tools::workers;
 
 const ATTACHMENT_CHARS: usize = 200_000;
 const NAME_CHARS: usize = 100;
-/// How many messages one request for a thread gives.
+/// How many messages or runs one request for a thread gives.
 pub const MESSAGE_PAGE: u32 = 200;
 const TURN_PAGE: u32 = 50;
+/// Of the workers in a list.
+const LAST_ENDED: u32 = 20;
 const OWNER_ONLY: &str = "This command is for the owner only.";
 const RESTARTS: &str = "Kuang restarts now and is back in a moment.";
 const NO_SYSTEMD: &str = "Kuang does not run under systemd here, so restart it yourself.";
@@ -72,6 +75,13 @@ pub struct RunDetail {
     pub steps: Vec<Step>,
     /// The answer of the run, as far as the model has given it.
     pub reply: Option<Answer>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerDetail {
+    pub worker: Worker,
+    /// The step that waits for the owner. There is one at most.
+    pub approval: Option<Step>,
 }
 
 pub struct ServiceParts {
@@ -204,10 +214,47 @@ impl Service {
         Ok(names.map(|name| own.setting(name, &self.parts.settings)).collect())
     }
 
-    /// Changes a setting of the thread, or without a value or with `default` takes it back. It counts from the next step of a run on.
+    /// Changes a setting of the thread, or without a value or with `default` takes it back. It counts from the next step
+    /// of a run on.
     pub async fn set(&self, user: &User, thread: i64, name: &str, value: Option<&str>) -> Result<Setting, Error> {
-        let ServiceParts { store, settings, prompts, .. } = &*self.parts;
+        let ServiceParts { store, settings, .. } = &*self.parts;
         store.owned_thread(user.id, thread).await?;
+        let change = self.possible_setting(user, name, value)?;
+        let name = change.0;
+        self.save_settings(thread, vec![change]).await?;
+        Ok(store.settings(thread).await?.setting(name, settings))
+    }
+
+    /// As [`Service::set`], for several at once. Nothing is changed when one of them is not possible.
+    pub async fn set_all(
+        &self,
+        user: &User,
+        thread: i64,
+        changes: &[(String, Option<String>)],
+    ) -> Result<Vec<Setting>, Error> {
+        self.parts.store.owned_thread(user.id, thread).await?;
+        let changes = changes.iter().map(|(name, value)| self.possible_setting(user, name, value.as_deref()));
+        self.save_settings(thread, changes.collect::<Result<_, _>>()?).await?;
+        self.settings(user, thread).await
+    }
+
+    async fn save_settings(&self, thread: i64, changes: Vec<(SettingName, Option<&str>)>) -> Result<(), Error> {
+        let change = |settings: &mut ThreadSettings| {
+            for (name, value) in changes {
+                settings.put(name, value);
+            }
+        };
+        self.parts.store.change_settings(thread, change).await
+    }
+
+    /// The setting and its value, if the user may give it that. No value takes it back.
+    fn possible_setting<'a>(
+        &self,
+        user: &User,
+        name: &str,
+        value: Option<&'a str>,
+    ) -> Result<(SettingName, Option<&'a str>), Error> {
+        let ServiceParts { settings, prompts, .. } = &*self.parts;
         let value = value.filter(|value| !value.eq_ignore_ascii_case("default"));
         let Some(setting) = SettingName::ALL.into_iter().find(|known| known.as_str() == name.to_lowercase()) else {
             let names: Vec<&str> = self.setting_names(user).into_iter().map(SettingName::as_str).collect();
@@ -227,24 +274,19 @@ impl Service {
             SettingName::Language => names.contains(&value.to_lowercase().as_str()),
             SettingName::Lite | SettingName::InlineRounds | SettingName::PlainCalls => true,
         };
-        if !value.is_none_or(known) || !ThreadSettings::default().put(setting, value) {
-            let possible = if setting == SettingName::InlineRounds {
-                "a number of rounds such as 5, 0 for no limit, or default".to_owned()
-            } else {
-                one_of(&[&names[..], &["default"]].concat())
-            };
-            let name = setting.as_str();
-            return Err(unprocessable(match value.unwrap_or_default() {
-                "" => format!("Give a value for {name}; use {possible}."),
-                value => format!("{name} cannot be {value}; use {possible}."),
-            }));
+        if value.is_none_or(known) && ThreadSettings::default().put(setting, value) {
+            return Ok((setting, value));
         }
-        store
-            .change_settings(thread, |settings| {
-                settings.put(setting, value);
-            })
-            .await?;
-        Ok(store.settings(thread).await?.setting(setting, settings))
+        let possible = if setting == SettingName::InlineRounds {
+            "a number of rounds such as 5, 0 for no limit, or default".to_owned()
+        } else {
+            one_of(&[&names[..], &["default"]].concat())
+        };
+        let name = setting.as_str();
+        Err(unprocessable(match value.unwrap_or_default() {
+            "" => format!("Give a value for {name}; use {possible}."),
+            value => format!("{name} cannot be {value}; use {possible}."),
+        }))
     }
 
     fn setting_names(&self, user: &User) -> Vec<SettingName> {
@@ -260,11 +302,37 @@ impl Service {
         self.parts.store.tasks_in(thread, filter).await
     }
 
+    /// The arguments are those of the tool `task`, and are checked and refused in the same way.
+    pub async fn add_task(&self, user: &User, thread: i64, args: Map<String, Value>) -> Result<Task, Error> {
+        self.check_owner(user)?;
+        self.parts.store.owned_thread(user.id, thread).await?;
+        let task = self.parts.engine.toolbox().add_for_user(thread, args).await?;
+        self.parts.engine.send_background(thread);
+        self.parts.store.owned_task(user.id, task).await
+    }
+
+    /// As [`Service::add_task`], for an update.
+    pub async fn change_task(&self, user: &User, task: i64, args: Map<String, Value>) -> Result<Task, Error> {
+        let task = self.task(user, task).await?;
+        self.parts.engine.toolbox().change_for_user(&task, args).await?;
+        self.parts.engine.send_background(task.thread_id);
+        self.task(user, task.id).await
+    }
+
+    pub async fn task(&self, user: &User, task: i64) -> Result<Task, Error> {
+        self.check_owner(user)?;
+        self.parts.store.owned_task(user.id, task).await
+    }
+
+    /// The time zone of every schedule.
+    pub fn timezone(&self) -> &str {
+        &self.parts.settings.timezone
+    }
+
     /// Says what was done, which may be nothing when the task was in that state already.
     pub async fn task_action(&self, user: &User, task: i64, action: TaskAction) -> Result<String, Error> {
-        self.check_owner(user)?;
-        let ServiceParts { store, engine, .. } = &*self.parts;
-        let task = store.owned_task(user.id, task).await?;
+        let task = self.task(user, task).await?;
+        let engine = &self.parts.engine;
         let act = match action {
             TaskAction::Pause => Act::Pause,
             TaskAction::Resume => Act::Resume,
@@ -289,6 +357,46 @@ impl Service {
         Ok(self.parts.engine.toolbox().cancel(which, thread, &known).await?.text)
     }
 
+    /// Those of every level that are under way and the last that have ended, each with the call that waits for the owner.
+    pub async fn recent_workers(&self, user: &User, thread: i64) -> Result<Vec<WorkerDetail>, Error> {
+        self.check_owner(user)?;
+        self.parts.store.owned_thread(user.id, thread).await?;
+        self.with_approvals(self.parts.store.recent_workers(thread, LAST_ENDED).await?).await
+    }
+
+    pub async fn workflow(&self, user: &User, id: i64) -> Result<(Workflow, Vec<WorkerDetail>), Error> {
+        self.check_owner(user)?;
+        let mut workflow = self.parts.store.owned_workflow(user.id, id).await?;
+        let workers = self.with_approvals(std::mem::take(&mut workflow.workers)).await?;
+        Ok((workflow, workers))
+    }
+
+    async fn with_approvals(&self, workers: Vec<Worker>) -> Result<Vec<WorkerDetail>, Error> {
+        let mut details = Vec::with_capacity(workers.len());
+        for worker in workers {
+            let mut steps = match worker.run.status {
+                RunStatus::Running | RunStatus::Waiting => self.parts.store.open_steps(worker.run.id).await?,
+                _ => Vec::new(),
+            };
+            steps.retain(|step| step.status == StepStatus::Waiting);
+            details.push(WorkerDetail { worker, approval: steps.pop() });
+        }
+        Ok(details)
+    }
+
+    /// As [`Service::cancel_worker`], for a worker of any level.
+    pub async fn cancel_worker_run(&self, user: &User, run: i64) -> Result<(), Error> {
+        self.check_owner(user)?;
+        let store = &self.parts.store;
+        let worker = store.worker(run).await?.ok_or(Error::Kit(OcError::NotFound))?;
+        store.owned_thread(user.id, worker.thread).await?;
+        if store.cancel_workers(worker.thread, Which::One(run)).await?.is_empty() {
+            Err(Error::RunEnded)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Asks for a restart and gives what to tell the user. Requests that are under way are still answered.
     pub fn restart(&self, user: &User) -> Result<String, Error> {
         self.check_owner(user)?;
@@ -307,6 +415,16 @@ impl Service {
     /// Resolves when the server stops. A stream that ends then may lack the last events of a run.
     pub fn closed(&self) -> WaitForCancellationFutureOwned {
         self.closing.clone().cancelled_owned()
+    }
+
+    /// At most [`MESSAGE_PAGE`] of the runs after the run `after`, the oldest first. Without it, those that have not ended
+    /// and the newest.
+    pub async fn runs(&self, user: &User, thread: i64, after: Option<i64>) -> Result<Vec<Run>, Error> {
+        self.parts.store.owned_thread(user.id, thread).await?;
+        match after {
+            Some(after) => self.parts.store.runs_after(thread, after, MESSAGE_PAGE).await,
+            None => self.parts.store.latest_runs(thread).await,
+        }
     }
 
     pub async fn run(&self, user: &User, run: i64) -> Result<RunDetail, Error> {

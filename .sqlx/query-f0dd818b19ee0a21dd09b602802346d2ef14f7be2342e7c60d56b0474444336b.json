@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT w.workflow_id, f.thread_id, w.parent_run, w.depth AS \"depth: u8\", w.profile, w.objective,\n                  w.seconds AS \"seconds: u32\", w.extensions AS \"extensions: u32\",\n                  w.not_before AS \"not_before: OffsetDateTime\"\n           FROM workers w JOIN workflows f ON f.id = w.workflow_id WHERE w.run_id = ?",
+  "query": "SELECT w.workflow_id, f.thread_id, f.task_id, w.parent_run, w.depth AS \"depth: u8\", w.profile, w.objective,\n                  w.seconds AS \"seconds: u32\", w.extensions AS \"extensions: u32\",\n                  w.not_before AS \"not_before: OffsetDateTime\"\n           FROM workers w JOIN workflows f ON f.id = w.workflow_id WHERE w.run_id = ?",
   "describe": {
     "columns": [
       {
@@ -26,8 +26,19 @@
         }
       },
       {
-        "name": "parent_run",
+        "name": "task_id",
         "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "name": "parent_run",
+        "ordinal": 3,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -38,7 +49,7 @@
       },
       {
         "name": "depth: u8",
-        "ordinal": 3,
+        "ordinal": 4,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -49,7 +60,7 @@
       },
       {
         "name": "profile",
-        "ordinal": 4,
+        "ordinal": 5,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -60,7 +71,7 @@
       },
       {
         "name": "objective",
-        "ordinal": 5,
+        "ordinal": 6,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -71,7 +82,7 @@
       },
       {
         "name": "seconds: u32",
-        "ordinal": 6,
+        "ordinal": 7,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -82,7 +93,7 @@
       },
       {
         "name": "extensions: u32",
-        "ordinal": 7,
+        "ordinal": 8,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -93,7 +104,7 @@
       },
       {
         "name": "not_before: OffsetDateTime",
-        "ordinal": 8,
+        "ordinal": 9,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -110,6 +121,7 @@
       false,
       false,
       true,
+      true,
       false,
       false,
       false,
@@ -118,5 +130,5 @@
       true
     ]
   },
-  "hash": "dc5b2e87da2af562b65ea7e8bf1288e8b887c290554d6c460f479a5dab7c9f2e"
+  "hash": "f0dd818b19ee0a21dd09b602802346d2ef14f7be2342e7c60d56b0474444336b"
 }

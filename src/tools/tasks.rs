@@ -10,6 +10,7 @@ use crate::config::Settings;
 use crate::engine::prompt::{quoted, shown, zoned};
 use crate::error::Error;
 use crate::store::{Added, AskedBy, NewTask, Task, TaskChange, TaskFilter, TaskMode, TaskStatus};
+use crate::tools::args::{check_args, coerce_args};
 use crate::tools::defs::{TASK, ToolDef};
 use crate::tools::path::{flat, without_marks};
 use crate::tools::workers::{DEFAULT_PROFILE, profiles};
@@ -45,6 +46,8 @@ const STATUS_IN_UPDATE: &str = "An update does not change the status; use the ac
 const HALF_A_WINDOW: &str = "Give window_start and window_end together, or neither of them.";
 const NO_SCHEDULE_TYPE: &str = "Give schedule_type as one of once, daily, weekly, monthly or interval.";
 const JUST_CHANGED: &str = "The task was changed at the same moment; look at it with the action list and try again.";
+const SWITCHED_OFF: &str =
+    "The tool task is switched off in app.tools, so no task can be added or changed; allow it there first.";
 const NOT_POSSIBLE: &str = "The tasks cannot be reached because of an internal error; try again later.";
 
 /// What the arguments of a call ask for. They have passed `check_args`.
@@ -321,6 +324,16 @@ fn schedule(args: &Map<String, Value>, now: OffsetDateTime, timezone: &str) -> R
     }))
 }
 
+/// The arguments that give this schedule, in full.
+pub(crate) fn given(schedule: &Schedule, timezone: &str) -> Map<String, Value> {
+    let mut args = written(schedule);
+    if let Schedule::Once { at } = schedule {
+        let (local, _) = zoned(*at, timezone);
+        args.insert("at".into(), local.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string().into());
+    }
+    args
+}
+
 /// The arguments that give this schedule. For one time there is no `at`, because an update has to bring a new one.
 fn written(schedule: &Schedule) -> Map<String, Value> {
     let clock = |time: Time| Value::from(time.strftime("%H:%M").to_string());
@@ -397,21 +410,64 @@ impl Toolbox {
         caller: Caller<'_>,
         now: OffsetDateTime,
     ) -> Result<ToolOutput, Refusal> {
+        let asked = AskedBy { run: caller.run, message: caller.message, call: caller.call.to_owned() };
+        let id = self.save_task(draft, thread, caller.outside, Some(asked), now).await?;
+        Ok(self.added(id).await?)
+    }
+
+    async fn save_task(
+        &self,
+        draft: Draft,
+        thread: i64,
+        outside: bool,
+        asked: Option<AskedBy>,
+        now: OffsetDateTime,
+    ) -> Result<i64, Refusal> {
         if draft.mode != TaskMode::Reminder {
             self.usable_profile(draft.profile.as_deref())?;
         }
-        let task = NewTask {
-            thread,
-            content: draft.content,
-            schedule: draft.schedule,
-            mode: draft.mode,
-            prompt: draft.prompt,
-            profile: draft.profile,
-            outside: caller.outside,
-            asked: Some(AskedBy { run: caller.run, message: caller.message, call: caller.call.to_owned() }),
-        };
+        let Draft { content, schedule, mode, prompt, profile } = draft;
+        let task = NewTask { thread, content, schedule, mode, prompt, profile, outside, asked };
         let (Added::New(id) | Added::Already(id)) = self.store.add_task(task, now, &self.timezone).await?;
-        Ok(self.added(id).await?)
+        Ok(id)
+    }
+
+    /// Adds a task to a chat thread for the user, who gives the arguments that the model would.
+    pub(crate) async fn add_for_user(&self, thread: i64, args: Map<String, Value>) -> Result<i64, Refusal> {
+        let now = OffsetDateTime::now_utc();
+        match self.read_for_user("add", None, args, now)? {
+            Asked::Add(draft) => self.save_task(draft, thread, false, None, now).await,
+            Asked::List(_) | Asked::To(..) => Err(Error::Impossible.into()),
+        }
+    }
+
+    /// As [`Toolbox::add_for_user`], for a change of a task that is the user's.
+    pub(crate) async fn change_for_user(&self, task: &Task, args: Map<String, Value>) -> Result<(), Refusal> {
+        let now = OffsetDateTime::now_utc();
+        match self.read_for_user("update", Some(task.id), args, now)? {
+            Asked::To(_, act) => self.apply(task, act, false, now).await.map(drop),
+            Asked::Add(_) | Asked::List(_) => Err(Error::Impossible.into()),
+        }
+    }
+
+    /// Checks the arguments in the way a call of the model is checked.
+    fn read_for_user(
+        &self,
+        action: &str,
+        task: Option<i64>,
+        mut args: Map<String, Value>,
+        now: OffsetDateTime,
+    ) -> Result<Asked, Refusal> {
+        let def = self.defs_at(0).find(|def| def.name == TASK).ok_or(SWITCHED_OFF)?;
+        if let Some(name) = ["action", "task_id"].into_iter().find(|name| args.contains_key(*name)) {
+            return Err(format!("Leave {name} out; the address says what is to be done.").into());
+        }
+        args.insert("action".into(), action.into());
+        if let Some(task) = task {
+            args.insert("task_id".into(), task.into());
+        }
+        check_args(def, &args)?;
+        Ok(Asked::read(&coerce_args(def, &args), now, &self.timezone)?)
     }
 
     /// The answer to a call that has added this task, also when it is made again.

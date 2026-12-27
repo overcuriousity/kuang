@@ -5,7 +5,8 @@ use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
 
 use super::http::{Event, Events, Heard, Run, RunStatus, Server, Step};
-use super::terminal::{Screen, typed_line};
+use super::terminal::{Screen, typed_line, yes_or_no};
+use super::watch::{self, Watch};
 use super::{Error, Outcome};
 use crate::tools::path;
 
@@ -34,6 +35,10 @@ pub(super) struct Follower<'a> {
     question: Option<i64>,
     begun: bool,
     told_of_queue: bool,
+    /// For what nobody has asked for, if that is shown at all.
+    watch: Option<&'a mut Watch>,
+    /// Another run of the thread has ended.
+    other_ended: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,7 +60,13 @@ enum Next {
 }
 
 impl<'a> Follower<'a> {
-    pub(super) fn new(server: &'a Server, screen: &'a mut Screen, thread: i64, run: i64) -> Self {
+    pub(super) fn new(
+        server: &'a Server,
+        screen: &'a mut Screen,
+        thread: i64,
+        run: i64,
+        watch: Option<&'a mut Watch>,
+    ) -> Self {
         Self {
             server,
             screen,
@@ -71,6 +82,8 @@ impl<'a> Follower<'a> {
             question: None,
             begun: false,
             told_of_queue: false,
+            watch,
+            other_ended: false,
         }
     }
 
@@ -106,7 +119,7 @@ impl<'a> Follower<'a> {
                         if line.is_some() {
                             self.screen.typed();
                         }
-                        let allow = line.is_some_and(|line| matches!(line.trim(), "y" | "Y" | "yes" | "Yes" | "YES"));
+                        let allow = line.is_some_and(|line| yes_or_no(&line) == Some(true));
                         decision = self.question.take().map(|step| (step, allow));
                         false
                     },
@@ -117,6 +130,9 @@ impl<'a> Follower<'a> {
                     () = tokio::time::sleep(pause), if opened.is_none() => true,
                 }
             };
+            if std::mem::take(&mut self.other_ended) {
+                self.show_others().await?;
+            }
             let mut answered = false;
             if look {
                 match self.server.run(self.run).await {
@@ -156,6 +172,16 @@ impl<'a> Follower<'a> {
         }
     }
 
+    /// The answers that come before this one in the thread. Any other has to wait until this one is complete.
+    async fn show_others(&mut self) -> Result<(), Error> {
+        let begun = !(self.calls.is_empty() && self.text.target.is_empty() && self.text.shown.is_empty());
+        let Some(watch) = self.watch.as_mut().filter(|_| !begun) else { return Ok(()) };
+        while let Some(run) = watch.ended(self.server).await {
+            watch::show(self.screen, &run)?;
+        }
+        Ok(())
+    }
+
     fn lose(&mut self, events: &mut Option<Events>) {
         *events = None;
         self.question = None;
@@ -180,7 +206,10 @@ impl<'a> Follower<'a> {
                 return Ok(true);
             }
             Heard::Event { run, event } if run == self.run => event,
-            Heard::Event { .. } => return Ok(false),
+            Heard::Event { event, .. } => {
+                self.other_ended |= matches!(event, Event::Ended);
+                return Ok(false);
+            }
         };
         self.begun |= !matches!(event, Event::Queued);
         match event {
@@ -224,7 +253,7 @@ impl<'a> Follower<'a> {
                 return Ok(true);
             }
             Event::Ended => return Ok(true),
-            Event::Queued | Event::Started | Event::Unknown => {}
+            Event::Queued | Event::Started | Event::Background | Event::Unknown => {}
         }
         Ok(false)
     }
@@ -495,24 +524,24 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(10);
 /// to more requests than the server allows.
 const STEADY: Duration = Duration::from_secs(30);
 
-struct Patience {
+pub(super) struct Patience {
     last_answer: Instant,
     pause: Duration,
 }
 
 impl Patience {
-    fn new(now: Instant) -> Self {
+    pub(super) fn new(now: Instant) -> Self {
         Self { last_answer: now, pause: FIRST_PAUSE }
     }
 
-    fn pause(&mut self) -> Duration {
+    pub(super) fn pause(&mut self) -> Duration {
         let pause = self.pause;
         self.pause = (pause * 2).min(LONGEST_PAUSE);
         pause
     }
 
     /// To be called when a stream breaks that was open for this long.
-    fn lasted(&mut self, time: Duration, now: Instant) {
+    pub(super) fn lasted(&mut self, time: Duration, now: Instant) {
         self.last_answer = now;
         if time >= STEADY {
             self.pause = FIRST_PAUSE;

@@ -135,6 +135,17 @@ pub struct Run {
     pub ended_at: Option<OffsetDateTime>,
 }
 
+impl Run {
+    /// Something has come up in the chat that no message of its user has asked for.
+    pub fn is_unasked(&self) -> bool {
+        match self.kind {
+            RunKind::Chat => self.hops > 0,
+            RunKind::Worker => false,
+            RunKind::Notice | RunKind::Nightly => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Step {
     pub id: i64,

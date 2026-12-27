@@ -25,15 +25,18 @@ use utoipa::openapi::{ContentBuilder, Ref, ResponseBuilder};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use crate::commands::TaskAction;
 use crate::error::Error;
 use crate::service::Sent;
 use crate::state::AppState;
+use crate::store::{TaskFilter, TaskStatus};
 use crate::streams;
 pub use crate::streams::Recheck;
 use crate::tools::path::Envelope;
 use types::{
-    After, CommandReply, Decision, ErrorBody, EventData, EventKind, Latest, Me, MessageView, OpenThread, Queued,
-    RunView, SendMessage, StatusQuery, StatusView, ThreadView,
+    After, AfterRun, CommandReply, Decision, ErrorBody, EventData, EventKind, Latest, Me, MessageView, OpenThread,
+    Queued, RunLine, RunView, SendMessage, SettingChanges, SettingView, StatusQuery, StatusView, TaskArguments,
+    TaskQuery, TaskView, ThreadView, WorkerView, WorkflowView,
 };
 
 /// Requests a minute from one address, and how many of them may come at once.
@@ -62,6 +65,17 @@ pub fn router() -> Router<AppState> {
         .routes(routes!(latest_thread))
         .routes(routes!(messages, send))
         .routes(routes!(events))
+        .routes(routes!(runs))
+        .routes(routes!(settings, change_settings))
+        .routes(routes!(add_task))
+        .routes(routes!(workers))
+        .routes(routes!(tasks))
+        .routes(routes!(change_task, delete_task))
+        .routes(routes!(pause_task))
+        .routes(routes!(resume_task))
+        .routes(routes!(complete_task))
+        .routes(routes!(workflow))
+        .routes(routes!(cancel_worker))
         .routes(routes!(run))
         .routes(routes!(cancel))
         .routes(routes!(decide))
@@ -92,7 +106,7 @@ fn complete(spec: &mut utoipa::openapi::OpenApi) {
         if let Some(read) = &mut item.get {
             declare(read, false);
         }
-        if let Some(write) = &mut item.post {
+        for write in [&mut item.post, &mut item.patch, &mut item.delete].into_iter().flatten() {
             declare(write, true);
         }
     }
@@ -305,9 +319,10 @@ async fn send(
 }
 
 fn sse_event(envelope: &Envelope) -> Option<SseEvent> {
-    let event = EventKind::of(envelope.event.clone())?;
+    let event = EventKind::of(envelope.event.clone());
     let name = event.name();
-    let data = serde_json::to_string(&EventData { thread: envelope.thread, run: envelope.run, event });
+    let run = (!matches!(event, EventKind::Background)).then_some(envelope.run);
+    let data = serde_json::to_string(&EventData { thread: envelope.thread, run, event });
     data.ok().map(|data| SseEvent { name, data })
 }
 
@@ -336,6 +351,153 @@ async fn events(
     let response =
         sse_response(receiver, move |envelope| (envelope.thread == id).then(|| sse_event(envelope)).flatten());
     Ok(streams::guarded(&st, place, parts, response))
+}
+
+/// The runs of a thread in short, in the order they were asked for, at most 200 at once. One that failed at once has no
+/// message, so this tells more of what you missed than the messages do.
+#[utoipa::path(get, path = "/threads/{id}/runs", params(("id" = i64, Path), AfterRun),
+    responses((status = 200, body = Vec<RunLine>), (status = 404, body = ErrorBody)))]
+async fn runs(
+    ApiUser(user): ApiUser,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<AfterRun>,
+) -> Answer<Vec<RunLine>> {
+    Ok(Json(st.service.runs(&user, id, query.after).await?.into_iter().map(RunLine::from).collect()))
+}
+
+/// The settings of a thread that you can change.
+#[utoipa::path(get, path = "/threads/{id}/settings", params(("id" = i64, Path)),
+    responses((status = 200, body = Vec<SettingView>), (status = 404, body = ErrorBody)))]
+async fn settings(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<Vec<SettingView>> {
+    Ok(Json(st.service.settings(&user, id).await?.into_iter().map(SettingView::from).collect()))
+}
+
+/// Change settings of a thread, all of them or none.
+#[utoipa::path(patch, path = "/threads/{id}/settings", params(("id" = i64, Path)), request_body = SettingChanges,
+    responses((status = 200, body = Vec<SettingView>), (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody), (status = 422, body = ErrorBody)))]
+async fn change_settings(
+    ApiUser(user): ApiUser,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Sends(changes): Sends<SettingChanges>,
+) -> Answer<Vec<SettingView>> {
+    let settings = st.service.set_all(&user, id, &changes.into_text()).await?;
+    Ok(Json(settings.into_iter().map(SettingView::from).collect()))
+}
+
+/// The tasks of all your threads, the one due next first. For the owner only, like everything about tasks and workers.
+#[utoipa::path(get, path = "/tasks", params(TaskQuery),
+    responses((status = 200, body = Vec<TaskView>), (status = 403, body = ErrorBody)))]
+async fn tasks(
+    ApiUser(user): ApiUser,
+    State(st): State<AppState>,
+    Query(query): Query<TaskQuery>,
+) -> Answer<Vec<TaskView>> {
+    let filter = query.status.map_or(TaskFilter::All, TaskFilter::from);
+    let mut tasks = st.service.tasks(&user, None, filter).await?;
+    if query.status.is_none() {
+        tasks.retain(|task| matches!(task.status, TaskStatus::Active | TaskStatus::Paused));
+    }
+    Ok(Json(tasks.into_iter().map(|task| TaskView::new(task, st.service.timezone())).collect()))
+}
+
+/// Add a task to a thread, which is then told of it. A refusal is the sentence that the model would read.
+#[utoipa::path(post, path = "/threads/{id}/tasks", params(("id" = i64, Path)), request_body = TaskArguments,
+    responses((status = 201, body = TaskView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 422, body = ErrorBody)))]
+async fn add_task(
+    ApiUser(user): ApiUser,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Sends(TaskArguments(args)): Sends<TaskArguments>,
+) -> Result<(StatusCode, Json<TaskView>), ApiError> {
+    let task = st.service.add_task(&user, id, args).await?;
+    Ok((StatusCode::CREATED, Json(TaskView::new(task, st.service.timezone()))))
+}
+
+/// Change a task that is active or paused. What you leave out stays.
+#[utoipa::path(patch, path = "/tasks/{id}", params(("id" = i64, Path)), request_body = TaskArguments,
+    responses((status = 200, body = TaskView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 422, body = ErrorBody)))]
+async fn change_task(
+    ApiUser(user): ApiUser,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Sends(TaskArguments(args)): Sends<TaskArguments>,
+) -> Answer<TaskView> {
+    let task = st.service.change_task(&user, id, args).await?;
+    Ok(Json(TaskView::new(task, st.service.timezone())))
+}
+
+async fn act_on_task(st: &AppState, user: &User, id: i64, action: TaskAction) -> Answer<TaskView> {
+    st.service.task_action(user, id, action).await?;
+    Ok(Json(TaskView::new(st.service.task(user, id).await?, st.service.timezone())))
+}
+
+/// Pause a task. A worker that it has started goes on.
+#[utoipa::path(post, path = "/tasks/{id}/pause", params(("id" = i64, Path)),
+    responses((status = 200, body = TaskView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 422, body = ErrorBody)))]
+async fn pause_task(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<TaskView> {
+    act_on_task(&st, &user, id, TaskAction::Pause).await
+}
+
+/// Resume a paused task. What it has missed is not made up for.
+#[utoipa::path(post, path = "/tasks/{id}/resume", params(("id" = i64, Path)),
+    responses((status = 200, body = TaskView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 422, body = ErrorBody)))]
+async fn resume_task(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<TaskView> {
+    act_on_task(&st, &user, id, TaskAction::Resume).await
+}
+
+/// Complete a task for good. A worker that it has started goes on.
+#[utoipa::path(post, path = "/tasks/{id}/complete", params(("id" = i64, Path)),
+    responses((status = 200, body = TaskView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 422, body = ErrorBody)))]
+async fn complete_task(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<TaskView> {
+    act_on_task(&st, &user, id, TaskAction::Complete).await
+}
+
+/// Delete a task. A worker that it has started goes on.
+#[utoipa::path(delete, path = "/tasks/{id}", params(("id" = i64, Path)),
+    responses((status = 204), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody)))]
+async fn delete_task(
+    ApiUser(user): ApiUser,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    st.service.task_action(&user, id, TaskAction::Delete).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The workers of a thread that are under way and the last 20 that have ended, the oldest first.
+#[utoipa::path(get, path = "/threads/{id}/workers", params(("id" = i64, Path)),
+    responses((status = 200, body = Vec<WorkerView>), (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody)))]
+async fn workers(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<Vec<WorkerView>> {
+    Ok(Json(st.service.recent_workers(&user, id).await?.into_iter().map(WorkerView::from).collect()))
+}
+
+/// A workflow with all of its workers.
+#[utoipa::path(get, path = "/workflows/{id}", params(("id" = i64, Path)),
+    responses((status = 200, body = WorkflowView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody)))]
+async fn workflow(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<WorkflowView> {
+    Ok(Json(st.service.workflow(&user, id).await?.into()))
+}
+
+/// Ask for the end of a worker and of those that it has started, which comes a moment later.
+#[utoipa::path(post, path = "/workers/{run}/cancel", params(("run" = i64, Path)),
+    responses((status = 202), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody)))]
+async fn cancel_worker(
+    ApiUser(user): ApiUser,
+    State(st): State<AppState>,
+    Path(run): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    st.service.cancel_worker_run(&user, run).await?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 /// A run with its steps and its answer.

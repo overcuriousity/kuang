@@ -7,6 +7,7 @@ use super::config::Login;
 use super::follow::Follower;
 use super::http::{Sent, Server, Thread, WAITS};
 use super::terminal::{self, Interrupts, Screen, typed_line};
+use super::watch::{self, News, Watch};
 use super::{Error, Outcome};
 
 /// Four bytes for each of the 200,000 characters that the server takes at most.
@@ -17,6 +18,7 @@ const ARRIVAL: Duration = Duration::from_secs(5);
 const STOPPING: Duration = Duration::from_secs(15);
 /// How long the standard input may take before its reader says what it waits for.
 const QUIET: Duration = Duration::from_secs(3);
+const PROMPT: &str = "> ";
 const RETRY: Duration = Duration::from_millis(500);
 /// A terminal keeps no more than this of a line and drops the rest without a word.
 const LINE_BYTES: usize = 4095;
@@ -38,7 +40,14 @@ pub(super) async fn chat(
         return Err(Error::Usage("Write a message first, as in `kuang chat \"what is due today?\"`.".into()));
     }
     let thread = interrupts.guard(open(&server, name.as_deref())).await?;
-    let mut chat = Chat { server, screen: Screen::new(), thread: thread.id, interrupts };
+    let screen = Screen::new();
+    // What a script starts ends with its answer and says nothing of what goes on after it.
+    let watch = if talk && screen.live && screen.asks {
+        interrupts.guard(Watch::start(&server, thread.id)).await?
+    } else {
+        None
+    };
+    let mut chat = Chat { server, screen, thread: thread.id, interrupts, watch };
     if talk {
         chat.screen.notice(&format!("Thread {}. /commands lists the commands, and Ctrl-D leaves.", thread.name));
         return chat.talk().await;
@@ -75,13 +84,17 @@ struct Chat<'a> {
     screen: Screen,
     thread: i64,
     interrupts: &'a mut Interrupts,
+    watch: Option<Watch>,
 }
 
 impl Chat<'_> {
     async fn talk(&mut self) -> Result<Outcome, Error> {
-        while let Some(line) = self.typed().await {
-            if line.trim().is_empty() {
+        while let Some(line) = self.typed().await? {
+            if line.trim().is_empty() || self.decided(&line).await? {
                 continue;
+            }
+            if let Some(watch) = &mut self.watch {
+                watch.rest();
             }
             if line.len() >= LINE_BYTES {
                 self.screen.error("This line is too long for a terminal; save the text in a file and pipe it in.");
@@ -97,23 +110,90 @@ impl Chat<'_> {
     }
 
     /// Nothing when the user wants to leave.
-    async fn typed(&mut self) -> Option<String> {
+    async fn typed(&mut self) -> Result<Option<String>, Error> {
         self.interrupts.rearm();
-        terminal::prompt("> ");
-        let line = tokio::select! {
-            biased;
-            () = self.interrupts.next() => None,
-            line = typed_line() => line,
+        terminal::prompt(PROMPT);
+        let line = loop {
+            let Self { server, interrupts, watch, .. } = self;
+            let news = async {
+                match watch {
+                    Some(watch) => watch.next(server).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let news = tokio::select! {
+                biased;
+                () = interrupts.next() => break None,
+                line = typed_line() => break line,
+                news = news => news,
+            };
+            self.tell(news)?;
         };
         if line.is_none() {
             terminal::prompt("\n");
         }
-        line
+        Ok(line)
+    }
+
+    /// Shows it below the prompt, and then the prompt again. What is typed already stays with the terminal, which gives it
+    /// together with the rest of its line.
+    fn tell(&mut self, news: News) -> Result<(), Error> {
+        let Self { screen, watch: Some(watch), .. } = self else { return Ok(()) };
+        match news {
+            News::Ended(run) => {
+                if !watch::says_something(&run) {
+                    return Ok(());
+                }
+                terminal::prompt("\n");
+                watch::show(screen, &run)?;
+                watch.cover();
+            }
+            News::Question(question) => {
+                // Such a line was typed before the question was there, so it must not become the answer to it.
+                if terminal::typed() {
+                    watch.ask_again();
+                    return Ok(());
+                }
+                terminal::prompt("\n");
+                screen.ask_at_prompt(&question.who(), &question.line, &question.input);
+            }
+            News::Settled(question) => {
+                terminal::prompt("\n");
+                screen.notice(&format!("{} no longer waits for your decision.", question.who()));
+            }
+        }
+        terminal::prompt(PROMPT);
+        Ok(())
+    }
+
+    /// False when the line is not the answer to a question on the screen.
+    async fn decided(&mut self, line: &str) -> Result<bool, Error> {
+        let Self { server, screen, interrupts, watch: Some(watch), .. } = self else { return Ok(false) };
+        let Some((step, allow)) = watch.asked().map(|question| question.step).zip(terminal::yes_or_no(line)) else {
+            return Ok(false);
+        };
+        match interrupts.guard(server.decide(step, allow)).await {
+            Ok(()) => {
+                screen.notice(if allow { "Allowed." } else { "Declined." });
+                watch.decided(step);
+            }
+            // Decided elsewhere in the meantime.
+            Err(Error::Refused { status: 409, sentence }) => {
+                screen.notice(&sentence);
+                watch.decided(step);
+            }
+            Err(Error::Interrupted) => return Err(Error::Interrupted),
+            Err(error) => {
+                screen.error(&error.to_string());
+                watch.ask_again();
+            }
+        }
+        Ok(true)
     }
 
     /// The first Ctrl-C stops the run; after a second one, this gives `Interrupted` at once.
     async fn turn(&mut self, text: &str, attachment: Option<&str>) -> Result<Outcome, Error> {
-        let Self { server, screen, thread, interrupts } = self;
+        let Self { server, screen, thread, interrupts, watch } = self;
         let events = tokio::select! {
             biased;
             () = interrupts.next() => return Ok(Outcome::Cancelled),
@@ -139,7 +219,7 @@ impl Chat<'_> {
                 return Ok(Outcome::Done);
             }
         };
-        let mut follower = Follower::new(server, screen, *thread, run);
+        let mut follower = Follower::new(server, screen, *thread, run, watch.as_mut());
         if !stopping {
             tokio::select! {
                 biased;

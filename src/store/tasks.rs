@@ -1,8 +1,10 @@
 //! Tasks, as they are added, changed and listed.
 
 use oc_kit::OcError;
+use serde::Serialize;
 use sqlx::SqliteConnection;
 use time::{OffsetDateTime, UtcOffset};
+use utoipa::ToSchema;
 
 use super::Store;
 use crate::background::schedule::Schedule;
@@ -14,8 +16,9 @@ const UNREADABLE: &str = "The schedule of this task cannot be read; give it a ne
 const MOST_ACTIVE: u32 = 100;
 const TOO_MANY: &str = "There are already 100 active tasks; complete or delete some first.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     Active,
     Paused,
@@ -23,8 +26,9 @@ pub enum TaskStatus {
     Deleted,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum TaskMode {
     Reminder,
     /// A worker does it, and the chat is told of the result.

@@ -43,6 +43,16 @@ pub async fn post(a: &App, uri: &str, token: &str, json: &Value) -> Response<Bod
     a.send(r.body(Body::from(json.to_string())).unwrap()).await
 }
 
+/// With a body as JSON, or with none.
+pub async fn call(a: &App, method: &str, uri: &str, token: &str, json: Option<&Value>) -> Response<Body> {
+    let r = request(method, uri, token);
+    let r = match json {
+        Some(json) => r.header(header::CONTENT_TYPE, "application/json").body(Body::from(json.to_string())),
+        None => r.body(Body::empty()),
+    };
+    a.send(r.unwrap()).await
+}
+
 pub async fn json(res: Response<Body>) -> Value {
     assert_eq!(res.headers()[header::CONTENT_TYPE], "application/json");
     serde_json::from_str(&body(res).await).unwrap()

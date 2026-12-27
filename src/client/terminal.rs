@@ -178,6 +178,13 @@ impl Screen {
         self.cursor = Cursor::InNotice;
     }
 
+    /// As [`Screen::ask`], at the prompt of a chat, where what is typed already is kept. The caller shows the prompt.
+    pub(super) fn ask_at_prompt(&mut self, who: &str, line: &str, input: &Value) {
+        self.end_line();
+        let how = "Type y to allow it or n to decline it; any other line is a message.";
+        self.tell(&format!("{}\n{who} wants to run: {}\n{how}\n", visible(input), call(line)));
+    }
+
     /// To be called after a typed line, whose Enter has moved the cursor.
     pub(super) fn typed(&mut self) {
         self.cursor = Cursor::LineStart;
@@ -200,6 +207,15 @@ impl Screen {
     }
 }
 
+/// Whether a line allows a call or declines it, if it says one of the two and nothing else.
+pub(super) fn yes_or_no(line: &str) -> Option<bool> {
+    match line.trim() {
+        "y" | "Y" | "yes" | "Yes" | "YES" => Some(true),
+        "n" | "N" | "no" | "No" | "NO" => Some(false),
+        _ => None,
+    }
+}
+
 /// The next line typed at the terminal, or nothing at the end of the input. Takes nothing when it is dropped.
 pub(super) async fn typed_line() -> Option<String> {
     while !typed() {
@@ -212,7 +228,7 @@ pub(super) async fn typed_line() -> Option<String> {
 }
 
 /// Whether a read would give something at once, which can also be the end of the input.
-fn typed() -> bool {
+pub(super) fn typed() -> bool {
     let stdin = io::stdin();
     let now = Timespec { tv_sec: 0, tv_nsec: 0 };
     let ready = event::poll(&mut [PollFd::new(&stdin, PollFlags::IN)], Some(&now));
@@ -330,6 +346,14 @@ mod tests {
         let text = safe_json(&value);
         assert_eq!(clean(&text), text);
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
+    }
+
+    #[test]
+    fn only_a_line_that_says_nothing_else_is_a_decision() {
+        let lines = ["y", " Yes ", "n", "NO", "", "yes please", "no, wait", "y n", "ja"];
+        let decisions = lines.map(yes_or_no);
+        let (allow, decline) = (Some(true), Some(false));
+        assert_eq!(decisions, [allow, allow, decline, decline, None, None, None, None, None]);
     }
 
     #[test]
