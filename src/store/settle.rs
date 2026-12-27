@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 use super::messages::{self, answer, insert};
 use super::threads::touch;
 use super::workers::needs;
-use super::{NewMessage, Notice, Role, Run, RunKind, RunStatus, Store, TaskMode, WorkerState, runs, tasks};
+use super::{NewMessage, Notice, Role, Run, RunKind, RunStatus, Store, TaskMode, WorkerState, firing, runs};
 use crate::engine::prompt::{Opening, WorkerTexts};
 use crate::error::Error;
 
@@ -422,7 +422,7 @@ async fn end_of_task(
         RunStatus::Cancelled => "Cancelled.",
         _ => worker.error.as_deref().unwrap_or("The reason is not known."),
     };
-    let task = tasks::take_result(db, task, result, outside, now).await?;
+    let task = firing::take_result(db, task, result, outside, now).await?;
 
     let untold = match status {
         RunStatus::Cancelled => true,
@@ -434,7 +434,7 @@ async fn end_of_task(
     }
     if task.mode == TaskMode::AutonomousSilent {
         let text = format!("{} failed: {result}", task.name());
-        return tasks::tell(db, &task, text, now).await;
+        return firing::tell(db, &task, text, now).await;
     }
     let mut report = report(workflow, &members, texts);
     report.content.push_str(&format!("\n\n{} has started this worker.", task.name()));

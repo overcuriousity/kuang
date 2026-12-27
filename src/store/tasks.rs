@@ -1,28 +1,13 @@
-//! Tasks and their firing.
+//! Tasks, as they are added, changed and listed.
 
 use oc_kit::OcError;
 use sqlx::SqliteConnection;
-use time::{Duration, OffsetDateTime, UtcOffset};
+use time::{OffsetDateTime, UtcOffset};
 
-use super::messages::insert;
-use super::threads::touch;
-use super::workers::spawn_in;
-use super::{Changes, NewMessage, NewWorker, Parent, Role, Run, RunKind, RunStatus, Store, Verdict};
+use super::Store;
 use crate::background::schedule::Schedule;
-use crate::engine::prompt::{quoted, zoned};
 use crate::error::Error;
-use crate::tools::path::marked;
-use crate::tools::shorten;
 
-/// More than this, and a reminder says when it was due.
-const LATE: Duration = Duration::minutes(5);
-/// More than this, and the work of a task is no longer done.
-const TOO_LATE: Duration = Duration::hours(24);
-const RESULT_CHARS: usize = 1_500;
-const DEFAULT_PROFILE: &str = "full_worker";
-
-const FIRED: &str = "fired";
-const NOT_RUN: &str = "not run";
 const PASSED: &str = "The time of this task has passed; give it a later one.";
 const UNREADABLE: &str = "The schedule of this task cannot be read; give it a new one.";
 
@@ -121,15 +106,6 @@ pub enum TaskFilter {
     /// All but the deleted ones.
     All,
     Only(TaskStatus),
-}
-
-/// A message to the user that no model has written. It is a run of its own, which has ended already, so that it stays
-/// out of every other one.
-#[derive(Debug, Clone)]
-pub struct Notice {
-    pub run: Run,
-    pub message: i64,
-    pub text: String,
 }
 
 impl Store {
@@ -322,322 +298,6 @@ impl Store {
         let task = if owned.is_some() { find(&mut tx, id).await? } else { None };
         task.map(Task::from).ok_or(Error::Kit(OcError::NotFound))
     }
-
-    /// The earliest time at which a task is due.
-    pub async fn next_due(&self) -> Result<Option<OffsetDateTime>, Error> {
-        // Stored times drop trailing zeros, so their text does not sort by time. One that cannot be read is due at
-        // once, and `fire_due` then pauses its task.
-        Ok(sqlx::query_scalar!(
-            r#"SELECT next_at AS "next_at!: OffsetDateTime" FROM tasks
-               WHERE status = 'active' AND next_at IS NOT NULL AND julianday(next_at) IS NOT NULL
-               ORDER BY julianday(next_at) LIMIT 1"#
-        )
-        .fetch_optional(&self.pool)
-        .await?)
-    }
-
-    /// Fires every task whose time has come, each once, however many of its times have passed. A worker for one gets
-    /// `seconds`; `profiles` are those that there are. Fails only when there is nothing to do for the caller.
-    pub async fn fire_due(
-        &self,
-        now: OffsetDateTime,
-        timezone: &str,
-        seconds: u32,
-        profiles: &[&str],
-    ) -> Result<Changes, Error> {
-        let now = now.to_offset(UtcOffset::UTC);
-        let due = sqlx::query_scalar!(
-            r#"SELECT id AS "id!" FROM tasks WHERE status = 'active' AND next_at IS NOT NULL
-               AND COALESCE(julianday(next_at) <= julianday(?), 1) ORDER BY julianday(next_at), id"#,
-            now
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        let (mut changes, mut failed) = (Changes::default(), None);
-        for task in due {
-            match self.fire(task, now, timezone, seconds, profiles).await {
-                Ok(change) => changes.add(change),
-                Err(error) => {
-                    tracing::warn!(task, %error, "this task cannot be fired");
-                    failed = failed.or(Some(error));
-                }
-            }
-        }
-        // For the workers that have to be released.
-        self.changed(!changes.touched.is_empty());
-        changes.despite(failed)
-    }
-
-    /// One transaction, so that the task is either due still or has fired.
-    async fn fire(
-        &self,
-        id: i64,
-        now: OffsetDateTime,
-        timezone: &str,
-        seconds: u32,
-        profiles: &[&str],
-    ) -> Result<Changes, Error> {
-        let mut tx = self.write().await?;
-        let change = match find(&mut tx, id).await {
-            Ok(Some(task)) if task.status == TaskStatus::Active => {
-                fire_in(&mut tx, task, now, timezone, seconds, profiles).await?
-            }
-            Ok(_) => return Ok(Changes::default()),
-            Err(Error::Database(sqlx::Error::ColumnDecode { .. })) => pause_unreadable(&mut tx, id, now).await?,
-            Err(error) => return Err(error),
-        };
-        tx.commit().await?;
-        Ok(change)
-    }
-}
-
-async fn fire_in(
-    db: &mut SqliteConnection,
-    task: TaskRow,
-    now: OffsetDateTime,
-    timezone: &str,
-    seconds: u32,
-    profiles: &[&str],
-) -> Result<Changes, Error> {
-    // It can have been changed since the caller looked.
-    let Some(due) = task.next_at.filter(|due| *due <= now) else { return Ok(Changes::default()) };
-    let Some(schedule) = task.schedule.as_deref().and_then(read) else {
-        return pause_unreadable(db, task.id, now).await;
-    };
-    let next = schedule.next(now, task.created_at, timezone);
-    let (late, was_due) = (now - due, local(due, timezone));
-    let content = &task.content;
-
-    let not_run = |why: &str| format!("Not run, because {why} when it was due at {was_due}: {content}");
-    let (after, told) = match task.mode {
-        TaskMode::Reminder => {
-            let text = if late > LATE {
-                format!("Reminder, due at {was_due}: {content}")
-            } else {
-                format!("Reminder: {content}")
-            };
-            (After { fired: true, ended: next.is_none().then_some(FIRED), ..After::default() }, Some(text))
-        }
-        TaskMode::AutonomousNotify | TaskMode::AutonomousSilent => {
-            let missed = if late > TOO_LATE {
-                Some(("the server was off", None))
-            } else if has_open_workflow(db, &task).await? {
-                let left_out = format!("Left out on {was_due}, because the run before had not ended.");
-                Some(("the run before had not ended", Some(left_out)))
-            } else {
-                None
-            };
-            match missed {
-                // Nothing comes after it, so this is the last that is heard of the task.
-                Some((why, _)) if next.is_none() => {
-                    (After { ended: Some(NOT_RUN), ..After::default() }, Some(not_run(why)))
-                }
-                Some((_, last_result)) => (After { last_result, ..After::default() }, None),
-                None => {
-                    let profile = task.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
-                    if !profiles.contains(&profile) {
-                        let why = format!("there is no profile {profile} any more");
-                        return pause_broken(db, task.id, &why, "Give it another one", now).await;
-                    }
-                    let worker = NewWorker {
-                        parent: Parent::Task { task: task.id },
-                        objective: objective(&task, timezone),
-                        context: None,
-                        profile: profile.to_owned(),
-                        seconds,
-                        needs: Vec::new(),
-                        not_before: None,
-                        run_if_failed: false,
-                        outside: task.outside,
-                    };
-                    spawn_in(db, &worker, now).await?;
-                    // One that is not due again is completed when its workflow ends.
-                    (After { fired: true, ..After::default() }, None)
-                }
-            }
-        }
-    };
-    after.save(db, task.id, next, now).await?;
-    match told {
-        Some(text) => tell(db, &task.subject(), text, now).await,
-        None => Ok(Changes { touched: vec![task.thread_id], ..Changes::default() }),
-    }
-}
-
-/// What a firing leaves behind.
-#[derive(Default)]
-struct After {
-    fired: bool,
-    last_result: Option<String>,
-    /// Why the task is completed, if it is.
-    ended: Option<&'static str>,
-}
-
-impl After {
-    async fn save(
-        self,
-        db: &mut SqliteConnection,
-        task: i64,
-        next: Option<OffsetDateTime>,
-        now: OffsetDateTime,
-    ) -> Result<(), Error> {
-        sqlx::query!(
-            "UPDATE tasks SET next_at = ?1, fired = fired + ?2,
-                              last_fired_at = CASE WHEN ?2 THEN ?3 ELSE last_fired_at END,
-                              last_result = COALESCE(?4, last_result),
-                              status = CASE WHEN ?5 IS NULL THEN status ELSE 'completed' END,
-                              reason = COALESCE(?5, reason),
-                              ended_at = CASE WHEN ?5 IS NULL THEN ended_at ELSE ?3 END
-             WHERE id = ?6",
-            next,
-            self.fired,
-            now,
-            self.last_result,
-            self.ended,
-            task
-        )
-        .execute(db)
-        .await?;
-        Ok(())
-    }
-}
-
-async fn has_open_workflow(db: &mut SqliteConnection, task: &TaskRow) -> Result<bool, Error> {
-    let open = sqlx::query!(
-        r#"SELECT id AS "id!" FROM workflows WHERE thread_id = ? AND status = 'open' AND task_id = ? LIMIT 1"#,
-        task.thread_id,
-        task.id
-    )
-    .fetch_optional(db)
-    .await?;
-    Ok(open.is_some())
-}
-
-fn objective(task: &TaskRow, timezone: &str) -> String {
-    let prompt = task.prompt.as_deref().filter(|prompt| !prompt.trim().is_empty()).unwrap_or(&task.content);
-    let Some(last) = task.last_fired_at.filter(|_| task.fired > 0) else { return prompt.to_owned() };
-    let times = if task.fired == 1 { "time" } else { "times" };
-    let mut text = format!("{prompt}\n\nThis task has run {} {times}, last on {}.", task.fired, local(last, timezone));
-    if let Some(result) = &task.last_result {
-        let result = shorten(result, RESULT_CHARS);
-        let result = if task.outside { marked("last result", &result) } else { result };
-        text.push_str(&format!(" Last result: {result}"));
-    }
-    text
-}
-
-async fn pause_unreadable(db: &mut SqliteConnection, task: i64, now: OffsetDateTime) -> Result<Changes, Error> {
-    pause_broken(db, task, "its time cannot be read", "Give it a new schedule", now).await
-}
-
-/// The task would fail each time, so it is told of now and then left alone.
-async fn pause_broken(
-    db: &mut SqliteConnection,
-    task: i64,
-    why: &str,
-    remedy: &str,
-    now: OffsetDateTime,
-) -> Result<Changes, Error> {
-    let task = sqlx::query_as!(
-        Subject,
-        r#"UPDATE tasks SET status = 'paused', reason = ?, next_at = NULL WHERE id = ?
-           RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode", outside AS "outside: bool""#,
-        why,
-        task
-    )
-    .fetch_one(&mut *db)
-    .await?;
-    let text = format!("Task {} is paused, because {why}. {remedy} and resume it: {}", task.id, task.content);
-    tell(db, &task, text, now).await
-}
-
-/// What others need to know of a task. It can be read also when the times of the task cannot.
-pub(super) struct Subject {
-    pub(super) id: i64,
-    pub(super) thread_id: i64,
-    pub(super) content: String,
-    pub(super) mode: TaskMode,
-    pub(super) outside: bool,
-}
-
-impl Subject {
-    /// Its number and how its content begins.
-    pub(super) fn name(&self) -> String {
-        format!("Task {} ({})", self.id, quoted(&self.content))
-    }
-}
-
-/// Saves what came of the last firing, and completes the task if there is none to come.
-pub(super) async fn take_result(
-    db: &mut SqliteConnection,
-    task: i64,
-    result: &str,
-    outside: bool,
-    now: OffsetDateTime,
-) -> Result<Subject, Error> {
-    // One that was paused for a fault has a reason, and no time either.
-    sqlx::query!(
-        "UPDATE tasks SET status = 'completed', reason = ?, ended_at = ?
-         WHERE id = ? AND status IN ('active','paused') AND schedule IS NOT NULL AND next_at IS NULL AND reason IS NULL",
-        FIRED,
-        now,
-        task
-    )
-    .execute(&mut *db)
-    .await?;
-    Ok(sqlx::query_as!(
-        Subject,
-        r#"UPDATE tasks SET last_result = ?, outside = outside OR ? WHERE id = ?
-           RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode", outside AS "outside: bool""#,
-        result,
-        outside,
-        task
-    )
-    .fetch_one(db)
-    .await?)
-}
-
-/// Gives the chat a notice about the task.
-pub(super) async fn tell(
-    db: &mut SqliteConnection,
-    task: &Subject,
-    text: String,
-    now: OffsetDateTime,
-) -> Result<Changes, Error> {
-    let thread = task.thread_id;
-    let run = sqlx::query_as!(
-        Run,
-        r#"INSERT INTO runs (thread_id, kind, status, outside, created_at, ended_at)
-           VALUES (?1, 'notice', 'done', ?2, ?3, ?3)
-           RETURNING id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                     verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
-                     rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
-                     created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime""#,
-        thread,
-        task.outside,
-        now
-    )
-    .fetch_one(&mut *db)
-    .await?;
-    let message = |role, content: String, hidden| NewMessage {
-        role,
-        content,
-        tool_calls: Vec::new(),
-        call_id: None,
-        hidden,
-        outside: task.outside,
-    };
-    // Some models take no answer without a message before it, and a conversation is only cut at one.
-    let lead = message(Role::User, format!("[TASK {}] The system tells the user:", task.id), true);
-    insert(db, thread, run.id, &lead, run.outside, now).await?;
-    let told = message(Role::Assistant, text.clone(), false);
-    let message = insert(db, thread, run.id, &told, run.outside, now).await?;
-    touch(db, thread, now).await?;
-    Ok(Changes { notices: vec![Notice { run, message, text }], touched: vec![thread], ..Changes::default() })
-}
-
-fn local(time: OffsetDateTime, timezone: &str) -> String {
-    zoned(time, timezone).0.strftime("%Y-%m-%d %H:%M").to_string()
 }
 
 fn next_time(
@@ -658,37 +318,30 @@ fn saved_form(schedule: &Schedule) -> Result<String, Error> {
     serde_json::to_string(schedule).map_err(|error| OcError::internal(error).into())
 }
 
-fn read(schedule: &str) -> Option<Schedule> {
+pub(super) fn read(schedule: &str) -> Option<Schedule> {
     serde_json::from_str(schedule).ok()
 }
 
-struct TaskRow {
-    id: i64,
-    thread_id: i64,
-    content: String,
-    status: TaskStatus,
-    schedule: Option<String>,
-    mode: TaskMode,
-    prompt: Option<String>,
-    profile: Option<String>,
-    outside: bool,
-    next_at: Option<OffsetDateTime>,
-    fired: u32,
-    last_fired_at: Option<OffsetDateTime>,
-    last_result: Option<String>,
-    reason: Option<String>,
-    asked_run: Option<i64>,
-    asked_message: Option<i64>,
-    asked_call: Option<String>,
-    created_at: OffsetDateTime,
-    ended_at: Option<OffsetDateTime>,
-}
-
-impl TaskRow {
-    fn subject(&self) -> Subject {
-        let Self { id, thread_id, mode, outside, .. } = *self;
-        Subject { id, thread_id, content: self.content.clone(), mode, outside }
-    }
+pub(super) struct TaskRow {
+    pub(super) id: i64,
+    pub(super) thread_id: i64,
+    pub(super) content: String,
+    pub(super) status: TaskStatus,
+    pub(super) schedule: Option<String>,
+    pub(super) mode: TaskMode,
+    pub(super) prompt: Option<String>,
+    pub(super) profile: Option<String>,
+    pub(super) outside: bool,
+    pub(super) next_at: Option<OffsetDateTime>,
+    pub(super) fired: u32,
+    pub(super) last_fired_at: Option<OffsetDateTime>,
+    pub(super) last_result: Option<String>,
+    pub(super) reason: Option<String>,
+    pub(super) asked_run: Option<i64>,
+    pub(super) asked_message: Option<i64>,
+    pub(super) asked_call: Option<String>,
+    pub(super) created_at: OffsetDateTime,
+    pub(super) ended_at: Option<OffsetDateTime>,
 }
 
 impl From<TaskRow> for Task {
@@ -733,7 +386,7 @@ pub(super) async fn added_by(
     .await?)
 }
 
-async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<TaskRow>, Error> {
+pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<TaskRow>, Error> {
     Ok(sqlx::query_as!(
         TaskRow,
         r#"SELECT id AS "id!", thread_id, content, status AS "status: TaskStatus", schedule, mode AS "mode: TaskMode",
