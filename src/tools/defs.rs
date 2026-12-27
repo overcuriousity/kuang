@@ -11,6 +11,9 @@ pub struct ToolDef {
     /// JSON Schema of the arguments.
     pub parameters: Value,
     pub read_only: bool,
+    /// A call that was interrupted can be made again and does no harm, because it changes nothing or because it knows
+    /// that it was made before.
+    pub repeatable: bool,
     /// The result can hold content that did not come from the user; `ToolOutput` says whether it does.
     pub outside: bool,
 }
@@ -33,6 +36,7 @@ pub fn defs() -> Vec<ToolDef> {
                 "required": ["command"],
             }),
             read_only: false,
+            repeatable: false,
             outside: true,
         },
         ToolDef {
@@ -40,6 +44,7 @@ pub fn defs() -> Vec<ToolDef> {
             description: "Read a text file and return its contents.".into(),
             parameters: json!({"type": "object", "properties": {"path": path}, "required": ["path"]}),
             read_only: true,
+            repeatable: true,
             outside: true,
         },
         ToolDef {
@@ -52,6 +57,7 @@ pub fn defs() -> Vec<ToolDef> {
                 "required": ["path", "content"],
             }),
             read_only: false,
+            repeatable: false,
             outside: false,
         },
         ToolDef {
@@ -66,6 +72,7 @@ pub fn defs() -> Vec<ToolDef> {
                 "required": ["query"],
             }),
             read_only: true,
+            repeatable: true,
             outside: true,
         },
         ToolDef {
@@ -80,6 +87,63 @@ pub fn defs() -> Vec<ToolDef> {
                 "required": ["url"],
             }),
             read_only: true,
+            repeatable: true,
+            outside: true,
+        },
+        ToolDef {
+            name: WORKER_DELEGATION.into(),
+            description: "Start a background worker, list the workers, or cancel them. A worker does not see this \
+                          conversation, and its result comes later as a message. Example: {\"objective\": \"Find out \
+                          when the city library in Graz is open on Sundays and name the source.\", \"profile\": \
+                          \"researcher\"}"
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["spawn", "status", "cancel"],
+                        "description": "spawn starts a worker (default), status lists the workers, cancel stops them.",
+                    },
+                    "objective": text("What the worker is to do. Name every path, address, name and number it needs."),
+                    "context": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Texts that the worker needs word for word, such as data or an error message.",
+                    },
+                    // `Toolbox` puts the configured ones in.
+                    "profile": text("Which tools the worker has."),
+                    "depends_on": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Numbers of workers to wait for, such as [12]. It is given their results.",
+                    },
+                    "depends_on_previous": {
+                        "type": "boolean",
+                        "description": "Wait for all workers you have started before this one in the same answer. It is \
+                                        given their results.",
+                    },
+                    "not_before": text(
+                        "Earliest start, such as `in 10 minutes`, `16:20`, `tomorrow 09:00` or `2026-12-28T09:00`.",
+                    ),
+                    "timeout": {
+                        "type": "integer",
+                        "minimum": 10,
+                        "maximum": 3600,
+                        "description": "Seconds it may take, 10 to 3600. Leave it out for the usual time.",
+                    },
+                    "run_if_failed": {
+                        "type": "boolean",
+                        "description": "Start even if a worker it waits for has failed (default: false).",
+                    },
+                    "target": {
+                        "type": ["integer", "string"],
+                        "description": "Only for cancel: the number of a worker, or all.",
+                    },
+                },
+            }),
+            read_only: false,
+            repeatable: true,
             outside: true,
         },
     ]

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT run_id AS \"run_id!\" FROM workers\n                   WHERE parent_run = ? AND asked_message = ? AND asked_call = ?",
+  "query": "SELECT run_id AS \"run_id!\" FROM workers WHERE parent_run = ? AND asked_message = ? AND asked_call = ?",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "9b6678a7c046feacab1cd083c8611705c3c88f40727ed2f5c0e327b917782d6a"
+  "hash": "c3f8412f9d114a528971a1641db5f811cae07d854fc4dfa79870c9764eb037d8"
 }

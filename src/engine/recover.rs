@@ -35,7 +35,7 @@ async fn close(store: &Store, tools: &[ToolDef], step: &Step) -> Result<(), Erro
     let (status, output, answer) = match call {
         None => (StepStatus::Failed, INTERRUPTED, None),
         // Without an answer the call stays open, and so it is made again.
-        Some(call) if tools.iter().any(|tool| tool.name == step.name && tool.read_only) => {
+        Some(call) if tools.iter().any(|tool| tool.name == step.name && tool.repeatable) => {
             if store.interrupted_attempts(step.run_id, call, INTERRUPTED).await? + 1 < ATTEMPTS {
                 (StepStatus::Failed, INTERRUPTED, None)
             } else {

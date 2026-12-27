@@ -58,17 +58,55 @@ fn with_controls_escaped(text: &str) -> String {
     out
 }
 
-/// The arguments with `"5"` turned into `5` wherever the schema wants an integer.
+/// The arguments with `"5"` turned into `5` wherever the schema wants an integer, `"true"` into `true`, and a single
+/// value into a list of one. In a list of numbers, a worker can be named as in `"worker 5"`.
 pub fn coerce_args(def: &ToolDef, args: &Map<String, Value>) -> Map<String, Value> {
     let mut args = args.clone();
     for (name, value) in &mut args {
-        if def.parameters["properties"][name]["type"] == "integer"
-            && let Some(number) = value.as_str().and_then(|text| text.parse::<i64>().ok())
-        {
-            *value = number.into();
+        let schema = &def.parameters["properties"][name];
+        let given = value.as_str();
+        match schema["type"].as_str() {
+            Some("integer") => {
+                if let Some(number) = given.and_then(|text| text.parse::<i64>().ok()) {
+                    *value = number.into();
+                }
+            }
+            Some("boolean") => {
+                if let Some(flag) = given.and_then(|text| text.to_lowercase().parse::<bool>().ok()) {
+                    *value = flag.into();
+                }
+            }
+            Some("array") => {
+                let mut items = listed(value.take());
+                if schema["items"]["type"] == "integer" {
+                    for item in &mut items {
+                        if let Some(number) = reference(item) {
+                            *item = number.into();
+                        }
+                    }
+                }
+                *value = items.into();
+            }
+            _ => {}
         }
     }
     args
+}
+
+/// Some models send a list as a text.
+fn listed(value: Value) -> Vec<Value> {
+    match value {
+        Value::Array(items) => items,
+        Value::String(text) => serde_json::from_str(&text).unwrap_or_else(|_| vec![text.into()]),
+        other => vec![other],
+    }
+}
+
+/// The number in `12`, `"12"` or `"worker 12"`.
+pub(crate) fn reference(value: &Value) -> Option<i64> {
+    let Some(text) = value.as_str() else { return value.as_i64() };
+    let text = text.trim().to_lowercase();
+    text.strip_prefix("worker").unwrap_or(&text).trim().parse().ok()
 }
 
 pub fn check_args(def: &ToolDef, args: &Map<String, Value>) -> Result<(), String> {

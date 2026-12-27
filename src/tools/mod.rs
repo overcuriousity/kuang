@@ -7,6 +7,7 @@ pub mod redact;
 pub mod rescue;
 mod shell;
 mod web;
+pub mod workers;
 
 use std::sync::LazyLock;
 
@@ -15,9 +16,10 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Permission, Settings};
+use crate::engine::scope::Scope;
 use crate::sandbox::Sandbox;
 use crate::store::Store;
-use crate::tools::defs::ToolDef;
+use crate::tools::defs::{ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::web::Web;
 
@@ -41,15 +43,22 @@ pub struct Toolbox {
     defs: Vec<ToolDef>,
     /// Applied before a text is shortened, because a secret cut in two is no longer recognised.
     redactor: Redactor,
+    timezone: String,
+    /// The time of a worker that is given none.
+    worker_seconds: u32,
 }
 
-/// What a tool has to know about the run that calls it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Caller {
-    /// The run belongs to the owner and not to a guest.
-    pub owner: bool,
+/// What a tool has to know about the call and the run that makes it.
+#[derive(Debug, Clone, Copy)]
+pub struct Caller<'a> {
+    pub scope: &'a Scope,
     /// The run has seen outside content, which then may be in what it writes.
     pub outside: bool,
+    pub run: i64,
+    /// The one of the assistant that holds the call.
+    pub message: i64,
+    /// The id of the call as it is saved.
+    pub call: &'a str,
 }
 
 impl Toolbox {
@@ -74,7 +83,9 @@ impl Toolbox {
             };
             usable && settings.tools.get(&def.name) != Some(&Permission::Deny)
         });
-        Self { store, sandbox, web, defs, redactor }
+        workers::name_profiles(&mut defs, settings);
+        let (timezone, worker_seconds) = (settings.timezone.clone(), settings.workers.seconds);
+        Self { store, sandbox, web, defs, redactor, timezone, worker_seconds }
     }
 
     pub fn defs(&self) -> &[ToolDef] {
@@ -85,7 +96,7 @@ impl Toolbox {
         &self,
         name: &str,
         args: &Map<String, Value>,
-        caller: Caller,
+        caller: Caller<'_>,
         cancel: &CancellationToken,
     ) -> ToolOutput {
         let Some(def) = self.defs.iter().find(|def| def.name == name) else {
@@ -100,14 +111,19 @@ impl Toolbox {
             ("execute_shell", _) => self.execute_shell(&args, cancel).await,
             ("read_file", _) => self.read_file(&args, cancel).await,
             ("write_file", _) => self.write_file(&args, caller.outside, cancel).await,
-            ("search_web", Some(web)) => web.search_web(&args, caller.owner, cancel).await,
-            ("fetch_url", Some(web)) => web.fetch_url(&args, caller.owner, cancel).await,
+            ("search_web", Some(web)) => web.search_web(&args, caller.scope.owner, cancel).await,
+            ("fetch_url", Some(web)) => web.fetch_url(&args, caller.scope.owner, cancel).await,
+            (WORKER_DELEGATION, _) => self.worker_delegation(&args, caller).await,
             _ => ToolOutput::failed(format!("The tool {name} cannot be used; choose another one.")),
         }
     }
 }
 
 impl ToolOutput {
+    fn done(text: impl Into<String>) -> Self {
+        Self { text: text.into(), ok: true, outside: false }
+    }
+
     fn failed(sentence: impl Into<String>) -> Self {
         Self { text: sentence.into(), ok: false, outside: false }
     }

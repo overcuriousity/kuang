@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::Router;
 use axum::extract::Request;
 use axum::middleware::{Next, from_fn};
-use kuang::config::Settings;
+use kuang::config::{Limits, Settings};
+use kuang::engine::scope::Scope;
 use kuang::tools::redact::Redactor;
 use kuang::tools::{Caller, ToolOutput, Toolbox};
 use serde_json::Value;
@@ -16,12 +17,11 @@ use tokio_util::sync::CancellationToken;
 use super::TestStore;
 use super::sandbox::{Place, place};
 
-pub const OWNER: Caller = Caller { owner: true, outside: false };
-
 pub struct Tools {
     pub toolbox: Toolbox,
     pub place: Place,
     pub store: TestStore,
+    scope: Scope,
 }
 
 pub async fn tools() -> Tools {
@@ -31,7 +31,7 @@ pub async fn tools() -> Tools {
 pub async fn tools_with(settings: &Settings) -> Tools {
     let (place, store) = (place(), super::store().await);
     let toolbox = Toolbox::new(store.store.clone(), place.sandbox.clone(), settings, Redactor::new([]));
-    Tools { toolbox, place, store }
+    Tools { toolbox, place, store, scope: Scope::chat(true, Limits::default()) }
 }
 
 /// Settings that let `fetch_url` reach these networks.
@@ -48,8 +48,13 @@ impl Tools {
 
     /// `outside`: whether the run has seen outside content before this call.
     pub async fn run_after(&self, outside: bool, name: &str, args: Value) -> ToolOutput {
-        let caller = Caller { outside, ..OWNER };
+        let caller = Caller { outside, ..self.owner() };
         self.toolbox.run(name, args.as_object().unwrap(), caller, &CancellationToken::new()).await
+    }
+
+    /// A call of the owner's chat.
+    pub fn owner(&self) -> Caller<'_> {
+        Caller { scope: &self.scope, outside: false, run: 1, message: 1, call: "c" }
     }
 
     pub fn names(&self) -> Vec<&str> {

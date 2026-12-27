@@ -18,6 +18,7 @@ fn shell() -> ToolDef {
             "required": ["path"]
         }),
         read_only: false,
+        repeatable: false,
         outside: true,
     }
 }
@@ -84,4 +85,28 @@ fn a_schema_may_allow_unknown_fields() {
     let mut def = shell();
     def.parameters["additionalProperties"] = json!(true);
     check_args(&def, &object(json!({"path": "a", "colour": 1}))).unwrap();
+}
+
+#[test]
+fn a_text_that_means_a_flag_or_a_list_is_taken_for_one() {
+    let mut def = shell();
+    def.parameters = json!({"type": "object", "properties": {
+        "sure": {"type": "boolean"},
+        "texts": {"type": "array", "items": {"type": "string"}},
+        "numbers": {"type": "array", "items": {"type": "integer"}},
+    }});
+    let coerced = |args: Value| {
+        let args = object(args);
+        check_args(&def, &args).map(|()| Value::Object(coerce_args(&def, &args)))
+    };
+    let given = json!({"sure": "True", "texts": "[one]", "numbers": ["3", "worker 4", 5]});
+    assert_eq!(coerced(given).unwrap(), json!({"sure": true, "texts": ["[one]"], "numbers": [3, 4, 5]}));
+    let given = json!({"texts": "[\"one\", \"two\"]", "numbers": "[6, 7]"});
+    assert_eq!(coerced(given).unwrap(), json!({"texts": ["one", "two"], "numbers": [6, 7]}));
+    assert_eq!(coerced(json!({"texts": "5"})).unwrap(), json!({"texts": ["5"]}));
+    for wrong in
+        [json!({"sure": "maybe"}), json!({"numbers": "4 and 5"}), json!({"numbers": null}), json!({"texts": 5})]
+    {
+        assert!(coerced(wrong.clone()).is_err(), "{wrong}");
+    }
 }

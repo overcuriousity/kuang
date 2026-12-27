@@ -56,7 +56,7 @@ pub fn call(id: &str, name: &str, args: Value) -> ToolCall {
 
 impl Fixture {
     pub async fn execute(&self, call: &ToolCall) -> Outcome {
-        self.path.execute(&self.run, &self.scope, call, &CancellationToken::new()).await.unwrap()
+        self.path.execute(&self.run, &self.scope, 1, call, &CancellationToken::new()).await.unwrap()
     }
 
     pub async fn statuses(&self) -> Vec<String> {

@@ -196,8 +196,8 @@ impl Engine {
             self.send(&run, Event::Started);
         }
 
-        if let Some(call) = first_open_call(own()) {
-            return match self.parts.path.execute(&run, &scope, call, cancel).await? {
+        if let Some((message, call)) = first_open_call(own()) {
+            return match self.parts.path.execute(&run, &scope, message, call, cancel).await? {
                 Outcome::Done => Ok(Advance::Again),
                 Outcome::NeedsApproval => self.wait(&run).await,
                 Outcome::Cancelled => self.standing(run.id).await,
@@ -608,12 +608,12 @@ fn is_waiting(step: &Step) -> bool {
     step.status == StepStatus::Waiting
 }
 
-/// Matched in order, because some servers repeat ids between answers.
-fn first_open_call<'a>(messages: impl Iterator<Item = &'a Message>) -> Option<&'a ToolCall> {
-    let mut open: Vec<&ToolCall> = Vec::new();
+/// With the message that holds it. Matched in order, because some servers repeat ids between answers.
+fn first_open_call<'a>(messages: impl Iterator<Item = &'a Message>) -> Option<(i64, &'a ToolCall)> {
+    let mut open: Vec<(i64, &ToolCall)> = Vec::new();
     for message in messages {
-        open.extend(&message.tool_calls);
-        if let Some(at) = message.call_id.as_ref().and_then(|id| open.iter().position(|call| call.id == *id)) {
+        open.extend(message.tool_calls.iter().map(|call| (message.id, call)));
+        if let Some(at) = message.call_id.as_ref().and_then(|id| open.iter().position(|(_, call)| call.id == *id)) {
             open.remove(at);
         }
     }

@@ -85,6 +85,26 @@ pub struct Standing {
     pub approval: Option<i64>,
 }
 
+/// A worker as those who may name it are told of it.
+#[derive(Debug, Clone)]
+pub struct Known {
+    pub worker: i64,
+    pub objective: String,
+    pub status: RunStatus,
+    pub outside: bool,
+    pub created_at: OffsetDateTime,
+    pub ended_at: Option<OffsetDateTime>,
+}
+
+/// Who asks for workers, which decides on the ones that they know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asker {
+    /// Any run of this chat thread. It knows the workers of the first level.
+    Chat(i64),
+    /// This run of a worker. It knows those that it has started.
+    Worker(i64),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Spawned {
     New(i64),
@@ -107,6 +127,41 @@ impl Store {
         tx.commit().await?;
         self.nudge();
         Ok(spawned)
+    }
+
+    /// The worker that this call has started before.
+    pub async fn spawned_by(&self, run: i64, message: i64, call: &str) -> Result<Option<i64>, Error> {
+        spawned_by(&mut *self.pool.acquire().await?, run, message, call).await
+    }
+
+    /// The workers that the calls in this message of the run have started so far.
+    pub async fn spawned_in(&self, run: i64, message: i64) -> Result<Vec<i64>, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT run_id AS "run_id!" FROM workers WHERE parent_run = ? AND asked_message = ? ORDER BY run_id"#,
+            run,
+            message
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The oldest first.
+    pub async fn known_workers(&self, asker: Asker) -> Result<Vec<Known>, Error> {
+        let (chat, parent) = match asker {
+            Asker::Chat(thread) => (Some(thread), None),
+            Asker::Worker(run) => (None, Some(run)),
+        };
+        Ok(sqlx::query_as!(
+            Known,
+            r#"SELECT w.run_id AS "worker!", w.objective, r.status AS "status: RunStatus", r.outside AS "outside: bool",
+                      r.created_at AS "created_at: OffsetDateTime", r.ended_at AS "ended_at: OffsetDateTime"
+               FROM workers w JOIN runs r ON r.id = w.run_id JOIN workflows f ON f.id = w.workflow_id
+               WHERE (f.thread_id = ?1 AND w.depth = 1) OR w.parent_run = ?2 ORDER BY w.run_id"#,
+            chat,
+            parent
+        )
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// Asks for the end of workers of the chat thread and gives those that have not ended yet.
@@ -251,19 +306,21 @@ struct Origins {
     hops: u32,
 }
 
+async fn spawned_by(db: &mut SqliteConnection, run: i64, message: i64, call: &str) -> Result<Option<i64>, Error> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT run_id AS "run_id!" FROM workers WHERE parent_run = ? AND asked_message = ? AND asked_call = ?"#,
+        run,
+        message,
+        call
+    )
+    .fetch_optional(db)
+    .await?)
+}
+
 async fn spawn_in(db: &mut SqliteConnection, worker: &NewWorker, now: OffsetDateTime) -> Result<Spawned, Error> {
     let from = match &worker.parent {
         Parent::Call { run, message, call } => {
-            let before = sqlx::query_scalar!(
-                r#"SELECT run_id AS "run_id!" FROM workers
-                   WHERE parent_run = ? AND asked_message = ? AND asked_call = ?"#,
-                run,
-                message,
-                call
-            )
-            .fetch_optional(&mut *db)
-            .await?;
-            if let Some(before) = before {
+            if let Some(before) = spawned_by(db, *run, *message, call).await? {
                 return Ok(Spawned::Already(before));
             }
             let parent = runs::find(db, *run).await?.ok_or(Error::Kit(OcError::NotFound))?;

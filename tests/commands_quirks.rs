@@ -267,7 +267,10 @@ async fn only_the_owner_is_offered_the_tools_that_open_the_workspace() {
     // Without what asks whether the server is there.
     requests.retain(|request| request.is_object());
     let [owner, guest] = &requests[..] else { panic!() };
-    assert_eq!(offered(owner), ["execute_shell", "read_file", "write_file", "search_web", "fetch_url"]);
+    assert_eq!(
+        offered(owner),
+        ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", "worker_delegation"]
+    );
     assert_eq!(offered(guest), ["search_web", "fetch_url"]);
     let prompt = |request: &Value| request["messages"][0]["content"].as_str().unwrap().to_owned();
     for name in ["execute_shell", "read_file", "write_file"] {

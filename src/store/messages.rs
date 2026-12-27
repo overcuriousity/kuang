@@ -36,6 +36,23 @@ impl Store {
         Ok(rows.into_iter().map(Message::from).collect())
     }
 
+    /// The last visible message of the user up to this run of the thread. One queued behind it is left out.
+    pub async fn last_said(&self, thread: i64, run: i64) -> Result<Option<Message>, Error> {
+        let row = sqlx::query_as!(
+            MessageRow,
+            r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
+                      tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
+                      outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
+               FROM messages WHERE thread_id = ? AND run_id <= ? AND role = 'user' AND NOT hidden
+               ORDER BY run_id DESC, id DESC LIMIT 1"#,
+            thread,
+            run
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Message::from))
+    }
+
     /// Every message of the run, in order, also those that are archived.
     pub async fn run_messages(&self, run: &Run) -> Result<Vec<Message>, Error> {
         of_run(&mut *self.pool.acquire().await?, run).await

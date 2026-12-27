@@ -118,18 +118,20 @@ impl ToolPath {
         self.settings.is_owner(username)
     }
 
-    /// Nothing guards against a second caller for the same run; there must be only one at a time.
+    /// `message` is the one that holds the call. Nothing guards against a second caller for the same run; there must be
+    /// only one at a time.
     pub async fn execute(
         &self,
         run: &Run,
         scope: &Scope,
+        message: i64,
         call: &ToolCall,
         cancel: &CancellationToken,
     ) -> Result<Outcome, Error> {
         if cancel.is_cancelled() {
             return Ok(Outcome::Cancelled);
         }
-        match self.carry_out(run, scope, call, cancel).await {
+        match self.carry_out(run, scope, message, call, cancel).await {
             Err(Error::RunEnded) => Ok(Outcome::Cancelled),
             done => done,
         }
@@ -149,6 +151,7 @@ impl ToolPath {
         &self,
         run: &Run,
         scope: &Scope,
+        message: i64,
         call: &ToolCall,
         cancel: &CancellationToken,
     ) -> Result<Outcome, Error> {
@@ -220,7 +223,10 @@ impl ToolPath {
         self.send(run, Event::ToolStarted { step, line });
 
         // Read now, because an earlier call of the same answer may have brought outside content in.
-        let caller = Caller { owner: scope.owner, outside: self.store.run(run.id).await?.outside };
+        let caller = {
+            let outside = self.store.run(run.id).await?.outside;
+            Caller { scope, outside, run: run.id, message, call: &id }
+        };
         let began = Instant::now();
         let output = self.tools.run(&def.name, &args, caller, cancel).await;
         let elapsed = began.elapsed();
@@ -331,7 +337,7 @@ fn pattern(pattern: &str) -> Regex {
 
 /// One short line that shows every character, so that nobody approves something else than what is run.
 pub(crate) fn line(name: &str, args: &Value) -> String {
-    let main = ["command", "path", "url", "query"].iter().find_map(|key| args[key].as_str());
+    let main = ["command", "path", "url", "query", "objective", "action"].iter().find_map(|key| args[key].as_str());
     let text = main.map_or_else(|| name.to_owned(), |main| format!("{name}: {main}"));
     one_line(&text)
 }

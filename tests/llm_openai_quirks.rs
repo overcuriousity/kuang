@@ -282,6 +282,7 @@ async fn history_and_tools_are_sent_in_the_openai_shape() {
         description: "Read a file.".into(),
         parameters: json!({"type": "object"}),
         read_only: true,
+        repeatable: true,
         outside: false,
     }];
     let mut backend = config(server.url());
