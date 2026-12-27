@@ -26,7 +26,7 @@ make_bundle() {
   dir=$work/b/kuang-$1
   rm -rf "$work/b"
   mkdir -p "$dir"
-  printf '#!/bin/sh\ncase "$*" in\n  --version) echo "kuang %s" ;;\n  *check-config) echo bind=127.0.0.1:8080; echo public_url=http://localhost:8080 ;;\nesac\n' "$1" >"$dir/kuang"
+  printf '#!/bin/sh\ncase "$*" in\n  --version) echo "kuang %s" ;;\n  *check-config) [ ! -e "%s" ] || echo "Warning: look here"; echo bind=127.0.0.1:8080; echo public_url=http://localhost:8080 ;;\nesac\n' "$1" "$work/warns" >"$dir/kuang"
   chmod 755 "$dir/kuang"
   echo kuang >"$dir/name"
   cp "$here/deploy/kuang.service" "$here/config.example.toml" "$dir/"
@@ -82,7 +82,7 @@ printf '#!/bin/sh\necho "${KERNEL:-6.12.1}"\n' >"$work/bin/uname"
 chmod 755 "$work/bin"/*
 
 fresh() {
-  rm -rf "$root" "$work/active" "$work/enabled" "$work/ill" "$work/dies-early" "$work/dies-late" "$work/clock"
+  rm -rf "$root" "$work/active" "$work/enabled" "$work/ill" "$work/dies-early" "$work/dies-late" "$work/warns" "$work/clock"
   mkdir -p "$root/tmp" "$root/var/tmp" "$root/etc/systemd/system" "$root/usr/local" "$root/sys/kernel/security"
   echo capability,landlock >"$root/sys/kernel/security/lsm"
 }
@@ -299,6 +299,15 @@ rm "$work/active"
 run 1.0.1
 finished_update
 says "$at" "1.0.0 is not running"
+
+for next in 1.0.0 1.0.1; do
+  at="a warning of check-config with $next"
+  [ $next != 1.0.0 ] || fresh
+  : >"$work/warns"
+  run $next
+  finished "$at"
+  [ "$(grep -c "^Warning: look here$" "$work/out")" = 1 ] || fail "$at: not said once"
+done
 
 fresh
 KERNEL=6.8.0-1 run 1.0.0

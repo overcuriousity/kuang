@@ -184,6 +184,9 @@ main() {
     [ -n "$cc_bind" ] && [ -n "$cc_url" ]
   }
 
+  # Of the last check, which has passed.
+  say_warnings() { sed -n '/^Warning: /p' "$work/check.out" >&2; }
+
   # wait_healthy BIND PUBLIC_URL
   wait_healthy() {
     if command -v curl >/dev/null 2>&1; then
@@ -251,6 +254,7 @@ main() {
       cat "$work/check.out" >&2
       die "check-config refused the config. Nothing was written."
     }
+    say_warnings
 
     install_bin "$bundle/$app"
     mkdir -p "/etc/$app"
@@ -401,6 +405,7 @@ main() {
       cat "$work/check.out" >&2
       die "check-config of $version refused /etc/$app/config.toml; $unchanged."
     }
+    say_warnings
     backup
     replace || rollback
 
