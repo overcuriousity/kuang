@@ -1,0 +1,324 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use ipnet::IpNet;
+use oc_kit::config::{OcConfig, Secret};
+use serde::{Deserialize, Deserializer};
+use url::Url;
+
+use crate::error::Error;
+use crate::tools::defs::TOOL_NAMES;
+
+/// Also the API token prefix.
+pub const APP: &str = "kuang";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Settings {
+    pub owner: String,
+    pub timezone: String,
+    pub language: String,
+    pub backends: Vec<BackendConfig>,
+    pub roles: Roles,
+    pub limits: Limits,
+    pub context: ContextSettings,
+    pub search: Search,
+    pub fetch: Fetch,
+    pub sandbox: SandboxSettings,
+    pub tools: BTreeMap<String, Permission>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            owner: String::new(),
+            timezone: "UTC".into(),
+            language: "en".into(),
+            backends: Vec::new(),
+            roles: Roles::default(),
+            limits: Limits::default(),
+            context: ContextSettings::default(),
+            search: Search::default(),
+            fetch: Fetch::default(),
+            sandbox: SandboxSettings::default(),
+            tools: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendConfig {
+    pub name: String,
+    pub provider: Provider,
+    #[serde(default, deserialize_with = "base_url")]
+    pub base_url: Option<Url>,
+    pub api_key: Option<Secret>,
+    pub model: String,
+    #[serde(default = "default_context_size")]
+    pub context_size: u32,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default)]
+    pub reasoning: bool,
+}
+
+fn base_url<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Url>, D::Error> {
+    address("app.backends.base_url", from)
+}
+
+fn searxng_url<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Url>, D::Error> {
+    address("app.search.searxng_url", from)
+}
+
+/// The error of `Url` itself repeats the address, which can have a password in it, and does not name the setting.
+fn address<'de, D: Deserializer<'de>>(name: &str, from: D) -> Result<Option<Url>, D::Error> {
+    let parsed = Option::<String>::deserialize(from)?.map(|text| Url::parse(&text)).transpose();
+    parsed.map_err(|e| serde::de::Error::custom(format!("{name} is not a valid address ({e})")))
+}
+
+fn default_context_size() -> u32 {
+    32768
+}
+
+fn default_max_tokens() -> u32 {
+    4096
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Openai,
+    Anthropic,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Roles {
+    pub base: Vec<String>,
+    /// Empty means the same as `base`.
+    pub compaction: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Limits {
+    pub rounds: u32,
+    pub minutes: u32,
+    pub tokens: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { rounds: 30, minutes: 10, tokens: 1_000_000 }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ContextSettings {
+    pub keep_recent: usize,
+}
+
+impl Default for ContextSettings {
+    fn default() -> Self {
+        Self { keep_recent: 10 }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Search {
+    #[serde(deserialize_with = "searxng_url")]
+    pub searxng_url: Option<Url>,
+    pub duckduckgo: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Fetch {
+    pub allow_private: Vec<IpNet>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SandboxSettings {
+    pub network: bool,
+    pub read_paths: Vec<PathBuf>,
+    pub write_paths: Vec<PathBuf>,
+    pub allow_weaker: bool,
+}
+
+impl Default for SandboxSettings {
+    fn default() -> Self {
+        Self { network: true, read_paths: Vec::new(), write_paths: Vec::new(), allow_weaker: false }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permission {
+    #[default]
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.owner.trim().is_empty() {
+            return refuse("Set app.owner to your username.");
+        }
+        if jiff::tz::TimeZoneDatabase::bundled().get(&self.timezone).is_err() {
+            return refuse(format!(
+                "app.timezone {} is not a known time zone; use a name such as Europe/Berlin.",
+                self.timezone
+            ));
+        }
+        self.validate_backends()?;
+        if let Some(url) = &self.search.searxng_url {
+            if !is_http(url) {
+                return refuse("app.search.searxng_url must start with http:// or https://.");
+            }
+            if has_login(url) {
+                return refuse(
+                    "app.search.searxng_url must not have a user name or password in it; leave that part out.",
+                );
+            }
+        }
+        let Limits { rounds, minutes, tokens } = self.limits;
+        for (name, value) in [("rounds", u64::from(rounds)), ("minutes", u64::from(minutes)), ("tokens", tokens)] {
+            if value == 0 {
+                return refuse(format!("Set app.limits.{name} to a number above zero."));
+            }
+        }
+        if let Some(name) = self.tools.keys().find(|n| !TOOL_NAMES.contains(&n.as_str())) {
+            return refuse(format!(
+                "app.tools names {name}, which is not a tool; use one of {}.",
+                TOOL_NAMES.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    /// Usernames are the same whatever their case, as in the table of users.
+    pub fn is_owner(&self, username: &str) -> bool {
+        self.owner.trim().eq_ignore_ascii_case(username)
+    }
+
+    fn validate_backends(&self) -> Result<(), Error> {
+        if self.backends.is_empty() {
+            return refuse("Add a model server under app.backends.");
+        }
+        let mut names = BTreeSet::new();
+        for b in &self.backends {
+            if b.name.trim().is_empty() {
+                return refuse("Give every entry in app.backends a name.");
+            }
+            if !names.insert(b.name.as_str()) {
+                return refuse(format!("app.backends has two entries named {}; give each its own name.", b.name));
+            }
+            if b.provider == Provider::Openai && b.base_url.is_none() {
+                return refuse(format!(
+                    "Set base_url for the backend {}, for example http://127.0.0.1:11434/v1.",
+                    b.name
+                ));
+            }
+            b.validate()?;
+        }
+        if self.roles.base.is_empty() {
+            return refuse("Set app.roles.base to the name of a backend.");
+        }
+        for (role, used) in [("base", &self.roles.base), ("compaction", &self.roles.compaction)] {
+            if let Some(name) = used.iter().find(|n| !names.contains(n.as_str())) {
+                return refuse(format!("app.roles.{role} names {name}, which is not in app.backends."));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl BackendConfig {
+    fn validate(&self) -> Result<(), Error> {
+        let name = &self.name;
+        if self.base_url.as_ref().is_some_and(|url| !is_http(url)) {
+            return refuse(format!("base_url of the backend {name} must start with http:// or https://."));
+        }
+        if self.base_url.as_ref().is_some_and(has_login) {
+            return refuse(format!(
+                "base_url of the backend {name} must not have a user name or password in it; use api_key for a key."
+            ));
+        }
+        if self.model.trim().is_empty() {
+            return refuse(format!("Set model for the backend {name}."));
+        }
+        if self.context_size == 0 {
+            return refuse(format!("Set context_size for the backend {name} to a number above zero."));
+        }
+        if self.max_tokens >= self.context_size {
+            return refuse(format!("Set max_tokens for the backend {name} below its context_size."));
+        }
+        Ok(())
+    }
+}
+
+fn is_http(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
+pub(crate) fn has_login(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+fn refuse(sentence: impl Into<String>) -> Result<(), Error> {
+    Err(Error::Config(sentence.into()))
+}
+
+/// Every configured value that must never appear in a reply or a log.
+pub fn secrets(cfg: &OcConfig, settings: &Settings) -> Vec<String> {
+    let oidc = cfg.auth.oidc.as_ref().map(|o| &o.client_secret);
+    settings
+        .backends
+        .iter()
+        .filter_map(|b| b.api_key.as_ref())
+        .chain(oidc)
+        // Trimmed, as they are sent.
+        .map(|s| s.expose().trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use oc_kit::config::OidcConfig;
+
+    use super::*;
+
+    #[test]
+    fn secrets_are_the_backend_keys_and_the_oidc_secret() {
+        let backend = |name: &str, api_key: Option<&str>| BackendConfig {
+            name: name.into(),
+            provider: Provider::Anthropic,
+            base_url: None,
+            api_key: api_key.map(Secret::new),
+            model: "m".into(),
+            context_size: default_context_size(),
+            max_tokens: default_max_tokens(),
+            reasoning: false,
+        };
+        let settings = Settings {
+            backends: vec![backend("a", Some(" key-a\n")), backend("b", None), backend("c", Some("  "))],
+            ..Settings::default()
+        };
+        let mut cfg = OcConfig::default();
+        cfg.auth.oidc = Some(OidcConfig {
+            issuer: "https://id.example.org".into(),
+            client_id: APP.into(),
+            client_secret: Secret::new("oidc-secret"),
+            scopes: Vec::new(),
+            auto_provision: false,
+            display_name: "SSO".into(),
+        });
+        assert_eq!(secrets(&cfg, &settings), ["key-a", "oidc-secret"]);
+    }
+}

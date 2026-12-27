@@ -1,0 +1,38 @@
+<div class="kg-chat"{% if live %} hx-ext="sse" sse-connect="/threads/{{ thread.id }}/live" sse-swap="thread,turn,delta,say"{% endif %}>
+  <nav class="kg-threads" id="kg-threads" aria-label="Threads" popover>
+    <form method="post" action="/threads"><button type="submit" class="oc-btn">{{ Icon::New }}<span>New thread</span></button></form>
+    <ul role="list">
+    {%- for t in threads %}
+      <li><a href="/threads/{{ t.id }}"{% if t.id == thread.id %} aria-current="page"{% endif %}>{{ t.name }}</a></li>
+    {%- endfor %}
+    </ul>
+  </nav>
+  <div class="kg-talk">
+    <h1 class="oc-sr-only">{{ thread.name }}</h1>
+    <div class="oc-toolbar kg-narrow">
+      <button type="button" class="oc-btn" popovertarget="kg-threads">{{ Icon::Timeline }}<span>Threads</span></button>
+    </div>
+    <div class="kg-scroll" id="kg-scroll" tabindex="0" role="region" aria-label="Conversation">
+      <div class="kg-column">
+        {{ turns }}
+        <p class="oc-empty kg-empty">No messages yet. Write the first one below.</p>
+      </div>
+    </div>
+    {%- if live %}
+    <div class="kg-column kg-foot">
+      <div id="kg-notes" aria-live="polite">{{ note }}</div>
+      <div class="oc-notice oc-notice--danger" id="kg-error" role="alert"{% if error.is_none() %} hidden{% endif %}>{{ Icon::Danger }}<span class="oc-notice__text">{{ error.as_deref().unwrap_or_default() }}</span><a id="kg-sign-in" href="/auth/sign-in?next=/threads/{{ thread.id }}" target="_blank" rel="noopener" hidden>Sign in in a new tab</a></div>
+      <div class="kg-composer">
+        <form method="post" action="/threads/{{ thread.id }}/messages">
+          {{ key }}
+          <div class="oc-field"><label for="kg-text">Message</label><textarea class="oc-input" id="kg-text" name="text" rows="2" required autofocus>{{ text }}</textarea></div>
+          <button type="submit" class="oc-btn oc-btn--primary" id="kg-send" data-oc-tip="Send (Enter)" hx-post="/threads/{{ thread.id }}/messages" hx-swap="none" hx-sync="this:drop">Send</button>
+        </form>
+        {{ stop }}
+      </div>
+    </div>
+    {%- else %}
+    <p class="kg-column kg-foot"><a href="/threads/{{ thread.id }}">Newest messages</a></p>
+    {%- endif %}
+  </div>
+</div>

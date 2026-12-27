@@ -1,0 +1,161 @@
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+
+pub mod api;
+pub mod compaction;
+pub mod engine;
+pub mod llm;
+pub mod model_server;
+pub mod path;
+pub mod sandbox;
+pub mod tools;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::connect_info::MockConnectInfo;
+use axum::http::{Request, Response, StatusCode, header};
+use kuang::config::{BackendConfig, Provider, Settings};
+use kuang::state::AppState;
+use oc_kit::config::OcConfig;
+use tower::ServiceExt;
+
+pub struct App {
+    pub router: Router,
+    pub st: AppState,
+    pub cookie: String,
+    /// As the server knows itself.
+    pub host: String,
+    _dir: tempfile::TempDir,
+    _place: sandbox::Place,
+}
+
+pub fn settings() -> Settings {
+    let mut s = Settings { owner: "alice".into(), ..Settings::default() };
+    s.backends.push(BackendConfig {
+        name: "local".into(),
+        provider: Provider::Openai,
+        base_url: Some("http://127.0.0.1:11434/v1".parse().unwrap()),
+        api_key: None,
+        model: "m".into(),
+        context_size: 32768,
+        max_tokens: 4096,
+        reasoning: false,
+    });
+    s.roles.base.push("local".into());
+    s
+}
+
+/// A running app with a signed-out browser.
+pub async fn app() -> App {
+    app_with(OcConfig::default(), |_| {}).await
+}
+
+pub async fn app_with(cfg: OcConfig, change: impl FnOnce(&mut Settings)) -> App {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    oc_kit::identity::users::create(&pool, "alice", "Alice", true, Some("pw-alice-12345"), now()).await.unwrap();
+    let mut settings = self::settings();
+    change(&mut settings);
+    let host = cfg.deployment().unwrap().origin.trim_start_matches("http://").to_owned();
+    let (settings, place) = (Arc::new(settings), sandbox::place());
+    let sandbox = place.sandbox.clone();
+    let service = kuang::app::service(&cfg, settings.clone(), dir.path(), pool.clone(), sandbox).unwrap();
+    let (router, st) = kuang::app::build(&cfg, settings, pool, service).await.unwrap();
+    let router = router.layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000))));
+    App { router, st, cookie: String::new(), host, _dir: dir, _place: place }
+}
+
+pub async fn signed_in() -> App {
+    let mut a = app().await;
+    a.sign_in("alice").await;
+    a
+}
+
+fn now() -> time::OffsetDateTime {
+    time::OffsetDateTime::now_utc()
+}
+
+impl App {
+    /// Of someone whose password is made like that of the owner.
+    pub async fn sign_in(&mut self, name: &str) {
+        self.cookie.clear();
+        let res = self.post("/auth/sign-in", &format!("username={name}&password=pw-{name}-12345&next=/")).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        self.cookie = res.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_owned();
+    }
+
+    pub async fn send(&self, r: Request<Body>) -> Response<Body> {
+        self.router.clone().oneshot(r).await.unwrap()
+    }
+
+    pub fn req(&self, method: &str, uri: &str) -> axum::http::request::Builder {
+        let mut b = Request::builder().method(method).uri(uri).header(header::HOST, &self.host);
+        if !self.cookie.is_empty() {
+            b = b.header(header::COOKIE, &self.cookie);
+        }
+        if method != "GET" {
+            b = b.header(header::ORIGIN, format!("http://{}", self.host));
+        }
+        b
+    }
+
+    pub async fn get(&self, uri: &str) -> Response<Body> {
+        self.send(self.req("GET", uri).header(header::ACCEPT, "text/html").body(Body::empty()).unwrap()).await
+    }
+
+    pub async fn post(&self, uri: &str, form: &str) -> Response<Body> {
+        let r = self
+            .req("POST", uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("hx-request", "true")
+            .body(Body::from(form.to_owned()))
+            .unwrap();
+        self.send(r).await
+    }
+}
+
+pub async fn body(res: Response<Body>) -> String {
+    String::from_utf8(axum::body::to_bytes(res.into_body(), 8 << 20).await.unwrap().to_vec()).unwrap()
+}
+
+/// What a step does when its work is done. False when nothing was saved.
+pub async fn end_as_done(store: &kuang::store::Store, step: i64) -> bool {
+    let end = kuang::store::StepEnd {
+        status: kuang::store::StepStatus::Done,
+        output: "ok".into(),
+        backend: None,
+        usage: kuang::store::Usage::default(),
+        outside: false,
+        elapsed: std::time::Duration::ZERO,
+    };
+    store.end_step(step, end, Vec::new()).await.unwrap()
+}
+
+pub struct TestStore {
+    pub store: kuang::store::Store,
+    pub pool: sqlx::SqlitePool,
+    pub user: i64,
+    _dir: tempfile::TempDir,
+}
+
+pub async fn store() -> TestStore {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    let user = add_user(&pool, "alice").await;
+    TestStore { store: kuang::store::Store::new(pool.clone()), pool, user, _dir: dir }
+}
+
+impl TestStore {
+    /// The same database through new connections, as a restarted server has it.
+    pub async fn reopen(&mut self) {
+        self.pool.close().await;
+        self.pool = kuang::db::open(self._dir.path()).await.unwrap();
+        self.store = kuang::store::Store::new(self.pool.clone());
+    }
+}
+
+pub async fn add_user(pool: &sqlx::SqlitePool, name: &str) -> i64 {
+    oc_kit::identity::users::create(pool, name, name, false, None, now()).await.unwrap().id
+}

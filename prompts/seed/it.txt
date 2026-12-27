@@ -1,0 +1,1 @@
+[SYSTEM EVENT] Nuova conversazione iniziata. Indica in modo conciso che tu, Kuang, sei disponibile. Non spiegare come funzioni internamente.

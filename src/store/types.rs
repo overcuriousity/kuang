@@ -1,0 +1,193 @@
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::OffsetDateTime;
+use utoipa::ToSchema;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
+#[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Web,
+    Terminal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
+#[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Queued,
+    Running,
+    Waiting,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
+#[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Met,
+    NotMet,
+    Blocked,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
+#[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum StepKind {
+    Model,
+    Tool,
+    Check,
+    Compaction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
+#[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Waiting,
+    Approved,
+    Started,
+    Done,
+    Failed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
+#[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input: u32,
+    pub output: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Thread {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: String,
+    pub origin: Origin,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone)]
+pub struct Run {
+    pub id: i64,
+    pub thread_id: i64,
+    pub status: RunStatus,
+    pub verdict: Verdict,
+    pub error: Option<String>,
+    /// The run has seen content that did not come from its user.
+    pub outside: bool,
+    pub rounds: u32,
+    pub tokens: u64,
+    pub active_ms: u64,
+    pub created_at: OffsetDateTime,
+    pub ended_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Step {
+    pub id: i64,
+    pub run_id: i64,
+    pub seq: i64,
+    pub kind: StepKind,
+    pub status: StepStatus,
+    pub name: String,
+    pub call_id: Option<String>,
+    pub input: Value,
+    pub output: Option<String>,
+    pub backend: Option<String>,
+    pub usage: Usage,
+    pub outside: bool,
+    pub started_at: OffsetDateTime,
+    pub ended_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Message {
+    pub id: i64,
+    pub thread_id: i64,
+    pub run_id: i64,
+    pub role: Role,
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub call_id: Option<String>,
+    pub hidden: bool,
+    pub outside: bool,
+    pub created_at: OffsetDateTime,
+}
+
+/// A run with what a reader of the thread is shown of it.
+#[derive(Debug, Clone)]
+pub struct Turn {
+    pub run: Run,
+    /// Without the results of tools. Hidden ones are among them.
+    pub messages: Vec<Message>,
+    /// Without what they gave back.
+    pub steps: Vec<Step>,
+    pub begins: Option<Beginning>,
+}
+
+/// Why the model no longer sees the messages before a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Beginning {
+    Summarised,
+    StartedOver,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewMessage {
+    pub role: Role,
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub call_id: Option<String>,
+    pub hidden: bool,
+    pub outside: bool,
+}
+
+/// What stands in for the archived part of a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub content: String,
+    /// Some of what was summarised did not come from the user.
+    pub outside: bool,
+}
+
+/// The part of a thread that a model is given.
+#[derive(Debug, Clone)]
+pub struct Conversation {
+    /// The username of the one whose thread it is.
+    pub user: String,
+    pub summary: Option<Summary>,
+    pub messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StepEnd {
+    pub status: StepStatus,
+    pub output: String,
+    pub backend: Option<String>,
+    pub usage: Usage,
+    pub outside: bool,
+    pub elapsed: Duration,
+}

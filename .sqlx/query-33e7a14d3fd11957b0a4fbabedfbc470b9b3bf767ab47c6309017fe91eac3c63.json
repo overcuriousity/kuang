@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"count: u32\" FROM runs JOIN threads ON threads.id = runs.thread_id\n               WHERE threads.user_id = ? AND runs.status IN ('queued','running','waiting')",
+  "describe": {
+    "columns": [
+      {
+        "name": "count: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "33e7a14d3fd11957b0a4fbabedfbc470b9b3bf767ab47c6309017fe91eac3c63"
+}

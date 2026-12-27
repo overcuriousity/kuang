@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\",\n                      EXISTS (SELECT 1 FROM summaries WHERE thread_id = ?1 AND active) AS \"summarised!: bool\"\n               FROM runs WHERE id = (SELECT MIN(run_id) FROM messages WHERE thread_id = ?1 AND archived_at IS NULL)\n               AND EXISTS (SELECT 1 FROM runs earlier WHERE earlier.thread_id = ?1 AND earlier.id < runs.id)",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "summarised!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "5ffed3172c5217c3890cc1fa21275f560a8f5306f4a13abe88b4b04f4749bf73"
+}

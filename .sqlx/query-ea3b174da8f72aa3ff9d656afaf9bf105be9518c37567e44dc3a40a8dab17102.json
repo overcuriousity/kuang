@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET status = ?, error = ?, ended_at = ?\n               WHERE id = ? AND status IN ('queued','running','waiting')\n               RETURNING thread_id, outside AS \"outside: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "thread_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "outside"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "ea3b174da8f72aa3ff9d656afaf9bf105be9518c37567e44dc3a40a8dab17102"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO clean_files (path, sha256) VALUES (?, ?)\n             ON CONFLICT (path) DO UPDATE SET sha256 = excluded.sha256",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "68910d169317fe2571f681c0cedec2b4a30e3b8d8986998f7d6baff17e06b973"
+}

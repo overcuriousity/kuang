@@ -1,0 +1,39 @@
+<section class="kg-turn" id="run-{{ id }}">
+{%- if let Some(text) = divider %}
+<p class="kg-divider">{{ text }}</p>
+{%- endif %}
+{%- for said in asked %}
+<div class="kg-said">
+  <h2 class="kg-who">You</h2>
+  <div class="oc-prose" id="message-{{ said.id }}">
+    {%- if !said.text.is_empty() %}<p class="kg-text">{{ said.text }}</p>{% endif %}
+    {%- if let Some(text) = said.attachment %}
+    <details><summary>Attachment, {{ said.attachment_size() }} characters</summary><pre class="kg-block" tabindex="0">{{ text }}</pre></details>
+    {%- endif %}
+  </div>
+</div>
+{%- endfor %}
+<div class="kg-said">
+  <h2 class="kg-who">Kuang</h2>
+  <div class="kg-answer">
+    {%- for part in parts %}
+    {{ part }}
+    {%- endfor %}
+    {%- if let Some(text) = draft %}
+    <p class="oc-prose kg-text kg-draft" id="kg-draft-{{ id }}">{{ text }}</p>
+    {%- endif %}
+    {%- if let Some(text) = waiting %}
+    <p class="oc-muted kg-waiting">{{ text }}</p>
+    {%- endif %}
+    {%- if stopped %}
+    <p class="oc-notice oc-notice--info">{{ Icon::Info }}<span class="oc-notice__text">You stopped this answer.</span></p>
+    {%- endif %}
+    {%- if let Some(text) = error %}
+    <p class="oc-notice oc-notice--danger">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
+    {%- endif %}
+    {%- if steps %}
+    <p class="kg-steps"><a class="oc-link--data" id="steps-{{ id }}" href="/runs/{{ id }}">Steps</a></p>
+    {%- endif %}
+  </div>
+</div>
+</section>

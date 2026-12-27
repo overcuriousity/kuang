@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE messages SET archived_at = ?1\n             WHERE thread_id = ?2 AND archived_at IS NULL AND (run_id < ?3 OR (run_id = ?3 AND id <= ?4))\n               AND NOT EXISTS (SELECT 1 FROM runs WHERE thread_id = ?2 AND id <= ?3\n                               AND status IN ('queued','running','waiting'))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "1fc5c1071b677dcbf95ce283f7cf3d7d618af0f089e825aa064e9aa5c4724218"
+}

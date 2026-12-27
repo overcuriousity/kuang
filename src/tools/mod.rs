@@ -1,0 +1,152 @@
+pub mod args;
+pub mod defs;
+mod files;
+mod html;
+pub mod path;
+pub mod redact;
+pub mod rescue;
+mod shell;
+mod web;
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{Permission, Settings};
+use crate::sandbox::Sandbox;
+use crate::store::Store;
+use crate::tools::defs::ToolDef;
+use crate::tools::redact::Redactor;
+use crate::tools::web::Web;
+
+pub use web::is_public;
+
+const MAX_CHARS: usize = 30_000;
+const CANCELLED: &str = "This call was cancelled.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutput {
+    pub text: String,
+    pub ok: bool,
+    /// The text holds content that did not come from the user or from the agent itself.
+    pub outside: bool,
+}
+
+pub struct Toolbox {
+    store: Store,
+    sandbox: Sandbox,
+    web: Option<Web>,
+    defs: Vec<ToolDef>,
+    /// Applied before a text is shortened, because a secret cut in two is no longer recognised.
+    redactor: Redactor,
+}
+
+/// What a tool has to know about the run that calls it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caller {
+    /// The run belongs to the owner and not to a guest.
+    pub owner: bool,
+    /// The run has seen outside content, which then may be in what it writes.
+    pub outside: bool,
+}
+
+impl Toolbox {
+    pub fn new(store: Store, sandbox: Sandbox, settings: &Settings, redactor: Redactor) -> Self {
+        let web = Web::new(settings, redactor.clone())
+            .inspect_err(|error| tracing::error!(%error, "the web tools are off because no connection can be set up"))
+            .ok();
+        let shell = sandbox
+            .shell_available()
+            .inspect_err(|reason| tracing::warn!(%reason, "not every tool is available"))
+            .is_ok();
+        // A tool that always fails would confuse small models.
+        let files = sandbox.files_available().is_ok();
+        let mut defs = defs::defs();
+        defs.retain(|def| {
+            let usable = match def.name.as_str() {
+                "execute_shell" => shell,
+                "read_file" | "write_file" => files,
+                "search_web" => web.as_ref().is_some_and(Web::can_search),
+                "fetch_url" => web.is_some(),
+                _ => true,
+            };
+            usable && settings.tools.get(&def.name) != Some(&Permission::Deny)
+        });
+        Self { store, sandbox, web, defs, redactor }
+    }
+
+    pub fn defs(&self) -> &[ToolDef] {
+        &self.defs
+    }
+
+    pub async fn run(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+        caller: Caller,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
+        let Some(def) = self.defs.iter().find(|def| def.name == name) else {
+            let names: Vec<&str> = self.defs.iter().map(|def| def.name.as_str()).collect();
+            return ToolOutput::failed(format!("There is no tool named {name}; use one of {}.", names.join(", ")));
+        };
+        if let Err(sentence) = args::check_args(def, args) {
+            return ToolOutput::failed(sentence);
+        }
+        let args = args::coerce_args(def, args);
+        match (name, &self.web) {
+            ("execute_shell", _) => self.execute_shell(&args, cancel).await,
+            ("read_file", _) => self.read_file(&args, cancel).await,
+            ("write_file", _) => self.write_file(&args, caller.outside, cancel).await,
+            ("search_web", Some(web)) => web.search_web(&args, caller.owner, cancel).await,
+            ("fetch_url", Some(web)) => web.fetch_url(&args, caller.owner, cancel).await,
+            _ => ToolOutput::failed(format!("The tool {name} cannot be used; choose another one.")),
+        }
+    }
+}
+
+impl ToolOutput {
+    fn failed(sentence: impl Into<String>) -> Self {
+        Self { text: sentence.into(), ok: false, outside: false }
+    }
+}
+
+/// These have passed `check_args`, so a value of another type does not occur.
+fn text_arg<'a>(args: &'a Map<String, Value>, name: &str) -> &'a str {
+    args.get(name).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn number_arg(args: &Map<String, Value>, name: &str, default: u64, max: u64) -> u64 {
+    // A negative number is no u64.
+    let given = args.get(name).map(|value| value.as_u64().unwrap_or(1));
+    given.unwrap_or(default).clamp(1, max)
+}
+
+/// The first two thirds and the last third of a text that is too long, with a notice in between.
+pub fn shorten(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    let at = |chars: usize| text.char_indices().nth(chars).map_or(text.len(), |(index, _)| index);
+    let tail = max_chars / 3;
+    let (mut start, mut end) = (at(max_chars - tail), at(count - tail));
+    // A notice from an earlier cut goes whole or not at all, and what it counted is still left out.
+    let (mut counted, mut notices) = (0_usize, 0);
+    for found in NOTICE.captures_iter(text) {
+        let Some((notice, number)) = found.get(0).zip(found.get(1)) else { continue };
+        if notice.start() < end && notice.end() > start {
+            (start, end) = (start.min(notice.start()), end.max(notice.end()));
+            counted = counted.saturating_add(number.as_str().parse().unwrap_or(0));
+            notices += notice.as_str().chars().count();
+        }
+    }
+    let left_out = (text[start..end].chars().count() - notices).saturating_add(counted);
+    format!("{}\n[… {left_out} characters left out …]\n{}", &text[..start], &text[end..])
+}
+
+#[expect(clippy::expect_used, reason = "the pattern is a constant that the tests of `shorten` use")]
+static NOTICE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\n\[… ([0-9]+) characters left out …\]\n").expect("a valid pattern"));

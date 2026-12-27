@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE messages SET archived_at = ? WHERE thread_id = ? AND archived_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "71dd81968844100e5c1cfb101a664a41ad7922c63aa78a0a3150d52788204dfb"
+}

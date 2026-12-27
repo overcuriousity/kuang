@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET outside = 1 WHERE id = ?1 AND (\n               EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = runs.thread_id AND m.run_id <= ?1\n                       AND m.archived_at IS NULL AND m.outside)\n               OR EXISTS (SELECT 1 FROM summaries s WHERE s.thread_id = runs.thread_id AND s.active AND s.outside))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "6e559d085115e1e968746b3c881a44d4e0af8b0395c365e7dea230b528498675"
+}

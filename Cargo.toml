@@ -1,0 +1,71 @@
+[package]
+name = "kuang"
+description = "A personal agent with a web chat and a terminal client."
+version = "2026.12.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/overcuriousity/kuang"
+authors = ["overcuriousity"]
+publish = false
+
+[dependencies]
+oc-kit = { git = "https://github.com/overcuriousity/overcuriousity-dev-manifest", tag = "v2026.12.2" }
+askama = "0.16"
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+close_fds = "0.3"
+encoding_rs = "0.8"
+futures-util = "0.3"
+html-escape = "0.3"
+ipnet = { version = "2", features = ["serde"] }
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jsonschema = { version = "0.20", default-features = false }
+landlock = "0.4"
+libc = "0.2"
+matrix-sdk = { version = "0.21", default-features = false, features = ["e2e-encryption", "bundled-sqlite", "rustls-aws-lc-rs"], optional = true }
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
+rust-embed = { version = "8", features = ["debug-embed", "include-exclude"] }
+rustix = { version = "1", features = ["event", "fs", "process", "termios"] }
+sd-notify = "0.5"
+seccompiler = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate", "time", "json"] }
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "serde"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+toml = "0.8"
+tower-sessions = "0.15"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = { version = "2", features = ["serde"] }
+utoipa = { version = "6", features = ["axum_extras", "time"] }
+utoipa-axum = "0.3"
+uuid = { version = "1", features = ["v4"] }
+
+[features]
+matrix = ["dep:matrix-sdk"]
+
+[dev-dependencies]
+flate2 = "1"
+oc-check = { git = "https://github.com/overcuriousity/overcuriousity-dev-manifest", tag = "v2026.12.2" }
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

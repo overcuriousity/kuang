@@ -1,0 +1,45 @@
+[Unit]
+Description=kuang
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
+ExecStart=/usr/local/bin/kuang --config /etc/kuang/config.toml serve
+# Secrets stay root-only on disk and reach the service as credentials, e.g. for OIDC:
+# LoadCredential=oidc-secret:/etc/kuang/oidc-secret
+# with client_secret = "file:///run/credentials/kuang.service/oidc-secret" in config.toml
+Restart=on-failure
+# Only the server is asked to stop; it lets the current step end and stops its commands itself.
+KillMode=mixed
+DynamicUser=yes
+StateDirectory=kuang
+ConfigurationDirectory=kuang
+UMask=0077
+# The commands the agent runs count towards these.
+TasksMax=512
+MemoryMax=80%
+# Every open page and event stream holds one.
+LimitNOFILE=65536
+# A command that runs out of memory must not take the server with it.
+OOMPolicy=continue
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+# Commands see /proc; the command lines of other programs may hold secrets.
+ProtectProc=invisible
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

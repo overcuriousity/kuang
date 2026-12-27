@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE summaries SET active = 0 WHERE thread_id = ? AND active",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "cb521dc8fa74cbcca7f9d0bf7af1590526a06aa9279b434fbec25abc4340f0c0"
+}

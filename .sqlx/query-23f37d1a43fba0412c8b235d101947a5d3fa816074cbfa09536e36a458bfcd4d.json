@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE steps SET status = 'approved' WHERE id = ? AND status = 'waiting' AND ended_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "23f37d1a43fba0412c8b235d101947a5d3fa816074cbfa09536e36a458bfcd4d"
+}

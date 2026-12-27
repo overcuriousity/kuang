@@ -1,0 +1,264 @@
+#![allow(clippy::unwrap_used)]
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+const BACKEND: &str = r#"
+[[app.backends]]
+name = "local"
+provider = "openai"
+base_url = "http://127.0.0.1:11434/v1"
+model = "m"
+
+[app.roles]
+base = ["local"]
+"#;
+
+// Not in /tmp: commands can use everything there, so a data directory in it is refused.
+fn tempdir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/var/tmp").unwrap()
+}
+
+fn run(dir: &Path, toml: &str) -> Output {
+    let file = dir.join("config.toml");
+    std::fs::write(&file, toml).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kuang"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("KUANG__") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.env("KUANG__DATA_DIR", dir.join("data")).arg("--config").arg(&file).arg("check-config").output().unwrap()
+}
+
+fn config(app: &str, rest: &str) -> String {
+    format!("public_url = \"https://k.example.org\"\nbind = \"127.0.0.1:9123\"\n[app]\n{app}\n{rest}")
+}
+
+fn refusal(toml: &str) -> String {
+    let dir = tempdir();
+    let out = run(dir.path(), toml);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
+    String::from_utf8(out.stderr).unwrap()
+}
+
+fn assert_refused(toml: &str, sentence: &str) {
+    let stderr = refusal(toml);
+    assert!(stderr.contains(sentence), "{stderr}");
+}
+
+#[test]
+fn check_config_prints_bind_and_public_url() {
+    let dir = tempdir();
+    let out = run(dir.path(), &config("owner = \"alice\"", BACKEND));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "bind=127.0.0.1:9123\npublic_url=https://k.example.org\n");
+    assert!(!dir.path().join("data").exists());
+}
+
+#[test]
+fn check_config_names_what_is_missing() {
+    assert_refused(&config("", BACKEND), "Set app.owner to your username.");
+}
+
+#[test]
+fn a_role_must_name_a_configured_backend() {
+    let toml = config("owner = \"alice\"", &BACKEND.replace("base = [\"local\"]", "base = [\"x\"]"));
+    assert_refused(&toml, "app.roles.base names x, which is not in app.backends.");
+    let toml = config("owner = \"alice\"", &format!("{BACKEND}compaction = [\"y\"]\n"));
+    assert_refused(&toml, "app.roles.compaction names y, which is not in app.backends.");
+}
+
+#[test]
+fn an_openai_backend_needs_a_base_url() {
+    let toml = config("owner = \"alice\"", &BACKEND.replace("base_url = \"http://127.0.0.1:11434/v1\"\n", ""));
+    assert_refused(&toml, "Set base_url for the backend local");
+}
+
+#[test]
+fn a_permission_must_name_a_known_tool() {
+    let toml = config("owner = \"alice\"", &format!("{BACKEND}\n[app.tools]\nshel = \"deny\""));
+    assert_refused(&toml, "app.tools names shel");
+}
+
+#[test]
+fn a_model_server_and_a_base_role_are_required() {
+    assert_refused(&config("owner = \"alice\"", ""), "Add a model server under app.backends.");
+    let toml = config("owner = \"alice\"", &BACKEND.replace("base = [\"local\"]", "base = []"));
+    assert_refused(&toml, "Set app.roles.base to the name of a backend.");
+}
+
+#[test]
+fn two_backends_cannot_share_a_name() {
+    let second = "[[app.backends]]\nname = \"local\"\nprovider = \"anthropic\"\nmodel = \"n\"\n";
+    let toml = config("owner = \"alice\"", &format!("{second}{BACKEND}"));
+    assert_refused(&toml, "app.backends has two entries named local");
+}
+
+#[test]
+fn an_unknown_time_zone_is_refused() {
+    let toml = config("owner = \"alice\"\ntimezone = \"Mars/Olympus\"", BACKEND);
+    assert_refused(&toml, "app.timezone Mars/Olympus is not a known time zone");
+}
+
+#[test]
+fn a_limit_of_zero_is_refused() {
+    for key in ["rounds", "minutes", "tokens"] {
+        let toml = config("owner = \"alice\"", &format!("{BACKEND}\n[app.limits]\n{key} = 0"));
+        assert_refused(&toml, &format!("Set app.limits.{key} to a number above zero."));
+    }
+}
+
+#[test]
+fn an_unknown_setting_is_refused() {
+    assert_refused(&config("owner = \"alice\"\nownr = \"x\"", BACKEND), "ownr");
+}
+
+#[test]
+fn an_address_that_is_not_http_is_refused() {
+    let toml = config("owner = \"alice\"", &BACKEND.replace("http://127.0.0.1:11434/v1", "localhost:11434/v1"));
+    assert_refused(&toml, "base_url of the backend local must start with http:// or https://.");
+    let toml = config("owner = \"alice\"", &format!("{BACKEND}\n[app.search]\nsearxng_url = \"ftp://search.lan\""));
+    assert_refused(&toml, "app.search.searxng_url must start with http:// or https://.");
+}
+
+#[test]
+fn a_backend_needs_a_name_and_a_model() {
+    let toml = config("owner = \"alice\"", &BACKEND.replace("name = \"local\"", "name = \" \""));
+    assert_refused(&toml, "Give every entry in app.backends a name.");
+    let toml = config("owner = \"alice\"", &BACKEND.replace("model = \"m\"", "model = \"\""));
+    assert_refused(&toml, "Set model for the backend local.");
+}
+
+#[test]
+fn an_answer_must_fit_inside_the_context() {
+    let with = |lines: &str| {
+        config("owner = \"alice\"", &BACKEND.replace("model = \"m\"", &format!("model = \"m\"\n{lines}")))
+    };
+    assert_refused(&with("context_size = 0"), "Set context_size for the backend local to a number above zero.");
+    for lines in ["context_size = 4096", "context_size = 2000\nmax_tokens = 2001"] {
+        assert_refused(&with(lines), "Set max_tokens for the backend local below its context_size.");
+    }
+}
+
+#[test]
+fn a_sandbox_path_that_would_expose_the_data_directory_is_refused() {
+    let toml = config("owner = \"alice\"", &format!("{BACKEND}\n[app.sandbox]\nread_paths = [\"/var\"]"));
+    assert_refused(&toml, "app.sandbox.read_paths has /var, which would let commands reach ");
+}
+
+#[test]
+fn a_data_directory_that_commands_could_use_is_refused() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let out = run(dir.path(), &config("owner = \"alice\"", BACKEND));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success());
+    assert!(stderr.contains("Commands can use everything in /tmp, so "), "{stderr}");
+}
+
+#[test]
+fn a_sandbox_path_that_would_expose_a_secret_file_is_refused() {
+    let dir = tempdir();
+    let secrets = dir.path().join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::create_dir(dir.path().join("etc")).unwrap();
+    std::fs::write(secrets.join("key"), "k").unwrap();
+    let sandbox = format!("[app.sandbox]\nread_paths = [\"{}\"]", secrets.display());
+    let key = format!("model = \"m\"\napi_key = \"file://{}/key\"", secrets.display());
+    let with_key = config("owner = \"alice\"", &format!("{}\n{sandbox}", BACKEND.replace("model = \"m\"", &key)));
+    let without = config("owner = \"alice\"", &format!("{BACKEND}\n{sandbox}"));
+
+    let etc = dir.path().join("etc");
+    let check = |toml: &str, secret: Option<&str>| {
+        let file = etc.join("config.toml");
+        std::fs::write(&file, toml).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kuang"));
+        cmd.env("KUANG__DATA_DIR", dir.path().join("data")).arg("--config").arg(&file).arg("check-config");
+        if let Some(name) = secret {
+            cmd.env("KUANG__APP__LANGUAGE_FILE", secrets.join(name));
+        }
+        let out = cmd.output().unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (ok, stderr) = check(&without, None);
+    assert!(ok, "{stderr}");
+    for (toml, secret) in [(&with_key, None), (&without, Some("key"))] {
+        let (ok, stderr) = check(toml, secret);
+        assert!(!ok && stderr.contains("app.sandbox.read_paths has "), "{stderr}");
+    }
+}
+
+#[test]
+fn accounts_that_are_made_at_sign_in_bring_a_warning() {
+    let oidc = "[auth.oidc]\nissuer = \"https://id.example.org\"\nclient_id = \"kuang\"\nclient_secret = \"s\"\n";
+    for auto in [false, true] {
+        let dir = tempdir();
+        let toml = config("owner = \"alice\"", &format!("{BACKEND}{oidc}auto_provision = {auto}\n"));
+        let out = run(dir.path(), &toml);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "bind=127.0.0.1:9123\npublic_url=https://k.example.org\n");
+        let warned = stderr.contains("Warning: ") && stderr.contains("`kuang user add alice --admin`");
+        assert_eq!(warned, auto, "{stderr}");
+        assert_eq!(stderr.is_empty(), !auto, "{stderr}");
+    }
+}
+
+#[test]
+fn an_address_with_a_password_is_refused_without_repeating_it() {
+    let backend = |user: &str| BACKEND.replace("127.0.0.1", &format!("{user}@127.0.0.1"));
+    let search = |user: &str| format!("{BACKEND}\n[app.search]\nsearxng_url = \"http://{user}@search.lan\"");
+    for user in ["me:hunter2", ":hunter2", "hunter2"] {
+        let said = refusal(&config("owner = \"alice\"", &backend(user)));
+        assert!(said.contains("base_url of the backend local must not have a user name or password"), "{said}");
+        assert!(!said.contains("hunter2"), "{said}");
+        let said = refusal(&config("owner = \"alice\"", &search(user)));
+        assert!(said.contains("app.search.searxng_url must not have a user name or password"), "{said}");
+        assert!(!said.contains("hunter2"), "{said}");
+    }
+}
+
+#[test]
+fn an_error_in_the_configuration_does_not_repeat_the_value() {
+    const APP: &str = "owner = \"alice\"";
+    let base = |url: &str| config(APP, &BACKEND.replace("http://127.0.0.1:11434/v1", url));
+    let search = |url: &str| config(APP, &format!("{BACKEND}\n[app.search]\nsearxng_url = \"{url}\""));
+    let public = |url: &str| config(APP, BACKEND).replace("https://k.example.org", url);
+    let issuer = |url: &str| {
+        let oidc = format!("[auth.oidc]\nissuer = \"{url}\"\nclient_id = \"kuang\"\nclient_secret = \"s\"");
+        config(APP, &format!("{BACKEND}{oidc}"))
+    };
+    let key =
+        |value: &str| config(APP, &BACKEND.replace("model = \"m\"", &format!("model = \"m\"\napi_key = {value}")));
+    let mut cases = Vec::new();
+    for (url, reason) in [
+        ("http://me:hun#ter2@127.0.0.1:1/", "invalid port number"),
+        ("http://me:hunter2@k.lan:99999/", "invalid port number"),
+        ("http://me:hunter2@k lan/", "invalid international domain name"),
+    ] {
+        cases.push((base(url), "app.backends.base_url", reason));
+        cases.push((search(url), "app.search.searxng_url", reason));
+        cases.push((public(url), "public_url", reason));
+        cases.push((issuer(url), "auth.oidc.issuer", reason));
+    }
+    let login = "must not have a user name or password";
+    cases.push((public("https://me:hunter2@k.example.org"), "public_url", login));
+    cases.push((issuer("https://me:hunter2@k.example.org"), "auth.oidc.issuer", login));
+    for broken in ["hunter2", "\"hunter2", "\"hunter2\" x", "\"\\hunter2\""] {
+        cases.push((key(broken), "line 11", "TOML"));
+    }
+    let hosts = format!("extra_hosts = [\"http://me:hunter2@k.lan\"]\n{}", config(APP, BACKEND));
+    cases.push((hosts, "extra_hosts", "must be a bare host name"));
+    let size = config(APP, &BACKEND.replace("model = \"m\"", "model = \"m\"\ncontext_size = \"hunter2 \\\" hunter2\""));
+    cases.push((size, "invalid type", "expected u32"));
+    let tool = config(APP, &format!("{BACKEND}\n[app.tools]\nfetch_url = \"hunter2`hunter2\""));
+    cases.push((tool, "unknown variant", "`allow`, `ask`, `deny`"));
+    cases.push((key("true"), "invalid type", "expected a string"));
+    for (toml, setting, reason) in cases {
+        let said = refusal(&toml);
+        assert!(said.contains(setting) && said.contains(reason), "{setting}, {reason}: {said}");
+        assert!(!said.contains("hun") && !said.contains("ter2"), "{said}");
+    }
+    let said = refusal(&key("4815162342"));
+    assert!(said.contains("expected a string") && !said.contains("4815162342"), "{said}");
+}
