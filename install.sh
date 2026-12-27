@@ -18,6 +18,9 @@ main() {
   die() { echo "$*" >&2; exit 1; }
   say() { echo "$*"; }
 
+  # dash runs the EXIT trap on `exit` but not on a signal, so every signal has to end in an `exit`.
+  exit_on_signal() { trap 'exit 130' INT TERM HUP; }
+
   # Placeholders bundle.sh has not replaced, as in the template itself.
   baked() { case "$1" in @*@) return 1 ;; esac; }
 
@@ -58,7 +61,7 @@ main() {
       stty -echo </dev/tty
       read -r ask_v </dev/tty || ask_v=""
       stty "$tty_was" </dev/tty
-      trap - INT TERM HUP
+      exit_on_signal
       echo >/dev/tty
     fi
     eval "$1=\$ask_v"
@@ -86,11 +89,16 @@ main() {
     } >>"$staged"
   }
 
-  # The server is useful on an older kernel too, so this only warns.
+  # The server is useful without the sandbox too, so this only warns.
   check_kernel() {
     kernel=$(uname -r)
     if [ "$(printf '6.12\n%s\n' "$kernel" | sort -V | head -n 1)" != 6.12 ]; then
-      echo "Warning: Linux $kernel cannot fully confine commands, so the shell stays off. Use Linux 6.12 or later." >&2
+      echo "Warning: Linux $kernel cannot fully confine commands and file access, so the tools for both stay off. Use Linux 6.12 or later." >&2
+    elif lsm=$(cat /sys/kernel/security/lsm 2>/dev/null); then
+      case ",$lsm," in
+        *,landlock,*) ;;
+        *) echo "Warning: Landlock is switched off, so the tools for commands and files stay off. Add landlock to the kernel's lsm= option." >&2 ;;
+      esac
     fi
   }
 
@@ -246,11 +254,6 @@ main() {
 
     install_bin "$bundle/$app"
     mkdir -p "/etc/$app"
-    if [ ! -f "/etc/$app/config.toml" ]; then
-      # World-readable because the service runs as a dynamic user; secrets go in as credentials.
-      install -m 0644 "$staged" "/etc/$app/config.toml"
-      say "Wrote /etc/$app/config.toml"
-    fi
     if [ -f "$work/credentials.conf" ]; then
       install -d -m 0700 "/etc/$app/credentials"
       for f in "$work/credentials"/*; do
@@ -259,13 +262,23 @@ main() {
       mkdir -p "/etc/systemd/system/$app.service.d"
       { echo "[Service]"; cat "$work/credentials.conf"; } >"/etc/systemd/system/$app.service.d/credentials.conf"
     fi
+    # After the credentials and in one step: once there is a config, a next run asks nothing any more.
+    if [ ! -f "/etc/$app/config.toml" ]; then
+      # World-readable because the service runs as a dynamic user; secrets go in as credentials.
+      install -m 0644 "$staged" "/etc/$app/config.toml.new"
+      mv "/etc/$app/config.toml.new" "/etc/$app/config.toml"
+      say "Wrote /etc/$app/config.toml"
+    fi
+    # Until the service has answered, a next run goes on here instead of updating.
+    : >"/etc/$app/.installing"
     stage_unit
     install -m 0644 "$work/unit" "$unit"
     sum_of "$unit" >"/etc/$app/.unit.sha256"
     systemctl daemon-reload
-    if ! systemctl enable --now "$app" || ! wait_healthy "$cc_bind" "$cc_url"; then
+    if ! systemctl enable "$app" || ! systemctl restart "$app" || ! wait_healthy "$cc_bind" "$cc_url"; then
       die "$app did not become healthy. See: journalctl -u $app -n 50"
     fi
+    rm -f "/etc/$app/.installing"
     summary
     say_add_user
   }
@@ -377,7 +390,7 @@ main() {
       systemctl enable --now "$app" || rollback
     fi
     wait_healthy "$cc_bind" "$cc_url" || rollback
-    trap - INT TERM HUP
+    exit_on_signal
     prune_backups || echo "Warning: could not prune old backups in /var/backups/$app." >&2
     say "Updated $app from $old to $version."
     summary
@@ -403,9 +416,10 @@ main() {
     die "Run as root for --system; this script never calls sudo."
   fi
 
-  work=$(mktemp -d)
-  stage_dir=""
+  work="" stage_dir=""
   trap 'rm -rf "$work" "$stage_dir"' EXIT
+  exit_on_signal
+  work=$(mktemp -d)
   envp=$(printf '%s' "$app" | tr 'a-z-' 'A-Z_')
   [ -n "$archive" ] || fetch
 
@@ -434,7 +448,7 @@ main() {
     version=$("$bundle/$app" --version 2>/dev/null | cut -d' ' -f2)
     [ -n "$version" ] || die "Cannot run $bundle/$app (wrong architecture, or $work is mounted noexec; set TMPDIR elsewhere)."
     unit="/etc/systemd/system/$app.service"
-    if [ ! -f "$unit" ]; then
+    if [ ! -f "$unit" ] || [ -f "/etc/$app/.installing" ]; then
       first_install
     else
       [ -x "$bin" ] || die "$unit exists but $bin does not; restore it or remove the unit."
