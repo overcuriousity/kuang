@@ -35,11 +35,17 @@ pub enum Reply {
     Stall(Duration),
 }
 
+/// What to answer to a request, and after how long.
+pub type Script = fn(&Value) -> (Duration, Reply);
+
 const DONE: &str = "data: [DONE]\n\n";
 
 #[derive(Default)]
 struct Inner {
     replies: VecDeque<Reply>,
+    /// For requests that find no reply in the queue.
+    script: Option<Script>,
+    refused: usize,
     requests: Vec<Value>,
     seen: Vec<(String, HeaderMap)>,
     calls: u32,
@@ -99,6 +105,16 @@ impl ModelServer {
         self.inner.lock().unwrap().replies.push_back(r);
     }
 
+    /// For requests that can come more than once or in any order.
+    pub fn follow(&self, script: Script) {
+        self.inner.lock().unwrap().script = Some(script);
+    }
+
+    /// How many requests had a history that no model server takes.
+    pub fn refused(&self) -> usize {
+        self.inner.lock().unwrap().refused
+    }
+
     /// Forgets the replies that nothing has asked for.
     pub fn clear(&self) {
         self.inner.lock().unwrap().replies.clear();
@@ -123,23 +139,29 @@ async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: Heade
     let open = Open::new(&inner);
     let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let usage = request["stream_options"]["include_usage"] == json!(true);
-    let (reply, first_call, anthropic) = {
+    let (wait, reply, first_call, anthropic) = {
         let mut inner = inner.lock().unwrap();
         let anthropic = inner.anthropic;
         let broken = if anthropic { broken_blocks(&request) } else { broken_history(&request) };
+        let scripted = inner.script.filter(|_| inner.replies.is_empty()).map(|script| script(&request));
         inner.requests.push(request);
         inner.seen.push((uri.path().to_owned(), headers));
         if let Some(why) = broken {
+            inner.refused += 1;
             let body = json!({"error": {"message": why}}).to_string();
             return respond(400, "application/json", body.into_bytes());
         }
-        let reply = inner.replies.pop_front();
+        let (wait, reply) = match scripted {
+            Some((wait, reply)) => (wait, Some(reply)),
+            None => (Duration::ZERO, inner.replies.pop_front()),
+        };
         let first_call = inner.calls;
         if let Some(Reply::Calls(_, calls) | Reply::CallsOnce(_, calls)) = &reply {
             inner.calls += calls.len() as u32;
         }
-        (reply, first_call, anthropic)
+        (wait, reply, first_call, anthropic)
     };
+    tokio::time::sleep(wait).await;
     let text_events = |text: &str, reason: &str, usage: bool| {
         if anthropic { message_events(Some(text), &[], 0, reason) } else { text_events(text, reason, usage) }
     };
