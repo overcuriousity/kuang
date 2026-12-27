@@ -20,3 +20,5 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Web chat: threads, replies as they are written, approval of calls, a page for each run with its steps, and a status line. Reading and sending also work without JavaScript.
 - Terminal client in the same binary: `kuang login`, `kuang logout`, `kuang chat` and `kuang status`. It needs no configuration file, only an API token from the account page.
 - Installer for systemd: first install, update and rollback, also without network. It asks for the owner and the model server, and keeps the key as a credential.
+- `kuang user` names the data directory it changed, and refuses to start a second database beside that of the service.
+- Commands and the file tools are offered only where the kernel can confine them.

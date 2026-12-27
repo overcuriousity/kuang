@@ -31,6 +31,8 @@ PrivateTmp=yes
 PrivateDevices=yes
 NoNewPrivileges=yes
 ProtectKernelTunables=yes
+# Commands see /proc; the command lines of other programs may hold secrets.
+ProtectProc=invisible
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

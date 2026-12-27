@@ -31,7 +31,7 @@ For your user only, into `~/.local/bin`:
 sh install.sh --archive kuang-<version>-x86_64-unknown-linux-musl-offline.tar.gz
 ```
 
-As a system service, run as root. Commands need Linux 6.12 or later; on an older kernel the installer warns and they stay off. This installs to `/usr/local/bin`, sets up a hardened systemd unit and creates `/etc/kuang/config.toml`:
+As a system service, run as root. Commands and the file tools need Linux 6.12 or later with Landlock switched on; otherwise the installer warns and they stay off, unless `app.sandbox.allow_weaker` is set. This installs to `/usr/local/bin`, sets up a hardened systemd unit and creates `/etc/kuang/config.toml`:
 
 ```sh
 sh install.sh --archive kuang-<version>-x86_64-unknown-linux-musl-offline.tar.gz --system
@@ -66,6 +66,8 @@ After a rollback, the data the new version left is kept as `/var/lib/private/kua
 
 If the rollback itself fails, the installer leaves the service stopped and disabled and names the backup directory. To go back by hand, stop the service, then copy from a backup directory: `kuang` to the installed binary (`/usr/local/bin/kuang` by default, `<prefix>/bin/kuang` with `--prefix`), `kuang.service` to `/etc/systemd/system/`, and `state` to `/var/lib/private/kuang` (`cp -a`, after moving the current one aside). Then run `systemctl daemon-reload` and `systemctl enable --now kuang`.
 
+An interrupted first install is finished by running the same command again.
+
 ## Installer variables
 
 Set these in the environment of `sh install.sh`. Every question the installer asks has one, so it runs without a terminal.
@@ -83,6 +85,8 @@ Set these in the environment of `sh install.sh`. Every question the installer as
 | `KUANG_ASSUME_DEFAULTS=1` | take the defaults without asking, even with a terminal |
 
 Without a terminal the installer takes the defaults. If a required value such as `KUANG_OWNER` is missing, it stops before writing anything.
+
+Type the key at the prompt when you can. A `KUANG_MODEL_KEY=...` on a command line ends up in the shell's history and, with `sudo` or `env`, in the process list. To run unattended, read it from a file only root can read: `KUANG_MODEL_KEY=$(cat /root/model-key)` in root's own shell.
 
 ## TLS on an airgapped network
 
@@ -140,11 +144,15 @@ The archive's `.cargo/config.toml` points Cargo at the bundled `vendor/` directo
 
 ## First start
 
-Kuang creates no account on its own. Add the one named as `app.owner` with `kuang user add <name> --admin`, which prints its password once.
+Kuang creates no account on its own. Add the one named as `app.owner`; the command prints its password once and names the data directory it used.
 
-For a user install, that is all. For the system service, run the command inside the service's sandbox, so it uses the service's data directory and user. `User=kuang` matters: without it, systemd gives the data directory to another user while the server runs.
+For the system service, run it inside the service's sandbox, so that it uses the service's data directory and user:
 
 ```sh
 systemd-run --pty --wait -p DynamicUser=yes -p User=kuang -p StateDirectory=kuang \
-  /usr/local/bin/kuang --config /etc/kuang/config.toml user add <name> [--admin]
+  /usr/local/bin/kuang --config /etc/kuang/config.toml user add <name> --admin
 ```
+
+`User=kuang` matters: without it, systemd gives the data directory to another user while the server runs. Do not use `sudo kuang user add`: it works on root's own data directory, not on that of the service.
+
+For a user install, `kuang user add <name> --admin` is enough. Leave out `--admin` for other accounts.

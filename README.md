@@ -4,7 +4,7 @@ A personal agent for one owner, on your own server. You use it through a web cha
 
 ## Needs
 
-- Linux 6.12 or later with Landlock switched on, x86_64 or aarch64. On an older kernel the chat works, but commands stay off.
+- Linux 6.12 or later with Landlock switched on, x86_64 or aarch64. On an older kernel the chat and the web tools work, but commands and the file tools stay off unless `allow_weaker` is set.
 - A model server that speaks the OpenAI or the Anthropic API.
 - systemd for the service; a reverse proxy for https.
 
@@ -32,7 +32,8 @@ Limits to know:
 - Commands cannot open Unix sockets, so `ssh-agent`, `tmux` and `docker` do not work in them.
 - 32-bit programs do not run, and there is no `/dev/shm`, which Python's `multiprocessing` needs.
 - A command can change the mode and times of files outside the workspace that belong to the service's user, though not their content. Kuang makes its data directory and database private again at each start, but not a closed folder above them.
-- `allow_weaker = true` lets commands run on Linux 5.13 to 6.11. They can then send signals to the server and connect to other programs' abstract sockets, and one that forks fast enough can outlive its call.
+- Under the systemd unit, commands do not see other processes. In a user install they see the command line of every process.
+- `allow_weaker = true` lets commands and the file tools run on Linux 5.13 to 6.11. Commands can then send signals to the server and connect to other programs' abstract sockets, and one that forks fast enough can outlive its call.
 - While a command runs, the server may be stopped by force. The command is then stopped too and is not repeated; the model is told that its outcome is unknown.
 
 ## Develop
