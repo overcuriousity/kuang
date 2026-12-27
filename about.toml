@@ -1,3 +1,4 @@
+# Release builds leave out the feature `matrix`; with it, xxhash-rust would need BSL-1.0 here.
 accepted = [
   "MIT",
   "Apache-2.0",

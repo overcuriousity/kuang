@@ -12,6 +12,8 @@ ExecStart=/usr/local/bin/kuang --config /etc/kuang/config.toml serve
 # LoadCredential=oidc-secret:/etc/kuang/oidc-secret
 # with client_secret = "file:///run/credentials/kuang.service/oidc-secret" in config.toml
 Restart=on-failure
+# Only the server is asked to stop; it lets the current step end and stops its commands itself.
+KillMode=mixed
 DynamicUser=yes
 StateDirectory=kuang
 ConfigurationDirectory=kuang

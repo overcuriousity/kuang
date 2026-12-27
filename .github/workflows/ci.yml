@@ -35,6 +35,16 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo test --locked --features matrix --test matrix
 
+  # The filter of system calls differs from that of x86_64. The sandbox needs Linux 6.12; on an older
+  # kernel the tests fail and say so.
+  test-sandbox-arm:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: uname -r && cat /sys/kernel/security/lsm
+      - run: cargo test --locked --lib --test sandbox --test sandbox_quirks --test kill
+
   test-js:
     runs-on: ubuntu-latest
     permissions:
@@ -105,3 +115,8 @@ jobs:
             file "$bin"
             file "$bin" | grep -Eq 'statically linked|static-pie linked'
           done
+      - name: Run the static Matrix test
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          find target/x86_64-unknown-linux-musl/release/deps -maxdepth 1 -type f -executable -name 'matrix-*' |
+            while read -r probe; do "$probe"; done

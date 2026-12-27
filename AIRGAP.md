@@ -31,7 +31,7 @@ For your user only, into `~/.local/bin`:
 sh install.sh --archive kuang-<version>-x86_64-unknown-linux-musl-offline.tar.gz
 ```
 
-As a system service, run as root. This installs to `/usr/local/bin`, sets up a hardened systemd unit and creates `/etc/kuang/config.toml`:
+As a system service, run as root. Commands need Linux 6.12 or later; on an older kernel the installer warns and they stay off. This installs to `/usr/local/bin`, sets up a hardened systemd unit and creates `/etc/kuang/config.toml`:
 
 ```sh
 sh install.sh --archive kuang-<version>-x86_64-unknown-linux-musl-offline.tar.gz --system
@@ -76,9 +76,13 @@ Set these in the environment of `sh install.sh`. Every question the installer as
 | `KUANG_VERIFY` | unset: verify build provenance if `gh` is installed and signed in; `1`: require it; `0`: skip it. Only an online install verifies |
 | `KUANG_PUBLIC_URL` | the address users type; first install |
 | `KUANG_BIND` | the listen address, default `127.0.0.1:8080`; first install |
+| `KUANG_OWNER` | your username (`app.owner`), required; first install |
+| `KUANG_MODEL_URL` | the model server, default `http://127.0.0.1:11434/v1`; first install |
+| `KUANG_MODEL` | the model's name, required; first install |
+| `KUANG_MODEL_KEY` | the model server's key, kept as a credential and not in the config; first install |
 | `KUANG_ASSUME_DEFAULTS=1` | take the defaults without asking, even with a terminal |
 
-Without a terminal the installer takes the defaults. If a required value such as `public_url` is missing, it stops before writing anything.
+Without a terminal the installer takes the defaults. If a required value such as `KUANG_OWNER` is missing, it stops before writing anything.
 
 ## TLS on an airgapped network
 
@@ -138,9 +142,9 @@ The archive's `.cargo/config.toml` points Cargo at the bundled `vendor/` directo
 
 Kuang creates no account on its own. Add the one named as `app.owner` with `kuang user add <name> --admin`, which prints its password once.
 
-For a user install, add more accounts with `kuang user add <name> [--admin]`. For the system service, run the command inside the service's sandbox, so it uses the service's data directory and user:
+For a user install, that is all. For the system service, run the command inside the service's sandbox, so it uses the service's data directory and user. `User=kuang` matters: without it, systemd gives the data directory to another user while the server runs.
 
 ```sh
-systemd-run --pty --wait -p DynamicUser=yes -p StateDirectory=kuang \
+systemd-run --pty --wait -p DynamicUser=yes -p User=kuang -p StateDirectory=kuang \
   /usr/local/bin/kuang --config /etc/kuang/config.toml user add <name> [--admin]
 ```

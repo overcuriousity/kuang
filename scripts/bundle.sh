@@ -19,16 +19,19 @@ out="$dist/out"
 mkdir -p "$out"
 sed -e "s|@APP@|$app|g" -e "s|@VERSION@|$version|g" -e "s|@REPO@|$repo|g" "$install_sh" > "$dist/install.sh"
 
+# Before anything is vendored, because cargo-about takes every licence below this folder for our own.
+cargo about generate --locked about.hbs > "$dist/THIRD-PARTY-LICENSES"
+
 mkdir -p "$dist/src/.cargo"
 git archive --format=tar HEAD | tar -C "$dist/src" -xf -
 # The printed source replacement points at the build path; inside the archive it is ./vendor.
 cargo vendor --locked --versioned-dirs "$dist/src/vendor" | sed 's|^directory = .*|directory = "vendor"|' > "$dist/src/.cargo/config.toml"
 tar -C "$dist" -czf "$out/$app-$version-src-vendored.tar.gz" --transform "s|^src|$app-$version|" src
 
-cargo about generate --locked about.hbs > "$dist/THIRD-PARTY-LICENSES"
-find . -path ./target -prune -o -path "./$dist" -prune -o -type f \
+# The fonts, icons and htmx come with oc-kit, so their licences are in its vendored copy.
+find "$dist/src/vendor/"oc-kit-* -type f \
   \( -name 'OFL-*.txt' -o -name 'LICENSE-lucide.txt' -o -name 'LICENSE-htmx*.txt' \) -print | sort | while read -r f; do
-  printf '\n\n==== %s ====\n\n' "$f" >> "$dist/THIRD-PARTY-LICENSES"
+  printf '\n\n==== %s ====\n\n' "${f##*/}" >> "$dist/THIRD-PARTY-LICENSES"
   cat "$f" >> "$dist/THIRD-PARTY-LICENSES"
 done
 

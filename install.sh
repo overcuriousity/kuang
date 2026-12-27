@@ -48,12 +48,59 @@ main() {
     echo "LoadCredential=$1:/etc/$app/credentials/$1" >>"$work/credentials.conf"
   }
 
-  # The app's own first-install questions go here. Use `ask` with a preset name for each, as in
-  # `ask host SMTP_HOST "SMTP host" ""`, which ${envp}_SMTP_HOST presets. Keep secrets out of the
-  # config with `put_secret` (the config refers to them as file:///run/credentials/$app.service/NAME),
-  # and append whole [sections] to "$staged", the config being written.
+  # ask_secret VAR NAME PROMPT: like ask, but the answer does not show on the terminal.
+  ask_secret() {
+    ask_v=$(env_of "$2")
+    if [ -z "$ask_v" ] && interactive; then
+      tty_was=$(stty -g </dev/tty)
+      trap 'stty "$tty_was" </dev/tty; exit 130' INT TERM HUP
+      printf '%s: ' "$3" >/dev/tty
+      stty -echo </dev/tty
+      read -r ask_v </dev/tty || ask_v=""
+      stty "$tty_was" </dev/tty
+      trap - INT TERM HUP
+      echo >/dev/tty
+    fi
+    eval "$1=\$ask_v"
+  }
+
   ask_app() {
-    :
+    owner="" model_url="" model="" key="" # set by ask, through eval
+    ask owner OWNER "Your username" ""
+    ask model_url MODEL_URL "Address of the model server (OpenAI-compatible)" http://127.0.0.1:11434/v1
+    ask model MODEL "Name of the model" ""
+    ask_secret key MODEL_KEY "Key of the model server (empty: none)"
+    [ -n "$owner" ] || die "Kuang needs an owner; set ${envp}_OWNER to your username. Nothing was written."
+    [ -n "$model" ] || die "Kuang needs a model; set ${envp}_MODEL to its name. Nothing was written."
+    case "$owner$model_url$model" in
+      *[\"\\]*) die "Quotes and backslashes are not allowed in the owner, the address or the model. Nothing was written." ;;
+    esac
+    {
+      printf '\n[app]\nowner = "%s"\n' "$owner"
+      printf '\n[[app.backends]]\nname = "main"\nprovider = "openai"\nbase_url = "%s"\nmodel = "%s"\n' "$model_url" "$model"
+      if [ -n "$key" ]; then
+        put_secret model-key "$key"
+        echo "api_key = \"file:///run/credentials/$app.service/model-key\""
+      fi
+      printf '\n[app.roles]\nbase = ["main"]\n'
+    } >>"$staged"
+  }
+
+  # The server is useful on an older kernel too, so this only warns.
+  check_kernel() {
+    kernel=$(uname -r)
+    if [ "$(printf '6.12\n%s\n' "$kernel" | sort -V | head -n 1)" != 6.12 ]; then
+      echo "Warning: Linux $kernel cannot fully confine commands, so the shell stays off. Use Linux 6.12 or later." >&2
+    fi
+  }
+
+  # The user is named so that the command shares the running service's dynamic user; with another one,
+  # systemd would hand the data directory to it.
+  say_add_user() {
+    say ""
+    say "Add your account; this prints its password once:"
+    say "  systemd-run --pty --wait -p DynamicUser=yes -p User=$app -p StateDirectory=$app \\"
+    say "    $bin --config /etc/$app/config.toml user add ${owner:-<app.owner>} --admin"
   }
 
   fetch() {
@@ -170,7 +217,10 @@ main() {
   }
 
   first_install() {
-    staged="$work/config.toml"
+    owner="" # stays empty when there is a config already
+    # Commands can use all of /tmp, so check-config refuses a config that lies there.
+    stage_dir=$(mktemp -d /var/tmp/kuang-install.XXXXXX)
+    staged="$stage_dir/config.toml"
     if [ -f "/etc/$app/config.toml" ]; then
       say "Keeping the existing /etc/$app/config.toml."
       cp "/etc/$app/config.toml" "$staged"
@@ -217,6 +267,7 @@ main() {
       die "$app did not become healthy. See: journalctl -u $app -n 50"
     fi
     summary
+    say_add_user
   }
 
   backup() {
@@ -353,14 +404,15 @@ main() {
   fi
 
   work=$(mktemp -d)
-  trap 'rm -rf "$work"' EXIT
+  stage_dir=""
+  trap 'rm -rf "$work" "$stage_dir"' EXIT
   envp=$(printf '%s' "$app" | tr 'a-z-' 'A-Z_')
   [ -n "$archive" ] || fetch
 
   mkdir "$work/x"
   tar -C "$work/x" -xzf "$archive"
   set -- "$work/x"/*/
-  [ $# -eq 1 ] && [ -d "$1" ] || die "The archive should contain exactly one directory."
+  if [ $# -ne 1 ] || [ ! -d "$1" ]; then die "The archive should contain exactly one directory."; fi
   bundle=${1%/}
 
   if ! (cd "$bundle" && sha256sum -c --quiet SHA256SUMS) >"$work/sums.log" 2>&1; then
@@ -411,6 +463,7 @@ main() {
     if [ -f "$bundle/$f" ]; then install -m 0644 "$bundle/$f" "$doc/$f"; fi
   done
   say "Reverse proxy template: $doc/nginx.conf"
+  check_kernel
 }
 
 main "$@"
