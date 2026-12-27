@@ -31,7 +31,7 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.12.2/ma
 
 | Rule | Deviation | Why | Status |
 |---|---|---|---|
-| LAY-01 | The chat has a thread list and one column. It has no rail, search, facets or inspector. | The stage 1 plan sketches the chat without them, and nothing here would fill them yet. | planned |
+| LAY-01 | The chat has a thread list and one column. Stage 1 has no rail, search, facets or inspector. | Nothing here would fill them yet. | planned |
 | OPS-22 | The unit does not set `MemoryDenyWriteExecute`. | Programs the agent runs, such as Node, need writable and executable memory. | accepted |
 | SEC-16 | `deny.toml` allows BSL-1.0 for the crate `xxhash-rust` only. | `matrix-sdk` depends on it, and only the optional feature `matrix` compiles it. The owner allowed it; the licence is permissive. | planned |
 | SEC-20 | The OIDC client in `oc-kit` v2026.12.2 follows `HTTPS_PROXY` from the environment. Every client of this repo is built with `no_proxy()`. | The client is built inside the kit, so the fix belongs there. | planned |
