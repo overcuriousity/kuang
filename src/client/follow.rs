@@ -1,12 +1,12 @@
 //! Shows one run until it has ended, through lost events and lost connections.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::http::{Event, Events, Heard, Run, RunStatus, Server, Step};
 use super::terminal::{Screen, numbered_answer, typed_line, yes_or_no};
-use super::watch::{self, Watch};
+use super::watch::{self, ASKER, Watch};
 use super::{Error, Outcome};
 use crate::tools::path;
 
@@ -41,6 +41,13 @@ pub(super) struct Follower<'a> {
     watch: Option<&'a mut Watch>,
     /// Another run of the thread has ended.
     other_ended: bool,
+    /// Lines that were typed while an earlier run waited for a decision, if any are sent after this answer.
+    later: Option<&'a mut VecDeque<String>>,
+    /// The input has ended, so nothing about an earlier run is asked any more.
+    deaf: bool,
+    /// When to look at the earlier runs again, after that alone has failed.
+    earlier_at: Option<tokio::time::Instant>,
+    earlier_patience: Patience,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -62,6 +69,13 @@ struct Asked {
     step: i64,
 }
 
+struct Decision {
+    step: i64,
+    allow: bool,
+    /// The screen says that it has arrived.
+    confirmed: bool,
+}
+
 enum Next {
     Listen,
     Ask(i64),
@@ -75,6 +89,7 @@ impl<'a> Follower<'a> {
         thread: i64,
         run: i64,
         watch: Option<&'a mut Watch>,
+        later: Option<&'a mut VecDeque<String>>,
     ) -> Self {
         Self {
             server,
@@ -94,6 +109,10 @@ impl<'a> Follower<'a> {
             queued: false,
             watch,
             other_ended: false,
+            later,
+            deaf: false,
+            earlier_at: None,
+            earlier_patience: Patience::new(Instant::now()),
         }
     }
 
@@ -110,6 +129,13 @@ impl<'a> Follower<'a> {
             let look = std::mem::take(&mut fresh) || {
                 let opened = events.as_ref().map(|events| events.opened);
                 let pause = if opened.is_none() { patience.pause() } else { Duration::ZERO };
+                let earlier_at = self.earlier_at;
+                let earlier = async {
+                    match earlier_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                };
                 let next = async {
                     match &mut events {
                         Some(events) => events.next().await,
@@ -129,13 +155,7 @@ impl<'a> Follower<'a> {
                         if line.is_some() {
                             self.screen.typed();
                         }
-                        // The number is asked for only at the prompt, but does no harm here.
-                        decision = self.question.take().map(|Asked { step, .. }| {
-                            let allows = |line: String| {
-                                yes_or_no(&line) == Some(true) || numbered_answer(&line) == Some((step, true))
-                            };
-                            (step, line.is_some_and(allows))
-                        });
+                        decision = self.answered(line);
                         false
                     },
                     () = &mut start, if !self.begun => {
@@ -143,6 +163,10 @@ impl<'a> Follower<'a> {
                         true
                     },
                     () = tokio::time::sleep(pause), if opened.is_none() => true,
+                    () = earlier => {
+                        self.earlier_at = None;
+                        true
+                    },
                 }
             };
             if std::mem::take(&mut self.other_ended) {
@@ -160,8 +184,14 @@ impl<'a> Follower<'a> {
                             Next::Listen => {}
                         }
                         match self.see_earlier(run.status).await {
-                            Ok(()) => {}
-                            Err(error) if error.may_pass() => self.lose(&mut events),
+                            Ok(()) => {
+                                self.earlier_at = None;
+                                self.earlier_patience = Patience::new(Instant::now());
+                            }
+                            // The stream is as good as before.
+                            Err(error) if error.may_pass() => {
+                                self.earlier_at = Some(tokio::time::Instant::now() + self.earlier_patience.pause());
+                            }
                             Err(error) => return Err(error),
                         }
                     }
@@ -174,8 +204,9 @@ impl<'a> Follower<'a> {
                     Err(error) => return Err(error),
                 }
             }
-            if let Some((step, allow)) = decision {
+            if let Some(Decision { step, allow, confirmed }) = decision {
                 match self.server.decide(step, allow).await {
+                    Ok(()) if confirmed => self.screen.notice(if allow { "Allowed." } else { "Declined." }),
                     Ok(()) => {}
                     // Decided elsewhere in the meantime.
                     Err(Error::Refused { status: 409, sentence }) => self.screen.notice(&sentence),
@@ -192,6 +223,36 @@ impl<'a> Follower<'a> {
         }
     }
 
+    /// What a typed line says about the call on the screen. That of an earlier run has to be named by its number,
+    /// because the line can be the next message.
+    fn answered(&mut self, line: Option<String>) -> Option<Decision> {
+        let Asked { run, step } = self.question?;
+        if run == self.run {
+            self.question = None;
+            // The number is not asked for here, but does no harm.
+            let allows = |line: String| yes_or_no(&line) == Some(true) || numbered_answer(&line) == Some((step, true));
+            return Some(Decision { step, allow: line.is_some_and(allows), confirmed: false });
+        }
+        let Some(line) = line else {
+            self.question = None;
+            self.deaf = true;
+            self.told_of_queue = true;
+            self.screen.notice("The call still waits for your decision on the web page.");
+            return None;
+        };
+        if let Some((_, allow)) = numbered_answer(&line).filter(|(number, _)| *number == step) {
+            self.question = None;
+            return Some(Decision { step, allow, confirmed: true });
+        }
+        if line.trim().is_empty() {
+            return None;
+        }
+        let kept = self.later.as_mut().map(|later| later.push_back(line)).is_some();
+        let sent = if kept { "This is sent after the answer. " } else { "" };
+        self.screen.notice(&format!("{sent}Answer y {step} or n {step} to the question."));
+        None
+    }
+
     /// The answers that come before this one in the thread. Any other has to wait until this one is complete.
     async fn show_others(&mut self) -> Result<(), Error> {
         let begun = !(self.calls.is_empty() && self.text.target.is_empty() && self.text.shown.is_empty());
@@ -205,7 +266,8 @@ impl<'a> Follower<'a> {
     /// While this run is queued, a call of an earlier one can be what everything waits for.
     async fn see_earlier(&mut self, status: RunStatus) -> Result<(), Error> {
         self.queued = status == RunStatus::Queued;
-        let waiting = if self.queued && self.screen.asks { self.waiting_earlier().await? } else { None };
+        let asks = self.screen.asks && !self.deaf;
+        let waiting = if self.queued && asks { self.waiting_earlier().await? } else { None };
         let asked = waiting.as_ref().map(|(run, step)| Asked { run: *run, step: step.id });
         if self.question.is_some_and(|question| question.run != self.run && Some(question) != asked) {
             self.question = None;
@@ -214,12 +276,16 @@ impl<'a> Follower<'a> {
         match (waiting, asked) {
             (Some((_, step)), Some(_)) => {
                 if self.question != asked {
-                    self.screen.ask(&line(&step), &step.input);
+                    let takes_messages = self.later.is_some();
+                    self.screen.ask_for_number(ASKER, step.id, &line(&step), Some(&step.input), takes_messages);
                     self.question = asked;
+                    if let Some(watch) = &mut self.watch {
+                        watch.has_shown(step.id);
+                    }
                 }
             }
             _ if self.queued && !std::mem::replace(&mut self.told_of_queue, true) => {
-                let where_to = if self.screen.asks { "" } else { " or waits for your decision on the web page" };
+                let where_to = if asks { "" } else { " or waits for your decision on the web page" };
                 self.screen.notice(&format!("An earlier message in this thread is still being answered{where_to}."));
             }
             _ => {}
@@ -357,8 +423,10 @@ impl<'a> Follower<'a> {
         self.unclear = false;
     }
 
-    pub(super) fn tell(&mut self, sentence: &str) {
-        self.screen.notice(sentence);
+    /// To be called when the user wants no more of this. The terminal drops what is typed at Ctrl-C, and so do we.
+    pub(super) fn stop(&mut self) {
+        let typed = self.later.as_mut().is_some_and(|later| !std::mem::take(&mut **later).is_empty());
+        self.screen.notice(if typed { "Stopping; what you typed meanwhile is not sent." } else { "Stopping." });
     }
 
     /// Shows how a run that was stopped has ended.
@@ -448,7 +516,7 @@ impl<'a> Follower<'a> {
         self.gap = gap;
     }
 
-    fn ask(&mut self, step: i64, run: &Run) -> Option<(i64, bool)> {
+    fn ask(&mut self, step: i64, run: &Run) -> Option<Decision> {
         let step = run.steps.iter().find(|s| s.id == step)?;
         self.reach(step.id, Stage::Waiting, true, line(step));
         if self.screen.asks {
@@ -457,7 +525,7 @@ impl<'a> Follower<'a> {
             return None;
         }
         self.screen.notice("The next call is declined, because there is no terminal to ask on.");
-        Some((step.id, false))
+        Some(Decision { step: step.id, allow: false, confirmed: false })
     }
 
     fn show(&mut self, last: bool) -> Result<(), Error> {

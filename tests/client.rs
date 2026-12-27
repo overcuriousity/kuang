@@ -51,6 +51,8 @@ struct Setup {
     looks: Arc<AtomicUsize>,
     /// How many streams of events are open.
     open_streams: Arc<AtomicUsize>,
+    /// How many more looks at the runs of a thread fail.
+    failing_looks: Arc<AtomicUsize>,
 }
 
 struct OpenStream(Arc<AtomicUsize>);
@@ -83,10 +85,18 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
     let looked = looks.clone();
     let open_streams = Arc::new(AtomicUsize::new(0));
     let of_open = open_streams.clone();
+    let failing_looks = Arc::new(AtomicUsize::new(0));
+    let failing = failing_looks.clone();
     let breaking = from_fn(move |request: Request, next: Next| {
         let (left, opened, slow, looked) = (left.clone(), opened.clone(), slow.clone(), looked.clone());
-        let of_open = of_open.clone();
+        let (of_open, failing) = (of_open.clone(), failing.clone());
         async move {
+            let of_runs =
+                request.uri().path().starts_with("/api/v1/threads/") && request.uri().path().ends_with("/runs");
+            if of_runs && failing.load(Ordering::SeqCst) > 0 {
+                failing.fetch_sub(1, Ordering::SeqCst);
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             if request.uri().path().ends_with("/cancel") {
                 tokio::time::sleep(Duration::from_secs(slow.load(Ordering::SeqCst) as u64)).await;
             }
@@ -132,6 +142,7 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
         slow_stop,
         looks,
         open_streams,
+        failing_looks,
     };
     let out = s.run(&["login", &format!("http://{}", s.host)], Some(&s.token)).await;
     assert_eq!(code(&out), 0, "{}", stderr(&out));
@@ -870,12 +881,17 @@ fn count(shown: &str, text: &str) -> usize {
 
 /// The number with which the last question at the prompt wants to be answered, once there are so many of them.
 async fn number_of_question(terminal: &Terminal, questions: usize) -> i64 {
-    let whole = |shown: &str| count(shown, "; any other line is a message.\n> ") >= questions;
+    number_after(terminal, questions, "; any other line is a message.\n> ").await
+}
+
+/// As [`number_of_question`], for questions that end like this.
+async fn number_after(terminal: &Terminal, questions: usize, end: &str) -> i64 {
+    let whole = |shown: &str| count(shown, end) >= questions;
     terminal.until("a question with a number", || whole(&terminal.shown())).await;
     let shown = terminal.shown();
     let how = shown.lines().rev().find_map(|line| line.strip_prefix("Answer y ")).unwrap();
     let number = how.split(' ').next().unwrap();
-    assert_eq!(how, format!("{number} or n {number}; any other line is a message."));
+    assert_eq!(how, format!("{number} or n {number}{}", end.trim_end_matches("> ").trim_end()));
     number.parse().unwrap()
 }
 
@@ -1172,16 +1188,28 @@ async fn a_message_behind_a_report_that_waits_leads_to_its_question() {
     s.app.st.service.resume().await.unwrap();
     number_of_question(&terminal, 1).await;
     terminal.type_in("and now?\n");
-    terminal.wait_for("\nAllow execute_shell echo picked? [y/N] ").await;
+    const END: &str = "; any other line is a message.\n";
+    let step = number_after(&terminal, 2, END).await;
+    // Any other line is the next message, also one that would do for a question of the own answer.
+    for line in ["y", "and then?"] {
+        terminal.type_in(&format!("\n{line}\n"));
+        let kept = format!("{line}\n· This is sent after the answer. Answer y {step} or n {step} to the question.\n");
+        terminal.wait_for(&kept).await;
+    }
     // A second call of the same run is asked about too.
     s.model.reply(calls(&[("execute_shell", json!({"command": "echo washed"}))]));
-    terminal.type_in("y\n");
-    terminal.wait_for("\nAllow execute_shell echo washed? [y/N] ").await;
+    terminal.type_in(&format!("y {step}\n"));
+    terminal.wait_for("· Allowed.\n").await;
+    let step = number_after(&terminal, 3, END).await;
+    assert_eq!(count(&terminal.shown(), "Kuang wants to run: execute_shell echo washed\n"), 1);
     s.model.reply(text("The beans are picked."));
     s.model.reply(text("The own answer."));
-    terminal.type_in("\n");
-    terminal.wait_for("The beans are picked.\nThe own answer.\n> ").await;
-    assert_eq!(s.last_question(), "and now?");
+    s.model.reply(text("One letter."));
+    s.model.reply(text("Then nothing."));
+    terminal.type_in(&format!("n {step}\n"));
+    terminal.wait_for("· Declined.\nThe beans are picked.\nThe own answer.\n> y\nOne letter.\n> and then?\n").await;
+    terminal.wait_for("Then nothing.\n> ").await;
+    assert_eq!(s.last_question(), "and then?");
     let runs = s.json("/api/v1/threads/1/runs?after=0").await;
     let report = runs.as_array().unwrap().iter().find(|run| run["unasked"] == true).unwrap()["id"].clone();
     let steps = s.json(&format!("/api/v1/runs/{report}")).await["steps"].clone();
@@ -1207,7 +1235,7 @@ async fn a_report_that_comes_to_its_call_after_the_message_is_asked_about() {
     terminal.type_in("and now?\n");
     terminal.wait_for("is still being answered").await;
     first.cancel();
-    terminal.wait_for("\nAllow execute_shell echo picked? [y/N] ").await;
+    terminal.wait_for("\nKuang wants to run: execute_shell echo picked\n").await;
 
     // Decided elsewhere, it is taken back.
     s.model.reply(Reply::CallsOnce(second.clone(), call("echo washed")));
@@ -1216,15 +1244,89 @@ async fn a_report_that_comes_to_its_call_after_the_message_is_asked_about() {
     let steps = s.json(&format!("/api/v1/runs/{report}")).await["steps"].clone();
     let step = steps.as_array().unwrap().iter().find(|step| step["status"] == "waiting").unwrap()["id"].clone();
     decide_elsewhere(&s, step.as_i64().unwrap()).await;
-    terminal.wait_for("[y/N] \n· Kuang no longer waits for your decision.\n").await;
+    terminal.wait_for(" is a message.\n· Kuang no longer waits for your decision.\n").await;
     second.cancel();
-    terminal.wait_for("\nAllow execute_shell echo washed? [y/N] ").await;
+    terminal.wait_for("\nKuang wants to run: execute_shell echo washed\n").await;
+    let step = number_after(&terminal, 2, "; any other line is a message.\n").await;
     s.model.reply(text("The beans are picked."));
     s.model.reply(text("The own answer."));
-    terminal.type_in("y\n");
+    terminal.type_in(&format!("y {step}\n"));
     terminal.wait_for("The beans are picked.\nThe own answer.\n> ").await;
     terminal.type_in("\x04");
     assert_eq!(terminal.end().await.0, 0);
+}
+
+/// A chat whose answer to a report has a call that waits for the owner.
+async fn report_that_waits(s: &Setup) {
+    let terminal = chat_with_a_worker(s).await;
+    s.model.reply(text("They are ripe."));
+    s.model.reply(calls(&[("execute_shell", json!({"command": "echo picked"}))]));
+    s.app.st.service.resume().await.unwrap();
+    number_of_question(&terminal, 1).await;
+}
+
+#[tokio::test]
+async fn a_single_message_behind_a_waiting_call_can_decide_about_it() {
+    let s = setup_with(|s| s.tools = asking("execute_shell")).await;
+    report_that_waits(&s).await;
+    let mut terminal = Terminal::open(&s, "chat 'and now?'");
+    let step = number_after(&terminal, 1, ".\n").await;
+    terminal.type_in("y\n");
+    terminal.wait_for(&format!("· Answer y {step} or n {step} to the question.\n")).await;
+    // Ctrl-D decides nothing.
+    terminal.type_in("\x04");
+    terminal.wait_for("· The call still waits for your decision on the web page.\n").await;
+    s.model.reply(text("Then not."));
+    s.model.reply(text("The own answer."));
+    decide_elsewhere(&s, step).await;
+    let (code, shown) = terminal.end().await;
+    assert_eq!((code, shown.ends_with("The own answer.\n")), (0, true), "{shown}");
+    assert!(!shown.contains("any other line"), "{shown}");
+}
+
+#[tokio::test]
+async fn what_was_typed_for_later_is_not_sent_after_ctrl_c() {
+    let s = setup_with(|s| s.tools = asking("execute_shell")).await;
+    let mut terminal = chat_with_a_worker(&s).await;
+    s.model.reply(text("They are ripe."));
+    s.model.reply(calls(&[("execute_shell", json!({"command": "echo picked"}))]));
+    s.app.st.service.resume().await.unwrap();
+    number_of_question(&terminal, 1).await;
+    terminal.type_in("and now?\n");
+    number_after(&terminal, 2, "; any other line is a message.\n").await;
+    terminal.type_in("and then?\n");
+    terminal.wait_for("This is sent after the answer.").await;
+    let asked = s.model.requests().len();
+    terminal.type_in("\x03");
+    terminal.wait_for("· Stopping; what you typed meanwhile is not sent.\n· Stopped.\n> ").await;
+    // The call is still there.
+    number_of_question(&terminal, 2).await;
+    assert_eq!(s.model.requests().len(), asked);
+    terminal.type_in("\x04");
+    assert_eq!(terminal.end().await.0, 0);
+}
+
+#[tokio::test]
+async fn a_failed_look_at_earlier_runs_costs_neither_the_stream_nor_many_requests() {
+    let s = setup_with(|s| s.tools = asking("execute_shell")).await;
+    report_that_waits(&s).await;
+    support::engine::until(|| s.open_streams.load(Ordering::SeqCst) == 0).await;
+    s.failing_looks.store(1000, Ordering::SeqCst);
+    let streams = s.streams.load(Ordering::SeqCst);
+    let mut terminal = Terminal::open(&s, "chat 'and now?'");
+    support::engine::until(|| s.failing_looks.load(Ordering::SeqCst) < 1000).await;
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    let failed = 1000 - s.failing_looks.swap(0, Ordering::SeqCst);
+    // At once, after half a second and after another one.
+    assert!((2..=4).contains(&failed), "{failed}");
+    let step = number_after(&terminal, 1, ".\n").await;
+    assert_eq!(streams - s.streams.load(Ordering::SeqCst), 1);
+    s.model.reply(text("Then not."));
+    s.model.reply(text("The own answer."));
+    terminal.type_in(&format!("n {step}\n"));
+    let (code, shown) = terminal.end().await;
+    assert_eq!((code, shown.ends_with("The own answer.\n")), (0, true), "{shown}");
+    assert!(!shown.contains("connection"), "{shown}");
 }
 
 #[tokio::test]

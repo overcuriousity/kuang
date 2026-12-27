@@ -1,5 +1,5 @@
-//! What comes up in a thread by itself while the chat is at its prompt: answers to reports, notices, and calls that wait
-//! for the owner.
+//! What comes up in a thread by itself while the chat is at its prompt: answers to reports, notices, and calls that
+//! wait for the owner.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -14,6 +14,9 @@ use crate::tools::path;
 
 /// The workers of a busy thread can change many times a second, and one address may send two requests a second.
 const BETWEEN_LOOKS: Duration = Duration::from_secs(1);
+
+/// Who wants to make a call of the chat itself.
+pub(super) const ASKER: &str = "Kuang";
 
 pub(super) enum News {
     /// A run that nobody has asked for has ended.
@@ -38,7 +41,7 @@ pub(super) struct Question {
 
 impl Question {
     pub(super) fn who(&self) -> String {
-        self.worker.map_or_else(|| "Kuang".to_owned(), |worker| format!("Worker {worker}"))
+        self.worker.map_or_else(|| ASKER.to_owned(), |worker| format!("Worker {worker}"))
     }
 }
 
@@ -254,6 +257,11 @@ impl Watch {
     /// Whether an answer can be meant for this call. The question may have been asked before the last message.
     pub(super) fn has_asked(&self, step: i64) -> bool {
         self.shown.contains(&step)
+    }
+
+    /// For a call that was asked about while something else had the thread.
+    pub(super) fn has_shown(&mut self, step: i64) {
+        self.shown.insert(step);
     }
 
     /// The question on the screen no longer counts, and comes again if its call still waits.

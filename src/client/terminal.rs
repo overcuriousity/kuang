@@ -178,12 +178,20 @@ impl Screen {
         self.cursor = Cursor::InNotice;
     }
 
-    /// As [`Screen::ask`], at the prompt of a chat, where what is typed already is kept. The caller shows the prompt.
-    /// Without `input`, it is a question that was asked before.
-    pub(super) fn ask_at_prompt(&mut self, who: &str, step: i64, line: &str, input: Option<&Value>) {
+    /// As [`Screen::ask`], where what is typed already can be a message and is kept. Without `input`, it is a question
+    /// that was asked before.
+    pub(super) fn ask_for_number(
+        &mut self,
+        who: &str,
+        step: i64,
+        line: &str,
+        input: Option<&Value>,
+        takes_messages: bool,
+    ) {
         self.end_line();
         let input = input.map(|input| format!("{}\n", visible(input))).unwrap_or_default();
-        let how = format!("Answer y {step} or n {step}; any other line is a message.");
+        let others = if takes_messages { "; any other line is a message" } else { "" };
+        let how = format!("Answer y {step} or n {step}{others}.");
         self.tell(&format!("{input}{who} wants to run: {}\n{how}\n", call(line)));
     }
 

@@ -1,5 +1,6 @@
 //! `kuang chat`: one message, or a conversation.
 
+use std::collections::VecDeque;
 use std::io::IsTerminal;
 use std::time::Duration;
 
@@ -47,7 +48,7 @@ pub(super) async fn chat(
     } else {
         None
     };
-    let mut chat = Chat { server, screen, thread: thread.id, interrupts, watch };
+    let mut chat = Chat { server, screen, thread: thread.id, interrupts, watch, later: talk.then(VecDeque::new) };
     if talk {
         chat.screen.notice(&format!("Thread {}. /commands lists the commands, and Ctrl-D leaves.", thread.name));
         return chat.talk().await;
@@ -85,6 +86,8 @@ struct Chat<'a> {
     thread: i64,
     interrupts: &'a mut Interrupts,
     watch: Option<Watch>,
+    /// Lines that were typed during an answer and are messages. Nothing where only one message is sent.
+    later: Option<VecDeque<String>>,
 }
 
 impl Chat<'_> {
@@ -113,6 +116,10 @@ impl Chat<'_> {
     async fn typed(&mut self) -> Result<Option<String>, Error> {
         self.interrupts.rearm();
         terminal::prompt(PROMPT);
+        if let Some(line) = self.later.as_mut().and_then(VecDeque::pop_front) {
+            terminal::prompt(&format!("{}\n", terminal::clean(&line)));
+            return Ok(Some(line));
+        }
         let line = loop {
             let Self { server, interrupts, watch, .. } = self;
             let news = async {
@@ -135,8 +142,8 @@ impl Chat<'_> {
         Ok(line)
     }
 
-    /// Shows it below the prompt, and then the prompt again. What is typed already stays with the terminal, which gives it
-    /// together with the rest of its line.
+    /// Shows it below the prompt, and then the prompt again. What is typed already stays with the terminal, which gives
+    /// it together with the rest of its line.
     fn tell(&mut self, news: News) -> Result<(), Error> {
         let Self { screen, watch: Some(watch), .. } = self else { return Ok(()) };
         match news {
@@ -151,7 +158,7 @@ impl Chat<'_> {
             News::Question { question, is_new } => {
                 terminal::prompt("\n");
                 let input = is_new.then_some(&question.input);
-                screen.ask_at_prompt(&question.who(), question.step, &question.line, input);
+                screen.ask_for_number(&question.who(), question.step, &question.line, input, true);
             }
             News::Settled(question) => {
                 terminal::prompt("\n");
@@ -188,7 +195,7 @@ impl Chat<'_> {
 
     /// The first Ctrl-C stops the run; after a second one, this gives `Interrupted` at once.
     async fn turn(&mut self, text: &str, attachment: Option<&str>) -> Result<Outcome, Error> {
-        let Self { server, screen, thread, interrupts, watch } = self;
+        let Self { server, screen, thread, interrupts, watch, later } = self;
         let events = tokio::select! {
             biased;
             () = interrupts.next() => return Ok(Outcome::Cancelled),
@@ -214,14 +221,14 @@ impl Chat<'_> {
                 return Ok(Outcome::Done);
             }
         };
-        let mut follower = Follower::new(server, screen, *thread, run, watch.as_mut());
+        let mut follower = Follower::new(server, screen, *thread, run, watch.as_mut(), later.as_mut());
         if !stopping {
             tokio::select! {
                 biased;
                 () = interrupts.next() => {},
                 outcome = follower.follow(events) => return outcome,
             }
-            follower.tell("Stopping.");
+            follower.stop();
         }
         let stopped =
             async { tokio::time::timeout(STOPPING, stop(server, run)).await.unwrap_or_else(|_| Err(going_on())) };
