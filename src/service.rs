@@ -353,10 +353,10 @@ impl Service {
         if task.status == TaskStatus::Deleted { Ok(task) } else { Err(OcError::NotFound.into()) }
     }
 
-    /// Those of the last 30 days, the one that was deleted last first.
-    pub async fn deleted_tasks(&self, user: &User) -> Result<Vec<Task>, Error> {
+    /// As [`Service::completed_tasks`], for those that were deleted in the last 30 days.
+    pub async fn deleted_tasks(&self, user: &User, skip: u32, most: u32) -> Result<(Vec<Task>, u32), Error> {
         self.check_owner(user)?;
-        self.parts.store.deleted_tasks(user.id, OffsetDateTime::now_utc() - TRASH_RETENTION).await
+        self.parts.store.deleted_tasks(user.id, OffsetDateTime::now_utc() - TRASH_RETENTION, skip, most).await
     }
 
     /// Changes nothing when it is not deleted.
@@ -373,6 +373,12 @@ impl Service {
     pub async fn completed_tasks(&self, user: &User, skip: u32, most: u32) -> Result<(Vec<Task>, u32), Error> {
         self.check_owner(user)?;
         self.parts.store.completed_tasks(user.id, skip, most).await
+    }
+
+    /// How many of [`Service::completed_tasks`] stand before this one.
+    pub async fn completed_before(&self, user: &User, task: i64) -> Result<u32, Error> {
+        self.check_owner(user)?;
+        self.parts.store.completed_before(user.id, task).await
     }
 
     /// The time zone of every schedule.

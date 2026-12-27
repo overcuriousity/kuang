@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::http::{Event, Events, Heard, Run, RunStatus, Server, Step};
-use super::terminal::{Screen, numbered_answer, typed_line, yes_or_no};
+use super::terminal::{Screen, no_such_question, numbered_answer, typed_line, yes_or_no};
 use super::watch::{self, ASKER, Watch};
 use super::{Error, Outcome};
 use crate::tools::path;
@@ -179,7 +179,12 @@ impl<'a> Follower<'a> {
                         answered = true;
                         patience.answered(Instant::now());
                         match self.see(&run)? {
-                            Next::End(outcome) => return Ok(outcome),
+                            Next::End(outcome) => {
+                                if let Some(watch) = &mut self.watch {
+                                    watch.forget_turn();
+                                }
+                                return Ok(outcome);
+                            }
                             Next::Ask(step) => decision = self.ask(step, &run),
                             Next::Listen => {}
                         }
@@ -206,10 +211,17 @@ impl<'a> Follower<'a> {
             }
             if let Some(Decision { step, allow, confirmed }) = decision {
                 match self.server.decide(step, allow).await {
-                    Ok(()) if confirmed => self.screen.notice(if allow { "Allowed." } else { "Declined." }),
-                    Ok(()) => {}
+                    Ok(()) => {
+                        self.forget(step);
+                        if confirmed {
+                            self.screen.notice(if allow { "Allowed." } else { "Declined." });
+                        }
+                    }
                     // Decided elsewhere in the meantime.
-                    Err(Error::Refused { status: 409, sentence }) => self.screen.notice(&sentence),
+                    Err(Error::Refused { status: 409, sentence }) => {
+                        self.forget(step);
+                        self.screen.notice(&sentence);
+                    }
                     // The run is asked for again and then says whether the decision has arrived.
                     Err(error) if error.may_pass() => self.lose(&mut events),
                     Err(error) => return Err(error),
@@ -240,9 +252,16 @@ impl<'a> Follower<'a> {
             self.screen.notice("The call still waits for your decision on the web page.");
             return None;
         };
-        if let Some((_, allow)) = numbered_answer(&line).filter(|(number, _)| *number == step) {
-            self.question = None;
-            return Some(Decision { step, allow, confirmed: true });
+        if let Some((number, allow)) = numbered_answer(&line) {
+            // A worker can have asked at the prompt before.
+            let mut open = self.watch.as_ref().map(|watch| watch.open_questions()).unwrap_or_default();
+            open.insert(step);
+            if !open.contains(&number) {
+                self.screen.notice(&no_such_question(number, &open));
+                return None;
+            }
+            self.question = self.question.filter(|question| question.step != number);
+            return Some(Decision { step: number, allow, confirmed: true });
         }
         if line.trim().is_empty() {
             return None;
@@ -251,6 +270,12 @@ impl<'a> Follower<'a> {
         let sent = if kept { "This is sent after the answer. " } else { "" };
         self.screen.notice(&format!("{sent}Answer y {step} or n {step} to the question."));
         None
+    }
+
+    fn forget(&mut self, step: i64) {
+        if let Some(watch) = &mut self.watch {
+            watch.forget(step);
+        }
     }
 
     /// The answers that come before this one in the thread. Any other has to wait until this one is complete.
@@ -269,8 +294,9 @@ impl<'a> Follower<'a> {
         let asks = self.screen.asks && !self.deaf;
         let waiting = if self.queued && asks { self.waiting_earlier().await? } else { None };
         let asked = waiting.as_ref().map(|(run, step)| Asked { run: *run, step: step.id });
-        if self.question.is_some_and(|question| question.run != self.run && Some(question) != asked) {
+        if let Some(settled) = self.question.filter(|question| question.run != self.run && Some(*question) != asked) {
             self.question = None;
+            self.forget(settled.step);
             self.screen.notice("Kuang no longer waits for your decision.");
         }
         match (waiting, asked) {

@@ -279,6 +279,7 @@ async fn setting_fields(
 ) -> Result<Html, Error> {
     let mut fields = Vec::new();
     for setting in st.service.settings(user, thread).await? {
+        let lost = if let Source::AppForLost(_, lost) = &setting.source { Some(lost.clone()) } else { None };
         let name = setting.name.as_str();
         let label = match setting.name {
             SettingName::Backend => "Backend",
@@ -291,6 +292,8 @@ async fn setting_fields(
         let is_number = setting.name == SettingName::InlineRounds;
         let was = match setting.source {
             Source::Thread => setting.value,
+            // Still chosen, so that leaving it alone and choosing the default are two things.
+            Source::AppForLost(_, lost) => lost,
             _ if is_number => String::new(),
             _ => "default".to_owned(),
         };
@@ -301,6 +304,7 @@ async fn setting_fields(
             let values = st.service.setting_values(setting.name).into_iter();
             let mut options = vec![("default".to_owned(), format!("Default ({usual})"))];
             options.extend(values.map(|value| (value.into(), value.into())));
+            options.extend(lost.iter().map(|lost| (lost.clone(), format!("{lost} (no longer configured)"))));
             Control::Choice(Select {
                 name: name.into(),
                 label: label.into(),
@@ -309,7 +313,6 @@ async fn setting_fields(
                 attrs: HxAttrs::new(),
             })
         };
-        let lost = if let Source::AppForLost(_, lost) = setting.source { Some(lost.to_string()) } else { None };
         fields.push(SettingField { name, was, control, lost });
     }
     Ok(Html::render(&SettingFields { fields }))

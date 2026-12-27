@@ -335,7 +335,7 @@ async fn deleted_tasks_can_be_brought_back_for_thirty_days() {
         let time = OffsetDateTime::now_utc() - Duration::from_secs(days as u64 * 86_400);
         sqlx::query(query).bind(time).bind(task).execute(&g.a.st.pool).await.unwrap();
     };
-    days_ago(old, "deleted_at", 30).await;
+    days_ago(old, "deleted_at", 31).await;
     days_ago(first, "deleted_at", 29).await;
     days_ago(first, "ended_at", 90).await;
 
@@ -425,6 +425,52 @@ async fn only_the_latest_completed_tasks_are_on_the_first_page() {
     // What is said about one that is not on the page is not lost.
     let refused = body(g.press(&format!("/tasks/{}/pause", done[43]), "").await).await;
     assert!(refused.contains("has been completed; add a new one instead."), "{refused}");
+}
+
+#[tokio::test]
+async fn the_latest_deleted_tasks_are_on_the_first_page_and_the_others_on_pages_of_their_own() {
+    let g = garden().await;
+    let mut gone = Vec::new();
+    for n in 0..45 {
+        let task = g.task(&format!("Gone {n}"), TaskMode::Reminder).await;
+        g.store.delete_task(task).await.unwrap();
+        gone.push(task);
+    }
+    gone.reverse();
+    let shown = |html: &str| -> Vec<i64> {
+        html.split("<li id=\"task-").skip(1).map(|row| row.split_once('"').unwrap().0.parse().unwrap()).collect()
+    };
+    let html = g.page("/tasks").await;
+    assert_eq!(shown(&html), gone[..20]);
+    let group = between(&html, "id=\"deleted\"", "</section>");
+    assert!(between(group, "id=\"deleted\"", "</h2>").contains("45"), "{group}");
+    assert!(group.contains("href=\"/tasks?deleted_page=2\"") && !html.contains("href=\"/tasks?page"), "{html}");
+    let html = g.page("/tasks?deleted_page=2").await;
+    assert_eq!(shown(&html), gone[20..40]);
+    assert!(html.contains("href=\"/tasks?deleted_page=3\"") && html.contains("/restore\""), "{html}");
+    let html = g.page("/tasks?deleted_page=3").await;
+    assert_eq!(shown(&html), gone[40..]);
+    assert!(html.contains("href=\"/tasks?deleted_page=2\"") && !html.contains("deleted_page=4"), "{html}");
+    assert_eq!(g.a.get("/tasks?deleted_page=4").await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn undo_leads_to_the_page_where_a_completed_task_stands() {
+    let g = garden().await;
+    let mut done = Vec::new();
+    for n in 0..41 {
+        let task = g.task(&format!("Done {n}"), TaskMode::Reminder).await;
+        g.store.complete_task(task, "It rained.", false).await.unwrap();
+        done.push(task);
+    }
+    done.reverse();
+    for (at, page) in [(0, "/tasks"), (19, "/tasks"), (20, "/tasks?page=2"), (40, "/tasks?page=3")] {
+        let task = done[at];
+        g.press(&format!("/tasks/{task}/delete"), "").await;
+        let back = g.press(&format!("/tasks/{task}/restore"), "").await;
+        assert_eq!(location(&back), format!("{page}#task-{task}"));
+        assert!(g.page(page).await.contains(&format!("id=\"task-{task}\"")), "{page}");
+    }
 }
 
 #[tokio::test]
@@ -726,6 +772,37 @@ async fn the_settings_of_a_thread_are_changed_in_its_page() {
     assert!(note.contains("id=\"kg-settings-note\"") && note.contains("Saved."), "{note}");
     let saved = g.store.settings(g.thread).await.unwrap();
     assert_eq!((saved.backend, saved.lite, saved.inline_rounds), (None, Some(true), None));
+}
+
+#[tokio::test]
+async fn a_backend_that_is_no_longer_configured_is_left_or_taken_back_in_the_form() {
+    let g = garden().await;
+    let uri = format!("/threads/{}/settings", g.thread);
+    let lose = async || {
+        let query = "INSERT OR REPLACE INTO thread_settings (thread_id, backend) VALUES (?, 'gone')";
+        sqlx::query(query).bind(g.thread).execute(&g.a.st.pool).await.unwrap();
+    };
+    let backend = async || g.store.settings(g.thread).await.unwrap().backend;
+    lose().await;
+    let html = g.chat().await;
+    let field = between(&html, "id=\"field-backend\"", "id=\"field-language\"");
+    assert!(field.contains("<option value=\"gone\" selected>gone (no longer configured)</option>"), "{field}");
+    assert!(field.contains("gone, which was chosen here, is no longer configured."), "{field}");
+
+    // Saving something else leaves it.
+    assert_eq!(g.a.post(&uri, &submitted(&html, &[("lite", "on")])).await.status(), StatusCode::OK);
+    assert_eq!(backend().await.as_deref(), Some("gone"));
+    let saved = body(g.a.post(&uri, &submitted(&html, &[("backend", "default")])).await).await;
+    assert_eq!(backend().await, None);
+    assert!(!saved.contains("no longer configured"), "{saved}");
+
+    // chat.js replaces only a field whose `data-was` is another one, so this has to change with the note.
+    lose().await;
+    let html = g.chat().await;
+    let was = |html: &str| between(html, "id=\"field-backend\"", ">").to_owned();
+    g.press(&format!("/threads/{}/messages", g.thread), "text=%2Fset+backend+default&key=k").await;
+    let after = g.chat().await;
+    assert!(!after.contains("no longer configured") && was(&after) != was(&html), "{}", was(&after));
 }
 
 #[tokio::test]

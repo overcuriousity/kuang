@@ -962,8 +962,7 @@ async fn a_worker_call_is_approved_from_the_chat() {
     assert_eq!(step, waiting_call(&s).await);
 
     // Any other line is a message, and then the question comes again without the input.
-    let others =
-        ["yes, but what does it do?".to_owned(), "y".into(), format!("y {}", step + 1), format!("y {step} ok")];
+    let others = ["yes, but what does it do?".to_owned(), "y".into(), format!("y {step} ok")];
     for (n, line) in others.iter().enumerate() {
         s.model.reply(text(&format!("It may {n}.")));
         terminal.type_in(&format!("{line}\n"));
@@ -974,6 +973,12 @@ async fn a_worker_call_is_approved_from_the_chat() {
     }
     assert!(terminal.shown().contains(&format!("> \nWorker {worker} wants to run: ")), "{}", terminal.shown());
 
+    // The number of another call is a slip, and no message.
+    let asked = s.model.requests().len();
+    terminal.type_in(&format!("y {}\n", step + 1));
+    terminal.wait_for(&format!("· No open question has the number {}; answer y or n with {step}.\n> ", step + 1)).await;
+    assert_eq!((s.model.requests().len(), waiting_call(&s).await), (asked, step));
+
     s.model.reply(text("It was made."));
     s.model.reply(text("The worker has made it."));
     // An empty line says nothing.
@@ -983,9 +988,14 @@ async fn a_worker_call_is_approved_from_the_chat() {
     terminal.wait_for("The worker has made it.\n> ").await;
     let steps = s.json(&format!("/api/v1/runs/{worker}")).await["steps"].clone();
     assert!(steps[1]["output"].as_str().unwrap().contains("made"), "{steps}");
+    // Nothing is asked any more, so this is a message.
+    s.model.reply(text("Seven what?"));
+    terminal.type_in("y 7\n");
+    terminal.wait_for("Seven what?\n> ").await;
+    assert_eq!(s.last_question(), "y 7");
     terminal.type_in("\x04");
     let (code, shown) = terminal.end().await;
-    assert_eq!((code, count(&shown, &question), count(&shown, "\"command\": ")), (0, 5, 1), "{shown}");
+    assert_eq!((code, count(&shown, &question), count(&shown, "\"command\": ")), (0, 4, 1), "{shown}");
 }
 
 /// Declines a call as somebody at another place would.
@@ -1196,6 +1206,8 @@ async fn a_message_behind_a_report_that_waits_leads_to_its_question() {
         let kept = format!("{line}\n· This is sent after the answer. Answer y {step} or n {step} to the question.\n");
         terminal.wait_for(&kept).await;
     }
+    terminal.type_in(&format!("n {}\n", step + 1));
+    terminal.wait_for(&format!("· No open question has the number {}; answer y or n with {step}.\n", step + 1)).await;
     // A second call of the same run is asked about too.
     s.model.reply(calls(&[("execute_shell", json!({"command": "echo washed"}))]));
     terminal.type_in(&format!("y {step}\n"));
@@ -1210,6 +1222,10 @@ async fn a_message_behind_a_report_that_waits_leads_to_its_question() {
     terminal.wait_for("· Declined.\nThe beans are picked.\nThe own answer.\n> y\nOne letter.\n> and then?\n").await;
     terminal.wait_for("Then nothing.\n> ").await;
     assert_eq!(s.last_question(), "and then?");
+    // Both are decided, so their numbers are free for messages.
+    s.model.reply(text("Four letters."));
+    terminal.type_in(&format!("y {step}0\n"));
+    terminal.wait_for("Four letters.\n> ").await;
     let runs = s.json("/api/v1/threads/1/runs?after=0").await;
     let report = runs.as_array().unwrap().iter().find(|run| run["unasked"] == true).unwrap()["id"].clone();
     let steps = s.json(&format!("/api/v1/runs/{report}")).await["steps"].clone();
@@ -1263,6 +1279,52 @@ async fn report_that_waits(s: &Setup) {
     s.model.reply(calls(&[("execute_shell", json!({"command": "echo picked"}))]));
     s.app.st.service.resume().await.unwrap();
     number_of_question(&terminal, 1).await;
+}
+
+#[tokio::test]
+async fn a_worker_that_has_asked_before_can_be_answered_while_a_report_waits() {
+    let s = setup_with(|s| s.tools = asking("execute_shell")).await;
+    let mut terminal = Terminal::open(&s, "chat");
+    terminal.wait_for("> ").await;
+    for objective in ["One", "Two"] {
+        s.model.reply(calls(&[("worker_delegation", json!({"objective": objective}))]));
+        s.model.reply(text("I have asked for it."));
+        terminal.type_in(&format!("{objective}\n"));
+        support::engine::until(|| {
+            count(&terminal.shown(), "I have asked for it.\n> ") == 1 + usize::from(objective == "Two")
+        })
+        .await;
+    }
+    let ends = CancellationToken::new();
+    // It does not matter which of the two gets which.
+    s.model.reply(calls(&[("execute_shell", json!({"command": "echo made"}))]));
+    s.model.reply(Reply::Once(ends.clone(), "They are ripe.".into()));
+    s.app.st.service.resume().await.unwrap();
+    let of_worker = number_of_question(&terminal, 1).await;
+    s.model.reply(calls(&[("execute_shell", json!({"command": "echo picked"}))]));
+    ends.cancel();
+    support::engine::until(|| s.model.requests().len() == 7).await;
+    terminal.type_in("and now?\n");
+    terminal.wait_for("Kuang wants to run: execute_shell echo picked\n").await;
+    let of_report = number_after(&terminal, 2, "; any other line is a message.\n").await;
+    terminal.type_in("y 999\n");
+    let open = format!("answer y or n with {} or {}.\n", of_worker.min(of_report), of_worker.max(of_report));
+    terminal.wait_for(&open).await;
+
+    s.model.reply(text("Made."));
+    terminal.type_in(&format!("y {of_worker}\n"));
+    terminal.wait_for("· Allowed.\n").await;
+    support::engine::until(|| s.model.requests().len() == 8).await;
+    // The report still waits for its own answer.
+    for said in ["Picked.", "The own answer.", "It was made."] {
+        s.model.reply(text(said));
+    }
+    terminal.type_in(&format!("y {of_report}\n"));
+    // The report about the other worker can come before the answer.
+    let told = |shown: &str| ["The own answer.\n", "It was made.\n"].iter().all(|said| shown.contains(said));
+    support::engine::until(|| told(&terminal.shown()) && terminal.shown().ends_with("\n> ")).await;
+    terminal.type_in("\x04");
+    assert_eq!(terminal.end().await.0, 0);
 }
 
 #[tokio::test]

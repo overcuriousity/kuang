@@ -196,3 +196,31 @@ pub(crate) fn calls(
     }
     made
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::tools::defs::defs;
+
+    /// The translator is told the same as the model, but for the forms that depend on when they are read.
+    #[test]
+    fn the_translator_is_told_of_times_what_the_definition_says_without_some_forms() {
+        let forms =
+            |text: &str| -> BTreeSet<String> { text.split('`').skip(1).step_by(2).map(str::to_owned).collect() };
+        for (tool, argument, left_out) in
+            [(TASK, "at", &["tomorrow 09:00"][..]), (WORKER_DELEGATION, "not_before", &["16:20", "tomorrow 09:00"])]
+        {
+            let def = defs().into_iter().find(|def| def.name == tool).unwrap();
+            let whole = def.parameters["properties"][argument]["description"].as_str().unwrap().to_owned();
+            let told = time_of(argument).unwrap();
+            let start = whole.split_once(" such as").unwrap().0.trim_end_matches(',');
+            assert!(told.starts_with(start), "{told}");
+            let expected = forms(&whole).into_iter().filter(|form| !left_out.contains(&form.as_str())).collect();
+            assert_eq!(forms(told), expected, "{argument}");
+            assert_eq!(whole.contains("otherwise HH:MM"), told.contains("otherwise HH:MM"), "{argument}");
+        }
+    }
+}

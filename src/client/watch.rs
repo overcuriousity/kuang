@@ -69,6 +69,8 @@ pub(super) struct Watch {
     asked: Option<Question>,
     /// The calls that were asked about and are not known to be decided. Their input has been shown.
     shown: BTreeSet<i64>,
+    /// As `shown`, for those that came up during an answer. The watch may not find them.
+    of_turn: BTreeSet<i64>,
     /// Something else stands below the question by now.
     covered: bool,
 }
@@ -98,6 +100,7 @@ impl Watch {
             of_workers: Vec::new(),
             asked: None,
             shown: BTreeSet::new(),
+            of_turn: BTreeSet::new(),
             covered: false,
         }))
     }
@@ -234,6 +237,7 @@ impl Watch {
     }
 
     fn question(&mut self) -> Option<News> {
+        self.forget_settled();
         let mut waiting = self.own_question.iter().chain(&self.of_workers);
         let covered = std::mem::take(&mut self.covered);
         let next = match &self.asked {
@@ -254,14 +258,35 @@ impl Watch {
         }
     }
 
-    /// Whether an answer can be meant for this call. The question may have been asked before the last message.
-    pub(super) fn has_asked(&self, step: i64) -> bool {
-        self.shown.contains(&step)
+    /// The calls that an answer can be meant for. A question may have been asked before the last message.
+    pub(super) fn open_questions(&self) -> BTreeSet<i64> {
+        self.shown.union(&self.of_turn).copied().collect()
     }
 
     /// For a call that was asked about while something else had the thread.
     pub(super) fn has_shown(&mut self, step: i64) {
-        self.shown.insert(step);
+        self.of_turn.insert(step);
+    }
+
+    /// For a call that was asked about in this way and no longer waits.
+    pub(super) fn forget(&mut self, step: i64) {
+        self.shown.remove(&step);
+        self.of_turn.remove(&step);
+    }
+
+    /// To be called when an answer is complete, before which every earlier call has been decided.
+    pub(super) fn forget_turn(&mut self) {
+        self.of_turn.clear();
+    }
+
+    /// Once everything has been looked at, a question that is not among those that wait was settled during an answer.
+    fn forget_settled(&mut self) {
+        let waiting: BTreeSet<i64> =
+            self.own_question.iter().chain(&self.of_workers).map(|question| question.step).collect();
+        self.shown.extend(self.of_turn.extract_if(.., |step| waiting.contains(step)));
+        if !self.runs_due && self.workers_due.is_none() {
+            self.shown.retain(|step| waiting.contains(step));
+        }
     }
 
     /// The question on the screen no longer counts, and comes again if its call still waits.
@@ -281,7 +306,7 @@ impl Watch {
 
     pub(super) fn decided(&mut self, step: i64) {
         self.asked = None;
-        self.shown.remove(&step);
+        self.forget(step);
         self.own_question = self.own_question.take().filter(|question| question.step != step);
         self.of_workers.retain(|question| question.step != step);
         self.look_at_all();

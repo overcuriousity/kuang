@@ -1,6 +1,7 @@
 //! What is shown and what is typed. Everything the server says passes through `clean` or `visible` on its way out.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -230,6 +231,12 @@ pub(super) fn yes_or_no(line: &str) -> Option<bool> {
 pub(super) fn numbered_answer(line: &str) -> Option<(i64, bool)> {
     let (answer, number) = line.trim().split_once(char::is_whitespace)?;
     Some((number.trim().parse().ok()?, yes_or_no(answer)?))
+}
+
+/// Why an answer in the right form is taken neither as one nor as a message.
+pub(super) fn no_such_question(number: i64, open: &BTreeSet<i64>) -> String {
+    let open: Vec<String> = open.iter().map(i64::to_string).collect();
+    format!("No open question has the number {number}; answer y or n with {}.", open.join(" or "))
 }
 
 /// The next line typed at the terminal, or nothing at the end of the input. Takes nothing when it is dropped.

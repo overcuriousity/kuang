@@ -6,7 +6,7 @@ use sqlx::SqliteConnection;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::Store;
+use super::{FIRED, Store};
 use crate::background::schedule::Schedule;
 use crate::error::Error;
 
@@ -262,18 +262,24 @@ impl Store {
         Ok(self.changed(done.rows_affected() == 1))
     }
 
-    /// Brings a deleted task back: paused if it has times, some of which may have passed, and otherwise as it was.
-    /// False when it is not deleted.
+    /// Brings a deleted task back: paused if it has times, some of which may have passed, and otherwise as it was. One
+    /// that has run for the last time in the meantime is completed. False when it is not deleted.
     pub async fn restore_task(&self, id: i64) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let deleted = sqlx::query!(
-            r#"SELECT thread_id, schedule IS NOT NULL AS "timed!: bool", deleted_from AS "was: TaskStatus"
+            r#"SELECT thread_id, schedule IS NOT NULL AS "timed!: bool", deleted_from AS "was: TaskStatus",
+                      (schedule IS NOT NULL AND next_at IS NULL AND reason IS NULL AND fired > 0 AND NOT EXISTS (
+                         SELECT 1 FROM workflows
+                         WHERE thread_id = tasks.thread_id AND status = 'open' AND task_id = tasks.id
+                       )) AS "over!: bool"
                FROM tasks WHERE id = ? AND status = 'deleted'"#,
             id
         );
         let Some(task) = deleted.fetch_optional(&mut *tx).await? else { return Ok(false) };
         let status = match task.was {
             Some(TaskStatus::Completed) => TaskStatus::Completed,
+            // As it would have been had it not been deleted while its worker was at it.
+            _ if task.over => TaskStatus::Completed,
             Some(TaskStatus::Active) if !task.timed => TaskStatus::Active,
             _ => TaskStatus::Paused,
         };
@@ -282,10 +288,14 @@ impl Store {
         }
         sqlx::query!(
             "UPDATE tasks SET status = ?1, deleted_from = NULL, deleted_at = NULL,
-                    ended_at = CASE WHEN ?1 = 'completed' THEN ended_at END
+                    reason = CASE WHEN ?3 THEN ?4 ELSE reason END,
+                    ended_at = CASE WHEN ?3 THEN (SELECT MAX(ended_at) FROM workflows WHERE task_id = ?2)
+                                    WHEN ?1 = 'completed' THEN ended_at END
              WHERE id = ?2",
             status,
-            id
+            id,
+            task.over,
+            FIRED
         )
         .execute(&mut *tx)
         .await?;
@@ -316,12 +326,48 @@ impl Store {
         Ok((tasks, all.fetch_one(&mut *tx).await?))
     }
 
-    /// The tasks of the user that were deleted at this time or later, the last one first.
-    pub async fn deleted_tasks(&self, user: i64, since: OffsetDateTime) -> Result<Vec<Task>, Error> {
-        let mut tasks = self.tasks(None, Some(user), TaskFilter::Only(TaskStatus::Deleted)).await?;
-        tasks.retain(|task| task.deleted_at.is_some_and(|at| at >= since));
-        tasks.sort_by_key(|task| std::cmp::Reverse((task.deleted_at, task.id)));
-        Ok(tasks)
+    /// How many completed tasks of the user stand before this one in the order of [`Store::completed_tasks`].
+    pub async fn completed_before(&self, user: i64, id: i64) -> Result<u32, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "before: u32" FROM tasks t JOIN threads h ON h.id = t.thread_id, tasks own
+               WHERE own.id = ?2 AND h.user_id = ?1 AND t.status = 'completed'
+               AND (julianday(t.ended_at), t.id) > (julianday(own.ended_at), own.id)"#,
+            user,
+            id
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// The tasks of the user that were deleted at this time or later, the last one first, and how many there are.
+    pub async fn deleted_tasks(
+        &self,
+        user: i64,
+        since: OffsetDateTime,
+        skip: u32,
+        most: u32,
+    ) -> Result<(Vec<Task>, u32), Error> {
+        let mut tx = self.pool.begin().await?;
+        let ids = sqlx::query_scalar!(
+            r#"SELECT t.id AS "id!" FROM tasks t JOIN threads h ON h.id = t.thread_id
+               WHERE h.user_id = ? AND t.status = 'deleted' AND julianday(t.deleted_at) >= julianday(?)
+               ORDER BY julianday(t.deleted_at) DESC, t.id DESC LIMIT ? OFFSET ?"#,
+            user,
+            since,
+            most,
+            skip
+        );
+        let mut tasks = Vec::new();
+        for id in ids.fetch_all(&mut *tx).await? {
+            tasks.extend(find(&mut tx, id).await?.map(Task::from));
+        }
+        let all = sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "all: u32" FROM tasks t JOIN threads h ON h.id = t.thread_id
+               WHERE h.user_id = ? AND t.status = 'deleted' AND julianday(t.deleted_at) >= julianday(?)"#,
+            user,
+            since
+        );
+        Ok((tasks, all.fetch_one(&mut *tx).await?))
     }
 
     /// The next one due first, those without a time last.
@@ -493,7 +539,8 @@ pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Ta
         r#"SELECT id AS "id!", thread_id, content, status AS "status: TaskStatus", schedule, mode AS "mode: TaskMode",
                   prompt, profile, outside AS "outside: bool", next_at AS "next_at: OffsetDateTime",
                   fired AS "fired: u32", failures AS "failures: u32",
-                  last_fired_at AS "last_fired_at: OffsetDateTime", last_result, reason, asked_run, asked_message, asked_call, created_at AS "created_at: OffsetDateTime",
+                  last_fired_at AS "last_fired_at: OffsetDateTime", last_result, reason, asked_run,
+                  asked_message, asked_call, created_at AS "created_at: OffsetDateTime",
                   ended_at AS "ended_at: OffsetDateTime", deleted_at AS "deleted_at: OffsetDateTime"
            FROM tasks WHERE id = ?"#,
         id

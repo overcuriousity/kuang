@@ -562,6 +562,33 @@ async fn a_deleted_task_comes_back_paused_if_it_has_times_and_else_as_it_was() {
 }
 
 #[tokio::test]
+async fn a_single_task_that_was_deleted_while_its_worker_ran_comes_back_completed_once_that_has_ended() {
+    let f = fixture().await;
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let task = f.add(f.autonomous(once("2026-12-27 09:00"), TaskMode::AutonomousSilent)).await;
+        f.fire("2026-12-27 09:00").await;
+        tasks.push((task, f.started("2026-12-27 09:00").await));
+        f.t.store.delete_task(task).await.unwrap();
+    }
+    let [(early, first), (late, second)] = tasks[..] else { panic!("not two") };
+
+    // As long as the worker runs, its end is still to come, and completes the task.
+    assert!(f.t.store.restore_task(early).await.unwrap());
+    assert_eq!(f.task(early).await.status, TaskStatus::Paused);
+    f.finish(first, "Dry.").await;
+    f.finish(second, "Dry.").await;
+    f.settle("2026-12-27 09:03").await;
+    assert!(f.t.store.restore_task(late).await.unwrap());
+
+    for task in [early, late] {
+        let task = f.task(task).await;
+        assert_eq!((task.status, task.reason.as_deref()), (TaskStatus::Completed, Some("fired")), "{}", task.id);
+        assert_eq!(task.ended_at, Some(at("2026-12-27 09:03")), "{}", task.id);
+    }
+}
+
+#[tokio::test]
 async fn no_more_than_a_hundred_tasks_are_active_after_one_was_brought_back() {
     let f = fixture().await;
     let goal = || NewTask { schedule: None, ..f.reminder(daily()) };

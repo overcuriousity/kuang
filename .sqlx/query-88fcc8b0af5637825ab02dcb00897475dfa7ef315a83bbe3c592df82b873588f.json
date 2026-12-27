@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT t.id AS \"id!\" FROM tasks t JOIN threads h ON h.id = t.thread_id\n               WHERE h.user_id = ? AND t.status = 'deleted' AND julianday(t.deleted_at) >= julianday(?)\n               ORDER BY julianday(t.deleted_at) DESC, t.id DESC LIMIT ? OFFSET ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "88fcc8b0af5637825ab02dcb00897475dfa7ef315a83bbe3c592df82b873588f"
+}

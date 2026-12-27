@@ -108,16 +108,16 @@
       </li>
     {%- endfor %}
     </ul>
+    {%- if group.newer.is_some() || group.older.is_some() %}
+    <nav class="kg-pages" aria-label="{{ group.name }}">
+      {%- if let Some(href) = group.newer %}
+      <a href="{{ href }}">Newer {{ group.id }} tasks</a>
+      {%- endif %}
+      {%- if let Some(href) = group.older %}
+      <a href="{{ href }}">Older {{ group.id }} tasks</a>
+      {%- endif %}
+    </nav>
+    {%- endif %}
   </section>
   {%- endfor %}
-  {%- if newer.is_some() || older.is_some() %}
-  <nav class="kg-pages" aria-label="Completed tasks">
-    {%- if let Some(href) = newer %}
-    <a href="{{ href }}">Newer</a>
-    {%- endif %}
-    {%- if let Some(href) = older %}
-    <a href="{{ href }}">Older completed tasks</a>
-    {%- endif %}
-  </nav>
-  {%- endif %}
 </div>

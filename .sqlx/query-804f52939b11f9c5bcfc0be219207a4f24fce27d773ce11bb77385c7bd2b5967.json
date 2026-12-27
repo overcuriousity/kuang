@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", thread_id, content, status AS \"status: TaskStatus\", schedule, mode AS \"mode: TaskMode\",\n                  prompt, profile, outside AS \"outside: bool\", next_at AS \"next_at: OffsetDateTime\",\n                  fired AS \"fired: u32\", failures AS \"failures: u32\",\n                  last_fired_at AS \"last_fired_at: OffsetDateTime\", last_result, reason, asked_run, asked_message, asked_call, created_at AS \"created_at: OffsetDateTime\",\n                  ended_at AS \"ended_at: OffsetDateTime\", deleted_at AS \"deleted_at: OffsetDateTime\"\n           FROM tasks WHERE id = ?",
+  "query": "SELECT id AS \"id!\", thread_id, content, status AS \"status: TaskStatus\", schedule, mode AS \"mode: TaskMode\",\n                  prompt, profile, outside AS \"outside: bool\", next_at AS \"next_at: OffsetDateTime\",\n                  fired AS \"fired: u32\", failures AS \"failures: u32\",\n                  last_fired_at AS \"last_fired_at: OffsetDateTime\", last_result, reason, asked_run,\n                  asked_message, asked_call, created_at AS \"created_at: OffsetDateTime\",\n                  ended_at AS \"ended_at: OffsetDateTime\", deleted_at AS \"deleted_at: OffsetDateTime\"\n           FROM tasks WHERE id = ?",
   "describe": {
     "columns": [
       {
@@ -262,5 +262,5 @@
       true
     ]
   },
-  "hash": "f7aa1238b4f98af2dba319821e1adfe5c7646f8dbb5e7773cb687d38a416803c"
+  "hash": "804f52939b11f9c5bcfc0be219207a4f24fce27d773ce11bb77385c7bd2b5967"
 }

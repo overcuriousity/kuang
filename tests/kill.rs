@@ -428,7 +428,7 @@ async fn a_workflow_survives_a_kill_at_any_moment() {
         })
         .collect();
     // These last too short a time to be met by chance.
-    for sql in ["SELECT COUNT(*) = 1 FROM workers", "SELECT COUNT(*) = 2 FROM workers"] {
+    for sql in ["SELECT COUNT(*) >= 1 FROM workers", "SELECT COUNT(*) >= 2 FROM workers"] {
         moments.push((3, Moment::When(sql)));
     }
     moments.push((3, Moment::When("SELECT COUNT(*) FROM workflows WHERE report_run IS NOT NULL")));

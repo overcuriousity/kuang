@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use oc_kit::OcError;
+use oc_kit::identity::users::User;
 use oc_kit::trash::UNDO_MS;
 use oc_kit::ui::{Html, HxAttrs, Icon, Select};
 use serde::Deserialize;
@@ -36,8 +37,8 @@ const DAYS: [(&str, &str); 7] = [
 ];
 const UNITS: [(&str, u64); 3] = [("minutes", 60), ("hours", 3600), ("days", 86_400)];
 
-/// Of the completed tasks, on one page.
-const LAST_COMPLETED: u32 = 20;
+/// Of the completed or the deleted tasks, on one page.
+const ON_A_PAGE: u32 = 20;
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/tasks", get(tasks).post(add)).route("/tasks/{id}/{action}", post(act))
@@ -48,12 +49,10 @@ pub fn routes() -> Router<AppState> {
 struct TasksPage {
     groups: Vec<Group>,
     timezone: String,
-    /// Nothing on the later pages, which have only completed tasks.
+    /// Nothing on the later pages, which have only completed or only deleted tasks.
     form: Option<Form>,
     /// About a task that is not on the page.
     refused: Option<String>,
-    newer: Option<String>,
-    older: Option<String>,
 }
 
 /// Says what was deleted, with the way back.
@@ -77,6 +76,15 @@ struct Group {
     /// With those that are on other pages.
     count: usize,
     tasks: Vec<TaskView>,
+    newer: Option<String>,
+    older: Option<String>,
+}
+
+/// Those of which the first page has only the latest.
+#[derive(Clone, Copy)]
+enum Long {
+    Completed,
+    Deleted,
 }
 
 struct TaskView {
@@ -187,6 +195,8 @@ impl Draft {
 struct Asked {
     /// Of the completed tasks, from 1 on.
     page: Option<u32>,
+    /// As `page`, of the deleted ones.
+    deleted_page: Option<u32>,
     /// The task that was just deleted.
     deleted: Option<i64>,
 }
@@ -197,8 +207,10 @@ async fn tasks(
     asked: Result<Query<Asked>, QueryRejection>,
 ) -> Result<Response, OcError> {
     let Query(asked) = asked.map_err(|_| OcError::NotFound)?;
-    if let Some(number) = asked.page.filter(|number| *number != 1) {
-        return completed_page(&st, &ctx, number).await;
+    for (long, number) in [(Long::Completed, asked.page), (Long::Deleted, asked.deleted_page)] {
+        if let Some(number) = number.filter(|number| *number != 1) {
+            return later_page(&st, &ctx, long, number).await;
+        }
     }
     page(&st, &ctx, Draft::empty(), None, None, asked.deleted).await
 }
@@ -215,8 +227,8 @@ async fn page(
     let (user, timezone) = (&ctx.user, &st.settings.timezone);
     let of = async |status| st.service.tasks(user, None, TaskFilter::Only(status)).await.map_err(owners_only);
     let (active, paused) = (of(TaskStatus::Active).await?, of(TaskStatus::Paused).await?);
-    let deleted_ones = st.service.deleted_tasks(user).await?;
-    let (completed, all) = st.service.completed_tasks(user, 0, LAST_COMPLETED).await?;
+    let (completed, all) = Long::Completed.tasks(st, user, 0).await?;
+    let (deleted_ones, all_deleted) = Long::Deleted.tasks(st, user, 0).await?;
     let workers = st.service.open_workers_of_tasks(user).await?;
     let threads = st.service.threads(user).await?;
     let is_open = (active.is_empty() && paused.is_empty() && all == 0) || refused.is_some();
@@ -227,21 +239,25 @@ async fn page(
             let refused = undone.take_if(|(id, _)| *id == task.id).map(|(_, sentence)| sentence);
             TaskView { worker, refused, ..TaskView::new(task, &threads, timezone) }
         });
-        Group { id, name, count, tasks: tasks.collect() }
+        Group { id, name, count, tasks: tasks.collect(), newer: None, older: None }
     };
     let groups = [
         group("active", "Active", active.len(), active),
         group("paused", "Paused", paused.len(), paused),
-        group("completed", "Completed", all as usize, completed),
-        group("deleted", "Deleted in the last 30 days", deleted_ones.len(), deleted_ones),
+        Group {
+            older: Long::Completed.older(1, all),
+            ..group("completed", Long::Completed.name(), all as usize, completed)
+        },
+        Group {
+            older: Long::Deleted.older(1, all_deleted),
+            ..group("deleted", Long::Deleted.name(), all_deleted as usize, deleted_ones)
+        },
     ];
     let body = TasksPage {
         groups: groups.into_iter().filter(|group| !group.tasks.is_empty()).collect(),
         timezone: timezone.clone(),
         form: Some(Form::new(st, draft, &threads, refused, is_open)),
         refused: undone.map(|(_, sentence)| sentence),
-        newer: None,
-        older: (all > LAST_COMPLETED).then(|| "/tasks?page=2".to_owned()),
     };
     let mut page = workbench(st, ctx, &[("/tasks".into(), "Tasks".into())], "Tasks", Html::render(&body));
     if let Some(id) = deleted {
@@ -255,27 +271,71 @@ async fn page(
     Ok(page.into_response())
 }
 
-/// The completed tasks that the first page leaves out.
-async fn completed_page(st: &AppState, ctx: &Ctx, number: u32) -> Result<Response, OcError> {
+impl Long {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Completed => "Completed",
+            Self::Deleted => "Deleted in the last 30 days",
+        }
+    }
+
+    fn address(self, number: u32) -> String {
+        match self {
+            _ if number == 1 => "/tasks".into(),
+            Self::Completed => format!("/tasks?page={number}"),
+            Self::Deleted => format!("/tasks?deleted_page={number}"),
+        }
+    }
+
+    /// The page after this one, if there is something on it.
+    fn older(self, number: u32, all: u32) -> Option<String> {
+        (all.div_ceil(ON_A_PAGE) > number).then(|| self.address(number + 1))
+    }
+
+    async fn tasks(self, st: &AppState, user: &User, skip: u32) -> Result<(Vec<Task>, u32), OcError> {
+        let tasks = match self {
+            Self::Completed => st.service.completed_tasks(user, skip, ON_A_PAGE).await,
+            Self::Deleted => st.service.deleted_tasks(user, skip, ON_A_PAGE).await,
+        };
+        tasks.map_err(owners_only)
+    }
+}
+
+/// The tasks that the first page leaves out.
+async fn later_page(st: &AppState, ctx: &Ctx, long: Long, number: u32) -> Result<Response, OcError> {
     let (user, timezone) = (&ctx.user, &st.settings.timezone);
-    let before = number.checked_sub(1).and_then(|pages| pages.checked_mul(LAST_COMPLETED)).ok_or(OcError::NotFound)?;
-    let (tasks, all) = st.service.completed_tasks(user, before, LAST_COMPLETED).await.map_err(owners_only)?;
+    let before = number.checked_sub(1).and_then(|pages| pages.checked_mul(ON_A_PAGE)).ok_or(OcError::NotFound)?;
+    let (tasks, all) = long.tasks(st, user, before).await?;
     if tasks.is_empty() {
         return Err(OcError::NotFound);
     }
     let threads = st.service.threads(user).await?;
-    let more = all > before + LAST_COMPLETED;
-    let tasks = tasks.into_iter().map(|task| TaskView::new(task, &threads, timezone)).collect();
-    let body = TasksPage {
-        groups: vec![Group { id: "completed", name: "Completed", count: all as usize, tasks }],
-        timezone: timezone.clone(),
-        form: None,
-        refused: None,
-        newer: Some(if number == 2 { "/tasks".into() } else { format!("/tasks?page={}", number - 1) }),
-        older: more.then(|| format!("/tasks?page={}", number + 1)),
+    let (id, title) = match long {
+        Long::Completed => ("completed", "Completed tasks"),
+        Long::Deleted => ("deleted", "Deleted tasks"),
     };
-    let trail = [("/tasks".into(), "Tasks".into()), (format!("/tasks?page={number}"), format!("Page {number}"))];
-    Ok(workbench(st, ctx, &trail, "Completed tasks", Html::render(&body)).into_response())
+    let group = Group {
+        id,
+        name: long.name(),
+        count: all as usize,
+        tasks: tasks.into_iter().map(|task| TaskView::new(task, &threads, timezone)).collect(),
+        newer: Some(long.address(number - 1)),
+        older: long.older(number, all),
+    };
+    let body = TasksPage { groups: vec![group], timezone: timezone.clone(), form: None, refused: None };
+    let trail = [("/tasks".into(), "Tasks".into()), (long.address(number), format!("Page {number}"))];
+    Ok(workbench(st, ctx, &trail, title, Html::render(&body)).into_response())
+}
+
+/// Where the task stands now.
+async fn place_of(st: &AppState, ctx: &Ctx, id: i64) -> Result<String, OcError> {
+    let task = st.service.task(&ctx.user, id).await?;
+    let page = if task.status == TaskStatus::Completed {
+        st.service.completed_before(&ctx.user, id).await? / ON_A_PAGE + 1
+    } else {
+        1
+    };
+    Ok(format!("{}#task-{id}", Long::Completed.address(page)))
 }
 
 impl TaskView {
@@ -387,7 +447,7 @@ async fn act(
     };
     let (status, sentence) = match done.map_err(owners_only) {
         Ok(()) if action == "delete" => return Ok(Redirect::to(&format!("/tasks?deleted={id}")).into_response()),
-        Ok(()) => return Ok(Redirect::to(&format!("/tasks#task-{id}")).into_response()),
+        Ok(()) => return Ok(Redirect::to(&place_of(&st, &ctx, id).await?).into_response()),
         Err(OcError::Unprocessable(sentence)) => (StatusCode::UNPROCESSABLE_ENTITY, sentence),
         Err(OcError::Conflict(sentence)) => (StatusCode::CONFLICT, sentence),
         Err(error) => return Err(error),

@@ -169,11 +169,18 @@ impl Chat<'_> {
         Ok(())
     }
 
-    /// False when the line is not the answer to a question that was asked, which has to name the call.
+    /// False when the line is a message: it has not the form of an answer, or nothing was asked.
     async fn decided(&mut self, line: &str) -> Result<bool, Error> {
         let Self { server, screen, interrupts, watch: Some(watch), .. } = self else { return Ok(false) };
-        let answer = terminal::numbered_answer(line).filter(|(step, _)| watch.has_asked(*step));
-        let Some((step, allow)) = answer else { return Ok(false) };
+        let Some((step, allow)) = terminal::numbered_answer(line) else { return Ok(false) };
+        let open = watch.open_questions();
+        if open.is_empty() {
+            return Ok(false);
+        }
+        if !open.contains(&step) {
+            screen.notice(&terminal::no_such_question(step, &open));
+            return Ok(true);
+        }
         match interrupts.guard(server.decide(step, allow)).await {
             Ok(()) => {
                 screen.notice(if allow { "Allowed." } else { "Declined." });
