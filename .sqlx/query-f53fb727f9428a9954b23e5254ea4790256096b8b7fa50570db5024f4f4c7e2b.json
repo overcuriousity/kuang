@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE workers SET workflow_id = ? WHERE workflow_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "f53fb727f9428a9954b23e5254ea4790256096b8b7fa50570db5024f4f4c7e2b"
+}

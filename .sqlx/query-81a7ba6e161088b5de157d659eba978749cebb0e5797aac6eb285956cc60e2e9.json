@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM workflows f WHERE parent_run = ? AND (status = 'open' OR (report_run IS NULL\n               AND EXISTS (SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id\n                           WHERE w.workflow_id = f.id AND r.status <> 'cancelled')))\n               LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "81a7ba6e161088b5de157d659eba978749cebb0e5797aac6eb285956cc60e2e9"
+}

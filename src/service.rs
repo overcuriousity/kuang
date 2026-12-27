@@ -13,10 +13,10 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use crate::commands::{self, Command, Input};
 use crate::config::Settings;
 use crate::engine::prompt::Prompts;
-use crate::engine::{Compacted, Engine, Runner, TEXT_CUT_OFF, recover, to_the_end};
+use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
 use crate::llm::NamedBackend;
-use crate::store::{Message, NewMessage, Origin, Role, Run, Step, Store, Thread, Turn, Verdict};
+use crate::store::{Answer, Message, NewMessage, Origin, Role, Run, Step, Store, Thread, Turn, Verdict, answer};
 use crate::tools::path::{Envelope, marked};
 
 const ATTACHMENT_CHARS: usize = 200_000;
@@ -60,15 +60,6 @@ pub struct RunDetail {
     pub steps: Vec<Step>,
     /// The answer of the run, as far as the model has given it.
     pub reply: Option<Answer>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Answer {
-    /// The last of the messages that the text is made of.
-    pub message: i64,
-    pub text: String,
-    /// The text was cut off, and the next message goes on in the middle of it.
-    pub continues: bool,
 }
 
 pub struct ServiceParts {
@@ -388,34 +379,6 @@ impl fmt::Display for Status {
         writeln!(f, "Context: {} of {} tokens", self.context_used, self.context_size)?;
         write!(f, "Open runs: {}", self.open_runs)
     }
-}
-
-/// What the model has said since it last had a tool result or a message of the user. An answer that was cut off and
-/// continued is several messages, with hidden requests to go on between them.
-fn answer(messages: Vec<Message>) -> Option<Answer> {
-    let start = messages.iter().rposition(|message| match message.role {
-        Role::Assistant => !message.tool_calls.is_empty(),
-        Role::User => !message.hidden,
-        Role::Tool => true,
-    });
-    let mut answer: Option<Answer> = None;
-    let mut continued = false;
-    for part in messages.into_iter().skip(start.map_or(0, |at| at + 1)) {
-        if part.role == Role::User {
-            continued |= part.content == TEXT_CUT_OFF;
-            continue;
-        }
-        let answer = answer.get_or_insert_default();
-        if !answer.text.is_empty() && !std::mem::take(&mut continued) {
-            answer.text.push_str("\n\n");
-        }
-        answer.message = part.id;
-        answer.text.push_str(&part.content);
-    }
-    if let Some(answer) = &mut answer {
-        answer.continues = continued;
-    }
-    answer
 }
 
 fn message(content: String, hidden: bool, outside: bool) -> NewMessage {

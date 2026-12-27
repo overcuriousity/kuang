@@ -217,6 +217,7 @@ fn every_language_has_a_greeting_and_others_get_english() {
 fn an_unusable_prompt_file_is_an_error_that_names_it() {
     for (name, bytes) in [
         ("base.txt", b"".as_slice()),
+        ("worker.txt", b""),
         ("compaction.txt", b" \n"),
         ("seed/ja.txt", b"\xff\xfe"),
         ("compaction.txt", b"No place for it."),

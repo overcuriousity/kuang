@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE workflows SET report_run = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "95ac5bf328e6a0f684ddfe0ac9a1bfa48a7dcee3dea680d1de149d393c1f45f8"
+}

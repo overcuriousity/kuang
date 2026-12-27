@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", thread_id, run_id, role AS \"role: Role\", content,\n                      tool_calls AS \"tool_calls: Json<Vec<ToolCall>>\", call_id, hidden AS \"hidden: bool\",\n                      outside AS \"outside: bool\", created_at AS \"created_at: OffsetDateTime\"\n               FROM messages WHERE thread_id = ? AND run_id = ? ORDER BY id",
+  "query": "SELECT id AS \"id!\", thread_id, run_id, role AS \"role: Role\", content,\n                  tool_calls AS \"tool_calls: Json<Vec<ToolCall>>\", call_id, hidden AS \"hidden: bool\",\n                  outside AS \"outside: bool\", created_at AS \"created_at: OffsetDateTime\"\n           FROM messages WHERE thread_id = ? AND run_id = ? ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -130,5 +130,5 @@
       false
     ]
   },
-  "hash": "e03653c7e311d94eef541da326f0c19e7be5d36d5b68f4451d424f5118836213"
+  "hash": "5f70c54baa0ccffe532cba44cc0008e3d35ac36292fcb742a1c80c2463394b73"
 }

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET outside = outside OR ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "7b92e0bda04d41608160be0fc3ce6c5abff9cb1f31e2b3cd9d94267eb1162d6a"
+}

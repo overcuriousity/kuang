@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", thread_id, kind AS \"kind: RunKind\", status AS \"status: RunStatus\",\n                      verdict AS \"verdict: Verdict\", error, outside AS \"outside: bool\", hops AS \"hops: u32\",\n                      rounds AS \"rounds: u32\", tokens AS \"tokens: u64\", active_ms AS \"active_ms: u64\",\n                      created_at AS \"created_at: OffsetDateTime\", ended_at AS \"ended_at: OffsetDateTime\"\n               FROM runs WHERE id = ?",
+  "query": "SELECT id AS \"id!\", thread_id, kind AS \"kind: RunKind\", status AS \"status: RunStatus\",\n                  verdict AS \"verdict: Verdict\", error, outside AS \"outside: bool\", hops AS \"hops: u32\",\n                  rounds AS \"rounds: u32\", tokens AS \"tokens: u64\", active_ms AS \"active_ms: u64\",\n                  created_at AS \"created_at: OffsetDateTime\", ended_at AS \"ended_at: OffsetDateTime\"\n           FROM runs WHERE id = ?",
   "describe": {
     "columns": [
       {
@@ -166,5 +166,5 @@
       true
     ]
   },
-  "hash": "a14553dafca68bd0ecf1636036d4e4b537fcc1b3695d277d02c1574f22cbb265"
+  "hash": "4c924183929fb584149c4f39b67999daf4491c46dbb3dcbfe791db7508a21007"
 }

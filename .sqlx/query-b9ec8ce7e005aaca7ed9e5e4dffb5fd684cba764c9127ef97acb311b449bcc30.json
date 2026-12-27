@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT needs FROM worker_needs WHERE run_id = ? ORDER BY needs",
+  "describe": {
+    "columns": [
+      {
+        "name": "needs",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "worker_needs",
+            "name": "needs"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b9ec8ce7e005aaca7ed9e5e4dffb5fd684cba764c9127ef97acb311b449bcc30"
+}

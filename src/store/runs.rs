@@ -24,7 +24,7 @@ impl Store {
     pub async fn enqueue(&self, thread: i64, first: NewMessage) -> Result<Run, Error> {
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
-        let run = queue(&mut tx, thread, &first, now).await?;
+        let run = queue(&mut tx, thread, &first, 0, now).await?;
         touch(&mut tx, thread, now).await?;
         tx.commit().await?;
         Ok(run)
@@ -157,18 +157,7 @@ impl Store {
     }
 
     pub async fn run(&self, id: i64) -> Result<Run, Error> {
-        sqlx::query_as!(
-            Run,
-            r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
-                      rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
-                      created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
-               FROM runs WHERE id = ?"#,
-            id
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Error::Kit(OcError::NotFound))
+        find(&mut *self.pool.acquire().await?, id).await?.ok_or(Error::Kit(OcError::NotFound))
     }
 
     /// Moves an open run between `running` and `waiting`. False when its present status does not allow the move.
@@ -511,21 +500,37 @@ impl From<StepRow> for Step {
     }
 }
 
+pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Run>, Error> {
+    Ok(sqlx::query_as!(
+        Run,
+        r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
+                  verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                  rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
+                  created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
+           FROM runs WHERE id = ?"#,
+        id
+    )
+    .fetch_optional(db)
+    .await?)
+}
+
 pub(super) async fn queue(
     db: &mut SqliteConnection,
     thread: i64,
     first: &NewMessage,
+    hops: u32,
     now: OffsetDateTime,
 ) -> Result<Run, Error> {
     let run = sqlx::query_as!(
         Run,
-        r#"INSERT INTO runs (thread_id, kind, status, outside, created_at) VALUES (?, 'chat', 'queued', ?, ?)
+        r#"INSERT INTO runs (thread_id, kind, status, outside, hops, created_at) VALUES (?, 'chat', 'queued', ?, ?, ?)
            RETURNING id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
                      rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                      created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime""#,
         thread,
         first.outside,
+        hops,
         now
     )
     .fetch_one(&mut *db)

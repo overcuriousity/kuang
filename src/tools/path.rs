@@ -278,6 +278,11 @@ fn pattern(pattern: &str) -> Regex {
 pub(crate) fn line(name: &str, args: &Value) -> String {
     let main = ["command", "path", "url", "query"].iter().find_map(|key| args[key].as_str());
     let text = main.map_or_else(|| name.to_owned(), |main| format!("{name}: {main}"));
+    one_line(&text)
+}
+
+/// The start of a text, with every hidden character shown.
+pub(crate) fn one_line(text: &str) -> String {
     let words: Vec<&str> =
         text.split(|c: char| c.is_ascii_whitespace() || c.is_control()).filter(|word| !word.is_empty()).collect();
     let line = words.join(" ");

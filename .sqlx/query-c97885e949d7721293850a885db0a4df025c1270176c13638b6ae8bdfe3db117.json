@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE workflows SET parent_run = new.id FROM runs new\n         WHERE workflows.id = ?1 AND new.id = COALESCE(?2, (SELECT parent_run FROM workflows WHERE id = ?3))\n         AND new.hops > (SELECT hops FROM runs WHERE id = workflows.parent_run)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "c97885e949d7721293850a885db0a4df025c1270176c13638b6ae8bdfe3db117"
+}

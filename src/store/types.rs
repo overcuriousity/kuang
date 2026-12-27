@@ -167,6 +167,15 @@ pub struct Message {
     pub created_at: OffsetDateTime,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answer {
+    /// The last of the messages that the text is made of.
+    pub message: i64,
+    pub text: String,
+    /// The text was cut off, and the next message goes on in the middle of it.
+    pub continues: bool,
+}
+
 /// A run with what a reader of the thread is shown of it.
 #[derive(Debug, Clone)]
 pub struct Turn {

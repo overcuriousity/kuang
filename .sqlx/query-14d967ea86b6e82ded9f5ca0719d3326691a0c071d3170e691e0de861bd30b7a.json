@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM workflows f WHERE parent_run = ? AND status = 'ended' AND report_run IS NULL\n               AND EXISTS (SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id\n                           WHERE w.workflow_id = f.id AND r.status <> 'cancelled')\n               ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "14d967ea86b6e82ded9f5ca0719d3326691a0c071d3170e691e0de861bd30b7a"
+}

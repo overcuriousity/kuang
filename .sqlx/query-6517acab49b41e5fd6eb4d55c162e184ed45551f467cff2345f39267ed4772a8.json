@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "INSERT INTO runs (thread_id, kind, status, outside, created_at) VALUES (?, 'chat', 'queued', ?, ?)\n           RETURNING id AS \"id!\", thread_id, kind AS \"kind: RunKind\", status AS \"status: RunStatus\",\n                     verdict AS \"verdict: Verdict\", error, outside AS \"outside: bool\", hops AS \"hops: u32\",\n                     rounds AS \"rounds: u32\", tokens AS \"tokens: u64\", active_ms AS \"active_ms: u64\",\n                     created_at AS \"created_at: OffsetDateTime\", ended_at AS \"ended_at: OffsetDateTime\"",
+  "query": "INSERT INTO runs (thread_id, kind, status, outside, hops, created_at) VALUES (?, 'chat', 'queued', ?, ?, ?)\n           RETURNING id AS \"id!\", thread_id, kind AS \"kind: RunKind\", status AS \"status: RunStatus\",\n                     verdict AS \"verdict: Verdict\", error, outside AS \"outside: bool\", hops AS \"hops: u32\",\n                     rounds AS \"rounds: u32\", tokens AS \"tokens: u64\", active_ms AS \"active_ms: u64\",\n                     created_at AS \"created_at: OffsetDateTime\", ended_at AS \"ended_at: OffsetDateTime\"",
   "describe": {
     "columns": [
       {
@@ -148,7 +148,7 @@
       }
     ],
     "parameters": {
-      "Right": 3
+      "Right": 4
     },
     "nullable": [
       null,
@@ -166,5 +166,5 @@
       true
     ]
   },
-  "hash": "2d2e35150b0f6a5edd17c95edc6d273d1b7973b65995778ac760ba4c87ef6ae2"
+  "hash": "6517acab49b41e5fd6eb4d55c162e184ed45551f467cff2345f39267ed4772a8"
 }

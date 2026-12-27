@@ -3,7 +3,8 @@ use sqlx::types::Json;
 use time::OffsetDateTime;
 
 use super::threads::touch;
-use super::{Conversation, Message, NewMessage, Role, Run, StepEnd, Store, Summary, ToolCall, runs};
+use super::{Answer, Conversation, Message, NewMessage, Role, Run, StepEnd, Store, Summary, ToolCall, runs};
+use crate::engine::TEXT_CUT_OFF;
 use crate::error::Error;
 
 impl Store {
@@ -37,18 +38,7 @@ impl Store {
 
     /// Every message of the run, in order, also those that are archived.
     pub async fn run_messages(&self, run: &Run) -> Result<Vec<Message>, Error> {
-        let rows = sqlx::query_as!(
-            MessageRow,
-            r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
-                      tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
-                      outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
-               FROM messages WHERE thread_id = ? AND run_id = ? ORDER BY id"#,
-            run.thread_id,
-            run.id
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(Message::from).collect())
+        of_run(&mut *self.pool.acquire().await?, run).await
     }
 
     /// Reads both parts at one moment, or a summary made in between would be missed or its messages seen twice.
@@ -147,7 +137,7 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         drop_summary(&mut tx, thread).await?;
-        let run = runs::queue(&mut tx, thread, &first, now).await?;
+        let run = runs::queue(&mut tx, thread, &first, 0, now).await?;
         touch(&mut tx, thread, now).await?;
         tx.commit().await?;
         Ok(Some(run))
@@ -182,6 +172,50 @@ impl From<MessageRow> for Message {
             created_at: r.created_at,
         }
     }
+}
+
+/// Every message of the run, in order, also those that are archived.
+pub(super) async fn of_run(db: &mut SqliteConnection, run: &Run) -> Result<Vec<Message>, Error> {
+    let rows = sqlx::query_as!(
+        MessageRow,
+        r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
+                  tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
+                  outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
+           FROM messages WHERE thread_id = ? AND run_id = ? ORDER BY id"#,
+        run.thread_id,
+        run.id
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(Message::from).collect())
+}
+
+/// What the model has said since it last had a tool result or a message of the user. An answer that was cut off and
+/// continued is several messages, with hidden requests to go on between them.
+pub(crate) fn answer(messages: Vec<Message>) -> Option<Answer> {
+    let start = messages.iter().rposition(|message| match message.role {
+        Role::Assistant => !message.tool_calls.is_empty(),
+        Role::User => !message.hidden,
+        Role::Tool => true,
+    });
+    let mut answer: Option<Answer> = None;
+    let mut continued = false;
+    for part in messages.into_iter().skip(start.map_or(0, |at| at + 1)) {
+        if part.role == Role::User {
+            continued |= part.content == TEXT_CUT_OFF;
+            continue;
+        }
+        let answer = answer.get_or_insert_default();
+        if !answer.text.is_empty() && !std::mem::take(&mut continued) {
+            answer.text.push_str("\n\n");
+        }
+        answer.message = part.id;
+        answer.text.push_str(&part.content);
+    }
+    if let Some(answer) = &mut answer {
+        answer.continues = continued;
+    }
+    answer
 }
 
 /// It stays in the table, like the messages.
