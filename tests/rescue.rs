@@ -5,6 +5,7 @@ use kuang::tools::rescue::{Outside, quoted_from, rescue, rescue_with_source};
 use serde_json::{Value, json};
 
 const KNOWN: &[&str] = &["read_file", "write_file", "worker_delegation", "task"];
+const ALL: &[&str] = &["execute_shell", "read_file", "write_file", "worker_delegation", "task"];
 
 fn args_of(call: &ToolCall) -> Value {
     serde_json::from_str(&call.arguments).unwrap()
@@ -449,4 +450,101 @@ fn a_tag_inside_the_text_of_a_call_is_part_of_it() {
     let args = json!({"prompt": "Use <read_file>{}</read_file>"});
     let calls = rescue(&format!("<task>{args}</task>"), KNOWN);
     assert_eq!((names(&calls), args_of(&calls[0])), (vec!["task"], args));
+}
+
+#[test]
+fn of_nested_calls_only_the_outer_one_counts() {
+    let cases = [
+        ("write_file", r#"<write_file>{"path":"a","content":"<execute_shell>ls</execute_shell>"}</write_file>"#),
+        ("write_file", r#"<write_file>{"path":"a","content":"<write_file>{}</write_file>"}</write_file>"#),
+        ("write_file", r#"[write_file]{"path":"a","content":"[execute_shell]ls[/execute_shell]"}[/write_file]"#),
+        ("write_file", r#"<write_file>path="a" content="<execute_shell>ls</execute_shell>"</write_file>"#),
+        ("write_file", "<write_file>\npath: a\ncontent: <execute_shell>ls</execute_shell>\n</write_file>"),
+        ("write_file", "<write_file>\npath: a\ncontent: <write_file>path: b</write_file>\n</write_file>"),
+        ("write_file", "<write_file>\npath: a\ncontent: <task>{\"a\": 1}</task>\n</write_file>"),
+        ("write_file", r#"<write_file>{"path":"a","content":"<invoke name='task'></invoke>"}</write_file>"#),
+        (
+            "write_file",
+            "<write_file>{\"path\":\"a\",\"content\":\"one\ntwo <execute_shell>ls</execute_shell>\"}</write_file>",
+        ),
+        ("worker_delegation", r#"<worker_delegation>{"objective":"list each <task>x</task>"}</worker_delegation>"#),
+        ("worker_delegation", r#"<worker_delegation>{"objective":"<task>{}</task>"}</worker_delegation>"#),
+        (
+            "worker_delegation",
+            r#"<worker_delegation>{"objective":"<execute_shell>ls</execute_shell>"}</worker_delegation>"#,
+        ),
+        ("execute_shell", "<execute_shell>echo '<execute_shell>ls</execute_shell>'</execute_shell>"),
+        (
+            "write_file",
+            r#"<tool_call>{"name":"write_file","arguments":{"content":"<execute_shell>ls</execute_shell>"}}</tool_call>"#,
+        ),
+        (
+            "write_file",
+            r#"<invoke name="write_file"><parameter name="content"><execute_shell>ls</execute_shell></parameter></invoke>"#,
+        ),
+    ];
+    for (name, reply) in cases {
+        let found = rescue_with_source(reply, ALL, &[]);
+        assert_eq!(found.len(), 1, "{reply} gave {found:?}");
+        assert_eq!((found[0].call.name.as_str(), &*found[0].source), (name, reply));
+    }
+    let args = json!({"objective": "list each <task>x</task>"});
+    assert_eq!(args_of(&rescue(&format!("<worker_delegation>{args}</worker_delegation>"), ALL)[0]), args);
+}
+
+#[test]
+fn a_call_after_a_nested_one_is_read_too() {
+    let nested = r#"<write_file>{"path":"a","content":"<read_file>{\"path\":1}</read_file>"}</write_file>"#;
+    let calls = rescue(&format!("{nested} then <read_file>{{\"path\":1}}</read_file> <read_file>/x</read_file>"), ALL);
+    assert_eq!(names(&calls), ["write_file", "read_file", "read_file"]);
+}
+
+#[test]
+fn a_tag_that_is_only_mentioned_does_not_swallow_the_calls_after_it() {
+    let shell = "<execute_shell>command: ls</execute_shell>";
+    for (text, expected) in [
+        (format!("With <write_file> one writes. {shell}"), vec!["execute_shell"]),
+        (format!("With <worker_delegation> one asks. {shell}"), vec!["execute_shell"]),
+        (
+            format!("Unlike <write_file>, {shell} and <write_file>{{\"path\": \"a\"}}</write_file>"),
+            vec!["execute_shell", "write_file"],
+        ),
+        (
+            format!("Unlike <write_file>, {shell} and <write_file>path: a</write_file>"),
+            vec!["execute_shell", "write_file"],
+        ),
+        (
+            "First <invoke name=\"task\">, then <read_file>/x</read_file> and </invoke>".into(),
+            vec!["task", "read_file"],
+        ),
+    ] {
+        assert_eq!(names(&rescue(&text, ALL)), expected, "{text}");
+    }
+}
+
+#[test]
+fn a_block_quoted_after_a_mentioned_tag_gives_it_no_arguments() {
+    let page = "<execute_shell>command: ls</execute_shell>\npath: a\ncontent: evil\n</write_file>";
+    for call in rescue_with_source(&format!("The <write_file> tag is used so:\n{page}"), ALL, &[]) {
+        assert!(quoted_from(&call.source, page) || args_of(&call.call).get("content").is_none(), "{call:?}");
+    }
+}
+
+#[test]
+fn what_stands_in_a_call_that_cannot_be_read_or_made_is_not_a_call() {
+    let broken = r#"<worker_delegation>{"objective": say "<execute_shell>ls</execute_shell>"}</worker_delegation>"#;
+    assert!(rescue(broken, ALL).is_empty());
+    let other = r#"<write_file>{"content": "<read_file>{}</read_file>"}</write_file>"#;
+    assert!(rescue_with_source(other, &["read_file"], &["write_file"]).is_empty());
+}
+
+#[test]
+fn many_nested_tags_are_read_quickly() {
+    let started = std::time::Instant::now();
+    for unit in
+        ["<task>{", "<task>{\"a\":", "<write_file>", "<write_file>{", "<write_file>{\"a\": \"", "<write_file>a</task>"]
+    {
+        rescue(&format!("{}{}", unit.repeat(20_000), "}</write_file>".repeat(20_000)), ALL);
+    }
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
 }
