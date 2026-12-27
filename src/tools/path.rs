@@ -256,6 +256,12 @@ pub fn marked(source: &str, text: &str) -> String {
     format!("<outside source=\"{source}\">{text}</outside>")
 }
 
+/// The text with nothing left in it that begins or ends the wrapping of [`marked`].
+pub(crate) fn without_marks(text: &str) -> String {
+    static MARKS: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r"(?i)<([\s{UNSEEN}/]*outside)")));
+    MARKS.replace_all(text, "&lt;$1").into_owned()
+}
+
 /// Characters that take no room or change the order of those around them.
 pub(crate) const UNSEEN: &str = r"\p{Cf}\p{Default_Ignorable_Code_Point}";
 

@@ -64,17 +64,14 @@ pub struct WorkerState {
     pub status: RunStatus,
     pub error: Option<String>,
     pub outside: bool,
-    /// Of one that is done, its answer; of any other that has ended, what it wrote last. Never blank.
+    /// Of one that is done, its answer; of any other that has ended, what it wrote last. Never blank. Nothing also
+    /// where it is not used, and so was not read.
     pub text: Option<String>,
 }
 
 impl WorkerState {
     pub fn result(&self) -> Option<&str> {
         self.text.as_deref().filter(|_| self.status == RunStatus::Done)
-    }
-
-    fn failed(&self) -> bool {
-        self.status.has_ended() && self.result().is_none()
     }
 }
 
@@ -102,6 +99,8 @@ pub struct Changes {
     pub skipped: Vec<i64>,
     /// The chat threads whose workers changed.
     pub touched: Vec<i64>,
+    /// An error, which is in the log, came in between, so that `settle` has to be called again.
+    pub unfinished: bool,
 }
 
 impl Changes {
@@ -154,22 +153,27 @@ impl Store {
         Ok(workers)
     }
 
-    /// Lets the workers start that this run has asked for. False when there are no new ones.
+    /// Lets the workers start that this run has asked for. False when there are no new ones, or when the run has ended:
+    /// somebody may have cancelled it, and them with it, since the caller looked.
     pub async fn hand_over(&self, run: i64) -> Result<bool, Error> {
-        let done = sqlx::query!("UPDATE workers SET ready = 1 WHERE parent_run = ? AND NOT ready", run)
-            .execute(&self.pool)
-            .await?;
+        let done = sqlx::query!(
+            "UPDATE workers SET ready = 1 WHERE parent_run = ?1 AND NOT ready
+             AND EXISTS (SELECT 1 FROM runs WHERE id = ?1 AND status IN ('queued','running','waiting'))",
+            run
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(done.rows_affected() > 0)
     }
 
-    /// Moves all workers and workflows on as far as they can go at the time `now`.
+    /// Moves all workers and workflows on as far as they can go at the time `now`. Fails only when nothing was changed.
     pub async fn settle(&self, now: OffsetDateTime, texts: &WorkerTexts) -> Result<Changes, Error> {
         let mut changes = Changes::default();
         match self.settle_all(now, texts, &mut changes).await {
             // The next call would not find again what is saved already, so the caller has to hear of it now.
-            Err(error) if !changes.wake.is_empty() => {
+            Err(error) if !changes.touched.is_empty() => {
                 tracing::error!(%error, "the workers are not settled in full");
-                Ok(changes)
+                Ok(Changes { unfinished: true, ..changes })
             }
             done => done.map(|()| changes),
         }
@@ -214,6 +218,7 @@ impl Store {
         let Some(parent) = runs::find(&mut tx, run).await?.filter(|run| !run.status.has_ended()) else {
             return Ok(false);
         };
+        let mut outside = parent.outside;
         let due = sqlx::query_scalar!(
             r#"SELECT id AS "id!" FROM workflows f WHERE parent_run = ? AND status = 'ended' AND report_run IS NULL
                AND EXISTS (SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id
@@ -224,11 +229,14 @@ impl Store {
         .fetch_all(&mut *tx)
         .await?;
         for workflow in &due {
-            let report = report(*workflow, &members(&mut tx, *workflow).await?, &WorkerTexts);
-            sqlx::query!("UPDATE runs SET outside = outside OR ? WHERE id = ?", report.outside, run)
-                .execute(&mut *tx)
-                .await?;
-            insert(&mut tx, parent.thread_id, run, &report, parent.outside, now).await?;
+            let mut members = members(&mut tx, *workflow).await?;
+            for member in &mut members {
+                read_text(&mut tx, member).await?;
+            }
+            let report = report(*workflow, &members, &WorkerTexts);
+            outside |= report.outside;
+            sqlx::query!("UPDATE runs SET outside = outside OR ? WHERE id = ?", outside, run).execute(&mut *tx).await?;
+            insert(&mut tx, parent.thread_id, run, &report, outside, now).await?;
             sqlx::query!("UPDATE workflows SET report_run = ? WHERE id = ?", run, workflow).execute(&mut *tx).await?;
         }
         if !due.is_empty() {
@@ -496,21 +504,25 @@ async fn needs(db: &mut SqliteConnection, run: i64) -> Result<Vec<i64>, Error> {
     Ok(sqlx::query_scalar!("SELECT needs FROM worker_needs WHERE run_id = ? ORDER BY needs", run).fetch_all(db).await?)
 }
 
+/// Without its text.
 async fn state(db: &mut SqliteConnection, worker: i64) -> Result<WorkerState, Error> {
     let run = runs::find(db, worker).await?.ok_or(Error::Impossible)?;
-    let objective =
-        sqlx::query_scalar!("SELECT objective FROM workers WHERE run_id = ?", worker).fetch_one(&mut *db).await?;
-    let mut text = None;
-    if run.status.has_ended() {
-        let messages = messages::of_run(db, &run).await?;
-        let written = |content: &String| !content.trim().is_empty();
-        let last = messages.iter().rev().filter(|m| m.role == Role::Assistant).map(|m| &m.content);
-        let last = last.filter(|_| run.status != RunStatus::Done).find(|content| written(content)).cloned();
-        text = answer(messages).map(|answer| answer.text).filter(written).or(last);
-    }
-    Ok(WorkerState { worker, objective, status: run.status, error: run.error, outside: run.outside, text })
+    let objective = sqlx::query_scalar!("SELECT objective FROM workers WHERE run_id = ?", worker).fetch_one(db).await?;
+    Ok(WorkerState { worker, objective, status: run.status, error: run.error, outside: run.outside, text: None })
 }
 
+/// Of a worker that has ended.
+async fn read_text(db: &mut SqliteConnection, worker: &mut WorkerState) -> Result<(), Error> {
+    let run = runs::find(db, worker.worker).await?.ok_or(Error::Impossible)?;
+    let messages = messages::of_run(db, &run).await?;
+    let written = |content: &String| !content.trim().is_empty();
+    let last = messages.iter().rev().filter(|m| m.role == Role::Assistant).map(|m| &m.content);
+    let last = last.filter(|_| run.status != RunStatus::Done).find(|content| written(content)).cloned();
+    worker.text = answer(messages).map(|answer| answer.text).filter(written).or(last);
+    Ok(())
+}
+
+/// Without their texts.
 async fn members(db: &mut SqliteConnection, workflow: i64) -> Result<Vec<WorkerState>, Error> {
     let ids =
         sqlx::query_scalar!(r#"SELECT run_id AS "id!" FROM workers WHERE workflow_id = ? ORDER BY run_id"#, workflow)
@@ -572,16 +584,26 @@ async fn release_or_skip(
         for need in needs(db, worker.run_id).await? {
             needed.push(state(db, need).await?);
         }
-        if !worker.run_if_failed
-            && let Some(failed) = needed.iter().find(|need| need.failed())
-        {
+        let blocks = |need: &&WorkerState| !worker.run_if_failed && need.result().is_none();
+        // One that is done may still have written nothing, but that is looked up only once nothing else is in the way.
+        let mut failed =
+            needed.iter().filter(|need| need.status.has_ended() && need.status != RunStatus::Done).find(blocks);
+        if failed.is_none() {
+            if needed.iter().any(|need| !need.status.has_ended()) || worker.not_before.is_some_and(|time| time > now) {
+                continue;
+            }
+            for need in &mut needed {
+                if need.status == RunStatus::Done {
+                    read_text(db, need).await?;
+                }
+            }
+            failed = needed.iter().find(blocks);
+        }
+        if let Some(failed) = failed {
             let error = texts.skipped(failed.worker);
             end_held(db, worker.run_id, RunStatus::Skipped, Some(&error), now).await?;
             let (skipped, touched) = (vec![worker.run_id], vec![worker.thread_id]);
             return Ok(Some(Changes { skipped, touched, ..Changes::default() }));
-        }
-        if needed.iter().any(|need| !need.status.has_ended()) || worker.not_before.is_some_and(|time| time > now) {
-            continue;
         }
         let mut others = members(db, worker.workflow_id).await?;
         others.retain(|other| other.worker != worker.run_id);
@@ -673,9 +695,12 @@ async fn end_workflow(
         }
         return Ok(Some(change));
     }
-    let members = members(db, workflow.id).await?;
+    let mut members = members(db, workflow.id).await?;
     if members.iter().all(|member| member.status == RunStatus::Cancelled) {
         return Ok(Some(change));
+    }
+    for member in &mut members {
+        read_text(db, member).await?;
     }
     let report = report(workflow.id, &members, texts);
     let run = runs::queue(db, workflow.thread_id, &report, parent.hops + 1, now).await?;

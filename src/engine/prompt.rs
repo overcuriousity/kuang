@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use crate::error::Error;
 use crate::store::{RunStatus, Summary, WorkerState};
 use crate::tools::defs::{TOOL_NAMES, ToolDef};
-use crate::tools::path::{marked, one_line};
+use crate::tools::path::{marked, one_line, without_marks};
 use crate::tools::shorten;
 
 /// Of the text that a worker is given from each one it needs.
@@ -209,14 +209,14 @@ impl WorkerTexts {
         parts.extend(opening.needs.iter().map(|need| match need.result() {
             Some(text) => {
                 let text = passed_on(need, shorten(text, RESULT_CHARS));
-                format!("Result of worker {} ({}):\n{text}", need.worker, one_line(&need.objective))
+                format!("Result of worker {} ({}):\n{text}", need.worker, quoted(&need.objective))
             }
             None => format!("Worker {} ended without a result: {}.", need.worker, reason(need)),
         }));
         if !opening.others.is_empty() {
             let mut list = "The other workers of this workflow, with the files for their notes:".to_owned();
             for other in opening.others {
-                let (number, objective) = (other.worker, one_line(&other.objective));
+                let (number, objective) = (other.worker, quoted(&other.objective));
                 list.push_str(&format!("\n- Worker {number}, {}: {objective}", notes(number)));
             }
             list.push_str(&format!("\nWrite notes that others may need to {}.", notes(opening.worker)));
@@ -264,6 +264,11 @@ impl WorkerTexts {
     }
 }
 
+/// The start of an objective, which may have been written with outside content in view.
+fn quoted(objective: &str) -> String {
+    without_marks(&one_line(objective))
+}
+
 fn notes(worker: i64) -> String {
     format!("scratch/worker-{worker}.md")
 }
@@ -291,7 +296,7 @@ fn part(worker: &WorkerState, room: usize) -> String {
         RunStatus::Skipped => format!("{}.", reason(worker)),
         _ => format!("failed: {}.", reason(worker)),
     };
-    let head = format!("Worker {} ({}): {how}", worker.worker, one_line(&worker.objective));
+    let head = format!("Worker {} ({}): {how}", worker.worker, quoted(&worker.objective));
     let Some(text) = &worker.text else { return head };
     let head = format!("{head}\n{}", if worker.status == RunStatus::Done { "" } else { "It had written: " });
     let room = room.saturating_sub(head.chars().count());
