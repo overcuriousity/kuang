@@ -119,6 +119,8 @@ Then:
    public_url = "https://kuang.lan"
    ```
 
+With `auto_provision = true` under `[auth.oidc]`, everyone who can sign in at the provider gets an account. The owner is known by name, so Kuang then refuses to start until the account named as `app.owner` exists; add it first (see [First start](#first-start)). A sign-in through OIDC is never linked to a local account: an owner who already has one and signs in through OIDC may get a second account, `<name>-2`, which is a guest.
+
 Kuang refuses to start if `public_url` is not https, except for `localhost` or with `allow_plain_http`.
 
 ## Plain http on a LAN

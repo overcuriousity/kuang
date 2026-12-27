@@ -187,3 +187,19 @@ fn a_sandbox_path_that_would_expose_a_secret_file_is_refused() {
         assert!(!ok && stderr.contains("app.sandbox.read_paths has "), "{stderr}");
     }
 }
+
+#[test]
+fn accounts_that_are_made_at_sign_in_bring_a_warning() {
+    let oidc = "[auth.oidc]\nissuer = \"https://id.example.org\"\nclient_id = \"kuang\"\nclient_secret = \"s\"\n";
+    for auto in [false, true] {
+        let dir = tempdir();
+        let toml = config("owner = \"alice\"", &format!("{BACKEND}{oidc}auto_provision = {auto}\n"));
+        let out = run(dir.path(), &toml);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "bind=127.0.0.1:9123\npublic_url=https://k.example.org\n");
+        let warned = stderr.contains("Warning: ") && stderr.contains("`kuang user add alice --admin`");
+        assert_eq!(warned, auto, "{stderr}");
+        assert_eq!(stderr.is_empty(), !auto, "{stderr}");
+    }
+}

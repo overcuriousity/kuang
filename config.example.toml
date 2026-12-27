@@ -19,6 +19,10 @@ passkeys = true
 # issuer = "https://id.example.org/realms/main"
 # client_id = "kuang"
 # client_secret = "file:///run/secrets/oidc-client-secret"
+# Gives everyone who can sign in there an account. The owner is known by name, so with this on, Kuang does not start
+# before the account of app.owner exists; create it first with `kuang user add <name> --admin`.
+# A sign-in through OIDC is never linked to a local account: an owner who has one and comes through OIDC may get a
+# second account named <name>-2, which is a guest.
 # auto_provision = false
 # display_name = "Sign in with SSO"
 

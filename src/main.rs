@@ -158,8 +158,37 @@ fn check_config(config: Option<&Path>) -> Result<(), Error> {
     let cfg: OcConfig = load_for_check(APP, config)?;
     let settings = settings(&cfg)?;
     confinement(&cfg, &settings, config)?;
+    if provisions(&cfg) {
+        // Only a warning, because the data is not looked at here.
+        eprintln!(
+            "Warning: auth.oidc.auto_provision is on, so the server starts only once the account of app.owner exists; \
+             create it with `{}`.",
+            add_owner(&settings)
+        );
+    }
     println!("bind={}\npublic_url={}", cfg.bind, cfg.deployment()?.origin);
     Ok(())
+}
+
+fn provisions(cfg: &OcConfig) -> bool {
+    cfg.auth.oidc.as_ref().is_some_and(|oidc| oidc.auto_provision)
+}
+
+fn add_owner(settings: &Settings) -> String {
+    format!("{APP} user add {} --admin", quoted(settings.owner.trim()))
+}
+
+/// The owner is known by name only, so the name must be taken before strangers can get accounts.
+async fn owner_exists(cfg: &OcConfig, settings: &Settings, pool: &SqlitePool) -> Result<(), Error> {
+    let owner = settings.owner.trim();
+    if !provisions(cfg) || users::by_username(pool, owner).await?.is_some() {
+        return Ok(());
+    }
+    Err(Error::Config(format!(
+        "auth.oidc.auto_provision is on and there is no account named {owner}, so whoever signs in first under that \
+         name would become the owner; create it with `{}` and start the server again.",
+        add_owner(settings)
+    )))
 }
 
 /// For the commands about accounts. They run outside the service, which may be the only one to have its secrets.
@@ -266,6 +295,7 @@ async fn prepare(config: Option<&Path>) -> Result<Ready, Error> {
         .map_err(|e| Error::Config(format!("The program file of Kuang cannot be found: {e}.")))?;
     let sandbox = Sandbox::new(exe, policy, data.join("workspace"));
     let pool = db::open(&data).await?;
+    owner_exists(&cfg, &settings, &pool).await?;
     let settings = Arc::new(settings);
     let service = app::service(&cfg, settings.clone(), &data, pool.clone(), sandbox)?;
     let (router, _) = app::build(&cfg, settings, pool, service.clone()).await?;

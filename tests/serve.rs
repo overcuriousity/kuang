@@ -296,3 +296,26 @@ async fn a_second_server_on_the_same_data_does_not_start() {
     let log = serve(dir.path(), "", || {});
     assert!(log.contains("Listening on "), "{log}");
 }
+
+#[test]
+fn the_name_of_the_owner_is_not_left_to_the_first_who_signs_in() {
+    let (dir, _) = place();
+    let oidc = |auto: bool| {
+        format!(
+            "[auth.oidc]\nissuer = \"https://id.example.org\"\nclient_id = \"kuang\"\nclient_secret = \"s\"\n\
+             auto_provision = {auto}\n"
+        )
+    };
+    let log = serve(dir.path(), &oidc(true), || {});
+    assert!(!log.contains("Listening on "), "{log}");
+    assert!(log.contains("there is no account named alice"), "{log}");
+    assert!(log.contains("`kuang user add alice --admin`"), "{log}");
+    let log = serve(dir.path(), &oidc(false), || {});
+    assert!(log.contains("Listening on "), "{log}");
+
+    // Names are the same whatever their case.
+    let out = kuang(dir.path()).args(["user", "add", "Alice"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let log = serve(dir.path(), &oidc(true), || {});
+    assert!(log.contains("Listening on "), "{log}");
+}
