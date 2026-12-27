@@ -259,6 +259,16 @@ pub fn marked(source: &str, text: &str) -> String {
 /// Characters that take no room or change the order of those around them.
 pub(crate) const UNSEEN: &str = r"\p{Cf}\p{Default_Ignorable_Code_Point}";
 
+/// Every character that a reader would not see, would take for a plain blank, or that changes the order of the others.
+pub(crate) static HIDDEN: LazyLock<Regex> =
+    LazyLock::new(|| pattern(&format!(r"[{UNSEEN}\p{{Z}}\p{{Cc}}\x{{2800}}&&[^ \n\t]]")));
+
+/// With `\u{…}` in the place of every hidden character.
+pub(crate) fn escaped(text: &str) -> String {
+    let named = |found: &Captures<'_>| found[0].chars().flat_map(char::escape_unicode).collect::<String>();
+    HIDDEN.replace_all(text, named).into_owned()
+}
+
 #[expect(clippy::expect_used, reason = "the patterns are constants, and every one of them is used by a test")]
 fn pattern(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a valid pattern")
@@ -266,14 +276,12 @@ fn pattern(pattern: &str) -> Regex {
 
 /// One short line that shows every character, so that nobody approves something else than what is run.
 pub(crate) fn line(name: &str, args: &Value) -> String {
-    static HIDDEN: LazyLock<Regex> = LazyLock::new(|| pattern(&format!("[{UNSEEN}]")));
     let main = ["command", "path", "url", "query"].iter().find_map(|key| args[key].as_str());
     let text = main.map_or_else(|| name.to_owned(), |main| format!("{name}: {main}"));
     let words: Vec<&str> =
-        text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|word| !word.is_empty()).collect();
+        text.split(|c: char| c.is_ascii_whitespace() || c.is_control()).filter(|word| !word.is_empty()).collect();
     let line = words.join(" ");
-    let escaped = |found: &Captures<'_>| found[0].chars().flat_map(char::escape_unicode).collect::<String>();
-    let mut line = HIDDEN.replace_all(&line, escaped).into_owned();
+    let mut line = escaped(&line);
     if line.chars().count() > LINE_CHARS {
         line = line.chars().take(LINE_CHARS - 1).collect();
         line.push('…');

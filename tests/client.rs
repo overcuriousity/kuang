@@ -7,7 +7,7 @@ mod support;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
-use axum::http::header::CONTENT_TYPE;
+use axum::http::StatusCode;
+use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::middleware::{Next, from_fn};
+use axum::response::{IntoResponse, Redirect};
 use futures_util::StreamExt;
 use kuang::client::terminal::clean;
 use kuang::config::{Permission, Settings};
@@ -25,6 +27,7 @@ use serde_json::{Value, json};
 use support::api::token;
 use support::engine::calls;
 use support::model_server::{ModelServer, Reply};
+use support::tools::Site;
 use support::{App, app_with};
 
 struct Setup {
@@ -36,6 +39,10 @@ struct Setup {
     host: String,
     /// How many bytes of events a stream still gives before it breaks; `usize::MAX` for no limit.
     stream_bytes: Arc<AtomicUsize>,
+    /// How many more streams are opened before the others are refused.
+    streams: Arc<AtomicUsize>,
+    /// How long a request to stop a run takes, in seconds.
+    slow_stop: Arc<AtomicUsize>,
 }
 
 async fn setup() -> Setup {
@@ -54,10 +61,21 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
     })
     .await;
     let stream_bytes = Arc::new(AtomicUsize::new(usize::MAX));
-    let left = stream_bytes.clone();
+    let (streams, slow_stop) = (Arc::new(AtomicUsize::new(usize::MAX)), Arc::new(AtomicUsize::new(0)));
+    let (left, opened, slow) = (stream_bytes.clone(), streams.clone(), slow_stop.clone());
     let breaking = from_fn(move |request: Request, next: Next| {
-        let left = left.clone();
+        let (left, opened, slow) = (left.clone(), opened.clone(), slow.clone());
         async move {
+            if request.uri().path().ends_with("/cancel") {
+                tokio::time::sleep(Duration::from_secs(slow.load(Ordering::SeqCst) as u64)).await;
+            }
+            if request.uri().path().ends_with("/events") {
+                let had = opened.load(Ordering::SeqCst);
+                if had == 0 {
+                    return (StatusCode::TOO_MANY_REQUESTS, [(RETRY_AFTER, "10")], "").into_response();
+                }
+                opened.store(had - 1, Ordering::SeqCst);
+            }
             let response = next.run(request).await;
             if response.headers().get(CONTENT_TYPE).is_none_or(|kind| kind != "text/event-stream") {
                 return response;
@@ -84,6 +102,8 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
         home: tempfile::tempdir().unwrap(),
         host: format!("localhost:{}", address.port()),
         stream_bytes,
+        streams,
+        slow_stop,
     };
     let out = s.run(&["login", &format!("http://{}", s.host)], Some(&s.token)).await;
     assert_eq!(code(&out), 0, "{}", stderr(&out));
@@ -205,7 +225,9 @@ async fn a_named_thread_is_shared_with_the_web() {
     assert_eq!(threads[0]["name"], "garden");
     let messages = s.json(&format!("/api/v1/threads/{}/messages", threads[0]["id"])).await;
     assert_eq!(messages[1]["content"], "Water the beans.");
-    s.app.cookie = String::new();
+    s.app.sign_in("mario").await;
+    let page = support::body(s.app.get(&format!("/threads/{}", threads[0]["id"])).await).await;
+    assert!(page.contains("what now?") && page.contains("Water the beans."), "{page}");
 }
 
 #[tokio::test]
@@ -266,6 +288,9 @@ fn escape_sequences_in_a_reply_are_removed() {
     assert_eq!(clean("a\x1b[2Jb\x07\x7f\u{9b}31m\r\n\tc"), "a[2Jb31m\n\tc");
     assert_eq!(clean("x\u{202e}y\u{200b}z\u{2066}\u{feff}\u{2028}"), "xyz");
     assert_eq!(clean("Grüße, 你好 ✓"), "Grüße, 你好 ✓");
+    // Persian and emoji are written with these.
+    let joined = "می\u{200c}خواهم 👩\u{200d}💻 ❤\u{fe0f}";
+    assert_eq!(clean(joined), joined);
 }
 
 #[tokio::test]
@@ -470,4 +495,46 @@ async fn wrong_usage_exits_with_2_and_sends_nothing() {
         assert_eq!((code(&out), stdout(&out)), (2, ""), "{args:?}: {}", stderr(&out));
     }
     assert!(s.model.requests().is_empty());
+}
+
+/// Of a client that is not waited for.
+fn exit_code(child: &mut Child, limit: Duration) -> Option<i32> {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    None
+}
+
+fn send_signal(name: &str, child: &Child) {
+    assert!(Command::new("kill").args([name, &child.id().to_string()]).status().unwrap().success());
+}
+
+const CONFIG: &str = r#"
+[app]
+owner = "mario"
+[[app.backends]]
+name = "local"
+provider = "openai"
+model = "m"
+[app.roles]
+base = ["local"]
+"#;
+
+/// The real server in its own process, once it answers.
+async fn serve(folder: &Path, port: u16) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kuang"));
+    command.env("KUANG__DATA_DIR", folder.join("data")).arg("--config").arg(folder.join("config.toml")).arg("serve");
+    let child = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let start = Instant::now();
+    while tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+        assert!(start.elapsed() < Duration::from_secs(20), "the server does not start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    child
 }

@@ -25,6 +25,8 @@ pub struct App {
     pub router: Router,
     pub st: AppState,
     pub cookie: String,
+    /// As the server knows itself.
+    pub host: String,
     _dir: tempfile::TempDir,
     _place: sandbox::Place,
 }
@@ -56,12 +58,13 @@ pub async fn app_with(cfg: OcConfig, change: impl FnOnce(&mut Settings)) -> App 
     oc_kit::identity::users::create(&pool, "mario", "Mario", true, Some("pw-mario-12345"), now()).await.unwrap();
     let mut settings = self::settings();
     change(&mut settings);
+    let host = cfg.deployment().unwrap().origin.trim_start_matches("http://").to_owned();
     let (settings, place) = (Arc::new(settings), sandbox::place());
     let sandbox = place.sandbox.clone();
     let service = kuang::app::service(&cfg, settings.clone(), dir.path(), pool.clone(), sandbox).unwrap();
     let (router, st) = kuang::app::build(&cfg, settings, pool, service).await.unwrap();
     let router = router.layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000))));
-    App { router, st, cookie: String::new(), _dir: dir, _place: place }
+    App { router, st, cookie: String::new(), host, _dir: dir, _place: place }
 }
 
 pub async fn signed_in() -> App {
@@ -88,12 +91,12 @@ impl App {
     }
 
     pub fn req(&self, method: &str, uri: &str) -> axum::http::request::Builder {
-        let mut b = Request::builder().method(method).uri(uri).header(header::HOST, "localhost:8080");
+        let mut b = Request::builder().method(method).uri(uri).header(header::HOST, &self.host);
         if !self.cookie.is_empty() {
             b = b.header(header::COOKIE, &self.cookie);
         }
         if method != "GET" {
-            b = b.header(header::ORIGIN, "http://localhost:8080");
+            b = b.header(header::ORIGIN, format!("http://{}", self.host));
         }
         b
     }

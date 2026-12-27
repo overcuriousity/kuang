@@ -1,18 +1,16 @@
 //! One run in a thread: what was asked, what was done and what was answered.
 
-use std::sync::LazyLock;
-
 use askama::Template;
 use html_escape::encode_text;
 use oc_kit::ui::{Html, Icon, IconSize};
-use regex::{Captures, Regex};
+use regex::Captures;
 use serde_json::Value;
 use time::OffsetDateTime;
 
 use super::markdown::to_html;
 use crate::engine::TEXT_CUT_OFF;
 use crate::store::{Beginning, Message, Role, RunStatus, Step, StepKind, StepStatus, Turn};
-use crate::tools::path::{UNSEEN, line};
+use crate::tools::path::{HIDDEN, line};
 
 const ATTACHMENT: (&str, &str) = ("<outside source=\"attachment\">", "</outside>");
 
@@ -147,10 +145,6 @@ pub(super) fn input(input: &Value) -> Vec<(Html, Html)> {
 /// Escaped, with a name in the place of every character that a reader would not see or that changes the order of the
 /// others.
 pub(super) fn visible(text: &str) -> Html {
-    #[expect(clippy::expect_used, reason = "the pattern is a constant that a test uses")]
-    static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r"[{UNSEEN}\p{{Z}}\p{{Cc}}\x{{2800}}&&[^ \n\t]]")).expect("a valid pattern")
-    });
     let escaped = encode_text(text);
     let named = HIDDEN.replace_all(&escaped, |found: &Captures<'_>| {
         let codes = found[0].chars().map(|c| format!("<mark class=\"kg-unseen\">U+{:04X}</mark>", u32::from(c)));

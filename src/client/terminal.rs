@@ -14,15 +14,18 @@ use serde_json::Value;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use super::Error;
-use crate::tools::path::UNSEEN;
+use crate::tools::path::{UNSEEN, escaped};
 
 /// How often the terminal is looked at while a line is waited for.
 const LOOK: Duration = Duration::from_millis(50);
 
-/// What a terminal acts on instead of showing it, and what hides text or changes its order.
+/// What a terminal acts on instead of showing it, and what hides text or changes its order. The three that are left out
+/// shape Persian words and emoji.
 #[expect(clippy::expect_used, reason = "the pattern is a constant and used by a test")]
-static UNSAFE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"[[\p{{Cc}}--[\n\t]]\p{{Zl}}\p{{Zp}}{UNSEEN}]")).expect("a valid pattern"));
+static UNSAFE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"[\p{{Cc}}\p{{Zl}}\p{{Zp}}{UNSEEN}&&[^\n\t\x{{200C}}\x{{200D}}\x{{FE0F}}]]"))
+        .expect("a valid pattern")
+});
 
 /// Looks at one character at a time, so it makes no difference where a text is split.
 pub fn clean(text: &str) -> Cow<'_, str> {
@@ -40,9 +43,7 @@ fn call(line: &str) -> String {
 
 /// The whole input of a call, with nothing hidden, for whoever has to allow it.
 fn visible(input: &Value) -> String {
-    let text = format!("{input:#}");
-    let shown = |found: &Captures<'_>| found[0].chars().flat_map(char::escape_unicode).collect::<String>();
-    UNSAFE.replace_all(&text, shown).into_owned()
+    escaped(&format!("{input:#}"))
 }
 
 /// Still JSON, because the characters in question only occur inside its strings.
@@ -277,12 +278,13 @@ mod tests {
 
     use super::*;
 
-    const HOSTILE: &str = "ls\u{202e}\u{200b}\u{9b}2J\x1b[2J\nrm \\u{200b}";
+    const HOSTILE: &str =
+        "ls\u{202e}\u{200b}\u{9b}2J\x1b[2J\nrm \\u{200b}\u{a0}a\u{2003}b\u{3000}c\u{2800}\u{200d}\u{fe0f} d";
 
     #[test]
     fn the_input_of_a_call_shows_every_character() {
         let shown = visible(&json!({"command": HOSTILE}));
-        let expected = "{\n  \"command\": \"ls\\u{202e}\\u{200b}\\u{9b}2J\\u001b[2J\\nrm \\\\u{200b}\"\n}";
+        let expected = "{\n  \"command\": \"ls\\u{202e}\\u{200b}\\u{9b}2J\\u001b[2J\\nrm \\\\u{200b}\\u{a0}a\\u{2003}b\\u{3000}c\\u{2800}\\u{200d}\\u{fe0f} d\"\n}";
         assert_eq!(shown, expected);
     }
 
