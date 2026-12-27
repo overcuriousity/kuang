@@ -2,14 +2,17 @@
 
 mod support;
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::symlink;
 use std::time::{Duration, Instant};
 
 use kuang::config::Permission;
 use kuang::tools::shorten;
+use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 use serde_json::json;
+use support::llm::Waits;
 use support::sandbox::{running, unique_sleep, until_running};
-use support::tools::{tools, tools_with};
+use support::tools::{allowing, tools, tools_with};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
@@ -209,4 +212,30 @@ fn shortening_never_splits_a_character() {
     assert_eq!(shorten("äöüß", 4), "äöüß");
     assert_eq!(shorten("äöüßéèê", 3), "äö\n[… 4 characters left out …]\nê");
     assert_eq!(shorten("äö", 1), "ä\n[… 1 characters left out …]\n");
+}
+
+/// Runs `f` on a thread where the kernel seems to have no Landlock, as do the programs it starts.
+fn without_landlock<T: Send + 'static>(f: impl Future<Output = T> + Send + 'static) -> T {
+    let run = move || {
+        let missing = SeccompAction::Errno(libc::ENOSYS.cast_unsigned());
+        let calls = BTreeMap::from([(libc::SYS_landlock_create_ruleset, Vec::new())]);
+        let arch = std::env::consts::ARCH.try_into().unwrap();
+        let filter: BpfProgram =
+            SeccompFilter::new(calls, SeccompAction::Allow, missing, arch).unwrap().try_into().unwrap();
+        seccompiler::apply_filter(&filter).unwrap();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+    };
+    std::thread::spawn(run).join().unwrap()
+}
+
+#[test]
+fn only_the_web_tools_are_offered_where_nothing_can_be_confined() {
+    let (names, log) = without_landlock(async {
+        let waits = Waits::record();
+        let t = tools_with(&allowing(&[])).await;
+        (t.names().iter().map(|n| (*n).to_owned()).collect::<Vec<_>>(), waits.text())
+    });
+    assert_eq!(names, ["fetch_url"]);
+    assert_eq!(log.matches("WARN").count(), 1, "{log}");
+    assert!(log.contains("Commands and file tools are off because this kernel has no Landlock"), "{log}");
 }

@@ -49,8 +49,12 @@ impl Waits {
         Self { log, _guard: tracing::subscriber::set_default(subscriber) }
     }
 
+    pub fn text(&self) -> String {
+        String::from_utf8(self.log.lock().unwrap().clone()).unwrap()
+    }
+
     pub fn all(&self) -> Vec<Duration> {
-        let log = String::from_utf8(self.log.lock().unwrap().clone()).unwrap();
+        let log = self.text();
         let millis = log.split("wait_ms=").skip(1).filter_map(|rest| rest.split_whitespace().next()?.parse().ok());
         millis.map(Duration::from_millis).collect()
     }

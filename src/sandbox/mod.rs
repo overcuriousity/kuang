@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub use policy::{Policy, Unavailable, unavailable};
+pub use policy::{Policy, Unavailable, unavailable, unconfinable};
 pub(crate) use run::KEEP;
 pub use run::{Finished, Sandbox};
 

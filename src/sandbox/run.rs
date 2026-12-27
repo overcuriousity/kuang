@@ -9,7 +9,7 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use super::policy::{Policy, Unavailable, kernel_abi, unavailable};
+use super::policy::{Policy, Unavailable, kernel_abi, unavailable, unconfinable};
 use super::{LEFT_RUNNING, Op, Report, Request};
 use crate::error::Error;
 
@@ -48,6 +48,10 @@ impl Sandbox {
     pub fn shell_available(&self) -> Result<(), Unavailable> {
         let euid = rustix::process::geteuid().as_raw();
         unavailable(euid, kernel_abi() as i32, self.policy.allow_weaker).map_or(Ok(()), Err)
+    }
+
+    pub fn files_available(&self) -> Result<(), Unavailable> {
+        unconfinable(kernel_abi() as i32, self.policy.allow_weaker).map_or(Ok(()), Err)
     }
 
     /// `stdin` is the content for `Op::Write`; other operations ignore it.

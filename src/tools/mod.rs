@@ -50,12 +50,15 @@ impl Toolbox {
             .ok();
         let shell = sandbox
             .shell_available()
-            .inspect_err(|reason| tracing::warn!(%reason, "the tool execute_shell is not available"))
+            .inspect_err(|reason| tracing::warn!(%reason, "not every tool is available"))
             .is_ok();
+        // A tool that always fails would confuse small models.
+        let files = sandbox.files_available().is_ok();
         let mut defs = defs::defs();
         defs.retain(|def| {
             let usable = match def.name.as_str() {
                 "execute_shell" => shell,
+                "read_file" | "write_file" => files,
                 "search_web" => web.as_ref().is_some_and(Web::can_search),
                 "fetch_url" => web.is_some(),
                 _ => true,

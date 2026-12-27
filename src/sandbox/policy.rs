@@ -58,21 +58,21 @@ pub enum Unavailable {
 
 fn old_kernel(abi: i32) -> &'static str {
     if abi < 1 {
-        "Commands are off because this kernel has no Landlock; use Linux 6.12 or later with Landlock switched on."
+        "Commands and file tools are off because this kernel has no Landlock; use Linux 6.12 or later with Landlock switched on."
     } else {
-        "Commands are off because this kernel cannot fully confine them; use Linux 6.12 or later, or set \
+        "Commands and file tools are off because this kernel cannot fully confine them; use Linux 6.12 or later, or set \
          app.sandbox.allow_weaker to true."
     }
 }
 
 pub fn unavailable(euid: u32, abi: i32, allow_weaker: bool) -> Option<Unavailable> {
-    if euid == 0 {
-        Some(Unavailable::AsRoot)
-    } else if abi >= FULL_ABI || (allow_weaker && abi >= 1) {
-        None
-    } else {
-        Some(Unavailable::OldKernel { abi })
-    }
+    if euid == 0 { Some(Unavailable::AsRoot) } else { unconfinable(abi, allow_weaker) }
+}
+
+/// Why this kernel can run nothing in the sandbox, not even reading and writing files.
+pub fn unconfinable(abi: i32, allow_weaker: bool) -> Option<Unavailable> {
+    let enough = abi >= FULL_ABI || (allow_weaker && abi >= 1);
+    (!enough).then_some(Unavailable::OldKernel { abi })
 }
 
 /// The highest Landlock version this kernel offers, counted up to `FULL_ABI`.

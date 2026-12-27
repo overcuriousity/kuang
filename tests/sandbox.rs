@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use kuang::Error;
 use kuang::config::SandboxSettings;
-use kuang::sandbox::{Op, Unavailable, policy, unavailable};
+use kuang::sandbox::{Op, Unavailable, policy, unavailable, unconfinable};
 use support::{place, place_with, running, text, unique_sleep, until_running};
 use tokio_util::sync::CancellationToken;
 
@@ -192,4 +192,15 @@ fn as_root_the_shell_is_unavailable() {
     assert_eq!(unavailable(1000, 5, true), None);
     assert_eq!(unavailable(1000, 1, true), None);
     assert_eq!(unavailable(1000, 0, true), Some(Unavailable::OldKernel { abi: 0 }));
+}
+
+#[test]
+fn file_tools_need_the_same_kernel_as_commands_but_work_as_root() {
+    for (abi, allow_weaker) in [(6, false), (5, true), (1, true)] {
+        assert_eq!(unconfinable(abi, allow_weaker), None);
+    }
+    for (abi, allow_weaker) in [(5, false), (0, false), (0, true)] {
+        assert_eq!(unconfinable(abi, allow_weaker), Some(Unavailable::OldKernel { abi }));
+        assert!(unconfinable(abi, allow_weaker).unwrap().to_string().starts_with("Commands and file tools are off "));
+    }
 }
