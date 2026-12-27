@@ -22,15 +22,22 @@ fn user(dir: &Path, data: &Path, args: &[&str]) -> Output {
 }
 
 fn user_with(dir: &Path, config: &str, data: &Path, args: &[&str]) -> Output {
-    let file = dir.join("config.toml");
-    std::fs::write(&file, config).unwrap();
+    let mut cmd = kuang(dir, config);
+    cmd.env("KUANG__DATA_DIR", data).arg("--config").arg(dir.join("config.toml")).arg("user").args(args);
+    cmd.output().unwrap()
+}
+
+/// In `dir`, where the config is written to `config.toml`.
+fn kuang(dir: &Path, config: &str) -> Command {
+    std::fs::write(dir.join("config.toml"), config).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kuang"));
+    cmd.current_dir(dir).env_remove("STATE_DIRECTORY").env_remove("XDG_DATA_HOME").env("HOME", dir);
     for (k, _) in std::env::vars() {
         if k.starts_with("KUANG__") {
             cmd.env_remove(k);
         }
     }
-    cmd.env("KUANG__DATA_DIR", data).arg("--config").arg(&file).arg("user").args(args).output().unwrap()
+    cmd
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -131,4 +138,42 @@ fn every_success_names_the_data_directory() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success() && stdout.contains(&format!(" in {}. ", data.display())), "{stdout}");
     }
+}
+
+#[test]
+fn the_printed_command_can_be_pasted_into_a_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = with_key(Path::new("/run/credentials/kuang.service/model-key"));
+    let file = dir.path().join("config.toml").display().to_string();
+    // systemd-run replaces variables too, and `$$` is its way to write a dollar sign.
+    let name = ["--display-name", "Mario 'M' $HOME"];
+    let quoted = r"--display-name 'Mario '\''M'\'' $$HOME'";
+    for (given, printed) in [
+        (&["--config=config.toml", "user", "add", "bob"][..], format!("--config={file} user add bob {quoted}")),
+        (
+            &["user", "add", "config.toml", "--config", "config.toml"],
+            format!("user add config.toml --config {file} {quoted}"),
+        ),
+    ] {
+        let out = kuang(dir.path(), &config).env("KUANG__DATA_DIR", "data").args(given).args(name).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(&format!(" {} {printed}\n", env!("CARGO_BIN_EXE_kuang"))), "{stderr}");
+    }
+}
+
+#[test]
+fn only_root_needs_the_service_to_create_a_database_where_none_was_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join(".local/share/kuang");
+    let add = ["--config", "config.toml", "user", "add", "bob"];
+    let out = kuang(dir.path(), CONFIG).args(add).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if rustix::process::geteuid().is_root() {
+        assert!(!out.status.success() && stderr.contains("systemd-run --pty --wait"), "{stderr}");
+        assert!(!data.exists());
+        assert!(kuang(dir.path(), CONFIG).env("STATE_DIRECTORY", &data).args(add).output().unwrap().status.success());
+    } else {
+        assert!(out.status.success(), "{stderr}");
+    }
+    assert!(data.join("kuang.sqlite").exists());
 }

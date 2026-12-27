@@ -58,7 +58,7 @@ Run the new release's `install.sh` the same way as the first install (`--system`
 3. It replaces the binary. If you have not edited the unit, it replaces that too; otherwise your unit stays and the new one is written as `kuang.service.new`. Drop-ins are never touched.
 4. It restarts the service and waits for it to report ready and answer `/healthz`. If either fails, it restores the backup, starts the old version and exits non-zero with "update to X failed, rolled back to Y".
 
-The installer refuses to install an older version over a newer one ("downgrade from Y to X"), because an older binary would start on a newer database schema. It also stops with "already at X" for the same version. `KUANG_FORCE=1` overrides both.
+The installer refuses to install an older version over a newer one ("downgrade from Y to X"), because an older binary would start on a newer database schema. It also stops with "already at X" for the same version if the service is healthy. `KUANG_FORCE=1` overrides both. If the installed version is not running or does not answer, the installer says so, then backs it up and updates it all the same.
 
 The check runs as root, outside the service. It uses the unit's `Environment=` lines, so drop-in overrides count. It does not read `EnvironmentFile=`, and a secret file it cannot read (such as one under `/run/credentials/`) is skipped. A setting that comes only from there is first tested when the service starts, and a failure then triggers the rollback. A `_FILE` variable for a setting that is not a secret, such as `KUANG__BIND_FILE`, must point at a file root can read, or the check fails.
 
@@ -66,7 +66,7 @@ After a rollback, the data the new version left is kept as `/var/lib/private/kua
 
 If the rollback itself fails, the installer leaves the service stopped and disabled and names the backup directory. To go back by hand, stop the service, then copy from a backup directory: `kuang` to the installed binary (`/usr/local/bin/kuang` by default, `<prefix>/bin/kuang` with `--prefix`), `kuang.service` to `/etc/systemd/system/`, and `state` to `/var/lib/private/kuang` (`cp -a`, after moving the current one aside). Then run `systemctl daemon-reload` and `systemctl enable --now kuang`.
 
-An interrupted first install is finished by running the same command again.
+An interrupted or failed first install is finished by running the same command again. Once the service runs or has data, that is an update.
 
 ## Installer variables
 
@@ -153,6 +153,6 @@ systemd-run --pty --wait -p DynamicUser=yes -p User=kuang -p StateDirectory=kuan
   /usr/local/bin/kuang --config /etc/kuang/config.toml user add <name> --admin
 ```
 
-`User=kuang` matters: without it, systemd gives the data directory to another user while the server runs. Do not use `sudo kuang user add`: it works on root's own data directory, not on that of the service.
+`User=kuang` matters: without it, systemd gives the data directory to another user while the server runs. `sudo kuang user add` would work on root's own data directory, so it refuses and prints this command.
 
 For a user install, `kuang user add <name> --admin` is enough. Leave out `--admin` for other accounts.
