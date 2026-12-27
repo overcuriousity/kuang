@@ -657,6 +657,28 @@ async fn the_parts_of_an_answer_stand_apart_only_when_the_second_is_a_new_start(
     }
 }
 
+#[tokio::test]
+async fn the_token_goes_to_no_redirect_target_and_no_proxy() {
+    let s = setup().await;
+    let other = Site::start(axum::Router::new()).await;
+    let target = other.url("/");
+    let leading = Site::start(axum::Router::new().fallback(move || async move { Redirect::temporary(&target) })).await;
+    let out = s.run(&["login", leading.url("").as_str()], Some(&s.token)).await;
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("sends requests elsewhere"), "{}", stderr(&out));
+    assert_eq!((leading.hits(), other.hits()), (1, 0));
+
+    s.model.reply(text("Two things."));
+    let mut command = s.command();
+    for name in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+        command.env(name, other.url(""));
+    }
+    command.env_remove("no_proxy").env_remove("NO_PROXY").args(["chat", "go"]).stdin(Stdio::null());
+    let out = finish(command, String::new()).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "Two things.\n"));
+    assert_eq!(other.hits(), 0);
+}
+
 const CONFIG: &str = r#"
 [app]
 owner = "mario"
@@ -679,4 +701,48 @@ async fn serve(folder: &Path, port: u16) -> Child {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     child
+}
+
+#[tokio::test]
+async fn an_answer_survives_a_killed_server() {
+    let folder = tempfile::tempdir_in("/var/tmp").unwrap();
+    let model = ModelServer::start().await;
+    let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let backend = format!("base_url = \"{}\"\nmodel", model.url());
+    let config = format!("bind = \"127.0.0.1:{port}\"\n{}", CONFIG.replace("model", &backend));
+    std::fs::write(folder.path().join("config.toml"), config).unwrap();
+    std::fs::create_dir(folder.path().join("data")).unwrap();
+    let pool = kuang::db::open(&folder.path().join("data")).await.unwrap();
+    let user = support::add_user(&pool, "mario").await;
+    let now = time::OffsetDateTime::now_utc();
+    let token = oc_kit::identity::tokens::mint(&pool, user, "test", kuang::config::APP, now).await.unwrap().1;
+    pool.close().await;
+
+    let mut server = serve(folder.path(), port).await;
+    let client = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kuang"));
+        command.env("XDG_CONFIG_HOME", folder.path());
+        command
+    };
+    let mut login = client();
+    login.args(["login", &format!("http://localhost:{port}")]).stdin(Stdio::piped());
+    let out = finish(login, token).await;
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    model.reply(Reply::Stall(Duration::from_secs(60)));
+    let mut chat = client();
+    chat.args(["chat", "go"]).stdin(Stdio::null());
+    let chat = tokio::spawn(finish(chat, String::new()));
+    support::engine::until(|| !model.requests().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    server.kill().unwrap();
+    server.wait().unwrap();
+    model.reply(text("ok, this is the whole answer."));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut server = serve(folder.path(), port).await;
+    let out = chat.await.unwrap();
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert_eq!((code(&out), stdout(&out)), (0, "ok, this is the whole answer.\n"), "{}", stderr(&out));
+    assert_eq!(stderr(&out), "· The connection broke; trying again.\n");
 }
