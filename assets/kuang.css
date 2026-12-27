@@ -170,10 +170,12 @@
 
 @media (pointer: coarse) {
   .kg-threads a { min-height: var(--target-touch); padding: var(--space-3) var(--space-2); }
-  .kg-steps a, .kg-turns > p > a, p.kg-foot > a, .kg-said summary, #kg-sign-in {
+  .kg-steps a, .kg-turns > p > a, p.kg-foot > a, #kg-sign-in {
     display: inline-flex;
     align-items: center;
     min-width: var(--target-touch);
     min-height: var(--target-touch);
   }
+  /* Any other display takes the triangle away. */
+  .kg-said summary { display: list-item; min-height: var(--target-touch); padding: var(--space-3) 0; }
 }
