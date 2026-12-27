@@ -134,17 +134,21 @@ pub fn shorten(text: &str, max_chars: usize) -> String {
     let tail = max_chars / 3;
     let (mut start, mut end) = (at(max_chars - tail), at(count - tail));
     // A notice from an earlier cut goes whole or not at all, and what it counted is still left out.
-    let (mut counted, mut notices) = (0_usize, 0);
-    for found in NOTICE.captures_iter(text) {
-        let Some((notice, number)) = found.get(0).zip(found.get(1)) else { continue };
+    for notice in NOTICE.find_iter(text) {
         if notice.start() < end && notice.end() > start {
             (start, end) = (start.min(notice.start()), end.max(notice.end()));
-            counted = counted.saturating_add(number.as_str().parse().unwrap_or(0));
-            notices += notice.as_str().chars().count();
         }
     }
-    let left_out = (text[start..end].chars().count() - notices).saturating_add(counted);
+    let left_out = original_length(&text[start..end]);
     format!("{}\n[… {left_out} characters left out …]\n{}", &text[..start], &text[end..])
+}
+
+/// In characters, with what an earlier cut has left out in the place of its notice.
+pub(crate) fn original_length(text: &str) -> usize {
+    NOTICE.captures_iter(text).fold(text.chars().count(), |length, found| {
+        let left_out = found.get(1).and_then(|number| number.as_str().parse().ok()).unwrap_or(0_usize);
+        length.saturating_sub(found.get_match().as_str().chars().count()).saturating_add(left_out)
+    })
 }
 
 #[expect(clippy::expect_used, reason = "the pattern is a constant that the tests of `shorten` use")]

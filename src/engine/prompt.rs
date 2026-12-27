@@ -274,6 +274,11 @@ impl WorkerTexts {
     }
 }
 
+/// Whether a hidden message is what [`WorkerTexts::report`] gives.
+pub(super) fn is_report(text: &str) -> bool {
+    text.starts_with("[WORKER ") || text.starts_with("[WORKFLOW ")
+}
+
 /// The start of an objective, which may have been written with outside content in view.
 fn quoted(objective: &str) -> String {
     without_marks(&one_line(objective))

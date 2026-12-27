@@ -474,3 +474,122 @@ async fn a_worker_goes_on_after_a_restart_as_what_it_was() {
     assert_eq!((names(&requests[0]), system(&requests[0])), (names(&requests[1]), system(&requests[1])));
     assert_eq!((extensions(&f, &worker).await, hidden(&f, &worker).await.len()), (1, 1));
 }
+
+#[tokio::test]
+async fn a_worker_that_answers_nothing_waits_for_its_open_workers() {
+    let (f, lead, child) = with_child(|_| {}).await;
+    f.server.reply(Reply::Empty);
+    assert_eq!(f.drive(&lead).await.status, RunStatus::Waiting);
+    assert_eq!(f.advance(&lead).await, Advance::Waiting);
+    assert_eq!(f.server.requests().len(), 1);
+    assert!(settle(&f).await.stop.is_empty());
+
+    finish(&f, &child, "Moss.").await;
+    settle(&f).await;
+    // The report begins a new count.
+    f.server.reply(Reply::Empty);
+    f.server.reply(Reply::Empty);
+    finish(&f, &lead, "It is moss.").await;
+    assert!(report(&f).await.ends_with("done.\nIt is moss."));
+}
+
+#[tokio::test]
+async fn a_worker_that_answers_nothing_goes_on_once_its_workers_were_cancelled() {
+    let (f, lead, child) = with_child(|_| {}).await;
+    f.server.reply(Reply::Empty);
+    assert_eq!(f.drive(&lead).await.status, RunStatus::Waiting);
+    f.store.store.end_run(child.id, RunStatus::Cancelled, None).await.unwrap();
+    settle(&f).await;
+    finish(&f, &lead, "Moss, I think.").await;
+}
+
+#[tokio::test]
+async fn a_result_that_only_looks_like_a_call_is_passed_on_whole() {
+    for result in [
+        "The build has:\n<task>compile</task>\n<task>test</task>",
+        "To do: [task]write docs[/task]",
+        "It holds\n```json\n{\"name\": \"task\", \"arguments\": {\"a\": 1}}\n```",
+        "The page has <task>{\"a\": 1}</task> in it.",
+    ] {
+        let (f, worker) = worker_with("researcher", |_| {}).await;
+        finish(&f, &worker, result).await;
+        assert_eq!(f.last(&worker).await.content, result);
+        assert_eq!(f.server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_call_of_another_tool_is_refused_in_every_form_that_cannot_be_a_text() {
+    for call in [
+        "<function_call>{\"name\": \"write_file\", \"arguments\": {}}</function_call>",
+        "<invoke name=\"write_file\"><parameter name=\"path\">a.txt</parameter></invoke>",
+        "[TOOL_CALL]{tool => \"write_file\", args => {--path a.txt}}[/TOOL_CALL]",
+        "<x:tool_call>write_file path=a.txt[/write_file]",
+    ] {
+        let (f, worker) = worker_with("researcher", |_| {}).await;
+        f.server.reply(Reply::Text(call.into()));
+        finish(&f, &worker, "I cannot.").await;
+        let messages = f.messages(&worker).await;
+        assert!(messages[2].content.starts_with("The tool write_file is not available"), "{call}: {messages:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_report_can_be_answered_although_a_limit_is_used_up() {
+    for (limit, sentence) in [
+        ("rounds = 60", "Stopped after 60 rounds."),
+        ("active_ms = 40000", "Stopped after 40 seconds, 3 extensions included."),
+        ("tokens = 1000000", "Stopped after 1000000 tokens."),
+        // The time and the rounds, so that an extension comes between the report and the call.
+        ("rounds = 60, active_ms = 11000", "Stopped after 60 rounds."),
+    ] {
+        for answered in [true, false] {
+            let (f, lead, child) = with_child(|_| {}).await;
+            f.server.reply(Reply::Text("I wait.".into()));
+            assert_eq!(f.drive(&lead).await.status, RunStatus::Waiting);
+            finish(&f, &child, "Moss.").await;
+            settle(&f).await;
+            let sql = format!("UPDATE runs SET {limit} WHERE id = {}", lead.id);
+            sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&f.store.pool).await.unwrap();
+
+            f.server.reply(if answered { Reply::Text("It is moss.".into()) } else { write("a.txt") });
+            let lead = f.drive(&lead).await;
+
+            assert_eq!(f.server.requests().len(), 3, "{limit}");
+            if answered {
+                assert_eq!(lead.status, RunStatus::Done, "{limit}: {:?}", lead.error);
+            } else {
+                assert_eq!(failed(&lead), sentence);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_worker_waits_for_its_workers_also_when_the_owner_is_another_one_by_now() {
+    let (mut f, lead, _) = with_child(|_| {}).await;
+    f.restart(|s| s.owner = "bob".into());
+    f.server.reply(Reply::Text("I wait.".into()));
+    assert_eq!(f.drive(&lead).await.status, RunStatus::Waiting);
+}
+
+#[tokio::test]
+async fn an_approved_call_is_refused_once_the_profile_has_lost_the_tool() {
+    let (mut f, worker) = worker_with("file_worker", |s| {
+        s.tools.insert("write_file".into(), Permission::Ask);
+    })
+    .await;
+    f.server.reply(write("a.txt"));
+    assert_eq!(f.drive(&worker).await.status, RunStatus::Waiting);
+    let step = f.waiting_step(worker.id).await;
+    assert!(f.engine.decide(step, true).await.unwrap());
+    f.restart(|s| {
+        s.profiles.insert("file_worker".into(), Profile { tools: vec!["read_file".into()] });
+    });
+
+    finish(&f, &worker, "I could not.").await;
+
+    assert!(!f.place.workspace.join("a.txt").exists());
+    assert_eq!(f.messages(&worker).await[2].content, "The tool write_file is not available; use one of read_file.");
+    assert_eq!(f.steps(&worker).await, ["model done", "tool failed", "model done"]);
+}

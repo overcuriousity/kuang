@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{ContextSettings, Limits, Workers};
 use crate::engine::context::fit;
-use crate::engine::prompt::{Prompts, WorkerTexts};
+use crate::engine::prompt::{Prompts, WorkerTexts, is_report};
 use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::llm::{Completion, Finish, LlmError, Pool, PoolError, Progress, Request, estimate_input};
@@ -162,10 +162,14 @@ impl Engine {
         let conversation = store.context(&run).await?;
         let own = || conversation.messages.iter().filter(|message| message.run_id == run.id);
         // Before the limits, because nothing is missing from an answer that uses up the last of one.
-        if own().next_back().is_some_and(|m| m.role == Role::Assistant && m.tool_calls.is_empty()) {
-            if scope.waits_for_workers() && store.open_children(run.id).await? {
-                return self.wait_for_workers(&run).await;
-            }
+        let answered = own().next_back().is_some_and(|m| m.role == Role::Assistant && m.tool_calls.is_empty());
+        // One that has nothing to say while its workers are open is not asked again before their report, or it would
+        // soon fail and they would be stopped with it.
+        let silent = own().next_back().is_some_and(|m| m.hidden && m.content == CONTINUE);
+        if (answered || silent) && scope.waits_for_workers() && store.open_children(run.id).await? {
+            return self.wait_for_workers(&run).await;
+        }
+        if answered {
             return self.end(&run, RunStatus::Done, None).await;
         }
         // Without its tools a worker could only make its result up.
@@ -173,7 +177,10 @@ impl Engine {
             let sentence = format!("There is no profile {profile} any more; add it under app.profiles.");
             return self.end(&run, RunStatus::Failed, Some(&sentence)).await;
         }
-        if let Some(sentence) = self.limit_reached(&run, &scope) {
+        // What its workers have found would be lost if it could not even answer their report.
+        let reported =
+            own().rev().take_while(|m| m.hidden && !asks_to_go_on(&m.content)).any(|m| is_report(&m.content));
+        if let Some(sentence) = self.limit_reached(&run, &scope).filter(|_| !reported) {
             return self.end(&run, RunStatus::Failed, Some(&sentence)).await;
         }
         let open = store.open_steps(run.id).await?;
@@ -249,15 +256,16 @@ impl Engine {
         self.parts.workers.extensions.max(worker.extensions)
     }
 
-    /// Gives a worker whose time is up more of it, as long as `limit_reached` finds that there is some left. A step that
-    /// took very long can use up several extensions, which are then given at once.
+    /// Gives a worker whose time is up more of it, if there is some left. A step that took very long can use up several
+    /// extensions, which are then given at once.
     async fn extend(&self, run: &Run, scope: &Scope) -> Result<bool, Error> {
         let Some(worker) = &scope.worker else { return Ok(false) };
         let needed = extensions_needed(run, worker);
-        if needed <= worker.extensions {
+        let most = self.most_extensions(worker);
+        if needed <= worker.extensions || needed > most {
             return Ok(false);
         }
-        let left = self.most_extensions(worker).saturating_sub(needed);
+        let left = most - needed;
         self.parts.store.extend(run.id, needed, WorkerTexts.extended(left)).await
     }
 
@@ -442,14 +450,13 @@ impl Engine {
     /// The calls the model wrote into its text, without those it only quotes from outside content, and whether
     /// there are such quotes.
     fn written_calls(&self, text: &str, frame: &Frame<'_>, conversation: &Conversation) -> (Vec<Rescued>, bool) {
-        let known: Vec<&str> = match frame.scope.kind {
+        let known: Vec<&str> = frame.tools.iter().map(|tool| tool.name.as_str()).collect();
+        let others: Vec<&str> = match frame.scope.kind {
             // Its text is its result, so a call that it may not make has to be refused and not passed on.
-            RunKind::Worker => TOOL_NAMES.to_vec(),
-            RunKind::Chat | RunKind::Notice | RunKind::Nightly => {
-                frame.tools.iter().map(|tool| tool.name.as_str()).collect()
-            }
+            RunKind::Worker => TOOL_NAMES.into_iter().filter(|name| !known.contains(name)).collect(),
+            RunKind::Chat | RunKind::Notice | RunKind::Nightly => Vec::new(),
         };
-        let mut found = rescue_with_source(text, &known);
+        let mut found = rescue_with_source(text, &known, &others);
         let all = found.len();
         if !found.is_empty() {
             let Conversation { summary, messages, .. } = conversation;

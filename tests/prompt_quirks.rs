@@ -7,6 +7,10 @@ use kuang::tools::path::marked;
 use kuang::tools::shorten;
 use time::OffsetDateTime;
 
+/// As the engine writes it.
+const CUT_OFF: &str = "Your previous response was cut off (output token limit reached). Continue where it stopped. \
+If it was a tool call, make the whole call again and split very large content into smaller parts using multiple \
+sequential tool calls.";
 const LEFT_OUT: &str = "[tool output left out to save space]";
 
 fn message(role: Role, content: impl Into<String>) -> Message {
@@ -232,7 +236,7 @@ fn an_unusable_prompt_file_is_an_error_that_names_it() {
 }
 
 fn notice() -> Message {
-    Message { hidden: true, ..message(Role::User, "Your previous response was cut off.") }
+    Message { hidden: true, ..message(Role::User, CUT_OFF) }
 }
 
 #[test]
@@ -339,4 +343,27 @@ fn the_notice_counts_whole_parts_that_are_left_out() {
     let kept = before.chars().count() + after.chars().count();
     assert_eq!(kept + count.parse::<usize>().unwrap(), whole.chars().count(), "{content}");
     assert!(whole.starts_with(before) && whole.ends_with(after) && estimate(&content) > 300, "{content}");
+}
+
+#[test]
+fn an_answer_with_a_report_after_it_counts_as_the_answer_to_a_result() {
+    let mut result = message(Role::Tool, "x".repeat(30_000));
+    result.call_id = Some("a".into());
+    let report = Message { hidden: true, ..message(Role::User, "[WORKER 2 DONE]\n\nWorker 2 (Look): done.\nMoss.") };
+    let answer = message(Role::Assistant, "It says x.");
+    let fitted = fit(vec![message(Role::User, "read it"), call("{}"), result, answer, report], 2000);
+    assert_eq!(fitted[2].content, LEFT_OUT);
+}
+
+#[test]
+fn a_part_left_out_whole_counts_what_was_left_out_of_it_before() {
+    let result =
+        |length: usize| format!("\n\nWorker: done.\n{}", marked("worker 1", &shorten(&"x".repeat(length), 90)));
+    let whole = format!("Report{}", result(5000).repeat(60));
+    let content = fit(vec![message(Role::User, whole)], 400).remove(0).content;
+    assert_marked(&content);
+    // Of each, 5000 less the 90 that were kept are said to be left out, and marks and headings count as well.
+    let least = accounted_for(&content);
+    let around = result(0).chars().count() * 60;
+    assert!(least >= 5000 * 60 && least <= 5000 * 60 + around, "{least}: {content}");
 }

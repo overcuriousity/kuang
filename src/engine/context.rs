@@ -5,11 +5,12 @@ use std::ops::Range;
 
 use serde_json::{Value, json};
 
+use crate::engine::asks_to_go_on;
 use crate::engine::prompt::summary_text;
 pub use crate::llm::estimate;
 use crate::llm::estimate_message;
 use crate::store::{Message, Role, Summary};
-use crate::tools::shorten;
+use crate::tools::{original_length, shorten};
 
 const LEFT_OUT: &str = "[tool output left out to save space]";
 
@@ -91,8 +92,8 @@ pub fn fit(mut messages: Vec<Message>, budget: u32) -> Vec<Message> {
     let mut total: u64 = messages.iter().map(size).sum();
 
     // A result the model has not answered yet is kept in part, or it would only ask for it again.
-    // An answer with a hidden message after it was cut off, so it does not count.
-    let cut_off = |index: usize| messages.get(index + 1).is_some_and(|m| m.role == Role::User && m.hidden);
+    // An answer that was cut off does not count.
+    let cut_off = |index: usize| messages.get(index + 1).is_some_and(|m| m.hidden && asks_to_go_on(&m.content));
     let mut answers = messages.iter().enumerate().rev().filter(|(_, m)| m.role == Role::Assistant);
     let answered = answers.find(|(index, _)| !cut_off(*index)).map_or(0, |(index, _)| index);
     for message in messages.iter_mut().take(answered).filter(|m| m.role == Role::Tool) {
@@ -172,7 +173,7 @@ impl Piece<'_> {
     }
 
     fn length(&self) -> usize {
-        [self.open, self.inner, self.close].iter().map(|text| text.chars().count()).sum()
+        [self.open, self.inner, self.close].iter().fold(0, |sum, text| original_length(text).saturating_add(sum))
     }
 }
 
@@ -184,7 +185,7 @@ fn shortened_content(content: &str, cap: u32) -> Option<String> {
     }
     let mut pieces = pieces(content);
     let gap = gap(&pieces, cap);
-    let left_out: usize = pieces[gap.clone()].iter().map(Piece::length).sum();
+    let left_out: usize = pieces[gap.clone()].iter().map(Piece::length).fold(0, usize::saturating_add);
     // As `shorten` writes it, so that a later cut counts it in.
     let notice = format!("\n[… {left_out} characters left out …]\n");
     if !gap.is_empty() {

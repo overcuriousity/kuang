@@ -217,9 +217,9 @@ fn every_rescued_call_has_its_own_id() {
 
 #[test]
 fn a_tag_named_after_a_tool_is_a_call_whatever_its_case() {
-    let calls = rescue("<TASK>action: list</TASK> and [read_file]{\"path\": \"ä\"}[/read_file]", KNOWN);
-    assert_eq!(names(&calls), ["task", "read_file"]);
-    assert_eq!(args_of(&calls[0]), json!({"action": "list"}));
+    let calls = rescue("<WRITE_FILE>path: a</WRITE_FILE> and [read_file]{\"path\": \"ä\"}[/read_file]", KNOWN);
+    assert_eq!(names(&calls), ["write_file", "read_file"]);
+    assert_eq!(args_of(&calls[0]), json!({"path": "a"}));
     assert_eq!(args_of(&calls[1]), json!({"path": "ä"}));
 }
 
@@ -268,16 +268,17 @@ fn every_rescued_call_carries_the_text_it_was_read_from() {
         r#"<tool_call>{"name": "read_file", "arguments": {"path": "/a"}}</tool_call>"#,
         "```json\n{\"name\": \"write_file\", \"arguments\": {}}\n```",
         "<minimax:tool_call>task x=1[/task]",
-        "<task>action: list</task>",
+        "<task>{\"action\": \"list\"}</task>",
+        "<read_file>path: /a</read_file>",
         r#"[TOOL_CALL]{tool => "worker_delegation"}[/TOOL_CALL]"#,
         invoke,
     ];
     for block in blocks {
-        let found = rescue_with_source(&format!("Grüße. {block} Bye."), KNOWN);
+        let found = rescue_with_source(&format!("Grüße. {block} Bye."), KNOWN, &[]);
         assert_eq!(found.len(), 1, "{block}");
         assert_eq!(&*found[0].source, block);
     }
-    let found = rescue_with_source(&format!("<tool_call>\n{invoke}\n</tool_call>"), KNOWN);
+    let found = rescue_with_source(&format!("<tool_call>\n{invoke}\n</tool_call>"), KNOWN, &[]);
     assert_eq!(found.len(), 1);
     assert_eq!(&*found[0].source, invoke);
     assert_eq!(found[0].call.name, "read_file");
@@ -306,7 +307,7 @@ fn a_large_number_in_a_dashed_argument_keeps_every_digit() {
 
 /// The one call in `reply`, which must be recognised as taken from `block`.
 fn quoted_call(reply: &str, block: &str) -> (String, Value) {
-    let found = rescue_with_source(reply, KNOWN);
+    let found = rescue_with_source(reply, KNOWN, &[]);
     assert_eq!(found.len(), 1, "{reply}");
     assert!(quoted_from(&found[0].source, block), "{reply} gave the source {}", found[0].source);
     (found[0].call.name.clone(), args_of(&found[0].call))
@@ -335,8 +336,16 @@ fn a_tag_mentioned_before_a_quoted_block_is_not_part_of_the_call() {
             "[TOOL_CALL]{tool => \"task\", args => {--a 1}}[/TOOL_CALL]",
             ("task", json!({"a": 1})),
         ),
-        ("The page has a <task> element:\n", "<task>action: delete</task>", ("task", json!({"action": "delete"}))),
-        ("Unlike <read_file>, this one acts:\n", "<task>action: delete</task>", ("task", json!({"action": "delete"}))),
+        (
+            "The page has a <task> element:\n",
+            "<task>{\"action\": \"delete\"}</task>",
+            ("task", json!({"action": "delete"})),
+        ),
+        (
+            "Unlike <read_file>, this one acts:\n",
+            "<task>{\"action\": \"delete\"}</task>",
+            ("task", json!({"action": "delete"})),
+        ),
         ("A <x:tool_call> task block follows:\n", "<x:tool_call>task n=1[/task]", ("task", json!({"n": "1"}))),
     ];
     for (prose, block, (name, args)) in cases {
@@ -354,7 +363,7 @@ fn a_tag_mentioned_inside_an_argument_does_not_replace_the_call() {
         r#"<x:tool_call>write_file {"content": "<x:tool_call>write_file "}[/write_file]"#,
     ];
     for reply in replies {
-        let found = rescue_with_source(reply, KNOWN);
+        let found = rescue_with_source(reply, KNOWN, &[]);
         assert_eq!(found.len(), 1, "{reply}");
         assert_eq!(found[0].call.name, "write_file", "{reply}");
         assert_eq!(&*found[0].source, reply);
@@ -366,6 +375,7 @@ fn calls_from_one_block_share_its_text() {
     let found = rescue_with_source(
         r#"<tool_call>[{"name": "task", "arguments": {"a": 1}}, {"name": "task", "arguments": {"a": 2}}]</tool_call>"#,
         KNOWN,
+        &[],
     );
     assert_eq!(found.len(), 2);
     assert!(std::sync::Arc::ptr_eq(&found[0].source, &found[1].source));
@@ -380,7 +390,7 @@ fn an_example_call_inside_an_argument_does_not_replace_the_call() {
          <parameter name=\"content\">{example}</parameter></invoke>"
     );
     let next = "<invoke name=\"task\"><parameter name=\"b\">2</parameter></invoke>";
-    let found = rescue_with_source(&format!("Here:\n{reply}\n{next}"), KNOWN);
+    let found = rescue_with_source(&format!("Here:\n{reply}\n{next}"), KNOWN, &[]);
     assert_eq!(found.len(), 2, "{found:?}");
     assert_eq!(found[0].call.name, "write_file");
     assert_eq!(args_of(&found[0].call), json!({"path": "a.md", "content": example}));
@@ -401,8 +411,42 @@ fn a_call_cut_off_inside_a_quoted_example_keeps_only_whole_arguments() {
 fn a_brace_inside_a_string_does_not_end_the_object_around_it() {
     for (open, close) in [("<write_file>", "</write_file>"), ("<x:tool_call>write_file ", "[/write_file]")] {
         let args = format!(r#"{{"path":"a","content":"}} see {open}"}}"#);
-        let found = rescue_with_source(&format!("{open}{args}{close}"), KNOWN);
+        let found = rescue_with_source(&format!("{open}{args}{close}"), KNOWN, &[]);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(args_of(&found[0].call), serde_json::from_str::<Value>(&args).unwrap());
     }
+}
+
+#[test]
+fn a_tag_that_can_be_a_plain_word_is_a_call_only_with_an_object_in_it() {
+    for text in [
+        "<task>compile</task>\n<task>test</task>",
+        "[task]write docs[/task]",
+        "<task>name: build</task>",
+        "<task>id=3</task>",
+        "<task>[1, 2]</task>",
+        "<task>{not json}</task>",
+        "<worker_delegation>dig</worker_delegation>",
+    ] {
+        assert!(rescue(text, KNOWN).is_empty(), "{text}");
+    }
+    let calls = rescue(
+        "<task>compile</task> <task> {\"a\": 1} </task> <read_file>/x</read_file> [worker_delegation]{\"b\": 2}[/worker_delegation]",
+        KNOWN,
+    );
+    assert_eq!(names(&calls), ["task", "read_file", "worker_delegation"], "in the order they were written");
+    assert_eq!((args_of(&calls[0]), args_of(&calls[2])), (json!({"a": 1}), json!({"b": 2})));
+}
+
+#[test]
+fn a_tag_inside_the_text_of_a_call_is_part_of_it() {
+    for content in ["<task>compile</task>", r#"<task>{"a": 1}</task>"#] {
+        let args = json!({"path": "a", "content": content});
+        let calls = rescue(&format!("<write_file>{args}</write_file>"), KNOWN);
+        assert_eq!(names(&calls), ["write_file"]);
+        assert_eq!(args_of(&calls[0]), args);
+    }
+    let args = json!({"prompt": "Use <read_file>{}</read_file>"});
+    let calls = rescue(&format!("<task>{args}</task>"), KNOWN);
+    assert_eq!((names(&calls), args_of(&calls[0])), (vec!["task"], args));
 }

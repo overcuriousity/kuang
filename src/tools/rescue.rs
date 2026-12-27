@@ -9,6 +9,10 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::store::ToolCall;
+use crate::tools::defs::WORKER_DELEGATION;
+
+/// In a text, a tag of this name is more likely to be about something else unless an object of arguments is in it.
+const PLAIN_WORDS: [&str; 2] = ["task", WORKER_DELEGATION];
 
 #[expect(clippy::expect_used, reason = "the patterns are constants, and every test of this module compiles them")]
 fn pattern(source: &str) -> Regex {
@@ -74,11 +78,13 @@ pub fn quoted_from(source: &str, outside: &str) -> bool {
 
 /// The calls written in `content` to tools named in `known`, each only once.
 pub fn rescue(content: &str, known: &[&str]) -> Vec<ToolCall> {
-    scan(content, known, None).calls
+    scan(content, known, &[], None).calls
 }
 
-pub fn rescue_with_source(content: &str, known: &[&str]) -> Vec<Rescued> {
-    let found = scan(content, known, Some(Vec::new()));
+/// Calls to a tool in `others` are taken only from forms that no text would have, which leaves out a tag or a list of
+/// data that merely has its name.
+pub fn rescue_with_source(content: &str, known: &[&str], others: &[&str]) -> Vec<Rescued> {
+    let found = scan(content, known, others, Some(Vec::new()));
     let sources = found.sources.unwrap_or_default();
     found.calls.into_iter().zip(sources).map(|(call, source)| Rescued { call, source }).collect()
 }
@@ -95,9 +101,9 @@ pub fn without_calls(content: &str, calls: &[Rescued], others_stay: bool) -> Str
     wrapper.replace_all(&text, "").trim().to_owned()
 }
 
-fn scan<'a>(content: &str, known: &'a [&'a str], sources: Option<Vec<Arc<str>>>) -> Found<'a> {
-    let mut found = Found { known, seen: HashSet::new(), calls: Vec::new(), sources, block: None };
-    if known.is_empty() || !["<", "```", "[/"].iter().any(|marker| content.contains(marker)) {
+fn scan<'a>(content: &str, known: &'a [&'a str], others: &'a [&'a str], sources: Option<Vec<Arc<str>>>) -> Found<'a> {
+    let mut found = Found { known, others, seen: HashSet::new(), calls: Vec::new(), sources, block: None };
+    if (known.is_empty() && others.is_empty()) || !["<", "```", "[/"].iter().any(|marker| content.contains(marker)) {
         return found;
     }
     for m in WRAPPER.captures_iter(content) {
@@ -107,7 +113,10 @@ fn scan<'a>(content: &str, known: &'a [&'a str], sources: Option<Vec<Arc<str>>>)
         }
     }
     for m in FENCE.captures_iter(content) {
+        // Data can look like this too.
+        let others = std::mem::take(&mut found.others);
         found.json_body(group(&m, 1), group(&m, 0));
+        found.others = others;
     }
     found.minimax_blocks(content);
     found.tool_name_tags(content);
@@ -126,6 +135,7 @@ fn group<'a>(captures: &Captures<'a>, index: usize) -> &'a str {
 
 struct Found<'a> {
     known: &'a [&'a str],
+    others: &'a [&'a str],
     seen: HashSet<(String, String)>,
     calls: Vec<ToolCall>,
     /// One for each call, when they are wanted.
@@ -136,7 +146,7 @@ struct Found<'a> {
 
 impl Found<'_> {
     fn knows(&self, name: &str) -> bool {
-        self.known.contains(&name)
+        self.known.contains(&name) || self.others.contains(&name)
     }
 
     fn add(&mut self, name: &str, arguments: String, source: &str) {
@@ -275,21 +285,19 @@ impl Found<'_> {
 
     /// `<name>…</name>` or `[name]…[/name]` for the known tools.
     fn tool_name_tags(&mut self, content: &str) {
-        let Some(tags) = tag_pattern(self.known) else { return };
-        for m in tags.captures_iter(content) {
-            let whole = group(&m, 0);
-            let body_end = m.get(3).map_or(0, |b| b.end() - m.get_match().start());
-            let mut written = m.get(1).or_else(|| m.get(2)).map_or("", |n| n.as_str());
-            let mut body = group(&m, 3);
-            let mut source = whole;
-            if !is_one_object(body)
-                && let Some((start, end, name)) = last_tag(whole, body_end)
-            {
-                (written, body, source) = (name, &whole[end..body_end], &whole[start..]);
+        let (plain, own): (Vec<&str>, Vec<&str>) = self.known.iter().partition(|name| PLAIN_WORDS.contains(name));
+        // Looked for apart, so that such a word does not end or begin the tag of another tool.
+        let mut found = named_tags(content, &own);
+        let is_object = |tag: &NamedTag<'_>| serde_json::from_str::<Map<String, Value>>(tag.body).is_ok();
+        found.extend(named_tags(content, &plain).into_iter().filter(is_object));
+        found.sort_by_key(|tag| (tag.start, std::cmp::Reverse(tag.source.len())));
+        let mut done = 0;
+        for NamedTag { start, name, body, source } in found {
+            // It stands in an argument of the call before.
+            if start < done {
+                continue;
             }
-            let written = written.to_lowercase();
-            let Some(&name) = self.known.iter().find(|n| n.to_lowercase() == written) else { continue };
-            let body = body.trim();
+            done = start + source.len();
             if let Ok(value) = serde_json::from_str::<Value>(body) {
                 self.add(name, as_object(value), source);
                 continue;
@@ -453,6 +461,38 @@ fn nested_parameters(text: &str, marks: &[Mark<'_>]) -> (Map<String, Value>, usi
         }
     }
     (args, marks.len(), text.len())
+}
+
+/// A tag with the name of a tool.
+struct NamedTag<'a> {
+    start: usize,
+    name: &'a str,
+    body: &'a str,
+    source: &'a str,
+}
+
+fn named_tags<'a>(content: &'a str, names: &[&'a str]) -> Vec<NamedTag<'a>> {
+    let Some(tags) = tag_pattern(names).filter(|_| !names.is_empty()) else { return Vec::new() };
+    let mut found = Vec::new();
+    for m in tags.captures_iter(content) {
+        let whole = group(&m, 0);
+        let body_end = m.get(3).map_or(0, |b| b.end() - m.get_match().start());
+        let mut start = m.get_match().start();
+        let mut written = m.get(1).or_else(|| m.get(2)).map_or("", |n| n.as_str());
+        let mut body = group(&m, 3);
+        let mut source = whole;
+        if !is_one_object(body)
+            && let Some((opener, end, name)) = last_tag(whole, body_end)
+        {
+            (written, body, source) = (name, &whole[end..body_end], &whole[opener..]);
+            start += opener;
+        }
+        let written = written.to_lowercase();
+        if let Some(&name) = names.iter().find(|n| n.to_lowercase() == written) {
+            found.push(NamedTag { start, name, body: body.trim(), source });
+        }
+    }
+    found
 }
 
 /// The last opening tag before `body_end` with the name of the tag that closes the match: its span and name.

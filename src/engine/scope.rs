@@ -33,7 +33,8 @@ impl Scope {
 
     /// Any other run ends without waiting, and the report of its workers starts a new one.
     pub(super) fn waits_for_workers(&self) -> bool {
-        self.kind == RunKind::Worker && self.can_start_workers()
+        // Whoever the owner is by now, those it has started are still there.
+        self.kind == RunKind::Worker && self.depth < DEEPEST
     }
 }
 
