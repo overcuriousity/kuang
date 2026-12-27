@@ -41,8 +41,8 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// The events are `thread`, the whole body, first and whenever some were lost; `turn`, one run as it is now; `delta`,
-/// the number of a run and more text of its draft; `workers`, those that are open; and `say`, for screen readers. All but
-/// the last are HTML.
+/// the number of a run and more text of its draft; `workers`, those that are open; and `say`, for screen readers. All
+/// but the last are HTML.
 async fn live(State(st): State<AppState>, ctx: Ctx, Id(id): Id, parts: Parts) -> Result<Response, OcError> {
     let (events, drafts) = st.service.follow(&ctx.user, id).await?;
     let Some(place) = st.streams.claim(ctx.user.id) else {

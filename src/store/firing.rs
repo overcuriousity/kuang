@@ -91,7 +91,8 @@ impl Store {
         Ok(())
     }
 
-    /// Fires every task whose time has come, each once, however many of its times have passed. Fails only when there is nothing to do for the caller.
+    /// Fires every task whose time has come, each once, however many of its times have passed. Fails only when there is
+    /// nothing to do for the caller.
     pub async fn fire_due(&self, now: OffsetDateTime, settings: &Settings) -> Result<Changes, Error> {
         let now = now.to_offset(UtcOffset::UTC);
         let due = sqlx::query_scalar!(
@@ -382,7 +383,8 @@ impl Subject {
     }
 }
 
-/// Saves what came of the last firing, whose worker ended with this status, and completes the task if there is none to come.
+/// Saves what came of the last firing, whose worker ended with this status, and completes the task if there is none to
+/// come.
 pub(super) async fn take_result(
     db: &mut SqliteConnection,
     task: i64,

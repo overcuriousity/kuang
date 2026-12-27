@@ -91,6 +91,7 @@ struct TaskView {
     last: Option<String>,
     result: Option<Html>,
     reason: Option<String>,
+    deleted: Option<String>,
     worker: Option<i64>,
     thread: i64,
     thread_name: String,
@@ -134,8 +135,8 @@ impl Draft {
         Self { execution_mode: "reminder".into(), unit: "minutes".into(), ..Self::default() }
     }
 
-    /// What the tool `task` would be called with. Fields that do not belong to the chosen schedule or mode are hidden in
-    /// the form, so what is left in them is not meant.
+    /// What the tool `task` would be called with. Fields that do not belong to the chosen schedule or mode are hidden
+    /// in the form, so what is left in them is not meant.
     fn arguments(&self) -> Map<String, Value> {
         let mut args = Map::new();
         let mut put = |name: &str, value: &str| drop(args.insert(name.to_owned(), value.into()));
@@ -214,6 +215,7 @@ async fn page(
     let (user, timezone) = (&ctx.user, &st.settings.timezone);
     let of = async |status| st.service.tasks(user, None, TaskFilter::Only(status)).await.map_err(owners_only);
     let (active, paused) = (of(TaskStatus::Active).await?, of(TaskStatus::Paused).await?);
+    let deleted_ones = st.service.deleted_tasks(user).await?;
     let (completed, all) = st.service.completed_tasks(user, 0, LAST_COMPLETED).await?;
     let workers = st.service.open_workers_of_tasks(user).await?;
     let threads = st.service.threads(user).await?;
@@ -231,6 +233,7 @@ async fn page(
         group("active", "Active", active.len(), active),
         group("paused", "Paused", paused.len(), paused),
         group("completed", "Completed", all as usize, completed),
+        group("deleted", "Deleted in the last 30 days", deleted_ones.len(), deleted_ones),
     ];
     let body = TasksPage {
         groups: groups.into_iter().filter(|group| !group.tasks.is_empty()).collect(),
@@ -300,6 +303,7 @@ impl TaskView {
                 NOT_RUN => "It was due, but could not run.".to_owned(),
                 _ => reason,
             }),
+            deleted: task.deleted_at.map(local),
             worker: None,
             thread: task.thread_id,
             thread_name: of_thread.map(|thread| thread.name.clone()).unwrap_or_default(),

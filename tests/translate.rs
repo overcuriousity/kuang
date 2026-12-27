@@ -359,6 +359,20 @@ async fn the_translator_is_given_what_it_needs_and_nothing_of_the_conversation()
     assert_eq!(tasks(&f).await[0].status, TaskStatus::Completed);
 }
 
+/// The prompt says that a time is worked out, so its list of arguments must not offer others.
+#[tokio::test]
+async fn the_translator_is_told_of_one_form_of_a_time_only() {
+    let f = plain().await;
+    asked(&f, TASK, "Water the moss", &add("Water the moss")).await;
+    asked(&f, WORKER, "Find moss", &json!({"objective": "Find moss"})).await;
+    for (request, argument) in [(1, "- at (text): "), (4, "- not_before (text): ")] {
+        let text = prompt(&f, request);
+        let line = text.lines().find(|line| line.starts_with(argument)).unwrap();
+        assert!(line.contains("`2026-12-28T09:00`") && line.contains("`in 10 minutes`"), "{line}");
+        assert!(!line.contains("tomorrow") && !line.contains("16:20"), "{line}");
+    }
+}
+
 #[tokio::test]
 async fn a_new_time_for_an_autonomous_task_leaves_its_work_as_it_is() {
     let f = plain().await;

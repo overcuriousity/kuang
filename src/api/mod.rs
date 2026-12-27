@@ -418,7 +418,7 @@ async fn add_task(
     Ok((StatusCode::CREATED, Json(TaskView::new(task, st.service.timezone()))))
 }
 
-/// Change a task that is active or paused. What you leave out stays, and null is refused.
+/// Change a task that is active or paused. What you leave out stays; null and an empty text are refused.
 #[utoipa::path(patch, path = "/tasks/{id}", params(("id" = i64, Path)), request_body = TaskArguments,
     responses((status = 200, body = TaskView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 409, description = "The task has been completed, or it was changed at the same moment.",

@@ -667,8 +667,8 @@ fn closing_at<'n>(content: &str, tags: &[NameTag<'n>], tag: NameTag<'n>, end: us
     (closing.start == after && closing.closes && (closing.name == tag.name || mixed_up)).then_some(closing)
 }
 
-/// The length of the object or list that the text begins with. It need not be quite JSON, but brackets in its strings do
-/// not count.
+/// The length of the object or list that the text begins with. It need not be quite JSON, but brackets in its strings
+/// do not count.
 fn value_length(text: &str) -> Option<usize> {
     let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
     for (at, byte) in text.bytes().enumerate() {

@@ -31,6 +31,7 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.12.2/ma
 
 | Rule | Deviation | Why | Status |
 |---|---|---|---|
+| INT-01 | Tasks deleted more than 30 days ago are no longer listed, but stay in the database. | Purging them comes with the nightly work of stage 6. | planned |
 | LAY-01 | The chat has a thread list and one column. Stage 1 has no rail, search, facets or inspector. | Nothing here would fill them yet. | planned |
 | OPS-22 | The unit does not set `MemoryDenyWriteExecute`. | Programs the agent runs, such as Node, need writable and executable memory. | accepted |
 | SEC-16 | `deny.toml` allows BSL-1.0 for the crate `xxhash-rust` only. | `matrix-sdk` depends on it, and only the optional feature `matrix` compiles it. The owner allowed it; the licence is permissive. | planned |

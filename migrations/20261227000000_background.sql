@@ -86,6 +86,7 @@ CREATE TABLE tasks (
   asked_run INTEGER REFERENCES runs(id), asked_message INTEGER, asked_call TEXT,
   created_at TEXT NOT NULL, ended_at TEXT,
   deleted_from TEXT,             -- the status that it had before it was deleted
+  deleted_at TEXT,
   UNIQUE (asked_run, asked_message, asked_call));
 CREATE INDEX tasks_due ON tasks(next_at) WHERE status = 'active' AND next_at IS NOT NULL;
 CREATE INDEX tasks_active ON tasks(thread_id) WHERE status = 'active';

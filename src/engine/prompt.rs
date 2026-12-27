@@ -129,8 +129,8 @@ impl Prompts {
         self.compaction.replace(HISTORY, history)
     }
 
-    /// For the model that turns a description into calls of this tool. `numbers` is a sentence with those of the tasks or
-    /// workers that the call may name. Nothing for a tool that is not described.
+    /// For the model that turns a description into calls of this tool. `numbers` is a sentence with those of the tasks
+    /// or workers that the call may name. Nothing for a tool that is not described.
     pub fn translation(
         &self,
         tool: &ToolDef,
@@ -259,8 +259,8 @@ fn unusable(path: &Path, what: &str) -> Error {
     Error::Config(format!("The prompt file {} {what}.", path.display()))
 }
 
-/// A line `<!-- section: name requires: a,b -->` starts a section; text before the first one is always used. `a|b` stands
-/// for one of the two.
+/// A line `<!-- section: name requires: a,b -->` starts a section; text before the first one is always used. `a|b`
+/// stands for one of the two.
 fn sections(text: &str) -> Vec<Section> {
     let mut sections = vec![Section { name: String::new(), requires: Vec::new(), text: String::new() }];
     for line in text.lines() {

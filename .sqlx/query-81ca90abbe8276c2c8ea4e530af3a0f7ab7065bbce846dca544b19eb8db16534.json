@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE tasks SET status = ?1, deleted_from = NULL, deleted_at = NULL,\n                    ended_at = CASE WHEN ?1 = 'completed' THEN ended_at END\n             WHERE id = ?2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "81ca90abbe8276c2c8ea4e530af3a0f7ab7065bbce846dca544b19eb8db16534"
+}

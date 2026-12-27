@@ -141,8 +141,8 @@ impl Store {
         Ok(true)
     }
 
-    /// Ends the translation of a call and puts what was made of it in the place of the call. False, with nothing changed,
-    /// when the step has ended.
+    /// Ends the translation of a call and puts what was made of it in the place of the call. False, with nothing
+    /// changed, when the step has ended.
     pub async fn replace_call(
         &self,
         step: i64,

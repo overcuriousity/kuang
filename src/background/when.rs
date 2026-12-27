@@ -5,7 +5,7 @@ use jiff::tz::TimeZone;
 use jiff::{Span, Timestamp, ToSpan, ZonedDateTime};
 use time::OffsetDateTime;
 
-use crate::engine::prompt::zoned;
+use crate::engine::prompt::{shown, zoned};
 
 const FORMS: &str = "Give the time as `in 10 minutes` (or hours, or days), `16:20`, `today 18:00`, `tomorrow 09:00` or \
                      `2026-12-28T09:00`, which may end with an offset such as `+01:00`.";
@@ -16,7 +16,7 @@ pub fn moment(text: &str, now: OffsetDateTime, timezone: &str) -> Result<OffsetD
     let (local, _) = zoned(now, timezone);
     let at = read(text.trim(), now, &local)?;
     if at <= now {
-        return Err(format!("That time has passed; give one after {}.", local.strftime("%Y-%m-%d %H:%M")));
+        return Err(format!("That time has passed; give one after {}.", shown(now, timezone, "%Y-%m-%d %H:%M")));
     }
     let limit = local.checked_add(10.years()).ok().and_then(|limit| utc(limit.timestamp()));
     if limit.is_none_or(|limit| at > limit) {

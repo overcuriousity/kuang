@@ -34,8 +34,8 @@ struct Translation {
 }
 
 impl Engine {
-    /// The step that puts calls with arguments in the place of `call`, or answers it when that cannot be done. `message`
-    /// holds the call.
+    /// The step that puts calls with arguments in the place of `call`, or answers it when that cannot be done.
+    /// `message` holds the call.
     #[expect(clippy::too_many_arguments, reason = "all of them say which call it is")]
     pub(super) async fn translate(
         &self,

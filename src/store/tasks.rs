@@ -66,6 +66,7 @@ pub struct Task {
     /// An interval counts from here, whatever happens to the task.
     pub created_at: OffsetDateTime,
     pub ended_at: Option<OffsetDateTime>,
+    pub deleted_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Clone)]
@@ -250,8 +251,9 @@ impl Store {
     pub async fn delete_task(&self, id: i64) -> Result<bool, Error> {
         let now = OffsetDateTime::now_utc();
         let done = sqlx::query!(
-            "UPDATE tasks SET status = 'deleted', deleted_from = status, ended_at = COALESCE(ended_at, ?)
-             WHERE id = ? AND status <> 'deleted'",
+            "UPDATE tasks SET status = 'deleted', deleted_from = status, deleted_at = ?1,
+                    ended_at = COALESCE(ended_at, ?1)
+             WHERE id = ?2 AND status <> 'deleted'",
             now,
             id
         )
@@ -260,8 +262,8 @@ impl Store {
         Ok(self.changed(done.rows_affected() == 1))
     }
 
-    /// Brings a deleted task back: paused if it has times, some of which may have passed, and otherwise as it was. False
-    /// when it is not deleted.
+    /// Brings a deleted task back: paused if it has times, some of which may have passed, and otherwise as it was.
+    /// False when it is not deleted.
     pub async fn restore_task(&self, id: i64) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let deleted = sqlx::query!(
@@ -279,7 +281,8 @@ impl Store {
             check_room(&mut tx, task.thread_id).await?;
         }
         sqlx::query!(
-            "UPDATE tasks SET status = ?1, deleted_from = NULL, ended_at = CASE WHEN ?1 = 'completed' THEN ended_at END
+            "UPDATE tasks SET status = ?1, deleted_from = NULL, deleted_at = NULL,
+                    ended_at = CASE WHEN ?1 = 'completed' THEN ended_at END
              WHERE id = ?2",
             status,
             id
@@ -313,6 +316,14 @@ impl Store {
         Ok((tasks, all.fetch_one(&mut *tx).await?))
     }
 
+    /// The tasks of the user that were deleted at this time or later, the last one first.
+    pub async fn deleted_tasks(&self, user: i64, since: OffsetDateTime) -> Result<Vec<Task>, Error> {
+        let mut tasks = self.tasks(None, Some(user), TaskFilter::Only(TaskStatus::Deleted)).await?;
+        tasks.retain(|task| task.deleted_at.is_some_and(|at| at >= since));
+        tasks.sort_by_key(|task| std::cmp::Reverse((task.deleted_at, task.id)));
+        Ok(tasks)
+    }
+
     /// The next one due first, those without a time last.
     pub async fn tasks_in(&self, thread: i64, filter: TaskFilter) -> Result<Vec<Task>, Error> {
         self.tasks(Some(thread), None, filter).await
@@ -334,7 +345,8 @@ impl Store {
                       mode AS "mode: TaskMode", prompt, profile, outside AS "outside: bool",
                       next_at AS "next_at: OffsetDateTime", fired AS "fired: u32", failures AS "failures: u32",
                       last_fired_at AS "last_fired_at: OffsetDateTime", last_result, reason, asked_run, asked_message,
-                      asked_call, created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
+                      asked_call, created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime",
+                      deleted_at AS "deleted_at: OffsetDateTime"
                FROM tasks
                WHERE (?1 IS NULL OR thread_id = ?1)
                AND (?2 IS NULL OR thread_id IN (SELECT id FROM threads WHERE user_id = ?2))
@@ -428,6 +440,7 @@ pub(super) struct TaskRow {
     pub(super) asked_call: Option<String>,
     pub(super) created_at: OffsetDateTime,
     pub(super) ended_at: Option<OffsetDateTime>,
+    pub(super) deleted_at: Option<OffsetDateTime>,
 }
 
 impl From<TaskRow> for Task {
@@ -453,6 +466,7 @@ impl From<TaskRow> for Task {
             asked_call: r.asked_call,
             created_at: r.created_at,
             ended_at: r.ended_at,
+            deleted_at: r.deleted_at,
         }
     }
 }
@@ -478,9 +492,9 @@ pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Ta
         TaskRow,
         r#"SELECT id AS "id!", thread_id, content, status AS "status: TaskStatus", schedule, mode AS "mode: TaskMode",
                   prompt, profile, outside AS "outside: bool", next_at AS "next_at: OffsetDateTime",
-                  fired AS "fired: u32", failures AS "failures: u32", last_fired_at AS "last_fired_at: OffsetDateTime", last_result, reason,
-                  asked_run, asked_message, asked_call, created_at AS "created_at: OffsetDateTime",
-                  ended_at AS "ended_at: OffsetDateTime"
+                  fired AS "fired: u32", failures AS "failures: u32",
+                  last_fired_at AS "last_fired_at: OffsetDateTime", last_result, reason, asked_run, asked_message, asked_call, created_at AS "created_at: OffsetDateTime",
+                  ended_at AS "ended_at: OffsetDateTime", deleted_at AS "deleted_at: OffsetDateTime"
            FROM tasks WHERE id = ?"#,
         id
     )

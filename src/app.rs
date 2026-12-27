@@ -35,8 +35,8 @@ use crate::web::SentKeys;
 #[exclude = "*.test.mjs"]
 struct Files;
 
-/// For the routes under a thread. A `/compact` is answered only once the model has, and a model server is given up after
-/// five minutes.
+/// For the routes under a thread. A `/compact` is answered only once the model has, and a model server is given up
+/// after five minutes.
 const THREADS_TIMEOUT: Duration = Duration::from_secs(330);
 
 /// How many events a page or a client may fall behind.

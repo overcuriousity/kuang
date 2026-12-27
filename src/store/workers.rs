@@ -179,8 +179,8 @@ impl Store {
         Ok(added_by(&mut db, run, message, call).await?.map(Made::Task))
     }
 
-    /// The ids of all the calls that were made of the same description as this one of the last answer, in a list as JSON.
-    /// Nothing when the model made the call itself.
+    /// The ids of all the calls that were made of the same description as this one of the last answer, in a list as
+    /// JSON. Nothing when the model made the call itself.
     pub async fn described_with(&self, run: i64, call: &str) -> Result<Option<String>, Error> {
         Ok(sqlx::query_scalar!(
             r#"SELECT (SELECT json_group_array(json_extract(value, '$.id')) FROM json_each(steps.output)) AS "ids!: String"
@@ -196,8 +196,8 @@ impl Store {
         .await?)
     }
 
-    /// The step of a call for a worker in the last answer of the run that came to nothing: `Tool` if it was refused, and
-    /// `Translation` if it could not be translated, so that it may have asked for something else than a worker.
+    /// The step of a call for a worker in the last answer of the run that came to nothing: `Tool` if it was refused,
+    /// and `Translation` if it could not be translated, so that it may have asked for something else than a worker.
     /// `among` are the ids that count, as [`Store::described_with`] gives them. `interrupted` is the output of a step
     /// whose call was made again.
     pub async fn refused_spawn(
@@ -261,8 +261,8 @@ impl Store {
         Ok(rows.into_iter().map(|row| (row.task, row.worker)).collect())
     }
 
-    /// The workers that the calls in this message of the run have started so far. `among` are the ids of those that count,
-    /// as [`Store::described_with`] gives them.
+    /// The workers that the calls in this message of the run have started so far. `among` are the ids of those that
+    /// count, as [`Store::described_with`] gives them.
     pub async fn spawned_in(&self, run: i64, message: i64, among: Option<&str>) -> Result<Vec<i64>, Error> {
         Ok(sqlx::query_scalar!(
             r#"SELECT run_id AS "run_id!" FROM workers WHERE parent_run = ?1 AND asked_message = ?2
@@ -387,8 +387,8 @@ impl Store {
         found(&mut tx, ids).await
     }
 
-    /// The workers of every level in a chat thread that have not ended, and the `ended` ones that ended last, the oldest
-    /// first. Without those of a conversation that has been started over.
+    /// The workers of every level in a chat thread that have not ended, and the `ended` ones that ended last, the
+    /// oldest first. Without those of a conversation that has been started over.
     pub async fn recent_workers(&self, thread: i64, ended: u32) -> Result<Vec<Worker>, Error> {
         let mut tx = self.pool.begin().await?;
         // Stored times drop trailing zeros, so their text does not sort by time.

@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use oc_kit::OcError;
 use oc_kit::identity::users::User;
+use oc_kit::trash::TRASH_RETENTION;
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
@@ -225,8 +226,8 @@ impl Service {
         Ok(names.map(|name| own.setting(name, &self.parts.settings)).collect())
     }
 
-    /// Changes a setting of the thread, or without a value or with `default` takes it back. It counts from the next step
-    /// of a run on.
+    /// Changes a setting of the thread, or without a value or with `default` takes it back. It counts from the next
+    /// step of a run on.
     pub async fn set(&self, user: &User, thread: i64, name: &str, value: Option<&str>) -> Result<Setting, Error> {
         let ServiceParts { store, settings, .. } = &*self.parts;
         store.owned_thread(user.id, thread).await?;
@@ -352,6 +353,12 @@ impl Service {
         if task.status == TaskStatus::Deleted { Ok(task) } else { Err(OcError::NotFound.into()) }
     }
 
+    /// Those of the last 30 days, the one that was deleted last first.
+    pub async fn deleted_tasks(&self, user: &User) -> Result<Vec<Task>, Error> {
+        self.check_owner(user)?;
+        self.parts.store.deleted_tasks(user.id, OffsetDateTime::now_utc() - TRASH_RETENTION).await
+    }
+
     /// Changes nothing when it is not deleted.
     pub async fn restore_task(&self, user: &User, task: i64) -> Result<Task, Error> {
         self.check_owner(user)?;
@@ -407,7 +414,8 @@ impl Service {
         Ok(self.parts.engine.toolbox().cancel(which, thread, &known).await?.text)
     }
 
-    /// Those of every level that are under way and the last that have ended, each with the call that waits for the owner.
+    /// Those of every level that are under way and the last that have ended, each with the call that waits for the
+    /// owner.
     pub async fn recent_workers(&self, user: &User, thread: i64) -> Result<Vec<WorkerDetail>, Error> {
         self.check_owner(user)?;
         self.parts.store.owned_thread(user.id, thread).await?;
@@ -491,8 +499,8 @@ impl Service {
         self.closing.clone().cancelled_owned()
     }
 
-    /// At most [`MESSAGE_PAGE`] of the runs after the run `after`, the oldest first. Without it, those that have not ended
-    /// and the newest.
+    /// At most [`MESSAGE_PAGE`] of the runs after the run `after`, the oldest first. Without it, those that have not
+    /// ended and the newest.
     pub async fn runs(&self, user: &User, thread: i64, after: Option<i64>) -> Result<Vec<Run>, Error> {
         self.parts.store.owned_thread(user.id, thread).await?;
         match after {

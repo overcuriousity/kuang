@@ -242,7 +242,10 @@ async fn the_task_page_shows_every_task_under_its_state() {
     assert!(!group.contains("Next"), "{group}");
     let group = between(&html, "id=\"completed\"", "</section>");
     assert!(group.contains("Buy seeds") && group.contains("They are here.") && !group.contains("/resume\""), "{group}");
-    assert!(!html.contains("Sweep"), "{html}");
+    let group = between(&html, "id=\"deleted\"", "</section>");
+    assert!(group.contains("Deleted in the last 30 days") && group.contains("Sweep"), "{group}");
+    assert_eq!((group.matches("<form").count(), group.matches("/restore\"").count()), (1, 1), "{group}");
+    assert_eq!(html.matches("Sweep").count(), 1, "{html}");
 }
 
 #[tokio::test]
@@ -287,7 +290,7 @@ async fn a_task_that_cannot_be_resumed_says_why_where_it_stands() {
 async fn a_deleted_task_is_gone_at_once_and_can_be_brought_back() {
     let mut g = garden().await;
     let task = g.task(&format!("Water <the> beans {}", "x".repeat(200)), TaskMode::Reminder).await;
-    let notice = |html: &str| html.contains("Deleted '") || html.contains("/restore\"");
+    let notice = |html: &str| html.contains("Deleted '") || html.contains("Undo");
     assert!(!notice(&g.page("/tasks").await));
     assert!(!notice(&g.page(&format!("/tasks?deleted={task}")).await), "it is not deleted");
 
@@ -299,7 +302,7 @@ async fn a_deleted_task_is_gone_at_once_and_can_be_brought_back() {
     let undo = between(&html, "data-oc-autohide=\"6000\"", "</form>");
     assert!(undo.contains("Deleted 'Water &#60;the&#62; beans") && undo.contains("Undo"), "{undo}");
     assert!(undo.contains(&format!("action=\"/tasks/{task}/restore\"")) && undo.contains("x…'"), "{undo}");
-    assert!(!html.contains(&format!("id=\"task-{task}\"")), "{html}");
+    assert!(!html.contains("id=\"active\""), "{html}");
 
     let back = g.press(&format!("/tasks/{task}/restore"), "").await;
     assert_eq!((location(&back), g.status(task).await), (&*format!("/tasks#task-{task}"), TaskStatus::Paused));
@@ -312,6 +315,43 @@ async fn a_deleted_task_is_gone_at_once_and_can_be_brought_back() {
     guest(&mut g).await;
     assert_eq!(g.press(&format!("/tasks/{task}/restore"), "").await.status(), StatusCode::NOT_FOUND);
     assert_eq!(g.status(task).await, TaskStatus::Deleted);
+}
+
+#[tokio::test]
+async fn deleted_tasks_can_be_brought_back_for_thirty_days() {
+    let mut g = garden().await;
+    let [old, first, last] = [
+        g.task("Rake", TaskMode::Reminder).await,
+        g.task("Prune", TaskMode::Reminder).await,
+        g.task("Sweep", TaskMode::AutonomousNotify).await,
+    ];
+    // One that was completed long before it was deleted counts from then on.
+    g.store.complete_task(first, "It is short.", false).await.unwrap();
+    for task in [first, old, last] {
+        g.store.delete_task(task).await.unwrap();
+    }
+    let days_ago = async |task: i64, column: &str, days: i64| {
+        let query = sqlx::AssertSqlSafe(format!("UPDATE tasks SET {column} = ? WHERE id = ?"));
+        let time = OffsetDateTime::now_utc() - Duration::from_secs(days as u64 * 86_400);
+        sqlx::query(query).bind(time).bind(task).execute(&g.a.st.pool).await.unwrap();
+    };
+    days_ago(old, "deleted_at", 30).await;
+    days_ago(first, "deleted_at", 29).await;
+    days_ago(first, "ended_at", 90).await;
+
+    let html = g.page("/tasks").await;
+
+    let group = between(&html, "id=\"deleted\"", "</section>");
+    assert!(group.find("Sweep").unwrap() < group.find("Prune").unwrap() && !html.contains("Rake"), "{html}");
+    assert!(group.contains("Deleted: ") && group.contains("Bring back"), "{group}");
+    let back = g.press(&format!("/tasks/{first}/restore"), "").await;
+    assert_eq!(location(&back), format!("/tasks#task-{first}"));
+    let html = g.page("/tasks").await;
+    assert!(between(&html, "id=\"completed\"", "</section>").contains("Prune"), "{html}");
+    assert!(!between(&html, "id=\"deleted\"", "</section>").contains("Prune"), "{html}");
+
+    guest(&mut g).await;
+    assert_eq!(g.a.get("/tasks").await.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -361,15 +401,15 @@ async fn only_the_latest_completed_tasks_are_on_the_first_page() {
         done.push(task);
     }
     // The order in which they ended counts, and not that in which they were added.
-    g.store.delete_task(done[44]).await.unwrap();
-    done.pop();
+    let deleted = done.pop().unwrap();
+    g.store.delete_task(deleted).await.unwrap();
     done.reverse();
     let shown = |html: &str| -> Vec<i64> {
         html.split("<li id=\"task-").skip(1).map(|row| row.split_once('"').unwrap().0.parse().unwrap()).collect()
     };
 
     let html = g.page("/tasks").await;
-    assert_eq!(shown(&html), [&[open], &done[..20]].concat());
+    assert_eq!(shown(&html), [&[open], &done[..20], &[deleted]].concat());
     assert!(between(&html, "id=\"completed\"", "</h2>").contains("44"), "{html}");
     assert!(html.contains("href=\"/tasks?page=2\"") && !html.contains("page=0") && !html.contains("page=1\""));
     let html = g.page("/tasks?page=2").await;

@@ -93,7 +93,7 @@ impl Asked {
     /// The sentence of an `Err` is for whoever wrote the arguments.
     pub fn read(args: &Map<String, Value>, now: OffsetDateTime, timezone: &str) -> Result<Self, String> {
         let action = text_arg(args, "action");
-        let empty = |name: &str| args.get(name).and_then(Value::as_str).is_some_and(|text| text.trim().is_empty());
+        let empty = |name: &str| args.get(name).and_then(Value::as_str).is_some_and(blank);
         if action == "update" && empty("content") {
             return Err(NO_CONTENT.into());
         }
@@ -102,7 +102,7 @@ impl Asked {
         }
         // Some models fill in every argument, and a blank one says that it is not wanted.
         let mut args = args.clone();
-        args.retain(|_, value| value.as_str().is_none_or(|text| !text.trim().is_empty()));
+        args.retain(|_, value| !value.as_str().is_some_and(blank));
 
         if action == "update" && args.contains_key("status") {
             return Err(STATUS_IN_UPDATE.into());
@@ -475,9 +475,10 @@ impl Toolbox {
             return Err(format!("Correct these fields: {}.", wrong.join("; ")).into());
         }
         if task.is_some()
-            && let Some((name, _)) = args.iter().find(|(_, value)| value.is_null())
+            && let Some((name, value)) =
+                args.iter().find(|(_, value)| value.is_null() || value.as_str().is_some_and(blank))
         {
-            return Err(not_null(name).into());
+            return Err(not_away(name, if value.is_null() { "null" } else { "empty" }).into());
         }
         Ok(Asked::read(&coerce_args(def, &args), now, &self.timezone)?)
     }
@@ -587,8 +588,12 @@ impl Toolbox {
     }
 }
 
+fn blank(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
 /// For somebody who may have meant to take something away from a task.
-fn not_null(name: &str) -> String {
+fn not_away(name: &str, what: &str) -> String {
     let instead = match name {
         "ai_prompt" | "profile" => ", or set execution_mode to reminder to take ai_prompt and profile away",
         name if TIMING.contains(&name) => {
@@ -596,7 +601,7 @@ fn not_null(name: &str) -> String {
         }
         _ => "",
     };
-    format!("{name} cannot be null; leave it out to keep it{instead}.")
+    format!("{name} cannot be {what}; leave it out to keep it{instead}.")
 }
 
 /// The text of a task may have been written with outside content in view.

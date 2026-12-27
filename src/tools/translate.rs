@@ -94,10 +94,23 @@ pub(crate) fn arguments(def: &ToolDef) -> String {
     let required = |name: &str| def.parameters["required"].as_array().is_some_and(|names| names.contains(&name.into()));
     let line = |(name, schema): (&String, &Value)| {
         let required = if required(name) { ", required" } else { "" };
-        format!("- {name} ({}{required}): {}", kind(schema), schema["description"].as_str().unwrap_or_default())
+        let description = time_of(name).or_else(|| schema["description"].as_str()).unwrap_or_default();
+        format!("- {name} ({}{required}): {description}", kind(schema))
     };
     let lines: Vec<String> = def.parameters["properties"].as_object().into_iter().flatten().map(line).collect();
     lines.join("\n")
+}
+
+/// The definition also names forms of a time that the rules of the prompt forbid.
+fn time_of(argument: &str) -> Option<&'static str> {
+    match argument {
+        "at" => Some(
+            "Required for once, daily, weekly and monthly. For once a date and time such as `2026-12-28T09:00`, or \
+             `in 10 minutes`; otherwise HH:MM.",
+        ),
+        "not_before" => Some("Earliest start: a date and time such as `2026-12-28T09:00`, or `in 10 minutes`."),
+        _ => None,
+    }
 }
 
 fn kind(schema: &Value) -> String {
@@ -160,8 +173,8 @@ fn json_in(text: &str) -> Option<Value> {
     read_json(without_fences(text)).or_else(within)
 }
 
-/// The calls that take the place of `call`, whose ids none of the `others` in the same answer has. `clean` is applied to
-/// every id that is saved, so to these too, or they would not match their results.
+/// The calls that take the place of `call`, whose ids none of the `others` in the same answer has. `clean` is applied
+/// to every id that is saved, so to these too, or they would not match their results.
 pub(crate) fn calls(
     call: &ToolCall,
     arguments: Vec<String>,

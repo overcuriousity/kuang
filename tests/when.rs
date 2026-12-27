@@ -104,6 +104,15 @@ fn a_time_that_has_passed_is_refused_with_the_present_one() {
 }
 
 #[test]
+fn the_present_time_has_its_offset_when_the_clocks_show_it_twice() {
+    for (now, shown) in [("2026-10-25T00:30:00Z", "02:30 +02:00"), ("2026-10-25T01:30:00Z", "02:30 +01:00")] {
+        let now = OffsetDateTime::parse(now, &Rfc3339).unwrap();
+        let sentence = format!("That time has passed; give one after 2026-10-25 {shown}.");
+        assert_eq!(moment("2026-10-25T00:10", now, ZONE).unwrap_err(), sentence);
+    }
+}
+
+#[test]
 fn a_time_more_than_ten_years_ahead_is_refused() {
     assert_read(&[("2036-12-27T15:00", "2036-12-27T14:00:00Z")]);
     for text in [

@@ -468,6 +468,18 @@ async fn a_task_is_refused_with_a_sentence_for_a_person() {
             "at cannot be null; leave it out to keep it, or give schedule_type and everything that belongs to it for a \
              new schedule.",
         ),
+        ("PATCH", &task, json!({"content": " "}), "content cannot be empty; leave it out to keep it."),
+        (
+            "PATCH",
+            &task,
+            json!({"content": "b", "at": ""}),
+            "at cannot be empty; leave it out to keep it, or give schedule_type and everything that belongs to it for a \
+             new schedule.",
+        ),
+        ("PATCH", &task, json!({"content": "b", "window_end": " "}), "window_end cannot be empty; leave it out to "),
+        ("PATCH", &task, json!({"content": "b", "schedule_type": ""}), "schedule_type cannot be empty; leave it out "),
+        ("PATCH", &task, json!({"content": "b", "execution_mode": ""}), "execution_mode cannot be empty; leave it "),
+        ("PATCH", &task, json!({"content": "b", "profile": ""}), "profile cannot be empty; leave it out to keep it, "),
     ];
     for (method, uri, body, sentence) in wrong {
         let (status, said) = refusal(call(&a, method, uri, &token, Some(&body)).await).await;

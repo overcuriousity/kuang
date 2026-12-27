@@ -75,6 +75,9 @@
           {%- endif %}
           <a class="oc-link--data" href="/threads/{{ task.thread }}">{{ task.thread_name }}</a>
         </p>
+        {%- if let Some(time) = task.deleted %}
+        <p class="oc-secondary">Deleted: {{ time }}</p>
+        {%- endif %}
         {%- if let Some(reason) = task.reason %}
         <p class="kg-text oc-secondary">Reason: {{ reason }}</p>
         {%- endif %}
@@ -87,6 +90,9 @@
         <p class="oc-secondary">Last: {{ last }}</p>
         {%- endif %}
         <div class="kg-buttons">
+          {%- if task.status == TaskStatus::Deleted %}
+          <form method="post" action="/tasks/{{ task.id }}/restore"><button type="submit" class="oc-btn">Bring back<span class="oc-sr-only"> task {{ task.id }}</span></button></form>
+          {%- else %}
           {%- if task.status == TaskStatus::Active %}
           <form method="post" action="/tasks/{{ task.id }}/pause"><button type="submit" class="oc-btn">Pause<span class="oc-sr-only"> task {{ task.id }}</span></button></form>
           {%- endif %}
@@ -97,6 +103,7 @@
           <form method="post" action="/tasks/{{ task.id }}/complete"><button type="submit" class="oc-btn">Complete<span class="oc-sr-only"> task {{ task.id }}</span></button></form>
           {%- endif %}
           <form method="post" action="/tasks/{{ task.id }}/delete"><button type="submit" class="oc-btn">Delete<span class="oc-sr-only"> task {{ task.id }}</span></button></form>
+          {%- endif %}
         </div>
       </li>
     {%- endfor %}
