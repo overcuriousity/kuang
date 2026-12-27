@@ -1,0 +1,473 @@
+//! The terminal client as its own process, against the real server on a free port.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, Bytes};
+use axum::extract::Request;
+use axum::http::header::CONTENT_TYPE;
+use axum::middleware::{Next, from_fn};
+use futures_util::StreamExt;
+use kuang::client::terminal::clean;
+use kuang::config::{Permission, Settings};
+use oc_kit::config::OcConfig;
+use serde_json::{Value, json};
+use support::api::token;
+use support::engine::calls;
+use support::model_server::{ModelServer, Reply};
+use support::{App, app_with};
+
+struct Setup {
+    app: App,
+    model: ModelServer,
+    token: String,
+    home: tempfile::TempDir,
+    /// As the server knows itself.
+    host: String,
+    /// How many bytes of events a stream still gives before it breaks; `usize::MAX` for no limit.
+    stream_bytes: Arc<AtomicUsize>,
+}
+
+async fn setup() -> Setup {
+    setup_with(|_| {}).await
+}
+
+async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
+    let model = ModelServer::start().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let cfg = OcConfig { bind: address, ..OcConfig::default() };
+    let url = model.url();
+    let app = app_with(cfg, |s| {
+        s.backends[0].base_url = Some(url);
+        change(s);
+    })
+    .await;
+    let stream_bytes = Arc::new(AtomicUsize::new(usize::MAX));
+    let left = stream_bytes.clone();
+    let breaking = from_fn(move |request: Request, next: Next| {
+        let left = left.clone();
+        async move {
+            let response = next.run(request).await;
+            if response.headers().get(CONTENT_TYPE).is_none_or(|kind| kind != "text/event-stream") {
+                return response;
+            }
+            let (parts, body) = response.into_parts();
+            let chunks = body.into_data_stream().map(move |chunk| {
+                let chunk: Bytes = chunk.map_err(std::io::Error::other)?;
+                let had = left.load(Ordering::SeqCst);
+                if had != usize::MAX {
+                    left.store(had.saturating_sub(chunk.len()), Ordering::SeqCst);
+                }
+                if had == 0 { Err(std::io::Error::other("cut")) } else { Ok(chunk) }
+            });
+            axum::response::Response::from_parts(parts, Body::from_stream(chunks))
+        }
+    });
+    let router = app.router.clone().layer(breaking);
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let token = token(&app, "mario").await;
+    let s = Setup {
+        app,
+        model,
+        token,
+        home: tempfile::tempdir().unwrap(),
+        host: format!("localhost:{}", address.port()),
+        stream_bytes,
+    };
+    let out = s.run(&["login", &format!("http://{}", s.host)], Some(&s.token)).await;
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    s
+}
+
+impl Setup {
+    fn login_file(&self) -> PathBuf {
+        self.home.path().join("kuang/client.toml")
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kuang"));
+        command.env("XDG_CONFIG_HOME", self.home.path()).env_remove("NO_COLOR").env("TERM", "xterm");
+        command
+    }
+
+    /// Without a terminal.
+    async fn run(&self, args: &[&str], input: Option<&str>) -> Output {
+        let mut command = self.command();
+        command.args(args).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
+        finish(command, input.unwrap_or_default().to_owned()).await
+    }
+
+    /// The content of the last message of the user that the model was sent.
+    fn last_question(&self) -> String {
+        let request = self.model.requests().pop().unwrap();
+        let messages = request["messages"].as_array().unwrap().clone();
+        let last = messages.iter().rfind(|m| m["role"] == "user").unwrap();
+        last["content"].as_str().unwrap().to_owned()
+    }
+
+    async fn json(&self, uri: &str) -> Value {
+        let mut request = support::api::request("GET", uri, &self.token);
+        request.headers_mut().unwrap().insert("host", self.host.parse().unwrap());
+        support::api::json(self.app.send(request.body(Body::empty()).unwrap()).await).await
+    }
+}
+
+/// On a thread of its own, because the server runs in this one.
+async fn finish(mut command: Command, input: String) -> Output {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let work = tokio::task::spawn_blocking(move || {
+        let mut child = command.spawn().unwrap();
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        child.wait_with_output().unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(60), work).await.expect("the client does not end").unwrap()
+}
+
+fn code(out: &Output) -> i32 {
+    out.status.code().unwrap()
+}
+
+fn stdout(out: &Output) -> &str {
+    std::str::from_utf8(&out.stdout).unwrap()
+}
+
+fn stderr(out: &Output) -> &str {
+    std::str::from_utf8(&out.stderr).unwrap()
+}
+
+fn asking(tool: &str) -> BTreeMap<String, Permission> {
+    BTreeMap::from([(tool.to_owned(), Permission::Ask)])
+}
+
+fn text(text: &str) -> Reply {
+    Reply::Text(text.into())
+}
+
+#[tokio::test]
+async fn a_question_on_the_command_line_prints_only_the_answer() {
+    let s = setup().await;
+    s.model.reply(calls(&[("execute_shell", json!({"command": "echo hi"}))]));
+    s.model.reply(text("Two things."));
+    let out = s.run(&["chat", "what is due today?"], None).await;
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(stdout(&out), "Two things.\n");
+    assert_eq!(s.last_question(), "what is due today?");
+    assert!(stderr(&out).contains("· execute_shell echo hi ✓\n"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains('\x1b'));
+}
+
+#[tokio::test]
+async fn piped_input_is_sent_as_an_attachment() {
+    let s = setup().await;
+    s.model.reply(text("A full disk."));
+    let out = s.run(&["chat", "explain these errors"], Some("no space left\n")).await;
+    assert_eq!(stdout(&out), "A full disk.\n");
+    let sent = s.last_question();
+    assert_eq!(sent, "explain these errors\n\n<outside source=\"attachment\">no space left\n</outside>");
+    s.model.reply(text("Hello."));
+    s.run(&["chat"], Some("only this\n")).await;
+    assert_eq!(s.last_question(), "only this");
+}
+
+#[tokio::test]
+async fn the_last_terminal_thread_is_continued() {
+    let s = setup().await;
+    for question in ["one", "two"] {
+        s.model.reply(text("Yes."));
+        assert_eq!(code(&s.run(&["chat", question], None).await), 0);
+    }
+    let threads = s.json("/api/v1/threads").await;
+    assert_eq!(threads.as_array().unwrap().len(), 1);
+    assert_eq!(threads[0]["origin"], "terminal");
+    let request = s.model.requests().pop().unwrap();
+    assert!(request["messages"].as_array().unwrap().iter().any(|m| m["content"] == "one"));
+}
+
+#[tokio::test]
+async fn a_named_thread_is_shared_with_the_web() {
+    let mut s = setup().await;
+    s.model.reply(text("Water the beans."));
+    assert_eq!(code(&s.run(&["chat", "--thread", "garden", "what now?"], None).await), 0);
+    let threads = s.json("/api/v1/threads").await;
+    assert_eq!(threads[0]["name"], "garden");
+    let messages = s.json(&format!("/api/v1/threads/{}/messages", threads[0]["id"])).await;
+    assert_eq!(messages[1]["content"], "Water the beans.");
+    s.app.cookie = String::new();
+}
+
+#[tokio::test]
+async fn a_broken_stream_still_prints_the_whole_reply_once() {
+    let s = setup().await;
+    let reply = "A long reply, of which the first part arrives and the rest only later. ".repeat(20);
+    for bytes in [0, 150, 700, 2000] {
+        s.stream_bytes.store(bytes, Ordering::SeqCst);
+        s.model.reply(text(&reply));
+        let out = s.run(&["chat", "go"], None).await;
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        assert_eq!(stdout(&out), format!("{reply}\n"));
+    }
+}
+
+#[tokio::test]
+async fn a_failed_run_exits_with_1_and_its_sentence() {
+    let s = setup().await;
+    s.model.reply(Reply::Status(401, "{}".into()));
+    let out = s.run(&["chat", "go"], None).await;
+    assert_eq!(code(&out), 1);
+    assert_eq!(stdout(&out), "");
+    let run = s.json("/api/v1/runs/1").await;
+    let sentence = run["error"].as_str().unwrap();
+    assert!(stderr(&out).contains(sentence), "{}", stderr(&out));
+}
+
+#[tokio::test]
+async fn a_question_without_a_terminal_declines_the_call() {
+    let s = setup_with(|s| s.tools = asking("write_file")).await;
+    s.model.reply(calls(&[("write_file", json!({"path": "a", "content": "b"}))]));
+    s.model.reply(text("Then not."));
+    let out = s.run(&["chat", "write it"], None).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "Then not.\n"));
+    assert!(stderr(&out).contains("there is no terminal to ask on"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("· write_file a ✗\n"), "{}", stderr(&out));
+    assert_eq!(s.json("/api/v1/runs/1").await["steps"][1]["output"], "The owner declined this call.");
+}
+
+#[tokio::test]
+async fn the_token_file_is_private() {
+    let s = setup().await;
+    let mode = |path: PathBuf| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(s.login_file()), 0o600);
+    assert_eq!(mode(s.home.path().join("kuang")), 0o700);
+    // Also when the file was there before with another mode.
+    std::fs::set_permissions(s.login_file(), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = s.run(&["login", &format!("http://{}", s.host)], Some(&s.token)).await;
+    assert_eq!(code(&out), 0);
+    assert!(!stdout(&out).contains(&s.token) && !stderr(&out).contains(&s.token));
+    assert_eq!(mode(s.login_file()), 0o600);
+    assert_eq!(code(&s.run(&["logout"], None).await), 0);
+    assert!(!s.login_file().exists());
+}
+
+#[test]
+fn escape_sequences_in_a_reply_are_removed() {
+    assert_eq!(clean("a\x1b[2Jb\x07\x7f\u{9b}31m\r\n\tc"), "a[2Jb31m\n\tc");
+    assert_eq!(clean("x\u{202e}y\u{200b}z\u{2066}\u{feff}\u{2028}"), "xyz");
+    assert_eq!(clean("Grüße, 你好 ✓"), "Grüße, 你好 ✓");
+}
+
+#[tokio::test]
+async fn plain_http_needs_a_flag() {
+    let s = setup().await;
+    let before = std::fs::read(s.login_file()).unwrap();
+    let out = s.run(&["login", "http://kuang.invalid"], Some("t")).await;
+    assert_eq!(code(&out), 2);
+    assert!(stderr(&out).contains("--allow-plain-http"), "{}", stderr(&out));
+    let out = s.run(&["login", "--allow-plain-http", "http://kuang.invalid"], Some("t")).await;
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("cannot be reached"), "{}", stderr(&out));
+    assert_eq!(std::fs::read(s.login_file()).unwrap(), before);
+}
+
+/// The client on a pseudo terminal, which `script` from util-linux makes.
+struct Terminal {
+    child: Child,
+    shown: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Terminal {
+    fn open(s: &Setup, arguments: &str) -> Self {
+        let mut command = Command::new("script");
+        let client = format!("exec {} {arguments}", env!("CARGO_BIN_EXE_kuang"));
+        command.args(["--quiet", "--return", "--command", &client, "/dev/null"]).env("SHELL", "/bin/sh");
+        command.env("XDG_CONFIG_HOME", s.home.path()).env("TERM", "xterm").env("NO_COLOR", "1");
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let copy = shown.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0; 1024];
+            while let Ok(length @ 1..) = out.read(&mut chunk) {
+                copy.lock().unwrap().extend_from_slice(&chunk[..length]);
+            }
+        });
+        Self { child, shown }
+    }
+
+    fn shown(&self) -> String {
+        String::from_utf8_lossy(&self.shown.lock().unwrap()).replace("\r\n", "\n")
+    }
+
+    async fn wait_for(&self, text: &str) {
+        self.until(text, || self.shown().contains(text)).await;
+    }
+
+    async fn until(&self, what: &str, reached: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !reached() {
+            assert!(start.elapsed() < Duration::from_secs(20), "no {what} in {}", self.shown());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn type_in(&mut self, text: &str) {
+        self.child.stdin.as_mut().unwrap().write_all(text.as_bytes()).unwrap();
+    }
+
+    /// The exit code and all that was shown.
+    async fn end(mut self) -> (i32, String) {
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "the client does not end: {}", self.shown());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (status.code().unwrap(), self.shown())
+    }
+}
+
+#[tokio::test]
+async fn a_terminal_shows_the_reply_once_when_the_stream_breaks() {
+    let s = setup().await;
+    let reply = "A long reply that breaks off. ".repeat(20);
+    for bytes in [0, 300, 900, 2500] {
+        s.stream_bytes.store(bytes, Ordering::SeqCst);
+        s.model.reply(text(&reply));
+        let (code, shown) = Terminal::open(&s, "chat go").end().await;
+        assert_eq!(code, 0, "{shown}");
+        let shown = shown.replace("\n· The connection broke; trying again.\n", "");
+        assert_eq!(shown.replace("· The connection broke; trying again.\n", ""), format!("{reply}\n"));
+    }
+}
+
+#[tokio::test]
+async fn the_owner_sees_the_whole_call_and_decides_in_the_terminal() {
+    let s = setup_with(|s| s.tools = asking("execute_shell")).await;
+    for (typed, mark, output) in [("y\n", "✓", "made\n"), ("\n", "✗", "The owner declined this call.")] {
+        let command = format!("echo made # {} \u{202e}end", "x".repeat(200));
+        s.model.reply(calls(&[("execute_shell", json!({"command": command}))]));
+        s.model.reply(text("Well."));
+        let mut terminal = Terminal::open(&s, "chat go");
+        terminal.wait_for("[y/N] ").await;
+        terminal.type_in(typed);
+        let (code, shown) = terminal.end().await;
+        assert_eq!(code, 0, "{shown}");
+        assert!(shown.contains(&format!("{} \\u{{202e}}end\"", "x".repeat(200))), "{shown}");
+        assert!(shown.contains("\nAllow execute_shell echo made # xxx"), "{shown}");
+        assert!(shown.contains(&format!("… {mark}\nWell.\n")), "{shown}");
+        let run = s.json("/api/v1/threads/1/messages").await.as_array().unwrap().last().unwrap()["run"].clone();
+        let steps = s.json(&format!("/api/v1/runs/{run}")).await["steps"].clone();
+        assert!(steps[1]["output"].as_str().unwrap().contains(output.trim()), "{steps}");
+    }
+}
+
+#[tokio::test]
+async fn ctrl_c_stops_the_run() {
+    let s = setup().await;
+    s.model.reply(Reply::Stall(Duration::from_secs(60)));
+    let mut terminal = Terminal::open(&s, "chat go");
+    terminal.wait_for("ok").await;
+    terminal.type_in("\x03");
+    let (code, shown) = terminal.end().await;
+    assert_eq!(code, 130, "{shown}");
+    assert_eq!(s.json("/api/v1/runs/1").await["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn a_conversation_goes_on_until_ctrl_c_at_the_prompt() {
+    let s = setup().await;
+    let mut terminal = Terminal::open(&s, "chat --thread garden");
+    terminal.wait_for("> ").await;
+    assert!(terminal.shown().contains("· Thread garden."), "{}", terminal.shown());
+    s.model.reply(text("The first answer."));
+    terminal.type_in("one\n");
+    terminal.wait_for("The first answer.\n").await;
+    s.model.reply(Reply::Stall(Duration::from_secs(60)));
+    terminal.type_in("two\n");
+    terminal.wait_for("ok").await;
+    terminal.type_in("\x03");
+    terminal.wait_for("· Stopped.\n").await;
+    s.model.reply(text("The third answer."));
+    terminal.type_in("three\n");
+    terminal.wait_for("The third answer.\n> ").await;
+    assert!(s.last_question().ends_with("three"));
+    terminal.type_in(&format!("{}\n", "x".repeat(5000)));
+    terminal.wait_for("too long for a terminal").await;
+    assert_eq!(s.model.requests().len(), 3);
+    terminal.type_in("\x03");
+    assert_eq!(terminal.end().await.0, 0);
+}
+
+#[tokio::test]
+async fn a_call_without_an_event_does_not_repeat_the_answer() {
+    let s = setup().await;
+    s.model.reply(Reply::Calls(Some("Let me look.".into()), vec![("no_such_tool".into(), "{}".into())]));
+    s.model.reply(text("The answer."));
+    let (code, shown) = Terminal::open(&s, "chat go").end().await;
+    assert_eq!((code, shown.as_str()), (0, "Let me look.\n· no_such_tool ✗\nThe answer.\n"));
+}
+
+#[tokio::test]
+async fn status_is_for_people_and_for_scripts() {
+    let s = setup().await;
+    let out = s.run(&["status"], None).await;
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stdout(&out).starts_with("Version: "), "{}", stdout(&out));
+    assert!(stdout(&out).contains("\nBackend local: m, reachable\n"), "{}", stdout(&out));
+    let out = s.run(&["status", "--json"], None).await;
+    let status: Value = serde_json::from_str(stdout(&out)).unwrap();
+    assert_eq!(status["backends"][0]["name"], "local");
+}
+
+#[tokio::test]
+async fn an_answer_that_is_written_again_is_said_to_start_again() {
+    let s = setup_with(|s| {
+        let mut other = s.backends[0].clone();
+        other.name = "other".into();
+        s.backends.push(other);
+        s.roles.base.push("other".into());
+    })
+    .await;
+    s.model.reply(Reply::Cut(400));
+    s.model.reply(text("Something else."));
+    let out = s.run(&["chat", "go"], None).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "Something else.\n"));
+    s.model.reply(Reply::Cut(400));
+    s.model.reply(text("Something else."));
+    let (code, shown) = Terminal::open(&s, "chat go").end().await;
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.ends_with("\n· The answer starts again.\nSomething else.\n"), "{shown}");
+    assert!(shown.starts_with("This answer"), "{shown}");
+}
+
+#[tokio::test]
+async fn wrong_usage_exits_with_2_and_sends_nothing() {
+    let s = setup().await;
+    let wrong: [&[&str]; 5] = [
+        &["chat"],
+        &["chat", ""],
+        &["chat", "one", "two"],
+        &["login", "localhost:8080"],
+        &["--config", "/nowhere", "chat", "one"],
+    ];
+    for args in wrong {
+        let out = s.run(args, None).await;
+        assert_eq!((code(&out), stdout(&out)), (2, ""), "{args:?}: {}", stderr(&out));
+    }
+    assert!(s.model.requests().is_empty());
+}

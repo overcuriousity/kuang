@@ -16,3 +16,4 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - A second server on the same data directory does not start.
 - A JSON API under `/api/v1` for API tokens and sessions, described at `/api/v1/openapi.json`. It takes 120 requests a minute from one address, and a user may have 16 event streams open.
 - Web chat: threads, replies as they are written, approval of calls, a page for each run with its steps, and a status line. Reading and sending also work without JavaScript.
+- Terminal client in the same binary: `kuang login`, `kuang logout`, `kuang chat` and `kuang status`. It needs no configuration file, only an API token from the account page.

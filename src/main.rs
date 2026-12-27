@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use clap::{Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser, Subcommand};
 use kuang::config::{APP, Settings};
 use kuang::sandbox::{self, Sandbox, policy};
 use kuang::service::Service;
-use kuang::{Error, app, db};
+use kuang::{Error, app, client, db};
 use oc_kit::OcError;
 use oc_kit::config::{OcConfig, load, load_for_check};
 use oc_kit::identity::{password, users};
@@ -42,6 +43,8 @@ enum Command {
     /// Manage accounts.
     #[command(subcommand)]
     User(UserCommand),
+    #[command(flatten)]
+    Client(client::Command),
     /// Supervise one confined operation.
     #[command(hide = true)]
     SandboxRun,
@@ -70,6 +73,14 @@ fn main() -> ExitCode {
     match cli.command {
         Some(Command::SandboxRun) => sandbox::child::supervise(),
         Some(Command::SandboxExec) => sandbox::child::confined(),
+        // Before the log is set up, so that nothing the client does ends up in one.
+        Some(Command::Client(command)) => {
+            if cli.config.is_some() {
+                let sentence = "--config is for the server; this command reads only what `kuang login` has saved.";
+                Cli::command().error(ErrorKind::ArgumentConflict, sentence).exit();
+            }
+            client::run(command)
+        }
         _ => start(cli),
     }
 }
@@ -105,7 +116,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 ready = prepare(config) => serve(ready?, stopping.clone()).await,
             }
         }
-        Command::SandboxRun | Command::SandboxExec => Err(Error::Impossible),
+        Command::SandboxRun | Command::SandboxExec | Command::Client(_) => Err(Error::Impossible),
         Command::User(UserCommand::Add { username, admin, display_name }) => {
             let pool = open(config).await?;
             let pw = password::generate(20);
