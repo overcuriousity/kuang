@@ -5,7 +5,7 @@ use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
 
 use super::http::{Event, Events, Heard, Run, RunStatus, Server, Step};
-use super::terminal::{Screen, typed_line, yes_or_no};
+use super::terminal::{Screen, numbered_answer, typed_line, yes_or_no};
 use super::watch::{self, Watch};
 use super::{Error, Outcome};
 use crate::tools::path;
@@ -31,10 +31,12 @@ pub(super) struct Follower<'a> {
     /// More text came straight after a saved message. It goes on with it or answers a call that had no event, and
     /// only the run says which.
     unclear: bool,
-    /// The step that the question on the screen is about.
-    question: Option<i64>,
+    /// What the question on the screen is about.
+    question: Option<Asked>,
     begun: bool,
     told_of_queue: bool,
+    /// Another run has to end before this one begins.
+    queued: bool,
     /// For what nobody has asked for, if that is shown at all.
     watch: Option<&'a mut Watch>,
     /// Another run of the thread has ended.
@@ -51,6 +53,13 @@ enum Stage {
 struct Call {
     stage: Stage,
     line: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Asked {
+    /// This one, or an earlier one that keeps it waiting.
+    run: i64,
+    step: i64,
 }
 
 enum Next {
@@ -82,6 +91,7 @@ impl<'a> Follower<'a> {
             question: None,
             begun: false,
             told_of_queue: false,
+            queued: false,
             watch,
             other_ended: false,
         }
@@ -119,8 +129,13 @@ impl<'a> Follower<'a> {
                         if line.is_some() {
                             self.screen.typed();
                         }
-                        let allow = line.is_some_and(|line| yes_or_no(&line) == Some(true));
-                        decision = self.question.take().map(|step| (step, allow));
+                        // The number is asked for only at the prompt, but does no harm here.
+                        decision = self.question.take().map(|Asked { step, .. }| {
+                            let allows = |line: String| {
+                                yes_or_no(&line) == Some(true) || numbered_answer(&line) == Some((step, true))
+                            };
+                            (step, line.is_some_and(allows))
+                        });
                         false
                     },
                     () = &mut start, if !self.begun => {
@@ -143,6 +158,11 @@ impl<'a> Follower<'a> {
                             Next::End(outcome) => return Ok(outcome),
                             Next::Ask(step) => decision = self.ask(step, &run),
                             Next::Listen => {}
+                        }
+                        match self.see_earlier(run.status).await {
+                            Ok(()) => {}
+                            Err(error) if error.may_pass() => self.lose(&mut events),
+                            Err(error) => return Err(error),
                         }
                     }
                     Err(error) if error.may_pass() => {
@@ -182,6 +202,45 @@ impl<'a> Follower<'a> {
         Ok(())
     }
 
+    /// While this run is queued, a call of an earlier one can be what everything waits for.
+    async fn see_earlier(&mut self, status: RunStatus) -> Result<(), Error> {
+        self.queued = status == RunStatus::Queued;
+        let waiting = if self.queued && self.screen.asks { self.waiting_earlier().await? } else { None };
+        let asked = waiting.as_ref().map(|(run, step)| Asked { run: *run, step: step.id });
+        if self.question.is_some_and(|question| question.run != self.run && Some(question) != asked) {
+            self.question = None;
+            self.screen.notice("Kuang no longer waits for your decision.");
+        }
+        match (waiting, asked) {
+            (Some((_, step)), Some(_)) => {
+                if self.question != asked {
+                    self.screen.ask(&line(&step), &step.input);
+                    self.question = asked;
+                }
+            }
+            _ if self.queued && !std::mem::replace(&mut self.told_of_queue, true) => {
+                let where_to = if self.screen.asks { "" } else { " or waits for your decision on the web page" };
+                self.screen.notice(&format!("An earlier message in this thread is still being answered{where_to}."));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn waiting_earlier(&self) -> Result<Option<(i64, Step)>, Error> {
+        let runs = match self.server.runs(self.thread, None).await {
+            // The server is too old to tell.
+            Err(Error::Refused { status: 404, .. }) => return Ok(None),
+            runs => runs?,
+        };
+        for run in runs.iter().filter(|run| run.id < self.run && !run.status.has_ended()) {
+            if let Some(step) = self.server.run(run.id).await?.steps.into_iter().find(waits) {
+                return Ok(Some((run.id, step)));
+            }
+        }
+        Ok(None)
+    }
+
     fn lose(&mut self, events: &mut Option<Events>) {
         *events = None;
         self.question = None;
@@ -206,12 +265,19 @@ impl<'a> Follower<'a> {
                 return Ok(true);
             }
             Heard::Event { run, event } if run == self.run => event,
-            Heard::Event { event, .. } => {
+            Heard::Event { run, event } => {
                 self.other_ended |= matches!(event, Event::Ended);
-                return Ok(false);
+                let of_question = self.question.is_some_and(|question| question.run == run);
+                return Ok(match event {
+                    Event::ApprovalNeeded { .. } => !self.begun || self.queued,
+                    Event::ToolStarted { .. } | Event::ToolEnded { .. } | Event::Ended => of_question,
+                    _ => false,
+                });
             }
         };
-        self.begun |= !matches!(event, Event::Queued);
+        let begins = !matches!(event, Event::Queued);
+        self.begun |= begins;
+        self.queued &= !begins;
         match event {
             Event::Delta { .. } | Event::DraftDropped if self.gap => {}
             Event::Delta { text } => {
@@ -264,7 +330,7 @@ impl<'a> Follower<'a> {
         if known >= Some(stage) {
             return;
         }
-        if self.question == Some(step) {
+        if self.question.is_some_and(|question| question.step == step) {
             self.question = None;
         }
         // This is newer than everything known of the run, so no piece of an answer after it can be missing.
@@ -341,14 +407,9 @@ impl<'a> Follower<'a> {
             self.finish(outcome, run, answer)?;
             return Ok(Next::End(outcome));
         }
-        if run.status == RunStatus::Queued && !std::mem::replace(&mut self.told_of_queue, true) {
-            self.screen.notice(
-                "An earlier message in this thread is still being answered or waits for your decision on the web page.",
-            );
-        }
-        let waiting = run.steps.iter().find(|step| step.kind == "tool" && step.status == "waiting");
+        let waiting = run.steps.iter().find(|step| waits(step));
         Ok(match waiting {
-            Some(step) if self.question != Some(step.id) => Next::Ask(step.id),
+            Some(step) if self.question != Some(Asked { run: self.run, step: step.id }) => Next::Ask(step.id),
             _ => Next::Listen,
         })
     }
@@ -392,7 +453,7 @@ impl<'a> Follower<'a> {
         self.reach(step.id, Stage::Waiting, true, line(step));
         if self.screen.asks {
             self.screen.ask(&line(step), &step.input);
-            self.question = Some(step.id);
+            self.question = Some(Asked { run: self.run, step: step.id });
             return None;
         }
         self.screen.notice("The next call is declined, because there is no terminal to ask on.");
@@ -437,6 +498,11 @@ const BETWEEN: &str = "\n\n";
 /// As the events give it, so that a call looks the same either way.
 fn line(step: &Step) -> String {
     path::line(&step.name, &step.input)
+}
+
+/// For the owner.
+fn waits(step: &Step) -> bool {
+    step.kind == "tool" && step.status == "waiting"
 }
 
 /// The text since the last call.

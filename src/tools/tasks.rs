@@ -10,7 +10,7 @@ use crate::config::Settings;
 use crate::engine::prompt::{quoted, shown, zoned};
 use crate::error::Error;
 use crate::store::{Added, AskedBy, NewTask, Task, TaskChange, TaskFilter, TaskMode, TaskStatus};
-use crate::tools::args::{check_args, coerce_args};
+use crate::tools::args::{coerce_args, wrong_args};
 use crate::tools::defs::{TASK, ToolDef};
 use crate::tools::path::{flat, without_marks};
 use crate::tools::workers::{DEFAULT_PROFILE, profiles};
@@ -45,7 +45,7 @@ const EMPTY_PROMPT: &str =
 const STATUS_IN_UPDATE: &str = "An update does not change the status; use the action complete, pause or resume.";
 const HALF_A_WINDOW: &str = "Give window_start and window_end together, or neither of them.";
 const NO_SCHEDULE_TYPE: &str = "Give schedule_type as one of once, daily, weekly, monthly or interval.";
-const JUST_CHANGED: &str = "The task was changed at the same moment; look at it with the action list and try again.";
+const JUST_CHANGED: &str = "The task was changed at the same moment; look at it again before you repeat this.";
 const SWITCHED_OFF: &str =
     "The tool task is switched off in app.tools, so no task can be added or changed; allow it there first.";
 const NOT_POSSIBLE: &str = "The tasks cannot be reached because of an internal error; try again later.";
@@ -450,7 +450,7 @@ impl Toolbox {
         }
     }
 
-    /// Checks the arguments in the way a call of the model is checked.
+    /// Checks the arguments in the way a call of the model is checked, but says what is wrong to a person.
     fn read_for_user(
         &self,
         action: &str,
@@ -462,11 +462,23 @@ impl Toolbox {
         if let Some(name) = ["action", "task_id"].into_iter().find(|name| args.contains_key(*name)) {
             return Err(format!("Leave {name} out; the address says what is to be done.").into());
         }
+        if let Some(name) = ["status", "reason"].into_iter().find(|name| args.contains_key(*name)) {
+            let sentence = "a task is paused, resumed and completed at addresses of their own";
+            return Err(format!("Leave {name} out; {sentence}.").into());
+        }
         args.insert("action".into(), action.into());
         if let Some(task) = task {
             args.insert("task_id".into(), task.into());
         }
-        check_args(def, &args)?;
+        let wrong = wrong_args(def, &args)?;
+        if !wrong.is_empty() {
+            return Err(format!("Correct these fields: {}.", wrong.join("; ")).into());
+        }
+        if task.is_some()
+            && let Some((name, _)) = args.iter().find(|(_, value)| value.is_null())
+        {
+            return Err(not_null(name).into());
+        }
         Ok(Asked::read(&coerce_args(def, &args), now, &self.timezone)?)
     }
 
@@ -528,7 +540,7 @@ impl Toolbox {
             (Act::Delete, _) => ("Deleted", store.delete_task(id).await?),
             (Act::Complete(_), TaskStatus::Completed) => return already("has been completed"),
             (_, TaskStatus::Completed | TaskStatus::Deleted) => {
-                return Err(format!("Task {id} has been completed; add a new one instead.").into());
+                return Err(Refusal::State(format!("Task {id} has been completed; add a new one instead.")));
             }
             (Act::Complete(reason), _) => ("Completed", store.complete_task(id, &reason, outside).await?),
             (Act::Pause, TaskStatus::Paused) => return already("is paused"),
@@ -548,7 +560,7 @@ impl Toolbox {
             }
         };
         if !done {
-            return Err(JUST_CHANGED.into());
+            return Err(Refusal::State(JUST_CHANGED.into()));
         }
         let task = store.task(id).await?.ok_or(Error::Impossible)?;
         let standing = if matches!(verb, "Changed" | "Resumed") { standing(&task, timezone) } else { String::new() };
@@ -573,6 +585,18 @@ impl Toolbox {
         }
         .into())
     }
+}
+
+/// For somebody who may have meant to take something away from a task.
+fn not_null(name: &str) -> String {
+    let instead = match name {
+        "ai_prompt" | "profile" => ", or set execution_mode to reminder to take ai_prompt and profile away",
+        name if TIMING.contains(&name) => {
+            ", or give schedule_type and everything that belongs to it for a new schedule"
+        }
+        _ => "",
+    };
+    format!("{name} cannot be null; leave it out to keep it{instead}.")
 }
 
 /// The text of a task may have been written with outside content in view.

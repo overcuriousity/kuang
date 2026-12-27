@@ -49,6 +49,16 @@ struct Setup {
     slow_stop: Arc<AtomicUsize>,
     /// How often a client has been told of the workers, which it asks for last after it has opened a stream.
     looks: Arc<AtomicUsize>,
+    /// How many streams of events are open.
+    open_streams: Arc<AtomicUsize>,
+}
+
+struct OpenStream(Arc<AtomicUsize>);
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 async fn setup() -> Setup {
@@ -71,8 +81,11 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
     let (left, opened, slow) = (stream_bytes.clone(), streams.clone(), slow_stop.clone());
     let looks = Arc::new(AtomicUsize::new(0));
     let looked = looks.clone();
+    let open_streams = Arc::new(AtomicUsize::new(0));
+    let of_open = open_streams.clone();
     let breaking = from_fn(move |request: Request, next: Next| {
         let (left, opened, slow, looked) = (left.clone(), opened.clone(), slow.clone(), looked.clone());
+        let of_open = of_open.clone();
         async move {
             if request.uri().path().ends_with("/cancel") {
                 tokio::time::sleep(Duration::from_secs(slow.load(Ordering::SeqCst) as u64)).await;
@@ -90,8 +103,11 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
             if response.headers().get(CONTENT_TYPE).is_none_or(|kind| kind != "text/event-stream") {
                 return response;
             }
+            of_open.fetch_add(1, Ordering::SeqCst);
+            let open = OpenStream(of_open);
             let (parts, body) = response.into_parts();
             let chunks = body.into_data_stream().map(move |chunk| {
+                let _ = &open;
                 let chunk: Bytes = chunk.map_err(std::io::Error::other)?;
                 let had = left.load(Ordering::SeqCst);
                 if had != usize::MAX {
@@ -115,6 +131,7 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
         streams,
         slow_stop,
         looks,
+        open_streams,
     };
     let out = s.run(&["login", &format!("http://{}", s.host)], Some(&s.token)).await;
     assert_eq!(code(&out), 0, "{}", stderr(&out));
@@ -851,9 +868,20 @@ fn count(shown: &str, text: &str) -> usize {
     shown.matches(text).count()
 }
 
-/// Longer than what was typed before a question can be taken for the answer to it.
-async fn read_the_question() {
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+/// The number with which the last question at the prompt wants to be answered, once there are so many of them.
+async fn number_of_question(terminal: &Terminal, questions: usize) -> i64 {
+    let whole = |shown: &str| count(shown, "; any other line is a message.\n> ") >= questions;
+    terminal.until("a question with a number", || whole(&terminal.shown())).await;
+    let shown = terminal.shown();
+    let how = shown.lines().rev().find_map(|line| line.strip_prefix("Answer y ")).unwrap();
+    let number = how.split(' ').next().unwrap();
+    assert_eq!(how, format!("{number} or n {number}; any other line is a message."));
+    number.parse().unwrap()
+}
+
+/// The call that a worker has waiting.
+async fn waiting_call(s: &Setup) -> i64 {
+    s.json("/api/v1/threads/1/workers").await[0]["approval"]["step"].as_i64().unwrap()
 }
 
 #[tokio::test]
@@ -914,29 +942,43 @@ async fn a_worker_call_is_approved_from_the_chat() {
     terminal.wait_for("any other line is a message.\n> ").await;
     assert!(terminal.shown().contains(&format!("{} \\u{{202e}}end\"", "x".repeat(200))), "{}", terminal.shown());
 
-    // Any other line is a message, and the question comes again.
-    read_the_question().await;
-    s.model.reply(text("It may."));
-    terminal.type_in("yes, but what does it do?\n");
-    terminal.wait_for("It may.\n> ").await;
-    assert_eq!(s.last_question(), "yes, but what does it do?");
-    terminal.until("a second question", || count(&terminal.shown(), &question) == 2).await;
-    let step = s.json("/api/v1/threads/1/workers").await[0]["approval"]["step"].clone();
-    assert!(step.is_i64());
+    let step = number_of_question(&terminal, 1).await;
+    assert_eq!(step, waiting_call(&s).await);
 
-    read_the_question().await;
+    // Any other line is a message, and then the question comes again without the input.
+    let others =
+        ["yes, but what does it do?".to_owned(), "y".into(), format!("y {}", step + 1), format!("y {step} ok")];
+    for (n, line) in others.iter().enumerate() {
+        s.model.reply(text(&format!("It may {n}.")));
+        terminal.type_in(&format!("{line}\n"));
+        terminal.wait_for(&format!("It may {n}.\n> ")).await;
+        assert_eq!(s.last_question(), *line);
+        assert_eq!(number_of_question(&terminal, n + 2).await, step);
+        assert_eq!(waiting_call(&s).await, step);
+    }
+    assert!(terminal.shown().contains(&format!("> \nWorker {worker} wants to run: ")), "{}", terminal.shown());
+
     s.model.reply(text("It was made."));
     s.model.reply(text("The worker has made it."));
     // An empty line says nothing.
     terminal.type_in("\n");
-    terminal.type_in("y\n");
+    terminal.type_in(&format!("y {step}\n"));
     terminal.wait_for("· Allowed.\n> ").await;
     terminal.wait_for("The worker has made it.\n> ").await;
     let steps = s.json(&format!("/api/v1/runs/{worker}")).await["steps"].clone();
     assert!(steps[1]["output"].as_str().unwrap().contains("made"), "{steps}");
     terminal.type_in("\x04");
     let (code, shown) = terminal.end().await;
-    assert_eq!((code, count(&shown, &question)), (0, 2), "{shown}");
+    assert_eq!((code, count(&shown, &question), count(&shown, "\"command\": ")), (0, 5, 1), "{shown}");
+}
+
+/// Declines a call as somebody at another place would.
+async fn decide_elsewhere(s: &Setup, step: i64) {
+    let uri = format!("/api/v1/steps/{step}/decision");
+    let mut request = support::api::request("POST", &uri, &s.token).header(CONTENT_TYPE, "application/json");
+    request.headers_mut().unwrap().insert("host", s.host.parse().unwrap());
+    let res = s.app.send(request.body(Body::from(json!({"allow": false}).to_string())).unwrap()).await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]
@@ -947,30 +989,26 @@ async fn a_line_that_was_begun_before_the_question_does_not_answer_it() {
     terminal.type_in("yes");
     terminal.wait_for("> yes").await;
     s.app.st.service.resume().await.unwrap();
-    terminal.wait_for("wants to run: ").await;
+    let step = number_of_question(&terminal, 1).await;
+    // However long it takes.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
     s.model.reply(text("Good."));
     terminal.type_in("\n");
     terminal.wait_for("Good.\n> ").await;
     assert_eq!(s.last_question(), "yes");
-    let approval = &s.json("/api/v1/threads/1/workers").await[0]["approval"];
-    assert!(approval["step"].is_i64(), "{approval}");
+    assert_eq!(waiting_call(&s).await, step);
 
     // Declined in the end, and once somebody else has decided, the question is taken back.
-    terminal.until("a second question", || count(&terminal.shown(), "wants to run: ") == 2).await;
-    read_the_question().await;
+    assert_eq!(number_of_question(&terminal, 2).await, step);
     s.model.reply(calls(&[("execute_shell", json!({"command": "echo other"}))]));
-    terminal.type_in("n\n");
+    terminal.type_in(&format!("n {step}\n"));
     terminal.wait_for("· Declined.\n> ").await;
     terminal.wait_for("wants to run: execute_shell echo other").await;
-    let step = s.json("/api/v1/threads/1/workers").await[0]["approval"]["step"].clone();
+    let step = waiting_call(&s).await;
     let ends = CancellationToken::new();
     s.model.reply(text("Then not."));
     s.model.reply(Reply::Once(ends.clone(), "Nothing was made.".into()));
-    let uri = format!("/api/v1/steps/{step}/decision");
-    let mut request = support::api::request("POST", &uri, &s.token).header(CONTENT_TYPE, "application/json");
-    request.headers_mut().unwrap().insert("host", s.host.parse().unwrap());
-    let res = s.app.send(request.body(Body::from(json!({"allow": false}).to_string())).unwrap()).await;
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    decide_elsewhere(&s, step).await;
     terminal.wait_for(" no longer waits for your decision.\n> ").await;
     ends.cancel();
     terminal.wait_for("Nothing was made.\n> ").await;
@@ -1079,12 +1117,11 @@ async fn a_question_that_a_report_has_pushed_up_is_repeated_and_can_be_answered(
     terminal.wait_for("wants to run: ").await;
     s.model.reply(text("The beans are ripe."));
     ends.cancel();
-    terminal.wait_for("The beans are ripe.\n> \n{").await;
-    terminal.until("a second question", || count(&terminal.shown(), "is a message.\n> ") == 2).await;
-    read_the_question().await;
+    terminal.wait_for("The beans are ripe.\n> \nWorker ").await;
+    let step = number_of_question(&terminal, 2).await;
     s.model.reply(text("Made."));
     s.model.reply(text("It was made."));
-    terminal.type_in("y\n");
+    terminal.type_in(&format!("y {step}\n"));
     terminal.wait_for("It was made.\n> ").await;
     terminal.type_in("\x04");
     let (code, shown) = terminal.end().await;
@@ -1116,12 +1153,95 @@ async fn a_call_that_answers_a_report_is_asked_about_too() {
     s.model.reply(calls(&[("execute_shell", json!({"command": "echo picked"}))]));
     s.app.st.service.resume().await.unwrap();
     terminal.wait_for("\nKuang wants to run: execute_shell echo picked\n").await;
-    read_the_question().await;
+    let step = number_of_question(&terminal, 1).await;
     s.model.reply(text("The beans are picked."));
-    terminal.type_in("y\n");
+    terminal.type_in(&format!("y {step}\n"));
     terminal.wait_for("· Allowed.\n> ").await;
     terminal.wait_for("The beans are picked.\n> ").await;
     terminal.type_in("\x04");
     let (code, shown) = terminal.end().await;
     assert_eq!((code, count(&shown, "wants to run"), count(&shown, "are picked.")), (0, 1, 1), "{shown}");
+}
+
+#[tokio::test]
+async fn a_message_behind_a_report_that_waits_leads_to_its_question() {
+    let s = setup_with(|s| s.tools = asking("execute_shell")).await;
+    let mut terminal = chat_with_a_worker(&s).await;
+    s.model.reply(text("They are ripe."));
+    s.model.reply(calls(&[("execute_shell", json!({"command": "echo picked"}))]));
+    s.app.st.service.resume().await.unwrap();
+    number_of_question(&terminal, 1).await;
+    terminal.type_in("and now?\n");
+    terminal.wait_for("\nAllow execute_shell echo picked? [y/N] ").await;
+    // A second call of the same run is asked about too.
+    s.model.reply(calls(&[("execute_shell", json!({"command": "echo washed"}))]));
+    terminal.type_in("y\n");
+    terminal.wait_for("\nAllow execute_shell echo washed? [y/N] ").await;
+    s.model.reply(text("The beans are picked."));
+    s.model.reply(text("The own answer."));
+    terminal.type_in("\n");
+    terminal.wait_for("The beans are picked.\nThe own answer.\n> ").await;
+    assert_eq!(s.last_question(), "and now?");
+    let runs = s.json("/api/v1/threads/1/runs?after=0").await;
+    let report = runs.as_array().unwrap().iter().find(|run| run["unasked"] == true).unwrap()["id"].clone();
+    let steps = s.json(&format!("/api/v1/runs/{report}")).await["steps"].clone();
+    let calls: Vec<&Value> = steps.as_array().unwrap().iter().filter(|step| step["kind"] == "tool").collect();
+    assert_eq!((&calls[0]["status"], calls.len()), (&json!("done"), 2), "{steps}");
+    assert!(calls[1]["output"].as_str().unwrap().contains("The owner declined this call."), "{steps}");
+    terminal.type_in("\x04");
+    let (code, shown) = terminal.end().await;
+    assert_eq!((code, count(&shown, "are picked."), count(&shown, "own answer.")), (0, 1, 1), "{shown}");
+    assert!(!shown.contains("web page"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_report_that_comes_to_its_call_after_the_message_is_asked_about() {
+    let s = setup_with(|s| s.tools = asking("execute_shell")).await;
+    let mut terminal = chat_with_a_worker(&s).await;
+    let (first, second) = (CancellationToken::new(), CancellationToken::new());
+    let call = |command: &str| vec![("execute_shell".to_owned(), json!({"command": command}).to_string())];
+    s.model.reply(text("They are ripe."));
+    s.model.reply(Reply::CallsOnce(first.clone(), call("echo picked")));
+    s.app.st.service.resume().await.unwrap();
+    support::engine::until(|| s.model.requests().len() == 4).await;
+    terminal.type_in("and now?\n");
+    terminal.wait_for("is still being answered").await;
+    first.cancel();
+    terminal.wait_for("\nAllow execute_shell echo picked? [y/N] ").await;
+
+    // Decided elsewhere, it is taken back.
+    s.model.reply(Reply::CallsOnce(second.clone(), call("echo washed")));
+    let runs = s.json("/api/v1/threads/1/runs?after=0").await;
+    let report = runs.as_array().unwrap().iter().find(|run| run["unasked"] == true).unwrap()["id"].clone();
+    let steps = s.json(&format!("/api/v1/runs/{report}")).await["steps"].clone();
+    let step = steps.as_array().unwrap().iter().find(|step| step["status"] == "waiting").unwrap()["id"].clone();
+    decide_elsewhere(&s, step.as_i64().unwrap()).await;
+    terminal.wait_for("[y/N] \n· Kuang no longer waits for your decision.\n").await;
+    second.cancel();
+    terminal.wait_for("\nAllow execute_shell echo washed? [y/N] ").await;
+    s.model.reply(text("The beans are picked."));
+    s.model.reply(text("The own answer."));
+    terminal.type_in("y\n");
+    terminal.wait_for("The beans are picked.\nThe own answer.\n> ").await;
+    terminal.type_in("\x04");
+    assert_eq!(terminal.end().await.0, 0);
+}
+
+#[tokio::test]
+async fn a_stream_that_is_of_no_more_use_is_closed() {
+    let s = setup().await;
+    let mut terminal = chat_with_a_worker(&s).await;
+    support::engine::until(|| s.looks.load(Ordering::SeqCst) > 0 && s.open_streams.load(Ordering::SeqCst) == 1).await;
+    let alice = oc_kit::identity::users::by_username(&s.app.st.pool, "alice").await.unwrap().unwrap().id;
+    let tokens = oc_kit::identity::tokens::list(&s.app.st.pool, alice).await.unwrap();
+    for token in tokens {
+        oc_kit::identity::tokens::revoke(&s.app.st.pool, alice, &token.id, OffsetDateTime::now_utc()).await.unwrap();
+    }
+    s.model.reply(text("They are ripe."));
+    s.model.reply(text("The beans are ripe."));
+    s.app.st.service.resume().await.unwrap();
+    support::engine::until(|| s.open_streams.load(Ordering::SeqCst) == 0).await;
+    terminal.type_in("\x04");
+    let (code, shown) = terminal.end().await;
+    assert_eq!((code, count(&shown, "ripe")), (0, 0), "{shown}");
 }

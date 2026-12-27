@@ -188,7 +188,10 @@ impl From<OcError> for ApiError {
 
 impl From<Error> for ApiError {
     fn from(e: Error) -> Self {
-        Self(e.into())
+        Self(match e {
+            Error::TaskState(sentence) => OcError::Conflict(sentence),
+            e => e.into(),
+        })
     }
 }
 
@@ -403,7 +406,7 @@ async fn tasks(
     Ok(Json(tasks.into_iter().map(|task| TaskView::new(task, st.service.timezone())).collect()))
 }
 
-/// Add a task to a thread, which is then told of it. A refusal is the sentence that the model would read.
+/// Add a task to a thread, which is then told of it. A field that is null or empty counts as left out.
 #[utoipa::path(post, path = "/threads/{id}/tasks", params(("id" = i64, Path)), request_body = TaskArguments,
     responses((status = 201, body = TaskView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 422, body = ErrorBody)))]
@@ -417,9 +420,11 @@ async fn add_task(
     Ok((StatusCode::CREATED, Json(TaskView::new(task, st.service.timezone()))))
 }
 
-/// Change a task that is active or paused. What you leave out stays.
+/// Change a task that is active or paused. What you leave out stays, and null is refused.
 #[utoipa::path(patch, path = "/tasks/{id}", params(("id" = i64, Path)), request_body = TaskArguments,
     responses((status = 200, body = TaskView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 409, description = "The task has been completed, or it was changed at the same moment.",
+            body = ErrorBody),
         (status = 422, body = ErrorBody)))]
 async fn change_task(
     ApiUser(user): ApiUser,
@@ -439,7 +444,8 @@ async fn act_on_task(st: &AppState, user: &User, id: i64, action: TaskAction) ->
 /// Pause a task. A worker that it has started goes on.
 #[utoipa::path(post, path = "/tasks/{id}/pause", params(("id" = i64, Path)),
     responses((status = 200, body = TaskView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
-        (status = 422, body = ErrorBody)))]
+        (status = 409, description = "The task has been completed, or it was changed at the same moment.",
+            body = ErrorBody)))]
 async fn pause_task(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<TaskView> {
     act_on_task(&st, &user, id, TaskAction::Pause).await
 }
@@ -447,6 +453,8 @@ async fn pause_task(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id)
 /// Resume a paused task. What it has missed is not made up for.
 #[utoipa::path(post, path = "/tasks/{id}/resume", params(("id" = i64, Path)),
     responses((status = 200, body = TaskView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 409, description = "The task has been completed, or it was changed at the same moment.",
+            body = ErrorBody),
         (status = 422, body = ErrorBody)))]
 async fn resume_task(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<TaskView> {
     act_on_task(&st, &user, id, TaskAction::Resume).await
@@ -455,14 +463,15 @@ async fn resume_task(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id
 /// Complete a task for good. A worker that it has started goes on.
 #[utoipa::path(post, path = "/tasks/{id}/complete", params(("id" = i64, Path)),
     responses((status = 200, body = TaskView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
-        (status = 422, body = ErrorBody)))]
+        (status = 409, description = "The task was changed at the same moment.", body = ErrorBody)))]
 async fn complete_task(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<TaskView> {
     act_on_task(&st, &user, id, TaskAction::Complete).await
 }
 
 /// Delete a task. A worker that it has started goes on.
 #[utoipa::path(delete, path = "/tasks/{id}", params(("id" = i64, Path)),
-    responses((status = 204), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody)))]
+    responses((status = 204), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 409, description = "The task was changed at the same moment.", body = ErrorBody)))]
 async fn delete_task(
     ApiUser(user): ApiUser,
     State(st): State<AppState>,

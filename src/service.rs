@@ -500,7 +500,9 @@ impl Service {
             Input::Command(command) => {
                 return match self.command(user, thread, command).await {
                     Err(Error::Kit(OcError::Forbidden)) => Ok(Sent::Reply(OWNER_ONLY.to_owned())),
-                    Err(Error::Kit(OcError::Unprocessable(sentence))) => Ok(Sent::Reply(sentence)),
+                    Err(Error::Kit(OcError::Unprocessable(sentence)) | Error::TaskState(sentence)) => {
+                        Ok(Sent::Reply(sentence))
+                    }
                     done => done,
                 };
             }

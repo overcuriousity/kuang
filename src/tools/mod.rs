@@ -154,6 +154,8 @@ impl Toolbox {
 /// Why a call about workers or tasks did nothing.
 pub(crate) enum Refusal {
     Told(Cow<'static, str>),
+    /// It could be done if the task were in another state.
+    State(String),
     Failed(Error),
 }
 
@@ -162,6 +164,7 @@ impl Refusal {
     fn told(self, run: i64, not_possible: &'static str) -> ToolOutput {
         match self {
             Self::Told(sentence) => ToolOutput::failed(sentence),
+            Self::State(sentence) => ToolOutput::failed(sentence),
             Self::Failed(error) => {
                 if !matches!(error, Error::RunEnded) {
                     tracing::error!(run, %error, "a call about workers or tasks failed");
@@ -177,6 +180,7 @@ impl From<Refusal> for Error {
     fn from(refusal: Refusal) -> Self {
         match refusal {
             Refusal::Told(sentence) => OcError::Unprocessable(sentence.into_owned()).into(),
+            Refusal::State(sentence) => Self::TaskState(sentence),
             Refusal::Failed(error) => error,
         }
     }

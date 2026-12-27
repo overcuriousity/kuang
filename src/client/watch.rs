@@ -14,13 +14,15 @@ use crate::tools::path;
 
 /// The workers of a busy thread can change many times a second, and one address may send two requests a second.
 const BETWEEN_LOOKS: Duration = Duration::from_secs(1);
-/// What was typed as fast as this after a question has been begun before it.
-const READING: Duration = Duration::from_secs(1);
 
 pub(super) enum News {
     /// A run that nobody has asked for has ended.
     Ended(Run),
-    Question(Question),
+    Question {
+        question: Question,
+        /// It has not been on the screen yet.
+        is_new: bool,
+    },
     /// The question on the screen was answered elsewhere, or its run was stopped.
     Settled(Question),
 }
@@ -61,7 +63,9 @@ pub(super) struct Watch {
     /// Of a run in `open`.
     own_question: Option<Question>,
     of_workers: Vec<Question>,
-    asked: Option<(Question, Instant)>,
+    asked: Option<Question>,
+    /// The calls that were asked about and are not known to be decided. Their input has been shown.
+    shown: BTreeSet<i64>,
     /// Something else stands below the question by now.
     covered: bool,
 }
@@ -90,6 +94,7 @@ impl Watch {
             own_question: None,
             of_workers: Vec::new(),
             asked: None,
+            shown: BTreeSet::new(),
             covered: false,
         }))
     }
@@ -105,7 +110,10 @@ impl Watch {
                 Ok(Some(news)) => return news,
                 Ok(None) => {}
                 Err(error) if error.may_pass() => self.lose(),
-                Err(_) => self.over = true,
+                Err(_) => {
+                    self.over = true;
+                    self.events = None;
+                }
             }
         }
     }
@@ -226,22 +234,26 @@ impl Watch {
         let mut waiting = self.own_question.iter().chain(&self.of_workers);
         let covered = std::mem::take(&mut self.covered);
         let next = match &self.asked {
-            Some((asked, _)) => waiting.find(|question| question.step == asked.step),
+            Some(asked) => waiting.find(|question| question.step == asked.step),
             None => waiting.next(),
         };
         match next.cloned() {
             Some(_) if self.asked.is_some() && !covered => None,
             Some(question) => {
-                self.asked = Some((question.clone(), Instant::now()));
-                Some(News::Question(question))
+                self.asked = Some(question.clone());
+                Some(News::Question { is_new: self.shown.insert(question.step), question })
             }
-            None => self.asked.take().map(|(asked, _)| News::Settled(asked)),
+            None => {
+                let asked = self.asked.take()?;
+                self.shown.remove(&asked.step);
+                Some(News::Settled(asked))
+            }
         }
     }
 
-    /// The question that a line which was just typed can be an answer to.
-    pub(super) fn asked(&self) -> Option<&Question> {
-        self.asked.as_ref().filter(|(_, at)| at.elapsed() >= READING).map(|(question, _)| question)
+    /// Whether an answer can be meant for this call. The question may have been asked before the last message.
+    pub(super) fn has_asked(&self, step: i64) -> bool {
+        self.shown.contains(&step)
     }
 
     /// The question on the screen no longer counts, and comes again if its call still waits.
@@ -261,6 +273,7 @@ impl Watch {
 
     pub(super) fn decided(&mut self, step: i64) {
         self.asked = None;
+        self.shown.remove(&step);
         self.own_question = self.own_question.take().filter(|question| question.step != step);
         self.of_workers.retain(|question| question.step != step);
         self.look_at_all();

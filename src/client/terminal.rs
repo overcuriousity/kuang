@@ -179,10 +179,12 @@ impl Screen {
     }
 
     /// As [`Screen::ask`], at the prompt of a chat, where what is typed already is kept. The caller shows the prompt.
-    pub(super) fn ask_at_prompt(&mut self, who: &str, line: &str, input: &Value) {
+    /// Without `input`, it is a question that was asked before.
+    pub(super) fn ask_at_prompt(&mut self, who: &str, step: i64, line: &str, input: Option<&Value>) {
         self.end_line();
-        let how = "Type y to allow it or n to decline it; any other line is a message.";
-        self.tell(&format!("{}\n{who} wants to run: {}\n{how}\n", visible(input), call(line)));
+        let input = input.map(|input| format!("{}\n", visible(input))).unwrap_or_default();
+        let how = format!("Answer y {step} or n {step}; any other line is a message.");
+        self.tell(&format!("{input}{who} wants to run: {}\n{how}\n", call(line)));
     }
 
     /// To be called after a typed line, whose Enter has moved the cursor.
@@ -216,6 +218,12 @@ pub(super) fn yes_or_no(line: &str) -> Option<bool> {
     }
 }
 
+/// As [`yes_or_no`], for the call with the number that has to follow, as in `y 345`.
+pub(super) fn numbered_answer(line: &str) -> Option<(i64, bool)> {
+    let (answer, number) = line.trim().split_once(char::is_whitespace)?;
+    Some((number.trim().parse().ok()?, yes_or_no(answer)?))
+}
+
 /// The next line typed at the terminal, or nothing at the end of the input. Takes nothing when it is dropped.
 pub(super) async fn typed_line() -> Option<String> {
     while !typed() {
@@ -228,7 +236,7 @@ pub(super) async fn typed_line() -> Option<String> {
 }
 
 /// Whether a read would give something at once, which can also be the end of the input.
-pub(super) fn typed() -> bool {
+fn typed() -> bool {
     let stdin = io::stdin();
     let now = Timespec { tv_sec: 0, tv_nsec: 0 };
     let ready = event::poll(&mut [PollFd::new(&stdin, PollFlags::IN)], Some(&now));

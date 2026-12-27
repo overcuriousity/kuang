@@ -27,6 +27,8 @@ pub enum Reply {
     Slow(Duration),
     /// Sends the headers, then answers with the text once the token is cancelled.
     Once(CancellationToken, String),
+    /// As `Once`, for calls as in `Calls`.
+    CallsOnce(CancellationToken, Vec<(String, String)>),
     /// Sends what comes before any content of a text answer, goes silent, then finishes it.
     Hold(Duration),
     /// Sends the first content of a text answer, goes silent, then finishes it.
@@ -133,7 +135,7 @@ async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: Heade
         }
         let reply = inner.replies.pop_front();
         let first_call = inner.calls;
-        if let Some(Reply::Calls(_, calls)) = &reply {
+        if let Some(Reply::Calls(_, calls) | Reply::CallsOnce(_, calls)) = &reply {
             inner.calls += calls.len() as u32;
         }
         (reply, first_call, anthropic)
@@ -164,6 +166,17 @@ async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: Heade
             go.cancelled().await;
             drop(open);
         }),
+        Some(Reply::CallsOnce(go, calls)) => {
+            let body = if anthropic {
+                message_events(None, &calls, first_call, "tool_calls")
+            } else {
+                call_events(None, &calls, first_call, usage)
+            };
+            paused(body, 0, async move {
+                go.cancelled().await;
+                drop(open);
+            })
+        }
         // The Messages API opens with `message_start`, `ping` and an empty block, Chat Completions with a role.
         Some(Reply::Hold(wait)) => {
             let body = text_events("ok", "stop", usage);

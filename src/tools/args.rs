@@ -147,6 +147,16 @@ pub(super) fn reference(value: &Value, kind: &str) -> Option<i64> {
 }
 
 pub fn check_args(def: &ToolDef, args: &Map<String, Value>) -> Result<(), String> {
+    let wrong = wrong_args(def, args)?;
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Correct these arguments and call the tool again: {}.", wrong.join("; ")))
+    }
+}
+
+/// What is wrong with each argument that does not fit the schema.
+pub(super) fn wrong_args(def: &ToolDef, args: &Map<String, Value>) -> Result<Vec<String>, String> {
     let mut schema = def.parameters.clone();
     if let Some(schema) = schema.as_object_mut() {
         schema.entry("additionalProperties").or_insert(Value::Bool(false));
@@ -159,11 +169,7 @@ pub fn check_args(def: &ToolDef, args: &Map<String, Value>) -> Result<(), String
         Err(errors) => errors.map(|error| described(def, &error)).collect(),
     };
     wrong.extend(too_large(def, &args));
-    if wrong.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("Correct these arguments and call the tool again: {}.", wrong.join("; ")))
-    }
+    Ok(wrong)
 }
 
 /// JSON Schema takes numbers of any size for integers, but no tool can use these.

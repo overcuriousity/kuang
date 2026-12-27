@@ -148,14 +148,10 @@ impl Chat<'_> {
                 watch::show(screen, &run)?;
                 watch.cover();
             }
-            News::Question(question) => {
-                // Such a line was typed before the question was there, so it must not become the answer to it.
-                if terminal::typed() {
-                    watch.ask_again();
-                    return Ok(());
-                }
+            News::Question { question, is_new } => {
                 terminal::prompt("\n");
-                screen.ask_at_prompt(&question.who(), &question.line, &question.input);
+                let input = is_new.then_some(&question.input);
+                screen.ask_at_prompt(&question.who(), question.step, &question.line, input);
             }
             News::Settled(question) => {
                 terminal::prompt("\n");
@@ -166,12 +162,11 @@ impl Chat<'_> {
         Ok(())
     }
 
-    /// False when the line is not the answer to a question on the screen.
+    /// False when the line is not the answer to a question that was asked, which has to name the call.
     async fn decided(&mut self, line: &str) -> Result<bool, Error> {
         let Self { server, screen, interrupts, watch: Some(watch), .. } = self else { return Ok(false) };
-        let Some((step, allow)) = watch.asked().map(|question| question.step).zip(terminal::yes_or_no(line)) else {
-            return Ok(false);
-        };
+        let answer = terminal::numbered_answer(line).filter(|(step, _)| watch.has_asked(*step));
+        let Some((step, allow)) = answer else { return Ok(false) };
         match interrupts.guard(server.decide(step, allow)).await {
             Ok(()) => {
                 screen.notice(if allow { "Allowed." } else { "Declined." });

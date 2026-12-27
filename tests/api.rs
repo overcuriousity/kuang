@@ -284,11 +284,24 @@ async fn background_work_of_another_user_is_not_found() {
     routes.push(("GET", format!("/threads/{thread}/settings"), None));
     routes.push(("PATCH", format!("/threads/{thread}/settings"), Some(json!({"lite": true}))));
     routes.push(("GET", format!("/threads/{thread}/runs"), None));
+    // The thread in which a worker works is nobody's to look at, also when the worker is one's own.
+    let (_, _, own, _) = background(&a, "alice").await;
+    for worker in [worker, own] {
+        let hidden = Store::new(a.st.pool.clone()).worker(worker).await.unwrap().unwrap().run.thread_id;
+        routes.extend(
+            self::routes(hidden, task, worker, workflow).into_iter().filter(|(_, path, _)| path.contains("/threads/")),
+        );
+        for path in ["settings", "runs", "messages", "events"] {
+            routes.push(("GET", format!("/threads/{hidden}/{path}"), None));
+        }
+        routes.push(("PATCH", format!("/threads/{hidden}/settings"), Some(json!({"lite": true}))));
+    }
     for route in routes {
         let name = format!("{} {}", route.0, route.1);
         assert_eq!(refused(&a, &alice, route).await, (StatusCode::NOT_FOUND, "Not found.".to_owned()), "{name}");
     }
-    assert_eq!(json(get(&a, "/api/v1/tasks?status=all", &alice).await).await, json!([]));
+    let tasks = json(get(&a, "/api/v1/tasks?status=all", &alice).await).await;
+    assert!(tasks.as_array().unwrap().iter().all(|of_alice| of_alice["id"] != task), "{tasks}");
     let store = Store::new(a.st.pool.clone());
     assert_eq!(store.task(task).await.unwrap().unwrap().content, "Water the beans");
     assert!(!store.worker(worker).await.unwrap().unwrap().run.status.has_ended());
@@ -381,7 +394,7 @@ async fn tasks_are_added_changed_and_listed() {
 }
 
 #[tokio::test]
-async fn a_task_is_refused_with_the_sentence_that_the_model_reads() {
+async fn a_task_is_refused_with_a_sentence_for_a_person() {
     let (a, _server, token) = api_app().await;
     let thread = thread(&a, &token, "garden").await;
     let uri = format!("/api/v1/threads/{thread}/tasks");
@@ -401,12 +414,12 @@ async fn a_task_is_refused_with_the_sentence_that_the_model_reads() {
             json!({"content": "a", "schedule_type": "once", "at": "2020-01-01T09:00"}),
             "at: That time has passed; give one after ",
         ),
-        ("POST", &uri, json!({"content": "a", "color": 1}), "Correct these arguments and call the tool again: "),
+        ("POST", &uri, json!({"content": "a", "color": 1}), "Correct these fields: "),
         (
             "POST",
             &uri,
             json!({"content": "a", "status": "paused"}),
-            "The action add does not take status; leave it out.",
+            "Leave status out; a task is paused, resumed and completed at addresses of their own.",
         ),
         (
             "POST",
@@ -430,7 +443,7 @@ async fn a_task_is_refused_with_the_sentence_that_the_model_reads() {
             "PATCH",
             &task,
             json!({"status": "paused"}),
-            "An update does not change the status; use the action complete, pause or resume.",
+            "Leave status out; a task is paused, resumed and completed at addresses of their own.",
         ),
         (
             "PATCH",
@@ -438,13 +451,101 @@ async fn a_task_is_refused_with_the_sentence_that_the_model_reads() {
             json!({"execution_mode": "autonomous_notify"}),
             "execution_mode autonomous_notify needs ai_prompt, which says what is to be done each time.",
         ),
+        ("PATCH", &task, json!({"content": null}), "content cannot be null; leave it out to keep it."),
+        (
+            "PATCH",
+            &task,
+            json!({"content": "b", "profile": null}),
+            "profile cannot be null; leave it out to keep it, or set execution_mode to reminder to take ai_prompt and \
+             profile away.",
+        ),
+        (
+            "PATCH",
+            &task,
+            json!({"content": "b", "at": null}),
+            "at cannot be null; leave it out to keep it, or give schedule_type and everything that belongs to it for a \
+             new schedule.",
+        ),
     ];
     for (method, uri, body, sentence) in wrong {
         let (status, said) = refusal(call(&a, method, uri, &token, Some(&body)).await).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert!(said.starts_with(sentence), "{body}: {said}");
     }
-    assert_eq!(json(get(&a, "/api/v1/tasks", &token).await).await.as_array().unwrap().len(), 1);
+    let tasks = json(get(&a, "/api/v1/tasks", &token).await).await;
+    assert_eq!((tasks.as_array().unwrap().len(), &tasks[0]["content"]), (1, &json!("Prune")));
+}
+
+#[tokio::test]
+async fn a_change_that_the_state_of_a_task_does_not_allow_is_a_conflict() {
+    let (a, _server, token) = api_app().await;
+    let thread = thread(&a, &token, "garden").await;
+    let mut ids = Vec::new();
+    for content in ["Prune", "Water"] {
+        let task = post(&a, &format!("/api/v1/threads/{thread}/tasks"), &token, &json!({"content": content})).await;
+        ids.push(json(task).await["id"].as_i64().unwrap());
+    }
+    let (done, open) = (ids[0], ids[1]);
+    for _ in 0..2 {
+        let res = call(&a, "POST", &format!("/api/v1/tasks/{done}/complete"), &token, None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    let change = || Some(json!({"content": "b"}));
+    let sentence = format!("Task {done} has been completed; add a new one instead.");
+    for route in [
+        ("PATCH", format!("/tasks/{done}"), change()),
+        ("POST", format!("/tasks/{done}/pause"), None),
+        ("POST", format!("/tasks/{done}/resume"), None),
+    ] {
+        let name = format!("{} {}", route.0, route.1);
+        assert_eq!(refused(&a, &token, route).await, (StatusCode::CONFLICT, sentence.clone()), "{name}");
+    }
+    // As if somebody else had always been a moment faster.
+    sqlx::query("CREATE TRIGGER faster BEFORE UPDATE ON tasks BEGIN SELECT RAISE(IGNORE); END")
+        .execute(&a.st.pool)
+        .await
+        .unwrap();
+    for route in [
+        ("POST", format!("/tasks/{open}/pause"), None),
+        ("POST", format!("/tasks/{open}/complete"), None),
+        ("DELETE", format!("/tasks/{open}"), None),
+    ] {
+        let name = format!("{} {}", route.0, route.1);
+        let (status, said) = refused(&a, &token, route).await;
+        assert_eq!((status, said.as_str()), (StatusCode::CONFLICT, CHANGED), "{name}");
+    }
+    let spec = json(get(&a, "/api/v1/openapi.json", &token).await).await;
+    for (method, action) in
+        [("patch", ""), ("delete", ""), ("post", "/pause"), ("post", "/resume"), ("post", "/complete")]
+    {
+        let conflict = &spec["paths"][format!("/api/v1/tasks/{{id}}{action}")][method]["responses"]["409"];
+        assert!(conflict["description"].as_str().is_some_and(|said| !said.is_empty()), "{method} {action}");
+    }
+}
+
+const CHANGED: &str = "The task was changed at the same moment; look at it again before you repeat this.";
+
+#[tokio::test]
+async fn the_openapi_document_names_the_fields_of_a_task_and_their_values() {
+    let (a, _server, token) = api_app().await;
+    let spec = json(get(&a, "/api/v1/openapi.json", &token).await).await;
+    for (path, method) in [("/api/v1/threads/{id}/tasks", "post"), ("/api/v1/tasks/{id}", "patch")] {
+        let body = &spec["paths"][path][method]["requestBody"]["content"]["application/json"]["schema"];
+        assert_eq!(body["$ref"], "#/components/schemas/TaskArguments", "{path}");
+    }
+    let fields = spec["components"]["schemas"]["TaskArguments"]["properties"].as_object().unwrap();
+    let tool = kuang::tools::defs::defs().into_iter().find(|def| def.name == "task").unwrap();
+    let mut expected: Vec<&String> = tool.parameters["properties"].as_object().unwrap().keys().collect();
+    expected.retain(|name| !["action", "task_id", "status", "reason"].contains(&name.as_str()));
+    let mut names: Vec<&String> = fields.keys().collect();
+    names.sort();
+    expected.sort();
+    assert_eq!(names, expected);
+    assert_eq!(fields["schedule_type"]["enum"], json!(["once", "daily", "weekly", "monthly", "interval"]));
+    assert_eq!((&fields["day_of_month"]["minimum"], &fields["day_of_month"]["maximum"]), (&json!(1), &json!(31)));
+    for (name, field) in fields {
+        assert!(field["type"].is_string() && field["description"].is_string(), "{name}: {field}");
+    }
 }
 
 #[tokio::test]

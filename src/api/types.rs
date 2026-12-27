@@ -1,15 +1,17 @@
 //! What goes over the wire. The names of the fields are what clients go by.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
-use utoipa::{IntoParams, ToSchema};
+use utoipa::openapi::{RefOr, Schema};
+use utoipa::{IntoParams, PartialSchema, ToSchema};
 
 use crate::service::{self, RunDetail, WorkerDetail};
 use crate::store::{
     Message, Origin, Role, Run, RunStatus, Setting, Step, StepKind, StepStatus, Task, TaskFilter, TaskMode, TaskStatus,
     Thread, ToolCall, Verdict, Workflow,
 };
+use crate::tools::defs::{TASK, defs};
 use crate::tools::path::{Event, line};
 use crate::tools::tasks::given;
 
@@ -350,11 +352,69 @@ pub(super) struct TaskQuery {
     pub(super) status: Option<StatusOfTasks>,
 }
 
-/// The arguments of the tool `task`, without `action` and `task_id`.
-#[derive(Deserialize, ToSchema)]
+/// The arguments of the tool `task` that say what a task is.
+#[derive(Deserialize)]
 #[serde(transparent)]
-#[schema(value_type = Object, example = json!({"content": "Water the beans", "schedule_type": "daily", "at": "09:00"}))]
 pub(super) struct TaskArguments(pub(super) Map<String, Value>);
+
+const TASK_FIELDS: [(&str, &str); 11] = [
+    ("content", "What the task is. A new task needs it. A reminder gives it to you word for word."),
+    (
+        "schedule_type",
+        "Leave it out for a goal without a time. A change that has it replaces the whole schedule; one without it \
+         changes only the parts of the schedule that it gives.",
+    ),
+    (
+        "at",
+        "Needed for once, daily, weekly and monthly. For once such as `2026-12-28T09:00`, `tomorrow 09:00` or \
+         `in 10 minutes`, otherwise HH:MM, in the time zone of the server.",
+    ),
+    ("day_of_week", "Needed for weekly."),
+    ("day_of_month", "Needed for monthly. A shorter month has it on its last day."),
+    ("interval_seconds", "Needed for interval."),
+    ("window_start", "For interval: the earliest time of day, HH:MM. Only with window_end."),
+    ("window_end", "For interval: the latest time of day, HH:MM. Only with window_start."),
+    (
+        "execution_mode",
+        "reminder gives you the content, and is what a new task has without this. autonomous_notify has a worker do \
+         ai_prompt and tells you the result. autonomous_silent does the same and tells you only of a failure.",
+    ),
+    (
+        "ai_prompt",
+        "Needed for the autonomous modes and only for them: what the worker is to do each time. It does not see the \
+         conversation.",
+    ),
+    (
+        "profile",
+        "Only for the autonomous modes: which tools the worker has. One of `researcher`, `file_worker`, `full_worker` \
+         and `orchestrator`, or of those that `app.profiles` adds. Without one, it is `full_worker`.",
+    ),
+];
+
+impl ToSchema for TaskArguments {}
+
+impl PartialSchema for TaskArguments {
+    /// Types and values are those of the tool.
+    fn schema() -> RefOr<Schema> {
+        let tool = defs().into_iter().find(|def| def.name == TASK);
+        let of_tool = |name: &str| tool.as_ref().map_or(Value::Null, |def| def.parameters["properties"][name].clone());
+        let fields = TASK_FIELDS.into_iter().map(|(name, description)| {
+            let mut field = of_tool(name);
+            field["description"] = description.into();
+            (name.to_owned(), field)
+        });
+        let schema = json!({
+            "type": "object",
+            "description": "What a task is.",
+            "properties": fields.collect::<Map<_, _>>(),
+            "additionalProperties": false,
+            "example": {"content": "Water the beans", "schedule_type": "daily", "at": "09:00"},
+        });
+        serde_json::from_value(schema)
+            .inspect_err(|error| tracing::error!(%error, "the fields of a task cannot be described"))
+            .unwrap_or_else(|_| RefOr::T(Schema::default()))
+    }
+}
 
 #[derive(Serialize, ToSchema)]
 pub(super) struct TaskView {
