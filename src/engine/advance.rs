@@ -143,6 +143,9 @@ impl Engine {
         if run.status.has_ended() {
             return Ok(Advance::Ended(run.status));
         }
+        if run.status == RunStatus::Held {
+            return Err(Error::Impossible);
+        }
         if cancel.is_cancelled() {
             return Ok(Advance::Again);
         }

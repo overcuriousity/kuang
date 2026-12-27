@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE runs SET status = ?1, error = ?2, ended_at = ?3\n               WHERE id = ?4 AND (status = 'held' OR (?1 <> 'skipped' AND status IN ('queued','running','waiting')))\n               RETURNING thread_id, outside AS \"outside: bool\"",
+  "query": "UPDATE runs SET status = ?1, error = ?2, ended_at = ?3\n               WHERE id = ?4 AND ((status = 'held' AND ?1 <> 'done')\n                                  OR (status IN ('queued','running','waiting') AND ?1 <> 'skipped'))\n               RETURNING thread_id, outside AS \"outside: bool\"",
   "describe": {
     "columns": [
       {
@@ -34,5 +34,5 @@
       false
     ]
   },
-  "hash": "69cbc547712f50ade8442c82a3ee75f32b54110fe8b5a01ab40d554dcd923421"
+  "hash": "f3ad5413d7a08cc37f6bc178ece2bdb955c4355400a76dc36dfa674caa3c9cb0"
 }

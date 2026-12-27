@@ -184,9 +184,19 @@ impl Store {
                     .execute(&self.pool)
                     .await?
             }
-            _ => return Err(Error::Impossible),
+            RunStatus::Held
+            | RunStatus::Queued
+            | RunStatus::Done
+            | RunStatus::Failed
+            | RunStatus::Cancelled
+            | RunStatus::Skipped => return Err(Error::Impossible),
         };
         Ok(done.rows_affected() == 1)
+    }
+
+    /// Why nothing can be added to a run that is not open.
+    async fn not_open(&self, run: i64) -> Result<Error, Error> {
+        Ok(if self.run(run).await?.status.has_ended() { Error::RunEnded } else { Error::Impossible })
     }
 
     /// Fails for a run that has ended, so that nothing new happens in it.
@@ -232,8 +242,7 @@ impl Store {
         .await?;
         let Some(row) = row else {
             drop(tx);
-            self.run(run).await?;
-            return Err(Error::RunEnded);
+            return Err(self.not_open(run).await?);
         };
         tx.commit().await?;
         Ok(Step {
@@ -275,8 +284,7 @@ impl Store {
         .await?
         else {
             drop(tx);
-            self.run(run).await?;
-            return Err(Error::RunEnded);
+            return Err(self.not_open(run).await?);
         };
         sqlx::query!(
             "INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, output, started_at, ended_at)
@@ -400,8 +408,8 @@ impl Store {
         Ok(closed)
     }
 
-    /// Closes the run, its unfinished steps and its open tool calls. False when the run had already ended, or is
-    /// to be skipped but no longer held.
+    /// Closes the run, its unfinished steps and its open tool calls. False when the run had already ended. Only a held
+    /// run can be skipped, and it cannot be done; false for these too.
     pub async fn end_run(&self, run: i64, status: RunStatus, error: Option<&str>) -> Result<bool, Error> {
         if !status.has_ended() {
             return Err(Error::Impossible);
@@ -410,7 +418,8 @@ impl Store {
         let mut tx = self.write().await?;
         let Some(ended) = sqlx::query!(
             r#"UPDATE runs SET status = ?1, error = ?2, ended_at = ?3
-               WHERE id = ?4 AND (status = 'held' OR (?1 <> 'skipped' AND status IN ('queued','running','waiting')))
+               WHERE id = ?4 AND ((status = 'held' AND ?1 <> 'done')
+                                  OR (status IN ('queued','running','waiting') AND ?1 <> 'skipped'))
                RETURNING thread_id, outside AS "outside: bool""#,
             status,
             error,

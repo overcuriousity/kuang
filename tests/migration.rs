@@ -69,11 +69,19 @@ async fn rows(pool: &SqlitePool, table: &str, columns: &[String]) -> Vec<String>
     sqlx::query_scalar(AssertSqlSafe(query)).fetch_all(pool).await.unwrap()
 }
 
+/// Without those that SQLite makes for a constraint, which are named by their number.
+async fn indexes(pool: &SqlitePool) -> BTreeSet<String> {
+    let query = "SELECT name FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL";
+    sqlx::query_scalar(query).fetch_all(pool).await.unwrap().into_iter().collect()
+}
+
 #[tokio::test]
 async fn a_stage_one_database_keeps_everything() {
     let dir = tempfile::tempdir().unwrap();
     let pool = stage_one(dir.path()).await;
     fill(&pool).await;
+    let old_indexes = indexes(&pool).await;
+    assert!(old_indexes.contains("runs_open"), "{old_indexes:?}");
     let mut before = Vec::new();
     for table in STAGE_ONE {
         let columns = columns(&pool, table).await;
@@ -88,6 +96,8 @@ async fn a_stage_one_database_keeps_everything() {
     for (table, columns, old) in before {
         assert_eq!(rows(&pool, table, &columns).await, old, "{table}");
     }
+    let new_indexes = indexes(&pool).await;
+    assert!(old_indexes.is_subset(&new_indexes), "{old_indexes:?} {new_indexes:?}");
     let seen: Vec<(i64, i64)> =
         sqlx::query_as("SELECT id, seen_message FROM threads ORDER BY id").fetch_all(&pool).await.unwrap();
     assert_eq!(seen, [(3, 25), (4, 0), (9, 24)]);

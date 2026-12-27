@@ -449,6 +449,27 @@ async fn only_a_run_that_never_started_can_be_skipped() {
     assert_eq!(t.store.run(running).await.unwrap().status, RunStatus::Running);
 }
 
+#[tokio::test]
+async fn a_run_that_never_started_cannot_be_done() {
+    let t = store().await;
+    let run = worker_run(&t.pool, t.user, "dig", "held").await;
+
+    assert!(!t.store.end_run(run, RunStatus::Done, None).await.unwrap());
+
+    assert_eq!(t.store.run(run).await.unwrap().status, RunStatus::Held);
+}
+
+#[tokio::test]
+async fn a_step_in_a_held_run_is_refused_but_not_as_in_one_that_has_ended() {
+    let t = store().await;
+    let run = worker_run(&t.pool, t.user, "dig", "held").await;
+
+    let begun = t.store.begin_step(run, StepKind::Tool, StepStatus::Started, "s", None, &json!({})).await;
+    assert!(matches!(begun, Err(Error::Impossible)), "{begun:?}");
+    let rejected = t.store.reject_call(run, "s", "c", &json!({}), "no").await;
+    assert!(matches!(rejected, Err(Error::Impossible)), "{rejected:?}");
+}
+
 #[test]
 fn a_run_has_ended_in_its_four_last_states_only() {
     use RunStatus::{Cancelled, Done, Failed, Held, Queued, Running, Skipped, Waiting};
