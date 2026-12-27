@@ -550,6 +550,34 @@ async fn a_second_ctrl_c_does_not_wait_for_the_run_to_stop() {
 }
 
 #[tokio::test]
+async fn a_refused_stream_does_not_delay_the_answer() {
+    let s = setup().await;
+    s.streams.store(1, Ordering::SeqCst);
+    s.stream_bytes.store(0, Ordering::SeqCst);
+    s.model.reply(text("Two things."));
+    let start = Instant::now();
+    let out = s.run(&["chat", "go"], None).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "Two things.\n"));
+    assert!(start.elapsed() < Duration::from_secs(6), "{:?}", start.elapsed());
+}
+
+#[tokio::test]
+async fn a_question_can_be_answered_without_a_stream() {
+    let s = setup_with(|s| s.tools = asking("execute_shell")).await;
+    s.streams.store(1, Ordering::SeqCst);
+    s.stream_bytes.store(0, Ordering::SeqCst);
+    s.model.reply(calls(&[("execute_shell", json!({"command": "echo a\u{a0}b"}))]));
+    s.model.reply(text("Well."));
+    let mut terminal = Terminal::open(&s, "chat go");
+    terminal.wait_for("[y/N] ").await;
+    terminal.type_in("y\n");
+    let (code, shown) = terminal.end().await;
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.contains("Allow execute_shell echo a\\u{a0}b? [y/N]"), "{shown}");
+    assert!(shown.ends_with("✓\nWell.\n"), "{shown}");
+}
+
+#[tokio::test]
 async fn an_edited_login_file_is_checked_like_a_new_address() {
     let s = setup().await;
     let good = std::fs::read_to_string(s.login_file()).unwrap();

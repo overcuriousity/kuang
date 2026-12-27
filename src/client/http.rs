@@ -24,7 +24,7 @@ const SILENCE: Duration = Duration::from_secs(45);
 const UNUSED: Duration = Duration::from_secs(5);
 /// Longer waits after a 429 are left to the user.
 const LONGEST_WAIT: Duration = Duration::from_secs(15);
-const WAITS: u32 = 3;
+pub(super) const WAITS: u32 = 3;
 const BODY_BYTES: usize = 64 << 20;
 const REFUSAL_BYTES: usize = 64 << 10;
 const REFUSAL_CHARS: usize = 500;
@@ -204,9 +204,11 @@ impl Server {
         self.read("/status", &query).await
     }
 
-    pub(super) async fn events(&self, thread: i64) -> Result<Events, Error> {
+    /// `waits` says how often to wait when the server asks for it.
+    pub(super) async fn events(&self, thread: i64, waits: u32) -> Result<Events, Error> {
         let path = format!("/threads/{thread}/events");
-        let opened = tokio::time::timeout(ANSWER, self.call(Method::GET, &path, &[], None, None)).await;
+        let opened = self.call_waiting(Method::GET, &path, &[], None, None, waits);
+        let opened = tokio::time::timeout(ANSWER, opened).await;
         let response = opened.unwrap_or_else(|_| Err(self.broken()))?;
         Ok(Events { response, buffer: Vec::new(), opened: Instant::now() })
     }
@@ -223,9 +225,20 @@ impl Server {
         body: Option<&Value>,
         limit: Option<Duration>,
     ) -> Result<Response, Error> {
+        self.call_waiting(method, path, query, body, limit, WAITS).await
+    }
+
+    async fn call_waiting(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+        limit: Option<Duration>,
+        mut waits: u32,
+    ) -> Result<Response, Error> {
         let mut url = self.origin.clone();
         url.set_path(&format!("/api/v1{path}"));
-        let mut waits = 0;
         loop {
             let mut request = self.client.request(method.clone(), url.clone()).query(query);
             if let Some(limit) = limit {
@@ -238,11 +251,11 @@ impl Server {
             if response.status().is_success() {
                 return Ok(response);
             }
-            match pause(&response).filter(|_| waits < WAITS) {
+            match pause(&response).filter(|_| waits > 0) {
                 Some(pause) => tokio::time::sleep(pause).await,
                 None => return Err(self.refusal(response).await),
             }
-            waits += 1;
+            waits -= 1;
         }
     }
 

@@ -77,17 +77,27 @@ impl<'a> Follower<'a> {
     /// `events` must have been opened before the message was sent.
     pub(super) async fn follow(&mut self, events: Events) -> Result<Outcome, Error> {
         let mut events = Some(events);
+        let mut fresh = false;
         let mut patience = Patience::new(Instant::now());
         let start = tokio::time::sleep(START);
         tokio::pin!(start);
         loop {
             let mut decision = None;
-            let look = match &mut events {
-                Some(open) => tokio::select! {
-                    heard = open.next() => match heard {
+            // What happened before a stream was opened is not in it.
+            let look = std::mem::take(&mut fresh) || {
+                let opened = events.as_ref().map(|events| events.opened);
+                let pause = if opened.is_none() { patience.pause() } else { Duration::ZERO };
+                let next = async {
+                    match &mut events {
+                        Some(events) => events.next().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    heard = next => match heard {
                         Some(heard) => self.take(heard)?,
                         None => {
-                            patience.lasted(open.opened.elapsed(), Instant::now());
+                            patience.lasted(opened.map_or(Duration::ZERO, |opened| opened.elapsed()), Instant::now());
                             self.lose(&mut events);
                             false
                         }
@@ -104,17 +114,14 @@ impl<'a> Follower<'a> {
                         self.begun = true;
                         true
                     },
-                },
-                None => {
-                    tokio::time::sleep(patience.pause()).await;
-                    // Without a stream, the run is still asked for.
-                    events = self.server.events(self.thread).await.ok();
-                    true
+                    () = tokio::time::sleep(pause), if opened.is_none() => true,
                 }
             };
+            let mut answered = false;
             if look {
                 match self.server.run(self.run).await {
                     Ok(run) => {
+                        answered = true;
                         patience.answered(Instant::now());
                         match self.see(&run)? {
                             Next::End(outcome) => return Ok(outcome),
@@ -140,6 +147,11 @@ impl<'a> Follower<'a> {
                     Err(error) if error.may_pass() => self.lose(&mut events),
                     Err(error) => return Err(error),
                 }
+            }
+            // Only after the run, because the server may refuse a stream and still tell how the run stands.
+            if look && events.is_none() && answered {
+                events = self.server.events(self.thread, 0).await.ok();
+                fresh = events.is_some();
             }
         }
     }

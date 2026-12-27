@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::config::Login;
 use super::follow::Follower;
-use super::http::{Sent, Server, Thread};
+use super::http::{Sent, Server, Thread, WAITS};
 use super::terminal::{self, Interrupts, Screen, typed_line};
 use super::{Error, Outcome};
 
@@ -117,7 +117,7 @@ impl Chat<'_> {
         let events = tokio::select! {
             biased;
             () = interrupts.next() => return Ok(Outcome::Cancelled),
-            events = server.events(*thread) => events?,
+            events = server.events(*thread, WAITS) => events?,
         };
         let sending = server.send(*thread, text, attachment);
         tokio::pin!(sending);
