@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
 
-use super::http::{Event, Events, Heard, Run, Server, Step};
+use super::http::{Event, Events, Heard, Run, RunStatus, Server, Step};
 use super::terminal::{Screen, typed_line};
 use super::{Error, Outcome};
 use crate::tools::path;
@@ -275,11 +275,11 @@ impl<'a> Follower<'a> {
     }
 
     fn see(&mut self, run: &Run) -> Result<Next, Error> {
-        let outcome = match run.status.as_str() {
-            "done" => Some(Outcome::Done),
-            "failed" => Some(Outcome::Failed),
-            "cancelled" => Some(Outcome::Cancelled),
-            _ => None,
+        let outcome = match run.status {
+            RunStatus::Done => Some(Outcome::Done),
+            RunStatus::Failed => Some(Outcome::Failed),
+            RunStatus::Cancelled | RunStatus::Skipped => Some(Outcome::Cancelled),
+            RunStatus::Queued | RunStatus::Open => None,
         };
         let answer = run.reply.as_ref().map_or("", |reply| &reply.text);
         let draft = std::mem::take(&mut self.unclear).then(|| self.text.draft().to_owned());
@@ -312,7 +312,7 @@ impl<'a> Follower<'a> {
             self.finish(outcome, run, answer)?;
             return Ok(Next::End(outcome));
         }
-        if run.status == "queued" && !std::mem::replace(&mut self.told_of_queue, true) {
+        if run.status == RunStatus::Queued && !std::mem::replace(&mut self.told_of_queue, true) {
             self.screen.notice(
                 "An earlier message in this thread is still being answered or waits for your decision on the web page.",
             );

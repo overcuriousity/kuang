@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", user_id, name, origin AS \"origin: Origin\",\n                      created_at AS \"created_at: OffsetDateTime\", updated_at AS \"updated_at: OffsetDateTime\"\n               FROM threads WHERE id = ? AND user_id = ?",
+  "query": "SELECT id AS \"id!\", user_id, name, origin AS \"origin: Origin\",\n                      created_at AS \"created_at: OffsetDateTime\", updated_at AS \"updated_at: OffsetDateTime\"\n               FROM threads WHERE user_id = ? AND name = ? AND origin <> 'worker'",
   "describe": {
     "columns": [
       {
@@ -82,5 +82,5 @@
       false
     ]
   },
-  "hash": "e37fe98cbaf082c46e2c4ba337b3e4cc02e7e771f2e3d51a52db35837e76917d"
+  "hash": "2b0ad03a78646e7d642a41338f289fd09011bab8958b5539bfeb5e9a959ebc97"
 }

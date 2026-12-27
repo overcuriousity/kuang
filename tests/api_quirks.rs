@@ -95,6 +95,7 @@ async fn a_field_that_is_not_known_or_missing_is_named() {
     for (uri, body, field) in [
         ("/api/v1/threads", json!({"origin": "web", "colour": "red"}), "colour"),
         ("/api/v1/threads", json!({"name": "garden"}), "origin"),
+        ("/api/v1/threads", json!({"name": "garden", "origin": "worker"}), "worker"),
         ("/api/v1/steps/1/decision", json!({}), "allow"),
     ] {
         let (status, sentence) = refusal(post(&a, uri, &token, &body).await).await;

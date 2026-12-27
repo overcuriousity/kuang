@@ -140,7 +140,7 @@ impl Engine {
     async fn step(&self, run: i64, cancel: &CancellationToken) -> Result<Advance, Error> {
         let store = &self.parts.store;
         let run = store.run(run).await?;
-        if has_ended(run.status) {
+        if run.status.has_ended() {
             return Ok(Advance::Ended(run.status));
         }
         if cancel.is_cancelled() {
@@ -398,7 +398,7 @@ impl Engine {
     /// Where the run stands now, which someone else may have ended.
     pub(super) async fn standing(&self, run: i64) -> Result<Advance, Error> {
         let status = self.parts.store.run(run).await?.status;
-        Ok(if has_ended(status) { Advance::Ended(status) } else { Advance::Again })
+        Ok(if status.has_ended() { Advance::Ended(status) } else { Advance::Again })
     }
 
     fn send(&self, run: &Run, event: Event) {
@@ -473,10 +473,6 @@ impl Writing<'_> {
             self.engine.send(self.run, Event::DraftDropped);
         }
     }
-}
-
-fn has_ended(status: RunStatus) -> bool {
-    matches!(status, RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled)
 }
 
 fn is_waiting(step: &Step) -> bool {

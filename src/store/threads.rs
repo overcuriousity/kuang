@@ -7,7 +7,11 @@ use crate::error::Error;
 
 impl Store {
     /// Opens the thread of this name or creates it. Without a name the thread is always new.
+    /// Not for workers: what is opened by name must not be one of theirs.
     pub async fn thread(&self, user: i64, name: Option<&str>, origin: Origin) -> Result<Thread, Error> {
+        if origin == Origin::Worker {
+            return Err(Error::Impossible);
+        }
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
         let name = match name {
@@ -16,7 +20,7 @@ impl Store {
         };
         sqlx::query!(
             "INSERT INTO threads (user_id, name, origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT (user_id, name) DO NOTHING",
+             ON CONFLICT (user_id, name) WHERE origin <> 'worker' DO NOTHING",
             user,
             name,
             origin,
@@ -29,7 +33,7 @@ impl Store {
             Thread,
             r#"SELECT id AS "id!", user_id, name, origin AS "origin: Origin",
                       created_at AS "created_at: OffsetDateTime", updated_at AS "updated_at: OffsetDateTime"
-               FROM threads WHERE user_id = ? AND name = ?"#,
+               FROM threads WHERE user_id = ? AND name = ? AND origin <> 'worker'"#,
             user,
             name
         )
@@ -45,7 +49,7 @@ impl Store {
             Thread,
             r#"SELECT id AS "id!", user_id, name, origin AS "origin: Origin",
                       created_at AS "created_at: OffsetDateTime", updated_at AS "updated_at: OffsetDateTime"
-               FROM threads WHERE user_id = ? AND origin = ?
+               FROM threads WHERE user_id = ? AND origin = ? AND origin <> 'worker'
                ORDER BY julianday(updated_at) DESC, id DESC LIMIT 1"#,
             user,
             origin
@@ -59,19 +63,21 @@ impl Store {
             Thread,
             r#"SELECT id AS "id!", user_id, name, origin AS "origin: Origin",
                       created_at AS "created_at: OffsetDateTime", updated_at AS "updated_at: OffsetDateTime"
-               FROM threads WHERE user_id = ? ORDER BY julianday(updated_at) DESC, id DESC"#,
+               FROM threads WHERE user_id = ? AND origin <> 'worker'
+               ORDER BY julianday(updated_at) DESC, id DESC"#,
             user
         )
         .fetch_all(&self.pool)
         .await?)
     }
 
+    /// Not found when it is the thread of a worker, so that no way in leads to one.
     pub async fn owned_thread(&self, user: i64, id: i64) -> Result<Thread, Error> {
         sqlx::query_as!(
             Thread,
             r#"SELECT id AS "id!", user_id, name, origin AS "origin: Origin",
                       created_at AS "created_at: OffsetDateTime", updated_at AS "updated_at: OffsetDateTime"
-               FROM threads WHERE id = ? AND user_id = ?"#,
+               FROM threads WHERE id = ? AND user_id = ? AND origin <> 'worker'"#,
             id,
             user
         )
@@ -92,7 +98,7 @@ async fn free_name(db: &mut SqliteConnection, user: i64, now: OffsetDateTime) ->
     );
     let mut name = base.clone();
     let mut n = 1;
-    while sqlx::query!("SELECT id FROM threads WHERE user_id = ? AND name = ?", user, name)
+    while sqlx::query!("SELECT id FROM threads WHERE user_id = ? AND name = ? AND origin <> 'worker'", user, name)
         .fetch_optional(&mut *db)
         .await?
         .is_some()

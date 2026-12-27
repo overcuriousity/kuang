@@ -16,7 +16,7 @@ use crate::engine::prompt::Prompts;
 use crate::engine::{Compacted, Engine, Runner, TEXT_CUT_OFF, recover, to_the_end};
 use crate::error::Error;
 use crate::llm::NamedBackend;
-use crate::store::{Message, NewMessage, Origin, Role, Run, RunStatus, Step, Store, Thread, Turn, Verdict};
+use crate::store::{Message, NewMessage, Origin, Role, Run, Step, Store, Thread, Turn, Verdict};
 use crate::tools::path::{Envelope, marked};
 
 const ATTACHMENT_CHARS: usize = 200_000;
@@ -254,10 +254,10 @@ impl Service {
             if decided {
                 return Ok(());
             }
-            Err(match parts.store.run(run.id).await?.status {
-                RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled => Error::RunEnded,
-                _ => OcError::Conflict("This call has already been decided.".into()).into(),
-            })
+            if parts.store.run(run.id).await?.status.has_ended() {
+                return Err(Error::RunEnded);
+            }
+            Err(OcError::Conflict("This call has already been decided.".into()).into())
         })
         .await
     }

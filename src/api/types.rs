@@ -38,18 +38,35 @@ impl From<Thread> for ThreadView {
     }
 }
 
+/// Where a client of this API can be. The other origins are the server's own.
+#[derive(Clone, Copy, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ClientOrigin {
+    Web,
+    Terminal,
+}
+
+impl From<ClientOrigin> for Origin {
+    fn from(origin: ClientOrigin) -> Self {
+        match origin {
+            ClientOrigin::Web => Self::Web,
+            ClientOrigin::Terminal => Self::Terminal,
+        }
+    }
+}
+
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OpenThread {
     /// Without one, the thread is new and gets a name.
     pub(super) name: Option<String>,
-    pub(super) origin: Origin,
+    pub(super) origin: ClientOrigin,
 }
 
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub(super) struct Latest {
-    pub(super) origin: Origin,
+    pub(super) origin: ClientOrigin,
 }
 
 #[derive(Serialize, ToSchema)]

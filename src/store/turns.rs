@@ -3,7 +3,9 @@ use time::OffsetDateTime;
 
 use super::messages::MessageRow;
 use super::runs::StepRow;
-use super::{Beginning, Message, Role, Run, RunStatus, Step, StepKind, StepStatus, Store, ToolCall, Turn, Verdict};
+use super::{
+    Beginning, Message, Role, Run, RunKind, RunStatus, Step, StepKind, StepStatus, Store, ToolCall, Turn, Verdict,
+};
 use crate::error::Error;
 
 impl Store {
@@ -11,10 +13,10 @@ impl Store {
     pub async fn turns_before(&self, thread: i64, before: i64, limit: u32) -> Result<Vec<Turn>, Error> {
         let mut runs = sqlx::query_as!(
             Run,
-            r#"SELECT id AS "id!", thread_id, status AS "status: RunStatus", verdict AS "verdict: Verdict", error,
-                      outside AS "outside: bool", rounds AS "rounds: u32", tokens AS "tokens: u64",
-                      active_ms AS "active_ms: u64", created_at AS "created_at: OffsetDateTime",
-                      ended_at AS "ended_at: OffsetDateTime"
+            r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
+                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
+                      created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM runs WHERE thread_id = ? AND id < ? ORDER BY id DESC LIMIT ?"#,
             thread,
             before,

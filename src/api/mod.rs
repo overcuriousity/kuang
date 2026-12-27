@@ -261,7 +261,7 @@ async fn open_thread(
     State(st): State<AppState>,
     Sends(body): Sends<OpenThread>,
 ) -> Answer<ThreadView> {
-    Ok(Json(st.service.open_thread(&user, body.name.as_deref(), body.origin).await?.into()))
+    Ok(Json(st.service.open_thread(&user, body.name.as_deref(), body.origin.into()).await?.into()))
 }
 
 /// The thread of this origin that was used last.
@@ -272,7 +272,7 @@ async fn latest_thread(
     State(st): State<AppState>,
     Query(query): Query<Latest>,
 ) -> Answer<ThreadView> {
-    Ok(Json(st.service.latest_thread(&user, query.origin).await?.into()))
+    Ok(Json(st.service.latest_thread(&user, query.origin.into()).await?.into()))
 }
 
 /// The messages of a thread in the order they were saved, at most 200 at once. A full page may have more behind it.

@@ -53,9 +53,22 @@ pub(super) enum Sent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RunStatus {
+    Queued,
+    Done,
+    Failed,
+    Cancelled,
+    Skipped,
+    /// Still going on. An unknown one counts as that too, because the end of a run must not be made up.
+    #[serde(other)]
+    Open,
+}
+
 #[derive(Deserialize)]
 pub(super) struct Run {
-    pub(super) status: String,
+    pub(super) status: RunStatus,
     pub(super) error: Option<String>,
     pub(super) steps: Vec<Step>,
     pub(super) reply: Option<Reply>,
@@ -363,6 +376,20 @@ fn parse(block: &str) -> Option<Heard> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_status_that_is_not_known_is_read_as_still_going_on() {
+        let run = |status: &str| {
+            let run = json!({"id": 1, "status": status, "error": null, "steps": [], "reply": null});
+            serde_json::from_value::<Run>(run).ok().map(|run| run.status)
+        };
+        for status in ["held", "running", "waiting", "postponed"] {
+            assert_eq!(run(status), Some(RunStatus::Open), "{status}");
+        }
+        assert_eq!(run("queued"), Some(RunStatus::Queued));
+        assert_eq!(run("skipped"), Some(RunStatus::Skipped));
+        assert_eq!(run("done"), Some(RunStatus::Done));
+    }
 
     #[test]
     fn unknown_events_are_skipped_and_resync_is_not_parsed() {

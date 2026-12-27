@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO threads (user_id, name, origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?)\n             ON CONFLICT (user_id, name) WHERE origin <> 'worker' DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "8ce3ebb5f11aadcb2962c6cabb7e42ca4fa334c4fb0a5d9c3611913b08745dff"
+}

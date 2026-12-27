@@ -159,3 +159,25 @@ impl TestStore {
 pub async fn add_user(pool: &sqlx::SqlitePool, name: &str) -> i64 {
     oc_kit::identity::users::create(pool, name, name, false, None, now()).await.unwrap().id
 }
+
+/// A run in a hidden thread of its own.
+pub async fn worker_run(pool: &sqlx::SqlitePool, user: i64, name: &str, status: &str) -> i64 {
+    let thread = sqlx::query(
+        "INSERT INTO threads (user_id, name, origin, created_at, updated_at) VALUES (?, ?, 'worker', ?3, ?3)",
+    )
+    .bind(user)
+    .bind(name)
+    .bind(now())
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    sqlx::query("INSERT INTO runs (thread_id, kind, status, hops, created_at) VALUES (?, 'worker', ?, 1, ?)")
+        .bind(thread)
+        .bind(status)
+        .bind(now())
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid()
+}

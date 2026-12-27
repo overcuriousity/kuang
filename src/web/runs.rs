@@ -16,7 +16,7 @@ use super::{Ctx, Fields, Hx, Id, workbench};
 use crate::engine::prompt::zoned;
 use crate::service::RunDetail;
 use crate::state::AppState;
-use crate::store::{RunStatus, Step};
+use crate::store::{RunKind, RunStatus, Step};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -65,29 +65,37 @@ impl From<Step> for StepView {
 
 async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, OcError> {
     let RunDetail { run, steps, .. } = st.service.run(&ctx.user, id).await?;
-    let thread = st.service.thread(&ctx.user, run.thread_id).await?;
-    let place = format!("/threads/{}", thread.id);
+    // The thread of a worker is hidden, so there is nowhere to lead to.
+    let thread = match run.kind {
+        RunKind::Worker => None,
+        _ => Some(st.service.thread(&ctx.user, run.thread_id).await?),
+    };
     let status = match run.status {
+        RunStatus::Held => "Not released yet",
         RunStatus::Queued => "Waiting to start",
         RunStatus::Running if !waits(&steps) => "Under way",
+        RunStatus::Running | RunStatus::Waiting if thread.is_none() => "Waits for approval",
         RunStatus::Running | RunStatus::Waiting => "Waits for approval in the thread",
         RunStatus::Done => "Answered",
         RunStatus::Failed => "Failed",
         RunStatus::Cancelled => "Stopped",
+        RunStatus::Skipped => "Skipped",
     };
-    let mut rows = vec![
-        Fact::new("Status", status),
-        Fact::new("Thread", thread.name.clone()).href(format!("{place}#run-{id}")),
-        Fact::new("Started", started(run.created_at, &st.settings.timezone)),
-        Fact::new("Tokens", run.tokens.to_string()),
-    ];
-    if let Some(ended) = run.ended_at {
-        rows.insert(3, Fact::new("Duration", duration(run.created_at, ended)));
+    let title = format!("Run {id}");
+    let mut trail = vec![(format!("/runs/{id}"), title.clone())];
+    let mut rows = vec![Fact::new("Status", status)];
+    if let Some(thread) = thread {
+        let place = format!("/threads/{}", thread.id);
+        rows.push(Fact::new("Thread", thread.name.clone()).href(format!("{place}#run-{id}")));
+        trail.insert(0, (place, thread.name));
     }
+    rows.push(Fact::new("Started", started(run.created_at, &st.settings.timezone)));
+    if let Some(ended) = run.ended_at {
+        rows.push(Fact::new("Duration", duration(run.created_at, ended)));
+    }
+    rows.push(Fact::new("Tokens", run.tokens.to_string()));
     let steps = steps.into_iter().map(StepView::from).collect();
     let body = Html::render(&RunPage { id, facts: Facts { rows }, error: run.error, steps });
-    let title = format!("Run {id}");
-    let trail = [(place, thread.name), (format!("/runs/{id}"), title.clone())];
     Ok(workbench(&st, &ctx, &trail, &title, body))
 }
 
@@ -121,18 +129,23 @@ async fn decide(
     Fields(decision): Fields<Decision>,
 ) -> Result<Response, OcError> {
     st.service.decide(&ctx.user, id, decision.allow).await?;
-    Ok(done(hx, decision.thread))
+    Ok(done(hx, &format!("/threads/{}", decision.thread)))
 }
 
 async fn cancel(State(st): State<AppState>, ctx: Ctx, Hx(hx): Hx, Id(id): Id) -> Result<Response, OcError> {
     st.service.cancel(&ctx.user, id).await?;
-    Ok(done(hx, st.service.turn(&ctx.user, id).await?.run.thread_id))
+    let run = st.service.run(&ctx.user, id).await?.run;
+    let place = match run.kind {
+        RunKind::Worker => format!("/runs/{id}"),
+        _ => format!("/threads/{}", run.thread_id),
+    };
+    Ok(done(hx, &place))
 }
 
 /// The page hears of the change through its stream.
-fn done(hx: bool, thread: i64) -> Response {
+fn done(hx: bool, place: &str) -> Response {
     if hx {
         return StatusCode::NO_CONTENT.into_response();
     }
-    Redirect::to(&format!("/threads/{thread}")).into_response()
+    Redirect::to(place).into_response()
 }

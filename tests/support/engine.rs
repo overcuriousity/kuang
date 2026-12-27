@@ -116,7 +116,7 @@ impl Fixture {
 
     /// The run once a runner has ended it.
     pub async fn ended(&self, run: i64) -> Run {
-        self.once(run, |status| matches!(status, RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled)).await
+        self.once(run, RunStatus::has_ended).await
     }
 
     pub async fn once(&self, run: i64, reached: impl Fn(RunStatus) -> bool) -> Run {

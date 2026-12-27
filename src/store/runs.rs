@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 
 use super::messages::{self, insert};
 use super::threads::touch;
-use super::{NewMessage, Role, Run, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, Usage, Verdict};
+use super::{NewMessage, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, Usage, Verdict};
 use crate::error::Error;
 
 const NOT_DONE: &str = "Not done: the run was stopped.";
@@ -34,10 +34,10 @@ impl Store {
     pub async fn next_run(&self, thread: i64) -> Result<Option<Run>, Error> {
         Ok(sqlx::query_as!(
             Run,
-            r#"SELECT id AS "id!", thread_id, status AS "status: RunStatus", verdict AS "verdict: Verdict", error,
-                      outside AS "outside: bool", rounds AS "rounds: u32", tokens AS "tokens: u64",
-                      active_ms AS "active_ms: u64", created_at AS "created_at: OffsetDateTime",
-                      ended_at AS "ended_at: OffsetDateTime"
+            r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
+                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
+                      created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting') ORDER BY id LIMIT 1"#,
             thread
         )
@@ -76,10 +76,21 @@ impl Store {
         .await?)
     }
 
+    /// Also one of a worker, whose thread the user cannot open.
     pub async fn owned_run(&self, user: i64, id: i64) -> Result<Run, Error> {
-        let run = self.run(id).await?;
-        self.owned_thread(user, run.thread_id).await?;
-        Ok(run)
+        sqlx::query_as!(
+            Run,
+            r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
+                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
+                      created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
+               FROM runs WHERE id = ? AND thread_id IN (SELECT id FROM threads WHERE user_id = ?)"#,
+            id,
+            user
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::Kit(OcError::NotFound))
     }
 
     /// The run of a step, if it is in a thread of the user.
@@ -148,10 +159,10 @@ impl Store {
     pub async fn run(&self, id: i64) -> Result<Run, Error> {
         sqlx::query_as!(
             Run,
-            r#"SELECT id AS "id!", thread_id, status AS "status: RunStatus", verdict AS "verdict: Verdict", error,
-                      outside AS "outside: bool", rounds AS "rounds: u32", tokens AS "tokens: u64",
-                      active_ms AS "active_ms: u64", created_at AS "created_at: OffsetDateTime",
-                      ended_at AS "ended_at: OffsetDateTime"
+            r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
+                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
+                      created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM runs WHERE id = ?"#,
             id
         )
@@ -173,9 +184,7 @@ impl Store {
                     .execute(&self.pool)
                     .await?
             }
-            RunStatus::Queued | RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled => {
-                return Err(Error::Impossible);
-            }
+            _ => return Err(Error::Impossible),
         };
         Ok(done.rows_affected() == 1)
     }
@@ -391,16 +400,17 @@ impl Store {
         Ok(closed)
     }
 
-    /// Closes the run, its unfinished steps and its open tool calls. False when the run had already ended.
+    /// Closes the run, its unfinished steps and its open tool calls. False when the run had already ended, or is
+    /// to be skipped but no longer held.
     pub async fn end_run(&self, run: i64, status: RunStatus, error: Option<&str>) -> Result<bool, Error> {
-        if matches!(status, RunStatus::Queued | RunStatus::Running | RunStatus::Waiting) {
+        if !status.has_ended() {
             return Err(Error::Impossible);
         }
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
         let Some(ended) = sqlx::query!(
-            r#"UPDATE runs SET status = ?, error = ?, ended_at = ?
-               WHERE id = ? AND status IN ('queued','running','waiting')
+            r#"UPDATE runs SET status = ?1, error = ?2, ended_at = ?3
+               WHERE id = ?4 AND (status = 'held' OR (?1 <> 'skipped' AND status IN ('queued','running','waiting')))
                RETURNING thread_id, outside AS "outside: bool""#,
             status,
             error,
@@ -501,10 +511,10 @@ pub(super) async fn queue(
     let run = sqlx::query_as!(
         Run,
         r#"INSERT INTO runs (thread_id, kind, status, outside, created_at) VALUES (?, 'chat', 'queued', ?, ?)
-           RETURNING id AS "id!", thread_id, status AS "status: RunStatus", verdict AS "verdict: Verdict", error,
-                     outside AS "outside: bool", rounds AS "rounds: u32", tokens AS "tokens: u64",
-                     active_ms AS "active_ms: u64", created_at AS "created_at: OffsetDateTime",
-                     ended_at AS "ended_at: OffsetDateTime""#,
+           RETURNING id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
+                     verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                     rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
+                     created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime""#,
         thread,
         first.outside,
         now
@@ -559,7 +569,7 @@ pub(super) async fn close_step(
             outside: false,
         });
     }
-    let rounds = u32::from(matches!(ended.kind, StepKind::Model | StepKind::Compaction));
+    let rounds = u32::from(matches!(ended.kind, StepKind::Model | StepKind::Compaction | StepKind::Translation));
     let tokens = i64::from(end.usage.input) + i64::from(end.usage.output);
     let elapsed = i64::try_from(end.elapsed.as_millis()).unwrap_or(i64::MAX);
     let run = sqlx::query!(

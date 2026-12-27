@@ -5,24 +5,50 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
     Web,
     Terminal,
+    /// Hidden: only the page of its run shows what is in it.
+    Worker,
+    Matrix,
+    Signal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub enum RunKind {
+    Chat,
+    Worker,
+    Notice,
+    Nightly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
+    /// Not released yet, so nothing may start it.
+    Held,
     Queued,
     Running,
     Waiting,
     Done,
     Failed,
     Cancelled,
+    /// Never started, and never will.
+    Skipped,
+}
+
+impl RunStatus {
+    pub fn has_ended(self) -> bool {
+        match self {
+            Self::Held | Self::Queued | Self::Running | Self::Waiting => false,
+            Self::Done | Self::Failed | Self::Cancelled | Self::Skipped => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
@@ -43,6 +69,7 @@ pub enum StepKind {
     Tool,
     Check,
     Compaction,
+    Translation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
@@ -93,11 +120,14 @@ pub struct Thread {
 pub struct Run {
     pub id: i64,
     pub thread_id: i64,
+    pub kind: RunKind,
     pub status: RunStatus,
     pub verdict: Verdict,
     pub error: Option<String>,
     /// The run has seen content that did not come from its user.
     pub outside: bool,
+    /// How many times in a row a report of workers, and not a user, has led to a run.
+    pub hops: u32,
     pub rounds: u32,
     pub tokens: u64,
     pub active_ms: u64,
