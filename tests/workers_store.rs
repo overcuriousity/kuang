@@ -984,3 +984,27 @@ async fn runs_that_end_while_the_store_settles_lose_nothing() {
         assert_eq!(f.reports().await.len(), 1, "round {round}");
     }
 }
+
+#[tokio::test]
+async fn the_keeper_does_not_read_through_all_that_has_ever_run() {
+    let f = fixture().await;
+    let mut looked_at = 0;
+    for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.sqlx")).unwrap() {
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
+        let query = saved["query"].as_str().unwrap();
+        // Those of every round name their index.
+        if !query.contains("INDEXED BY") {
+            continue;
+        }
+        looked_at += 1;
+        let plan = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&f.t.pool).await.unwrap();
+        for (.., step) in plan {
+            assert!(
+                !step.starts_with("SCAN") || step.contains(" INDEX runs_") || step.contains(" INDEX workflows_open"),
+                "{step}: {query}"
+            );
+        }
+    }
+    assert_eq!(looked_at, 7);
+}

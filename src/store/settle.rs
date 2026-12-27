@@ -88,6 +88,8 @@ impl Pass {
     }
 }
 
+// The queries name their index, because in every round the keeper asks for the few that are open, and SQLite would look
+// through all that have ever been. What is `CROSS JOIN` is read in this order.
 impl Store {
     /// Moves all workers and workflows on as far as they can go at the time `now`. Fails only when there is nothing to
     /// do for the caller.
@@ -123,7 +125,7 @@ impl Store {
     /// The runs of workers that somebody has cancelled, or whose parent has ended, and that go on nevertheless.
     pub(crate) async fn to_stop(&self) -> Result<Vec<i64>, Error> {
         Ok(sqlx::query_scalar!(
-            r#"SELECT w.run_id AS "run_id!" FROM workers w JOIN runs r ON r.id = w.run_id
+            r#"SELECT w.run_id AS "run_id!" FROM runs r INDEXED BY runs_open CROSS JOIN workers w ON w.run_id = r.id
                LEFT JOIN runs p ON p.id = w.parent_run
                WHERE r.status IN ('queued','running','waiting')
                AND (w.cancel OR (p.kind = 'worker' AND p.status IN ('done','failed','cancelled','skipped')))
@@ -230,11 +232,12 @@ async fn cancel_held(
     pass: &mut Pass,
 ) -> Result<Option<Changes>, Error> {
     let held = sqlx::query!(
-        r#"SELECT w.run_id AS "run_id!", f.thread_id FROM workers w JOIN runs r ON r.id = w.run_id
+        r#"SELECT w.run_id AS "run_id!", f.thread_id
+           FROM runs r INDEXED BY runs_held CROSS JOIN workers w ON w.run_id = r.id
            JOIN workflows f ON f.id = w.workflow_id LEFT JOIN runs p ON p.id = w.parent_run
            WHERE r.status = 'held' AND (w.cancel OR (p.status = 'cancelled' AND NOT w.ready)
                  OR (p.kind = 'worker' AND p.status IN ('done','failed','cancelled','skipped')))
-           ORDER BY w.run_id"#
+           ORDER BY r.id"#
     )
     .fetch_all(&mut *db)
     .await?;
@@ -247,7 +250,7 @@ async fn cancel_held(
 async fn count_as_ready(db: &mut SqliteConnection) -> Result<(), Error> {
     sqlx::query!(
         "UPDATE workers SET ready = 1 WHERE NOT ready
-         AND EXISTS (SELECT 1 FROM runs WHERE id = workers.run_id AND status = 'held')
+         AND run_id IN (SELECT id FROM runs INDEXED BY runs_held WHERE status = 'held')
          AND EXISTS (SELECT 1 FROM runs WHERE id = workers.parent_run AND status IN ('done','failed'))"
     )
     .execute(db)
@@ -265,8 +268,9 @@ async fn release_or_skip(
         r#"SELECT w.run_id AS "run_id!", w.workflow_id, w.objective, w.context,
                   w.not_before AS "not_before: OffsetDateTime", w.run_if_failed AS "run_if_failed: bool",
                   f.thread_id
-           FROM workers w JOIN runs r ON r.id = w.run_id JOIN workflows f ON f.id = w.workflow_id
-           WHERE r.status = 'held' AND w.ready ORDER BY w.run_id"#
+           FROM runs r INDEXED BY runs_held CROSS JOIN workers w ON w.run_id = r.id
+           JOIN workflows f ON f.id = w.workflow_id
+           WHERE r.status = 'held' AND w.ready ORDER BY r.id"#
     )
     .fetch_all(&mut *db)
     .await?;
@@ -364,7 +368,8 @@ async fn end_workflow(
     pass: &mut Pass,
 ) -> Result<Option<Changes>, Error> {
     let through = sqlx::query!(
-        r#"SELECT f.id AS "id!", f.thread_id, f.parent_run, f.task_id FROM workflows f
+        r#"SELECT f.id AS "id!", f.thread_id, f.parent_run, f.task_id
+           FROM workflows f INDEXED BY workflows_open
            WHERE f.status = 'open' AND NOT EXISTS (
              SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id
              WHERE w.workflow_id = f.id AND r.status IN ('held','queued','running','waiting'))

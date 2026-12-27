@@ -322,7 +322,7 @@ impl Store {
     /// The threads of workers that have started and not ended.
     pub async fn busy_worker_threads(&self) -> Result<Vec<i64>, Error> {
         Ok(sqlx::query_scalar!(
-            "SELECT thread_id FROM runs WHERE kind = 'worker' AND status IN ('queued','running','waiting')
+            "SELECT thread_id FROM runs INDEXED BY runs_open WHERE kind = 'worker' AND status IN ('queued','running','waiting')
              ORDER BY id"
         )
         .fetch_all(&self.pool)
@@ -347,7 +347,8 @@ impl Store {
     pub async fn next_start(&self) -> Result<Option<OffsetDateTime>, Error> {
         // Stored times drop trailing zeros, so their text does not sort by time.
         let times = sqlx::query_scalar!(
-            r#"SELECT w.not_before AS "not_before!: OffsetDateTime" FROM workers w JOIN runs r ON r.id = w.run_id
+            r#"SELECT w.not_before AS "not_before!: OffsetDateTime"
+               FROM runs r INDEXED BY runs_held CROSS JOIN workers w ON w.run_id = r.id
                WHERE r.status = 'held' AND w.ready AND w.not_before IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM worker_needs n JOIN runs o ON o.id = n.needs
                                WHERE n.run_id = w.run_id AND o.status IN ('held','queued','running','waiting'))"#

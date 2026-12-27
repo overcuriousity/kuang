@@ -65,6 +65,7 @@ ALTER TABLE new_summaries RENAME TO summaries;
 -- Threads of workers are hidden, so their names must not get in the way of those that a user gives.
 CREATE UNIQUE INDEX threads_name ON threads(user_id, name) WHERE origin <> 'worker';
 CREATE INDEX runs_open ON runs(thread_id, id) WHERE status IN ('queued','running','waiting');
+CREATE INDEX runs_held ON runs(id) WHERE status = 'held';
 CREATE INDEX messages_active ON messages(thread_id, run_id, id) WHERE archived_at IS NULL;
 -- Pages show archived messages too, which the index of the active ones does not hold.
 CREATE INDEX messages_run ON messages(run_id, id);

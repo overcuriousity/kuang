@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT w.run_id AS \"run_id!\", w.workflow_id, w.objective, w.context,\n                  w.not_before AS \"not_before: OffsetDateTime\", w.run_if_failed AS \"run_if_failed: bool\",\n                  f.thread_id\n           FROM workers w JOIN runs r ON r.id = w.run_id JOIN workflows f ON f.id = w.workflow_id\n           WHERE r.status = 'held' AND w.ready ORDER BY w.run_id",
+  "query": "SELECT w.run_id AS \"run_id!\", w.workflow_id, w.objective, w.context,\n                  w.not_before AS \"not_before: OffsetDateTime\", w.run_if_failed AS \"run_if_failed: bool\",\n                  f.thread_id\n           FROM runs r INDEXED BY runs_held CROSS JOIN workers w ON w.run_id = r.id\n           JOIN workflows f ON f.id = w.workflow_id\n           WHERE r.status = 'held' AND w.ready ORDER BY r.id",
   "describe": {
     "columns": [
       {
@@ -94,5 +94,5 @@
       false
     ]
   },
-  "hash": "c9ac381ee4e0bc1deb1a08fa1ceedd7ac2731439d55975a95e526ba5e5013409"
+  "hash": "f1f84168b2455a6579a145b0364300d63c82d3f76055745fd596acfeb6a9c4ca"
 }
