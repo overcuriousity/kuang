@@ -3,6 +3,7 @@
 mod clean_files;
 mod messages;
 mod runs;
+mod settle;
 mod threads;
 mod turns;
 mod types;
@@ -12,6 +13,7 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 
 pub(crate) use messages::answer;
 pub(crate) use runs::STOPPED_WHILE_RUNNING;
+pub use settle::*;
 pub use types::*;
 pub use workers::*;
 
