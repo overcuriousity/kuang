@@ -32,6 +32,8 @@ pub struct Fixture {
     pub place: Place,
     pub settings: Settings,
     pub thread: i64,
+    /// Whether the services take themselves for started by systemd.
+    pub supervised: bool,
     sender: Events,
     events: Receiver<Envelope>,
 }
@@ -50,7 +52,7 @@ pub async fn engine_with(change: impl FnOnce(&mut Settings)) -> Fixture {
     let events = sender.subscribe();
     let thread = store.store.thread(store.user, Some("a"), Origin::Web).await.unwrap().id;
     let engine = Arc::new(build(&store, &place, &settings, &sender));
-    Fixture { engine, server, store, place, settings, thread, sender, events }
+    Fixture { engine, server, store, place, settings, thread, supervised: false, sender, events }
 }
 
 fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events) -> Engine {
@@ -103,7 +105,7 @@ impl Fixture {
             prompts: Prompts::load(self.place.workspace.parent().unwrap()).unwrap(),
             backends,
             shell: self.place.sandbox.shell_available().map_err(|reason| reason.to_string()),
-            supervised: false,
+            supervised: self.supervised,
         })
     }
 

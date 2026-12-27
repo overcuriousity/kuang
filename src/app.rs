@@ -82,8 +82,8 @@ pub fn service(
         timezone: settings.timezone.clone(),
     }));
     let runner = Runner::start(engine.clone(), Vec::new());
-    // systemd gives it to everything it starts.
-    let supervised = std::env::var_os("INVOCATION_ID").is_some();
+    // It is inherited like INVOCATION_ID, but tells a service from a server that was started by hand within one.
+    let supervised = std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == std::process::id().to_string());
     Ok(Service::new(ServiceParts { store, engine, runner, settings, prompts, backends, shell, supervised }))
 }
 

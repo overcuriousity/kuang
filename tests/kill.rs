@@ -76,13 +76,21 @@ base = ["local"]
 
     /// Without a wrapper around it, so that the signal reaches the server itself.
     async fn start(&self) -> Running {
-        self.start_with(None).await
+        let mut server = Command::new(env!("CARGO_BIN_EXE_kuang"));
+        server.env_remove("INVOCATION_ID").env_remove("SYSTEMD_EXEC_PID");
+        self.run(server).await
     }
 
-    /// `invocation` is what systemd gives to every service it starts.
-    async fn start_with(&self, invocation: Option<&str>) -> Running {
-        let mut server = Command::new(env!("CARGO_BIN_EXE_kuang"));
-        server.env_remove("INVOCATION_ID").envs(invocation.map(|id| ("INVOCATION_ID", id)));
+    /// With what systemd gives to a service. `pid` is the process it has started, in the words of a shell that becomes
+    /// the server and so keeps its own number.
+    async fn start_under_systemd(&self, pid: &str) -> Running {
+        let mut server = Command::new("sh");
+        server.env("INVOCATION_ID", "0123456789abcdef0123456789abcdef");
+        server.args(["-c", &format!(r#"SYSTEMD_EXEC_PID={pid} exec "$0" "$@""#), env!("CARGO_BIN_EXE_kuang")]);
+        self.run(server).await
+    }
+
+    async fn run(&self, mut server: Command) -> Running {
         let server = server
             .env("KUANG__DATA_DIR", self.dir.path().join("data"))
             .arg("--config")
@@ -174,7 +182,7 @@ async fn restart_ends_the_server_with_75_once_its_reply_is_out() {
     let model = ModelServer::start().await;
     let server = Server::new(&model).await;
     model.reply(Reply::Slow(Duration::from_secs(60)));
-    let mut running = server.start_with(Some("0123456789abcdef0123456789abcdef")).await;
+    let mut running = server.start_under_systemd("$$").await;
     let thread = server.ask("threads", Some(json!({"origin": "terminal"}))).await["id"].clone();
     let messages = format!("threads/{thread}/messages");
     // A page that follows the thread, and an answer that is under way.
@@ -203,7 +211,7 @@ async fn restart_ends_the_server_with_75_once_its_reply_is_out() {
 
     // A stop as after SIGTERM: the next start goes on with the answer.
     model.reply(Reply::Text("Here I am.".into()));
-    let mut second = server.start_with(Some("0123456789abcdef0123456789abcdef")).await;
+    let mut second = server.start_under_systemd("$$").await;
     let start = Instant::now();
     while server.ask(&format!("runs/{}", sent["run"]), None).await["status"] != "done" {
         assert!(start.elapsed() < Duration::from_secs(10));
@@ -220,7 +228,7 @@ async fn a_stop_by_the_user_wins_over_a_restart() {
     let server = Server::new(&model).await;
     // A step that does not end by itself keeps the server for ten seconds after it was asked to end.
     model.reply(Reply::Slow(Duration::from_secs(60)));
-    let mut running = server.start_with(Some("0123456789abcdef0123456789abcdef")).await;
+    let mut running = server.start_under_systemd("$$").await;
     let thread = server.ask("threads", Some(json!({"origin": "terminal"}))).await["id"].clone();
     let messages = format!("threads/{thread}/messages");
     server.ask(&messages, Some(json!({"text": "Go."}))).await;
@@ -233,6 +241,23 @@ async fn a_stop_by_the_user_wins_over_a_restart() {
     Command::new("kill").arg(running.id().to_string()).status().unwrap();
 
     assert_eq!(running.wait().unwrap().code(), Some(0));
+}
+
+#[tokio::test]
+async fn a_server_that_was_started_by_hand_from_a_service_is_not_restarted() {
+    let model = ModelServer::start().await;
+    let server = Server::new(&model).await;
+    // As in a terminal that itself runs under systemd: everything is inherited, with the number of another process.
+    for pid in [std::process::id().to_string(), "''".into(), "no".into()] {
+        let mut running = server.start_under_systemd(&pid).await;
+        let thread = server.ask("threads", Some(json!({"origin": "terminal"}))).await["id"].clone();
+
+        let said = server.ask(&format!("threads/{thread}/messages"), Some(json!({"text": "/restart"}))).await;
+
+        assert_eq!(said, json!({"reply": "Kuang does not run under systemd here, so restart it yourself."}), "{pid}");
+        Command::new("kill").arg(running.id().to_string()).status().unwrap();
+        assert_eq!(running.wait().unwrap().code(), Some(0));
+    }
 }
 
 #[test]

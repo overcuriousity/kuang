@@ -19,7 +19,7 @@ use crate::store::{
 use crate::tools::args::{check_args, coerce_args, parse_args};
 use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
-use crate::tools::workers::MOST_HOPS;
+use crate::tools::workers::{MOST_HOPS, MOST_OPEN};
 use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox, translate};
 
 const DECLINED: &str = "The owner declined this call.";
@@ -128,15 +128,18 @@ impl ToolPath {
             && self.permission(tool) != Permission::Deny
     }
 
-    /// Why the run has to leave this call to workers, which only one that could start some can.
-    async fn limited(&self, run: &Run, scope: &Scope, message: i64, tool: &str) -> Result<Option<String>, Error> {
+    /// Why the run has to leave this call to workers. Never for one that could not start any now.
+    async fn limited(&self, run: &Run, scope: &Scope, tool: &str) -> Result<Option<String>, Error> {
         let limit = scope.inline_rounds;
         let counts = limit > 0
             && ![WORKER_DELEGATION, TASK].contains(&tool)
             && scope.kind != RunKind::Worker
             && scope.hops < MOST_HOPS
             && self.defs(scope).any(|def| def.name == WORKER_DELEGATION);
-        if !counts || self.store.rounds_of_calls(run.id, message).await? < limit {
+        if !counts
+            || self.store.rounds_of_calls(run.id, [WORKER_DELEGATION, TASK]).await? < limit
+            || self.store.open_worker_count(run.thread_id).await? >= MOST_OPEN
+        {
             return Ok(None);
         }
         let rounds = if limit == 1 { "round" } else { "rounds" };
@@ -227,7 +230,7 @@ impl ToolPath {
             return Ok(Outcome::Done);
         }
         // What the owner has approved is not taken back.
-        let limited = if approved.is_none() { self.limited(run, scope, message, &call.name).await? } else { None };
+        let limited = if approved.is_none() { self.limited(run, scope, &call.name).await? } else { None };
         let checked = self.usable(&call.name, scope).and_then(|def| {
             if let Some(sentence) = limited {
                 return Err(sentence);

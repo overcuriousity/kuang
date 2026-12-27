@@ -179,10 +179,9 @@ impl Engine {
         self.parts.base.primary().context_size
     }
 
-    /// The backend that is asked first in a chat thread.
-    pub async fn primary_in(&self, thread: i64) -> Result<BackendConfig, Error> {
-        // The backend is the same whoever the user is.
-        let scope = self.scope_of_chats(thread, false).await?;
+    /// The backend that is asked first in a chat thread of the owner or of a guest.
+    pub async fn primary_in(&self, thread: i64, owner: bool) -> Result<BackendConfig, Error> {
+        let scope = self.scope_of_chats(thread, owner).await?;
         Ok(self.base(&scope).primary().clone())
     }
 

@@ -8,7 +8,7 @@ use kuang::config::{Permission, Profile, Provider, Settings};
 use kuang::engine::Advance;
 use kuang::store::{NewTask, NewWorker, Origin, Parent, Role, Run, RunStatus, Spawned, TaskMode};
 use serde_json::{Value, json};
-use support::engine::{Fixture, calls, engine, engine_with, reply, run_id};
+use support::engine::{Fixture, calls, engine, engine_with, failed, reply, run_id};
 use support::model_server::{ModelServer, Reply};
 use time::OffsetDateTime;
 
@@ -68,6 +68,20 @@ async fn rounds(f: &Fixture, run: &Run, wanted: &[(&str, Value)]) -> Vec<String>
 
 fn files(count: usize) -> Vec<(&'static str, Value)> {
     (0..count).map(|number| write(&format!("{number}.txt"))).collect()
+}
+
+fn worker(run: i64, call: &str, profile: &str) -> NewWorker {
+    NewWorker {
+        parent: Parent::Call { run, message: 1, call: call.into() },
+        objective: "Dig".into(),
+        context: None,
+        profile: profile.into(),
+        seconds: 300,
+        needs: Vec::new(),
+        not_before: None,
+        run_if_failed: false,
+        outside: false,
+    }
 }
 
 /// A run of the chat that is about a report.
@@ -236,6 +250,39 @@ async fn a_backend_that_is_gone_is_left_out_and_set_says_so() {
 }
 
 #[tokio::test]
+async fn a_worker_whose_thread_names_a_backend_that_is_gone_uses_the_others() {
+    let spare = ModelServer::start().await;
+    let mut f = engine_with(|s| add_spare(s, &spare)).await;
+    say(&f, "/set backend spare").await;
+    spare.reply(calls(&[(WORKER, json!({"objective": "Find moss"}))]));
+    spare.reply(Reply::Text("It is under way.".into()));
+    f.ask("How is the moss?").await;
+    f.restart(|s| s.backends.truncate(1));
+    for text in ["Moss is soft.", "The moss is soft."] {
+        f.server.reply(Reply::Text(text.into()));
+    }
+
+    let service = f.service();
+    service.resume().await.unwrap();
+
+    let report = f.reported().await;
+    assert_eq!(f.last(&report).await.content, "The moss is soft.");
+    assert_eq!((spare.requests().len(), f.server.requests().len()), (2, 2));
+}
+
+#[tokio::test]
+async fn default_takes_a_setting_back_for_every_caller() {
+    let f = engine().await;
+    let (service, alice) = (f.service(), f.user().await);
+    for back in [Some("default"), Some("DEFAULT"), None] {
+        let set = service.set(&alice, f.thread, "lite", Some("on")).await.unwrap();
+        assert_eq!(set.to_string(), "lite: on (set for this thread)");
+        let set = service.set(&alice, f.thread, "lite", back).await.unwrap();
+        assert_eq!(set.to_string(), "lite: off (default)", "{back:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_lite_thread_has_no_workers_and_no_limit_of_rounds() {
     let f = engine().await;
     say(&f, "/set lite on").await;
@@ -287,12 +334,12 @@ async fn tasks_still_fire_in_a_lite_thread() {
 async fn after_three_rounds_only_workers_and_tasks_are_left() {
     let f = engine().await;
     let run = f.send("go").await;
-    // A list of tasks is a round of calls like any other, and one with two calls is one.
+    // One with two calls is one round, and a call that fails at its work has been made.
     f.server.reply(calls(&[write("a.txt"), write("b.txt")]));
     for _ in 0..3 {
         assert_eq!(f.advance(&run).await, Advance::Again);
     }
-    let allowed = rounds(&f, &run, &[(TASK, json!({"action": "list"})), write("c.txt")]).await;
+    let allowed = rounds(&f, &run, &[("read_file", json!({"path": "none.txt"})), write("c.txt")]).await;
     assert!(!allowed.contains(&LIMIT.to_owned()), "{allowed:?}");
 
     let told = rounds(
@@ -316,12 +363,94 @@ async fn after_three_rounds_only_workers_and_tasks_are_left() {
         assert_eq!(f.place.workspace.join(name).exists(), there, "{name}");
     }
     let failed = f.steps(&run).await.iter().filter(|step| *step == "tool failed").count();
-    assert_eq!(failed, 3);
+    assert_eq!(failed, 4);
     // The next answer counts from the start.
     f.server.reply(Reply::Text("The rest is under way.".into()));
     f.drive(&run).await;
     let next = f.send("more").await;
     assert!(!rounds(&f, &next, &files(1)).await.contains(&LIMIT.to_owned()));
+}
+
+#[tokio::test]
+async fn a_round_counts_only_if_a_call_of_another_tool_was_really_made() {
+    let f = engine_with(|s| {
+        s.workers.inline_rounds = 1;
+        s.tools.insert("execute_shell".into(), Permission::Ask);
+        s.tools.insert("fetch_url".into(), Permission::Deny);
+    })
+    .await;
+    let run = f.send("go").await;
+    let limited = |told: &str| told.contains("give the rest to worker_delegation");
+    let wanted = [
+        (TASK, json!({"action": "list"})),
+        (WORKER, json!({"action": "status"})),
+        ("write_file", json!({"path": "a.txt"})),
+        ("fetch_url", json!({"url": "http://127.0.0.1:1/"})),
+        ("nonsense", json!({})),
+    ];
+    let told = rounds(&f, &run, &wanted).await;
+    assert!(!told.iter().any(|told| limited(told)), "{told:?}");
+    // The owner says no to one, and to the other one does the configuration after the owner has said yes.
+    let shell = ("execute_shell", json!({"command": "true"}));
+    f.server.reply(calls(std::slice::from_ref(&shell)));
+    assert_eq!(f.drive(&run).await.status, RunStatus::Waiting);
+    assert!(f.engine.decide(f.waiting_step(run.id).await, false).await.unwrap());
+    f.server.reply(calls(&[shell]));
+    assert_eq!(f.drive(&run).await.status, RunStatus::Waiting);
+    let step = f.waiting_step(run.id).await;
+    assert!(f.engine.decide(step, true).await.unwrap());
+    sqlx::query("UPDATE messages SET tool_calls = replace(tool_calls, 'command', 'order') WHERE run_id = ?")
+        .bind(run.id)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.advance(&run).await, Advance::Again);
+    assert!(results(&f, &run).await.pop().unwrap().starts_with("Correct these arguments"));
+
+    // One that was made is enough, whatever else is in the same answer.
+    f.server.reply(calls(&[(TASK, json!({"action": "list"})), ("nonsense", json!({})), write("a.txt")]));
+    for _ in 0..4 {
+        assert_eq!(f.advance(&run).await, Advance::Again);
+    }
+    assert!(f.place.workspace.join("a.txt").exists());
+    assert!(limited(&rounds(&f, &run, &[write("b.txt")]).await[0]));
+}
+
+#[tokio::test]
+async fn a_model_that_ignores_the_limit_is_told_so_until_its_run_ends() {
+    let f = engine_with(|s| s.limits.rounds = 7).await;
+    let run = f.send("go").await;
+    for call in files(7) {
+        f.server.reply(calls(&[call]));
+    }
+
+    let run = f.drive(&run).await;
+
+    assert_eq!(run.status, RunStatus::Failed);
+    assert_eq!(failed(&run), "Stopped after 7 rounds. Send \"continue\" to go on.");
+    let told = results(&f, &run).await;
+    // The run ends before the call of the seventh is looked at.
+    assert_eq!(
+        told.iter().map(|told| told == LIMIT).collect::<Vec<_>>(),
+        [false, false, false, true, true, true, false]
+    );
+    assert_eq!(std::fs::read_dir(&f.place.workspace).unwrap().count(), 3);
+}
+
+#[tokio::test]
+async fn there_is_no_limit_of_rounds_while_no_more_workers_fit_in() {
+    let f = engine().await;
+    let run = f.send("go").await;
+    rounds(&f, &run, &files(3)).await;
+    for number in 0..19 {
+        f.store.store.spawn(worker(run.id, &number.to_string(), "full_worker")).await.unwrap();
+    }
+    assert_eq!(rounds(&f, &run, &[write("a.txt")]).await, [LIMIT]);
+
+    f.store.store.spawn(worker(run.id, "last", "full_worker")).await.unwrap();
+
+    assert_ne!(rounds(&f, &run, &[write("a.txt")]).await, [LIMIT]);
+    assert!(f.place.workspace.join("a.txt").exists());
 }
 
 #[tokio::test]
@@ -379,18 +508,9 @@ async fn a_run_that_may_start_no_workers_has_no_limit_of_rounds() {
     let fetch = ("fetch_url", json!({"url": "http://127.0.0.1:1/"}));
     assert!(!limited(&rounds(&f, &run, &vec![fetch; 5]).await));
     let chat = f.send("go").await;
-    let worker = NewWorker {
-        parent: Parent::Call { run: chat.id, message: 1, call: "c".into() },
-        objective: "Dig".into(),
-        context: None,
-        profile: "lead".into(),
-        seconds: 300,
-        needs: Vec::new(),
-        not_before: None,
-        run_if_failed: false,
-        outside: false,
+    let Spawned::New(worker) = f.store.store.spawn(worker(chat.id, "c", "lead")).await.unwrap() else {
+        panic!("spawned before")
     };
-    let Spawned::New(worker) = f.store.store.spawn(worker).await.unwrap() else { panic!("spawned before") };
     f.store.store.hand_over(chat.id).await.unwrap();
     f.store.store.settle(OffsetDateTime::now_utc(), &kuang::engine::prompt::WorkerTexts).await.unwrap();
     let worker = f.store.store.run(worker).await.unwrap();
@@ -405,7 +525,7 @@ async fn a_call_that_the_owner_has_approved_is_made_whatever_the_limit_is_by_now
     })
     .await;
     let run = f.send("go").await;
-    rounds(&f, &run, &[(TASK, json!({"action": "list"}))]).await;
+    rounds(&f, &run, &[("read_file", json!({"path": "none.txt"}))]).await;
     f.server.reply(calls(&[write("a.txt")]));
     assert_eq!(f.drive(&run).await.status, RunStatus::Waiting);
     say(&f, "/set inline_rounds 1").await;
@@ -514,4 +634,32 @@ async fn a_guest_sets_the_language_only() {
     .await
     .unwrap();
     assert_eq!(set, 0);
+}
+
+#[tokio::test]
+async fn what_is_stored_for_a_guest_besides_the_language_is_ignored() {
+    let spare = ModelServer::start().await;
+    let f = engine_with(|s| add_spare(s, &spare)).await;
+    let (service, guest) = (f.service(), f.user_named("guest").await);
+    let thread = f.store.store.thread(guest.id, None, Origin::Web).await.unwrap().id;
+    // As for one who was the owner before.
+    sqlx::query(
+        "INSERT INTO thread_settings (thread_id, backend, language, lite, inline_rounds, plain_calls)
+         VALUES (?, 'spare', 'de', 1, 1, 1)",
+    )
+    .bind(thread)
+    .execute(&f.store.pool)
+    .await
+    .unwrap();
+    f.server.reply(Reply::Text("Hallo.".into()));
+
+    let run = run_id(service.send(&guest, thread, "/new", None).await.unwrap());
+
+    let run = f.ended(run).await;
+    assert_eq!(f.last(&run).await.content, "Hallo.");
+    assert_eq!(f.messages(&run).await[0].content.trim(), include_str!("../prompts/seed/de.txt").trim());
+    assert_eq!((spare.requests().len(), f.server.requests().len()), (0, 1));
+    let status = service.status(&guest, Some(thread)).await.unwrap();
+    assert_eq!(status.context_size, f.settings.backends[0].context_size);
+    assert_eq!(service.model(&guest, thread).await.unwrap(), f.settings.backends[0].model);
 }

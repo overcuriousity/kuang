@@ -13,7 +13,7 @@ pub enum Command {
     Tasks(String),
     Workers(String),
     Set(String),
-    Restart,
+    Restart(String),
     Commands,
 }
 
@@ -89,20 +89,25 @@ pub fn parse(text: &str) -> Input {
         "tasks" => return Input::Command(Command::Tasks(rest.to_owned())),
         "workers" => return Input::Command(Command::Workers(rest.to_owned())),
         "set" => return Input::Command(Command::Set(rest.to_owned())),
+        "restart" => return Input::Command(Command::Restart(rest.to_owned())),
         "new" => Command::New,
         "compact" => Command::Compact,
         "status" => Command::Status,
         "good" => Command::Good,
         "bad" => Command::Bad,
-        "restart" => Command::Restart,
         "commands" => Command::Commands,
         _ => return Input::Refused(UNKNOWN.to_owned()),
     };
     // Not left out in silence, because it may be a message that the user wants answered.
     if !rest.is_empty() {
-        return Input::Refused(format!("Send /{name} on its own, without any text after it."));
+        return Input::Refused(alone(&name));
     }
     Input::Command(command)
+}
+
+/// The refusal of text after a command that takes none.
+pub fn alone(name: &str) -> String {
+    format!("Send /{name} on its own, without any text after it.")
 }
 
 /// What follows `/tasks`; nothing for the list.

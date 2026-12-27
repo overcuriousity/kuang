@@ -186,14 +186,14 @@ impl Service {
     pub async fn context_percent(&self, user: &User, thread: i64) -> Result<u64, Error> {
         self.parts.store.owned_thread(user.id, thread).await?;
         let used = self.parts.engine.context_used(thread, &self.parts.store.thread_context(thread).await?).await?;
-        let size = self.parts.engine.primary_in(thread).await?.context_size;
+        let size = self.parts.engine.primary_in(thread, self.is_owner(user)).await?.context_size;
         Ok(u64::from(used) * 100 / u64::from(size.max(1)))
     }
 
     /// The model that is asked first in this thread.
     pub async fn model(&self, user: &User, thread: i64) -> Result<String, Error> {
         self.parts.store.owned_thread(user.id, thread).await?;
-        Ok(self.parts.engine.primary_in(thread).await?.model)
+        Ok(self.parts.engine.primary_in(thread, self.is_owner(user)).await?.model)
     }
 
     /// Those that the user can change.
@@ -204,10 +204,11 @@ impl Service {
         Ok(names.map(|name| own.setting(name, &self.parts.settings)).collect())
     }
 
-    /// Changes a setting of the thread, or without a value takes it back. It counts from the next step of a run on.
+    /// Changes a setting of the thread, or without a value or with `default` takes it back. It counts from the next step of a run on.
     pub async fn set(&self, user: &User, thread: i64, name: &str, value: Option<&str>) -> Result<Setting, Error> {
         let ServiceParts { store, settings, prompts, .. } = &*self.parts;
         store.owned_thread(user.id, thread).await?;
+        let value = value.filter(|value| !value.eq_ignore_ascii_case("default"));
         let Some(setting) = SettingName::ALL.into_iter().find(|known| known.as_str() == name.to_lowercase()) else {
             let names: Vec<&str> = self.setting_names(user).into_iter().map(SettingName::as_str).collect();
             return Err(unprocessable(format!("There is no setting {name}; use {}.", one_of(&names))));
@@ -395,7 +396,7 @@ impl Service {
             Some(thread) => {
                 parts.store.owned_thread(user.id, thread).await?;
                 let used = parts.engine.context_used(thread, &parts.store.thread_context(thread).await?).await?;
-                (used, parts.engine.primary_in(thread).await?.context_size)
+                (used, parts.engine.primary_in(thread, self.is_owner(user)).await?.context_size)
             }
             None => (0, parts.engine.context_size()),
         };
@@ -473,7 +474,13 @@ impl Service {
                 }
             }
             Command::Set(rest) => self.set_command(user, thread, &rest).await?,
-            Command::Restart => self.restart(user)?,
+            Command::Restart(rest) => {
+                self.check_owner(user)?;
+                if !rest.is_empty() {
+                    return Err(unprocessable(commands::alone("restart")));
+                }
+                self.restart(user)?
+            }
             Command::Commands => commands::list(self.is_owner(user)),
         };
         Ok(Sent::Reply(reply))
@@ -503,8 +510,7 @@ impl Service {
             return Ok(settings.iter().map(Setting::to_string).collect::<Vec<_>>().join("\n"));
         }
         let (name, value) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        let value = Some(value.trim()).filter(|value| !value.eq_ignore_ascii_case("default"));
-        let Setting { name, value, source } = self.set(user, thread, name, value).await?;
+        let Setting { name, value, source } = self.set(user, thread, name, Some(value.trim())).await?;
         let effect = if name == SettingName::Language { " /new greets in it." } else { "" };
         Ok(format!("{} is now {value} ({source}).{effect}", name.as_str()))
     }

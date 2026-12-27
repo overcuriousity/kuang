@@ -65,8 +65,9 @@ impl Scope {
 impl Engine {
     pub(super) async fn scope_of_chats(&self, thread: i64, owner: bool) -> Result<Scope, Error> {
         let parts = &self.parts;
-        let ThreadSettings { backend, lite, inline_rounds, plain_calls, language: _ } =
-            parts.store.settings(thread).await?;
+        // Only the language is a guest's to set. The rest can be there from a time as the owner.
+        let own = if owner { parts.store.settings(thread).await? } else { ThreadSettings::default() };
+        let ThreadSettings { backend, lite, inline_rounds, plain_calls, language: _ } = own;
         Ok(Scope {
             backend,
             lite: lite.unwrap_or_default(),

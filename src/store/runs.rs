@@ -216,13 +216,19 @@ impl Store {
         .await?)
     }
 
-    /// How many answers of the run before this message had calls in them.
-    pub async fn rounds_of_calls(&self, run: i64, message: i64) -> Result<u32, Error> {
+    /// How many answers of the run before the last one had a call that was really made, of a tool other than these two.
+    pub async fn rounds_of_calls(&self, run: i64, except: [&str; 2]) -> Result<u32, Error> {
+        let [one, other] = except;
         Ok(sqlx::query_scalar!(
-            r#"SELECT COUNT(*) AS "count: u32" FROM messages
-               WHERE run_id = ? AND id < ? AND role = 'assistant' AND tool_calls IS NOT NULL"#,
+            r#"SELECT COUNT(DISTINCT (SELECT MAX(m.seq) FROM steps m
+                                      WHERE m.run_id = t.run_id AND m.kind = 'model' AND m.seq < t.seq)) AS "count: u32"
+               FROM steps t
+               WHERE t.run_id = ?1 AND t.kind = 'tool' AND t.ended_at IS NOT NULL AND NOT t.refused
+                     AND t.name NOT IN (?2, ?3)
+                     AND t.seq < (SELECT MAX(seq) FROM steps WHERE run_id = ?1 AND kind = 'model')"#,
             run,
-            message
+            one,
+            other
         )
         .fetch_one(&self.pool)
         .await?)
@@ -323,9 +329,10 @@ impl Store {
             return Err(self.not_open(run).await?);
         };
         sqlx::query!(
-            "INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, output, started_at, ended_at)
+            "INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, output, started_at, ended_at,
+                                refused)
              VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM steps WHERE run_id = ?1), 'tool', 'failed',
-                     ?2, ?3, ?4, ?5, ?6, ?6)",
+                     ?2, ?3, ?4, ?5, ?6, ?6, 1)",
             run,
             name,
             call_id,
@@ -477,7 +484,8 @@ impl Store {
         .await?;
         // A step left open would let a late result answer its call a second time.
         sqlx::query!(
-            "UPDATE steps SET status = CASE status WHEN 'started' THEN 'unknown' ELSE 'failed' END, ended_at = ?
+            "UPDATE steps SET status = CASE status WHEN 'started' THEN 'unknown' ELSE 'failed' END, ended_at = ?,
+                              refused = (status <> 'started')
              WHERE run_id = ? AND ended_at IS NULL",
             now,
             run
@@ -601,7 +609,7 @@ pub(super) async fn close_step(
     let waiting_only = decline.is_some();
     let Some(ended) = sqlx::query!(
         r#"UPDATE steps SET status = ?1, output = ?2, backend = ?3, tokens_in = ?4, tokens_out = ?5,
-                            outside = ?6, ended_at = ?7
+                            outside = ?6, ended_at = ?7, refused = (status <> 'started')
            WHERE id = ?8 AND ended_at IS NULL
                  AND (status = 'started' OR (?1 = 'failed' AND status IN ('waiting','approved')))
                  AND (?9 = 0 OR status = 'waiting')

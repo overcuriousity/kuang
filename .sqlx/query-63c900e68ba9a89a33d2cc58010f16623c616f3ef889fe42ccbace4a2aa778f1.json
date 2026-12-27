@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE steps SET status = CASE status WHEN 'started' THEN 'unknown' ELSE 'failed' END, ended_at = ?,\n                              refused = (status <> 'started')\n             WHERE run_id = ? AND ended_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "63c900e68ba9a89a33d2cc58010f16623c616f3ef889fe42ccbace4a2aa778f1"
+}

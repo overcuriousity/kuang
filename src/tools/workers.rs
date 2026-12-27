@@ -17,7 +17,7 @@ pub(super) const DEFAULT_PROFILE: &str = "full_worker";
 pub(super) const MOST_HOPS: u32 = 5;
 const LAST_ENDED: usize = 5;
 /// In one chat thread.
-const MOST_OPEN: u32 = 20;
+pub(super) const MOST_OPEN: u32 = 20;
 
 const TOO_MANY_HOPS: &str = "Workers have been started from reports five times in a row; tell the user where things \
 stand and let them decide.";

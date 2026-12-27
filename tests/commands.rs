@@ -81,6 +81,16 @@ async fn task_in(f: &Fixture, thread: i64, content: &str, mode: TaskMode) -> i64
     id
 }
 
+/// Until the keeper has settled every workflow.
+async fn closed_workflows(f: &Fixture) {
+    let start = std::time::Instant::now();
+    let open = "SELECT COUNT(*) FROM workflows WHERE status = 'open'";
+    while sqlx::query_scalar::<_, i64>(open).fetch_one(&f.store.pool).await.unwrap() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 async fn status(f: &Fixture, run: i64) -> RunStatus {
     f.store.store.run(run).await.unwrap().status
 }
@@ -365,6 +375,29 @@ async fn new_ends_the_workers_of_the_conversation_without_a_report() {
 }
 
 #[tokio::test]
+async fn new_ends_a_worker_that_is_at_work() {
+    let f = engine().await;
+    f.server.reply(calls(&[("worker_delegation", json!({"objective": "Find moss"}))]));
+    f.server.reply(Reply::Text("It is under way.".into()));
+    f.server.reply(Reply::Slow(Duration::from_secs(60)));
+    f.ask("How is the moss?").await;
+    let service = f.service();
+    service.resume().await.unwrap();
+    until(|| f.server.requests().len() == 3).await;
+    let worker: i64 = sqlx::query_scalar("SELECT run_id FROM workers").fetch_one(&f.store.pool).await.unwrap();
+    assert_eq!(status(&f, worker).await, RunStatus::Running);
+    f.server.reply(Reply::Text("Kuang is ready.".into()));
+
+    let greeting = run_id(service.send(&f.user().await, f.thread, "/new", None).await.unwrap());
+
+    assert_eq!(f.ended(greeting).await.status, RunStatus::Done);
+    assert_eq!(f.ended(worker).await.status, RunStatus::Cancelled);
+    closed_workflows(&f).await;
+    assert_eq!(reports(&f).await, Vec::<String>::new());
+    assert_eq!(f.server.requests().len(), 4);
+}
+
+#[tokio::test]
 async fn new_that_was_killed_in_the_middle_leaves_no_report_to_come() {
     let mut f = engine().await;
     let [done, open] = workers(&f, ["Find moss", "Find fern"]).await;
@@ -388,12 +421,7 @@ async fn new_that_was_killed_in_the_middle_leaves_no_report_to_come() {
     for run in [open, sum] {
         assert_eq!(f.ended(run).await.status, RunStatus::Cancelled);
     }
-    let start = std::time::Instant::now();
-    let open_workflows = "SELECT COUNT(*) FROM workflows WHERE status = 'open'";
-    while sqlx::query_scalar::<_, i64>(open_workflows).fetch_one(&f.store.pool).await.unwrap() > 0 {
-        assert!(start.elapsed() < Duration::from_secs(10));
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    closed_workflows(&f).await;
     assert_eq!(reports(&f).await, Vec::<String>::new());
     assert!(f.store.store.known_workers(Asker::Chat(f.thread)).await.unwrap().is_empty());
 }
@@ -434,6 +462,28 @@ async fn restart_is_only_for_a_server_that_systemd_starts_again() {
 }
 
 #[tokio::test]
+async fn a_second_restart_is_answered_like_the_first() {
+    let mut f = engine().await;
+    f.supervised = true;
+    let (service, alice) = (f.service(), f.user().await);
+    for _ in 0..2 {
+        let said = reply(service.send(&alice, f.thread, "/restart", None).await.unwrap());
+        assert_eq!(said, "Kuang restarts now and is back in a moment.");
+        service.restarting().await;
+    }
+}
+
+#[tokio::test]
+async fn a_restart_with_text_after_it_restarts_nothing() {
+    let mut f = engine().await;
+    f.supervised = true;
+    let (service, alice) = (f.service(), f.user().await);
+    let said = reply(service.send(&alice, f.thread, "/restart now", None).await.unwrap());
+    assert_eq!(said, "Send /restart on its own, without any text after it.");
+    assert!(tokio::time::timeout(Duration::from_millis(50), service.restarting()).await.is_err());
+}
+
+#[tokio::test]
 async fn a_guest_is_told_of_the_commands_that_a_guest_can_use() {
     let f = engine().await;
     let (service, guest) = (f.service(), f.user_named("guest").await);
@@ -451,7 +501,9 @@ async fn a_guest_is_told_of_the_commands_that_a_guest_can_use() {
         names(say(&f, "/commands").await),
         [&everyone[..], &["/tasks", "/workers", "/set", "/restart", "/commands"]].concat()
     );
-    for text in ["/tasks", "/tasks pause 1", "/tasks nonsense", "/workers", "/workers cancel all", "/restart"] {
+    for text in
+        ["/tasks", "/tasks pause 1", "/tasks nonsense", "/workers", "/workers cancel all", "/restart", "/restart now"]
+    {
         assert_eq!(of_guest(text).await, OWNER_ONLY, "{text}");
     }
 }
