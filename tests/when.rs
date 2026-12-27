@@ -73,6 +73,7 @@ fn text_that_is_no_time_is_refused_with_the_accepted_forms() {
         "in ten minutes",
         "in -5 minutes",
         "in 5",
+        "in 99999999999 moons",
         "tomorrow",
         "yesterday 09:00",
         "09:00 pm",
@@ -105,7 +106,14 @@ fn a_time_that_has_passed_is_refused_with_the_present_one() {
 #[test]
 fn a_time_more_than_ten_years_ahead_is_refused() {
     assert_read(&[("2036-12-27T15:00", "2036-12-27T14:00:00Z")]);
-    for text in ["2036-12-27T15:01", "9000-12-31T09:00", "in 4000 days", "in 4294967295 days"] {
+    for text in [
+        "2036-12-27T15:01",
+        "9000-12-31T09:00",
+        "in 4000 days",
+        "in 4294967295 days",
+        "in 99999999999 days",
+        "in 99999999999999999999 minutes",
+    ] {
         assert_eq!(
             moment(text, now(), ZONE).unwrap_err(),
             "That time is more than ten years ahead; give an earlier one.",

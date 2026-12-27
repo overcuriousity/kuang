@@ -1,11 +1,11 @@
 //! When a task is due.
 
-use jiff::ToSpan;
 use jiff::civil::{Date, Time, Weekday};
+use jiff::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
-use super::when::local_time;
+use super::when::{local_time, utc};
 use crate::engine::prompt::zoned;
 
 const SHORTEST_INTERVAL: u32 = 60;
@@ -31,7 +31,7 @@ pub enum Schedule {
         day: u8,
         at: Time,
     },
-    /// Less than 60 seconds count as 60. The window includes both ends and may go over midnight.
+    /// Less than 60 seconds count as 60. The window includes both of its minutes and may go over midnight.
     Interval {
         seconds: u32,
         window: Option<(Time, Time)>,
@@ -66,14 +66,19 @@ impl Schedule {
             Self::Interval { seconds, window } => {
                 let length = i64::from(seconds.max(SHORTEST_INTERVAL));
                 let start = start.unix_timestamp();
-                let passed = (after.unix_timestamp() - start).div_euclid(length);
-                let due = OffsetDateTime::from_unix_timestamp(start + (passed + 1).max(1) * length).ok()?;
-                match window {
-                    Some((from, to)) if !within(zoned(due, timezone).0.time(), from, to) => {
-                        next_day(due, timezone, from, |_| true)
-                    }
-                    _ => Some(due),
+                let passed = (after.unix_timestamp() - start).div_euclid(length).max(0);
+                let due = |count: i64| OffsetDateTime::from_unix_timestamp(start + count * length).ok();
+                let Some((from, to)) = window else { return due(passed + 1) };
+                let fires = |count| due(count).and_then(|due| in_window(due, timezone, from, to));
+                // The last time that passed may still wait for the window.
+                let waited = if passed > 0 { fires(passed) } else { None };
+                if waited.is_some_and(|time| time > after) {
+                    return waited;
                 }
+                let next = fires(passed + 1)?;
+                // A time in the first minute would come right after the opening.
+                let opened = waited > due(passed) && waited.is_some_and(|time| next - time < Duration::minutes(1));
+                if opened { fires(passed + 2) } else { Some(next) }
             }
         }
     }
@@ -107,8 +112,34 @@ fn next_day(after: OffsetDateTime, timezone: &str, at: Time, fits: impl Fn(Date)
         .find(|time| *time > after)
 }
 
-fn within(time: Time, from: Time, to: Time) -> bool {
-    if from <= to { from <= time && time <= to } else { from <= time || time <= to }
+/// `due` itself when the window is open then, otherwise the moment it opens.
+fn in_window(due: OffsetDateTime, timezone: &str, from: Time, to: Time) -> Option<OffsetDateTime> {
+    let (local, _) = zoned(due, timezone);
+    let zone = local.time_zone();
+    let is_open = |time: Timestamp| {
+        let time = to_minute(time.to_zoned_datetime(zone.clone()).time());
+        let (from, to) = (to_minute(from), to_minute(to));
+        if from <= to { from <= time && time <= to } else { from <= time || time <= to }
+    };
+    if is_open(local.timestamp()) {
+        return Some(due);
+    }
+    // A change of the clocks can open the window too, and can let its first minute come twice or not at all.
+    let opening = |date: Date| {
+        let time = zone.to_ambiguous_timestamp(date.to_datetime(to_minute(from)));
+        [time.earlier(), time.later()]
+    };
+    let days = local.date().yesterday().ok()?.series(1.day()).take(5);
+    days.flat_map(opening)
+        .flatten()
+        .chain(zone.following(local.timestamp()).take(1).map(|change| change.timestamp()))
+        .filter(|time| *time > local.timestamp() && is_open(*time))
+        .min()
+        .and_then(utc)
+}
+
+fn to_minute(time: Time) -> Time {
+    Time::constant(time.hour(), time.minute(), 0, 0)
 }
 
 fn short(time: Time) -> String {

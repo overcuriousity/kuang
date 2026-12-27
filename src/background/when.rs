@@ -35,7 +35,7 @@ pub(super) fn local_time(date: Date, time: Time, zone: &TimeZone) -> Option<Offs
     utc(zone.to_zoned_datetime(date.to_datetime(time)).ok()?.timestamp())
 }
 
-fn utc(time: Timestamp) -> Option<OffsetDateTime> {
+pub(super) fn utc(time: Timestamp) -> Option<OffsetDateTime> {
     OffsetDateTime::from_unix_timestamp(time.as_second()).ok()
 }
 
@@ -64,7 +64,11 @@ fn read(text: &str, now: OffsetDateTime, local: &ZonedDateTime) -> Result<Offset
 
 /// `None` when the words are wrong, an error when the number is too large for a `Span`.
 fn distance(count: &str, unit: &str) -> Option<Result<Span, jiff::Error>> {
-    let count: u32 = count.parse().ok()?;
+    if !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // Only a number that is too large fails here, and no `Span` holds the largest one either.
+    let count = count.parse().unwrap_or(i64::MAX);
     let span = Span::new();
     Some(match unit {
         "minute" | "minutes" => span.try_minutes(count),

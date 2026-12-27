@@ -155,6 +155,121 @@ fn an_interval_that_never_meets_its_window_fires_when_it_opens() {
 }
 
 #[test]
+fn an_opening_is_found_from_every_time_before_it() {
+    let start = at("2026-12-27T22:00:00+01:00");
+    let daily = Schedule::Interval { seconds: 86_400, window: Some((hm(8, 0), hm(20, 0))) };
+    for after in ["28T21:59:00", "28T22:00:00", "28T23:00:00", "29T00:00:00", "29T07:59:59"] {
+        let after = at(&format!("2026-12-{after}+01:00"));
+        assert_eq!(daily.next(after, start, ZONE), Some(at("2026-12-29T08:00:00+01:00")), "{after}");
+    }
+    let start = at("2026-12-27T17:00:00+01:00");
+    let short = Schedule::Interval { seconds: 6 * 3600, window: Some((hm(8, 0), hm(9, 0))) };
+    for after in ["27T23:00:00", "28T04:59:00", "28T05:00:00", "28T07:59:59"] {
+        let after = at(&format!("2026-12-{after}+01:00"));
+        assert_eq!(short.next(after, start, ZONE), Some(at("2026-12-28T08:00:00+01:00")), "{after}");
+    }
+}
+
+#[test]
+fn a_time_within_a_minute_of_the_opening_is_skipped() {
+    let interval = Schedule::Interval { seconds: 3600, window: Some((hm(8, 0), hm(20, 0))) };
+    assert_fires(&interval, "2026-12-28T05:00:07+01:00", &["2026-12-28T08:00:00+01:00", "2026-12-28T09:00:07+01:00"]);
+}
+
+#[test]
+fn a_time_within_a_minute_of_the_opening_fires_when_the_opening_did_not() {
+    assert_fires(
+        &Schedule::Interval { seconds: 86_400, window: Some((hm(8, 0), hm(20, 0))) },
+        "2026-12-27T08:00:07+01:00",
+        &["2026-12-28T08:00:07+01:00", "2026-12-29T08:00:07+01:00"],
+    );
+}
+
+#[test]
+fn the_last_minute_of_a_window_belongs_to_it() {
+    assert_fires(
+        &Schedule::Interval { seconds: 3600, window: Some((hm(8, 0), hm(20, 30))) },
+        "2026-12-27T18:30:07+01:00",
+        &["2026-12-27T19:30:07+01:00", "2026-12-27T20:30:07+01:00", "2026-12-28T08:00:00+01:00"],
+    );
+}
+
+#[test]
+fn a_window_that_begins_in_the_repeated_hour_opens_twice() {
+    assert_fires(
+        &Schedule::Interval { seconds: 3600, window: Some((hm(2, 30), hm(6, 0))) },
+        "2027-10-31T00:10:00+02:00",
+        &[
+            "2027-10-31T02:30:00+02:00",
+            "2027-10-31T02:30:00+01:00",
+            "2027-10-31T03:10:00+01:00",
+            "2027-10-31T04:10:00+01:00",
+        ],
+    );
+}
+
+#[test]
+fn a_window_that_begins_in_the_missing_hour_opens_after_it() {
+    assert_fires(
+        &Schedule::Interval { seconds: 3600, window: Some((hm(2, 30), hm(6, 0))) },
+        "2027-03-28T00:10:00+01:00",
+        &["2027-03-28T03:00:00+02:00", "2027-03-28T03:10:00+02:00"],
+    );
+}
+
+/// Every firing within eight days of `start`, found by looking at each minute.
+fn every_firing(start: OffsetDateTime, length: i64, from: Time, to: Time) -> Vec<i64> {
+    let zone = jiff::tz::TimeZoneDatabase::bundled().get(ZONE).unwrap();
+    let start = start.unix_timestamp();
+    let first_minute = start - start.rem_euclid(60);
+    let (mut due, mut waiting, mut firings) = (start + length, false, Vec::new());
+    for minute in (0..8 * 24 * 60).map(|n| first_minute + n * 60) {
+        let local = jiff::Timestamp::from_second(minute).unwrap().to_zoned_datetime(zone.clone()).time();
+        let open = if from <= to { (from..=to).contains(&local) } else { local >= from || local <= to };
+        let opens = open && waiting;
+        if opens {
+            firings.push(minute);
+            waiting = false;
+        }
+        if due < minute + 60 {
+            if !open {
+                waiting = true;
+            } else if !opens {
+                firings.push(due);
+            }
+            due += length;
+        }
+    }
+    firings
+}
+
+#[test]
+fn next_agrees_with_a_look_at_every_minute() {
+    let mut state: u64 = 20_261_227;
+    let mut random = |below: i64| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        i64::try_from(state >> 33).unwrap() % below
+    };
+    for case in 0..45 {
+        let day = ["2026-12-27T00:00:00Z", "2027-03-26T00:00:00Z", "2027-10-29T00:00:00Z"][case % 3];
+        let start = at(day) + Duration::seconds(random(86_400));
+        let length = 60 + random([600, 10_000, 100_000][case / 3 % 3]);
+        // Half of the windows begin near the change of the clocks.
+        let hours = if case % 2 == 0 { 4 } else { 24 };
+        let mut clock = |hours| hm(random(hours).try_into().unwrap(), random(60).try_into().unwrap());
+        let (from, to) = (clock(hours), clock(24));
+        let firings = every_firing(start, length, from, to);
+        let schedule = Schedule::Interval { seconds: length.try_into().unwrap(), window: Some((from, to)) };
+        for _ in 0..150 {
+            let after = start + Duration::seconds(random(4 * 86_400));
+            let expected = firings.iter().find(|time| **time > after.unix_timestamp()).unwrap();
+            let next = schedule.next(after, start, ZONE).unwrap();
+            assert_eq!(next.unix_timestamp(), *expected, "{schedule:?} from {start}, after {after}: {next}");
+        }
+    }
+}
+
+#[test]
 fn a_window_may_go_over_midnight() {
     let interval = Schedule::Interval { seconds: 2 * 3600, window: Some((hm(22, 0), hm(2, 0))) };
     assert_fires(
