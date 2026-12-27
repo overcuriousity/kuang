@@ -299,7 +299,8 @@ impl<'a> Follower<'a> {
                 // The draft may have been saved since.
                 Some(more) => {
                     let continues = run.reply.as_ref().is_some_and(|reply| reply.continues);
-                    if if more.is_empty() { !continues } else { more.starts_with(BETWEEN) } {
+                    let new_part = if more.is_empty() { !continues } else { more.starts_with(BETWEEN) };
+                    if new_part {
                         self.text.save(BETWEEN);
                     }
                 }

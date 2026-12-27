@@ -82,6 +82,7 @@ async fn a_rate_limit_waits_as_long_as_the_server_asks() {
     let pool = Pool::new(vec![backend("a", Provider::Anthropic, server.url())]);
     let task = tokio::spawn(async move { call(&pool).await.0 });
     until(|| !waits.all().is_empty()).await;
+    assert_eq!(waits.all(), [Duration::from_secs(7)]);
     assert_eq!(server.requests().len(), 1);
     tokio::time::advance(Duration::from_millis(6900)).await;
     for _ in 0..1000 {

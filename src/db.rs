@@ -4,6 +4,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::Path;
 
 use oc_kit::OcError;
+use rustix::fs::{Access, access};
 use sqlx::SqlitePool;
 
 use crate::error::Error;
@@ -29,10 +30,7 @@ pub fn keep_private(data_dir: &Path) -> Result<(), Error> {
         set_mode(data_dir, 0o700)?;
     } else if closed {
         set_mode(data_dir, mode)?;
-        return Err(Error::Config(format!(
-            "Kuang may not use the data directory {}; give its owner all permissions with chmod u+rwx.",
-            data_dir.display()
-        )));
+        return Err(closed_to_its_owner(data_dir));
     }
     for suffix in ["", "-wal", "-shm"] {
         set_mode(&data_dir.join(format!("{FILE}{suffix}")), 0o600)?;
@@ -66,6 +64,32 @@ fn not_ours(path: &Path, error: &std::io::Error) -> Error {
     Error::Config(format!("Make sure {} belongs to the user who runs Kuang: {error}.", path.display()))
 }
 
+fn closed_to_its_owner(data_dir: &Path) -> Error {
+    Error::Config(format!(
+        "Kuang may not use the data directory {}; give its owner all permissions with chmod u+rwx.",
+        data_dir.display()
+    ))
+}
+
+/// A folder that this user may not enter would look like one without a database.
+fn enterable(data_dir: &Path) -> Result<(), Error> {
+    let owner = match data_dir.metadata() {
+        Ok(meta) => Some(meta.uid()),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => None,
+        Err(_) => return Ok(()),
+    };
+    if owner.is_some() && access(data_dir, Access::READ_OK | Access::WRITE_OK | Access::EXEC_OK).is_ok() {
+        Ok(())
+    } else if owner == Some(rustix::process::geteuid().as_raw()) {
+        Err(closed_to_its_owner(data_dir))
+    } else {
+        Err(Error::Config(format!(
+            "This user may not open the data directory {}; run the command as the user who runs the Kuang server.",
+            data_dir.display()
+        )))
+    }
+}
+
 fn create_folder(data_dir: &Path) -> Result<(), Error> {
     DirBuilder::new()
         .recursive(true)
@@ -76,6 +100,7 @@ fn create_folder(data_dir: &Path) -> Result<(), Error> {
 
 /// SQLite would create the file with the usual mode, and gives its other files the mode of this one.
 fn create_database(data_dir: &Path) -> Result<(), Error> {
+    enterable(data_dir)?;
     create_folder(data_dir)?;
     let file = data_dir.join(FILE);
     match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file) {
