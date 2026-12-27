@@ -118,15 +118,15 @@ async fn run(cli: Cli) -> Result<(), Error> {
         }
         Command::SandboxRun | Command::SandboxExec | Command::Client(_) => Err(Error::Impossible),
         Command::User(UserCommand::Add { username, admin, display_name }) => {
-            let pool = open(config).await?;
+            let (pool, data) = open(config).await?;
             let pw = password::generate(20);
             let name = display_name.unwrap_or_else(|| username.clone());
             users::create(&pool, &username, &name, admin, Some(&pw), OffsetDateTime::now_utc()).await?;
-            println!("Created {username}. Password (shown once): {pw}");
+            println!("Created {username} in {}. Password (shown once): {pw}", data.display());
             Ok(())
         }
         Command::User(UserCommand::SetPassword { username }) => {
-            let pool = open(config).await?;
+            let (pool, data) = open(config).await?;
             let Some(user) = users::by_username(&pool, &username).await? else {
                 return Err(OcError::BadRequest(format!(
                     "There is no user named {username}. Create the account with `kuang user add {username}`."
@@ -135,7 +135,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
             };
             let pw = password::generate(20);
             users::set_password(&pool, user.id, &pw).await?;
-            println!("New password for {username} (shown once): {pw}");
+            println!("Changed {username} in {}. New password (shown once): {pw}", data.display());
             Ok(())
         }
     }
@@ -163,10 +163,46 @@ fn check_config(config: Option<&Path>) -> Result<(), Error> {
 }
 
 /// For the commands about accounts. They run outside the service, which may be the only one to have its secrets.
-async fn open(config: Option<&Path>) -> Result<SqlitePool, Error> {
+async fn open(config: Option<&Path>) -> Result<(SqlitePool, PathBuf), Error> {
     let cfg: OcConfig = load_for_check(APP, config)?;
     settings(&cfg)?;
-    db::open(&cfg.data_dir(APP)).await
+    let data = cfg.data_dir(APP);
+    if !db::exists(&data)? {
+        belongs_here(&data, config)?;
+    }
+    Ok((db::open(&data).await?, data))
+}
+
+/// An account in a database that the server does not use would look as if it had been created.
+fn belongs_here(data: &Path, config: Option<&Path>) -> Result<(), Error> {
+    let in_unit = std::env::var_os("STATE_DIRECTORY").is_some();
+    // While the service runs, root can read its credentials too, so being readable proves nothing for them.
+    let of_service = |key: &Path| key.starts_with("/run/credentials");
+    let foreign = |key: &PathBuf| File::open(key).is_err() || (of_service(key) && !in_unit);
+    let Some(key) = policy::secret_files(config)?.into_iter().find(foreign) else { return Ok(()) };
+    let advice = if !of_service(&key) {
+        "run the command as the user who runs the Kuang server.".to_owned()
+    } else if in_unit {
+        "start the service once and repeat the command.".to_owned()
+    } else {
+        format!("run this instead:\n{}", in_the_unit(config))
+    };
+    let why = if of_service(&key) { "belongs to the service" } else { "cannot be read by this user" };
+    Err(Error::Config(format!("There is no database in {}, and {} {why}; {advice}", data.display(), key.display())))
+}
+
+/// This command, as the user and with the data directory of the service.
+fn in_the_unit(config: Option<&Path>) -> String {
+    let full = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_owned()).display().to_string();
+    let program = std::env::current_exe().unwrap_or_else(|_| APP.into());
+    let arguments = std::env::args().skip(1).map(|argument| {
+        if config.is_some_and(|file| file == Path::new(&argument)) { full(Path::new(&argument)) } else { argument }
+    });
+    let start = format!(
+        "systemd-run --pty --wait -p DynamicUser=yes -p User={APP} -p StateDirectory={APP} {}",
+        program.display()
+    );
+    std::iter::once(start).chain(arguments).collect::<Vec<_>>().join(" ")
 }
 
 /// A server that has begun nothing yet.

@@ -90,6 +90,12 @@ fn enterable(data_dir: &Path) -> Result<(), Error> {
     }
 }
 
+/// Whether Kuang has been here before.
+pub fn exists(data_dir: &Path) -> Result<bool, Error> {
+    enterable(data_dir)?;
+    Ok(data_dir.join(FILE).exists())
+}
+
 fn create_folder(data_dir: &Path) -> Result<(), Error> {
     DirBuilder::new()
         .recursive(true)
