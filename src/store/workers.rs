@@ -187,6 +187,18 @@ impl Store {
         .await?)
     }
 
+    /// The worker that this task of the chat thread has started and whose result is still to come.
+    pub async fn open_worker_of(&self, thread: i64, task: i64) -> Result<Option<i64>, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT w.run_id AS "run_id!" FROM workflows f JOIN workers w ON w.workflow_id = f.id
+               WHERE f.thread_id = ? AND f.task_id = ? AND f.status = 'open' LIMIT 1"#,
+            thread,
+            task
+        )
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     /// The workers that the calls in this message of the run have started so far.
     pub async fn spawned_in(&self, run: i64, message: i64) -> Result<Vec<i64>, Error> {
         Ok(sqlx::query_scalar!(

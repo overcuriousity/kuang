@@ -796,8 +796,8 @@ async fn a_change_leaves_alone_what_it_does_not_name() {
     assert!(task.outside && task.mode == TaskMode::AutonomousSilent && task.content == "Water the fern");
     assert_eq!(task.next_at, Some(at("2026-12-28 07:00")));
 
-    assert!(store.complete_task(id, "The fern has died").await.unwrap());
-    assert!(!store.complete_task(id, "again").await.unwrap());
+    assert!(store.complete_task(id, "The fern has died", false).await.unwrap());
+    assert!(!store.complete_task(id, "again", false).await.unwrap());
     let words = TaskChange { content: Some("x".into()), ..TaskChange::default() };
     assert!(!store.change_task(id, words, now, ZONE).await.unwrap());
     let task = f.task(id).await;

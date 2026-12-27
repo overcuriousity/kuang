@@ -65,7 +65,15 @@ fn the_prompt_names_only_tools_that_exist() {
     let prompts = built_in();
     let defs = defs();
     let all: Vec<&str> = defs.iter().map(|tool| tool.name.as_str()).collect();
-    for names in [&[] as &[&str], &["read_file"], &["search_web"], &["execute_shell", "write_file"], &all] {
+    for names in [
+        &[] as &[&str],
+        &["read_file"],
+        &["search_web"],
+        &["execute_shell", "write_file"],
+        &["task"],
+        &["worker_delegation"],
+        &all,
+    ] {
         let text = prompts.system(&only(names), now(), "UTC", None, None);
         for name in &all {
             assert!(names.contains(name) || !text.contains(name), "{name} without the tool: {text}");
@@ -84,9 +92,11 @@ fn the_prompt_names_only_tools_that_exist() {
         for part in ["remind", "schedul", "[TASK 7]"] {
             assert_eq!(text.contains(part), names.contains(&"task"), "{part}: {text}");
         }
-        assert_eq!(text.to_lowercase().contains("worker"), names.contains(&"worker_delegation"), "{text}");
-        for part in ["[WORKER 12 DONE]", "[NO_ACTION]"] {
-            assert_eq!(text.contains(part), names.contains(&"worker_delegation"), "{text}");
+        // A task starts workers too, and their reports have to be understood.
+        let has_workers = names.contains(&"worker_delegation") || names.contains(&"task");
+        assert_eq!(text.to_lowercase().contains("worker"), has_workers, "{text}");
+        for part in ["# System events", "[WORKER 12 DONE]", "[NO_ACTION]"] {
+            assert_eq!(text.matches(part).count(), usize::from(has_workers), "{text}");
         }
     }
 }

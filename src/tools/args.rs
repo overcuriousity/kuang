@@ -65,12 +65,19 @@ fn with_controls_escaped(text: &str) -> String {
 
 /// The arguments with `"5"` turned into `5` wherever the schema wants an integer, `"true"` into `true`, and a single
 /// value into a list of one. In a list of numbers, a worker can be named as in `"worker 5"`, and in `task_id` a task as
-/// in `"task 5"`. A `null` for an argument that can be left out says that it is.
+/// in `"task 5"`. A `null` for an argument that can be left out says that it is, and so does a blank text where the
+/// schema wants something else than any text.
 pub fn coerce_args(def: &ToolDef, args: &Map<String, Value>) -> Map<String, Value> {
     let mut args = args.clone();
     let names = def.parameters["required"].as_array();
     let required = |name: &str| names.is_some_and(|names| names.iter().any(|required| required == name));
-    args.retain(|name, value| !value.is_null() || required(name) || def.parameters["properties"][name].is_null());
+    args.retain(|name, value| {
+        let schema = &def.parameters["properties"][name];
+        let any_text = schema["type"] == "string" && schema["enum"].is_null();
+        let blank = value.as_str().is_some_and(|text| text.trim().is_empty());
+        let says_nothing = value.is_null() || (blank && !any_text);
+        !says_nothing || required(name) || schema.is_null()
+    });
     for (name, value) in &mut args {
         let schema = &def.parameters["properties"][name];
         let given = value.as_str();

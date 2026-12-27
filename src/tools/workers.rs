@@ -61,7 +61,8 @@ impl Asked {
     /// The sentence of an `Err` is for whoever wrote the arguments.
     pub fn read(args: &Map<String, Value>, now: OffsetDateTime, timezone: &str) -> Result<Self, String> {
         // Some models fill in every argument, and these values say that one is not wanted.
-        let unwanted = |value: &Value| *value == json!(false) || *value == json!([]);
+        let blank = |value: &Value| value.as_str().is_some_and(|text| text.trim().is_empty());
+        let unwanted = |value: &Value| *value == json!(false) || *value == json!([]) || blank(value);
         let given = |allowed: &[&str]| -> Vec<&str> {
             let other = args.iter().filter(|(name, value)| !allowed.contains(&name.as_str()) && !unwanted(value));
             other.map(|(name, _)| name.as_str()).collect()
@@ -100,6 +101,7 @@ impl Order {
             not_before: args
                 .get("not_before")
                 .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
                 .map(|text| moment(text, now, timezone))
                 .transpose()?,
             seconds: seconds.map(|seconds| seconds.ok_or(NO_SECONDS)).transpose()?,

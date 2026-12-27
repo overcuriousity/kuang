@@ -12,7 +12,7 @@ use super::{
 };
 use crate::background::schedule::Schedule;
 use crate::config::Settings;
-use crate::engine::prompt::{quoted, zoned};
+use crate::engine::prompt::{quoted, shown};
 use crate::error::Error;
 use crate::tools::path::marked;
 use crate::tools::shorten;
@@ -455,5 +455,5 @@ pub(super) async fn tell(
 }
 
 fn local(time: OffsetDateTime, timezone: &str) -> String {
-    zoned(time, timezone).0.strftime("%Y-%m-%d %H:%M").to_string()
+    shown(time, timezone, "%Y-%m-%d %H:%M")
 }

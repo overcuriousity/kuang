@@ -986,17 +986,29 @@ async fn runs_that_end_while_the_store_settles_lose_nothing() {
 }
 
 #[tokio::test]
-async fn the_keeper_does_not_read_through_all_that_has_ever_run() {
+async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
+    // Of what runs and tools ask for, by a part of each query. Those of every round of the keeper name their index.
+    let of_runs = [
+        ("open_children", "FROM workflows f WHERE parent_run = ? AND (status = 'open'"),
+        ("take_reports", "FROM workflows f WHERE parent_run = ? AND status = 'ended'"),
+        ("workers_in", "WHERE f.thread_id = ?1 AND (NOT ?2 OR r.status"),
+        ("open_worker_count", "SELECT COUNT(*) AS \"count: u32\" FROM workers"),
+        ("cancel_workers", "UPDATE workers SET cancel = 1"),
+        ("add_task", "SELECT COUNT(*) AS \"count: u32\" FROM tasks"),
+        ("open_worker_of", "WHERE f.thread_id = ? AND f.task_id = ?"),
+    ];
     let f = fixture().await;
-    let mut looked_at = 0;
+    let (mut of_keeper, mut found) = (0, Vec::new());
     for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.sqlx")).unwrap() {
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
         let query = saved["query"].as_str().unwrap();
-        // Those of every round name their index.
-        if !query.contains("INDEXED BY") {
+        if query.contains("INDEXED BY") {
+            of_keeper += 1;
+        } else if let Some((name, _)) = of_runs.iter().find(|(_, part)| query.contains(part)) {
+            found.push(*name);
+        } else {
             continue;
         }
-        looked_at += 1;
         let plan = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
         let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&f.t.pool).await.unwrap();
         for (.., step) in plan {
@@ -1006,5 +1018,9 @@ async fn the_keeper_does_not_read_through_all_that_has_ever_run() {
             );
         }
     }
-    assert_eq!(looked_at, 7);
+    assert_eq!(of_keeper, 7);
+    found.sort_unstable();
+    let mut wanted = of_runs.map(|(name, _)| name);
+    wanted.sort_unstable();
+    assert_eq!(found, wanted);
 }

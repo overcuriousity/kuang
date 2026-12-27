@@ -10,6 +10,9 @@ use crate::error::Error;
 
 const PASSED: &str = "The time of this task has passed; give it a later one.";
 const UNREADABLE: &str = "The schedule of this task cannot be read; give it a new one.";
+/// In one chat thread.
+const MOST_ACTIVE: u32 = 100;
+const TOO_MANY: &str = "There are already 100 active tasks; complete or delete some first.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(rename_all = "snake_case")]
@@ -124,6 +127,7 @@ impl Store {
         {
             return Ok(Added::Already(before));
         }
+        check_room(&mut tx, task.thread).await?;
         let next = task.schedule.as_ref().map(|schedule| next_time(schedule, now, now, timezone)).transpose()?;
         let schedule = task.schedule.as_ref().map(saved_form).transpose()?;
         let id = sqlx::query!(
@@ -190,13 +194,14 @@ impl Store {
         Ok(self.changed(true))
     }
 
-    /// False when the task has ended.
-    pub async fn complete_task(&self, id: i64, reason: &str) -> Result<bool, Error> {
+    /// False when the task has ended. `outside` says that the reason may have come from outside.
+    pub async fn complete_task(&self, id: i64, reason: &str, outside: bool) -> Result<bool, Error> {
         let now = OffsetDateTime::now_utc();
         let done = sqlx::query!(
-            "UPDATE tasks SET status = 'completed', reason = ?, ended_at = ?
+            "UPDATE tasks SET status = 'completed', reason = ?, outside = outside OR ?, ended_at = ?
              WHERE id = ? AND status IN ('active','paused')",
             reason,
+            outside,
             now,
             id
         )
@@ -218,6 +223,7 @@ impl Store {
         let mut tx = self.write().await?;
         let paused = |task: &TaskRow| task.status == TaskStatus::Paused;
         let Some(task) = find(&mut tx, id).await?.filter(paused) else { return Ok(false) };
+        check_room(&mut tx, task.thread_id).await?;
         let next = match &task.schedule {
             None => None,
             Some(schedule) => {
@@ -304,6 +310,16 @@ impl Store {
         let task = if owned.is_some() { find(&mut tx, id).await? } else { None };
         task.map(Task::from).ok_or(Error::Kit(OcError::NotFound))
     }
+}
+
+async fn check_room(db: &mut SqliteConnection, thread: i64) -> Result<(), Error> {
+    let active = sqlx::query_scalar!(
+        r#"SELECT COUNT(*) AS "count: u32" FROM tasks WHERE thread_id = ? AND status = 'active'"#,
+        thread
+    )
+    .fetch_one(db)
+    .await?;
+    if active >= MOST_ACTIVE { Err(refused(TOO_MANY)) } else { Ok(()) }
 }
 
 fn next_time(

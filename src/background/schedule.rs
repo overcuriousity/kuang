@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
 use super::when::{local_time, utc};
-use crate::engine::prompt::zoned;
+use crate::engine::prompt::{shown, zoned};
 
 /// In seconds, as the next one.
 pub(crate) const SHORTEST_INTERVAL: u32 = 60;
@@ -88,7 +88,7 @@ impl Schedule {
 
     pub fn describe(&self, timezone: &str) -> String {
         match *self {
-            Self::Once { at } => zoned(at, timezone).0.strftime("once on %Y-%m-%d at %H:%M").to_string(),
+            Self::Once { at } => shown(at, timezone, "once on %Y-%m-%d at %H:%M"),
             Self::Daily { at } => format!("daily at {}", short(at)),
             Self::Weekly { day, at } => format!("weekly on {day:?} at {}", short(at)),
             Self::Monthly { day, at } => format!("monthly on day {day} at {}", short(at)),

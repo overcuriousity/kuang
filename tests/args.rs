@@ -138,3 +138,31 @@ fn a_task_can_be_named_by_its_number_or_with_the_word_before_it() {
     let asked = json!({"objective": "a", "depends_on": ["task 7"]}).as_object().unwrap().clone();
     assert!(check_args(&def, &asked).is_err(), "a task is no worker");
 }
+
+#[test]
+fn a_blank_text_for_an_argument_of_another_kind_counts_as_not_given() {
+    for (tool, required) in [
+        ("execute_shell", json!({"command": "ls"})),
+        ("search_web", json!({"query": "moss"})),
+        ("fetch_url", json!({"url": "http://a"})),
+        ("worker_delegation", json!({})),
+        ("task", json!({"action": "add"})),
+    ] {
+        let def = defs().into_iter().find(|def| def.name == tool).unwrap();
+        let mut asked = required.as_object().unwrap().clone();
+        for (name, schema) in def.parameters["properties"].as_object().unwrap() {
+            if schema["type"] != "string" || !schema["enum"].is_null() {
+                asked.entry(name.clone()).or_insert(" ".into());
+            }
+        }
+        assert!(asked.len() > required.as_object().unwrap().len(), "{tool}");
+        assert_eq!(check_args(&def, &asked), Ok(()), "{tool}");
+        assert_eq!(Value::Object(coerce_args(&def, &asked)), required, "{tool}");
+        // A text can be blank on purpose, and a required argument is still missing.
+        let text = json!({"content": "", "path": "a"}).as_object().unwrap().clone();
+        let write = defs().into_iter().find(|def| def.name == "write_file").unwrap();
+        assert_eq!(coerce_args(&write, &text)["content"], "");
+    }
+    let def = defs().into_iter().find(|def| def.name == "task").unwrap();
+    assert!(check_args(&def, json!({"action": ""}).as_object().unwrap()).is_err());
+}

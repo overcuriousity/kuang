@@ -890,3 +890,16 @@ async fn an_argument_that_is_null_counts_as_not_given() {
     one(&f, &chat, asked).await;
     assert_eq!(workers(&f).await.len(), 1);
 }
+
+#[tokio::test]
+async fn an_argument_that_is_blank_counts_as_not_given() {
+    let f = engine().await;
+    let chat = f.send("go").await;
+    let blank = |action: &str, objective: &str| {
+        json!({"action": action, "objective": objective, "depends_on": "", "depends_on_previous": "", "target": "",
+               "not_before": "", "timeout": "", "context": "", "profile": "", "run_if_failed": ""})
+    };
+    one(&f, &chat, blank("", "a")).await;
+    assert_eq!(workers(&f).await.len(), 1);
+    assert!(one(&f, &chat, blank("status", "")).await.starts_with("Worker "));
+}

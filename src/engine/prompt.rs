@@ -106,8 +106,8 @@ fn system_prompt(path: &Path, built_in: &str) -> Result<Vec<Section>, Error> {
     if prompt.is_empty() {
         return Err(unusable(path, "has no text in it; add some or remove the file"));
     }
-    let known = |word: &&String| ["always", "tools"].contains(&word.as_str()) || TOOL_NAMES.contains(&word.as_str());
-    if let Some(word) = prompt.iter().flat_map(|s| &s.requires).find(|word| !known(word)) {
+    let known = |word: &&str| ["always", "tools"].contains(word) || TOOL_NAMES.contains(word);
+    if let Some(word) = prompt.iter().flat_map(|s| &s.requires).flat_map(|r| r.split('|')).find(|word| !known(word)) {
         let what = format!("requires {word}, which is not known; use always, tools or a tool name");
         return Err(unusable(path, &what));
     }
@@ -127,11 +127,12 @@ fn assembled(
     summary: Option<&Summary>,
     tasks: Option<&TaskList>,
 ) -> String {
-    let has = |name: &String| match name.as_str() {
+    let has_one = |name: &str| match name {
         "always" => true,
         "tools" => !tools.is_empty(),
         name => tools.iter().any(|tool| tool.name == name),
     };
+    let has = |names: &String| names.split('|').any(has_one);
     let mut parts: Vec<String> = prompt.iter().filter(|s| s.requires.iter().all(has)).map(|s| s.text.clone()).collect();
     if let Some(summary) = summary {
         parts.push(format!("# Summary of the earlier conversation\n\n{}", summary_text(summary)));
@@ -196,7 +197,8 @@ fn unusable(path: &Path, what: &str) -> Error {
     Error::Config(format!("The prompt file {} {what}.", path.display()))
 }
 
-/// A line `<!-- section: name requires: a,b -->` starts a section; text before the first one is always used.
+/// A line `<!-- section: name requires: a,b -->` starts a section; text before the first one is always used. `a|b` stands
+/// for one of the two.
 fn sections(text: &str) -> Vec<Section> {
     let mut sections = vec![Section { name: String::new(), requires: Vec::new(), text: String::new() }];
     for line in text.lines() {
@@ -229,6 +231,15 @@ pub(crate) fn zoned(time: OffsetDateTime, timezone: &str) -> (jiff::ZonedDateTim
         Err(_) => (jiff::tz::TimeZone::UTC, "UTC"),
     };
     (jiff::Timestamp::from_second(time.unix_timestamp()).unwrap_or_default().to_zoned_datetime(zone), name)
+}
+
+/// The time in this form, and with its offset if the clocks show it twice on that day.
+pub(crate) fn shown(time: OffsetDateTime, timezone: &str, form: &str) -> String {
+    let (local, _) = zoned(time, timezone);
+    // A time that the clocks skip is never the local form of one.
+    let twice = local.time_zone().to_ambiguous_timestamp(local.datetime()).is_ambiguous();
+    let offset = if twice { local.strftime(" %:z").to_string() } else { String::new() };
+    format!("{}{offset}", local.strftime(form))
 }
 
 /// What the store tells workers and those who asked for them.

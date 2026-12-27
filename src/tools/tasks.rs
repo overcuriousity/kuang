@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use crate::background::schedule::{LONGEST_INTERVAL, SHORTEST_INTERVAL, Schedule};
 use crate::background::when::{clock, moment};
 use crate::config::Settings;
-use crate::engine::prompt::{quoted, zoned};
+use crate::engine::prompt::{quoted, shown, zoned};
 use crate::error::Error;
 use crate::store::{Added, AskedBy, NewTask, Task, TaskChange, TaskFilter, TaskMode, TaskStatus};
 use crate::tools::defs::{TASK, ToolDef};
@@ -26,10 +26,11 @@ const DAYS: [(&str, Weekday); 7] = [
     ("sat", Weekday::Saturday),
     ("sun", Weekday::Sunday),
 ];
-/// In one answer.
-const MOST_LISTED: usize = 50;
-/// Of each text of a task in a list.
+/// In one answer. As many as can be active.
+const MOST_LISTED: usize = 100;
+/// Of each text of a task in a list, if there is room for as much.
 const TEXT_CHARS: usize = 1_000;
+const FEWEST_CHARS: usize = 15;
 
 const NO_ACTION: &str = "Give action as one of add, update, complete, pause, resume, delete or list.";
 const NO_TASK_ID: &str = "Give task_id as the number of a task, such as 7.";
@@ -40,6 +41,7 @@ const NO_STATUS: &str = "Give status as one of active, paused, completed or all.
 const NO_MODE: &str = "Give execution_mode as one of reminder, autonomous_notify or autonomous_silent.";
 const EMPTY_PROMPT: &str =
     "ai_prompt is empty; leave it out to keep it, or set execution_mode to reminder to take it away.";
+const STATUS_IN_UPDATE: &str = "An update does not change the status; use the action complete, pause or resume.";
 const HALF_A_WINDOW: &str = "Give window_start and window_end together, or neither of them.";
 const NO_SCHEDULE_TYPE: &str = "Give schedule_type as one of once, daily, weekly, monthly or interval.";
 const JUST_CHANGED: &str = "The task was changed at the same moment; look at it with the action list and try again.";
@@ -99,6 +101,9 @@ impl Asked {
         let mut args = args.clone();
         args.retain(|_, value| value.as_str().is_none_or(|text| !text.trim().is_empty()));
 
+        if action == "update" && args.contains_key("status") {
+            return Err(STATUS_IN_UPDATE.into());
+        }
         let of_content = ["content", "execution_mode", "ai_prompt", "profile"];
         let taken: &[&[&str]] = match action {
             "add" => &[&of_content, &TIMING],
@@ -170,13 +175,8 @@ impl Edit {
     pub fn change(self, task: &Task, now: OffsetDateTime, timezone: &str) -> Result<TaskChange, String> {
         let mut timing = self.timing;
         let new_time = !timing.is_empty();
-        if new_time
-            && !timing.contains_key("schedule_type")
-            && let Some(schedule) = &task.schedule
-        {
-            for (name, value) in written(schedule) {
-                timing.entry(name).or_insert(value);
-            }
+        if let Some(schedule) = task.schedule.as_ref().filter(|_| new_time) {
+            complete_timing(&mut timing, schedule, timezone)?;
         }
         let schedule = schedule(&timing, now, timezone)?;
         let scheduled = schedule.is_some() || task.schedule.is_some();
@@ -197,6 +197,53 @@ impl Edit {
             outside: false,
         })
     }
+}
+
+/// Adds to the timing of an update what the schedule of the task says and the update does not.
+fn complete_timing(timing: &mut Map<String, Value>, schedule: &Schedule, timezone: &str) -> Result<(), String> {
+    let old = written(schedule);
+    let kind = text_arg(&old, "schedule_type");
+    if !timing.contains_key("schedule_type") {
+        let others = not_for(timing, parts_of(kind).unwrap_or_default());
+        if !others.is_empty() {
+            return Err(format!(
+                "{} {} not go with the {kind} schedule that the task has; to give it another kind, give schedule_type \
+                 and everything that belongs to it.",
+                and(&others),
+                does(&others)
+            ));
+        }
+        for (name, value) in &old {
+            timing.entry(name.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    // A clock time alone would mean today or tomorrow.
+    let time = text_arg(timing, "at").trim().to_owned();
+    if let Schedule::Once { at } = schedule
+        && text_arg(timing, "schedule_type") == "once"
+        && clock(&time).is_ok()
+    {
+        let date = zoned(*at, timezone).0.date();
+        timing.insert("at".into(), format!("{date}T{time}").into());
+    }
+    Ok(())
+}
+
+/// The arguments that belong to a schedule of this kind.
+fn parts_of(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
+        "once" | "daily" => &["at"],
+        "weekly" => &["at", "day_of_week"],
+        "monthly" => &["at", "day_of_month"],
+        "interval" => &["interval_seconds", "window_start", "window_end"],
+        _ => return None,
+    })
+}
+
+/// The arguments about the time that are not among these.
+fn not_for<'a>(args: &'a Map<String, Value>, parts: &[&str]) -> Vec<&'a str> {
+    let names = args.keys().map(String::as_str);
+    names.filter(|name| TIMING.contains(name) && *name != "schedule_type" && !parts.contains(name)).collect()
 }
 
 /// Whether these go together.
@@ -221,32 +268,21 @@ fn agree(mode: TaskMode, prompt: bool, profile: bool, scheduled: bool) -> Result
 }
 
 fn schedule(args: &Map<String, Value>, now: OffsetDateTime, timezone: &str) -> Result<Option<Schedule>, String> {
-    let given = |takes: &[&str]| -> Vec<&str> {
-        let names = args.keys().map(String::as_str);
-        names.filter(|name| TIMING.contains(name) && *name != "schedule_type" && !takes.contains(name)).collect()
-    };
     let kind = text_arg(args, "schedule_type");
-    let takes: &[&str] = match kind {
-        "" => {
-            return match &given(&[])[..] {
-                [] => Ok(None),
-                names => Err(format!(
-                    "{} {} a schedule_type; give once, daily, weekly, monthly or interval.",
-                    and(names),
-                    if names.len() == 1 { "needs" } else { "need" }
-                )),
-            };
-        }
-        "once" | "daily" => &["at"],
-        "weekly" => &["at", "day_of_week"],
-        "monthly" => &["at", "day_of_month"],
-        "interval" => &["interval_seconds", "window_start", "window_end"],
-        _ => return Err(NO_SCHEDULE_TYPE.into()),
-    };
-    let others = given(takes);
+    if kind.is_empty() {
+        return match &not_for(args, &[])[..] {
+            [] => Ok(None),
+            names => Err(format!(
+                "{} {} a schedule_type; give once, daily, weekly, monthly or interval.",
+                and(names),
+                if names.len() == 1 { "needs" } else { "need" }
+            )),
+        };
+    }
+    let others = not_for(args, parts_of(kind).ok_or(NO_SCHEDULE_TYPE)?);
     if !others.is_empty() {
-        let does = if others.len() == 1 { "does" } else { "do" };
-        return Err(format!("{} {does} not go with schedule_type {kind}; leave {} out.", and(&others), them(&others)));
+        let (names, does, them) = (and(&others), does(&others), them(&others));
+        return Err(format!("{names} {does} not go with schedule_type {kind}; leave {them} out."));
     }
 
     let missing = |name: &str, form: &str| format!("schedule_type {kind} needs {name}, {form}.");
@@ -412,8 +448,14 @@ impl Toolbox {
         let Some(task) = task.filter(|task| task.status != TaskStatus::Deleted || act == Act::Delete) else {
             return Err(self.unknown(id, thread).await?);
         };
+        let mut effect = String::new();
+        if matches!(act, Act::Pause | Act::Complete(_) | Act::Delete)
+            && let Some(worker) = store.open_worker_of(thread, id).await?
+        {
+            effect = format!(" Its worker {worker} goes on and may still report.");
+        }
         // Said as done, because a call that was interrupted and is made again comes here too.
-        let already = |state: &str| Ok(ToolOutput::done(format!("Task {id} {state} already.")));
+        let already = |state: &str| Ok(ToolOutput::done(format!("Task {id} {state} already.{effect}")));
         let (verb, done) = match (act, task.status) {
             (Act::Delete, TaskStatus::Deleted) => return already("has been deleted"),
             (Act::Delete, _) => ("Deleted", store.delete_task(id).await?),
@@ -421,7 +463,7 @@ impl Toolbox {
             (_, TaskStatus::Completed | TaskStatus::Deleted) => {
                 return Err(format!("Task {id} has been completed; add a new one instead.").into());
             }
-            (Act::Complete(reason), _) => ("Completed", store.complete_task(id, &reason).await?),
+            (Act::Complete(reason), _) => ("Completed", store.complete_task(id, &reason, caller.outside).await?),
             (Act::Pause, TaskStatus::Paused) => return already("is paused"),
             (Act::Pause, TaskStatus::Active) => ("Paused", store.pause_task(id).await?),
             (Act::Resume, TaskStatus::Active) => return already("is active"),
@@ -434,6 +476,7 @@ impl Toolbox {
                     self.usable_profile(profile.as_deref())?;
                 }
                 change.outside = caller.outside;
+                effect = effects(&change, &task);
                 ("Changed", store.change_task(id, change, now, timezone).await?)
             }
         };
@@ -442,7 +485,9 @@ impl Toolbox {
         }
         let task = store.task(id).await?.ok_or(Error::Impossible)?;
         let standing = if matches!(verb, "Changed" | "Resumed") { standing(&task, timezone) } else { String::new() };
-        Ok(said(verb, &task, &standing))
+        let mut output = said(verb, &task, &standing);
+        output.text.push_str(&effect);
+        Ok(output)
     }
 
     async fn unknown(&self, id: i64, thread: i64) -> Result<Refusal, Error> {
@@ -468,6 +513,29 @@ fn said(verb: &str, task: &Task, standing: &str) -> ToolOutput {
     let content = quoted(&task.content);
     let text = format!("{verb} task {}: {}{standing}.", task.id, content.trim_end_matches('.'));
     ToolOutput { text, ok: true, outside: task.outside }
+}
+
+/// What a change does besides what [`said`] shows of the task.
+fn effects(change: &TaskChange, before: &Task) -> String {
+    let mut effects = Vec::new();
+    if let Some(mode) = change.mode {
+        effects.push(format!("execution_mode is now {}", mode_name(mode)));
+    }
+    if let Some(Some(prompt)) = &change.prompt {
+        effects.push(format!("ai_prompt is now: {}", quoted(prompt).trim_end_matches('.')));
+    }
+    if let Some(Some(profile)) = &change.profile {
+        effects.push(format!("profile is now {profile}"));
+    }
+    let gone = [
+        ("ai_prompt", change.prompt == Some(None) && before.prompt.is_some()),
+        ("profile", change.profile == Some(None) && before.profile.is_some()),
+    ];
+    let gone: Vec<&str> = gone.into_iter().filter(|(_, gone)| *gone).map(|(name, _)| name).collect();
+    if !gone.is_empty() {
+        effects.push(format!("{} {} taken away", and(&gone), if gone.len() == 1 { "was" } else { "were" }));
+    }
+    if effects.is_empty() { String::new() } else { format!(" {}.", effects.join("; ")) }
 }
 
 /// When it is due, to be put after something else: `, daily at 09:00, next on Monday 2026-12-28 09:00`
@@ -500,15 +568,28 @@ fn list(mut tasks: Vec<Task>, filter: TaskFilter, timezone: &str) -> ToolOutput 
     tasks.sort_by_key(|task| (task.ended_at.is_some(), std::cmp::Reverse(task.ended_at)));
     let more = tasks.len().saturating_sub(MOST_LISTED);
     tasks.truncate(MOST_LISTED);
-    let mut lines: Vec<String> = tasks.iter().map(|task| listed(task, timezone)).collect();
-    if more > 0 {
-        lines.push(format!("… and {more} more."));
-    }
-    ToolOutput { text: shorten(&lines.join("\n"), MAX_CHARS), ok: true, outside: tasks.iter().any(|task| task.outside) }
+    let mut chars = TEXT_CHARS;
+    let text = loop {
+        let mut lines: Vec<String> = tasks.iter().map(|task| listed(task, timezone, chars)).collect();
+        if more > 0 {
+            lines.push(format!("… and {more} more."));
+        }
+        let text = lines.join("\n");
+        if chars == FEWEST_CHARS || text.chars().count() <= MAX_CHARS {
+            break text;
+        }
+        chars = (chars / 2).max(FEWEST_CHARS);
+    };
+    ToolOutput { text: shorten(&text, MAX_CHARS), ok: true, outside: tasks.iter().any(|task| task.outside) }
 }
 
-fn listed(task: &Task, timezone: &str) -> String {
-    let text = |text: &str| without_marks(&flat(&shorten(text, TEXT_CHARS)));
+/// With so many characters of each of its texts.
+fn listed(task: &Task, timezone: &str, chars: usize) -> String {
+    let text = |text: &str| {
+        let text = flat(text);
+        let cut = text.char_indices().nth(chars).map(|(end, _)| format!("{}…", &text[..end]));
+        without_marks(&cut.unwrap_or(text))
+    };
     let timing = match task.status {
         TaskStatus::Active => standing(task, timezone),
         _ => task.schedule.as_ref().map_or(String::new(), |schedule| format!(", {}", schedule.describe(timezone))),
@@ -535,7 +616,7 @@ fn listed(task: &Task, timezone: &str) -> String {
 }
 
 fn local(time: OffsetDateTime, timezone: &str) -> String {
-    zoned(time, timezone).0.strftime("%A %Y-%m-%d %H:%M").to_string()
+    shown(time, timezone, "%A %Y-%m-%d %H:%M")
 }
 
 fn status_name(status: TaskStatus) -> &'static str {
@@ -559,6 +640,10 @@ fn mode_named(name: &str) -> Option<TaskMode> {
     [TaskMode::Reminder, TaskMode::AutonomousNotify, TaskMode::AutonomousSilent]
         .into_iter()
         .find(|mode| mode_name(*mode) == name)
+}
+
+fn does(names: &[&str]) -> &'static str {
+    if names.len() == 1 { "does" } else { "do" }
 }
 
 fn them(names: &[&str]) -> &'static str {

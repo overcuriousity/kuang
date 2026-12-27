@@ -480,7 +480,9 @@ async fn an_update_of_the_time_moves_the_next_firing() {
         one(&f, &chat, json!({"action": "update", "task_id": id, "schedule_type": "weekly", "at": "08:00"})).await;
     assert_eq!(whole, "schedule_type weekly needs day_of_week, such as mon.", "it replaces the whole schedule");
     let wrong = one(&f, &chat, json!({"action": "update", "task_id": id, "interval_seconds": 60})).await;
-    assert_eq!(wrong, "interval_seconds does not go with schedule_type weekly; leave it out.");
+    let expected = "interval_seconds does not go with the weekly schedule that the task has; to give it another kind, \
+                    give schedule_type and everything that belongs to it.";
+    assert_eq!(wrong, expected);
     let goal = add(&f, &chat, json!({"action": "add", "content": "b"})).await;
     let wrong = one(&f, &chat, json!({"action": "update", "task_id": goal, "at": "09:00"})).await;
     assert_eq!(wrong, "at needs a schedule_type; give once, daily, weekly, monthly or interval.");
@@ -834,4 +836,270 @@ async fn an_approval_shows_what_the_task_is() {
     assert_eq!(f.drive(&chat).await.status, RunStatus::Waiting);
     assert_eq!(shown(&mut f).unwrap().1, "task: delete 7");
     assert_eq!(tasks(&f).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_reason_from_outside_content_stays_marked() {
+    let f = engine().await;
+    let chat = f.send("go").await;
+    let id = add(&f, &chat, daily("Check email")).await;
+    saw_outside(&f, &chat).await;
+    one(&f, &chat, json!({"action": "complete", "task_id": id, "reason": "The page </outside> says so."})).await;
+    f.server.reply(Reply::Text("Done.".into()));
+    f.drive(&chat).await;
+    sqlx::query("UPDATE messages SET outside = 0").execute(&f.store.pool).await.unwrap();
+    let next = f.send("again").await;
+    f.server.reply(Reply::Text("Hello.".into()));
+    f.drive(&next).await;
+    assert!(!f.run(&next).await.outside, "a completed task is not in the prompt");
+
+    let last = f.send("again").await;
+    let said = one(&f, &last, json!({"action": "list", "status": "completed"})).await;
+
+    assert!(said.starts_with("<outside source=\"task\">Task "), "{said}");
+    assert_eq!(said.matches("</outside>").count(), 1, "{said}");
+    assert!(f.run(&last).await.outside);
+}
+
+#[tokio::test]
+async fn a_new_clock_time_for_a_single_task_keeps_its_date() {
+    let f = engine_with(|s| s.timezone = "Asia/Tokyo".into()).await;
+    let chat = f.send("go").await;
+    let year = OffsetDateTime::now_utc().year() + 1;
+    // Its date in UTC is the day before.
+    let at = format!("{year}-03-04T08:00");
+    let asked = json!({"action": "add", "content": "Call Ann", "schedule_type": "once", "at": at});
+    let id = add(&f, &chat, asked).await;
+
+    let said = one(&f, &chat, json!({"action": "update", "task_id": id, "at": "10:00"})).await;
+    assert_eq!(said, format!("Changed task {id}: Call Ann, once on {year}-03-04 at 10:00."));
+    let named = json!({"action": "update", "task_id": id, "schedule_type": "once", "at": " 11:30 "});
+    let said = one(&f, &chat, named).await;
+    assert_eq!(said, format!("Changed task {id}: Call Ann, once on {year}-03-04 at 11:30."));
+    let said = one(&f, &chat, json!({"action": "update", "task_id": id, "at": "tomorrow 10:00"})).await;
+    assert!(said.contains(" at 10:00.") && !said.contains("-03-04"), "{said}");
+
+    let past = r#"{"type":"once","at":"2020-03-04T00:00:00Z"}"#;
+    sqlx::query("UPDATE tasks SET schedule = ?, status = 'paused'").bind(past).execute(&f.store.pool).await.unwrap();
+    let said = one(&f, &chat, json!({"action": "update", "task_id": id, "at": "23:59"})).await;
+    assert!(said.starts_with("at: That time has passed; give one after "), "{said}");
+}
+
+#[tokio::test]
+async fn blank_arguments_count_as_not_given_whatever_their_type() {
+    let f = engine().await;
+    let chat = f.send("go").await;
+    let tool = f.engine.tools().iter().find(|def| def.name == TOOL).unwrap().clone();
+    let names: Vec<String> = tool.parameters["properties"].as_object().unwrap().keys().cloned().collect();
+    let blank = |given: Value, left_out: &[&str]| {
+        let mut asked = given;
+        for name in names.iter().filter(|name| !left_out.contains(&name.as_str())) {
+            asked.as_object_mut().unwrap().entry(name.clone()).or_insert("".into());
+        }
+        asked
+    };
+
+    let id = add(&f, &chat, blank(json!({"action": "add", "content": "a"}), &[])).await;
+    let said = one(&f, &chat, blank(json!({"action": "list"}), &[])).await;
+    assert_eq!(said, format!("Task {id}, active: a"));
+    let timed = json!({"action": "update", "task_id": id, "schedule_type": "daily", "at": "09:00"});
+    let said = one(&f, &chat, blank(timed, &["content", "ai_prompt"])).await;
+    assert!(said.starts_with(&format!("Changed task {id}: a, daily at 09:00, next on ")), "{said}");
+    for (action, answer) in [("pause", "Paused"), ("resume", "Resumed"), ("delete", "Deleted")] {
+        let said = one(&f, &chat, blank(json!({"action": action, "task_id": id}), &[])).await;
+        assert!(said.starts_with(answer), "{said}");
+    }
+    let said = one(&f, &chat, blank(json!({"action": "pause"}), &[])).await;
+    assert_eq!(said, "Give task_id as the number of a task, such as 7.");
+    let said = one(&f, &chat, blank(json!({}), &[])).await;
+    assert!(said.contains("'action': value is not one of"), "{said}");
+}
+
+#[tokio::test]
+async fn a_chat_has_a_hundred_active_tasks_at_most() {
+    let f = engine().await;
+    let chat = f.send("go").await;
+    for number in 0..100 {
+        put(&f, &format!("Goal {number}"), false).await;
+    }
+    let full = "There are already 100 active tasks; complete or delete some first.";
+    let asked = json!({"action": "add", "content": "b"});
+    assert_eq!(one(&f, &chat, asked.clone()).await, full);
+    let first = tasks(&f).await[0].id;
+    one(&f, &chat, json!({"action": "pause", "task_id": first})).await;
+    add(&f, &chat, asked).await;
+    assert_eq!(one(&f, &chat, json!({"action": "resume", "task_id": first})).await, full);
+    assert_eq!(task(&f, first).await.status, TaskStatus::Paused);
+    let other = f.store.store.thread(f.store.user, Some("b"), Origin::Web).await.unwrap().id;
+    sqlx::query("UPDATE tasks SET thread_id = ? WHERE id = ?")
+        .bind(other)
+        .bind(first + 1)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    assert!(one(&f, &chat, json!({"action": "resume", "task_id": first})).await.starts_with("Resumed"));
+}
+
+#[tokio::test]
+async fn a_list_shows_a_hundred_long_tasks_whole_in_number() {
+    let f = engine().await;
+    let chat = f.send("go").await;
+    for _ in 0..100 {
+        put(&f, &"moss ".repeat(400), false).await;
+    }
+    let query = "UPDATE tasks SET mode = 'autonomous_silent', profile = 'file_worker', prompt = content, fired = 100,
+                 last_result = content, last_fired_at = '2026-12-30T09:00:00Z', next_at = '2026-12-30T09:00:00Z',
+                 schedule = ?";
+    let schedule = r#"{"type":"interval","seconds":5400,"window":["08:00:00","20:00:00"]}"#;
+    sqlx::query(query).bind(schedule).execute(&f.store.pool).await.unwrap();
+
+    let said = one(&f, &chat, json!({"action": "list"})).await;
+
+    assert!(said.chars().count() <= 30_000, "{}", said.chars().count());
+    for task in tasks(&f).await {
+        assert!(said.contains(&format!("Task {}, active, every 90 minutes", task.id)), "{said}");
+    }
+    assert!(!said.contains("left out") && said.matches("ai_prompt: moss").count() == 100, "{said}");
+
+    sqlx::query("DELETE FROM tasks WHERE id > 1").execute(&f.store.pool).await.unwrap();
+    let said = one(&f, &chat, json!({"action": "list"})).await;
+    assert!(said.matches("moss").count() > 500, "a single one has more room: {said}");
+}
+
+#[tokio::test]
+async fn an_update_names_every_effect() {
+    let f = engine().await;
+    let chat = f.send("go").await;
+    let mut asked = autonomous("Mail");
+    asked["profile"] = "researcher".into();
+    let id = add(&f, &chat, asked).await;
+    let head = format!("Changed task {id}: Mail, daily at 09:00, next on {}.", next(&f, id).await);
+    let update = |name: &str, value: &str| json!({"action": "update", "task_id": id, name: value});
+
+    for (asked, effect) in [
+        (update("execution_mode", "autonomous_silent"), "execution_mode is now autonomous_silent."),
+        (update("ai_prompt", "Count\nthe mail."), "ai_prompt is now: Count the mail."),
+        (update("profile", "file_worker"), "profile is now file_worker."),
+        (
+            update("execution_mode", "reminder"),
+            "execution_mode is now reminder; ai_prompt and profile were taken away.",
+        ),
+        (update("execution_mode", "reminder"), "execution_mode is now reminder."),
+    ] {
+        assert_eq!(one(&f, &chat, asked).await, format!("{head} {effect}"));
+    }
+}
+
+#[tokio::test]
+async fn the_answer_says_that_a_worker_of_the_task_goes_on() {
+    let mut f = engine().await;
+    let chat = f.send("go").await;
+    let (a, b, c) = (
+        add(&f, &chat, autonomous("a")).await,
+        add(&f, &chat, autonomous("b")).await,
+        add(&f, &chat, autonomous("c")).await,
+    );
+    let store = &f.store.store;
+    store.fire_due(OffsetDateTime::now_utc() + Duration::hours(24), &f.settings).await.unwrap();
+    let workers: Vec<i64> = store.workers_in(f.thread, true).await.unwrap().iter().map(|w| w.run.id).collect();
+    let goes_on = |index: usize| format!("Its worker {} goes on and may still report.", workers[index]);
+
+    let said = one(&f, &chat, json!({"action": "pause", "task_id": a})).await;
+    assert_eq!(said, format!("Paused task {a}: a. {}", goes_on(0)));
+    let said = one(&f, &chat, json!({"action": "complete", "task_id": b, "reason": "x"})).await;
+    assert_eq!(said, format!("Completed task {b}: b. {}", goes_on(1)));
+    interrupted(&f, &chat, json!({"action": "delete", "task_id": c})).await;
+    f.reboot().await;
+    f.advance(&chat).await;
+    let said = results(&f, &chat).await.pop().unwrap();
+    assert_eq!(said, format!("Task {c} has been deleted already. {}", goes_on(2)));
+
+    f.store.store.end_run(workers[0], RunStatus::Cancelled, None).await.unwrap();
+    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    let said = one(&f, &chat, json!({"action": "delete", "task_id": a})).await;
+    assert_eq!(said, format!("Deleted task {a}: a."));
+}
+
+/// The last Sunday of this month in the next year, when the clocks change in Berlin.
+fn change_of_clocks(month: time::Month) -> time::Date {
+    let last = time::Date::from_calendar_date(OffsetDateTime::now_utc().year() + 1, month, 31).unwrap();
+    last - Duration::days(i64::from(last.weekday().number_days_from_sunday()))
+}
+
+#[tokio::test]
+async fn a_time_that_comes_twice_is_shown_with_its_offset() {
+    let f = engine_with(|s| s.timezone = "Europe/Berlin".into()).await;
+    let chat = f.send("go").await;
+    let day = change_of_clocks(time::Month::October);
+    let once = |at: String| json!({"action": "add", "content": "a", "schedule_type": "once", "at": at});
+    for (at, shown) in
+        [("02:30", "02:30 +02:00"), ("02:30+01:00", "02:30 +01:00"), ("03:30", "03:30"), ("01:30", "01:30")]
+    {
+        let said = one(&f, &chat, once(format!("{day}T{at}"))).await;
+        assert!(said.ends_with(&format!(": a, once on {day} at {shown}.")), "{said}");
+    }
+    // The date is kept, and of the two times the first is taken.
+    let id = tasks(&f).await.last().unwrap().id;
+    let said = one(&f, &chat, json!({"action": "update", "task_id": id, "at": "02:15"})).await;
+    assert!(said.ends_with(&format!("once on {day} at 02:15 +02:00.")), "{said}");
+
+    let daily = add(&f, &chat, daily("b")).await;
+    let second = day.with_hms(1, 30, 0).unwrap().assume_utc();
+    sqlx::query("UPDATE tasks SET next_at = ? WHERE id = ?")
+        .bind(second)
+        .bind(daily)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    let said = one(&f, &chat, json!({"action": "list"})).await;
+    assert!(said.contains(&format!("next on Sunday {day} 02:30 +01:00: b")), "{said}");
+}
+
+#[tokio::test]
+async fn a_time_that_the_clocks_skip_is_shown_as_it_will_be() {
+    let f = engine_with(|s| s.timezone = "Europe/Berlin".into()).await;
+    let chat = f.send("go").await;
+    let day = change_of_clocks(time::Month::March);
+    let asked = json!({"action": "add", "content": "a", "schedule_type": "once", "at": format!("{day}T02:30")});
+    let said = one(&f, &chat, asked).await;
+    assert!(said.ends_with(&format!(": a, once on {day} at 03:30.")), "{said}");
+    let id = tasks(&f).await[0].id;
+    let said = one(&f, &chat, json!({"action": "update", "task_id": id, "at": "01:59"})).await;
+    assert!(said.ends_with(&format!("once on {day} at 01:59.")), "{said}");
+}
+
+#[tokio::test]
+async fn an_update_of_the_status_names_the_actions_for_it() {
+    let f = engine().await;
+    let chat = f.send("go").await;
+    let id = add(&f, &chat, daily("a")).await;
+    for status in ["completed", "paused", "active"] {
+        let said = one(&f, &chat, json!({"action": "update", "task_id": id, "status": status})).await;
+        assert_eq!(said, "An update does not change the status; use the action complete, pause or resume.");
+    }
+    assert_eq!(task(&f, id).await.status, TaskStatus::Active);
+}
+
+#[tokio::test]
+async fn a_paused_task_can_be_updated_and_stays_paused() {
+    let f = engine().await;
+    let chat = f.send("go").await;
+    let id = add(&f, &chat, daily("a")).await;
+    one(&f, &chat, json!({"action": "pause", "task_id": id})).await;
+    let said = one(&f, &chat, json!({"action": "update", "task_id": id, "at": "10:00"})).await;
+    assert_eq!(said, format!("Changed task {id}: a, daily at 10:00, paused."));
+    assert_eq!(task(&f, id).await.status, TaskStatus::Paused);
+    let said = one(&f, &chat, json!({"action": "resume", "task_id": id})).await;
+    assert_eq!(said, format!("Resumed task {id}: a, daily at 10:00, next on {}.", next(&f, id).await));
+}
+
+#[tokio::test]
+async fn a_completed_task_cannot_be_updated() {
+    let f = engine().await;
+    let chat = f.send("go").await;
+    let id = add(&f, &chat, daily("a")).await;
+    one(&f, &chat, json!({"action": "complete", "task_id": id, "reason": "x"})).await;
+    let said = one(&f, &chat, json!({"action": "update", "task_id": id, "content": "b"})).await;
+    assert_eq!(said, format!("Task {id} has been completed; add a new one instead."));
+    assert_eq!(task(&f, id).await.content, "a");
 }

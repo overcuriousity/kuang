@@ -83,6 +83,7 @@ CREATE TABLE tasks (
   asked_run INTEGER REFERENCES runs(id), asked_message INTEGER, asked_call TEXT,
   created_at TEXT NOT NULL, ended_at TEXT, UNIQUE (asked_run, asked_message, asked_call));
 CREATE INDEX tasks_due ON tasks(next_at) WHERE status = 'active' AND next_at IS NOT NULL;
+CREATE INDEX tasks_active ON tasks(thread_id) WHERE status = 'active';
 CREATE TABLE workflows (
   id INTEGER PRIMARY KEY, thread_id INTEGER NOT NULL REFERENCES threads(id),  -- the chat thread it belongs to
   parent_run INTEGER REFERENCES runs(id),   -- NULL when a task started it
@@ -91,6 +92,8 @@ CREATE TABLE workflows (
   report_run INTEGER REFERENCES runs(id),   -- the run that was given the report
   created_at TEXT NOT NULL, ended_at TEXT);
 CREATE INDEX workflows_open ON workflows(thread_id) WHERE status = 'open';
+CREATE INDEX workflows_thread ON workflows(thread_id);
+CREATE INDEX workflows_parent ON workflows(parent_run);
 CREATE TABLE workers (
   run_id INTEGER PRIMARY KEY REFERENCES runs(id), workflow_id INTEGER NOT NULL REFERENCES workflows(id),
   parent_run INTEGER REFERENCES runs(id), asked_message INTEGER, asked_call TEXT,
