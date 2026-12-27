@@ -154,17 +154,17 @@ impl Store {
     }
 }
 
-struct MessageRow {
-    id: i64,
-    thread_id: i64,
-    run_id: i64,
-    role: Role,
-    content: String,
-    tool_calls: Option<Json<Vec<ToolCall>>>,
-    call_id: Option<String>,
-    hidden: bool,
-    outside: bool,
-    created_at: OffsetDateTime,
+pub(super) struct MessageRow {
+    pub(super) id: i64,
+    pub(super) thread_id: i64,
+    pub(super) run_id: i64,
+    pub(super) role: Role,
+    pub(super) content: String,
+    pub(super) tool_calls: Option<Json<Vec<ToolCall>>>,
+    pub(super) call_id: Option<String>,
+    pub(super) hidden: bool,
+    pub(super) outside: bool,
+    pub(super) created_at: OffsetDateTime,
 }
 
 impl From<MessageRow> for Message {

@@ -7,6 +7,8 @@ use sqlx::SqlitePool;
 
 use crate::config::Settings;
 use crate::service::Service;
+use crate::streams::OpenStreams;
+use crate::web::SentKeys;
 
 pub const BRANDING: Branding = Branding { app_name: "Kuang", logo_svg: include_str!("../assets/logo.svg") };
 
@@ -17,6 +19,8 @@ pub struct AppState {
     pub assets: &'static AssetSet,
     pub settings: Arc<Settings>,
     pub service: Service,
+    pub streams: OpenStreams,
+    pub sent: SentKeys,
 }
 
 impl FromRef<AppState> for AuthState {

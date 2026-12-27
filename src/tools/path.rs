@@ -256,7 +256,7 @@ pub fn marked(source: &str, text: &str) -> String {
 }
 
 /// Characters that take no room or change the order of those around them.
-const UNSEEN: &str = r"\p{Cf}\p{Default_Ignorable_Code_Point}";
+pub(crate) const UNSEEN: &str = r"\p{Cf}\p{Default_Ignorable_Code_Point}";
 
 #[expect(clippy::expect_used, reason = "the patterns are constants, and every one of them is used by a test")]
 fn pattern(pattern: &str) -> Regex {
@@ -264,7 +264,7 @@ fn pattern(pattern: &str) -> Regex {
 }
 
 /// One short line that shows every character, so that nobody approves something else than what is run.
-fn line(name: &str, args: &Value) -> String {
+pub(crate) fn line(name: &str, args: &Value) -> String {
     static HIDDEN: LazyLock<Regex> = LazyLock::new(|| pattern(&format!("[{UNSEEN}]")));
     let main = ["command", "path", "url", "query"].iter().find_map(|key| args[key].as_str());
     let text = main.map_or_else(|| name.to_owned(), |main| format!("{name}: {main}"));

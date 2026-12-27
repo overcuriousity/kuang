@@ -61,5 +61,5 @@ async fn account(State(st): State<AppState>, ctx: Ctx) -> Result<Page, OcError> 
         passkeys,
         tokens: TokenList { tokens: tokens::list(&st.pool, ctx.user.id).await? },
     });
-    Ok(workbench(&st, &ctx, "/account", "Account", body))
+    Ok(workbench(&st, &ctx, &[("/account".into(), "Account".into())], "Account", body))
 }

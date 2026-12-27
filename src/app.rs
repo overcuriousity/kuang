@@ -23,16 +23,19 @@ use crate::sandbox::Sandbox;
 use crate::service::{Service, ServiceParts};
 use crate::state::{AppState, BRANDING};
 use crate::store::Store;
+use crate::streams::OpenStreams;
 use crate::tools::Toolbox;
 use crate::tools::path::{Events, ToolPath};
 use crate::tools::redact::Redactor;
 use crate::web;
+use crate::web::SentKeys;
 
 #[derive(RustEmbed)]
 #[folder = "assets/"]
+#[exclude = "*.test.mjs"]
 struct Files;
 
-/// For the routes under a thread. `/compact` answers only once the model has, and a model server is given up after
+/// For the routes under a thread. A `/compact` is answered only once the model has, and a model server is given up after
 /// five minutes.
 const THREADS_TIMEOUT: Duration = Duration::from_secs(330);
 
@@ -87,7 +90,8 @@ pub async fn build(
     let dep = cfg.deployment()?;
     let auth = AuthState::new(pool.clone(), dep.clone(), cfg.auth.clone(), APP, BRANDING, APP).await?;
     let (assets, assets_router) = assets().clone();
-    let st = AppState { pool: pool.clone(), auth: auth.clone(), assets, settings, service };
+    let (streams, sent) = (OpenStreams::default(), SentKeys::default());
+    let st = AppState { pool: pool.clone(), auth: auth.clone(), assets, settings, service, streams, sent };
     let sessions = oc_kit::session::session_layer(&pool, APP, &dep).await?;
     let app = Router::new()
         .route("/healthz", get(health))
@@ -105,9 +109,10 @@ pub async fn build(
     let limits = Limits { body_bytes: 1024 * 1024, ..Limits::default() };
     let threads = Limits { timeout: THREADS_TIMEOUT, ..limits.clone() };
     // The kit matches by the start of the path, so the thread's id cannot be left open to name one route.
-    let limits = Limits { overrides: vec![("/api/v1/threads", threads)], ..limits };
-    // Outermost, so that what the security layers refuse is answered in JSON too.
-    let app = secure(app, &dep, &cfg.trusted_proxies, limits).layer(axum::middleware::from_fn(api::json_errors));
+    let overrides = vec![("/api/v1/threads", threads.clone()), ("/threads", threads)];
+    let limits = Limits { overrides, ..limits };
+    // Outermost, so that what the security layers refuse has a sentence too.
+    let app = secure(app, &dep, &cfg.trusted_proxies, limits).layer(axum::middleware::from_fn(api::worded_refusals));
     Ok((app, st))
 }
 

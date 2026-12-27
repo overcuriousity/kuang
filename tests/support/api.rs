@@ -86,8 +86,9 @@ impl Stream {
     pub async fn next(&mut self) -> Option<(String, String)> {
         loop {
             if let Some((block, rest)) = self.buffer.split_once("\n\n") {
-                let field = |name: &str| block.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_owned());
-                let event = field("event:").zip(field("data:"));
+                let name = block.lines().find_map(|line| line.strip_prefix("event: ")).map(str::to_owned);
+                let data: Vec<&str> = block.lines().filter_map(|line| line.strip_prefix("data: ")).collect();
+                let event = name.filter(|_| !data.is_empty()).map(|name| (name, data.join("\n")));
                 self.buffer = rest.to_owned();
                 match event {
                     Some(event) => return Some(event),

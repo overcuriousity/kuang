@@ -38,13 +38,18 @@ pub async fn html_errors(State(st): State<AppState>, req: Request, next: Next) -
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|c| c.starts_with("text/plain"));
-    if !wants_html || !plain || !(status == StatusCode::NOT_FOUND || status.is_server_error()) {
+    let worded = matches!(status, StatusCode::FORBIDDEN | StatusCode::CONFLICT);
+    if !wants_html || !plain || !(worded || status == StatusCode::NOT_FOUND || status.is_server_error()) {
         return res;
     }
     if status.is_server_error() {
         let reference = oc_kit::identity::password::generate(10);
         tracing::error!(%reference, %path, %status, "request failed");
         return page(&st, status, "Something went wrong.", Some(&reference));
+    }
+    if worded {
+        let sentence = axum::body::to_bytes(res.into_body(), 4096).await.unwrap_or_default();
+        return page(&st, status, &String::from_utf8_lossy(&sentence), None);
     }
     page(&st, status, "Page not found.", None)
 }

@@ -66,9 +66,7 @@ pub async fn app_with(cfg: OcConfig, change: impl FnOnce(&mut Settings)) -> App 
 
 pub async fn signed_in() -> App {
     let mut a = app().await;
-    let res = a.post("/auth/sign-in", "username=mario&password=pw-mario-12345&next=/").await;
-    assert_eq!(res.status(), StatusCode::SEE_OTHER);
-    a.cookie = res.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_owned();
+    a.sign_in("mario").await;
     a
 }
 
@@ -77,6 +75,14 @@ fn now() -> time::OffsetDateTime {
 }
 
 impl App {
+    /// Of someone whose password is made like that of the owner.
+    pub async fn sign_in(&mut self, name: &str) {
+        self.cookie.clear();
+        let res = self.post("/auth/sign-in", &format!("username={name}&password=pw-{name}-12345&next=/")).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        self.cookie = res.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_owned();
+    }
+
     pub async fn send(&self, r: Request<Body>) -> Response<Body> {
         self.router.clone().oneshot(r).await.unwrap()
     }

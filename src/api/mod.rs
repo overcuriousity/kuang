@@ -3,26 +3,21 @@
 
 mod types;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::Arc;
 
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, Router};
-use futures_util::StreamExt;
 use oc_kit::OcError;
-use oc_kit::auth::AuthState;
 use oc_kit::identity::extract::resolve_user;
 use oc_kit::identity::users::User;
 use oc_kit::security::rate_limit;
 use oc_kit::sse::{SseEvent, sse_response};
 use serde::de::DeserializeOwned;
-use tower_sessions::Session;
 use utoipa::OpenApi;
 use utoipa::openapi::path::Operation;
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
@@ -33,6 +28,8 @@ use utoipa_axum::routes;
 use crate::error::Error;
 use crate::service::Sent;
 use crate::state::AppState;
+use crate::streams;
+pub use crate::streams::Recheck;
 use crate::tools::path::Envelope;
 use types::{
     After, CommandReply, Decision, ErrorBody, EventData, EventKind, Latest, Me, MessageView, OpenThread, Queued,
@@ -42,17 +39,7 @@ use types::{
 /// Requests a minute from one address, and how many of them may come at once.
 const PER_MINUTE: u32 = 120;
 const BURST: u32 = 30;
-/// Each one holds a connection, of which the server has only so many.
-const STREAMS: usize = 16;
-const RECHECK: Duration = Duration::from_secs(60);
-/// What a client that was refused a stream should wait, in seconds.
-const STREAM_RETRY: HeaderValue = HeaderValue::from_static("10");
 const SLOW_COMMAND: &str = "This took too long to wait for. A long /compact may still finish; look again in a moment.";
-
-/// How often an open event stream looks again at the credentials it was opened with. A request extension, so that a
-/// test need not wait a minute.
-#[derive(Debug, Clone, Copy)]
-pub struct Recheck(pub Duration);
 
 #[derive(OpenApi)]
 #[openapi(
@@ -87,7 +74,7 @@ pub fn router() -> Router<AppState> {
     let spec = serde_json::to_string(&spec)
         .inspect_err(|error| tracing::error!(%error, "the OpenAPI document cannot be written"))
         .ok();
-    router.layer(Extension(Spec(spec.map(Arc::from)))).layer(Extension(OpenStreams::default()))
+    router.layer(Extension(Spec(spec.map(Arc::from))))
 }
 
 /// The OpenAPI document, if it could be written.
@@ -131,31 +118,35 @@ fn declare(operation: &mut Operation, write: bool) {
     }
 }
 
-/// Gives every refusal under /api the one form, also those that come from the layers around the handlers.
-pub async fn json_errors(req: Request, next: Next) -> Response {
+/// Gives every refusal under /api the one form, also those that come from the layers around the handlers. Elsewhere,
+/// it adds the sentence that those layers leave out.
+pub async fn worded_refusals(req: Request, next: Next) -> Response {
     let api = req.uri().path().starts_with("/api/");
     let messages = req.uri().path().ends_with("/messages");
     let res = next.run(req).await;
     let status = res.status();
-    let json = res.headers().get(header::CONTENT_TYPE).is_some_and(|kind| kind == "application/json");
-    if !api || json || !(status.is_client_error() || status.is_server_error()) {
+    let kind = res.headers().get(header::CONTENT_TYPE);
+    let worded = if api { kind.is_some_and(|kind| kind == "application/json") } else { kind.is_some() };
+    if worded || !(status.is_client_error() || status.is_server_error()) {
         return res;
     }
+    let sentence = if messages && status == StatusCode::REQUEST_TIMEOUT { SLOW_COMMAND } else { sentence(status) };
     let (mut parts, _) = res.into_parts();
     for name in [header::CONTENT_LENGTH, header::CONTENT_ENCODING, header::CONTENT_TYPE] {
         parts.headers.remove(name);
     }
-    let sentence = if messages && status == StatusCode::REQUEST_TIMEOUT { SLOW_COMMAND } else { sentence(status) };
-    let (_, body) = Json(ErrorBody { error: sentence.to_owned() }).into_response().into_parts();
-    parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if status == StatusCode::TOO_MANY_REQUESTS {
+    let worded =
+        if api { Json(ErrorBody { error: sentence.to_owned() }).into_response() } else { sentence.into_response() };
+    let (of_body, body) = worded.into_parts();
+    parts.headers.extend(of_body.headers);
+    if status == StatusCode::TOO_MANY_REQUESTS && !parts.headers.contains_key(header::RETRY_AFTER) {
         // One request is free again after half a second.
         parts.headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
     Response::from_parts(parts, body)
 }
 
-fn sentence(status: StatusCode) -> &'static str {
+pub(crate) fn sentence(status: StatusCode) -> &'static str {
     match status {
         StatusCode::BAD_REQUEST => "The request could not be read; check the address and the body.",
         StatusCode::FORBIDDEN => "This request came from another site and was blocked.",
@@ -318,60 +309,6 @@ fn sse_event(envelope: &Envelope) -> Option<SseEvent> {
     data.ok().map(|data| SseEvent { name, data })
 }
 
-/// The open event streams of each user.
-#[derive(Clone, Default)]
-struct OpenStreams(Arc<Mutex<HashMap<i64, usize>>>);
-
-impl OpenStreams {
-    /// Nothing when the user has as many as are allowed.
-    fn claim(&self, user: i64) -> Option<Place> {
-        let mut open = self.count();
-        let count = open.entry(user).or_default();
-        if *count >= STREAMS {
-            return None;
-        }
-        *count += 1;
-        Some(Place { streams: self.clone(), user })
-    }
-
-    fn count(&self) -> MutexGuard<'_, HashMap<i64, usize>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// One of a user's streams, given back when it is dropped.
-struct Place {
-    streams: OpenStreams,
-    user: i64,
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        if let Some(count) = self.streams.count().get_mut(&self.user) {
-            *count -= 1;
-        }
-    }
-}
-
-/// Returns once the request's token or session no longer signs the user in.
-async fn lapsed(mut parts: Parts, auth: AuthState, user: i64, every: Duration) {
-    let bearer = parts.headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok());
-    let session = !bearer.is_some_and(|value| value.starts_with("Bearer "));
-    loop {
-        tokio::time::sleep(every).await;
-        // A session keeps what it has read, so it would not notice that it was signed out elsewhere.
-        if let Some(session) = parts.extensions.get::<Session>().filter(|_| session)
-            && (session.load().await.is_err() || session.is_empty().await)
-        {
-            return;
-        }
-        match resolve_user(&mut parts, &auth).await {
-            Ok(Some(found)) if found.id == user => {}
-            _ => return,
-        }
-    }
-}
-
 /// What happens in a thread from now on, as server-sent events.
 ///
 /// Events are not kept. Fetch the messages of the thread and the run again after every connect and after every event
@@ -385,34 +322,17 @@ async fn events(
     ApiUser(user): ApiUser,
     State(st): State<AppState>,
     Path(id): Path<i64>,
-    Extension(streams): Extension<OpenStreams>,
-    recheck: Option<Extension<Recheck>>,
     parts: Parts,
 ) -> Result<Response, ApiError> {
     let receiver = st.service.events(&user, id).await?;
-    let Some(place) = streams.claim(user.id) else {
-        let sentence = format!("You have {STREAMS} event streams open; close one, then try again.");
-        let mut refused = refusal(StatusCode::TOO_MANY_REQUESTS, sentence);
-        refused.headers_mut().insert(header::RETRY_AFTER, STREAM_RETRY);
+    let Some(place) = st.streams.claim(user.id) else {
+        let mut refused = refusal(StatusCode::TOO_MANY_REQUESTS, streams::refusal());
+        refused.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static(streams::RETRY_AFTER));
         return Ok(refused);
     };
     let response =
         sse_response(receiver, move |envelope| (envelope.thread == id).then(|| sse_event(envelope)).flatten());
-    let every = recheck.map_or(RECHECK, |Extension(Recheck(every))| every);
-    let (closed, lapsed) = (st.service.closed(), lapsed(parts, st.auth.clone(), user.id, every));
-    let over = async move {
-        tokio::select! {
-            () = closed => {}
-            () = lapsed => {}
-        }
-    };
-    Ok(response.map(|body| {
-        let events = body.into_data_stream().take_until(over);
-        Body::from_stream(events.map(move |chunk| {
-            let _held = &place;
-            chunk
-        }))
-    }))
+    Ok(streams::guarded(&st, place, parts, response))
 }
 
 /// A run with its steps and its answer.

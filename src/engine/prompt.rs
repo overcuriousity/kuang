@@ -146,12 +146,16 @@ fn sections(text: &str) -> Vec<Section> {
     sections
 }
 
-/// The time zone has passed `Settings::validate`; UTC stands in should it not have.
 fn local(now: OffsetDateTime, timezone: &str) -> String {
+    let (time, name) = zoned(now, timezone);
+    format!("{} ({name}, UTC{})", time.strftime("%A, %Y-%m-%d %H:%M"), time.strftime("%:z"))
+}
+
+/// With the name of the time zone. It has passed `Settings::validate`; UTC stands in should it not have.
+pub(crate) fn zoned(time: OffsetDateTime, timezone: &str) -> (jiff::ZonedDateTime, &str) {
     let (zone, name) = match jiff::tz::TimeZoneDatabase::bundled().get(timezone) {
         Ok(zone) => (zone, timezone),
         Err(_) => (jiff::tz::TimeZone::UTC, "UTC"),
     };
-    let time = jiff::Timestamp::from_second(now.unix_timestamp()).unwrap_or_default().to_zoned_datetime(zone);
-    format!("{} ({name}, UTC{})", time.strftime("%A, %Y-%m-%d %H:%M"), time.strftime("%:z"))
+    (jiff::Timestamp::from_second(time.unix_timestamp()).unwrap_or_default().to_zoned_datetime(zone), name)
 }

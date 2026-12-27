@@ -137,6 +137,24 @@ pub struct Message {
     pub created_at: OffsetDateTime,
 }
 
+/// A run with what a reader of the thread is shown of it.
+#[derive(Debug, Clone)]
+pub struct Turn {
+    pub run: Run,
+    /// Without the results of tools. Hidden ones are among them.
+    pub messages: Vec<Message>,
+    /// Without what they gave back.
+    pub steps: Vec<Step>,
+    pub begins: Option<Beginning>,
+}
+
+/// Why the model no longer sees the messages before a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Beginning {
+    Summarised,
+    StartedOver,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewMessage {
     pub role: Role,

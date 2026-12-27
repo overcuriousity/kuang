@@ -12,6 +12,7 @@ pub mod sandbox;
 pub mod service;
 pub mod state;
 pub mod store;
+pub mod streams;
 pub mod tools;
 pub mod web;
 

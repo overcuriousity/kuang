@@ -15,13 +15,14 @@ use crate::engine::prompt::Prompts;
 use crate::engine::{Compacted, Engine, Runner, TEXT_CUT_OFF, recover, to_the_end};
 use crate::error::Error;
 use crate::llm::NamedBackend;
-use crate::store::{Message, NewMessage, Origin, Role, Run, RunStatus, Step, Store, Thread, Verdict};
+use crate::store::{Message, NewMessage, Origin, Role, Run, RunStatus, Step, Store, Thread, Turn, Verdict};
 use crate::tools::path::{Envelope, marked};
 
 const ATTACHMENT_CHARS: usize = 200_000;
 const NAME_CHARS: usize = 100;
 /// How many messages one request for a thread gives.
 pub const MESSAGE_PAGE: u32 = 200;
+const TURN_PAGE: u32 = 50;
 const STILL_STOPPING: &str = "The last answer is still being stopped; send /new again in a moment.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +115,10 @@ impl Service {
         self.parts.store.latest_thread(user.id, origin).await?.ok_or(Error::Kit(OcError::NotFound))
     }
 
+    pub async fn thread(&self, user: &User, id: i64) -> Result<Thread, Error> {
+        self.parts.store.owned_thread(user.id, id).await
+    }
+
     /// At most [`MESSAGE_PAGE`] of the messages after the message `after`, the oldest first.
     pub async fn messages(&self, user: &User, thread: i64, after: i64) -> Result<Vec<Message>, Error> {
         self.parts.store.owned_thread(user.id, thread).await?;
@@ -125,6 +130,46 @@ impl Service {
     pub async fn events(&self, user: &User, thread: i64) -> Result<broadcast::Receiver<Envelope>, Error> {
         self.parts.store.owned_thread(user.id, thread).await?;
         Ok(self.parts.engine.subscribe())
+    }
+
+    /// The newest turns of a thread before the run `before`, the oldest first, and whether there are any before those.
+    pub async fn turns(&self, user: &User, thread: i64, before: i64) -> Result<(Vec<Turn>, bool), Error> {
+        self.parts.store.owned_thread(user.id, thread).await?;
+        let mut turns = self.parts.store.turns_before(thread, before, TURN_PAGE + 1).await?;
+        let earlier = turns.len() > TURN_PAGE as usize;
+        if earlier {
+            turns.remove(0);
+        }
+        Ok((turns, earlier))
+    }
+
+    pub async fn turn(&self, user: &User, run: i64) -> Result<Turn, Error> {
+        self.parts.store.owned_run(user.id, run).await?;
+        self.parts.store.turn(run).await
+    }
+
+    /// The run that the thread is at, unless every one has ended.
+    pub async fn open_run(&self, user: &User, thread: i64) -> Result<Option<i64>, Error> {
+        self.parts.store.owned_thread(user.id, thread).await?;
+        Ok(self.parts.store.next_run(thread).await?.map(|run| run.id))
+    }
+
+    /// As [`Service::events`], with the text that the model has written so far of an answer that is not saved yet.
+    pub async fn follow(&self, user: &User, thread: i64) -> Result<(broadcast::Receiver<Envelope>, String), Error> {
+        self.parts.store.owned_thread(user.id, thread).await?;
+        Ok(self.parts.engine.follow(thread))
+    }
+
+    /// How much of the context the thread fills, in percent. Unlike [`Service::status`], it asks no model server.
+    pub async fn context_percent(&self, user: &User, thread: i64) -> Result<u64, Error> {
+        self.parts.store.owned_thread(user.id, thread).await?;
+        let used = self.parts.engine.context_used(&self.parts.store.thread_context(thread).await?);
+        Ok(u64::from(used) * 100 / u64::from(self.parts.engine.context_size().max(1)))
+    }
+
+    /// The model that is asked first.
+    pub fn model(&self) -> &str {
+        self.parts.engine.model()
     }
 
     /// Resolves when the server stops. A stream that ends then may lack the last events of a run.

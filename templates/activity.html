@@ -1,0 +1,27 @@
+{% if self.waits() -%}
+<div class="kg-approval" id="step-{{ id }}" role="group" aria-labelledby="ask-{{ id }}">
+  <p class="oc-status--warning kg-ask" id="ask-{{ id }}">{{ Icon::Warning }}<span>Kuang asks to use <code class="oc-mono">{{ tool }}</code></span></p>
+  <dl class="kg-input">
+  {%- for (name, value) in input %}
+    <dt class="oc-muted">{{ name }}</dt>
+    <dd><pre class="kg-block kg-block--whole">{{ value }}</pre></dd>
+  {%- endfor %}
+  </dl>
+  {%- if owner %}
+  <div class="oc-row">
+    <form method="post" action="/steps/{{ id }}/decision">
+      <input type="hidden" name="thread" value="{{ thread }}"><input type="hidden" name="allow" value="true">
+      <button type="submit" class="oc-btn" id="allow-{{ id }}" hx-post="/steps/{{ id }}/decision" hx-swap="none" hx-sync="this:drop">Allow</button>
+    </form>
+    <form method="post" action="/steps/{{ id }}/decision">
+      <input type="hidden" name="thread" value="{{ thread }}"><input type="hidden" name="allow" value="false">
+      <button type="submit" class="oc-btn" id="decline-{{ id }}" hx-post="/steps/{{ id }}/decision" hx-swap="none" hx-sync="this:drop">Decline</button>
+    </form>
+  </div>
+  {%- else %}
+  <p class="oc-secondary">Only the owner can allow this.</p>
+  {%- endif %}
+</div>
+{%- else -%}
+<p class="kg-tool" id="step-{{ id }}"><span class="oc-mono">{{ line }}</span>{{ self.state() }}</p>
+{%- endif %}

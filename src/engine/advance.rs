@@ -1,5 +1,7 @@
 //! One step of a run at a time, decided from what is saved, so that a restart is just another call.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use serde_json::json;
@@ -62,6 +64,8 @@ pub struct Engine {
     tools: Vec<ToolDef>,
     /// For threads of anyone but the owner.
     guest_tools: Vec<ToolDef>,
+    /// What the model has written so far, by thread, for those who come in the middle of an answer.
+    drafts: Mutex<HashMap<i64, String>>,
 }
 
 impl Engine {
@@ -71,12 +75,19 @@ impl Engine {
         }
         let tools = parts.path.defs(true).cloned().collect();
         let guest_tools = parts.path.defs(false).cloned().collect();
-        Self { parts, tools, guest_tools }
+        Self { parts, tools, guest_tools, drafts: Mutex::default() }
     }
 
     /// Everything that happens in any thread from now on.
     pub fn subscribe(&self) -> broadcast::Receiver<Envelope> {
         self.parts.events.subscribe()
+    }
+
+    /// As [`Engine::subscribe`], with the draft that is under way in the thread. Its pieces are either in the draft or
+    /// still to come as events, never both.
+    pub fn follow(&self, thread: i64) -> (broadcast::Receiver<Envelope>, String) {
+        let drafts = self.drafts.lock().unwrap_or_else(PoisonError::into_inner);
+        (self.parts.events.subscribe(), drafts.get(&thread).cloned().unwrap_or_default())
     }
 
     pub(super) fn store(&self) -> &Store {
@@ -109,6 +120,11 @@ impl Engine {
 
     pub fn context_size(&self) -> u32 {
         self.parts.base.primary().context_size
+    }
+
+    /// The model that is asked first.
+    pub fn model(&self) -> &str {
+        &self.parts.base.primary().model
     }
 
     /// Does the next step of the run and saves it. The caller makes sure that no other call for this run is under
@@ -379,6 +395,13 @@ impl Engine {
     }
 
     fn send(&self, run: &Run, event: Event) {
+        // Held until the event is out, or a follower could miss it or have it twice.
+        let mut drafts = self.drafts.lock().unwrap_or_else(PoisonError::into_inner);
+        match &event {
+            Event::Delta(text) => drafts.entry(run.thread_id).or_default().push_str(text),
+            Event::DraftDropped | Event::Reply { .. } | Event::Ended { .. } => drop(drafts.remove(&run.thread_id)),
+            Event::Started | Event::ToolStarted { .. } | Event::ToolEnded { .. } | Event::ApprovalNeeded { .. } => {}
+        }
         self.parts.events.send(Envelope { thread: run.thread_id, run: run.id, event });
     }
 }

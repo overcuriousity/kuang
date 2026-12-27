@@ -307,7 +307,8 @@ impl Store {
     }
 
     async fn steps_of(&self, run: i64, open_only: bool) -> Result<Vec<Step>, Error> {
-        let rows = sqlx::query!(
+        let rows = sqlx::query_as!(
+            StepRow,
             r#"SELECT id AS "id!", run_id, seq, kind AS "kind: StepKind", status AS "status: StepStatus", name,
                       call_id, input AS "input: Json<Value>", output, backend, tokens_in AS "tokens_in: u32",
                       tokens_out AS "tokens_out: u32", outside AS "outside: bool",
@@ -318,25 +319,7 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| Step {
-                id: r.id,
-                run_id: r.run_id,
-                seq: r.seq,
-                kind: r.kind,
-                status: r.status,
-                name: r.name,
-                call_id: r.call_id,
-                input: r.input.0,
-                output: r.output,
-                backend: r.backend,
-                usage: Usage { input: r.tokens_in, output: r.tokens_out },
-                outside: r.outside,
-                started_at: r.started_at,
-                ended_at: r.ended_at,
-            })
-            .collect())
+        Ok(rows.into_iter().map(Step::from).collect())
     }
 
     /// False when the step no longer waits for a decision.
@@ -467,6 +450,45 @@ impl Store {
         touch(&mut tx, ended.thread_id, now).await?;
         tx.commit().await?;
         Ok(true)
+    }
+}
+
+pub(super) struct StepRow {
+    pub(super) id: i64,
+    pub(super) run_id: i64,
+    pub(super) seq: i64,
+    pub(super) kind: StepKind,
+    pub(super) status: StepStatus,
+    pub(super) name: String,
+    pub(super) call_id: Option<String>,
+    pub(super) input: Json<Value>,
+    pub(super) output: Option<String>,
+    pub(super) backend: Option<String>,
+    pub(super) tokens_in: u32,
+    pub(super) tokens_out: u32,
+    pub(super) outside: bool,
+    pub(super) started_at: OffsetDateTime,
+    pub(super) ended_at: Option<OffsetDateTime>,
+}
+
+impl From<StepRow> for Step {
+    fn from(r: StepRow) -> Self {
+        Self {
+            id: r.id,
+            run_id: r.run_id,
+            seq: r.seq,
+            kind: r.kind,
+            status: r.status,
+            name: r.name,
+            call_id: r.call_id,
+            input: r.input.0,
+            output: r.output,
+            backend: r.backend,
+            usage: Usage { input: r.tokens_in, output: r.tokens_out },
+            outside: r.outside,
+            started_at: r.started_at,
+            ended_at: r.ended_at,
+        }
     }
 }
 

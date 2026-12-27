@@ -24,9 +24,10 @@ jsonschema = { version = "0.20", default-features = false }
 landlock = "0.4"
 libc = "0.2"
 matrix-sdk = { version = "0.21", default-features = false, features = ["e2e-encryption", "bundled-sqlite", "rustls-aws-lc-rs"], optional = true }
+pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
-rust-embed = { version = "8", features = ["debug-embed"] }
+rust-embed = { version = "8", features = ["debug-embed", "include-exclude"] }
 rustix = { version = "1", features = ["event", "fs", "process"] }
 sd-notify = "0.5"
 seccompiler = "0.5"
