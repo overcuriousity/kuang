@@ -44,25 +44,73 @@ impl Changes {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Item {
+    Worker(i64),
+    Workflow(i64),
+}
+
+/// One call of `settle`. It leaves out what it could not move on, which would otherwise be in the way of all the rest.
+#[derive(Default)]
+struct Pass {
+    left_out: Vec<Item>,
+    /// To blame when something goes wrong.
+    at: Option<Item>,
+}
+
+impl Pass {
+    /// False for one that is left out.
+    fn take_up(&mut self, item: Item) -> bool {
+        let taken = !self.left_out.contains(&item);
+        if taken {
+            self.at = Some(item);
+        }
+        taken
+    }
+}
+
 impl Store {
-    /// Moves all workers and workflows on as far as they can go at the time `now`. Fails only when nothing was changed.
+    /// Moves all workers and workflows on as far as they can go at the time `now`. Fails only when there is nothing to
+    /// do for the caller.
     pub async fn settle(&self, now: OffsetDateTime, texts: &WorkerTexts) -> Result<Changes, Error> {
         let mut changes = Changes::default();
-        match self.settle_all(now, texts, &mut changes).await {
+        let mut failed = self.settle_all(now, texts, &mut changes).await.err();
+        // Whatever went wrong, a cancelled worker must not go on because of it.
+        match self.to_stop().await {
+            Ok(stop) => changes.stop = stop,
+            Err(error) => failed = failed.or(Some(error)),
+        }
+        match failed {
+            None => Ok(changes),
+            Some(error) if changes.touched.is_empty() && changes.stop.is_empty() => Err(error),
             // The next call would not find again what is saved already, so the caller has to hear of it now.
-            Err(error) if !changes.touched.is_empty() => {
+            Some(error) => {
                 tracing::error!(%error, "the workers are not settled in full");
                 Ok(Changes { unfinished: true, ..changes })
             }
-            done => done.map(|()| changes),
         }
     }
 
+    /// Gives the first error once everything that can be changed is.
     async fn settle_all(&self, now: OffsetDateTime, texts: &WorkerTexts, changes: &mut Changes) -> Result<(), Error> {
-        while let Some(change) = self.settle_one(now, texts).await? {
-            changes.add(change);
+        let mut pass = Pass::default();
+        let mut failed = None;
+        loop {
+            match self.settle_one(now, texts, &mut pass).await {
+                Ok(Some(change)) => changes.add(change),
+                Ok(None) => return failed.map_or(Ok(()), Err),
+                Err(error) => {
+                    let Some(item) = pass.at else { return Err(failed.unwrap_or(error)) };
+                    tracing::warn!(?item, %error, "this one cannot be moved on");
+                    pass.left_out.push(item);
+                    failed = failed.or(Some(error));
+                }
+            }
         }
-        changes.stop = sqlx::query_scalar!(
+    }
+
+    async fn to_stop(&self) -> Result<Vec<i64>, Error> {
+        Ok(sqlx::query_scalar!(
             r#"SELECT w.run_id AS "run_id!" FROM workers w JOIN runs r ON r.id = w.run_id
                LEFT JOIN runs p ON p.id = w.parent_run
                WHERE r.status IN ('queued','running','waiting')
@@ -70,21 +118,27 @@ impl Store {
                ORDER BY w.run_id"#
         )
         .fetch_all(&self.pool)
-        .await?;
-        Ok(())
+        .await?)
     }
 
     /// Reads and writes in one transaction that no other writer can get into, so what it decides by still holds when
     /// it is saved.
-    async fn settle_one(&self, now: OffsetDateTime, texts: &WorkerTexts) -> Result<Option<Changes>, Error> {
+    async fn settle_one(
+        &self,
+        now: OffsetDateTime,
+        texts: &WorkerTexts,
+        pass: &mut Pass,
+    ) -> Result<Option<Changes>, Error> {
+        pass.at = None;
         let mut tx = self.write().await?;
-        let mut change = cancel_held(&mut tx, now).await?;
+        let mut change = cancel_held(&mut tx, now, pass).await?;
         if change.is_none() {
             count_as_ready(&mut tx).await?;
-            change = release_or_skip(&mut tx, now, texts).await?;
+            change = release_or_skip(&mut tx, now, texts, pass).await?;
         }
         if change.is_none() {
-            change = end_workflow(&mut tx, now, texts).await?;
+            pass.at = None;
+            change = end_workflow(&mut tx, now, texts, pass).await?;
         }
         tx.commit().await?;
         Ok(change)
@@ -158,19 +212,21 @@ async fn members(db: &mut SqliteConnection, workflow: i64) -> Result<Vec<WorkerS
 }
 
 /// Ends a held worker that somebody cancelled, or whose parent can no longer make use of it.
-async fn cancel_held(db: &mut SqliteConnection, now: OffsetDateTime) -> Result<Option<Changes>, Error> {
-    let Some(row) = sqlx::query!(
+async fn cancel_held(
+    db: &mut SqliteConnection,
+    now: OffsetDateTime,
+    pass: &mut Pass,
+) -> Result<Option<Changes>, Error> {
+    let held = sqlx::query!(
         r#"SELECT w.run_id AS "run_id!", f.thread_id FROM workers w JOIN runs r ON r.id = w.run_id
            JOIN workflows f ON f.id = w.workflow_id LEFT JOIN runs p ON p.id = w.parent_run
            WHERE r.status = 'held' AND (w.cancel OR (p.status = 'cancelled' AND NOT w.ready)
                  OR (p.kind = 'worker' AND p.status IN ('done','failed','cancelled','skipped')))
-           ORDER BY w.run_id LIMIT 1"#
+           ORDER BY w.run_id"#
     )
-    .fetch_optional(&mut *db)
-    .await?
-    else {
-        return Ok(None);
-    };
+    .fetch_all(&mut *db)
+    .await?;
+    let Some(row) = held.into_iter().find(|row| pass.take_up(Item::Worker(row.run_id))) else { return Ok(None) };
     end_held(db, row.run_id, RunStatus::Cancelled, None, now).await?;
     Ok(Some(Changes { touched: vec![row.thread_id], ..Changes::default() }))
 }
@@ -191,6 +247,7 @@ async fn release_or_skip(
     db: &mut SqliteConnection,
     now: OffsetDateTime,
     texts: &WorkerTexts,
+    pass: &mut Pass,
 ) -> Result<Option<Changes>, Error> {
     let held = sqlx::query!(
         r#"SELECT w.run_id AS "run_id!", w.workflow_id, w.objective, w.context,
@@ -202,6 +259,9 @@ async fn release_or_skip(
     .fetch_all(&mut *db)
     .await?;
     for worker in held {
+        if !pass.take_up(Item::Worker(worker.run_id)) {
+            continue;
+        }
         let mut needed = Vec::new();
         for need in needs(db, worker.run_id).await? {
             needed.push(state(db, need).await?);
@@ -289,21 +349,23 @@ async fn end_workflow(
     db: &mut SqliteConnection,
     now: OffsetDateTime,
     texts: &WorkerTexts,
+    pass: &mut Pass,
 ) -> Result<Option<Changes>, Error> {
-    let Some(workflow) = sqlx::query!(
-        r#"UPDATE workflows SET status = 'ended', ended_at = ?
-           WHERE status = 'open' AND id = (
-             SELECT MIN(f.id) FROM workflows f WHERE f.status = 'open' AND NOT EXISTS (
-               SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id
-               WHERE w.workflow_id = f.id AND r.status IN ('held','queued','running','waiting')))
-           RETURNING id AS "id!", thread_id AS "thread_id!", parent_run"#,
-        now
+    let through = sqlx::query!(
+        r#"SELECT f.id AS "id!", f.thread_id, f.parent_run FROM workflows f
+           WHERE f.status = 'open' AND NOT EXISTS (
+             SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id
+             WHERE w.workflow_id = f.id AND r.status IN ('held','queued','running','waiting'))
+           ORDER BY f.id"#
     )
-    .fetch_optional(&mut *db)
-    .await?
-    else {
+    .fetch_all(&mut *db)
+    .await?;
+    let Some(workflow) = through.into_iter().find(|workflow| pass.take_up(Item::Workflow(workflow.id))) else {
         return Ok(None);
     };
+    sqlx::query!("UPDATE workflows SET status = 'ended', ended_at = ? WHERE id = ?", now, workflow.id)
+        .execute(&mut *db)
+        .await?;
     let mut change = Changes { touched: vec![workflow.thread_id], ..Changes::default() };
     let Some(parent) = workflow.parent_run else {
         // Of a task. What becomes of its result belongs here.

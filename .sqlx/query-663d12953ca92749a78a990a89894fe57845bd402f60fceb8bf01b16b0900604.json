@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE workflows SET status = 'ended', ended_at = ?\n           WHERE status = 'open' AND id = (\n             SELECT MIN(f.id) FROM workflows f WHERE f.status = 'open' AND NOT EXISTS (\n               SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id\n               WHERE w.workflow_id = f.id AND r.status IN ('held','queued','running','waiting')))\n           RETURNING id AS \"id!\", thread_id AS \"thread_id!\", parent_run",
+  "query": "SELECT f.id AS \"id!\", f.thread_id, f.parent_run FROM workflows f\n           WHERE f.status = 'open' AND NOT EXISTS (\n             SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id\n             WHERE w.workflow_id = f.id AND r.status IN ('held','queued','running','waiting'))\n           ORDER BY f.id",
   "describe": {
     "columns": [
       {
@@ -15,7 +15,7 @@
         }
       },
       {
-        "name": "thread_id!",
+        "name": "thread_id",
         "ordinal": 1,
         "type_info": "Integer",
         "origin": {
@@ -38,7 +38,7 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 0
     },
     "nullable": [
       false,
@@ -46,5 +46,5 @@
       true
     ]
   },
-  "hash": "3bc5eed2b4f6a9290324acd2d6b0b2e08d6896ac92db8c6a451a3516e88b0df3"
+  "hash": "663d12953ca92749a78a990a89894fe57845bd402f60fceb8bf01b16b0900604"
 }

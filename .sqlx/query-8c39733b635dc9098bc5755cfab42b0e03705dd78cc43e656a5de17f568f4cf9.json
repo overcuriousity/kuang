@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT w.run_id AS \"run_id!\", f.thread_id FROM workers w JOIN runs r ON r.id = w.run_id\n           JOIN workflows f ON f.id = w.workflow_id LEFT JOIN runs p ON p.id = w.parent_run\n           WHERE r.status = 'held' AND (w.cancel OR (p.status = 'cancelled' AND NOT w.ready)\n                 OR (p.kind = 'worker' AND p.status IN ('done','failed','cancelled','skipped')))\n           ORDER BY w.run_id LIMIT 1",
+  "query": "SELECT w.run_id AS \"run_id!\", f.thread_id FROM workers w JOIN runs r ON r.id = w.run_id\n           JOIN workflows f ON f.id = w.workflow_id LEFT JOIN runs p ON p.id = w.parent_run\n           WHERE r.status = 'held' AND (w.cancel OR (p.status = 'cancelled' AND NOT w.ready)\n                 OR (p.kind = 'worker' AND p.status IN ('done','failed','cancelled','skipped')))\n           ORDER BY w.run_id",
   "describe": {
     "columns": [
       {
@@ -34,5 +34,5 @@
       false
     ]
   },
-  "hash": "9198cea4802eacf3cb58b07357a3bdc002ec3180c34230fd4bd775d8462375e2"
+  "hash": "8c39733b635dc9098bc5755cfab42b0e03705dd78cc43e656a5de17f568f4cf9"
 }

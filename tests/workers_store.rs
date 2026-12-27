@@ -845,6 +845,86 @@ async fn only_texts_that_are_used_are_read() {
     assert!(f.t.store.settle(at, &WorkerTexts).await.is_err(), "now they are used");
 }
 
+/// Reading what the run has written fails from now on.
+async fn spoil(f: &Fixture, run: i64) {
+    let query = "UPDATE messages SET tool_calls = 'spoiled' WHERE run_id = ?";
+    sqlx::query(query).bind(run).execute(&f.t.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn one_broken_worker_does_not_keep_the_others_from_moving_on() {
+    let f = fixture().await;
+    let needed = f.spawn("needed", &[]).await;
+    let alone = f.spawn("alone", &[]).await;
+    f.hand_over().await;
+    f.settle().await;
+    let broken = f.spawn("broken", &[needed]).await;
+    f.hand_over().await;
+    f.finish(needed, "Moss.").await;
+    f.finish(alone, "Fern.").await;
+    spoil(&f, needed).await;
+    let next = f.spawn("next", &[]).await;
+    f.hand_over().await;
+
+    let changes = f.settle().await;
+
+    assert_eq!(changes.queued.iter().map(|run| run.id).filter(|run| *run == next).count(), 1, "{changes:?}");
+    assert_eq!(f.reports().await.len(), 1, "the workflow of the one that stands alone has ended");
+    assert_eq!(f.status(broken).await, RunStatus::Held);
+    assert!(changes.unfinished);
+}
+
+#[tokio::test]
+async fn one_broken_workflow_does_not_keep_the_others_from_their_reports() {
+    let f = fixture().await;
+    let broken = f.spawn("broken", &[]).await;
+    let fine = f.spawn("fine", &[]).await;
+    f.hand_over().await;
+    f.settle().await;
+    f.finish(broken, "Moss.").await;
+    f.finish(fine, "Fern.").await;
+    spoil(&f, broken).await;
+
+    let changes = f.settle().await;
+
+    assert!(changes.unfinished);
+    assert!(f.report().await.contains("Fern."));
+    assert!(f.t.store.settle(now(), &WorkerTexts).await.is_err());
+    assert_eq!(f.reports().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_cancelled_worker_is_stopped_although_another_one_is_broken() {
+    let f = fixture().await;
+    let broken = f.spawn("broken", &[]).await;
+    let running = f.spawn("running", &[]).await;
+    f.hand_over().await;
+    f.settle().await;
+    f.finish(broken, "Moss.").await;
+    spoil(&f, broken).await;
+    f.t.store.cancel_workers(f.thread, Which::One(running)).await.unwrap();
+
+    for _ in 0..2 {
+        let changes = f.settle().await;
+        assert_eq!((changes.stop, changes.unfinished), (vec![running], true));
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_worker_that_cannot_be_ended_is_not_started_instead() {
+    let f = fixture().await;
+    let worker = f.spawn("Dig", &[]).await;
+    f.hand_over().await;
+    f.t.store.cancel_workers(f.thread, Which::One(worker)).await.unwrap();
+    let trigger = "CREATE TRIGGER boom BEFORE UPDATE ON runs WHEN new.status = 'cancelled'
+                   BEGIN SELECT RAISE(ABORT, 'boom'); END";
+    sqlx::query(trigger).execute(&f.t.pool).await.unwrap();
+
+    assert!(f.t.store.settle(now(), &WorkerTexts).await.is_err());
+
+    assert_eq!(f.status(worker).await, RunStatus::Held);
+}
+
 #[tokio::test]
 async fn the_conversation_of_a_guest_is_left_alone() {
     let f = fixture().await;
