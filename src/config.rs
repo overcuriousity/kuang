@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use ipnet::IpNet;
 use oc_kit::config::{OcConfig, Secret};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use url::Url;
 
 use crate::error::Error;
@@ -51,6 +51,7 @@ impl Default for Settings {
 pub struct BackendConfig {
     pub name: String,
     pub provider: Provider,
+    #[serde(default, deserialize_with = "base_url")]
     pub base_url: Option<Url>,
     pub api_key: Option<Secret>,
     pub model: String,
@@ -60,6 +61,20 @@ pub struct BackendConfig {
     pub max_tokens: u32,
     #[serde(default)]
     pub reasoning: bool,
+}
+
+fn base_url<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Url>, D::Error> {
+    address("app.backends.base_url", from)
+}
+
+fn searxng_url<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Url>, D::Error> {
+    address("app.search.searxng_url", from)
+}
+
+/// The error of `Url` itself repeats the address, which can have a password in it, and does not name the setting.
+fn address<'de, D: Deserializer<'de>>(name: &str, from: D) -> Result<Option<Url>, D::Error> {
+    let parsed = Option::<String>::deserialize(from)?.map(|text| Url::parse(&text)).transpose();
+    parsed.map_err(|e| serde::de::Error::custom(format!("{name} is not a valid address ({e})")))
 }
 
 fn default_context_size() -> u32 {
@@ -114,6 +129,7 @@ impl Default for ContextSettings {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Search {
+    #[serde(deserialize_with = "searxng_url")]
     pub searxng_url: Option<Url>,
     pub duckduckgo: bool,
 }
@@ -250,7 +266,7 @@ fn is_http(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
 }
 
-fn has_login(url: &Url) -> bool {
+pub(crate) fn has_login(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 

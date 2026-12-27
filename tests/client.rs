@@ -583,7 +583,12 @@ async fn an_edited_login_file_is_checked_like_a_new_address() {
     let s = setup().await;
     let good = std::fs::read_to_string(s.login_file()).unwrap();
     let url = format!("http://{}", s.host);
-    for bad in [format!("http://alice:hunter2@{}", s.host), "http://kuang.invalid".into(), format!("{url}/path")] {
+    for bad in [
+        format!("http://alice:hunter2@{}", s.host),
+        "http://alice:hunter2#@k.lan".into(),
+        "http://kuang.invalid".into(),
+        format!("{url}/path"),
+    ] {
         std::fs::write(s.login_file(), good.replace(&url, &bad)).unwrap();
         for args in [&["status"][..], &["chat", "go"]] {
             let out = s.run(args, None).await;

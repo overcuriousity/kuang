@@ -3,6 +3,7 @@ pub mod app;
 pub mod client;
 pub mod commands;
 pub mod config;
+pub mod config_file;
 pub mod db;
 pub mod engine;
 pub mod error;

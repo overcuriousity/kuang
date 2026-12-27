@@ -8,11 +8,12 @@ use axum::Router;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
 use kuang::config::{APP, Settings};
+use kuang::config_file::{deployment, read, settings};
 use kuang::sandbox::{self, Sandbox, policy};
 use kuang::service::Service;
 use kuang::{Error, app, client, db};
 use oc_kit::OcError;
-use oc_kit::config::{OcConfig, load, load_for_check};
+use oc_kit::config::OcConfig;
 use oc_kit::identity::{password, users};
 use sqlx::SqlitePool;
 use time::OffsetDateTime;
@@ -141,12 +142,6 @@ async fn run(cli: Cli) -> Result<(), Error> {
     }
 }
 
-fn settings(cfg: &OcConfig) -> Result<Settings, Error> {
-    let settings: Settings = cfg.app()?;
-    settings.validate()?;
-    Ok(settings)
-}
-
 fn confinement(cfg: &OcConfig, settings: &Settings, config: Option<&Path>) -> Result<policy::Policy, Error> {
     let data = cfg.data_dir(APP);
     let mut protected = policy::protected(&data, config);
@@ -155,7 +150,7 @@ fn confinement(cfg: &OcConfig, settings: &Settings, config: Option<&Path>) -> Re
 }
 
 fn check_config(config: Option<&Path>) -> Result<(), Error> {
-    let cfg: OcConfig = load_for_check(APP, config)?;
+    let cfg = read(config, true)?;
     let settings = settings(&cfg)?;
     confinement(&cfg, &settings, config)?;
     if provisions(&cfg) {
@@ -166,7 +161,7 @@ fn check_config(config: Option<&Path>) -> Result<(), Error> {
             add_owner(&settings)
         );
     }
-    println!("bind={}\npublic_url={}", cfg.bind, cfg.deployment()?.origin);
+    println!("bind={}\npublic_url={}", cfg.bind, deployment(&cfg)?.origin);
     Ok(())
 }
 
@@ -193,7 +188,7 @@ async fn owner_exists(cfg: &OcConfig, settings: &Settings, pool: &SqlitePool) ->
 
 /// For the commands about accounts. They run outside the service, which may be the only one to have its secrets.
 async fn open(config: Option<&Path>) -> Result<(SqlitePool, PathBuf), Error> {
-    let cfg: OcConfig = load_for_check(APP, config)?;
+    let cfg = read(config, true)?;
     settings(&cfg)?;
     let data = cfg.data_dir(APP);
     if !db::exists(&data)? {
@@ -280,8 +275,9 @@ struct Ready {
 }
 
 async fn prepare(config: Option<&Path>) -> Result<Ready, Error> {
-    let cfg: OcConfig = load(APP, config)?;
+    let cfg = read(config, false)?;
     let settings = settings(&cfg)?;
+    let origin = deployment(&cfg)?.origin;
     confinement(&cfg, &settings, config)?;
     // Before anything is touched, so that a second server started by mistake fails here.
     let listener =
@@ -299,7 +295,6 @@ async fn prepare(config: Option<&Path>) -> Result<Ready, Error> {
     let settings = Arc::new(settings);
     let service = app::service(&cfg, settings.clone(), &data, pool.clone(), sandbox)?;
     let (router, _) = app::build(&cfg, settings, pool, service.clone()).await?;
-    let origin = cfg.deployment()?.origin;
     Ok(Ready { listener, router, service, origin, _lock: lock })
 }
 

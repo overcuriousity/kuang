@@ -217,3 +217,48 @@ fn an_address_with_a_password_is_refused_without_repeating_it() {
         assert!(!said.contains("hunter2"), "{said}");
     }
 }
+
+#[test]
+fn an_error_in_the_configuration_does_not_repeat_the_value() {
+    const APP: &str = "owner = \"alice\"";
+    let base = |url: &str| config(APP, &BACKEND.replace("http://127.0.0.1:11434/v1", url));
+    let search = |url: &str| config(APP, &format!("{BACKEND}\n[app.search]\nsearxng_url = \"{url}\""));
+    let public = |url: &str| config(APP, BACKEND).replace("https://k.example.org", url);
+    let issuer = |url: &str| {
+        let oidc = format!("[auth.oidc]\nissuer = \"{url}\"\nclient_id = \"kuang\"\nclient_secret = \"s\"");
+        config(APP, &format!("{BACKEND}{oidc}"))
+    };
+    let key =
+        |value: &str| config(APP, &BACKEND.replace("model = \"m\"", &format!("model = \"m\"\napi_key = {value}")));
+    let mut cases = Vec::new();
+    for (url, reason) in [
+        ("http://me:hun#ter2@127.0.0.1:1/", "invalid port number"),
+        ("http://me:hunter2@k.lan:99999/", "invalid port number"),
+        ("http://me:hunter2@k lan/", "invalid international domain name"),
+    ] {
+        cases.push((base(url), "app.backends.base_url", reason));
+        cases.push((search(url), "app.search.searxng_url", reason));
+        cases.push((public(url), "public_url", reason));
+        cases.push((issuer(url), "auth.oidc.issuer", reason));
+    }
+    let login = "must not have a user name or password";
+    cases.push((public("https://me:hunter2@k.example.org"), "public_url", login));
+    cases.push((issuer("https://me:hunter2@k.example.org"), "auth.oidc.issuer", login));
+    for broken in ["hunter2", "\"hunter2", "\"hunter2\" x", "\"\\hunter2\""] {
+        cases.push((key(broken), "line 11", "TOML"));
+    }
+    let hosts = format!("extra_hosts = [\"http://me:hunter2@k.lan\"]\n{}", config(APP, BACKEND));
+    cases.push((hosts, "extra_hosts", "must be a bare host name"));
+    let size = config(APP, &BACKEND.replace("model = \"m\"", "model = \"m\"\ncontext_size = \"hunter2 \\\" hunter2\""));
+    cases.push((size, "invalid type", "expected u32"));
+    let tool = config(APP, &format!("{BACKEND}\n[app.tools]\nfetch_url = \"hunter2`hunter2\""));
+    cases.push((tool, "unknown variant", "`allow`, `ask`, `deny`"));
+    cases.push((key("true"), "invalid type", "expected a string"));
+    for (toml, setting, reason) in cases {
+        let said = refusal(&toml);
+        assert!(said.contains(setting) && said.contains(reason), "{setting}, {reason}: {said}");
+        assert!(!said.contains("hun") && !said.contains("ter2"), "{said}");
+    }
+    let said = refusal(&key("4815162342"));
+    assert!(said.contains("expected a string") && !said.contains("4815162342"), "{said}");
+}

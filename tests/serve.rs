@@ -319,3 +319,14 @@ fn the_name_of_the_owner_is_not_left_to_the_first_who_signs_in() {
     let log = serve(dir.path(), &oidc(true), || {});
     assert!(log.contains("Listening on "), "{log}");
 }
+
+#[test]
+fn a_start_that_fails_does_not_repeat_an_address() {
+    let (dir, _) = place();
+    let oidc = "[auth.oidc]\nissuer = \"http://me:hun#ter2@k.lan/\"\nclient_id = \"kuang\"\nclient_secret = \"s\"\n";
+    let log = serve(dir.path(), oidc, || {});
+    assert!(log.contains("auth.oidc.issuer") && !log.contains("ter2"), "{log}");
+    let user = kuang(dir.path()).args(["user", "add", "alice"]).output().unwrap();
+    let said = String::from_utf8(user.stderr).unwrap();
+    assert!(said.contains("auth.oidc.issuer") && !said.contains("ter2"), "{said}");
+}
