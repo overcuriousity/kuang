@@ -109,7 +109,8 @@ impl Store {
         }
     }
 
-    async fn to_stop(&self) -> Result<Vec<i64>, Error> {
+    /// The runs of workers that somebody has cancelled, or whose parent has ended, and that go on nevertheless.
+    pub(crate) async fn to_stop(&self) -> Result<Vec<i64>, Error> {
         Ok(sqlx::query_scalar!(
             r#"SELECT w.run_id AS "run_id!" FROM workers w JOIN runs r ON r.id = w.run_id
                LEFT JOIN runs p ON p.id = w.parent_run

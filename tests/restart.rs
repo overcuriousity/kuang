@@ -221,12 +221,10 @@ async fn settle(f: &Fixture) -> Changes {
     f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap()
 }
 
-/// A worker that an answered message has asked for, brought to where the server is to stop.
-async fn worker_until(f: &Fixture, stopped: Stopped) -> Run {
-    let chat = f.send("Find moss.").await;
+async fn spawn(f: &Fixture, parent: i64, objective: &str) -> i64 {
     let worker = NewWorker {
-        parent: Parent::Call { run: chat.id, message: 1, call: "dig".into() },
-        objective: "Dig".into(),
+        parent: Parent::Call { run: parent, message: 1, call: objective.into() },
+        objective: objective.into(),
         context: None,
         profile: "full_worker".into(),
         seconds: 300,
@@ -236,6 +234,13 @@ async fn worker_until(f: &Fixture, stopped: Stopped) -> Run {
         outside: false,
     };
     let Spawned::New(worker) = f.store.store.spawn(worker).await.unwrap() else { panic!("spawned before") };
+    worker
+}
+
+/// A worker that an answered message has asked for, brought to where the server is to stop.
+async fn worker_until(f: &Fixture, stopped: Stopped) -> Run {
+    let chat = f.send("Find moss.").await;
+    let worker = spawn(f, chat.id, "Dig").await;
     f.server.reply(Reply::Text("I have asked a worker.".into()));
     assert_eq!(f.drive(&chat).await.status, RunStatus::Done);
     if stopped >= Stopped::Queued {
@@ -288,5 +293,35 @@ async fn a_workflow_goes_on_after_a_restart() {
         assert_eq!(reports.len(), 1, "{stopped:?}: {reports:?}");
         assert!(reports[0].contains("Moss."), "{stopped:?}: {reports:?}");
         assert_eq!(f.server.requests().len(), if stopped == Stopped::Running { 4 } else { 3 }, "{stopped:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_worker_that_waits_for_another_one_goes_on_after_a_restart() {
+    for child_is_done in [false, true] {
+        let mut f = engine().await;
+        let lead = worker_until(&f, Stopped::Queued).await;
+        let child = spawn(&f, lead.id, "Look").await;
+        f.server.reply(Reply::Text("I wait for it.".into()));
+        assert_eq!(f.drive(&lead).await.status, RunStatus::Waiting);
+        settle(&f).await;
+        let child = f.store.store.run(child).await.unwrap();
+        f.server.reply(Reply::Text("Moss.".into()));
+        if child_is_done {
+            assert_eq!(f.drive(&child).await.status, RunStatus::Done);
+        }
+        f.server.reply(Reply::Text("The lead says moss.".into()));
+        f.server.reply(Reply::Text("It is moss.".into()));
+
+        let service = f.restarted().await;
+
+        assert_eq!(f.last(&f.reported().await).await.content, "It is moss.");
+        assert_eq!((f.run(&lead).await.status, f.run(&child).await.status), (RunStatus::Done, RunStatus::Done));
+        let given: Vec<_> = f.messages(&lead).await.into_iter().filter(|m| m.hidden).map(|m| m.content).collect();
+        assert!(given.len() == 1 && given[0].contains("Moss."), "{given:?}");
+        let reports = f.reports().await;
+        assert!(reports.len() == 1 && reports[0].contains("The lead says moss."), "{reports:?}");
+        assert_eq!(f.server.requests().len(), 5);
+        service.shutdown().await;
     }
 }

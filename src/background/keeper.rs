@@ -1,9 +1,12 @@
 //! The loop that compares what is saved with the clock and does what is due.
 
 use std::collections::{BTreeSet, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures_util::FutureExt;
+use oc_kit::OcError;
 use time::OffsetDateTime;
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
@@ -15,7 +18,7 @@ use crate::engine::{Engine, Runner};
 use crate::error::Error;
 use crate::store::{Changes, Standing, Store};
 
-/// Until the next look when nothing is due, so that a changed clock is noticed.
+/// How often it looks when nothing is due, so that a changed clock is noticed, and for workers left behind.
 const LONGEST: Duration = Duration::from_secs(60);
 const AFTER_AN_ERROR: Duration = Duration::from_secs(5);
 
@@ -38,6 +41,8 @@ pub struct KeeperParts {
     pub store: Store,
     pub engine: Arc<Engine>,
     pub runner: Runner,
+    /// Those that `recover` gave. The keeper wakes them.
+    pub open_threads: Vec<i64>,
 }
 
 /// The only caller of `Store::settle`.
@@ -50,7 +55,13 @@ impl Keeper {
     /// Must come after `recover`.
     pub fn start(parts: KeeperParts) -> Self {
         let stopping = CancellationToken::new();
-        let rounds = Rounds { parts, stops: JoinSet::new(), stopping: HashSet::new(), standings: Vec::new() };
+        let rounds = Rounds {
+            parts,
+            stops: JoinSet::new(),
+            stopping: HashSet::new(),
+            standings: Vec::new(),
+            next_look: Instant::now() + LONGEST,
+        };
         let task = tokio::spawn({
             let stopping = stopping.clone();
             // It can be dropped anywhere: what is saved is found again at the next start.
@@ -81,19 +92,47 @@ struct Rounds {
     stopping: HashSet<i64>,
     /// What the chats were last told of.
     standings: Vec<Standing>,
+    /// For workers left behind.
+    next_look: Instant,
+}
+
+/// With a panic as an error, so that it does not end the loop.
+async fn guarded<T>(work: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+    let done = AssertUnwindSafe(work).catch_unwind().await;
+    done.unwrap_or_else(|_| Err(OcError::internal("a round of the keeper panicked").into()))
 }
 
 impl Rounds {
     async fn go_on(mut self) {
+        if let Err(error) = guarded(self.stop_first()).await {
+            tracing::error!(?error, "workers that were cancelled before the start may go on for a moment");
+        }
+        for thread in std::mem::take(&mut self.parts.open_threads) {
+            self.parts.runner.wake(thread);
+        }
         loop {
-            let wait = match self.round().await {
+            let wait = match guarded(self.round()).await {
                 Ok(wait) => wait,
                 Err(error) => {
-                    tracing::error!(%error, "the workers are looked at again in a moment");
+                    tracing::error!(?error, "the workers are looked at again in a moment");
                     AFTER_AN_ERROR
                 }
             };
             self.rest(wait).await;
+        }
+    }
+
+    /// Ends the workers whose end was asked for before the server stopped, while nothing works on any run yet. Those that
+    /// they have started are found once they have ended.
+    async fn stop_first(&self) -> Result<(), Error> {
+        loop {
+            let stop = self.parts.store.to_stop().await?;
+            if stop.is_empty() {
+                return Ok(());
+            }
+            for run in stop {
+                self.parts.runner.cancel(run).await?;
+            }
         }
     }
 
@@ -121,15 +160,28 @@ impl Rounds {
 
     /// Does what is due and gives the time until something else is.
     async fn round(&mut self) -> Result<Duration, Error> {
+        if Instant::now() >= self.next_look {
+            self.take_up_again().await?;
+            self.next_look = Instant::now() + LONGEST;
+        }
         let done = self.do_what_is_due(OffsetDateTime::now_utc()).await;
         // Also after an error, because runs change without `settle` too.
         self.tell(done.as_ref().map_or(&[], |changes| &changes.touched)).await?;
         if done?.unfinished {
             return Ok(AFTER_AN_ERROR);
         }
-        let Some(due) = self.next_time().await? else { return Ok(LONGEST) };
+        let look = self.next_look.saturating_duration_since(Instant::now());
+        let Some(due) = self.next_time().await? else { return Ok(look) };
         // Nothing is left of a time that has passed since, so that the next round comes at once.
-        Ok(Duration::try_from(due - OffsetDateTime::now_utc()).unwrap_or_default().min(LONGEST))
+        Ok(Duration::try_from(due - OffsetDateTime::now_utc()).unwrap_or_default().min(look))
+    }
+
+    /// The thread of a worker rests when the database fails, and nobody writes to it who would wake it.
+    async fn take_up_again(&self) -> Result<(), Error> {
+        for thread in self.parts.store.busy_worker_threads().await? {
+            self.parts.runner.wake(thread);
+        }
+        Ok(())
     }
 
     /// Whatever has a time of its own is done here, and `next_time` has to know that time.
@@ -176,5 +228,21 @@ impl Rounds {
         }
         self.standings = standings?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panic_counts_as_an_error() {
+        let panics = async {
+            assert!(std::hint::black_box(false), "this panic is part of the test");
+            Ok(())
+        };
+        assert!(guarded(panics).await.is_err());
+        assert!(matches!(guarded(async { Err::<(), _>(Error::Impossible) }).await, Err(Error::Impossible)));
+        assert!(matches!(guarded(async { Ok(1) }).await, Ok(1)));
     }
 }

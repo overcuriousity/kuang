@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 use kuang::background::keeper::{Keeper, KeeperParts};
 use kuang::config::Permission;
 use kuang::engine::Runner;
+use kuang::engine::prompt::WorkerTexts;
 use kuang::service::Service;
 use kuang::store::{NewMessage, NewWorker, Parent, Role, Run, RunStatus, Spawned, Store, Which};
 use kuang::tools::path::Event;
 use serde_json::{Value, json};
 use support::api::{Stream, api_app, thread};
-use support::engine::{Fixture, calls, engine, engine_with, run_id, until};
+use support::engine::{Fixture, calls, engine, engine_with, failed, run_id, until};
 use support::model_server::Reply;
 use support::sandbox::{parent, pids, unique_sleep, until_running};
 use time::OffsetDateTime;
@@ -525,7 +526,142 @@ async fn pages_and_clients_go_on_although_they_are_told_of_workers() {
 async fn a_keeper_can_be_stopped_twice() {
     let f = engine().await;
     let runner = Runner::start(f.engine.clone(), Vec::new());
-    let keeper = Keeper::start(KeeperParts { store: f.store.store.clone(), engine: f.engine.clone(), runner });
+    let keeper = Keeper::start(KeeperParts {
+        store: f.store.store.clone(),
+        engine: f.engine.clone(),
+        runner,
+        open_threads: Vec::new(),
+    });
     tokio::join!(keeper.shutdown(), keeper.shutdown());
     keeper.shutdown().await;
+}
+
+/// Fails whatever the trigger is for.
+async fn refuse(f: &Fixture, name: &str, trigger: &str) {
+    let sql = format!("CREATE TRIGGER {name} BEFORE {trigger} BEGIN SELECT RAISE(ABORT, 'full'); END");
+    sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&f.store.pool).await.unwrap();
+}
+
+async fn allow(f: &Fixture, name: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {name}"))).execute(&f.store.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_worker_left_behind_by_a_database_failure_is_taken_up_again() {
+    let f = engine().await;
+    let (chat, [worker]) = chat_with(&f, ["Dig"]).await;
+    answer(&f, &chat).await;
+    refuse(&f, "no_answers", "INSERT ON messages WHEN NEW.role = 'assistant'").await;
+    refuse(&f, "no_ends", "UPDATE ON runs WHEN NEW.ended_at IS NOT NULL").await;
+    f.server.reply(Reply::Text("Lost.".into()));
+    let _service = resumed(&f).await;
+    until(|| f.server.requests().len() == 2).await;
+    // Until its thread rests. If that takes longer, the worker is taken up then.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    allow(&f, "no_answers").await;
+    allow(&f, "no_ends").await;
+    f.store.store.nudge();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(status(&f, worker).await, RunStatus::Running);
+    f.server.reply(Reply::Text("It broke.".into()));
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+
+    let sentence = "An error in Kuang stopped this worker; start another one if its result is still needed.";
+    assert_eq!(failed(&f.ended(worker).await), sentence);
+    f.reported().await;
+    let reports = f.reports().await;
+    assert!(reports[0].contains(sentence) && !reports[0].contains("send the message"), "{reports:?}");
+}
+
+#[tokio::test]
+async fn looking_for_workers_left_behind_does_not_disturb_the_others() {
+    let mut f = engine_with(|s| s.workers.parallel = 1).await;
+    let (chat, workers) = chat_with(&f, ["a", "b"]).await;
+    joined(&f, &chat, &workers).await;
+    answer(&f, &chat).await;
+    let go = CancellationToken::new();
+    f.server.reply(Reply::Once(go.clone(), "One.".into()));
+    for text in ["Two.", "One and two.", "Both are done."] {
+        f.server.reply(Reply::Text(text.into()));
+    }
+    let _service = resumed(&f).await;
+    until(|| f.server.requests().len() == 2).await;
+
+    for _ in 0..3 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(f.server.requests().len(), 2);
+    go.cancel();
+
+    assert_eq!(f.last(&f.reported().await).await.content, "Both are done.");
+    assert_eq!(f.server.requests().len(), 5);
+    let ended: Vec<i64> =
+        f.envelopes().iter().filter(|e| matches!(e.event, Event::Ended { .. })).map(|e| e.run).collect();
+    assert!(workers.iter().all(|run| ended.iter().filter(|ended| *ended == run).count() == 1), "{ended:?}");
+}
+
+#[tokio::test]
+async fn workers_cancelled_before_the_start_begin_no_other_step() {
+    let mut f = engine_with(|s| s.workers.parallel = 32).await;
+    let (chat, leads) = chat_with(&f, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]).await;
+    let mut workers = leads.to_vec();
+    for lead in leads {
+        workers.push(add(&f.store.store, asked(lead, "Look")).await);
+    }
+    answer(&f, &chat).await;
+    let settle = || f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts);
+    settle().await.unwrap();
+    for lead in leads {
+        f.server.reply(Reply::Text("I wait for it.".into()));
+        assert_eq!(f.drive(&f.store.store.run(lead).await.unwrap()).await.status, RunStatus::Waiting);
+    }
+    settle().await.unwrap();
+    // Of those that they have started, nobody says so.
+    for lead in leads {
+        f.store.store.cancel_workers(f.thread, Which::One(lead)).await.unwrap();
+    }
+    f.envelopes();
+
+    let _service = f.restarted().await;
+
+    for run in workers {
+        assert_eq!(f.ended(run).await.status, RunStatus::Cancelled);
+    }
+    let begun: Vec<i64> = f.envelopes().iter().filter(|e| matches!(e.event, Event::Started)).map(|e| e.run).collect();
+    assert_eq!(begun, Vec::<i64>::new());
+    assert_eq!(f.server.requests().len(), 11);
+}
+
+#[tokio::test]
+async fn a_running_worker_is_stopped_with_the_one_that_started_it() {
+    let f = engine().await;
+    let (chat, [lead]) = chat_with(&f, ["Lead"]).await;
+    let child = add(&f.store.store, asked(lead, "Look")).await;
+    answer(&f, &chat).await;
+    // Whichever of the two asks first.
+    let go = CancellationToken::new();
+    f.server.reply(Reply::Once(go.clone(), "Never read.".into()));
+    f.server.reply(Reply::Once(go.clone(), "Never read.".into()));
+    let _service = resumed(&f).await;
+    until(|| f.server.requests().len() == 3).await;
+    assert_eq!((status(&f, lead).await, status(&f, child).await), (RunStatus::Running, RunStatus::Running));
+
+    f.store.store.cancel_workers(f.thread, Which::One(lead)).await.unwrap();
+
+    for run in [lead, child] {
+        assert_eq!(f.ended(run).await.status, RunStatus::Cancelled);
+    }
+    let start = Instant::now();
+    while !f.store.store.standings().await.unwrap().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10), "a workflow is still open");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(f.server.requests().len(), 3);
+    assert!(f.reports().await.is_empty(), "nothing is left to report");
 }

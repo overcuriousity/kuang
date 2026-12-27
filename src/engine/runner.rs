@@ -19,6 +19,8 @@ const LET_GO: Duration = Duration::from_secs(10);
 /// How long a stop of the server waits for the steps under way.
 const GRACE: Duration = Duration::from_secs(10);
 const STOPPED: &str = "An error in Kuang stopped this answer; send the message again.";
+/// Read by whoever started it, who may be a model.
+const WORKER_STOPPED: &str = "An error in Kuang stopped this worker; start another one if its result is still needed.";
 
 /// The only caller of `Engine::advance`. Clones share the same tasks.
 #[derive(Clone)]
@@ -156,7 +158,6 @@ impl Inner {
             }
             let ended = tokio::select! {
                 biased;
-                () = self.stopping.cancelled() => false,
                 () = cancel.cancelled() => false,
                 // Given back when the run ends or waits, so that a worker does not keep out those it waits for.
                 _place = self.place(&run) => self.drive(&run, &cancel).await,
@@ -180,10 +181,14 @@ impl Inner {
 
     /// Nothing for a run that needs none.
     async fn place(&self, run: &Run) -> Option<SemaphorePermit<'_>> {
-        match run.kind {
-            RunKind::Worker => self.places.acquire().await.ok(),
-            RunKind::Chat | RunKind::Notice | RunKind::Nightly => None,
+        if run.kind != RunKind::Worker {
+            return None;
         }
+        // Somebody may have ended it before `current` named it, whose cancellation has not come here then.
+        if self.engine.store().run(run.id).await.is_ok_and(|run| run.status.has_ended()) {
+            return None;
+        }
+        self.places.acquire().await.ok()
     }
 
     /// True when the run has ended.
@@ -214,7 +219,11 @@ impl Inner {
 
     async fn fail(&self, run: &Run, error: &Error) -> bool {
         tracing::error!(run = run.id, ?error, "a run was stopped by an error");
-        let sentence = if matches!(error, Error::Database(_)) { &error.to_string() } else { STOPPED };
+        let sentence = match (error, run.kind) {
+            (Error::Database(_), _) => &error.to_string(),
+            (_, RunKind::Worker) => WORKER_STOPPED,
+            (_, RunKind::Chat | RunKind::Notice | RunKind::Nightly) => STOPPED,
+        };
         let ended = self.engine.end_run(run, RunStatus::Failed, Some(sentence)).await;
         if let Err(error) = &ended {
             tracing::error!(run = run.id, %error, "the run cannot be ended; its thread rests until it is woken");

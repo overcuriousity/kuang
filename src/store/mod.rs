@@ -29,6 +29,7 @@ pub struct Store {
 }
 
 impl Store {
+    /// Only clones of it reach the same keeper. What is changed through another one is noticed late.
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool, nudge: Nudge::default() }
     }
