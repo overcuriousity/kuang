@@ -57,6 +57,16 @@ fn kuang(dir: &Path) -> Command {
     cmd
 }
 
+/// Signals the server itself. What `timeout` makes of a signal that it gets differs between GNU and uutils.
+fn stop(server: &std::process::Child, signal: &str) {
+    let id = server.id();
+    let children = std::fs::read_to_string(format!("/proc/{id}/task/{id}/children")).unwrap_or_default();
+    // Without one, the server has ended by itself.
+    if let Some(child) = children.split_whitespace().next() {
+        Command::new("kill").args(["-s", signal, child]).stderr(Stdio::null()).status().unwrap();
+    }
+}
+
 /// Runs the server until it listens or gives up, then `check`, and returns the log.
 fn serve(dir: &Path, more: &str, check: impl FnOnce()) -> String {
     std::fs::write(dir.join("etc/config.toml"), format!("{CONFIG}{more}")).unwrap();
@@ -69,7 +79,7 @@ fn serve(dir: &Path, more: &str, check: impl FnOnce()) -> String {
         }
     }
     check();
-    let _ = Command::new("kill").arg(server.id().to_string()).stderr(Stdio::null()).status();
+    stop(&server, "TERM");
     server.wait().unwrap();
     log
 }
@@ -222,7 +232,7 @@ async fn a_start_goes_on_with_what_the_last_one_left() {
     }
 
     let stopping = Instant::now();
-    Command::new("kill").arg(server.id().to_string()).status().unwrap();
+    stop(&server, "TERM");
     ended_well(server);
     assert!(stopping.elapsed() < Duration::from_secs(5), "{:?}", stopping.elapsed());
 }
@@ -254,7 +264,7 @@ async fn a_signal_during_the_start_ends_it_cleanly() {
         }
 
         let stopping = Instant::now();
-        Command::new("kill").args(["-s", signal, &server.id().to_string()]).status().unwrap();
+        stop(&server, signal);
 
         ended_well(server);
         assert!(stopping.elapsed() < Duration::from_secs(3), "{:?}", stopping.elapsed());
@@ -290,7 +300,7 @@ async fn a_second_server_on_the_same_data_does_not_start() {
     let user = kuang(dir.path()).args(["user", "add", "guest"]).output().unwrap();
     assert!(user.status.success(), "{}", String::from_utf8_lossy(&user.stderr));
 
-    Command::new("kill").arg(first.id().to_string()).status().unwrap();
+    stop(&first, "TERM");
     first.wait().unwrap();
     assert_eq!(mode(&data.join("kuang.lock")), 0o600);
     let log = serve(dir.path(), "", || {});
