@@ -280,7 +280,7 @@ pub(super) fn is_report(text: &str) -> bool {
 }
 
 /// The start of an objective, which may have been written with outside content in view.
-fn quoted(objective: &str) -> String {
+pub(crate) fn quoted(objective: &str) -> String {
     without_marks(&one_line(objective))
 }
 

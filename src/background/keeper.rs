@@ -13,6 +13,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::Settings;
 use crate::engine::prompt::WorkerTexts;
 use crate::engine::{Engine, Runner};
 use crate::error::Error;
@@ -40,12 +41,13 @@ impl Nudge {
 pub struct KeeperParts {
     pub store: Store,
     pub engine: Arc<Engine>,
+    pub settings: Arc<Settings>,
     pub runner: Runner,
     /// Those that `recover` gave. The keeper wakes them.
     pub open_threads: Vec<i64>,
 }
 
-/// The only caller of `Store::settle`.
+/// The only caller of `Store::settle` and `Store::fire_due`.
 pub struct Keeper {
     stopping: CancellationToken,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -192,17 +194,32 @@ impl Rounds {
 
     /// Whatever has a time of its own is done here, and `next_time` has to know that time.
     async fn do_what_is_due(&mut self, now: OffsetDateTime) -> Result<Changes, Error> {
-        let changes = self.parts.store.settle(now, &WorkerTexts).await?;
+        let KeeperParts { store, settings, .. } = &self.parts;
+        // First, because a task is left out as long as its last workflow is open. The workers of those that fire are
+        // released in the next round, which `fire_due` asks for.
+        let settled = store.settle(now, &WorkerTexts).await;
+        let fired = store.fire_due(now, &settings.timezone, settings.workers.seconds, &settings.profile_names()).await;
+        let (mut changes, mut failed) = (Changes::default(), None);
+        for done in [settled, fired] {
+            match done {
+                Ok(more) => changes.add(more),
+                Err(error) => failed = failed.or(Some(error)),
+            }
+        }
         self.carry_out(&changes);
-        Ok(changes)
+        changes.despite(failed)
     }
 
     /// The earliest time at which something becomes due by itself.
     async fn next_time(&self) -> Result<Option<OffsetDateTime>, Error> {
-        self.parts.store.next_start().await
+        let times = [self.parts.store.next_start().await?, self.parts.store.next_due().await?];
+        Ok(times.into_iter().flatten().min())
     }
 
     fn carry_out(&mut self, changes: &Changes) {
+        for notice in &changes.notices {
+            self.parts.engine.send_notice(notice);
+        }
         for run in &changes.queued {
             self.parts.engine.send_queued(run);
         }

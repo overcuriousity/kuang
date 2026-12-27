@@ -6,9 +6,12 @@ use time::OffsetDateTime;
 use super::messages::{self, answer, insert};
 use super::threads::touch;
 use super::workers::needs;
-use super::{NewMessage, Role, Run, RunKind, RunStatus, Store, WorkerState, runs};
+use super::{NewMessage, Notice, Role, Run, RunKind, RunStatus, Store, TaskMode, WorkerState, runs, tasks};
 use crate::engine::prompt::{Opening, WorkerTexts};
 use crate::error::Error;
+
+/// How a worker says that there was nothing to do.
+const NO_ACTION: &str = "[NO_ACTION]";
 
 /// What is left to do outside the store.
 #[derive(Debug, Clone, Default)]
@@ -19,14 +22,17 @@ pub struct Changes {
     /// Runs to stop. They are given each time until they have ended.
     pub stop: Vec<i64>,
     pub skipped: Vec<i64>,
-    /// The chat threads whose workers changed.
+    pub notices: Vec<Notice>,
+    /// The chat threads whose workers or tasks changed.
     pub touched: Vec<i64>,
-    /// An error, which is in the log, came in between, so that `settle` has to be called again.
+    /// An error, which is in the log, came in between, so that the call has to be made again.
     pub unfinished: bool,
 }
 
 impl Changes {
-    fn add(&mut self, other: Self) {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.unfinished |= other.unfinished;
+        self.notices.extend(other.notices);
         self.queued.extend(other.queued);
         self.stop.extend(other.stop);
         self.skipped.extend(other.skipped);
@@ -35,6 +41,19 @@ impl Changes {
                 if !all.contains(&thread) {
                     all.push(thread);
                 }
+            }
+        }
+    }
+
+    /// With the first error, if there was one. It is given back only when nothing else is, because the next call would
+    /// not find again what is saved already, and the caller has to hear of it now.
+    pub(crate) fn despite(self, failed: Option<Error>) -> Result<Self, Error> {
+        match failed {
+            None => Ok(self),
+            Some(error) if self.touched.is_empty() && self.stop.is_empty() => Err(error),
+            Some(error) => {
+                tracing::error!(%error, "not everything that is due is done");
+                Ok(Self { unfinished: true, ..self })
             }
         }
     }
@@ -80,15 +99,7 @@ impl Store {
             Ok(stop) => changes.stop = stop,
             Err(error) => failed = failed.or(Some(error)),
         }
-        match failed {
-            None => Ok(changes),
-            Some(error) if changes.touched.is_empty() && changes.stop.is_empty() => Err(error),
-            // The next call would not find again what is saved already, so the caller has to hear of it now.
-            Some(error) => {
-                tracing::error!(%error, "the workers are not settled in full");
-                Ok(Changes { unfinished: true, ..changes })
-            }
-        }
+        changes.despite(failed)
     }
 
     /// Gives the first error once everything that can be changed is.
@@ -353,7 +364,7 @@ async fn end_workflow(
     pass: &mut Pass,
 ) -> Result<Option<Changes>, Error> {
     let through = sqlx::query!(
-        r#"SELECT f.id AS "id!", f.thread_id, f.parent_run FROM workflows f
+        r#"SELECT f.id AS "id!", f.thread_id, f.parent_run, f.task_id FROM workflows f
            WHERE f.status = 'open' AND NOT EXISTS (
              SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id
              WHERE w.workflow_id = f.id AND r.status IN ('held','queued','running','waiting'))
@@ -369,8 +380,8 @@ async fn end_workflow(
         .await?;
     let mut change = Changes { touched: vec![workflow.thread_id], ..Changes::default() };
     let Some(parent) = workflow.parent_run else {
-        // Of a task. What becomes of its result belongs here.
-        return Ok(Some(change));
+        let task = workflow.task_id.ok_or(Error::Impossible)?;
+        return end_of_task(db, workflow.id, task, now, texts).await.map(Some);
     };
     let parent = runs::find(db, parent).await?.ok_or(Error::Impossible)?;
     if parent.kind == RunKind::Worker {
@@ -392,6 +403,48 @@ async fn end_workflow(
     touch(db, workflow.thread_id, now).await?;
     sqlx::query!("UPDATE workflows SET report_run = ? WHERE id = ?", run.id, workflow.id).execute(db).await?;
     Ok(Some(Changes::queued(run, workflow.thread_id)))
+}
+
+/// What becomes of the work of a task. One worker does it, because nothing is ever joined to its workflow.
+async fn end_of_task(
+    db: &mut SqliteConnection,
+    workflow: i64,
+    task: i64,
+    now: OffsetDateTime,
+    texts: &WorkerTexts,
+) -> Result<Changes, Error> {
+    let mut members = members(db, workflow).await?;
+    let worker = members.first_mut().ok_or(Error::Impossible)?;
+    read_text(db, worker).await?;
+    let (status, outside) = (worker.status, worker.outside);
+    let result = match status {
+        RunStatus::Done => worker.text.as_deref().unwrap_or("The worker wrote nothing."),
+        RunStatus::Cancelled => "Cancelled.",
+        _ => worker.error.as_deref().unwrap_or("The reason is not known."),
+    };
+    let task = tasks::take_result(db, task, result, outside, now).await?;
+
+    let untold = match status {
+        RunStatus::Cancelled => true,
+        RunStatus::Done => task.mode == TaskMode::AutonomousSilent || result.trim_start().starts_with(NO_ACTION),
+        _ => false,
+    };
+    if untold {
+        return Ok(Changes { touched: vec![task.thread_id], ..Changes::default() });
+    }
+    if task.mode == TaskMode::AutonomousSilent {
+        let text = format!("{} failed: {result}", task.name());
+        return tasks::tell(db, &task, text, now).await;
+    }
+    let mut report = report(workflow, &members, texts);
+    report.content.push_str(&format!("\n\n{} has started this worker.", task.name()));
+    // The content of the task is in it too.
+    report.outside |= task.outside;
+    // No run of the chat has asked for it, so it begins a chain, but it is not a message of the user.
+    let run = runs::queue(db, task.thread_id, &report, 1, now).await?;
+    touch(db, task.thread_id, now).await?;
+    sqlx::query!("UPDATE workflows SET report_run = ? WHERE id = ?", run.id, workflow).execute(db).await?;
+    Ok(Changes::queued(run, task.thread_id))
 }
 
 fn report(workflow: i64, members: &[WorkerState], texts: &WorkerTexts) -> NewMessage {

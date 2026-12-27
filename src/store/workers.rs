@@ -375,7 +375,11 @@ async fn spawned_by(db: &mut SqliteConnection, run: i64, message: i64, call: &st
     .await?)
 }
 
-async fn spawn_in(db: &mut SqliteConnection, worker: &NewWorker, now: OffsetDateTime) -> Result<Spawned, Error> {
+pub(super) async fn spawn_in(
+    db: &mut SqliteConnection,
+    worker: &NewWorker,
+    now: OffsetDateTime,
+) -> Result<Spawned, Error> {
     let from = match &worker.parent {
         Parent::Call { run, message, call } => {
             if let Some(before) = spawned_by(db, *run, *message, call).await? {

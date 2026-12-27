@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT t.id AS \"id!\" FROM tasks t JOIN threads h ON h.id = t.thread_id\n               WHERE t.id = ? AND h.user_id = ? AND t.status <> 'deleted'",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "36eec0bded42d5d7835adf311459bcb73e7f1cbd157569c13ea52a19d4811ef1"
+}

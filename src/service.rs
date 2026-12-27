@@ -298,10 +298,11 @@ impl Service {
     /// Goes on with what the last stop of the server left. To be called once, before anything else, and only while no
     /// other server uses the same data.
     pub async fn resume(&self) -> Result<(), Error> {
-        let ServiceParts { store, engine, runner, .. } = &*self.parts;
+        let ServiceParts { store, engine, runner, settings, .. } = &*self.parts;
         let open_threads = recover(store, engine.tools()).await?;
         let (store, engine, runner) = (store.clone(), engine.clone(), runner.clone());
-        self.keeper.get_or_init(|| Keeper::start(KeeperParts { store, engine, runner, open_threads }));
+        let settings = settings.clone();
+        self.keeper.get_or_init(|| Keeper::start(KeeperParts { store, engine, settings, runner, open_threads }));
         Ok(())
     }
 

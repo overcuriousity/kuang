@@ -16,8 +16,8 @@ use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::llm::{Completion, Finish, LlmError, Pool, PoolError, Progress, Request, estimate_input};
 use crate::store::{
-    Conversation, Message, NewMessage, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus, Store,
-    Summary, ToolCall, Usage, Worker,
+    Conversation, Message, NewMessage, Notice, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus,
+    Store, Summary, ToolCall, Usage, Worker,
 };
 use crate::tools::defs::{TOOL_NAMES, ToolDef};
 use crate::tools::path::{Envelope, Event, Events, Outcome, ToolPath};
@@ -488,7 +488,13 @@ impl Engine {
         self.send(run, Event::Queued);
     }
 
-    /// Says that the workers of the chat thread have changed.
+    /// To be called once the notice is saved.
+    pub(crate) fn send_notice(&self, Notice { run, message, text }: &Notice) {
+        self.send(run, Event::Reply { message: *message, markdown: text.clone() });
+        self.send_ended(run, run.status, None);
+    }
+
+    /// Says that the workers or tasks of the chat thread have changed.
     pub(crate) fn send_background(&self, thread: i64) {
         self.parts.events.send(Envelope { thread, run: 0, event: Event::Background });
     }

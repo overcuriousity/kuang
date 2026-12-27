@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE tasks SET status = 'completed', reason = ?, ended_at = ?\n         WHERE id = ? AND status IN ('active','paused') AND schedule IS NOT NULL AND next_at IS NULL AND reason IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "9b590e3af5fa46e61d9bb08f325a341b2317ab182c144090cf45e4b04f0a0212"
+}

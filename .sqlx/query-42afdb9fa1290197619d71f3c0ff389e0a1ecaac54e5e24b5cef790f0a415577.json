@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT f.id AS \"id!\", f.thread_id, f.parent_run FROM workflows f\n           WHERE f.status = 'open' AND NOT EXISTS (\n             SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id\n             WHERE w.workflow_id = f.id AND r.status IN ('held','queued','running','waiting'))\n           ORDER BY f.id",
+  "query": "SELECT f.id AS \"id!\", f.thread_id, f.parent_run, f.task_id FROM workflows f\n           WHERE f.status = 'open' AND NOT EXISTS (\n             SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id\n             WHERE w.workflow_id = f.id AND r.status IN ('held','queued','running','waiting'))\n           ORDER BY f.id",
   "describe": {
     "columns": [
       {
@@ -35,6 +35,17 @@
             "name": "parent_run"
           }
         }
+      },
+      {
+        "name": "task_id",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "task_id"
+          }
+        }
       }
     ],
     "parameters": {
@@ -43,8 +54,9 @@
     "nullable": [
       false,
       false,
+      true,
       true
     ]
   },
-  "hash": "663d12953ca92749a78a990a89894fe57845bd402f60fceb8bf01b16b0900604"
+  "hash": "42afdb9fa1290197619d71f3c0ff389e0a1ecaac54e5e24b5cef790f0a415577"
 }

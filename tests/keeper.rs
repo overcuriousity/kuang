@@ -5,14 +5,16 @@
 mod support;
 
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kuang::background::keeper::{Keeper, KeeperParts};
+use kuang::background::schedule::Schedule;
 use kuang::config::Permission;
 use kuang::engine::Runner;
 use kuang::engine::prompt::WorkerTexts;
 use kuang::service::Service;
-use kuang::store::{NewMessage, NewWorker, Parent, Role, Run, RunStatus, Spawned, Store, Which};
+use kuang::store::{NewMessage, NewTask, NewWorker, Parent, Role, Run, RunStatus, Spawned, Store, TaskMode, Which};
 use kuang::tools::path::Event;
 use serde_json::{Value, json};
 use support::api::{Stream, api_app, thread};
@@ -529,6 +531,7 @@ async fn a_keeper_can_be_stopped_twice() {
     let keeper = Keeper::start(KeeperParts {
         store: f.store.store.clone(),
         engine: f.engine.clone(),
+        settings: Arc::new(f.settings.clone()),
         runner,
         open_threads: Vec::new(),
     });
@@ -689,4 +692,103 @@ async fn a_running_worker_is_stopped_with_the_one_that_started_it() {
     }
     assert_eq!(f.server.requests().len(), 3);
     assert!(f.reports().await.is_empty(), "nothing is left to report");
+}
+
+/// Due once at this time, and asked for two hours ago.
+async fn add_task(f: &Fixture, due: OffsetDateTime, mode: TaskMode) {
+    let task = NewTask {
+        thread: f.thread,
+        content: "Water the moss".into(),
+        schedule: Some(Schedule::Once { at: due }),
+        mode,
+        prompt: (mode != TaskMode::Reminder).then(|| "Look at the moss".into()),
+        profile: None,
+        outside: false,
+        asked: None,
+    };
+    let asked = OffsetDateTime::now_utc() - Duration::from_secs(7200);
+    f.store.store.add_task(task, asked, &f.settings.timezone).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_task_goes_off_while_the_server_is_running() {
+    let mut f = engine().await;
+    let service = resumed(&f).await;
+    // Until it has looked and rests, so that only the new task can wake it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.envelopes();
+    add_task(&f, OffsetDateTime::now_utc() + Duration::from_secs(1), TaskMode::Reminder).await;
+
+    let mut told = Vec::new();
+    let start = Instant::now();
+    while !told.iter().any(|event| matches!(event, Event::Ended { .. })) {
+        assert!(start.elapsed() < Duration::from_secs(10), "it did not go off: {told:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        told.extend(f.events());
+    }
+
+    told.retain(|event| !matches!(event, Event::Background));
+    let [Event::Reply { markdown, .. }, Event::Ended { status: RunStatus::Done, error: None }] = &told[..] else {
+        panic!("{told:?}")
+    };
+    assert_eq!(markdown, "Reminder: Water the moss");
+    assert!(f.server.requests().is_empty());
+
+    f.server.reply(Reply::Text("Good.".into()));
+    let run = run_id(service.send(&f.user().await, f.thread, "I have.", None).await.unwrap());
+    assert_eq!(f.ended(run).await.status, RunStatus::Done);
+    let requests = f.server.requests();
+    let messages = requests[0]["messages"].as_array().unwrap();
+    // Some chat templates take nothing else than turns that alternate and begin with the user.
+    let roles: Vec<&str> = messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "user"]);
+    assert_eq!(said(&requests[0])[1..], ["Reminder: Water the moss", "I have."]);
+}
+
+#[tokio::test]
+async fn a_task_missed_while_the_server_was_off_fires_at_its_start() {
+    let mut f = engine().await;
+    add_task(&f, OffsetDateTime::now_utc() - Duration::from_secs(3600), TaskMode::Reminder).await;
+    add_task(&f, OffsetDateTime::now_utc() - Duration::from_secs(3600), TaskMode::AutonomousNotify).await;
+    f.server.reply(Reply::Text("The moss is dry.".into()));
+    f.server.reply(Reply::Text("Water it, it is dry.".into()));
+
+    let _service = f.restarted().await;
+
+    let report = f.reported().await;
+    assert_eq!(f.last(&report).await.content, "Water it, it is dry.");
+    assert_eq!(said(&f.server.requests()[0]), ["Look at the moss"]);
+    let seen = f.store.store.visible_messages(f.thread, 0, 100).await.unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].content.starts_with("Reminder, due at ") && seen[0].content.ends_with(": Water the moss"));
+}
+
+#[tokio::test]
+async fn a_run_that_ended_just_before_the_server_stopped_does_not_keep_its_task_from_firing() {
+    let mut f = engine().await;
+    let now = OffsetDateTime::now_utc();
+    let ago = |minutes: u64| now - Duration::from_secs(60 * minutes);
+    let task = NewTask {
+        thread: f.thread,
+        content: "Water the moss".into(),
+        schedule: Some(Schedule::Interval { seconds: 3600, window: None }),
+        mode: TaskMode::AutonomousSilent,
+        prompt: Some("Look at the moss".into()),
+        profile: None,
+        outside: false,
+        asked: None,
+    };
+    let store = f.store.store.clone();
+    store.add_task(task, ago(150), "UTC").await.unwrap();
+    store.fire_due(ago(90), "UTC", 300, &["full_worker"]).await.unwrap();
+    let first = store.settle(ago(90), &WorkerTexts).await.unwrap().queued.remove(0);
+    f.server.reply(Reply::Text("The moss is dry.".into()));
+    f.drive(&first).await;
+    f.server.reply(Reply::Text("It is wet.".into()));
+
+    let _service = f.restarted().await;
+
+    until(|| f.server.requests().len() == 2).await;
+    let requests = f.server.requests();
+    assert!(said(&requests[1])[0].ends_with("Last result: The moss is dry."), "{:?}", said(&requests[1]));
 }
