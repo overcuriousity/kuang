@@ -265,6 +265,33 @@ for next in 1.0.0 1.0.1; do
   same_version "$at"
 done
 
+at="update after an edit of the unit of a first install that failed"
+fresh
+: >"$work/dies-early"
+run 1.0.0
+rm "$work/dies-early"
+echo "# mine" >>"$root/etc/systemd/system/kuang.service"
+run 1.0.1
+finished_update
+grep -q "^# mine$" "$root/etc/systemd/system/kuang.service" || fail "$at: the edited unit is gone"
+
+for when in before after; do
+  n=1
+  while :; do
+    fresh
+    : >"$work/dies-early"
+    run 1.0.0
+    rm "$work/dies-early"
+    run 1.0.1 $n $when
+    [ "$(wc -l <"$work/count")" -ge "$n" ] || break
+    at="first install that failed, then another version, $when step $n"
+    run 1.0.1
+    finished "$at"
+    same_version "$at"
+    n=$((n + 1)) points=$((points + 1))
+  done
+done
+
 at="update of a service that has stopped working"
 fresh
 run 1.0.0

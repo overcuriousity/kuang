@@ -272,6 +272,8 @@ main() {
     # Until the service has answered or has data, a next run goes on here instead of updating.
     : >"/etc/$app/.installing"
     stage_unit
+    # Beside the new sum, a unit from an earlier try would look edited.
+    rm -f "$unit"
     # The sum comes first, or an update after an interruption would take the unit for an edited one.
     sum_of "$work/unit" >"/etc/$app/.unit.sha256"
     install -m 0644 "$work/unit" "$unit.new"
@@ -294,9 +296,12 @@ main() {
   }
 
   # A first install that only its marker still calls unfinished has something to lose, so it gets an update.
+  # So does one whose unit was edited since.
   in_use() {
     find_state
-    { [ -n "$state" ] && [ -f "$state/$app.sqlite" ]; } || systemctl is-active --quiet "$app"
+    [ "$(cat "/etc/$app/.unit.sha256" 2>/dev/null)" != "$(sum_of "$unit")" ] ||
+      { [ -n "$state" ] && [ -f "$state/$app.sqlite" ]; } ||
+      systemctl is-active --quiet "$app"
   }
 
   healthy() {
