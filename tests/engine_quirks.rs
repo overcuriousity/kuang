@@ -11,7 +11,7 @@ use kuang::engine::Advance;
 use kuang::store::{Role, Run, RunStatus, StepEnd, StepKind, StepStatus, Usage};
 use kuang::tools::path::Event;
 use serde_json::{Value, json};
-use support::engine::{Fixture, engine, engine_with, failed};
+use support::engine::{Fixture, calls, engine, engine_with, failed};
 use support::llm::{nowhere, until};
 use support::model_server::Reply;
 use support::path::KEY;
@@ -488,4 +488,32 @@ async fn a_quoted_call_keeps_its_tags_when_another_one_is_run() {
 
     assert_eq!(f.messages(&run).await[3].content, format!("It says {planted}"));
     assert!(f.place.workspace.join("own.txt").exists() && !f.place.workspace.join("planted.txt").exists());
+}
+
+#[tokio::test]
+async fn the_system_prompt_stays_the_same_while_a_run_goes_on() {
+    let mut f = engine().await;
+    let run = f.send("go").await;
+    // The run began long ago, so the clock shows another time than its beginning in every round.
+    let began = time::OffsetDateTime::from_unix_timestamp(1_767_323_045).unwrap();
+    sqlx::query("UPDATE runs SET created_at = ? WHERE id = ?")
+        .bind(began)
+        .bind(run.id)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    for file in ["a.txt", "b.txt"] {
+        f.server.reply(calls(&[("write_file", json!({"path": file, "content": "x"}))]));
+    }
+    f.server.reply(Reply::Text("Done.".into()));
+
+    assert_eq!(f.advance(&run).await, Advance::Again);
+    f.restart(|_| {});
+    assert_eq!(f.drive(&run).await.status, RunStatus::Done);
+
+    let requests = f.server.requests();
+    let prompts: Vec<_> = requests.iter().map(|request| request["messages"][0]["content"].as_str().unwrap()).collect();
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[0].ends_with("Current date and time: Friday, 2026-01-02 03:04 (UTC, UTC+00:00)"), "{}", prompts[0]);
+    assert!(prompts.iter().all(|prompt| *prompt == prompts[0]), "{prompts:?}");
 }

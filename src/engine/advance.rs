@@ -112,7 +112,7 @@ impl Engine {
 
     /// The tokens that a request with this conversation takes, by the estimate that `advance` goes by.
     pub fn context_used(&self, conversation: &Conversation) -> u32 {
-        let system = self.system(conversation);
+        let system = self.system(conversation, OffsetDateTime::now_utc());
         estimate_input(&Request {
             messages: &conversation.messages,
             ..self.request_without_messages(conversation, &system)
@@ -221,7 +221,7 @@ impl Engine {
         let answered = tokio::select! {
             biased;
             () = cancel.cancelled() => None,
-            answered = self.request(conversation, &mut draft) => Some(answered),
+            answered = self.request(run, conversation, &mut draft) => Some(answered),
         };
 
         let mut end = StepEnd {
@@ -269,9 +269,8 @@ impl Engine {
         self.standing(run.id).await
     }
 
-    fn system(&self, conversation: &Conversation) -> String {
+    fn system(&self, conversation: &Conversation, now: OffsetDateTime) -> String {
         let parts = &self.parts;
-        let now = OffsetDateTime::now_utc();
         parts.prompts.system(self.tools_in(conversation), now, &parts.timezone, conversation.summary.as_ref())
     }
 
@@ -282,12 +281,14 @@ impl Engine {
 
     async fn request(
         &self,
+        run: &Run,
         conversation: &Conversation,
         draft: &mut Writing<'_>,
     ) -> Result<(Completion, String), PoolError> {
         let parts = &self.parts;
         let model = parts.base.primary();
-        let system = self.system(conversation);
+        // Not the time of this round: a changed system prompt makes a model server read the whole conversation again.
+        let system = self.system(conversation, run.created_at);
         let request = self.request_without_messages(conversation, &system);
         let fixed = estimate_input(&request);
         let mut budget = model.context_size.saturating_sub(fixed).saturating_sub(model.max_tokens);
