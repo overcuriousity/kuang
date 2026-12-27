@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE workers SET extensions = ?1 WHERE run_id = ?2 AND extensions < ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "54517dc69d92eb21d74f1c9d6b55c91bee4cf430eacc79ceeb59f2aaebe8d62a"
+}

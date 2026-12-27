@@ -1,6 +1,7 @@
 //! Makes a conversation small enough for the model: what of it is summarised, and how the rest is shortened.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use serde_json::{Value, json};
 
@@ -18,6 +19,8 @@ const BLANK_LINE: &str = "\n\n";
 
 /// In tokens. Less than this says too little to be of use, so it can stay over a budget that is smaller still.
 const SMALLEST: u32 = 64;
+/// In tokens, what a notice of left out characters takes at most.
+const NOTICE: u32 = 16;
 
 /// How many messages a summary can replace: all but the last `keep_recent` and those of `run`, the one under way. The
 /// first message after them is one of the user, so that no call is parted from its result.
@@ -156,31 +159,112 @@ fn shortened_message(original: &Message, cap: u32) -> Message {
     message
 }
 
-/// The marks around outside content are kept whole, or it could no longer be told apart. What the user wrote before it
-/// is shortened on its own, so that nothing from outside ends up in it.
-fn shortened_content(content: &str, cap: u32) -> Option<String> {
-    let Some((text, open, inner)) = parted(content) else { return shortened(content, cap) };
-    let marks = estimate(open).saturating_add(estimate(CLOSE));
-    let room = cap.saturating_sub(marks);
-    // Half for each, and what one does not need for the other.
-    let half = room / 2;
-    let for_text = half.max(room.saturating_sub(estimate(inner)));
-    let text = shortened(text, for_text).map_or(Cow::Borrowed(text), Cow::Owned);
-    let inner = shortened(inner, room.saturating_sub(estimate(&text))).map_or(Cow::Borrowed(inner), Cow::Owned);
-    Some(format!("{text}{open}{inner}{CLOSE}")).filter(|short| short.len() < content.len())
+/// A piece of a message: a text, or outside content with its marks. A text has none.
+struct Piece<'a> {
+    open: &'a str,
+    inner: &'a str,
+    close: &'a str,
 }
 
-/// What is before the outside content at the end of a message, its opening mark, and what is in it. The first mark
-/// counts, because those after it may be part of the content.
-fn parted(content: &str) -> Option<(&str, &str, &str)> {
-    let rest = content.strip_suffix(CLOSE)?;
-    rest.match_indices(OPEN).find_map(|(at, _)| {
-        let (before, marked) = rest.split_at(at);
-        let text = if before.is_empty() { before } else { before.strip_suffix(BLANK_LINE)? };
-        let name = marked[OPEN.len()..].find('"').filter(|end| marked[OPEN.len() + end..].starts_with("\">"))?;
-        let (_, inner) = marked.split_at(OPEN.len() + name + 2);
-        Some((text, &rest[text.len()..rest.len() - inner.len()], inner))
-    })
+impl Piece<'_> {
+    fn marks(&self) -> u32 {
+        estimate(self.open).saturating_add(estimate(self.close))
+    }
+
+    fn length(&self) -> usize {
+        [self.open, self.inner, self.close].iter().map(|text| text.chars().count()).sum()
+    }
+}
+
+/// Outside content keeps its marks or goes with them, or it could no longer be told apart. Every piece is shortened on
+/// its own, so that nothing from outside ends up in the text around it.
+fn shortened_content(content: &str, cap: u32) -> Option<String> {
+    if estimate(content) <= cap {
+        return None;
+    }
+    let mut pieces = pieces(content);
+    let gap = gap(&pieces, cap);
+    let left_out: usize = pieces[gap.clone()].iter().map(Piece::length).sum();
+    // As `shorten` writes it, so that a later cut counts it in.
+    let notice = format!("\n[… {left_out} characters left out …]\n");
+    if !gap.is_empty() {
+        pieces.splice(gap.clone(), [Piece { open: "", inner: &notice, close: "" }]);
+    }
+
+    let marks = pieces.iter().map(Piece::marks).fold(0, u32::saturating_add);
+    let mut room = cap.saturating_sub(marks);
+    let mut inners: Vec<Cow<'_, str>> = pieces.iter().map(|piece| Cow::Borrowed(piece.inner)).collect();
+    if !gap.is_empty() {
+        room = room.saturating_sub(estimate(&notice));
+    }
+    let mut open: Vec<usize> = (0..pieces.len()).filter(|index| gap.is_empty() || *index != gap.start).collect();
+    // The same for each, and what the small ones do not need for the others.
+    open.sort_by_key(|index| pieces[*index].inner.len());
+    for (done, index) in open.iter().enumerate() {
+        let share = room / u32::try_from(open.len() - done).unwrap_or(u32::MAX);
+        if let Some(short) = shortened(pieces[*index].inner, share) {
+            inners[*index] = Cow::Owned(short);
+        }
+        room = room.saturating_sub(estimate(&inners[*index]));
+    }
+    let short: String =
+        pieces.iter().zip(&inners).flat_map(|(piece, inner)| [piece.open, inner.as_ref(), piece.close]).collect();
+    Some(short).filter(|short| short.len() < content.len())
+}
+
+/// Which pieces in the middle go as a whole, because even cut to `NOTICE` they would not all fit. The first and the
+/// last one always stay.
+fn gap(pieces: &[Piece<'_>], cap: u32) -> Range<usize> {
+    let least = |piece: &Piece<'_>| piece.marks().saturating_add(estimate(piece.inner).min(NOTICE));
+    let mut needed = pieces.iter().map(least).fold(0, u32::saturating_add);
+    let middle = pieces.len() / 2;
+    let (mut from, mut to) = (middle, middle);
+    while needed > cap && to - from + 2 < pieces.len() {
+        if from == to {
+            needed = needed.saturating_add(NOTICE);
+        }
+        let gone = if from + to >= pieces.len() {
+            from -= 1;
+            from
+        } else {
+            to += 1;
+            to - 1
+        };
+        needed = needed.saturating_sub(least(&pieces[gone]));
+    }
+    from..to
+}
+
+/// The first opening mark counts, because those after it may be part of the content. Its end is certain: `marked` lets
+/// no closing mark stand in the content.
+fn pieces(content: &str) -> Vec<Piece<'_>> {
+    let mut pieces = Vec::new();
+    let mut rest = content;
+    while let Some((before, open, inner, after)) = parted(rest) {
+        if !before.is_empty() {
+            pieces.push(Piece { open: "", inner: before, close: "" });
+        }
+        pieces.push(Piece { open, inner, close: CLOSE });
+        rest = after;
+    }
+    if !rest.is_empty() {
+        pieces.push(Piece { open: "", inner: rest, close: "" });
+    }
+    pieces
+}
+
+/// What is before the first outside content, its opening mark with the line break before it, what is in it, and what
+/// comes after its closing mark.
+fn parted(content: &str) -> Option<(&str, &str, &str, &str)> {
+    let (at, start) = content.match_indices(OPEN).find_map(|(at, _)| {
+        let name = at + OPEN.len();
+        let end = name + content[name..].find('"')?;
+        content[end..].starts_with("\">").then_some((at, end + 2))
+    })?;
+    let end = start + content[start..].find(CLOSE)?;
+    let before = &content[..at];
+    let before = before.strip_suffix(BLANK_LINE).or_else(|| before.strip_suffix('\n')).unwrap_or(before);
+    Some((before, &content[before.len()..start], &content[start..end], &content[end + CLOSE.len()..]))
 }
 
 /// `None` when the text is within `cap` already or cannot be made smaller.

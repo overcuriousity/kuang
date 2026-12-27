@@ -4,11 +4,13 @@ use oc_kit::OcError;
 use sqlx::SqliteConnection;
 use time::{OffsetDateTime, UtcOffset};
 
-use super::{Run, RunKind, RunStatus, Store, runs};
+use super::messages::insert;
+use super::threads::touch;
+use super::{NewMessage, Role, Run, RunKind, RunStatus, Store, runs};
 use crate::error::Error;
 
 /// Workers can start workers, but those cannot.
-const DEEPEST: i64 = 2;
+pub(crate) const DEEPEST: u8 = 2;
 
 #[derive(Debug, Clone)]
 pub struct NewWorker {
@@ -143,6 +145,35 @@ impl Store {
         Ok(open.is_some())
     }
 
+    /// Raises the extensions of an open worker to `extensions` and tells it so in a hidden message. False when it has
+    /// as many already or has ended.
+    pub async fn extend(&self, run: i64, extensions: u32, text: String) -> Result<bool, Error> {
+        let now = OffsetDateTime::now_utc();
+        let mut tx = self.write().await?;
+        let Some(open) = runs::find(&mut tx, run).await?.filter(|run| !run.status.has_ended()) else {
+            return Ok(false);
+        };
+        let done =
+            sqlx::query!("UPDATE workers SET extensions = ?1 WHERE run_id = ?2 AND extensions < ?1", extensions, run)
+                .execute(&mut *tx)
+                .await?;
+        if done.rows_affected() == 0 {
+            return Ok(false);
+        }
+        let message = NewMessage {
+            role: Role::User,
+            content: text,
+            tool_calls: Vec::new(),
+            call_id: None,
+            hidden: true,
+            outside: false,
+        };
+        insert(&mut tx, open.thread_id, run, &message, open.outside, now).await?;
+        touch(&mut tx, open.thread_id, now).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     pub async fn worker(&self, run: i64) -> Result<Option<Worker>, Error> {
         find(&mut *self.pool.begin().await?, run).await
     }
@@ -190,7 +221,7 @@ struct Origins {
     call: Option<String>,
     task: Option<i64>,
     chat: i64,
-    depth: i64,
+    depth: u8,
     hops: u32,
 }
 
@@ -216,7 +247,7 @@ async fn spawn_in(db: &mut SqliteConnection, worker: &NewWorker, now: OffsetDate
             let (chat, depth) = match parent.kind {
                 RunKind::Worker => {
                     let above = find(db, *run).await?.ok_or(Error::Impossible)?;
-                    (above.thread, i64::from(above.depth) + 1)
+                    (above.thread, above.depth.saturating_add(1))
                 }
                 RunKind::Chat | RunKind::Notice | RunKind::Nightly => (parent.thread_id, 1),
             };
@@ -304,7 +335,7 @@ async fn workflow_for(
         .await?
         .ok_or(Error::Impossible)?;
         // A worker reports to the one that started it, so a workflow over two levels would wait for itself.
-        let known = need.depth == from.depth && (from.depth == 1 || need.parent_run == from.run);
+        let known = need.depth == i64::from(from.depth) && (from.depth == 1 || need.parent_run == from.run);
         if need.thread_id != from.chat || !known {
             return Err(Error::Impossible);
         }

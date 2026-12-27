@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use kuang::engine::context::{estimate, fit};
 use kuang::engine::prompt::Prompts;
@@ -289,4 +289,54 @@ fn a_mark_that_the_user_wrote_does_not_hide_the_real_one() {
     assert!(estimate(content) <= 200 && content.starts_with(typed), "{content}");
     let (before, _) = content.split_once(r#"<outside source="attachment">"#).unwrap();
     assert!(!before.contains('x') && content.ends_with("x</outside>"), "{content}");
+}
+
+/// Checks that every mark is closed and that no `x`, which only stands in outside content, is without marks.
+fn assert_marked(content: &str) {
+    let mut rest = content;
+    while let Some((before, marked)) = rest.split_once("<outside source=\"") {
+        assert!(!before.contains('x') && !before.contains("</outside>"), "{content}");
+        let (inner, after) = marked.split_once("\">").unwrap().1.split_once("</outside>").expect("a closed mark");
+        assert!(!inner.contains("<outside") && !inner.contains('q'), "{content}");
+        rest = after;
+    }
+    assert!(!rest.contains('x') && !rest.contains("outside"), "{content}");
+}
+
+#[test]
+fn every_outside_part_of_a_message_stays_marked_when_it_is_shortened() {
+    let result = |number: usize, length: usize| {
+        let text = marked(&format!("worker {number}"), &"x".repeat(length));
+        format!("\n\nWorker {number} (qqq): done.\n{text}")
+    };
+    for (count, length) in [(1, 4000), (2, 3000), (3, 900), (12, 600), (150, 60), (150, 3)] {
+        let results: String = (0..count).map(|number| result(number, length)).collect();
+        for whole in [format!("[WORKFLOW 1]{results}"), format!("{} {results}\n\nqqqq", "q".repeat(2000))] {
+            let report = Message { hidden: true, outside: true, ..message(Role::User, whole.clone()) };
+            let opening = Message { hidden: false, ..report.clone() };
+            for message in [report, opening] {
+                for budget in (0..estimate(&whole)).step_by(29) {
+                    let fitted = fit(vec![message.clone()], budget);
+                    let content = &fitted[0].content;
+                    assert_marked(content);
+                    assert!(estimate(content) <= budget.max(100), "{budget}: {} {content}", estimate(content));
+                    let start: String = whole.chars().take(3).collect();
+                    assert!(content.starts_with(&start) || budget < 200, "{budget}: {content}");
+                }
+                assert_eq!(fit(vec![message], estimate(&whole))[0].content, whole);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_notice_counts_whole_parts_that_are_left_out() {
+    let parts: String = (0..100).map(|_| format!("\n\nWorker: done.\n{}", marked("worker 1", "yyyy"))).collect();
+    let whole = format!("Report{parts}");
+    let content = fit(vec![message(Role::User, whole.clone())], 400).remove(0).content;
+    let (before, rest) = content.split_once("\n[… ").unwrap();
+    let (count, after) = rest.split_once(" characters left out …]\n").unwrap();
+    let kept = before.chars().count() + after.chars().count();
+    assert_eq!(kept + count.parse::<usize>().unwrap(), whole.chars().count(), "{content}");
+    assert!(whole.starts_with(before) && whole.ends_with(after) && estimate(&content) > 300, "{content}");
 }

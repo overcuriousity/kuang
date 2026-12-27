@@ -63,12 +63,15 @@ fn size(messages: &[Message]) -> u32 {
 #[test]
 fn the_prompt_names_only_tools_that_exist() {
     let prompts = built_in();
-    for names in [&[] as &[&str], &["read_file"], &["search_web"], &["execute_shell", "write_file"], &TOOL_NAMES] {
+    // Not `TOOL_NAMES`: that also has the names of tools that are still to come.
+    let defs = defs();
+    let all: Vec<&str> = defs.iter().map(|tool| tool.name.as_str()).collect();
+    for names in [&[] as &[&str], &["read_file"], &["search_web"], &["execute_shell", "write_file"], &all] {
         let text = prompts.system(&only(names), now(), "UTC", None);
-        for name in TOOL_NAMES {
-            assert!(names.contains(&name) || !text.contains(name), "{name} without the tool: {text}");
+        for name in &all {
+            assert!(names.contains(name) || !text.contains(name), "{name} without the tool: {text}");
         }
-        for name in names.iter().filter(|_| names.len() == TOOL_NAMES.len()) {
+        for name in names.iter().filter(|_| names.len() == all.len()) {
             assert!(text.contains(name), "{name} is not mentioned: {text}");
         }
         assert_eq!(text.contains("tool output"), !names.is_empty(), "{text}");

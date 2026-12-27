@@ -72,6 +72,7 @@ pub fn service(
         path: ToolPath::new(store.clone(), tools, settings.clone(), redactor.clone(), events.clone()),
         prompts: prompts.clone(),
         limits: settings.limits.clone(),
+        workers: settings.workers.clone(),
         context: settings.context.clone(),
         events,
         redactor,

@@ -9,16 +9,17 @@ use time::OffsetDateTime;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ContextSettings, Limits};
+use crate::config::{ContextSettings, Limits, Workers};
 use crate::engine::context::fit;
-use crate::engine::prompt::Prompts;
+use crate::engine::prompt::{Prompts, WorkerTexts};
+use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::llm::{Completion, Finish, LlmError, Pool, PoolError, Progress, Request, estimate_input};
 use crate::store::{
-    Conversation, Message, NewMessage, Role, Run, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, ToolCall,
-    Usage,
+    Conversation, Message, NewMessage, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus, Store,
+    Summary, ToolCall, Usage, Worker,
 };
-use crate::tools::defs::ToolDef;
+use crate::tools::defs::{TOOL_NAMES, ToolDef};
 use crate::tools::path::{Envelope, Event, Events, Outcome, ToolPath};
 use crate::tools::redact::{RedactStream, Redactor};
 use crate::tools::rescue::{Outside, Rescued, rescue_with_source, without_calls};
@@ -35,11 +36,17 @@ pub(crate) const TEXT_CUT_OFF: &str = "Your previous response was cut off (outpu
 stopped. If it was a tool call, make the whole call again and split very large content into smaller parts using \
 multiple sequential tool calls.";
 
+/// Whether a hidden message only has the model go on with the answer it has begun.
+pub(crate) fn asks_to_go_on(text: &str) -> bool {
+    [CONTINUE, CALL_CUT_OFF, TEXT_CUT_OFF].contains(&text)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Advance {
     /// There is more to do. After a cancellation, the caller ends the run instead of asking again.
     Again,
-    /// A call needs the owner's decision. Whoever saves it must then ask for the next step.
+    /// A call needs the owner's decision, or a worker the report of those it started. Whoever saves that must then ask
+    /// for the next step.
     Waiting,
     Ended(RunStatus),
 }
@@ -52,6 +59,7 @@ pub struct EngineParts {
     pub path: ToolPath,
     pub prompts: Prompts,
     pub limits: Limits,
+    pub workers: Workers,
     pub context: ContextSettings,
     pub events: Events,
     /// The same one that `path` and its tools have, or saved calls no longer match their results.
@@ -61,9 +69,6 @@ pub struct EngineParts {
 
 pub struct Engine {
     pub(super) parts: EngineParts,
-    tools: Vec<ToolDef>,
-    /// For threads of anyone but the owner.
-    guest_tools: Vec<ToolDef>,
     /// What the model has written so far, by run, for those who come in the middle of an answer.
     drafts: Mutex<HashMap<i64, Draft>>,
 }
@@ -73,9 +78,7 @@ impl Engine {
         if parts.compaction.is_empty() {
             parts.compaction = parts.base.clone();
         }
-        let tools = parts.path.defs(true).cloned().collect();
-        let guest_tools = parts.path.defs(false).cloned().collect();
-        Self { parts, tools, guest_tools, drafts: Mutex::default() }
+        Self { parts, drafts: Mutex::default() }
     }
 
     /// Everything that happens in any thread from now on.
@@ -97,12 +100,16 @@ impl Engine {
 
     /// Every tool that a run can have used.
     pub fn tools(&self) -> &[ToolDef] {
-        &self.tools
+        self.parts.path.tools()
     }
 
-    /// The tools the model is told about in this conversation.
-    fn tools_in(&self, conversation: &Conversation) -> &[ToolDef] {
-        if self.parts.path.is_owner(&conversation.user) { &self.tools } else { &self.guest_tools }
+    pub(super) fn frame<'a>(&self, scope: &'a Scope, time: OffsetDateTime) -> Frame<'a> {
+        Frame { scope, tools: self.parts.path.defs(scope).cloned().collect(), time }
+    }
+
+    /// Of a chat thread, whichever run of it is next.
+    pub(super) fn chat_scope(&self, conversation: &Conversation) -> Scope {
+        Scope::chat(self.parts.path.is_owner(&conversation.user), self.parts.limits.clone())
     }
 
     /// False when the step no longer waits for a decision. The caller then has to wake its thread.
@@ -110,13 +117,15 @@ impl Engine {
         self.parts.path.decide(step, allow).await
     }
 
-    /// The tokens that a request with this conversation takes, by the estimate that `advance` goes by.
+    /// The tokens that a request with the conversation of a chat thread takes, by the estimate that `advance` goes by.
     pub fn context_used(&self, conversation: &Conversation) -> u32 {
-        let system = self.system(conversation, OffsetDateTime::now_utc());
-        estimate_input(&Request {
-            messages: &conversation.messages,
-            ..self.request_without_messages(conversation, &system)
-        })
+        let scope = self.chat_scope(conversation);
+        self.used(&self.frame(&scope, OffsetDateTime::now_utc()), conversation)
+    }
+
+    pub(super) fn used(&self, frame: &Frame<'_>, conversation: &Conversation) -> u32 {
+        let system = self.system(frame, conversation.summary.as_ref());
+        estimate_input(&Request { messages: &conversation.messages, ..self.request_without_messages(frame, &system) })
     }
 
     pub fn context_size(&self) -> u32 {
@@ -149,13 +158,22 @@ impl Engine {
         if cancel.is_cancelled() {
             return Ok(Advance::Again);
         }
+        let scope = self.scope(&run).await?;
         let conversation = store.context(&run).await?;
         let own = || conversation.messages.iter().filter(|message| message.run_id == run.id);
         // Before the limits, because nothing is missing from an answer that uses up the last of one.
         if own().next_back().is_some_and(|m| m.role == Role::Assistant && m.tool_calls.is_empty()) {
+            if scope.waits_for_workers() && store.open_children(run.id).await? {
+                return self.wait_for_workers(&run).await;
+            }
             return self.end(&run, RunStatus::Done, None).await;
         }
-        if let Some(sentence) = self.limit_reached(&run) {
+        // Without its tools a worker could only make its result up.
+        if let Some(profile) = scope.profile.as_deref().filter(|name| !self.parts.path.has_profile(name)) {
+            let sentence = format!("There is no profile {profile} any more; add it under app.profiles.");
+            return self.end(&run, RunStatus::Failed, Some(&sentence)).await;
+        }
+        if let Some(sentence) = self.limit_reached(&run, &scope) {
             return self.end(&run, RunStatus::Failed, Some(&sentence)).await;
         }
         let open = store.open_steps(run.id).await?;
@@ -172,23 +190,48 @@ impl Engine {
         }
 
         if let Some(call) = first_open_call(own()) {
-            return match self.parts.path.execute(&run, call, cancel).await? {
+            return match self.parts.path.execute(&run, &scope, call, cancel).await? {
                 Outcome::Done => Ok(Advance::Again),
                 Outcome::NeedsApproval => self.wait(&run).await,
                 Outcome::Cancelled => self.standing(run.id).await,
             };
         }
+        // No call is open here. A text that was cut off is finished first, or its two parts would no longer be one.
+        if !is_cut_off(own())
+            && (scope.waits_for_workers() && store.take_reports(run.id).await? || self.extend(&run, &scope).await?)
+        {
+            return self.standing(run.id).await;
+        }
         if own().rev().take_while(|message| message.hidden && message.content == CONTINUE).count() >= EMPTY_ANSWERS {
             return self.end(&run, RunStatus::Failed, Some(NOTHING)).await;
         }
-        if let Some(part) = self.to_summarise(&run, &conversation).await? {
+        // Not the time of this round: a changed system prompt makes a model server read the whole conversation again. A
+        // worker may have been held for days, so for one it is the time when it was given its message.
+        let opening = own().next().filter(|_| scope.kind == RunKind::Worker);
+        let frame = self.frame(&scope, opening.map_or(run.created_at, |message| message.created_at));
+        if let Some(part) = self.to_summarise(&run, &frame, &conversation).await? {
             return self.shorten(&run, &conversation, part, cancel).await;
         }
-        self.ask_model(&run, &conversation, cancel).await
+        if scope.can_start_workers() {
+            store.hand_over(run.id).await?;
+        }
+        self.ask_model(&run, &frame, &conversation, cancel).await
     }
 
-    fn limit_reached(&self, run: &Run) -> Option<String> {
-        let limits = &self.parts.limits;
+    fn limit_reached(&self, run: &Run, scope: &Scope) -> Option<String> {
+        if let Some(worker) = &scope.worker {
+            let extensions = self.most_extensions(worker);
+            if extensions_needed(run, worker) > extensions {
+                let seconds = u64::from(worker.seconds) * (u64::from(extensions) + 1);
+                let included = match extensions {
+                    0 => String::new(),
+                    1 => ", 1 extension included".to_owned(),
+                    count => format!(", {count} extensions included"),
+                };
+                return Some(format!("Stopped after {seconds} seconds{included}."));
+            }
+        }
+        let limits = &scope.limits;
         let used = [
             (u64::from(run.rounds), u64::from(limits.rounds), "round"),
             (run.active_ms / 60_000, u64::from(limits.minutes), "minute"),
@@ -196,7 +239,40 @@ impl Engine {
         ];
         let (_, limit, unit) = used.into_iter().find(|(used, limit, _)| used >= limit)?;
         let plural = if limit == 1 { "" } else { "s" };
-        Some(format!("Stopped after {limit} {unit}{plural}. Send \"continue\" to go on."))
+        // Nobody can write to a worker.
+        let advice = if scope.worker.is_some() { "" } else { " Send \"continue\" to go on." };
+        Some(format!("Stopped after {limit} {unit}{plural}.{advice}"))
+    }
+
+    /// One that has had more than the settings now allow keeps them.
+    fn most_extensions(&self, worker: &Worker) -> u32 {
+        self.parts.workers.extensions.max(worker.extensions)
+    }
+
+    /// Gives a worker whose time is up more of it, as long as `limit_reached` finds that there is some left. A step that
+    /// took very long can use up several extensions, which are then given at once.
+    async fn extend(&self, run: &Run, scope: &Scope) -> Result<bool, Error> {
+        let Some(worker) = &scope.worker else { return Ok(false) };
+        let needed = extensions_needed(run, worker);
+        if needed <= worker.extensions {
+            return Ok(false);
+        }
+        let left = self.most_extensions(worker).saturating_sub(needed);
+        self.parts.store.extend(run.id, needed, WorkerTexts.extended(left)).await
+    }
+
+    /// For a worker that has answered while workers it started are still open or their report is still to be taken.
+    async fn wait_for_workers(&self, run: &Run) -> Result<Advance, Error> {
+        let store = &self.parts.store;
+        store.hand_over(run.id).await?;
+        store.set_status(run.id, RunStatus::Waiting).await?;
+        // The last of them may have ended before the run was set to wait, and then nobody would wake it again. In this
+        // order, because their report can become due between the two.
+        if store.open_children(run.id).await? && !store.take_reports(run.id).await? {
+            return Ok(Advance::Waiting);
+        }
+        store.set_status(run.id, RunStatus::Running).await?;
+        self.standing(run.id).await
     }
 
     async fn wait(&self, run: &Run) -> Result<Advance, Error> {
@@ -213,6 +289,7 @@ impl Engine {
     async fn ask_model(
         &self,
         run: &Run,
+        frame: &Frame<'_>,
         conversation: &Conversation,
         cancel: &CancellationToken,
     ) -> Result<Advance, Error> {
@@ -224,7 +301,7 @@ impl Engine {
         let answered = tokio::select! {
             biased;
             () = cancel.cancelled() => None,
-            answered = self.request(run, conversation, &mut draft) => Some(answered),
+            answered = self.request(frame, conversation, &mut draft) => Some(answered),
         };
 
         let mut end = StepEnd {
@@ -255,7 +332,7 @@ impl Engine {
         end.status = StepStatus::Done;
         end.backend = Some(backend);
         end.usage = completion.usage;
-        let answer = self.saved_form(completion, conversation);
+        let answer = self.saved_form(completion, frame, conversation);
         end.output = answer.text;
         let shown = |m: &NewMessage| m.role == Role::Assistant && !m.content.is_empty();
         // An answer has one assistant message at most, and it comes first.
@@ -272,27 +349,31 @@ impl Engine {
         self.standing(run.id).await
     }
 
-    fn system(&self, conversation: &Conversation, now: OffsetDateTime) -> String {
-        let parts = &self.parts;
-        parts.prompts.system(self.tools_in(conversation), now, &parts.timezone, conversation.summary.as_ref())
+    fn system(&self, frame: &Frame<'_>, summary: Option<&Summary>) -> String {
+        let EngineParts { prompts, timezone, .. } = &self.parts;
+        match frame.scope.kind {
+            RunKind::Worker => prompts.worker(&frame.tools, frame.time, timezone, summary),
+            RunKind::Chat | RunKind::Notice | RunKind::Nightly => {
+                prompts.system(&frame.tools, frame.time, timezone, summary)
+            }
+        }
     }
 
-    fn request_without_messages<'a>(&'a self, conversation: &Conversation, system: &'a str) -> Request<'a> {
+    fn request_without_messages<'a>(&self, frame: &'a Frame<'_>, system: &'a str) -> Request<'a> {
         let max_tokens = self.parts.base.primary().max_tokens;
-        Request { system, messages: &[], tools: self.tools_in(conversation), max_tokens }
+        Request { system, messages: &[], tools: &frame.tools, max_tokens }
     }
 
     async fn request(
         &self,
-        run: &Run,
+        frame: &Frame<'_>,
         conversation: &Conversation,
         draft: &mut Writing<'_>,
     ) -> Result<(Completion, String), PoolError> {
         let parts = &self.parts;
         let model = parts.base.primary();
-        // Not the time of this round: a changed system prompt makes a model server read the whole conversation again.
-        let system = self.system(conversation, run.created_at);
-        let request = self.request_without_messages(conversation, &system);
+        let system = self.system(frame, conversation.summary.as_ref());
+        let request = self.request_without_messages(frame, &system);
         let fixed = estimate_input(&request);
         let mut budget = model.context_size.saturating_sub(fixed).saturating_sub(model.max_tokens);
         let mut retried = false;
@@ -318,7 +399,7 @@ impl Engine {
         }
     }
 
-    fn saved_form(&self, completion: Completion, conversation: &Conversation) -> Answer {
+    fn saved_form(&self, completion: Completion, frame: &Frame<'_>, conversation: &Conversation) -> Answer {
         let redactor = &self.parts.redactor;
         let cut_off = completion.finish == Finish::Length;
         let text = if cut_off {
@@ -330,7 +411,7 @@ impl Engine {
         let mut content = text.clone();
         let mut calls = completion.calls;
         let (found, quotes) =
-            if calls.is_empty() { self.written_calls(&text, conversation) } else { (Vec::new(), false) };
+            if calls.is_empty() { self.written_calls(&text, frame, conversation) } else { (Vec::new(), false) };
         let rescued = !found.is_empty();
         if rescued {
             content = without_calls(&text, &found, quotes);
@@ -360,8 +441,14 @@ impl Engine {
 
     /// The calls the model wrote into its text, without those it only quotes from outside content, and whether
     /// there are such quotes.
-    fn written_calls(&self, text: &str, conversation: &Conversation) -> (Vec<Rescued>, bool) {
-        let known: Vec<&str> = self.tools_in(conversation).iter().map(|tool| tool.name.as_str()).collect();
+    fn written_calls(&self, text: &str, frame: &Frame<'_>, conversation: &Conversation) -> (Vec<Rescued>, bool) {
+        let known: Vec<&str> = match frame.scope.kind {
+            // Its text is its result, so a call that it may not make has to be refused and not passed on.
+            RunKind::Worker => TOOL_NAMES.to_vec(),
+            RunKind::Chat | RunKind::Notice | RunKind::Nightly => {
+                frame.tools.iter().map(|tool| tool.name.as_str()).collect()
+            }
+        };
         let mut found = rescue_with_source(text, &known);
         let all = found.len();
         if !found.is_empty() {
@@ -424,6 +511,20 @@ impl Engine {
     }
 }
 
+/// What a request holds besides the conversation.
+pub(super) struct Frame<'a> {
+    scope: &'a Scope,
+    tools: Vec<ToolDef>,
+    /// What the model is told the time is.
+    time: OffsetDateTime,
+}
+
+impl Frame<'_> {
+    pub(super) fn rounds(&self) -> u32 {
+        self.scope.limits.rounds
+    }
+}
+
 struct Draft {
     thread: i64,
     text: String,
@@ -476,6 +577,18 @@ impl Writing<'_> {
             self.engine.send(self.run, Event::DraftDropped);
         }
     }
+}
+
+/// How many extensions the time that a worker has spent calls for.
+fn extensions_needed(run: &Run, worker: &Worker) -> u32 {
+    let period = u64::from(worker.seconds.max(1)) * 1000;
+    u32::try_from(run.active_ms / period).unwrap_or(u32::MAX)
+}
+
+/// Whether the model is to go on in the middle of a text.
+fn is_cut_off<'a>(messages: impl DoubleEndedIterator<Item = &'a Message>) -> bool {
+    let last = messages.rev().find(|message| !(message.hidden && message.content == CONTINUE));
+    last.is_some_and(|message| message.hidden && message.content == TEXT_CUT_OFF)
 }
 
 fn is_waiting(step: &Step) -> bool {

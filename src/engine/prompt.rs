@@ -258,6 +258,16 @@ impl WorkerTexts {
         report
     }
 
+    /// What a worker is told when its time was up, with the number of extensions it can still get.
+    pub fn extended(&self, left: u32) -> String {
+        let left = match left {
+            0 => "no more extensions are left".to_owned(),
+            1 => "1 more extension is left".to_owned(),
+            left => format!("{left} more extensions are left"),
+        };
+        format!("Your time was up and has been extended; {left}. Do what is still missing and give your result.")
+    }
+
     /// The error of a worker that is skipped because of another.
     pub fn skipped(&self, because: i64) -> String {
         format!("Not started, because worker {because} ended without a result.")

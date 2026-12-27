@@ -9,13 +9,14 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Permission, Settings};
+use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::sandbox::LEFT_RUNNING;
 use crate::store::{
     NewMessage, Role, Run, RunStatus, STOPPED_WHILE_RUNNING, StepEnd, StepKind, StepStatus, Store, ToolCall, Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
-use crate::tools::defs::ToolDef;
+use crate::tools::defs::{ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::{CANCELLED, Caller, Toolbox};
 
@@ -70,10 +71,29 @@ impl ToolPath {
         Self { store, tools, settings, redactor, events }
     }
 
-    /// The tools the model may be told about in a thread of the owner, or of someone else.
-    pub fn defs(&self, owner: bool) -> impl Iterator<Item = &ToolDef> {
-        let allowed = move |def: &&ToolDef| owner || GUEST_TOOLS.contains(&def.name.as_str());
-        self.tools.defs().iter().filter(allowed).filter(|def| self.permission(&def.name) != Permission::Deny)
+    /// Every tool that some run can have used.
+    pub fn tools(&self) -> &[ToolDef] {
+        self.tools.defs()
+    }
+
+    /// The tools the model is told about in a run, and the only ones it can call.
+    pub fn defs(&self, scope: &Scope) -> impl Iterator<Item = &ToolDef> {
+        self.tools.defs().iter().filter(|def| self.may_use(scope, &def.name))
+    }
+
+    /// Whether the run may call the tool, if there is one of this name.
+    pub fn may_use(&self, scope: &Scope, tool: &str) -> bool {
+        let of_profile = |name: &String| {
+            self.settings.profile(name).is_some_and(|profile| profile.tools.iter().any(|allowed| allowed == tool))
+        };
+        (scope.owner || GUEST_TOOLS.contains(&tool))
+            && scope.profile.as_ref().is_none_or(of_profile)
+            && (tool != WORKER_DELEGATION || scope.can_start_workers())
+            && self.permission(tool) != Permission::Deny
+    }
+
+    pub(crate) fn has_profile(&self, name: &str) -> bool {
+        self.settings.profile(name).is_some()
     }
 
     pub fn is_owner(&self, username: &str) -> bool {
@@ -81,11 +101,17 @@ impl ToolPath {
     }
 
     /// Nothing guards against a second caller for the same run; there must be only one at a time.
-    pub async fn execute(&self, run: &Run, call: &ToolCall, cancel: &CancellationToken) -> Result<Outcome, Error> {
+    pub async fn execute(
+        &self,
+        run: &Run,
+        scope: &Scope,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, Error> {
         if cancel.is_cancelled() {
             return Ok(Outcome::Cancelled);
         }
-        match self.carry_out(run, call, cancel).await {
+        match self.carry_out(run, scope, call, cancel).await {
             Err(Error::RunEnded) => Ok(Outcome::Cancelled),
             done => done,
         }
@@ -101,7 +127,13 @@ impl ToolPath {
         Ok(true)
     }
 
-    async fn carry_out(&self, run: &Run, call: &ToolCall, cancel: &CancellationToken) -> Result<Outcome, Error> {
+    async fn carry_out(
+        &self,
+        run: &Run,
+        scope: &Scope,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, Error> {
         // Cleaned here and wherever the call is saved, so that the two still match.
         let id = self.redactor.clean(&call.id);
         // Only an open step can be this call's: some servers give the same id again in a later answer.
@@ -117,8 +149,7 @@ impl ToolPath {
 
         let name = self.redactor.clean(&call.name);
         let parsed = parse_args(&call.arguments);
-        let owner = self.is_owner(&self.store.username(run).await?);
-        let checked = self.usable(&call.name, owner).and_then(|def| {
+        let checked = self.usable(&call.name, scope).and_then(|def| {
             let args = parsed.as_ref().map_err(Clone::clone)?;
             check_args(def, args)?;
             Ok((def, coerce_args(def, args)))
@@ -158,7 +189,7 @@ impl ToolPath {
             }
             None if self.permission(&def.name) == Permission::Ask => {
                 // Nobody could answer, and the run would wait for ever.
-                if !owner {
+                if !scope.owner {
                     self.store.reject_call(run.id, &name, &id, &input, NO_OWNER).await?;
                     return Ok(Outcome::Done);
                 }
@@ -171,7 +202,7 @@ impl ToolPath {
         self.send(run, Event::ToolStarted { step, line });
 
         // Read now, because an earlier call of the same answer may have brought outside content in.
-        let caller = Caller { owner, outside: self.store.run(run.id).await?.outside };
+        let caller = Caller { owner: scope.owner, outside: self.store.run(run.id).await?.outside };
         let began = Instant::now();
         let output = self.tools.run(&def.name, &args, caller, cancel).await;
         let elapsed = began.elapsed();
@@ -202,9 +233,9 @@ impl ToolPath {
         self.settings.tools.get(name).copied().unwrap_or_default()
     }
 
-    fn usable(&self, name: &str, owner: bool) -> Result<&ToolDef, String> {
-        self.defs(owner).find(|def| def.name == name).ok_or_else(|| {
-            let names: Vec<&str> = self.defs(owner).map(|def| def.name.as_str()).collect();
+    fn usable(&self, name: &str, scope: &Scope) -> Result<&ToolDef, String> {
+        self.defs(scope).find(|def| def.name == name).ok_or_else(|| {
+            let names: Vec<&str> = self.defs(scope).map(|def| def.name.as_str()).collect();
             if names.is_empty() {
                 format!("The tool {name} is not available; answer without tools.")
             } else {

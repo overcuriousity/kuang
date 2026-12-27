@@ -15,6 +15,7 @@ pub(crate) use messages::answer;
 pub(crate) use runs::STOPPED_WHILE_RUNNING;
 pub use settle::*;
 pub use types::*;
+pub(crate) use workers::DEEPEST;
 pub use workers::*;
 
 use crate::error::Error;

@@ -1,6 +1,8 @@
 use serde_json::{Value, json};
 
-pub const TOOL_NAMES: [&str; 5] = ["execute_shell", "read_file", "write_file", "search_web", "fetch_url"];
+pub const TOOL_NAMES: [&str; 7] =
+    ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", WORKER_DELEGATION, "task"];
+pub(crate) const WORKER_DELEGATION: &str = "worker_delegation";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDef {

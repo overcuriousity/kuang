@@ -4,7 +4,7 @@ use time::OffsetDateTime;
 
 use super::threads::touch;
 use super::{Answer, Conversation, Message, NewMessage, Role, Run, StepEnd, Store, Summary, ToolCall, runs};
-use crate::engine::TEXT_CUT_OFF;
+use crate::engine::{TEXT_CUT_OFF, asks_to_go_on};
 use crate::error::Error;
 
 impl Store {
@@ -190,12 +190,12 @@ pub(super) async fn of_run(db: &mut SqliteConnection, run: &Run) -> Result<Vec<M
     Ok(rows.into_iter().map(Message::from).collect())
 }
 
-/// What the model has said since it last had a tool result or a message of the user. An answer that was cut off and
-/// continued is several messages, with hidden requests to go on between them.
+/// What the model has said since it last had a tool result, a message of the user or a report of its workers. An answer
+/// that was cut off and continued is several messages, with hidden requests to go on between them.
 pub(crate) fn answer(messages: Vec<Message>) -> Option<Answer> {
     let start = messages.iter().rposition(|message| match message.role {
         Role::Assistant => !message.tool_calls.is_empty(),
-        Role::User => !message.hidden,
+        Role::User => !(message.hidden && asks_to_go_on(&message.content)),
         Role::Tool => true,
     });
     let mut answer: Option<Answer> = None;

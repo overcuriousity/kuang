@@ -69,6 +69,7 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
         path,
         prompts: Prompts::load(place.workspace.parent().unwrap()).unwrap(),
         limits: settings.limits.clone(),
+        workers: settings.workers.clone(),
         context: settings.context.clone(),
         events: events.clone(),
         redactor,

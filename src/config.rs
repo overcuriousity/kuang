@@ -26,6 +26,10 @@ pub struct Settings {
     pub fetch: Fetch,
     pub sandbox: SandboxSettings,
     pub tools: BTreeMap<String, Permission>,
+    pub workers: Workers,
+    /// With the built-in ones.
+    #[serde(deserialize_with = "profiles")]
+    pub profiles: BTreeMap<String, Profile>,
 }
 
 impl Default for Settings {
@@ -42,6 +46,8 @@ impl Default for Settings {
             fetch: Fetch::default(),
             sandbox: SandboxSettings::default(),
             tools: BTreeMap::new(),
+            workers: Workers::default(),
+            profiles: built_in_profiles(),
         }
     }
 }
@@ -155,6 +161,48 @@ impl Default for SandboxSettings {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Workers {
+    /// The time of one worker before its first extension. Each extension gives as much again.
+    pub seconds: u32,
+    pub extensions: u32,
+    pub rounds: u32,
+    pub parallel: u32,
+    /// 0 is no limit.
+    pub inline_rounds: u32,
+}
+
+impl Default for Workers {
+    fn default() -> Self {
+        Self { seconds: 300, extensions: 3, rounds: 60, parallel: 3, inline_rounds: 3 }
+    }
+}
+
+/// What a worker is for, as far as its tools say so.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub tools: Vec<String>,
+}
+
+fn built_in_profiles() -> BTreeMap<String, Profile> {
+    let profiles: [(&str, &[&str]); 4] = [
+        ("researcher", &["search_web", "fetch_url"]),
+        ("file_worker", &["execute_shell", "read_file", "write_file"]),
+        ("full_worker", &["execute_shell", "read_file", "write_file", "search_web", "fetch_url"]),
+        ("orchestrator", &["worker_delegation", "task"]),
+    ];
+    let owned = |tools: &[&str]| Profile { tools: tools.iter().map(|tool| (*tool).to_owned()).collect() };
+    profiles.into_iter().map(|(name, tools)| (name.to_owned(), owned(tools))).collect()
+}
+
+fn profiles<'de, D: Deserializer<'de>>(from: D) -> Result<BTreeMap<String, Profile>, D::Error> {
+    let mut profiles = built_in_profiles();
+    profiles.extend(BTreeMap::<String, Profile>::deserialize(from)?);
+    Ok(profiles)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Permission {
@@ -198,7 +246,41 @@ impl Settings {
                 TOOL_NAMES.join(", ")
             ));
         }
+        self.validate_workers()
+    }
+
+    fn validate_workers(&self) -> Result<(), Error> {
+        let Workers { seconds, extensions, rounds, parallel, .. } = self.workers;
+        for (name, value, least, most) in
+            [("seconds", seconds, 10, 3600), ("extensions", extensions, 0, 10), ("parallel", parallel, 1, 32)]
+        {
+            if !(least..=most).contains(&value) {
+                return refuse(format!("Set app.workers.{name} to a number from {least} to {most}."));
+            }
+        }
+        if rounds == 0 {
+            return refuse("Set app.workers.rounds to a number above zero.");
+        }
+        for (name, profile) in &self.profiles {
+            if profile.tools.is_empty() {
+                return refuse(format!("Give app.profiles.{name} at least one tool."));
+            }
+            if let Some(tool) = profile.tools.iter().find(|tool| !TOOL_NAMES.contains(&tool.as_str())) {
+                return refuse(format!(
+                    "app.profiles.{name} names {tool}, which is not a tool; use one of {}.",
+                    TOOL_NAMES.join(", ")
+                ));
+            }
+        }
         Ok(())
+    }
+
+    pub fn profile(&self, name: &str) -> Option<&Profile> {
+        self.profiles.get(name)
+    }
+
+    pub fn profile_names(&self) -> Vec<&str> {
+        self.profiles.keys().map(String::as_str).collect()
     }
 
     /// Usernames are the same whatever their case, as in the table of users.
@@ -289,6 +371,7 @@ pub fn secrets(cfg: &OcConfig, settings: &Settings) -> Vec<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use oc_kit::config::OidcConfig;
 
@@ -320,5 +403,16 @@ mod tests {
             display_name: "SSO".into(),
         });
         assert_eq!(secrets(&cfg, &settings), ["key-a", "oidc-secret"]);
+    }
+
+    #[test]
+    fn a_profile_replaces_the_built_in_one_of_its_name_only() {
+        let given = "[profiles.researcher]\ntools = [\"fetch_url\"]\n[profiles.reader]\ntools = [\"read_file\"]";
+        let settings: Settings = toml::from_str(given).unwrap();
+        assert_eq!(settings.profile_names(), ["file_worker", "full_worker", "orchestrator", "reader", "researcher"]);
+        assert_eq!(settings.profile("researcher").unwrap().tools, ["fetch_url"]);
+        assert_eq!(settings.profile("full_worker").unwrap().tools.len(), 5);
+        assert!(settings.profile("painter").is_none());
+        assert_eq!(toml::from_str::<Settings>("").unwrap().profiles, Settings::default().profiles);
     }
 }

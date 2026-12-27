@@ -71,3 +71,20 @@ passkeys = true
 
 # [app.tools]                    # allow (default), ask or deny
 # execute_shell = "ask"
+
+# [app.workers]
+# seconds = 300                  # time of one worker before its first extension, 10 to 3600
+# extensions = 3                 # each as long as the first time, 0 to 10
+# rounds = 60                    # model calls of one worker, all extensions together
+# parallel = 3                   # workers that run at the same time, 1 to 32
+# inline_rounds = 3              # rounds of tool calls in an answer before the rest goes to a worker; 0: no limit
+
+# The tools of each kind of worker. These four are built in; one of the same name replaces it, and others can be added.
+# [app.profiles.researcher]
+# tools = ["search_web", "fetch_url"]
+# [app.profiles.file_worker]
+# tools = ["execute_shell", "read_file", "write_file"]
+# [app.profiles.full_worker]
+# tools = ["execute_shell", "read_file", "write_file", "search_web", "fetch_url"]
+# [app.profiles.orchestrator]
+# tools = ["worker_delegation", "task"]
