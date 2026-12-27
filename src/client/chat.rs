@@ -86,6 +86,7 @@ impl Chat<'_> {
 
     /// Nothing when the user wants to leave.
     async fn typed(&mut self) -> Option<String> {
+        self.interrupts.rearm();
         terminal::prompt("> ");
         let line = tokio::select! {
             biased;

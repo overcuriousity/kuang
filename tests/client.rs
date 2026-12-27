@@ -515,6 +515,40 @@ fn send_signal(name: &str, child: &Child) {
     assert!(Command::new("kill").args([name, &child.id().to_string()]).status().unwrap().success());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_ctrl_c_ends_the_client_when_nobody_reads_its_output() {
+    let s = setup().await;
+    s.model.reply(text(&"A very long answer. ".repeat(15_000)));
+    let mut command = s.command();
+    command.args(["chat", "go"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = command.spawn().unwrap();
+    while s.model.requests().is_empty() || s.json("/api/v1/runs/1").await["status"] != "done" {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    send_signal("-INT", &child);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(child.try_wait().unwrap().is_none(), "the pipe was not full");
+    send_signal("-INT", &child);
+    assert_eq!(exit_code(&mut child, Duration::from_secs(3)), Some(130));
+}
+
+#[tokio::test]
+async fn a_second_ctrl_c_does_not_wait_for_the_run_to_stop() {
+    let s = setup().await;
+    s.slow_stop.store(12, Ordering::SeqCst);
+    s.model.reply(Reply::Stall(Duration::from_secs(60)));
+    let mut terminal = Terminal::open(&s, "chat go");
+    terminal.wait_for("ok").await;
+    terminal.type_in("\x03");
+    terminal.wait_for("Stopping.").await;
+    let start = Instant::now();
+    terminal.type_in("\x03");
+    let (code, shown) = terminal.end().await;
+    assert_eq!(code, 130, "{shown}");
+    assert!(start.elapsed() < Duration::from_secs(3), "{shown}");
+}
+
 const CONFIG: &str = r#"
 [app]
 owner = "mario"

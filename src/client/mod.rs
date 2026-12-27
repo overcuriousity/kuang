@@ -87,8 +87,11 @@ enum Outcome {
     Cancelled,
 }
 
+const INTERRUPTED: u8 = 130;
+
 pub fn run(command: Command) -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    // One thread besides this one, so that Ctrl-C is heard also while this one is stuck.
+    let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
             terminal::say(&format!("Kuang cannot start: {error}."));
@@ -101,7 +104,7 @@ pub fn run(command: Command) -> ExitCode {
     match ended {
         Ok(Outcome::Done) => ExitCode::SUCCESS,
         Ok(Outcome::Failed) | Err(Error::Closed) => ExitCode::FAILURE,
-        Ok(Outcome::Cancelled) | Err(Error::Interrupted) => ExitCode::from(130),
+        Ok(Outcome::Cancelled) | Err(Error::Interrupted) => ExitCode::from(INTERRUPTED),
         Err(error) => {
             terminal::say(&error.to_string());
             if matches!(error, Error::Usage(_)) { ExitCode::from(2) } else { ExitCode::FAILURE }

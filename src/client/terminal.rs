@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read, Write};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use regex::{Captures, Regex};
@@ -11,9 +12,10 @@ use rustix::event::{self, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
 use rustix::termios::{self, LocalModes, OptionalActions, QueueSelector, Termios};
 use serde_json::Value;
-use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 
-use super::Error;
+use super::{Error, INTERRUPTED};
 use crate::tools::path::{UNSEEN, escaped};
 
 /// How often the terminal is looked at while a line is waited for.
@@ -248,17 +250,43 @@ pub(super) async fn piped(most: u64) -> Result<Option<String>, Error> {
     Ok((bytes.len() as u64 <= most).then(|| String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-/// Every Ctrl-C from the start of the client on.
-pub(super) struct Interrupts(Signal);
+/// Every Ctrl-C from the start of the client on. After the second one the process ends, whatever it is doing: a write
+/// that nobody takes blocks everything else in the main thread.
+pub(super) struct Interrupts {
+    received: UnboundedReceiver<()>,
+    /// One has come since the last `rearm`.
+    first: Arc<AtomicBool>,
+}
+
+/// For the main thread to end on its own after a second Ctrl-C, which leaves the terminal as it was.
+const LAST_CHANCE: Duration = Duration::from_millis(100);
 
 impl Interrupts {
     pub(super) fn new() -> Result<Self, Error> {
         let trouble = |error| Error::Failed(format!("Kuang cannot listen for Ctrl-C: {error}."));
-        signal(SignalKind::interrupt()).map(Self).map_err(trouble)
+        let mut signals = signal(SignalKind::interrupt()).map_err(trouble)?;
+        let (sender, received) = mpsc::unbounded_channel();
+        let first = Arc::new(AtomicBool::new(false));
+        let seen = first.clone();
+        tokio::spawn(async move {
+            while signals.recv().await.is_some() {
+                let _ = sender.send(());
+                if seen.swap(true, Ordering::SeqCst) {
+                    tokio::time::sleep(LAST_CHANCE).await;
+                    std::process::exit(i32::from(INTERRUPTED));
+                }
+            }
+        });
+        Ok(Self { received, first })
     }
 
     pub(super) async fn next(&mut self) {
-        self.0.recv().await;
+        self.received.recv().await;
+    }
+
+    /// Makes the next Ctrl-C a first one again.
+    pub(super) fn rearm(&self) {
+        self.first.store(false, Ordering::SeqCst);
     }
 
     /// Does the work unless Ctrl-C comes first.
