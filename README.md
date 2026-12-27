@@ -27,7 +27,7 @@ Text piped into `kuang chat` without a message counts as your own words, so pipe
 
 ## What commands can do
 
-Commands run without a terminal in `/var/lib/kuang/workspace`. They can write there and in the service's own `/tmp`, read the system's programs, and use the network. They cannot read the configuration, the keys or the database. `[app.sandbox]` adds folders or turns the network off, and `[app.tools]` makes a tool ask first or turns it off.
+Commands run without a terminal in `/var/lib/kuang/workspace`. They can write there and in the service's own `/tmp`, read the system's programs, and use the network, which includes this machine's own ports and the local network. They cannot read the configuration, the keys or the database. `[app.sandbox]` adds folders or turns the network off, and `[app.tools]` makes a tool ask first or turns it off.
 
 Limits to know:
 

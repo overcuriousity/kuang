@@ -58,6 +58,8 @@ Run the new release's `install.sh` the same way as the first install (`--system`
 3. It replaces the binary. If you have not edited the unit, it replaces that too; otherwise your unit stays and the new one is written as `kuang.service.new`. Drop-ins are never touched.
 4. It restarts the service and waits for it to report ready and answer `/healthz`. If either fails, it restores the backup, starts the old version and exits non-zero with "update to X failed, rolled back to Y".
 
+The state directory holds the workspace too, which has no size limit, so each update copies all of it; leave room on `/var` for four times its size. Conversations are never deleted automatically.
+
 The installer refuses to install an older version over a newer one ("downgrade from Y to X"), because an older binary would start on a newer database schema. It also stops with "already at X" for the same version if the service is healthy. `KUANG_FORCE=1` overrides both. If the installed version is not running or does not answer, the installer says so, then backs it up and updates it all the same.
 
 The check runs as root, outside the service. It uses the unit's `Environment=` lines, so drop-in overrides count. It does not read `EnvironmentFile=`, and a secret file it cannot read (such as one under `/run/credentials/`) is skipped. A setting that comes only from there is first tested when the service starts, and a failure then triggers the rollback. A `_FILE` variable for a setting that is not a secret, such as `KUANG__BIND_FILE`, must point at a file root can read, or the check fails.
