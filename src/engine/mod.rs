@@ -9,6 +9,7 @@ pub mod scope;
 pub use advance::{Advance, Engine, EngineParts};
 pub(crate) use advance::{TEXT_CUT_OFF, asks_to_go_on};
 pub use compact::Compacted;
+pub(crate) use recover::INTERRUPTED;
 pub use recover::recover;
 pub use runner::Runner;
 pub(crate) use runner::to_the_end;

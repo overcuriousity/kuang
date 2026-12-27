@@ -6,7 +6,7 @@ use crate::error::Error;
 use crate::store::{NewMessage, Role, Step, StepEnd, StepKind, StepStatus, Store, Usage};
 use crate::tools::defs::ToolDef;
 
-pub(super) const INTERRUPTED: &str = "interrupted";
+pub(crate) const INTERRUPTED: &str = "interrupted";
 const UNKNOWN: &str =
     "The server stopped during this call. It may or may not have happened. Check before repeating it.";
 /// Tool steps count towards no limit, so without this a call that takes the server down would be made for ever.
@@ -34,7 +34,10 @@ async fn close(store: &Store, tools: &[ToolDef], step: &Step) -> Result<(), Erro
     let call = step.call_id.as_deref().filter(|_| step.kind == StepKind::Tool);
     let (status, output, answer) = match call {
         None => (StepStatus::Failed, INTERRUPTED, None),
-        // Without an answer the call stays open, and so it is made again.
+        // Without an answer the call stays open, and so it is made again. This one then only says what it has made.
+        Some(call) if store.made_by(step.run_id, None, call).await?.is_some() => {
+            (StepStatus::Failed, INTERRUPTED, None)
+        }
         Some(call) if tools.iter().any(|tool| tool.name == step.name && tool.repeatable) => {
             if store.interrupted_attempts(step.run_id, call, INTERRUPTED).await? + 1 < ATTEMPTS {
                 (StepStatus::Failed, INTERRUPTED, None)

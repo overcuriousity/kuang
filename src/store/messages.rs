@@ -36,14 +36,18 @@ impl Store {
         Ok(rows.into_iter().map(Message::from).collect())
     }
 
-    /// The last visible message of the user up to this run of the thread. One queued behind it is left out.
+    /// The last visible message of the user up to this run of the thread. One queued behind it is left out,
+    /// and so is what was said before the conversation was started over.
     pub async fn last_said(&self, thread: i64, run: i64) -> Result<Option<Message>, Error> {
         let row = sqlx::query_as!(
             MessageRow,
             r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
                       tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
                       outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
-               FROM messages WHERE thread_id = ? AND run_id <= ? AND role = 'user' AND NOT hidden
+               FROM messages WHERE thread_id = ?1 AND run_id <= ?2 AND role = 'user' AND NOT hidden
+               -- A new conversation begins with a hidden message too, but is not about a report.
+               AND run_id >= COALESCE((SELECT MAX(id) FROM runs WHERE thread_id = ?1 AND id <= ?2 AND kind = 'chat'
+                 AND hops = 0 AND (SELECT hidden FROM messages m WHERE m.run_id = runs.id ORDER BY m.id LIMIT 1)), 0)
                ORDER BY run_id DESC, id DESC LIMIT 1"#,
             thread,
             run

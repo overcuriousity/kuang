@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"count: u32\" FROM workers w JOIN workflows f ON f.id = w.workflow_id\n               JOIN runs r ON r.id = w.run_id\n               WHERE f.thread_id = ? AND r.status IN ('held','queued','running','waiting')",
+  "describe": {
+    "columns": [
+      {
+        "name": "count: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "93d42f412f3078b4e529dfd49a1ccc129f8a9db62b4f4206b9aa24de0a39bad3"
+}

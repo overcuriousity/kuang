@@ -18,6 +18,7 @@ use crate::store::{
 use crate::tools::args::{check_args, coerce_args, parse_args};
 use crate::tools::defs::{ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
+use crate::tools::workers::answer_for;
 use crate::tools::{CANCELLED, Caller, Toolbox};
 
 const DECLINED: &str = "The owner declined this call.";
@@ -96,7 +97,7 @@ impl ToolPath {
 
     /// The tools the model is told about in a run, and the only ones it can call.
     pub fn defs(&self, scope: &Scope) -> impl Iterator<Item = &ToolDef> {
-        self.tools.defs().iter().filter(|def| self.may_use(scope, &def.name))
+        self.tools.defs_at(scope.depth).filter(|def| self.may_use(scope, &def.name))
     }
 
     /// Whether the run may call the tool, if there is one of this name.
@@ -170,6 +171,24 @@ impl ToolPath {
 
         let name = self.redactor.clean(&call.name);
         let parsed = parse_args(&call.arguments);
+        // Before anything is asked or checked, because the settings can have changed since it was made, and a refusal
+        // would be untrue.
+        if let Some(made) = self.store.made_by(run.id, Some(message), &id).await? {
+            let input = parsed.map_or_else(|_| Value::String(call.arguments.clone()), Value::Object);
+            let input = self.redacted(&input);
+            let step = match approved {
+                Some(step) => step,
+                None => self.begin(run, StepStatus::Started, &name, &id, &input).await?,
+            };
+            self.send(run, Event::ToolStarted { step, line: line(&name, &input) });
+            let text = answer_for(made);
+            let end = ended(StepStatus::Done, text.clone(), false, Duration::ZERO);
+            if !self.store.end_step(step, end, vec![answer(&id, text, false)]).await? {
+                return Ok(Outcome::Cancelled);
+            }
+            self.send(run, Event::ToolEnded { step, ok: true });
+            return Ok(Outcome::Done);
+        }
         let checked = self.usable(&call.name, scope).and_then(|def| {
             let args = parsed.as_ref().map_err(Clone::clone)?;
             check_args(def, args)?;
@@ -338,7 +357,12 @@ fn pattern(pattern: &str) -> Regex {
 /// One short line that shows every character, so that nobody approves something else than what is run.
 pub(crate) fn line(name: &str, args: &Value) -> String {
     let main = ["command", "path", "url", "query", "objective", "action"].iter().find_map(|key| args[key].as_str());
-    let text = main.map_or_else(|| name.to_owned(), |main| format!("{name}: {main}"));
+    let mut text = main.map_or_else(|| name.to_owned(), |main| format!("{name}: {main}"));
+    match &args["target"] {
+        Value::String(target) => text = format!("{text} {target}"),
+        Value::Number(target) => text = format!("{text} {target}"),
+        _ => {}
+    }
     one_line(&text)
 }
 

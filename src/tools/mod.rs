@@ -43,6 +43,8 @@ pub struct Toolbox {
     defs: Vec<ToolDef>,
     /// Applied before a text is shortened, because a secret cut in two is no longer recognised.
     redactor: Redactor,
+    /// The definition of `worker_delegation` for workers, who have fewer profiles to choose from.
+    delegation_of_workers: Option<ToolDef>,
     timezone: String,
     /// The time of a worker that is given none.
     worker_seconds: u32,
@@ -83,13 +85,19 @@ impl Toolbox {
             };
             usable && settings.tools.get(&def.name) != Some(&Permission::Deny)
         });
-        workers::name_profiles(&mut defs, settings);
+        let delegation_of_workers = workers::name_profiles(&mut defs, settings);
         let (timezone, worker_seconds) = (settings.timezone.clone(), settings.workers.seconds);
-        Self { store, sandbox, web, defs, redactor, timezone, worker_seconds }
+        Self { store, sandbox, web, defs, redactor, delegation_of_workers, timezone, worker_seconds }
     }
 
     pub fn defs(&self) -> &[ToolDef] {
         &self.defs
+    }
+
+    /// As they are for a run with this many levels of workers above it.
+    pub(crate) fn defs_at(&self, depth: u8) -> impl Iterator<Item = &ToolDef> {
+        let of_workers = self.delegation_of_workers.as_ref().filter(|_| depth > 0);
+        self.defs.iter().map(move |def| of_workers.filter(|other| other.name == def.name).unwrap_or(def))
     }
 
     pub async fn run(
@@ -99,7 +107,7 @@ impl Toolbox {
         caller: Caller<'_>,
         cancel: &CancellationToken,
     ) -> ToolOutput {
-        let Some(def) = self.defs.iter().find(|def| def.name == name) else {
+        let Some(def) = self.defs_at(caller.scope.depth).find(|def| def.name == name) else {
             let names: Vec<&str> = self.defs.iter().map(|def| def.name.as_str()).collect();
             return ToolOutput::failed(format!("There is no tool named {name}; use one of {}.", names.join(", ")));
         };

@@ -7,17 +7,20 @@ use time::{Duration, OffsetDateTime};
 
 use crate::background::when::moment;
 use crate::config::Settings;
+use crate::engine::INTERRUPTED;
 use crate::error::Error;
-use crate::store::{Asker, Known, NewWorker, Parent, RunStatus, Spawned, Which};
+use crate::store::{Asker, Known, Made, NewWorker, Parent, RunStatus, Spawned, Which};
 use crate::tools::args::reference;
 use crate::tools::defs::{ToolDef, WORKER_DELEGATION};
-use crate::tools::path::{one_line, without_marks};
+use crate::tools::path::{marked, one_line, without_marks};
 use crate::tools::{Caller, ToolOutput, Toolbox, text_arg};
 
 const DEFAULT_PROFILE: &str = "full_worker";
 /// A report run has one more than the run whose workers it is about.
 const MOST_HOPS: u32 = 5;
 const LAST_ENDED: usize = 5;
+/// In one chat thread.
+const MOST_OPEN: u32 = 20;
 
 const TOO_MANY_HOPS: &str = "Workers have been started from reports five times in a row; tell the user where things \
 stand and let them decide.";
@@ -26,6 +29,12 @@ const NO_TARGET: &str = "Give target as the number of a worker, such as 12, or a
 const TARGET_IS_FOR_CANCEL: &str = "target is only for the action cancel; leave it out or set action to cancel.";
 const NONE_BEFORE: &str = "No worker was started before this one in the same answer; name the ones to wait for in \
 depends_on, or leave depends_on_previous out.";
+const REFUSED_BEFORE: &str = "A worker that this answer asked for before this one was refused, so this one was not \
+started either; ask for both again.";
+const TOO_MANY_OPEN: &str = "There are already 20 open workers; wait for their results or cancel some.";
+const NO_NUMBERS: &str = "Give depends_on as a list of numbers, such as [12, 13].";
+const NO_TEXTS: &str = "Give context as a list of texts.";
+const NO_SECONDS: &str = "Give timeout as a number of seconds from 10 to 3600.";
 const NO_WORKERS: &str = "There are no workers in this conversation.";
 const NONE_RUNNING: &str = "There is no running worker.";
 const NOT_POSSIBLE: &str = "The workers cannot be reached because of an internal error; try again later.";
@@ -81,25 +90,30 @@ impl Order {
         if objective.is_empty() {
             return Err(NO_OBJECTIVE.into());
         }
-        let listed = |name: &str| args.get(name).and_then(Value::as_array).into_iter().flatten();
-        let context: Vec<&str> =
-            listed("context").filter_map(Value::as_str).filter(|text| !text.trim().is_empty()).collect();
+        let context = listed(args, "context", Value::as_str).ok_or(NO_TEXTS)?;
+        let context: Vec<&str> = context.into_iter().filter(|text| !text.trim().is_empty()).collect();
+        let seconds = args.get("timeout").map(|value| value.as_u64().and_then(|seconds| seconds.try_into().ok()));
         let flag = |name: &str| args.get(name).and_then(Value::as_bool).unwrap_or(false);
         Ok(Self {
             objective: objective.to_owned(),
             context: (!context.is_empty()).then(|| context.join("\n\n")),
             profile: args.get("profile").and_then(Value::as_str).unwrap_or(DEFAULT_PROFILE).to_owned(),
-            depends_on: listed("depends_on").filter_map(Value::as_i64).collect(),
+            depends_on: listed(args, "depends_on", Value::as_i64).ok_or(NO_NUMBERS)?,
             depends_on_previous: flag("depends_on_previous"),
             not_before: args
                 .get("not_before")
                 .and_then(Value::as_str)
                 .map(|text| moment(text, now, timezone))
                 .transpose()?,
-            seconds: args.get("timeout").and_then(Value::as_u64).and_then(|seconds| seconds.try_into().ok()),
+            seconds: seconds.map(|seconds| seconds.ok_or(NO_SECONDS)).transpose()?,
             run_if_failed: flag("run_if_failed"),
         })
     }
+}
+
+/// Nothing when one of the items is something else, so that none is lost.
+fn listed<'a, T>(args: &'a Map<String, Value>, name: &str, read: impl Fn(&'a Value) -> Option<T>) -> Option<Vec<T>> {
+    args.get(name).map_or(Some(Vec::new()), |list| list.as_array()?.iter().map(read).collect())
 }
 
 fn target(args: &Map<String, Value>) -> Option<Which> {
@@ -108,22 +122,50 @@ fn target(args: &Map<String, Value>) -> Option<Which> {
     if all { Some(Which::All) } else { reference(target).map(Which::One) }
 }
 
-/// Puts the configured profiles into the definition, with those of their tools that can be used at all.
-pub(super) fn name_profiles(defs: &mut [ToolDef], settings: &Settings) {
+/// Puts the configured profiles into the definition, with their tools, and gives the one for workers. Left out are the
+/// profiles that would leave a worker without any tool, and the whole tool if all of them would.
+pub(super) fn name_profiles(defs: &mut Vec<ToolDef>, settings: &Settings) -> Option<ToolDef> {
+    let at = defs.iter().position(|def| def.name == WORKER_DELEGATION)?;
     let usable: Vec<String> = defs.iter().map(|def| def.name.clone()).collect();
-    let Some(def) = defs.iter_mut().find(|def| def.name == WORKER_DELEGATION) else { return };
-    let profile = |name: &&str| {
-        let tools = settings.profile(name).map(|profile| profile.tools.as_slice()).unwrap_or_default();
-        let tools: Vec<&str> = tools.iter().filter(|tool| usable.contains(tool)).map(String::as_str).collect();
-        format!("{name}: {}", if tools.is_empty() { "none".into() } else { tools.join(", ") })
-    };
-    let names = settings.profile_names();
-    let tools: Vec<String> = names.iter().map(profile).collect();
-    def.parameters["properties"]["profile"] = json!({
+    // The workers that a worker starts cannot start any.
+    let of_second: Vec<String> = usable.iter().filter(|name| *name != WORKER_DELEGATION).cloned().collect();
+    let mut of_workers = defs[at].clone();
+    of_workers.parameters["properties"]["profile"] = profiles(settings, &of_second);
+    if of_workers.parameters["properties"]["profile"]["enum"].as_array().is_none_or(Vec::is_empty) {
+        defs.remove(at);
+        return None;
+    }
+    defs[at].parameters["properties"]["profile"] = profiles(settings, &usable);
+    Some(of_workers)
+}
+
+fn profiles(settings: &Settings, usable: &[String]) -> Value {
+    let (mut names, mut tools) = (Vec::new(), Vec::new());
+    for (name, profile) in &settings.profiles {
+        let of_profile: Vec<&str> =
+            profile.tools.iter().filter(|tool| usable.contains(tool)).map(String::as_str).collect();
+        if !of_profile.is_empty() {
+            names.push(name.as_str());
+            tools.push(format!("{name}: {}", of_profile.join(", ")));
+        }
+    }
+    let default =
+        if names.contains(&DEFAULT_PROFILE) { format!(" (default: {DEFAULT_PROFILE})") } else { String::new() };
+    json!({
         "type": "string",
         "enum": names,
-        "description": format!("Which tools the worker has (default: {DEFAULT_PROFILE}). {}.", tools.join("; ")),
-    });
+        "description": format!("Which tools the worker has{default}. {}.", tools.join("; ")),
+    })
+}
+
+/// The answer to a call that has made this, also when it is made again.
+pub(super) fn answer_for(made: Made) -> String {
+    match made {
+        Made::Worker(worker) => format!(
+            "Worker {worker} will run in the background. Its result comes by itself as a message; do not wait for it \
+             and do not guess it."
+        ),
+    }
 }
 
 /// Why a call did nothing.
@@ -165,13 +207,6 @@ impl Toolbox {
     }
 
     async fn delegate(&self, args: &Map<String, Value>, caller: Caller<'_>) -> Result<ToolOutput, Refusal> {
-        if caller.scope.hops >= MOST_HOPS {
-            return Err(TOO_MANY_HOPS.into());
-        }
-        // Before anything is checked, because a start time can have passed since the call was made first.
-        if let Some(worker) = self.store.spawned_by(caller.run, caller.message, caller.call).await? {
-            return Ok(started(worker));
-        }
         let now = OffsetDateTime::now_utc();
         let asked = Asked::read(args, now, &self.timezone)?;
         let (thread, asker) = match &caller.scope.worker {
@@ -196,6 +231,17 @@ impl Toolbox {
         thread: i64,
         known: &[Known],
     ) -> Result<ToolOutput, Refusal> {
+        if caller.scope.hops >= MOST_HOPS {
+            return Err(TOO_MANY_HOPS.into());
+        }
+        let offered = self.offered_profiles(caller.scope.depth);
+        if !offered.contains(&order.profile.as_str()) {
+            let (profile, offered) = (order.profile, offered.join(", "));
+            return Err(format!("A worker with the profile {profile} would have no tool; use one of {offered}.").into());
+        }
+        if self.store.open_worker_count(thread).await? >= MOST_OPEN {
+            return Err(TOO_MANY_OPEN.into());
+        }
         let mut needs = order.depends_on;
         if let Some(unknown) = needs.iter().find(|need| known.iter().all(|known| known.worker != **need)) {
             let names: Vec<String> = recent(known).iter().map(|known| known.worker.to_string()).collect();
@@ -205,19 +251,33 @@ impl Toolbox {
             );
         }
         if order.depends_on_previous {
+            if self.store.refused_spawn(caller.run, WORKER_DELEGATION, INTERRUPTED).await? {
+                return Err(REFUSED_BEFORE.into());
+            }
             let before = self.store.spawned_in(caller.run, caller.message).await?;
             if before.is_empty() {
                 return Err(NONE_BEFORE.into());
             }
             needs.extend(before);
         }
+        let without_result = |worker: &&Known| worker.status.has_ended() && worker.status != RunStatus::Done;
+        let failed = known.iter().filter(|worker| needs.contains(&worker.worker)).find(without_result);
+        if let Some(Known { worker, status, .. }) = failed.filter(|_| !order.run_if_failed) {
+            return Err(format!(
+                "Worker {worker} has ended without a result ({}); set run_if_failed to true to start this one anyway, \
+                 or leave {worker} out of depends_on.",
+                state(*status)
+            )
+            .into());
+        }
         let mut outside = caller.outside;
-        let mut context = order.context;
+        let mut context = order.context.map(|context| if outside { marked("context", &context) } else { context });
         if caller.scope.worker.is_none()
             && let Some(said) = self.store.last_said(thread, caller.run).await?
         {
             // With its own marks around what came from elsewhere.
-            let said_last = format!("The last message of the user, which this is for:\n{}", said.content);
+            let said_last =
+                format!("The last message of the user, for background; your objective is above:\n{}", said.content);
             context = Some(context.map_or(said_last.clone(), |context| format!("{context}\n\n{said_last}")));
             outside |= said.outside;
         }
@@ -233,11 +293,22 @@ impl Toolbox {
             outside,
         };
         let (Spawned::New(worker) | Spawned::Already(worker)) = self.store.spawn(worker).await?;
-        Ok(started(worker))
+        Ok(ToolOutput::done(answer_for(Made::Worker(worker))))
+    }
+
+    fn offered_profiles(&self, depth: u8) -> Vec<&str> {
+        let def = self.defs_at(depth).find(|def| def.name == WORKER_DELEGATION);
+        let names = def.and_then(|def| def.parameters["properties"]["profile"]["enum"].as_array());
+        names.into_iter().flatten().filter_map(Value::as_str).collect()
     }
 
     async fn cancel(&self, which: Which, thread: i64, known: &[Known]) -> Result<ToolOutput, Refusal> {
         let running: Vec<i64> = known.iter().filter(|w| !w.status.has_ended()).map(|w| w.worker).collect();
+        if let Which::One(worker) = which
+            && let Some(ended) = known.iter().find(|known| known.worker == worker && known.status.has_ended())
+        {
+            return Err(format!("Worker {worker} has already ended ({}).", state(ended.status)).into());
+        }
         let wanted: Vec<i64> = match which {
             Which::All => running.clone(),
             Which::One(worker) => running.iter().copied().filter(|running| *running == worker).collect(),
@@ -265,13 +336,6 @@ impl Toolbox {
     }
 }
 
-fn started(worker: i64) -> ToolOutput {
-    ToolOutput::done(format!(
-        "Worker {worker} will run in the background. Its result comes by itself as a message; do not wait for it and \
-         do not guess it."
-    ))
-}
-
 /// Those that have not ended and the last that have, in the order of their numbers.
 fn recent(known: &[Known]) -> Vec<&Known> {
     let mut ended: Vec<&Known> = known.iter().filter(|worker| worker.status.has_ended()).collect();
@@ -288,22 +352,30 @@ fn status(known: &[Known], now: OffsetDateTime) -> ToolOutput {
         return ToolOutput::done(NO_WORKERS);
     }
     let line = |worker: &&Known| {
-        let state = match worker.status {
-            RunStatus::Held => "not started yet",
-            RunStatus::Queued => "queued",
-            RunStatus::Running => "running",
-            RunStatus::Waiting => "waiting",
-            RunStatus::Done => "done",
-            RunStatus::Failed => "failed",
-            RunStatus::Cancelled => "cancelled",
-            RunStatus::Skipped => "skipped",
-        };
         let objective = without_marks(&one_line(&worker.objective));
-        format!("Worker {}, {state}, asked for {} ago: {objective}", worker.worker, age(now - worker.created_at))
+        format!(
+            "Worker {}, {}, asked for {} ago: {objective}",
+            worker.worker,
+            state(worker.status),
+            age(now - worker.created_at)
+        )
     };
     let lines: Vec<String> = recent.iter().map(line).collect();
     // An objective may have been written with outside content in view.
     ToolOutput { text: lines.join("\n"), ok: true, outside: recent.iter().any(|worker| worker.outside) }
+}
+
+fn state(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Held => "not started yet",
+        RunStatus::Queued => "queued",
+        RunStatus::Running => "running",
+        RunStatus::Waiting => "waiting",
+        RunStatus::Done => "done",
+        RunStatus::Failed => "failed",
+        RunStatus::Cancelled => "cancelled",
+        RunStatus::Skipped => "skipped",
+    }
 }
 
 fn age(time: Duration) -> String {

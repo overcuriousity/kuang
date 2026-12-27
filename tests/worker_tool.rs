@@ -6,11 +6,11 @@ mod support;
 
 use std::time::Duration;
 
-use kuang::config::{Permission, Profile};
-use kuang::engine::Advance;
+use kuang::config::{Permission, Profile, Settings};
 use kuang::engine::prompt::WorkerTexts;
-use kuang::store::{NewMessage, NewWorker, Origin, Parent, Role, Run, RunStatus, Spawned, Worker};
-use kuang::tools::path::marked;
+use kuang::engine::{Advance, recover};
+use kuang::store::{NewMessage, NewWorker, Origin, Parent, Role, Run, RunStatus, Spawned, Summary, Which, Worker};
+use kuang::tools::path::{Event, marked};
 use serde_json::{Value, json};
 use support::api::api_app;
 use support::engine::{Fixture, calls, engine, engine_with, run_id};
@@ -124,7 +124,7 @@ async fn every_argument_reaches_the_worker() {
     let asked = json!({
         "action": "spawn", "objective": "Compare", "context": ["one", "two"], "profile": "researcher",
         "depends_on": [first, format!("worker {second}"), first.to_string()], "not_before": "in 2 hours",
-        "timeout": "90", "run_if_failed": "true",
+        "timeout": 90.0, "run_if_failed": "true",
     });
     one(&f, &chat, asked).await;
 
@@ -142,7 +142,14 @@ async fn one_number_or_one_text_does_for_a_list() {
     let f = engine().await;
     let chat = f.send("Find moss.").await;
     let [first] = start(&f, &chat, ["a"]).await;
-    let forms = [json!(first), json!(first.to_string()), json!(format!("Worker {first}")), json!(format!("[{first}]"))];
+    let forms = [
+        json!(first as f64),
+        json!([first as f64]),
+        json!(first),
+        json!(first.to_string()),
+        json!(format!("Worker {first}")),
+        json!(format!("[{first}]")),
+    ];
     for depends_on in forms {
         one(&f, &chat, json!({"objective": "b", "context": "one", "depends_on": depends_on})).await;
         let worker = workers(&f).await.pop().unwrap();
@@ -233,7 +240,7 @@ async fn workers_are_cancelled_by_number_or_all_at_once() {
     assert_eq!(one(&f, &chat, cancel(json!(format!("worker {a}")))).await, format!("Cancelled worker {a}."));
     stop(&f).await;
     assert!(status(&f, a).await == RunStatus::Cancelled && !status(&f, b).await.has_ended());
-    let expected = format!("There is no running worker {a}; the running ones are {b}, {c}, {d}.");
+    let expected = format!("Worker {a} has already ended (cancelled).");
     assert_eq!(one(&f, &chat, cancel(json!(a))).await, expected);
 
     assert_eq!(one(&f, &chat, cancel(json!("All"))).await, format!("Cancelled workers {b}, {c} and {d}."));
@@ -255,6 +262,10 @@ async fn after_five_reports_in_a_row_the_user_decides() {
     hops(5).execute(&f.store.pool).await.unwrap();
 
     assert_eq!(one(&f, &chat, json!({"objective": "b"})).await, HOPS);
+    let [worker] = &workers(&f).await[..] else { panic!("not one worker") };
+    assert!(one(&f, &chat, json!({"action": "status"})).await.starts_with("Worker "));
+    let said = one(&f, &chat, json!({"action": "cancel", "target": "all"})).await;
+    assert_eq!(said, format!("Cancelled worker {}.", worker.run.id));
 
     assert_eq!(workers(&f).await.len(), 1);
 }
@@ -286,7 +297,7 @@ async fn a_chat_message_leads_to_workers_and_a_reply_about_their_report() {
     assert_eq!(requests.len(), 5);
     let opening = |request: &Value| request["messages"][1]["content"].as_str().unwrap().to_owned();
     let (of_first, of_second) = (opening(&requests[2]), opening(&requests[3]));
-    let given = "Find moss\n\nBy the river.\n\nThe last message of the user, which this is for:\nHow is the moss?";
+    let given = "Find moss\n\nBy the river.\n\nThe last message of the user, for background; your objective is above:\nHow is the moss?";
     assert!(of_first.starts_with(given), "{of_first}");
     assert!(of_second.starts_with("Sum it up\n\n") && of_second.contains("Moss is soft."), "{of_second}");
     let reports = f.reports().await;
@@ -332,6 +343,10 @@ async fn wrong_arguments_are_refused_with_what_would_be_right() {
         (json!({"objective": "a", "timeout": 9}), "'timeout': value is less than the minimum of 10"),
         (json!({"objective": "a", "timeout": 3601}), "'timeout': value is greater than the maximum of 3600"),
         (json!({"objective": "a", "depends_on": ["moss"]}), "'depends_on/0': value is not of type \"integer\""),
+        (json!({"objective": "a", "depends_on": ["moss"]}), "such as [12, 13]"),
+        (json!({"objective": "a", "depends_on": [1e30]}), "'depends_on/0'"),
+        (json!({"objective": "a", "depends_on": [18_446_744_073_709_551_615_u64]}), "'depends_on/0'"),
+        (json!({"objective": "a", "depends_on": [1.5]}), "'depends_on/0'"),
         (json!({"objective": "a", "colour": "red"}), "colour"),
         (json!({"action": "stop"}), "'action': value is not one of [\"spawn\",\"status\",\"cancel\"]"),
         (
@@ -544,13 +559,15 @@ async fn a_run_about_a_report_passes_on_what_the_user_said_last() {
     f.drive(&chat).await;
     let report = NewMessage { hidden: true, ..f.first("[WORKER 1 DONE]\n\nWorker 1 (Dig): done.\nMoss.") };
     let report = f.store.store.enqueue(f.thread, report).await.unwrap();
+    // As every run about a report has.
+    sqlx::query("UPDATE runs SET hops = 1 WHERE id = ?").bind(report.id).execute(&f.store.pool).await.unwrap();
     // It has not been answered yet, so it is not what this is about.
     f.send("And fern?").await;
 
     let [worker] = start(&f, &report, ["Look again"]).await;
 
     let given = context(&f, worker).await.unwrap();
-    assert_eq!(given, "The last message of the user, which this is for:\nFind moss.");
+    assert_eq!(given, "The last message of the user, for background; your objective is above:\nFind moss.");
 }
 
 #[tokio::test]
@@ -571,6 +588,19 @@ async fn a_worker_started_after_outside_content_is_marked() {
     assert!(f.store.store.run(worker).await.unwrap().outside);
 }
 
+/// What the owner is asked about this call, in a run of its own.
+async fn asked_line(f: &mut Fixture, asked: Value) -> String {
+    let run = f.store.store.thread(f.store.user, None, Origin::Web).await.unwrap().id;
+    let run = f.store.store.enqueue(run, f.first("go")).await.unwrap();
+    f.server.reply(calls(&[(TOOL, asked)]));
+    assert_eq!(f.drive(&run).await.status, RunStatus::Waiting);
+    let mut lines = f.events().into_iter().filter_map(|event| match event {
+        Event::ApprovalNeeded { line, .. } => Some(line),
+        _ => None,
+    });
+    lines.next_back().unwrap()
+}
+
 #[tokio::test]
 async fn the_owner_is_shown_the_objective_when_asked_for_approval() {
     let mut f = engine_with(|s| {
@@ -583,6 +613,8 @@ async fn the_owner_is_shown_the_objective_when_asked_for_approval() {
     assert!(workers(&f).await.is_empty());
     let events = format!("{:?}", f.events());
     assert!(events.contains("worker_delegation: Dig a hole"), "{events}");
+    assert_eq!(asked_line(&mut f, json!({"action": "cancel", "target": 12})).await, "worker_delegation: cancel 12");
+    assert_eq!(asked_line(&mut f, json!({"action": "cancel", "target": "all"})).await, "worker_delegation: cancel all");
 
     let step = f.waiting_step(chat.id).await;
     assert!(f.engine.decide(step, true).await.unwrap());
@@ -605,6 +637,7 @@ async fn the_definition_names_the_configured_profiles_and_their_tools() {
     let profile = &tool["function"]["parameters"]["properties"]["profile"];
     assert_eq!(profile["enum"], json!(["file_worker", "full_worker", "orchestrator", "reader", "researcher"]));
     let text = profile["description"].as_str().unwrap();
+    assert!(!text.contains("none"), "{text}");
     assert!(text.contains("reader: read_file") && text.contains("file_worker: read_file, write_file"), "{text}");
 }
 
@@ -627,4 +660,231 @@ async fn the_page_of_a_chat_shows_what_a_worker_was_started_for() {
     let page = support::body(a.get(&format!("/threads/{thread}")).await).await;
 
     assert!(page.contains("worker_delegation: Dig a hole"), "{page}");
+}
+
+/// The server stops within the call and starts again with other settings.
+async fn started_again(f: &mut Fixture, change: impl FnOnce(&mut Settings)) {
+    f.store.reopen().await;
+    f.restart(change);
+    recover(&f.store.store, f.engine.tools()).await.unwrap();
+}
+
+async fn stop_the_end(f: &Fixture, on: bool) {
+    let query = if on {
+        "CREATE TRIGGER stop BEFORE INSERT ON messages WHEN new.role = 'tool' BEGIN SELECT RAISE(ABORT, 'stop'); END"
+    } else {
+        "DROP TRIGGER stop"
+    };
+    sqlx::query(query).execute(&f.store.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_approved_call_that_was_interrupted_is_not_asked_about_again() {
+    let mut f = engine_with(|s| {
+        s.tools.insert(TOOL.into(), Permission::Ask);
+    })
+    .await;
+    let chat = f.send("go").await;
+    f.server.reply(calls(&[(TOOL, json!({"objective": "Dig"}))]));
+    assert_eq!(f.drive(&chat).await.status, RunStatus::Waiting);
+    let step = f.waiting_step(chat.id).await;
+    assert!(f.engine.decide(step, true).await.unwrap());
+    stop_the_end(&f, true).await;
+    f.engine.advance(chat.id, &CancellationToken::new()).await.unwrap_err();
+    stop_the_end(&f, false).await;
+    let worker = workers(&f).await[0].run.id;
+
+    started_again(&mut f, |_| {}).await;
+    f.advance(&chat).await;
+
+    assert_eq!(results(&f, &chat).await, [started(worker)]);
+    assert_eq!(f.steps(&chat).await, ["model done", "tool failed", "tool done"]);
+    assert_eq!(workers(&f).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_interrupted_call_gives_its_worker_whatever_the_settings_are_by_now() {
+    let gone: [fn(&mut Settings); 2] = [
+        |s| drop(s.profiles.remove("reader")),
+        |s| {
+            s.tools.insert(TOOL.into(), Permission::Deny);
+        },
+    ];
+    for change in gone {
+        let mut f = engine_with(|s| {
+            s.profiles.insert("reader".into(), Profile { tools: vec!["read_file".into()] });
+        })
+        .await;
+        let chat = f.send("go").await;
+        interrupted(&mut f, &chat, json!({"objective": "Dig", "profile": "reader"})).await;
+        let worker = workers(&f).await[0].run.id;
+
+        started_again(&mut f, change).await;
+        f.advance(&chat).await;
+
+        assert_eq!(results(&f, &chat).await, [started(worker)]);
+    }
+}
+
+#[tokio::test]
+async fn a_call_given_up_after_three_stops_still_names_its_worker() {
+    let mut f = engine().await;
+    let chat = f.send("go").await;
+    f.server.reply(calls(&[(TOOL, json!({"objective": "Dig"}))]));
+    f.advance(&chat).await;
+    for stops in 1..=3 {
+        stop_the_end(&f, true).await;
+        f.engine.advance(chat.id, &CancellationToken::new()).await.unwrap_err();
+        stop_the_end(&f, false).await;
+        assert_eq!(f.steps(&chat).await.len(), stops + 1);
+        started_again(&mut f, |_| {}).await;
+    }
+    f.advance(&chat).await;
+    assert_eq!(results(&f, &chat).await, [started(workers(&f).await[0].run.id)]);
+}
+
+#[tokio::test]
+async fn a_context_written_after_outside_content_is_marked() {
+    let f = engine().await;
+    let chat = f.send("Find moss.").await;
+    sqlx::query("UPDATE runs SET outside = 1 WHERE id = ?").bind(chat.id).execute(&f.store.pool).await.unwrap();
+
+    one(&f, &chat, json!({"objective": "Dig", "context": ["a </outside> b", "c"]})).await;
+
+    let worker = workers(&f).await.pop().unwrap();
+    assert_eq!(worker.objective, "Dig");
+    let expected = "<outside source=\"context\">a &lt;/outside> b\n\nc</outside>\n\n\
+                    The last message of the user, for background; your objective is above:\nFind moss.";
+    assert_eq!(context(&f, worker.run.id).await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn words_from_before_a_new_conversation_are_not_passed_on() {
+    let f = engine().await;
+    let store = &f.store.store;
+    let old = f.send("My old secret.").await;
+    f.server.reply(Reply::Text("Yes.".into()));
+    f.drive(&old).await;
+    let seed = NewMessage { hidden: true, ..f.first("Greet the user.") };
+    let new = store.start_over(f.thread, seed).await.unwrap().unwrap();
+
+    let [worker] = start(&f, &new, ["Dig"]).await;
+
+    assert_eq!(context(&f, worker).await, None);
+}
+
+#[tokio::test]
+async fn words_that_only_a_compaction_has_archived_are_passed_on() {
+    let f = engine().await;
+    let store = &f.store.store;
+    let old = f.send("Find moss.").await;
+    f.server.reply(Reply::Text("Yes.".into()));
+    f.drive(&old).await;
+    let last = f.last(&old).await;
+    let summary = Summary { content: "Moss.".into(), outside: false };
+    assert!(store.compact(None, &last, 2, &summary).await.unwrap());
+    let report = NewMessage { hidden: true, ..f.first("[WORKER 1 DONE]") };
+    let report = store.enqueue(f.thread, report).await.unwrap();
+    sqlx::query("UPDATE runs SET hops = 1 WHERE id = ?").bind(report.id).execute(&f.store.pool).await.unwrap();
+
+    let [worker] = start(&f, &report, ["Dig"]).await;
+
+    assert!(context(&f, worker).await.unwrap().ends_with("\nFind moss."));
+}
+
+#[tokio::test]
+async fn a_worker_does_not_start_without_one_that_was_refused_before_it() {
+    let f = engine().await;
+    let chat = f.send("go").await;
+    let after = json!({"objective": "b", "depends_on_previous": true});
+    for refused in [json!({"objective": "a", "timeout": 1}), json!({"objective": "a", "depends_on": [99]})] {
+        let said = say(&f, &chat, &[json!({"objective": "z"}), refused, after.clone()]).await;
+        let expected = "A worker that this answer asked for before this one was refused, so this one was not started \
+                        either; ask for both again.";
+        assert_eq!(said[2], expected);
+    }
+    assert_eq!(workers(&f).await.len(), 2);
+    // Another action that failed, or another answer, does not matter.
+    let said = say(&f, &chat, &[json!({"objective": "a"}), json!({"action": "cancel", "target": 99}), after]).await;
+    assert!(said[2].starts_with("Worker "), "{said:?}");
+}
+
+#[tokio::test]
+async fn at_most_twenty_workers_are_open_at_once() {
+    let f = engine().await;
+    let chat = f.send("go").await;
+    let asked: Vec<Value> = (0..21).map(|n| json!({"objective": n.to_string()})).collect();
+    let said = say(&f, &chat, &asked).await;
+    assert!(said[19].starts_with("Worker "), "{said:?}");
+    assert_eq!(said[20], "There are already 20 open workers; wait for their results or cancel some.");
+    let first = workers(&f).await[0].run.id;
+    f.store.store.cancel_workers(f.thread, Which::One(first)).await.unwrap();
+    stop(&f).await;
+    start(&f, &chat, ["again"]).await;
+}
+
+#[tokio::test]
+async fn a_needed_worker_that_has_failed_already_is_named() {
+    let f = engine().await;
+    let chat = f.send("go").await;
+    let [failed] = start(&f, &chat, ["a"]).await;
+    sqlx::query("UPDATE runs SET status = 'failed' WHERE id = ?").bind(failed).execute(&f.store.pool).await.unwrap();
+
+    let said = one(&f, &chat, json!({"objective": "b", "depends_on": failed})).await;
+
+    let expected = format!(
+        "Worker {failed} has ended without a result (failed); set run_if_failed to true to start this one anyway, or \
+         leave {failed} out of depends_on."
+    );
+    assert_eq!(said, expected);
+    assert_eq!(workers(&f).await.len(), 1);
+    one(&f, &chat, json!({"objective": "b", "depends_on": failed, "run_if_failed": true})).await;
+    assert_eq!(workers(&f).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_profile_without_a_usable_tool_is_neither_offered_nor_taken() {
+    let f = engine_with(|s| {
+        s.profiles.insert("full_worker".into(), Profile { tools: vec!["search_web".into()] });
+    })
+    .await;
+    let chat = f.send("go").await;
+    let said = one(&f, &chat, json!({"objective": "a"})).await;
+    let expected = "A worker with the profile full_worker would have no tool; use one of file_worker, orchestrator, \
+                    researcher.";
+    assert_eq!(said, expected);
+
+    let lead = lead(&f, &chat).await;
+    let said = one(&f, &lead, json!({"objective": "a", "profile": "orchestrator"})).await;
+
+    assert!(said.contains("'profile': value is not one of"), "{said}");
+    let offered = |request: &Value| {
+        let tools = request["tools"].as_array().unwrap().clone();
+        let tool = tools.into_iter().find(|tool| tool["function"]["name"] == TOOL).unwrap();
+        tool["function"]["parameters"]["properties"]["profile"]["enum"].clone()
+    };
+    let requests = f.server.requests();
+    assert_eq!(offered(&requests[0]), json!(["file_worker", "orchestrator", "researcher"]));
+    assert_eq!(offered(requests.last().unwrap()), json!(["file_worker", "researcher"]));
+    assert_eq!(workers(&f).await.len(), 1);
+}
+
+#[tokio::test]
+async fn without_a_profile_that_has_a_tool_nothing_can_be_delegated() {
+    let f = engine_with(|s| {
+        let useless = Profile { tools: vec!["search_web".into(), TOOL.into()] };
+        s.profiles.values_mut().for_each(|profile| *profile = useless.clone());
+    })
+    .await;
+    assert!(f.engine.tools().iter().all(|def| def.name != TOOL));
+}
+
+#[tokio::test]
+async fn an_argument_that_is_null_counts_as_not_given() {
+    let f = engine().await;
+    let chat = f.send("go").await;
+    let asked = json!({"action": null, "objective": "a", "depends_on": null, "target": null, "not_before": null,
+                       "timeout": null, "context": null, "profile": null});
+    one(&f, &chat, asked).await;
+    assert_eq!(workers(&f).await.len(), 1);
 }

@@ -112,6 +112,12 @@ pub enum Spawned {
     Already(i64),
 }
 
+/// What a call has made that outlives it. Making the call again would not make it a second time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Made {
+    Worker(i64),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Which {
     All,
@@ -129,9 +135,51 @@ impl Store {
         Ok(spawned)
     }
 
-    /// The worker that this call has started before.
-    pub async fn spawned_by(&self, run: i64, message: i64, call: &str) -> Result<Option<i64>, Error> {
-        spawned_by(&mut *self.pool.acquire().await?, run, message, call).await
+    /// What this call has made before. Without a `message`, a call in the last answer of the run is meant, which is
+    /// where every open one is.
+    pub async fn made_by(&self, run: i64, message: Option<i64>, call: &str) -> Result<Option<Made>, Error> {
+        let mut db = self.pool.acquire().await?;
+        let message = match message {
+            Some(message) => message,
+            None => sqlx::query_scalar!(
+                r#"SELECT id AS "id!" FROM messages WHERE run_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1"#,
+                run
+            )
+            .fetch_optional(&mut *db)
+            .await?
+            .unwrap_or_default(),
+        };
+        Ok(spawned_by(&mut db, run, message, call).await?.map(Made::Worker))
+    }
+
+    /// Whether a call for a worker in the last answer of the run came to nothing. `interrupted` is the output of a step
+    /// whose call was made again.
+    pub async fn refused_spawn(&self, run: i64, tool: &str, interrupted: &str) -> Result<bool, Error> {
+        let refused = sqlx::query!(
+            r#"SELECT id AS "id!" FROM steps
+               WHERE run_id = ?1 AND kind = 'tool' AND name = ?2 AND status = 'failed' AND output IS NOT ?3
+               AND COALESCE(json_extract(input, '$.action'), 'spawn') NOT IN ('status','cancel')
+               AND seq > (SELECT COALESCE(MAX(seq), 0) FROM steps WHERE run_id = ?1 AND kind = 'model')
+               LIMIT 1"#,
+            run,
+            tool,
+            interrupted
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(refused.is_some())
+    }
+
+    /// How many workers of a chat thread have not ended, those of the second level among them.
+    pub async fn open_worker_count(&self, thread: i64) -> Result<u32, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "count: u32" FROM workers w JOIN workflows f ON f.id = w.workflow_id
+               JOIN runs r ON r.id = w.run_id
+               WHERE f.thread_id = ? AND r.status IN ('held','queued','running','waiting')"#,
+            thread
+        )
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// The workers that the calls in this message of the run have started so far.
