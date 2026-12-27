@@ -23,7 +23,7 @@ async fn a_token_can_send_a_message_and_follow_the_reply() {
         assert_eq!(data["type"], **name);
         assert_eq!((data["thread"].as_i64(), data["run"].as_i64()), (Some(thread), Some(run)));
     }
-    assert_eq!(events[0].0, "started");
+    assert_eq!((events[0].0.as_str(), events[1].0.as_str()), ("queued", "started"));
     let deltas: String = events.iter().filter_map(|(_, data)| data["text"].as_str()).collect();
     assert_eq!(deltas, "Two things are due.");
     let reply = &events.iter().find(|(name, _)| name == "reply").unwrap().1;

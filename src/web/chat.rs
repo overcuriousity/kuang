@@ -1,6 +1,6 @@
 //! The page of a thread and the ways to change one.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use askama::Template;
@@ -22,6 +22,9 @@ use crate::error::Error;
 use crate::service::Sent;
 use crate::state::AppState;
 use crate::store::{Origin, Thread};
+
+/// What the model has written so far of answers that are not saved yet, by run.
+pub(super) type Drafts = HashMap<i64, String>;
 
 /// How many of the last messages are known again when they come a second time.
 const SENT_KEYS: usize = 1000;
@@ -120,7 +123,7 @@ async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: O
     let trail = [(format!("/threads/{id}"), thread.name.clone())];
     let title = thread.name.clone();
     // The stream brings the draft. Without JavaScript nothing would put the answer in its place.
-    let turns = turns(st, user, id, before, "").await?;
+    let turns = turns(st, user, id, before, &HashMap::new()).await?;
     let body = Html::render(&Chat {
         threads: st.service.threads(user).await?,
         turns,
@@ -143,15 +146,15 @@ async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: O
 }
 
 /// The whole body of the thread, as the stream sends it after every connect.
-pub(super) async fn everything(st: &AppState, user: &User, thread: i64, draft: &str) -> Result<Html, Error> {
+pub(super) async fn everything(st: &AppState, user: &User, thread: i64, drafts: &Drafts) -> Result<Html, Error> {
     Ok(Html::join([
-        turns(st, user, thread, None, draft).await?,
+        turns(st, user, thread, None, drafts).await?,
         stop(st, user, thread).await?,
         context(st, user, thread).await?,
     ]))
 }
 
-async fn turns(st: &AppState, user: &User, thread: i64, before: Option<i64>, draft: &str) -> Result<Html, Error> {
+async fn turns(st: &AppState, user: &User, thread: i64, before: Option<i64>, drafts: &Drafts) -> Result<Html, Error> {
     let (turns, earlier) = st.service.turns(user, thread, before.unwrap_or(i64::MAX)).await?;
     let owner = st.service.is_owner(user);
     let mut html = String::from("<div class=\"kg-turns\" id=\"kg-turns\">\n");
@@ -160,7 +163,7 @@ async fn turns(st: &AppState, user: &User, thread: i64, before: Option<i64>, dra
         html.push_str(&link);
     }
     for one in &turns {
-        html.push_str(turn(one, owner, draft).as_str());
+        html.push_str(turn(one, owner, drafts.get(&one.run.id).map_or("", String::as_str)).as_str());
     }
     html.push_str("</div>\n");
     Ok(Html::raw(html))
@@ -228,7 +231,8 @@ async fn send(
     match st.service.send(user, id, &text, None).await {
         Ok(Sent::Run(run)) if hx => {
             let turn = turn(&st.service.turn(user, run).await?, st.service.is_owner(user), "");
-            Ok(Html::join([turn, stop(&st, user, id).await?, key()]).into_response())
+            // Without the Stop button: this may arrive after the run has ended, and the stream brings the button.
+            Ok(Html::join([turn, key()]).into_response())
         }
         Ok(Sent::Run(run)) => Ok(Redirect::to(&format!("/threads/{id}#run-{run}")).into_response()),
         Ok(Sent::Reply(reply)) if hx => Ok(Html::join([note(&reply), key()]).into_response()),

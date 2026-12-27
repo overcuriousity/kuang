@@ -1,5 +1,6 @@
 //! What every interface calls. It checks who may do what.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -154,8 +155,13 @@ impl Service {
         Ok(self.parts.store.next_run(thread).await?.map(|run| run.id))
     }
 
-    /// As [`Service::events`], with the text that the model has written so far of an answer that is not saved yet.
-    pub async fn follow(&self, user: &User, thread: i64) -> Result<(broadcast::Receiver<Envelope>, String), Error> {
+    /// As [`Service::events`], with the text that the model has written so far of answers that are not saved yet,
+    /// by run.
+    pub async fn follow(
+        &self,
+        user: &User,
+        thread: i64,
+    ) -> Result<(broadcast::Receiver<Envelope>, HashMap<i64, String>), Error> {
         self.parts.store.owned_thread(user.id, thread).await?;
         Ok(self.parts.engine.follow(thread))
     }
@@ -218,6 +224,7 @@ impl Service {
         let (parts, first) = (parts.clone(), message(content, false, attachment.is_some()));
         to_the_end(async move {
             let run = parts.store.enqueue(thread, first).await?;
+            parts.engine.send_queued(&run);
             parts.runner.wake(thread);
             Ok(Sent::Run(run.id))
         })
@@ -338,6 +345,7 @@ impl Service {
         let Some(run) = parts.store.start_over(thread, seed).await? else {
             return Err(OcError::Conflict("Another message came in just now; send /new again.".into()).into());
         };
+        parts.engine.send_queued(&run);
         parts.runner.wake(thread);
         Ok(Sent::Run(run.id))
     }

@@ -20,7 +20,7 @@
     {{ part }}
     {%- endfor %}
     {%- if let Some(text) = draft %}
-    <p class="oc-prose kg-text kg-draft" id="kg-draft">{{ text }}</p>
+    <p class="oc-prose kg-text kg-draft" id="kg-draft-{{ id }}">{{ text }}</p>
     {%- endif %}
     {%- if let Some(text) = waiting %}
     <p class="oc-muted kg-waiting">{{ text }}</p>

@@ -19,7 +19,7 @@ use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::Ctx;
-use super::chat::{context, everything, stop};
+use super::chat::{Drafts, context, everything, stop};
 use super::turn::turn;
 use crate::error::Error;
 use crate::state::AppState;
@@ -34,14 +34,14 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// The events are `thread`, the whole body, first and whenever some were lost; `turn`, one run as it is now; `delta`,
-/// more text of the draft; and `say`, for screen readers. All but the last are HTML.
+/// the number of a run and more text of its draft; and `say`, for screen readers. All but the last are HTML.
 async fn live(State(st): State<AppState>, ctx: Ctx, Path(id): Path<i64>, parts: Parts) -> Result<Response, OcError> {
-    let (events, draft) = st.service.follow(&ctx.user, id).await?;
+    let (events, drafts) = st.service.follow(&ctx.user, id).await?;
     let Some(place) = st.streams.claim(ctx.user.id) else {
         let retry = [(header::RETRY_AFTER, streams::RETRY_AFTER)];
         return Ok((StatusCode::TOO_MANY_REQUESTS, retry, streams::refusal()).into_response());
     };
-    let live = Live { st: st.clone(), user: ctx.user, thread: id, events, draft, begun: false };
+    let live = Live { st: st.clone(), user: ctx.user, thread: id, events, drafts, begun: false };
     let pieces = stream::unfold(live, |mut live| async {
         match live.next().await {
             Ok(pieces) => pieces.map(|pieces| (stream::iter(pieces.into_iter().map(Ok::<_, Infallible>)), live)),
@@ -63,8 +63,8 @@ struct Live {
     user: User,
     thread: i64,
     events: Receiver<Envelope>,
-    /// What the page has of the answer that is being written.
-    draft: String,
+    /// What the page has of the answers that are being written.
+    drafts: Drafts,
     begun: bool,
 }
 
@@ -79,7 +79,7 @@ impl Live {
                 Ok(envelope) if envelope.thread == self.thread => return self.pieces(envelope).await.map(Some),
                 Ok(_) => {}
                 Err(RecvError::Lagged(_)) => {
-                    (self.events, self.draft) = self.st.service.follow(&self.user, self.thread).await?;
+                    (self.events, self.drafts) = self.st.service.follow(&self.user, self.thread).await?;
                     return Ok(Some(vec![self.everything().await?]));
                 }
                 Err(RecvError::Closed) => return Ok(None),
@@ -88,33 +88,34 @@ impl Live {
     }
 
     async fn everything(&self) -> Result<Piece, Error> {
-        Ok(piece("thread", &everything(&self.st, &self.user, self.thread, &self.draft).await?))
+        Ok(piece("thread", &everything(&self.st, &self.user, self.thread, &self.drafts).await?))
     }
 
     async fn pieces(&mut self, Envelope { run, event, .. }: Envelope) -> Result<Vec<Piece>, Error> {
         let ended = matches!(event, Event::Ended { .. });
         let said = match event {
             Event::Delta(text) => {
-                self.draft.push_str(&text);
-                return Ok(vec![Piece::default().event("delta").data(encode_text(&text))]);
+                self.drafts.entry(run).or_default().push_str(&text);
+                return Ok(vec![Piece::default().event("delta").data(format!("{run} {}", encode_text(&text)))]);
             }
             Event::DraftDropped => {
-                self.draft.clear();
+                self.drafts.remove(&run);
                 None
             }
             Event::Reply { markdown, .. } => {
-                self.draft.clear();
+                self.drafts.remove(&run);
                 Some(format!("Kuang: {markdown}"))
             }
             Event::Ended { status, error } => {
-                self.draft.clear();
+                self.drafts.remove(&run);
                 error.or_else(|| (status == RunStatus::Cancelled).then(|| "The answer was stopped.".into()))
             }
             Event::ApprovalNeeded { line, .. } => Some(format!("Kuang asks for approval. {line}")),
-            Event::Started | Event::ToolStarted { .. } | Event::ToolEnded { .. } => None,
+            Event::Queued | Event::Started | Event::ToolStarted { .. } | Event::ToolEnded { .. } => None,
         };
         let (st, user) = (&self.st, &self.user);
-        let changed = turn(&st.service.turn(user, run).await?, st.service.is_owner(user), &self.draft);
+        let draft = self.drafts.get(&run).map_or("", String::as_str);
+        let changed = turn(&st.service.turn(user, run).await?, st.service.is_owner(user), draft);
         let mut html = vec![changed, stop(st, user, self.thread).await?];
         if ended {
             html.push(context(st, user, self.thread).await?);

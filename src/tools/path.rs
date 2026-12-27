@@ -37,6 +37,7 @@ pub enum Outcome {
 
 #[derive(Debug, Clone)]
 pub enum Event {
+    Queued,
     Started,
     Delta(String),
     DraftDropped,

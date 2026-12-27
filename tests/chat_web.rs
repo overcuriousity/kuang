@@ -100,6 +100,12 @@ async fn until_shown(stream: &mut Stream, wanted: &str) -> Vec<(String, String)>
     pieces
 }
 
+/// The text that these pieces add to the draft of the run.
+fn written(pieces: &[(String, String)], run: i64) -> String {
+    let deltas = pieces.iter().filter(|(name, _)| name == "delta");
+    deltas.map(|(_, data)| data.strip_prefix(&format!("{run} ")).unwrap_or_else(|| panic!("{data}"))).collect()
+}
+
 /// The step that waits in this piece of the page.
 fn waiting(html: &str) -> i64 {
     between(html, "id=\"allow-", "\"").parse().unwrap()
@@ -116,7 +122,8 @@ async fn a_sent_message_appears_and_its_reply_streams() {
     let run = run_in(&sent);
 
     let pieces = until_shown(&mut stream, "<strong>things</strong>").await;
-    let draft: String = pieces.iter().filter(|(name, _)| name == "delta").map(|(_, text)| text.as_str()).collect();
+    assert!(!sent.contains("kg-stop"), "{sent}");
+    let draft = written(&pieces, run);
     assert_eq!(draft, "Two **things** are &lt;due&gt;.");
     let (name, turn) = pieces.last().unwrap();
     assert_eq!(name, "turn");
@@ -143,7 +150,7 @@ async fn a_reload_after_a_lost_connection_shows_the_reply_once() {
     let mut again = Stream::read(a.get(&format!("/threads/{thread}/live")).await);
     let (name, whole) = again.next().await.unwrap();
     assert_eq!(name, "thread");
-    assert!(whole.contains("id=\"kg-draft\">ok</p>"), "{whole}");
+    assert!(whole.contains(&format!("id=\"kg-draft-{run}\">ok</p>")), "{whole}");
     assert_eq!(whole.matches("id=\"message-").count(), 1);
     let (_, turn) = until_shown(&mut again, "<p>ok</p>").await.pop().unwrap();
     assert!(!turn.contains("kg-draft"));
@@ -186,6 +193,37 @@ async fn a_page_that_falls_behind_gets_the_whole_thread_again() {
 }
 
 #[tokio::test]
+async fn a_message_sent_elsewhere_is_shown_before_its_run_starts() {
+    let (a, server, thread) = chat().await;
+    server.reply(Reply::Hold(Duration::from_secs(20)));
+    let first = run_in(&send(&a, thread, "one").await);
+    until(|| !server.requests().is_empty()).await;
+    let mut stream = live(&a, thread).await;
+
+    let second = run_in(&send(&a, thread, "two").await);
+
+    let (name, turn) = until_shown(&mut stream, "two</p>").await.pop().unwrap();
+    assert_eq!((name.as_str(), run_in(&turn)), ("turn", second));
+    assert!(turn.contains("Waiting to start") && turn.contains(&format!("/runs/{first}/cancel")), "{turn}");
+}
+
+#[tokio::test]
+async fn a_draft_outlives_the_end_of_another_run() {
+    let (a, server, thread) = chat().await;
+    let mut stream = live(&a, thread).await;
+    server.reply(Reply::Stall(Duration::from_secs(5)));
+    let first = run_in(&send(&a, thread, "one").await);
+    until_shown(&mut stream, "ok").await;
+    let second = run_in(&send(&a, thread, "two").await);
+
+    a.post(&format!("/runs/{second}/cancel"), "").await;
+
+    until_shown(&mut stream, "You stopped this answer.").await;
+    let whole = Stream::read(a.get(&format!("/threads/{thread}/live")).await).next().await.unwrap().1;
+    assert!(whole.contains(&format!("id=\"kg-draft-{first}\">ok</p>")), "{whole}");
+}
+
+#[tokio::test]
 async fn a_draft_is_dropped_when_the_backend_changes() {
     let (a, server, thread) = chat_with(|s| {
         let second = kuang::config::BackendConfig { name: "second".into(), ..s.backends[0].clone() };
@@ -196,16 +234,15 @@ async fn a_draft_is_dropped_when_the_backend_changes() {
     let mut stream = live(&a, thread).await;
     server.reply(Reply::Cut(700));
     server.reply(Reply::Text("From the second one.".into()));
-    send(&a, thread, "hello").await;
+    let run = run_in(&send(&a, thread, "hello").await);
 
     let pieces = until_shown(&mut stream, "<p>From the second one.</p>").await;
 
     let first = pieces.iter().position(|(name, _)| name == "delta").unwrap();
     let dropped = first + pieces[first..].iter().position(|(name, _)| name == "turn").unwrap();
     assert!(dropped + 1 < pieces.len());
-    assert!(pieces[dropped].1.contains("id=\"kg-draft\"></p>"), "{}", pieces[dropped].1);
-    let rest: String = pieces[dropped..].iter().filter(|(name, _)| name == "delta").map(|(_, t)| t.as_str()).collect();
-    assert_eq!(rest, "From the second one.");
+    assert!(pieces[dropped].1.contains(&format!("id=\"kg-draft-{run}\"></p>")), "{}", pieces[dropped].1);
+    assert_eq!(written(&pieces[dropped..], run), "From the second one.");
 }
 
 #[tokio::test]

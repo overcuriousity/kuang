@@ -19,20 +19,41 @@ export function follow(scroller, change) {
   if (follows) scroller.scrollTop = scroller.scrollHeight;
 }
 
-// Puts each element of `html` where the one with its id is, or a new turn at the end. An answer to a request may be
-// older than what the stream has brought since, so with `onlyNew` it changes no turn that is there.
-function place(html, onlyNew) {
-  const parsed = document.createElement("template");
-  parsed.innerHTML = html;
-  for (const element of [...parsed.content.children]) {
+function parsed(html) {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  return [...template.content.children];
+}
+
+const runOf = (element) => Number(element.id.slice("run-".length));
+
+// Runs are numbered in the order they are carried out, but news of them comes in any order.
+function insert(turn) {
+  const turns = document.getElementById("kg-turns");
+  const next = [...turns.children].find((other) => runOf(other) > runOf(turn));
+  if (next) next.before(turn);
+  else turns.append(turn);
+}
+
+// Puts each element where the one with its id is. An answer to a request may be older than what the stream has brought
+// since, so with `onlyNew` it changes nothing that is there but the key, which only such an answer brings.
+export function place(elements, onlyNew) {
+  for (const element of elements) {
     const old = document.getElementById(element.id);
-    if (old?.isEqualNode(element) || (old && onlyNew && element.matches(".kg-turn"))) continue;
+    if (old?.isEqualNode(element) || (old && onlyNew && element.id !== "kg-key")) continue;
     const focused = old?.contains(document.activeElement) ? document.activeElement.id : "";
     if (old) old.replaceWith(element);
-    else document.getElementById(element.id === "kg-note" ? "kg-notes" : "kg-turns").append(element);
+    else if (element.id === "kg-note") document.getElementById("kg-notes").append(element);
+    else insert(element);
     globalThis.htmx.process(element);
     if (focused) document.getElementById(focused)?.focus();
   }
+}
+
+// The number of the run stands before the text.
+export function addDelta(data) {
+  const at = data.indexOf(" ");
+  document.getElementById(`kg-draft-${data.slice(0, at)}`)?.insertAdjacentHTML("beforeend", data.slice(at + 1));
 }
 
 function start() {
@@ -53,8 +74,8 @@ function start() {
     const { type, data } = event.detail;
     if (type === "say") document.getElementById("oc-live").textContent = data;
     else if (type === "delta") {
-      follow(scroller, () => document.getElementById("kg-draft")?.insertAdjacentHTML("beforeend", data));
-    } else follow(scroller, () => place(data, false));
+      follow(scroller, () => addDelta(data));
+    } else follow(scroller, () => place(parsed(data), false));
   });
 
   text.addEventListener("keydown", (event) => {
@@ -81,7 +102,7 @@ function start() {
       fail((worded && xhr.responseText) || NOT_DONE);
       return;
     }
-    place(xhr.responseText, true);
+    place(parsed(xhr.responseText), true);
     if (requestConfig.elt !== send) return;
     text.value = "";
     scroller.scrollTop = scroller.scrollHeight;

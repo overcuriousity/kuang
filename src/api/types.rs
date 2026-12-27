@@ -118,6 +118,8 @@ pub(super) struct EventData {
 #[derive(Serialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum EventKind {
+    /// A message was sent, from anywhere, and has a run. When the thread is not busy, `started` can come first.
+    Queued,
     Started,
     /// More text of the answer that is being written.
     Delta {
@@ -152,6 +154,7 @@ pub(super) enum EventKind {
 impl EventKind {
     pub(super) fn name(&self) -> &'static str {
         match self {
+            Self::Queued => "queued",
             Self::Started => "started",
             Self::Delta { .. } => "delta",
             Self::DraftDropped => "draft_dropped",
@@ -167,6 +170,7 @@ impl EventKind {
 impl From<Event> for EventKind {
     fn from(event: Event) -> Self {
         match event {
+            Event::Queued => Self::Queued,
             Event::Started => Self::Started,
             Event::Delta(text) => Self::Delta { text },
             Event::DraftDropped => Self::DraftDropped,

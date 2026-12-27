@@ -64,8 +64,8 @@ pub struct Engine {
     tools: Vec<ToolDef>,
     /// For threads of anyone but the owner.
     guest_tools: Vec<ToolDef>,
-    /// What the model has written so far, by thread, for those who come in the middle of an answer.
-    drafts: Mutex<HashMap<i64, String>>,
+    /// What the model has written so far, by run, for those who come in the middle of an answer.
+    drafts: Mutex<HashMap<i64, Draft>>,
 }
 
 impl Engine {
@@ -83,11 +83,12 @@ impl Engine {
         self.parts.events.subscribe()
     }
 
-    /// As [`Engine::subscribe`], with the draft that is under way in the thread. Its pieces are either in the draft or
-    /// still to come as events, never both.
-    pub fn follow(&self, thread: i64) -> (broadcast::Receiver<Envelope>, String) {
+    /// As [`Engine::subscribe`], with the drafts that are under way in the thread, by run. Their pieces are either in
+    /// the drafts or still to come as events, never both.
+    pub fn follow(&self, thread: i64) -> (broadcast::Receiver<Envelope>, HashMap<i64, String>) {
         let drafts = self.drafts.lock().unwrap_or_else(PoisonError::into_inner);
-        (self.parts.events.subscribe(), drafts.get(&thread).cloned().unwrap_or_default())
+        let of_thread = drafts.iter().filter(|(_, draft)| draft.thread == thread);
+        (self.parts.events.subscribe(), of_thread.map(|(run, draft)| (*run, draft.text.clone())).collect())
     }
 
     pub(super) fn store(&self) -> &Store {
@@ -216,7 +217,7 @@ impl Engine {
         let input = json!({"messages": conversation.messages.len()});
         let step = parts.store.begin_step(run.id, StepKind::Model, StepStatus::Started, "model", None, &input).await?;
         let began = Instant::now();
-        let mut draft = Draft { engine: self, run, stream: parts.redactor.stream(), shown: false };
+        let mut draft = Writing { engine: self, run, stream: parts.redactor.stream(), shown: false };
         let answered = tokio::select! {
             biased;
             () = cancel.cancelled() => None,
@@ -282,7 +283,7 @@ impl Engine {
     async fn request(
         &self,
         conversation: &Conversation,
-        draft: &mut Draft<'_>,
+        draft: &mut Writing<'_>,
     ) -> Result<(Completion, String), PoolError> {
         let parts = &self.parts;
         let model = parts.base.primary();
@@ -384,6 +385,11 @@ impl Engine {
         Ok(())
     }
 
+    /// To be called once the run is saved and before its thread is woken.
+    pub(crate) fn send_queued(&self, run: &Run) {
+        self.send(run, Event::Queued);
+    }
+
     pub(super) fn send_ended(&self, run: &Run, status: RunStatus, error: Option<&str>) {
         self.send(run, Event::Ended { status, error: error.map(str::to_owned) });
     }
@@ -398,12 +404,25 @@ impl Engine {
         // Held until the event is out, or a follower could miss it or have it twice.
         let mut drafts = self.drafts.lock().unwrap_or_else(PoisonError::into_inner);
         match &event {
-            Event::Delta(text) => drafts.entry(run.thread_id).or_default().push_str(text),
-            Event::DraftDropped | Event::Reply { .. } | Event::Ended { .. } => drop(drafts.remove(&run.thread_id)),
-            Event::Started | Event::ToolStarted { .. } | Event::ToolEnded { .. } | Event::ApprovalNeeded { .. } => {}
+            Event::Delta(text) => {
+                let draft =
+                    drafts.entry(run.id).or_insert_with(|| Draft { thread: run.thread_id, text: String::new() });
+                draft.text.push_str(text);
+            }
+            Event::DraftDropped | Event::Reply { .. } | Event::Ended { .. } => drop(drafts.remove(&run.id)),
+            Event::Queued
+            | Event::Started
+            | Event::ToolStarted { .. }
+            | Event::ToolEnded { .. }
+            | Event::ApprovalNeeded { .. } => {}
         }
         self.parts.events.send(Envelope { thread: run.thread_id, run: run.id, event });
     }
+}
+
+struct Draft {
+    thread: i64,
+    text: String,
 }
 
 struct Answer {
@@ -414,14 +433,14 @@ struct Answer {
 }
 
 /// The text of an answer as it is shown before it is saved.
-struct Draft<'a> {
+struct Writing<'a> {
     engine: &'a Engine,
     run: &'a Run,
     stream: RedactStream,
     shown: bool,
 }
 
-impl Draft<'_> {
+impl Writing<'_> {
     fn take(&mut self, progress: Progress<'_>) {
         match progress {
             Progress::Delta(text) => {

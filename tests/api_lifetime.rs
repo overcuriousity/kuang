@@ -286,7 +286,8 @@ async fn the_openapi_document_says_how_to_sign_in_and_what_can_go_wrong() {
         assert!(about.contains(part), "{part}: {about}");
     }
     let events = spec["paths"]["/api/v1/threads/{id}/events"]["get"]["description"].as_str().unwrap();
-    for part in ["resync", "every connect", "`ended`", "16"] {
+    for part in ["resync", "every connect", "`ended`", "16", "Skip events"] {
         assert!(events.contains(part), "{part}: {events}");
     }
+    assert!(spec["components"]["schemas"].to_string().contains("[\"queued\"]"));
 }

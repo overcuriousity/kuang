@@ -313,6 +313,7 @@ fn sse_event(envelope: &Envelope) -> Option<SseEvent> {
 ///
 /// Events are not kept. Fetch the messages of the thread and the run again after every connect and after every event
 /// named `resync`, whose data says nothing: it tells a reader that fell behind that some events were lost.
+/// Skip events whose name you do not know; later versions may send others.
 ///
 /// The stream ends when the server stops, which can be before the `ended` event of a run, and when the token or session
 /// that opened it no longer holds, which is looked at every minute. A user may have 16 streams open.
