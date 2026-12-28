@@ -275,7 +275,8 @@ impl Watch {
         self.of_turn.remove(&step);
     }
 
-    /// To be called when an answer is complete, before which every earlier call has been decided.
+    /// To be called when an answer is complete, before which every earlier call has been decided, or was stopped. A call
+    /// that still waits then is asked about anew.
     pub(super) fn forget_turn(&mut self) {
         self.of_turn.clear();
     }

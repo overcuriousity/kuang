@@ -241,7 +241,11 @@ impl Chat<'_> {
             async { tokio::time::timeout(STOPPING, stop(server, run)).await.unwrap_or_else(|_| Err(going_on())) };
         let ended = interrupts.guard(stopped).await?;
         // The run can have been done just before, and is then shown as that.
-        follower.end(&ended)
+        let outcome = follower.end(&ended);
+        if let Some(watch) = watch {
+            watch.forget_turn();
+        }
+        outcome
     }
 }
 

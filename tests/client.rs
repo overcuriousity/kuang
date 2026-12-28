@@ -1370,6 +1370,36 @@ async fn what_was_typed_for_later_is_not_sent_after_ctrl_c() {
 }
 
 #[tokio::test]
+async fn a_question_that_was_settled_while_ctrl_c_stopped_the_answer_is_no_longer_open() {
+    let s = setup_with(|s| s.tools = asking("execute_shell")).await;
+    let mut terminal = chat_with_a_worker(&s).await;
+    s.model.reply(text("They are ripe."));
+    s.model.reply(calls(&[("execute_shell", json!({"command": "echo picked"}))]));
+    s.app.st.service.resume().await.unwrap();
+    number_of_question(&terminal, 1).await;
+    terminal.type_in("and now?\n");
+    let step = number_after(&terminal, 2, "; any other line is a message.\n").await;
+    s.slow_stop.store(1, Ordering::SeqCst);
+    terminal.type_in("\x03");
+    terminal.wait_for("· Stopping.\n").await;
+    s.model.reply(text("The beans stay."));
+    s.model.reply(Reply::Slow(Duration::from_secs(60)));
+    decide_elsewhere(&s, step).await;
+    terminal.wait_for("· Stopped.\n> ").await;
+    terminal.wait_for("The beans stay.\n> ").await;
+    // The client looks at the workers once a second, and forgets no question before.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    s.model.reply(text("Yes to what?"));
+    terminal.type_in(&format!("y {step}\n"));
+    terminal.wait_for("Yes to what?\n> ").await;
+    // The message that was not answered stands before it.
+    assert!(s.last_question().ends_with(&format!("\n\ny {step}")), "{}", s.last_question());
+    terminal.type_in("\x04");
+    assert_eq!(terminal.end().await.0, 0);
+}
+
+#[tokio::test]
 async fn a_failed_look_at_earlier_runs_costs_neither_the_stream_nor_many_requests() {
     let s = setup_with(|s| s.tools = asking("execute_shell")).await;
     report_that_waits(&s).await;
