@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "DELETE FROM words WHERE rowid = ?",
+  "query": "DELETE FROM words_runs WHERE rowid = ?",
   "describe": {
     "columns": [],
     "parameters": {
@@ -8,5 +8,5 @@
     },
     "nullable": []
   },
-  "hash": "fcc2ccd187b60aee5e4259e21a41be79e8dafc6651b5be54f24865a577476dad"
+  "hash": "9394b0c4d58f3aa3fb0d0f122e6f4ca4ee5c21afc867373e1a70ce4e99821e46"
 }

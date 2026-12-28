@@ -1,10 +1,12 @@
 //! Finds by words and by meaning, and puts the two lists together.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use super::embed::Embedder;
+use tokio::time::Instant;
+
+use super::embed::{Embedder, sentence};
 use super::words;
 use crate::error::Error;
 use crate::llm::LlmError;
@@ -13,6 +15,8 @@ use crate::store::index::Indexed;
 
 /// What stands further down in one list says little.
 const LIST: u32 = 50;
+/// How long the endpoint is left alone after a failure.
+const PAUSE: Duration = Duration::from_secs(30);
 /// So much that being in both lists counts for more than being the first of one.
 const RANK_OFFSET: f64 = 60.0;
 
@@ -28,74 +32,128 @@ pub struct Search {
     store: Store,
     owner: String,
     embedder: Option<Arc<Embedder>>,
-    failing: AtomicBool,
+    trouble: Mutex<Trouble>,
+}
+
+/// What was logged, so that it is not logged again with each search.
+#[derive(Default)]
+struct Trouble {
+    failing: bool,
+    /// After a failure, so that not every search waits for an endpoint that hangs.
+    not_before: Option<Instant>,
+    /// What has only vectors of another length than the endpoint gives now.
+    incomparable: HashSet<Indexed>,
 }
 
 impl Search {
     /// Without an embedder it finds by words alone. `owner` is the username in `app.owner`.
     pub fn new(store: Store, owner: &str, embedder: Option<Arc<Embedder>>) -> Self {
-        Self { store, owner: owner.trim().to_owned(), embedder, failing: AtomicBool::new(false) }
+        Self { store, owner: owner.trim().to_owned(), embedder, trouble: Mutex::default() }
     }
 
     /// Active ones, the best first.
     pub async fn memories(&self, text: &str, most: usize) -> Result<Vec<Found>, Error> {
-        self.both(Indexed::Memory, text, most).await
+        self.both(Indexed::Memory, text, most, None).await
     }
 
     /// Active ones with a version in use, the best first.
     pub async fn skills(&self, text: &str, most: usize) -> Result<Vec<Found>, Error> {
-        self.both(Indexed::Skill, text, most).await
+        self.both(Indexed::Skill, text, most, None).await
     }
 
     /// Messages in the owner's conversations, by words alone. With `before`, only those older than that message.
     pub async fn messages(&self, text: &str, most: usize, before: Option<i64>) -> Result<Vec<Found>, Error> {
-        let Some(query) = words::query(text) else { return Ok(Vec::new()) };
-        let found = self.store.messages_with_words(&self.owner, &query, before, LIST).await?;
-        Ok(fused([found], most))
+        self.both(Indexed::Message, text, most, before).await
     }
 
+    /// The owner's, the best first.
     pub async fn runs(&self, text: &str, most: usize) -> Result<Vec<Found>, Error> {
-        self.both(Indexed::Run, text, most).await
+        self.both(Indexed::Run, text, most, None).await
     }
 
-    async fn both(&self, kind: Indexed, text: &str, most: usize) -> Result<Vec<Found>, Error> {
-        let by_words = match words::query(text) {
-            Some(query) => self.store.with_words(kind, &query, LIST).await?,
-            None => Vec::new(),
+    async fn both(&self, kind: Indexed, text: &str, most: usize, before: Option<i64>) -> Result<Vec<Found>, Error> {
+        let by_meaning = self.by_meaning(kind, text).await?;
+        let all = words::terms(text);
+        let mut terms = self.store.uncommon(kind, &all).await?;
+        if terms.is_empty() && by_meaning.is_none() {
+            terms = all;
+        }
+        let by_words = match (words::any_of(&terms), kind) {
+            (None, _) => Vec::new(),
+            (Some(query), Indexed::Memory) => self.store.memories_with_words(&query, LIST).await?,
+            (Some(query), Indexed::Skill) => self.store.skills_with_words(&query, LIST).await?,
+            (Some(query), Indexed::Message) => {
+                self.store.messages_with_words(&self.owner, &query, before, LIST).await?
+            }
+            (Some(query), Indexed::Run) => self.store.runs_with_words(&self.owner, &query, LIST).await?,
         };
-        Ok(fused([by_words, self.by_meaning(kind, text).await?], most))
+        Ok(fused([by_words, by_meaning.unwrap_or_default()], most))
     }
 
-    /// Empty when the endpoint fails: what words have found is still good.
-    async fn by_meaning(&self, kind: Indexed, text: &str) -> Result<Vec<i64>, Error> {
-        let Some(embedder) = self.embedder.as_ref().filter(|_| !text.trim().is_empty()) else { return Ok(Vec::new()) };
-        let vectors = self.store.vectors(kind, embedder.model()).await?;
+    /// Nothing when nothing can be compared: then words alone have to do.
+    async fn by_meaning(&self, kind: Indexed, text: &str) -> Result<Option<Vec<i64>>, Error> {
+        let Some(embedder) = &self.embedder else { return Ok(None) };
+        if text.trim().is_empty() || self.trouble().not_before.is_some_and(|time| Instant::now() < time) {
+            return Ok(None);
+        }
+        let vectors = match kind {
+            // Those have none.
+            Indexed::Message => return Ok(None),
+            Indexed::Run => self.store.vectors_of_runs(&self.owner, embedder.model()).await?,
+            Indexed::Memory | Indexed::Skill => self.store.vectors(kind, embedder.model()).await?,
+        };
         if vectors.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let asked = embedder.query(text).await;
-        self.log_change(asked.as_ref().err());
-        let Ok(wanted) = asked else { return Ok(Vec::new()) };
-        // The same name does not always mean the same model.
-        let comparable = vectors.iter().filter(|(_, vector)| vector.len() == wanted.len());
+        self.note_answer(asked.as_ref().err());
+        let Ok(wanted) = asked else { return Ok(None) };
+        let comparable: Vec<_> = vectors.iter().filter(|(_, vector)| vector.len() == wanted.len()).collect();
+        self.note_lengths(kind, !comparable.is_empty());
+        if comparable.is_empty() {
+            return Ok(None);
+        }
         let mut near: Vec<(i64, f32)> = comparable
+            .into_iter()
             .map(|(item, vector)| (*item, similarity(vector, &wanted)))
             .filter(|(_, similarity)| *similarity >= embedder.min_similarity())
             .collect();
         near.sort_by(|(a, near_a), (b, near_b)| near_b.total_cmp(near_a).then(b.cmp(a)));
         near.truncate(LIST as usize);
-        Ok(near.into_iter().map(|(item, _)| item).collect())
+        Ok(Some(near.into_iter().map(|(item, _)| item).collect()))
     }
 
-    /// Not each search, or an endpoint that is down would fill the log.
-    fn log_change(&self, error: Option<&LlmError>) {
-        let failed_before = self.failing.swap(error.is_some(), Ordering::Relaxed);
+    fn trouble(&self) -> MutexGuard<'_, Trouble> {
+        self.trouble.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn note_answer(&self, error: Option<&LlmError>) {
+        let mut trouble = self.trouble();
+        trouble.not_before = error.map(|_| Instant::now() + PAUSE);
         match error {
-            Some(error) if !failed_before => {
-                tracing::warn!(%error, "the embeddings endpoint does not work; searches go by words alone");
+            Some(error) if !trouble.failing => {
+                let error = sentence(error);
+                tracing::warn!(error, "searching by meaning does not work; searches go by words alone");
             }
-            None if failed_before => tracing::info!("the embeddings endpoint works again"),
+            None if trouble.failing => tracing::info!("searching by meaning works again"),
             _ => {}
+        }
+        trouble.failing = error.is_some();
+    }
+
+    /// The same name does not always mean the same model.
+    fn note_lengths(&self, kind: Indexed, comparable: bool) {
+        let mut trouble = self.trouble();
+        if comparable {
+            if trouble.incomparable.remove(&kind) {
+                tracing::info!(?kind, "the vectors can be compared again");
+            }
+        } else if trouble.incomparable.insert(kind) {
+            tracing::warn!(
+                ?kind,
+                "the embeddings endpoint gives vectors of another length than the saved ones; searches go by words \
+                 alone until the index is rebuilt"
+            );
         }
     }
 }

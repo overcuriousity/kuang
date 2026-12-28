@@ -293,20 +293,21 @@ async fn words_can_be_replaced_and_removed_without_their_text() {
         sqlx::query(statement).execute(&pool).await.unwrap();
     };
     let found = async |query: &str| -> Vec<i64> {
-        let found = "SELECT rowid FROM words WHERE words MATCH ? ORDER BY bm25(words), rowid";
+        let found =
+            "SELECT rowid FROM words_memories WHERE words_memories MATCH ? ORDER BY bm25(words_memories), rowid";
         sqlx::query_scalar(found).bind(query).fetch_all(&pool).await.unwrap()
     };
-    run("INSERT INTO words (rowid, text) VALUES (4, 'grüner Tee'), (8, 'Tee mit Milch'), (9, 'Kaffee')").await;
+    run("INSERT INTO words_memories (rowid, text) VALUES (4, 'grüner Tee'), (8, 'Tee mit Milch'), (9, 'Kaffee')").await;
     assert_eq!(found("\"grun\"*").await, [4]);
     assert_eq!(found("\"tee\"").await.len(), 2);
 
-    run("DELETE FROM words WHERE rowid = 4").await;
+    run("DELETE FROM words_memories WHERE rowid = 4").await;
     assert_eq!(found("\"tee\"").await, [8]);
-    run("INSERT OR REPLACE INTO words (rowid, text) VALUES (8, 'Kakao')").await;
+    run("INSERT OR REPLACE INTO words_memories (rowid, text) VALUES (8, 'Kakao')").await;
     assert_eq!(found("\"tee\"").await, [0; 0]);
     assert_eq!(found("\"kakao\"").await, [8]);
     let kept: Option<String> =
-        sqlx::query_scalar("SELECT text FROM words WHERE rowid = 8").fetch_one(&pool).await.unwrap();
+        sqlx::query_scalar("SELECT text FROM words_memories WHERE rowid = 8").fetch_one(&pool).await.unwrap();
     assert_eq!(kept, None);
 }
 

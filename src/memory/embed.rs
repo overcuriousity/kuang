@@ -21,6 +21,8 @@ pub struct Embedder {
     queries: Http,
     documents: Http,
     settings: Embeddings,
+    /// With the dimensions if they are set, because the same model gives other vectors with others.
+    model: String,
     redactor: Redactor,
 }
 
@@ -32,12 +34,16 @@ impl Embedder {
             let timeouts = Timeouts { connect: limit, idle: limit, total: limit };
             Http::new(NAME, settings.api_key.as_ref(), url, HeaderMap::new(), bearer, timeouts).map(Http::silent)
         };
-        Ok(Self { queries: http(QUERY)?, documents: http(DOCUMENTS)?, settings: settings.clone(), redactor })
+        let model = match settings.dimensions {
+            Some(dimensions) => format!("{}@{dimensions}", settings.model),
+            None => settings.model.clone(),
+        };
+        Ok(Self { queries: http(QUERY)?, documents: http(DOCUMENTS)?, settings: settings.clone(), model, redactor })
     }
 
-    /// Vectors of two models cannot be compared.
+    /// What vectors are kept under. Those of two models cannot be compared.
     pub fn model(&self) -> &str {
-        &self.settings.model
+        &self.model
     }
 
     pub(super) fn min_similarity(&self) -> f32 {
@@ -76,7 +82,9 @@ impl Embedder {
         let mut reading = http.post(&body).await.map_err(|error| match error {
             // Its own sentence is about conversations.
             LlmError::ContextTooLarge => LlmError::BadResponse(
-                "A text is too long for the embeddings model. Lower app.memory.embeddings.max_chars.".to_owned(),
+                "The request is too large for the embeddings endpoint. Lower max_chars or batch in \
+                 app.memory.embeddings."
+                    .to_owned(),
             ),
             other => other,
         })?;
@@ -95,6 +103,11 @@ impl Embedder {
         }
         Ok(vectors)
     }
+}
+
+/// The sentences of the client are about the model server, which is another one.
+pub fn sentence(error: &LlmError) -> String {
+    error.to_string().replace("The model server", "The embeddings endpoint")
 }
 
 /// Servers may answer in any order, and only the index says which text a vector is of.

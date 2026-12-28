@@ -7,41 +7,55 @@ use super::Store;
 use crate::error::Error;
 use crate::memory::words;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type)]
 #[sqlx(rename_all = "snake_case")]
 pub enum Indexed {
     Memory,
     Skill,
     /// Has words only.
     Message,
-    /// Only runs of the owner.
     Run,
 }
 
-const KINDS: i64 = 4;
+/// Below this a word says little about how common it is.
+const FEWEST_ROWS: i64 = 8;
+/// A word that more than one of so many rows have is common.
+const COMMON: i64 = 4;
 
-/// Where the words of an item are. Divided by `KINDS`, it gives the item, and what remains is the kind.
-const fn rowid(kind: Indexed, item: i64) -> i64 {
-    let kind = match kind {
-        Indexed::Memory => 0,
-        Indexed::Skill => 1,
-        Indexed::Message => 2,
-        Indexed::Run => 3,
+/// The same statement for the table of the kind. A name cannot be bound, and only a literal is checked when it is built.
+macro_rules! in_table_of {
+    ($kind:expr, $statement:ident) => {
+        match $kind {
+            Indexed::Memory => $statement!("words_memories"),
+            Indexed::Skill => $statement!("words_skills"),
+            Indexed::Message => $statement!("words_messages"),
+            Indexed::Run => $statement!("words_runs"),
+        }
     };
-    item * KINDS + kind
 }
 
 /// For a transaction that makes the item one that can be found. The text takes the place of the one before.
 pub(super) async fn set_words(db: &mut SqliteConnection, kind: Indexed, item: i64, text: &str) -> Result<(), Error> {
-    let (row, text) = (rowid(kind, item), words::indexed(text));
-    sqlx::query!("INSERT OR REPLACE INTO words (rowid, text) VALUES (?, ?)", row, text).execute(db).await?;
+    let text = words::indexed(text);
+    macro_rules! insert {
+        ($table:tt) => {
+            sqlx::query!("INSERT OR REPLACE INTO " + $table + " (rowid, text) VALUES (?, ?)", item, text)
+                .execute(db)
+                .await?
+        };
+    }
+    in_table_of!(kind, insert);
     Ok(())
 }
 
 /// For a transaction that ends that.
 pub(super) async fn drop_words(db: &mut SqliteConnection, kind: Indexed, item: i64) -> Result<(), Error> {
-    let row = rowid(kind, item);
-    sqlx::query!("DELETE FROM words WHERE rowid = ?", row).execute(db).await?;
+    macro_rules! delete {
+        ($table:tt) => {
+            sqlx::query!("DELETE FROM " + $table + " WHERE rowid = ?", item).execute(db).await?
+        };
+    }
+    in_table_of!(kind, delete);
     Ok(())
 }
 
@@ -54,24 +68,61 @@ impl Store {
         drop_words(&mut *self.pool.acquire().await?, kind, item).await
     }
 
-    /// The best first. `query` is made by [`words::query`]. Of memories and skills only those in use.
-    pub(crate) async fn with_words(&self, kind: Indexed, query: &str, most: u32) -> Result<Vec<i64>, Error> {
-        let kind_of_row = rowid(kind, 0);
+    /// Those of the [`words::terms`] that some but not many rows of this kind have. In a small index nothing is common.
+    pub(crate) async fn uncommon(&self, kind: Indexed, terms: &[String]) -> Result<Vec<String>, Error> {
+        let mut db = self.pool.acquire().await?;
+        macro_rules! count_rows {
+            ($table:tt) => {
+                sqlx::query_scalar!(r#"SELECT COUNT(*) AS "count!: i64" FROM "# + $table).fetch_one(&mut *db).await?
+            };
+        }
+        let rows = in_table_of!(kind, count_rows);
+        if rows < FEWEST_ROWS {
+            return Ok(terms.to_vec());
+        }
+        let mut uncommon = Vec::new();
+        for term in terms {
+            macro_rules! count_term {
+                ($table:tt) => {
+                    sqlx::query_scalar!(
+                        r#"SELECT COUNT(*) AS "count!: i64" FROM "# + $table + " WHERE " + $table + " MATCH ?",
+                        term
+                    )
+                    .fetch_one(&mut *db)
+                    .await?
+                };
+            }
+            let count = in_table_of!(kind, count_term);
+            // One that no row has finds nothing, so it must not count as one that is left.
+            if count > 0 && count * COMMON <= rows {
+                uncommon.push(term.clone());
+            }
+        }
+        Ok(uncommon)
+    }
+
+    /// Active ones, the best first. `query` is made by [`words::any_of`].
+    pub(crate) async fn memories_with_words(&self, query: &str, most: u32) -> Result<Vec<i64>, Error> {
         Ok(sqlx::query_scalar!(
-            r#"SELECT rowid / ?2 AS "item!: i64" FROM words
-               WHERE words MATCH ?1 AND rowid % ?2 = ?3
-                 AND CASE ?4
-                     WHEN 'memory' THEN
-                       EXISTS (SELECT 1 FROM memories WHERE id = words.rowid / ?2 AND state = 'active')
-                     WHEN 'skill' THEN
-                       EXISTS (SELECT 1 FROM skills
-                               WHERE id = words.rowid / ?2 AND state = 'active' AND version_id IS NOT NULL)
-                     ELSE TRUE END
-               ORDER BY bm25(words), rowid DESC LIMIT ?5"#,
+            r#"SELECT rowid AS "item!: i64" FROM words_memories w
+               WHERE words_memories MATCH ?
+                 AND EXISTS (SELECT 1 FROM memories WHERE id = w.rowid AND state = 'active')
+               ORDER BY bm25(words_memories), rowid DESC LIMIT ?"#,
             query,
-            KINDS,
-            kind_of_row,
-            kind,
+            most
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Active ones with a version in use, the best first.
+    pub(crate) async fn skills_with_words(&self, query: &str, most: u32) -> Result<Vec<i64>, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT rowid AS "item!: i64" FROM words_skills w
+               WHERE words_skills MATCH ?
+                 AND EXISTS (SELECT 1 FROM skills WHERE id = w.rowid AND state = 'active' AND version_id IS NOT NULL)
+               ORDER BY bm25(words_skills), rowid DESC LIMIT ?"#,
+            query,
             most
         )
         .fetch_all(&self.pool)
@@ -86,19 +137,32 @@ impl Store {
         before: Option<i64>,
         most: u32,
     ) -> Result<Vec<i64>, Error> {
-        let kind_of_row = rowid(Indexed::Message, 0);
         Ok(sqlx::query_scalar!(
-            r#"SELECT rowid / ?2 AS "item!: i64" FROM words
-               WHERE words MATCH ?1 AND rowid % ?2 = ?3 AND (?4 IS NULL OR rowid / ?2 < ?4)
+            r#"SELECT rowid AS "item!: i64" FROM words_messages w
+               WHERE words_messages MATCH ?1 AND (?2 IS NULL OR rowid < ?2)
                  AND EXISTS (SELECT 1 FROM messages m JOIN threads t ON t.id = m.thread_id
                                                       JOIN oc_users u ON u.id = t.user_id
-                             WHERE m.id = words.rowid / ?2 AND t.origin <> 'worker'
-                               AND u.username = ?5 COLLATE NOCASE)
-               ORDER BY bm25(words), rowid DESC LIMIT ?6"#,
+                             WHERE m.id = w.rowid AND t.origin <> 'worker' AND u.username = ?3 COLLATE NOCASE)
+               ORDER BY bm25(words_messages), rowid DESC LIMIT ?4"#,
             query,
-            KINDS,
-            kind_of_row,
             before,
+            username,
+            most
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Runs of this user, the best first.
+    pub(crate) async fn runs_with_words(&self, username: &str, query: &str, most: u32) -> Result<Vec<i64>, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT rowid AS "item!: i64" FROM words_runs w
+               WHERE words_runs MATCH ?
+                 AND EXISTS (SELECT 1 FROM runs r JOIN threads t ON t.id = r.thread_id
+                                                  JOIN oc_users u ON u.id = t.user_id
+                             WHERE r.id = w.rowid AND u.username = ? COLLATE NOCASE)
+               ORDER BY bm25(words_runs), rowid DESC LIMIT ?"#,
+            query,
             username,
             most
         )
@@ -123,7 +187,7 @@ impl Store {
     }
 
     /// Those that this model has made. Of memories and skills only those in use: the others keep theirs, for the case
-    /// that they come back.
+    /// that they come back. Of runs those of everybody.
     pub async fn vectors(&self, kind: Indexed, model: &str) -> Result<Vec<(i64, Vec<f32>)>, Error> {
         let rows = sqlx::query!(
             r#"SELECT item, vector FROM vectors v
@@ -139,8 +203,23 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?;
-        let number = |bytes: &[u8; 4]| f32::from_le_bytes(*bytes);
-        Ok(rows.into_iter().map(|row| (row.item, row.vector.as_chunks().0.iter().map(number).collect())).collect())
+        Ok(rows.into_iter().map(|row| (row.item, numbers(&row.vector))).collect())
+    }
+
+    /// Those of the runs of this user.
+    pub(crate) async fn vectors_of_runs(&self, username: &str, model: &str) -> Result<Vec<(i64, Vec<f32>)>, Error> {
+        let rows = sqlx::query!(
+            "SELECT item, vector FROM vectors v
+             WHERE kind = 'run' AND model = ?
+               AND EXISTS (SELECT 1 FROM runs r JOIN threads t ON t.id = r.thread_id JOIN oc_users u ON u.id = t.user_id
+                           WHERE r.id = v.item AND u.username = ? COLLATE NOCASE)
+             ORDER BY item",
+            model,
+            username
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| (row.item, numbers(&row.vector))).collect())
     }
 
     /// What is in use and has no vector by this model, the oldest first, with the text that the vector is to be of.
@@ -179,4 +258,9 @@ impl Store {
         };
         Ok(rows)
     }
+}
+
+/// As `set_vector` has saved them.
+fn numbers(vector: &[u8]) -> Vec<f32> {
+    vector.as_chunks().0.iter().map(|bytes| f32::from_le_bytes(*bytes)).collect()
 }

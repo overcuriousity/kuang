@@ -43,8 +43,16 @@ CREATE TABLE shown (             -- what the prompt of a run was given
   item INTEGER NOT NULL, place INTEGER NOT NULL, PRIMARY KEY (run_id, kind, item)) WITHOUT ROWID;
 ALTER TABLE runs ADD COLUMN looked_up INTEGER NOT NULL DEFAULT 0;
 
--- rowid = item * 4 + kind (0 memory, 1 skill, 2 message, 3 run). The text is what words.rs makes of it.
-CREATE VIRTUAL TABLE words USING fts5(text, content='', contentless_delete=1, tokenize="unicode61 remove_diacritics 2");
+-- One for each kind, so that a word weighs what it weighs among its own. rowid = item. The text is what words.rs makes of it.
+-- Marks are part of a word, because in Thai or Hindi they are its vowels.
+CREATE VIRTUAL TABLE words_memories USING fts5(text, content='', contentless_delete=1,
+  tokenize="unicode61 remove_diacritics 2 categories 'L* N* Co M*'");
+CREATE VIRTUAL TABLE words_skills USING fts5(text, content='', contentless_delete=1,
+  tokenize="unicode61 remove_diacritics 2 categories 'L* N* Co M*'");
+CREATE VIRTUAL TABLE words_messages USING fts5(text, content='', contentless_delete=1,
+  tokenize="unicode61 remove_diacritics 2 categories 'L* N* Co M*'");
+CREATE VIRTUAL TABLE words_runs USING fts5(text, content='', contentless_delete=1,
+  tokenize="unicode61 remove_diacritics 2 categories 'L* N* Co M*'");
 CREATE TABLE vectors (
   kind TEXT NOT NULL CHECK (kind IN ('memory','skill','run')), item INTEGER NOT NULL,
   model TEXT NOT NULL, vector BLOB NOT NULL,   -- f32, little endian, of length 1

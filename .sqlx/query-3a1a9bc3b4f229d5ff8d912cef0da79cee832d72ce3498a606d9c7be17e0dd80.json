@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT rowid AS \"item!: i64\" FROM words_skills w\n               WHERE words_skills MATCH ?\n                 AND EXISTS (SELECT 1 FROM skills WHERE id = w.rowid AND state = 'active' AND version_id IS NOT NULL)\n               ORDER BY bm25(words_skills), rowid DESC LIMIT ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "item!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "words_skills",
+            "name": "rowid"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3a1a9bc3b4f229d5ff8d912cef0da79cee832d72ce3498a606d9c7be17e0dd80"
+}

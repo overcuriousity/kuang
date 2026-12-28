@@ -82,9 +82,9 @@ async fn memories(search: &Search, text: &str) -> Vec<i64> {
     items(search.memories(text, 10).await.unwrap())
 }
 
-/// How many rows the index of words has.
+/// How many memories have their words in the index.
 async fn indexed(t: &TestStore) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM words").fetch_one(&t.pool).await.unwrap()
+    sqlx::query_scalar("SELECT COUNT(*) FROM words_memories").fetch_one(&t.pool).await.unwrap()
 }
 
 /// A message in the thread of this user, with its words in the index.
@@ -359,6 +359,17 @@ async fn without_an_endpoint_words_are_enough() {
     assert_eq!(memories(&by_both(&t.store, server.url()), "Which tea?").await, [tea]);
 }
 
+/// Moves the clock on without letting it stand, which the database would take for a pause without end.
+async fn later(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+fn log_lines(log: &Waits) -> usize {
+    log.text().lines().filter(|line| line.contains("WARN") || line.contains("INFO")).count()
+}
+
 #[tokio::test]
 async fn the_log_has_one_line_when_the_endpoint_fails_and_one_when_it_works_again() {
     let log = Waits::record();
@@ -367,17 +378,230 @@ async fn the_log_has_one_line_when_the_endpoint_fails_and_one_when_it_works_agai
     t.store.set_vector(Indexed::Memory, tea, MODEL, &[1.0, 0.0]).await.unwrap();
     let server = ModelServer::start().await;
     let search = by_both(&t.store, server.url());
-    let lines = || log.text().lines().filter(|line| line.contains("WARN") || line.contains("INFO")).count();
-    let before = lines();
+    let before = log_lines(&log);
     let refusal = || Reply::Status(500, r#"{"error":{"message":"cannot embed my secret tea"}}"#.into());
     let mut counts = Vec::new();
     for reply in [vectors(&[(0, &[1.0, 0.0])]), refusal(), refusal(), vectors(&[(0, &[1.0, 0.0])]), refusal()] {
         server.reply(reply);
         assert_eq!(memories(&search, "my secret tea").await, [tea]);
-        counts.push(lines() - before);
+        counts.push(log_lines(&log) - before);
+        later(31).await;
     }
     assert_eq!(counts, [0, 1, 1, 2, 3], "{}", log.text());
     assert!(!log.text().contains("secret"), "{}", log.text());
+}
+
+#[tokio::test]
+async fn the_log_names_the_embeddings_endpoint_and_not_the_model_server() {
+    let log = Waits::record();
+    let t = store().await;
+    let tea = add(&t.store, "The user drinks green tea.").await;
+    t.store.set_vector(Indexed::Memory, tea, MODEL, &[1.0, 0.0]).await.unwrap();
+    memories(&by_both(&t.store, nowhere()), "tea").await;
+    for (status, body) in [(200, "{}"), (401, "{}"), (404, "{}"), (429, "{}"), (413, "{}")] {
+        let server = ModelServer::start().await;
+        server.reply(Reply::Status(status, body.into()));
+        memories(&by_both(&t.store, server.url()), "tea").await;
+    }
+    let text = log.text();
+    assert_eq!(text.matches("The embeddings endpoint").count(), 5, "{text}");
+    assert!(!text.to_lowercase().contains("model server"), "{text}");
+    assert!(text.contains("max_chars") && text.contains("batch"), "{text}");
+}
+
+#[tokio::test]
+async fn after_a_failure_the_endpoint_is_left_alone_for_30_seconds() {
+    let t = store().await;
+    let tea = add(&t.store, "The user drinks green tea.").await;
+    let cat = add(&t.store, "The user has a cat.").await;
+    t.store.set_vector(Indexed::Memory, cat, MODEL, &[1.0, 0.0]).await.unwrap();
+    let server = ModelServer::start().await;
+    let search = by_both(&t.store, server.url());
+    server.reply(Reply::Status(500, "{}".into()));
+    assert_eq!(memories(&search, "tea").await, [tea]);
+    server.reply(vectors(&[(0, &[1.0, 0.0])]));
+    assert_eq!(memories(&search, "tea").await, [tea]);
+    later(28).await;
+    assert_eq!(memories(&search, "tea").await, [tea]);
+    assert_eq!(server.requests().len(), 1);
+    later(3).await;
+    assert_eq!(memories(&search, "tea").await, [cat, tea]);
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn vectors_of_another_length_are_logged_once() {
+    let log = Waits::record();
+    let t = store().await;
+    let tea = add(&t.store, "The user drinks green tea.").await;
+    t.store.set_vector(Indexed::Memory, tea, MODEL, &[1.0, 0.0, 0.0]).await.unwrap();
+    let server = ModelServer::start().await;
+    server.follow(|_| (Duration::ZERO, vectors(&[(0, &[1.0, 0.0])])));
+    let search = by_both(&t.store, server.url());
+    let before = log_lines(&log);
+    for _ in 0..3 {
+        assert_eq!(memories(&search, "tea").await, [tea]);
+    }
+    assert_eq!(log_lines(&log) - before, 1, "{}", log.text());
+    t.store.set_vector(Indexed::Memory, tea, MODEL, &[1.0, 0.0]).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(memories(&search, "beverages").await, [tea]);
+    }
+    assert_eq!(log_lines(&log) - before, 2, "{}", log.text());
+}
+
+#[tokio::test]
+async fn an_endpoint_that_drips_is_given_up() {
+    let server = ModelServer::start().await;
+    server.reply(Reply::Drip(Duration::from_millis(50)));
+    let started = Instant::now();
+    let refused = embedder(&settings(server.url())).query("a").await.unwrap_err();
+    assert_eq!(refused, LlmError::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn common_words_do_not_push_out_the_best_match_by_meaning() {
+    let t = store().await;
+    let mut others = Vec::new();
+    for number in 0..40 {
+        let id = add(&t.store, &format!("The user keeps thing number {number} in the house.")).await;
+        // From 0.35 to 0.74, in no order.
+        let near = 0.35 + 0.01 * f64::from(number * 7 % 40);
+        let vector = [near as f32, (1.0 - near * near).sqrt() as f32];
+        t.store.set_vector(Indexed::Memory, id, MODEL, &vector).await.unwrap();
+        others.push(id);
+    }
+    let roses = "Roses are what the user likes to see in every room, above all the old kinds that smell, and in \
+                 summer they come from the garden of a neighbour who has grown them for thirty years.";
+    let roses = add(&t.store, roses).await;
+    t.store.set_vector(Indexed::Memory, roses, MODEL, &[0.8, 0.6]).await.unwrap();
+    let server = ModelServer::start().await;
+    server.follow(|_| (Duration::ZERO, vectors(&[(0, &[1.0, 0.0])])));
+    let search = by_both(&t.store, server.url());
+    assert_eq!(memories(&search, "Which flowers does the user prefer?").await[0], roses);
+
+    // A rare word still counts beside them.
+    let mut found = memories(&search, "Where is the user's thing number 17?").await;
+    found.truncate(2);
+    assert!(found.contains(&others[17]), "{found:?}");
+}
+
+#[tokio::test]
+async fn a_question_of_common_words_goes_by_meaning_or_by_all_of_them() {
+    let t = store().await;
+    let mut all = Vec::new();
+    for number in 0..8 {
+        all.push(add(&t.store, &format!("The user knows person{number}.")).await);
+    }
+    t.store.set_vector(Indexed::Memory, all[3], MODEL, &[1.0, 0.0]).await.unwrap();
+    let server = ModelServer::start().await;
+    let search = by_both(&t.store, server.url());
+    server.reply(vectors(&[(0, &[1.0, 0.0])]));
+    assert_eq!(memories(&search, "Who is the user?").await, [all[3]]);
+    assert_eq!(memories(&by_words(&t.store), "Who is the user?").await.len(), 8);
+    // Without an answer there is no meaning to go by.
+    server.reply(Reply::Status(500, "{}".into()));
+    assert_eq!(memories(&search, "Who is the user?").await.len(), 8);
+}
+
+#[tokio::test]
+async fn a_word_is_common_from_more_than_a_quarter_of_8_on() {
+    let t = store().await;
+    let garden = add(&t.store, "A garden with a pond.").await;
+    let pond = add(&t.store, "Another garden, larger.").await;
+    for number in 0..5 {
+        add(&t.store, &format!("Something else is {number}{number}{number}.")).await;
+    }
+    let search = by_words(&t.store);
+    let sorted = async |text| {
+        let mut found = memories(&search, text).await;
+        found.sort_unstable();
+        found
+    };
+    add(&t.store, "The last of the eight.").await;
+    assert_eq!(sorted("garden pond").await, [garden, pond]);
+    let third = add(&t.store, "The third garden.").await;
+    assert_eq!(sorted("garden pond").await, [garden]);
+    t.store.delete_memory(third).await.unwrap();
+    assert_eq!(sorted("garden pond").await, [garden, pond]);
+}
+
+#[tokio::test]
+async fn messages_do_not_change_the_weight_of_a_word_among_memories() {
+    let t = store().await;
+    let garden = add(&t.store, "There is a garden.").await;
+    let teapots = [add(&t.store, "There is a teapot.").await, add(&t.store, "There was a teapot.").await];
+    let search = by_words(&t.store);
+    let expected = [garden, teapots[1], teapots[0]];
+    assert_eq!(memories(&search, "garden teapot").await, expected);
+    for _ in 0..30 {
+        say(&t, t.user, "home", "The garden is green.").await;
+    }
+    assert_eq!(memories(&search, "garden teapot").await, expected);
+}
+
+#[tokio::test]
+async fn a_combining_mark_stays_with_its_character() {
+    let t = store().await;
+    let eats = add(&t.store, "ผู้ใช้ชอบกินข้าวผัด").await;
+    // It has both consonants next to each other, and the same mark elsewhere.
+    add(&t.store, "เราพบกันที่ร้านกิ่งไม้").await;
+    let search = by_words(&t.store);
+    assert_eq!(memories(&search, "กิน").await, [eats]);
+    assert_eq!(memories(&search, "กัน").await.len(), 1);
+    let lao = add(&t.store, "ຂ້ອຍມັກກິນເຂົ້າ").await;
+    add(&t.store, "ພວກເຮົາພົບກັນມື້ນີ້").await;
+    assert_eq!(memories(&search, "ກິນ").await, [lao]);
+    let hindi = add(&t.store, "उसे हिन्दी पसंद है").await;
+    assert_eq!(memories(&search, "हिन्दी").await, [hindi]);
+}
+
+#[tokio::test]
+async fn a_long_text_is_searched_from_its_beginning_to_its_end() {
+    let t = store().await;
+    let roses = add(&t.store, "薔薇です。").await;
+    let filler: String = (0..200).filter_map(|n| char::from_u32(0x5000 + n)).collect();
+    let search = by_words(&t.store);
+    let end: String = filler.chars().skip(150).collect();
+    let ends = add(&t.store, &end).await;
+    assert_eq!(memories(&search, &filler).await, [ends]);
+
+    let latin = add(&t.store, "The word is zebra.").await;
+    let words: String = (0..40).map(|n| format!("w{n:02} ")).collect();
+    let mut found = memories(&search, &format!("zebra {words} 薔薇、{filler}")).await;
+    found.sort_unstable();
+    assert_eq!(found, [roses, ends, latin]);
+}
+
+#[tokio::test]
+async fn a_vector_of_other_dimensions_is_missing() {
+    let t = store().await;
+    let tea = add(&t.store, "The user drinks green tea.").await;
+    let with = |dimensions| embedder(&Embeddings { dimensions, ..settings(nowhere()) }).model().to_owned();
+    assert_eq!(with(None), MODEL);
+    assert_eq!(with(Some(256)), format!("{MODEL}@256"));
+    t.store.set_vector(Indexed::Memory, tea, &with(Some(768)), &[1.0, 0.0]).await.unwrap();
+    for (dimensions, count) in [(Some(768), 0), (Some(256), 1), (None, 1)] {
+        let missing = t.store.missing_vectors(Indexed::Memory, &with(dimensions), 10).await.unwrap();
+        assert_eq!(missing.len(), count, "{dimensions:?}");
+    }
+}
+
+#[tokio::test]
+async fn only_the_owners_runs_are_found() {
+    let t = store().await;
+    let guest = add_user(&t.pool, "bob").await;
+    let own = support::worker_run(&t.pool, t.user, "a", "done").await;
+    let other = support::worker_run(&t.pool, guest, "b", "done").await;
+    for run in [own, other] {
+        t.store.set_words(Indexed::Run, run, "Sort the photos").await.unwrap();
+        t.store.set_vector(Indexed::Run, run, MODEL, &[1.0, 0.0]).await.unwrap();
+    }
+    assert_eq!(items(by_words(&t.store).runs("photos", 10).await.unwrap()), [own]);
+    let server = ModelServer::start().await;
+    server.reply(vectors(&[(0, &[1.0, 0.0])]));
+    assert_eq!(items(by_both(&t.store, server.url()).runs("pictures", 10).await.unwrap()), [own]);
 }
 
 #[tokio::test]
