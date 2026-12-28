@@ -26,6 +26,8 @@ const NOW: &str = "{now}";
 const NUMBERS: &str = "{numbers}";
 const DESCRIPTION: &str = "{description}";
 const OUTSIDE_SECTION: &str = "outside content";
+/// Without these a model is offered tools and sent reports that nothing has told it about.
+const BACKGROUND_SECTIONS: [&str; 3] = ["tasks", "delegation", "system events"];
 /// What a section requires that is only for calls described in plain words, or only for the others.
 const PLAIN: &str = "plain_calls";
 const STRUCTURED: &str = "structured_calls";
@@ -69,7 +71,18 @@ impl Prompts {
     pub fn load(data_dir: &Path) -> Result<Self, Error> {
         let dir = data_dir.join("prompts");
 
-        let base = system_prompt(&dir.join("base.txt"), BASE)?;
+        let path = dir.join("base.txt");
+        let base = system_prompt(&path, BASE)?;
+        let lacks = |name: &&str| !base.iter().any(|section| section.name == *name);
+        let missing: Vec<&str> = BACKGROUND_SECTIONS.into_iter().filter(lacks).collect();
+        if !missing.is_empty() {
+            tracing::warn!(
+                "{} lacks the sections {}; take them over from the prompts/base.txt of this version, or the model does not \
+                 know how to use tasks and workers.",
+                path.display(),
+                missing.join(", ")
+            );
+        }
         let worker = system_prompt(&dir.join("worker.txt"), WORKER)?;
 
         let path = dir.join("compaction.txt");

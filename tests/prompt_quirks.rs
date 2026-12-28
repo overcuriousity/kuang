@@ -1,10 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use kuang::engine::context::{estimate, fit};
 use kuang::engine::prompt::Prompts;
 use kuang::store::{Message, Role, ToolCall};
 use kuang::tools::path::marked;
 use kuang::tools::shorten;
+use support::llm::Waits;
 use time::OffsetDateTime;
 
 /// As the engine writes it.
@@ -178,6 +181,25 @@ fn the_outside_content_section_cannot_be_left_out() {
         assert_eq!(text.matches(sentence).count(), usize::from(!own), "{text}");
         assert_eq!(text.contains("My own warning."), own, "{text}");
     }
+}
+
+#[test]
+fn an_override_from_before_workers_and_tasks_is_used_with_a_warning_that_names_what_it_lacks() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("prompts/base.txt");
+    let warned = || {
+        let log = Waits::record();
+        Prompts::load(data.path()).unwrap();
+        log.text()
+    };
+    assert_eq!(warned(), "");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "My own base.\n<!-- section: tasks requires: task -->\nMy tasks.").unwrap();
+    let log = warned();
+    assert!(log.contains(" WARN ") && log.contains(&*path.to_string_lossy()), "{log}");
+    assert!(log.contains("lacks the sections delegation, system events;") && log.lines().count() == 1, "{log}");
+    std::fs::write(&path, include_str!("../prompts/base.txt")).unwrap();
+    assert_eq!(warned(), "");
 }
 
 #[test]
