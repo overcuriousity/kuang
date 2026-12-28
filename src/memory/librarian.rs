@@ -313,10 +313,31 @@ impl Vectors {
         Ok(Ok(()))
     }
 
+    /// An endpoint that takes nothing at all, such as one with another model, says nothing about a text.
+    async fn probe(&self) -> Result<(), LlmError> {
+        self.embedder.documents(&[PROBE.to_owned()]).await.map(|_| ())
+    }
+
+    async fn blame(&self, error: &LlmError) -> Blame {
+        match error {
+            LlmError::ContextTooLarge | LlmError::Status(400 | 413 | 422) => Blame::Text,
+            LlmError::Unreachable => Blame::Endpoint,
+            // Most often about the key, but a filter in front of the endpoint can say it about a text.
+            LlmError::Unauthorized | LlmError::RateLimited { .. } => {
+                if self.probe().await.is_ok() {
+                    Blame::Unclear
+                } else {
+                    Blame::Endpoint
+                }
+            }
+            LlmError::TimedOut | LlmError::BadResponse(_) | LlmError::Status(_) => Blame::Unclear,
+        }
+    }
+
     /// The batch is not empty.
     async fn make(&self, mut batch: Vec<Missing>) -> Result<(), Error> {
         let Err(error) = self.ask(&batch).await? else { return Ok(()) };
-        let blame = Blame::of(&error);
+        let blame = self.blame(&error).await;
         if blame == Blame::Endpoint {
             return Err(failure(&error));
         }
@@ -333,9 +354,8 @@ impl Vectors {
 
     async fn make_alone(&self, missing: Missing, failures: u32) -> Result<(), Error> {
         let (kind, item) = (missing.kind, missing.item);
-        // An endpoint that takes nothing at all, such as one with another model, says nothing about this text. Asked
-        // before, because it may be the text that ends the endpoint.
-        if let Err(error) = self.embedder.documents(&[PROBE.to_owned()]).await {
+        // Before the text, because that may end the endpoint.
+        if let Err(error) = self.probe().await {
             self.doubt(missing, failures);
             return Err(failure(&error));
         }
@@ -343,7 +363,7 @@ impl Vectors {
             self.doubtful().remove(&(kind, item));
             return Ok(());
         };
-        let blame = Blame::of(&error);
+        let blame = self.blame(&error).await;
         let failures = match blame {
             Blame::Text => MOST_FAILURES,
             Blame::Unclear => failures + 1,
@@ -402,16 +422,6 @@ enum Blame {
     Endpoint,
     /// It can be a bad moment of the endpoint, or a text that it cannot cope with.
     Unclear,
-}
-
-impl Blame {
-    fn of(error: &LlmError) -> Self {
-        match error {
-            LlmError::ContextTooLarge | LlmError::Status(400 | 413 | 422) => Self::Text,
-            LlmError::RateLimited { .. } | LlmError::Unauthorized | LlmError::Unreachable => Self::Endpoint,
-            LlmError::TimedOut | LlmError::BadResponse(_) | LlmError::Status(_) => Self::Unclear,
-        }
-    }
 }
 
 fn failure(error: &LlmError) -> Error {

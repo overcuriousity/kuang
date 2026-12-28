@@ -315,6 +315,57 @@ async fn an_endpoint_that_refuses_everything_is_no_reason_to_leave_a_text_out() 
     }
 }
 
+#[tokio::test]
+async fn a_text_that_is_too_long_is_left_out_at_once() {
+    fn too_large(body: &Value) -> (Duration, Reply) {
+        if says(body, "tea") { (Duration::ZERO, Reply::Status(413, "{}".into())) } else { endpoint(body) }
+    }
+    fn too_many_tokens(body: &Value) -> (Duration, Reply) {
+        let error = r#"{"error": {"message": "This model's maximum context length is 512 tokens."}}"#;
+        if says(body, "tea") { (Duration::ZERO, Reply::Status(400, error.into())) } else { endpoint(body) }
+    }
+    for script in [too_large as Script, too_many_tokens] {
+        let (t, server) = (store().await, ModelServer::start().await);
+        server.follow(script);
+        remember(&t.store, "The user likes tea.", false).await;
+        let good = remember(&t.store, "Tom is a cat.", false).await;
+        let job = vectors_of(&t.store, &embeddings(server.url()));
+        assert_eq!(persist(&job).await, 0, "without a pause");
+        assert_eq!(with_vectors(&t).await, [good]);
+        assert_eq!(server.requests().iter().filter(|body| says(body, "tea")).count(), 2);
+    }
+}
+
+/// As a filter in front of the endpoint does it.
+#[tokio::test]
+async fn a_text_that_is_forbidden_does_not_stop_the_others() {
+    fn forbids(body: &Value) -> (Duration, Reply) {
+        if says(body, "tea") { (Duration::ZERO, Reply::Status(403, "{}".into())) } else { endpoint(body) }
+    }
+    let (t, server) = (store().await, ModelServer::start().await);
+    server.follow(forbids);
+    remember(&t.store, "The user likes tea.", false).await;
+    let good = remember(&t.store, "Tom is a cat.", false).await;
+    let job = vectors_of(&t.store, &embeddings(server.url()));
+    assert_eq!(persist(&job).await, 4, "in the batch and three times alone");
+    assert_eq!(with_vectors(&t).await, [good]);
+}
+
+#[tokio::test]
+async fn a_refused_key_is_no_reason_to_leave_a_text_out() {
+    let (t, server) = (store().await, ModelServer::start().await);
+    server.follow(|_| (Duration::ZERO, Reply::Status(403, "{}".into())));
+    let id = remember(&t.store, "The user likes tea.", false).await;
+    let job = vectors_of(&t.store, &embeddings(server.url()));
+    for _ in 0..6 {
+        let error = job.next(OffsetDateTime::now_utc()).await.unwrap_err().to_string();
+        assert_eq!(error, "The embeddings endpoint refused the key. Check api_key.");
+    }
+    server.follow(endpoint);
+    finish(&job).await;
+    assert_eq!(with_vectors(&t).await, [id]);
+}
+
 /// Whether one of the texts of the request says this.
 fn says(body: &Value, word: &str) -> bool {
     body["input"].as_array().unwrap().iter().any(|text| text.as_str().unwrap().contains(word))

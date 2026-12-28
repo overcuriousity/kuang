@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use kuang::config::Embeddings;
 use kuang::llm::LlmError;
-use kuang::memory::embed::Embedder;
+use kuang::memory::embed::{Embedder, sentence};
 use kuang::memory::search::{Found, Search};
 use kuang::store::changes::Undone;
 use kuang::store::index::Indexed;
@@ -265,7 +265,6 @@ async fn a_vector_of_another_length_is_refused() {
         (raw(r#"{"data":[{"index":0,"embedding":[1,0]},{"index":1,"embedding":"AACAPw=="}]}"#), "list of numbers"),
         (raw("{}"), "no vectors"),
         (raw("no JSON"), "JSON"),
-        (Reply::Status(400, r#"{"error":"input is larger than the context size"}"#.into()), "max_chars"),
     ] {
         server.reply(reply);
         match plain.documents(&texts).await {
@@ -275,6 +274,11 @@ async fn a_vector_of_another_length_is_refused() {
             other => panic!("{why}: {other:?}"),
         }
     }
+
+    server.reply(Reply::Status(400, r#"{"error":"input is larger than the context size"}"#.into()));
+    let too_long = plain.documents(&texts).await.unwrap_err();
+    assert_eq!(too_long, LlmError::ContextTooLarge);
+    assert!(sentence(&too_long).contains("Lower max_chars or batch"));
 
     // Between two requests, and against what is set.
     let single = embedder(&Embeddings { batch: 1, ..settings(server.url()) });

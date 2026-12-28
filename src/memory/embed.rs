@@ -89,15 +89,7 @@ impl Embedder {
         if let Some(dimensions) = self.settings.dimensions {
             body["dimensions"] = dimensions.into();
         }
-        let mut reading = http.post(&body).await.map_err(|error| match error {
-            // Its own sentence is about conversations.
-            LlmError::ContextTooLarge => LlmError::BadResponse(
-                "The request is too large for the embeddings endpoint. Lower max_chars or batch in \
-                 app.memory.embeddings."
-                    .to_owned(),
-            ),
-            other => other,
-        })?;
+        let mut reading = http.post(&body).await?;
         let mut answer = Vec::new();
         while reading.read_into(&mut answer, false).await? {
             if answer.len() > ANSWER_BYTES_PER_TEXT.saturating_mul(count) {
@@ -115,9 +107,16 @@ impl Embedder {
     }
 }
 
-/// The sentences of the client are about the model server, which is another one.
+/// The sentences of the client are about the model server, which is another one, and about conversations.
 pub fn sentence(error: &LlmError) -> String {
-    error.to_string().replace("The model server", "The embeddings endpoint")
+    match error {
+        LlmError::ContextTooLarge => {
+            "The request is too large for the embeddings endpoint. Lower max_chars or batch in \
+                                      app.memory.embeddings."
+                .to_owned()
+        }
+        other => other.to_string().replace("The model server", "The embeddings endpoint"),
+    }
 }
 
 /// Servers may answer in any order, and only the index says which text a vector is of.
