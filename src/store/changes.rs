@@ -205,17 +205,23 @@ impl Store {
                 Kind::Skill => skills::standing(&mut tx, item).await?,
                 Kind::Version => skills::version_standing(&mut tx, item).await?,
             };
-            if present.as_ref() != Some(&after) {
+            let was_left = before.as_ref() == Some(&after);
+            let in_place = match (&present, kind) {
+                (Some(present), Kind::Memory) if was_left => memories::is_in_place(present, &after)?,
+                _ => present.as_ref() == Some(&after),
+            };
+            let Some(present) = present.filter(|_| in_place) else {
                 later = later.max(last_change(&mut tx, kind, item).await?);
                 continue;
-            }
+            };
             let restored = match (before, kind) {
+                _ if was_left => present.clone(),
                 (Some(before), _) => before,
                 (None, Kind::Memory) => memories::taken_back(&after)?,
                 (None, Kind::Skill) => skills::taken_back()?,
                 (None, Kind::Version) => skills::version_taken_back()?,
             };
-            back.push(Changed { kind, item, before: Some(after), after: restored });
+            back.push(Changed { kind, item, before: Some(present), after: restored });
         }
         if let Some(later) = later {
             return Ok(Undone::Later(later));

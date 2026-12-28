@@ -14,7 +14,7 @@ use time::OffsetDateTime;
 
 use crate::error::Error;
 use crate::llm::{LlmError, Pool, estimate};
-use crate::memory::asking::{Answer, Asker, Failure, NO_ANSWER, Question, is_an_example};
+use crate::memory::asking::{Answer, Asker, NO_ANSWER, Question, is_an_example};
 use crate::memory::librarian::{Did, Job};
 use crate::memory::valid;
 use crate::store::harvests::{Harvested, Stretch, Unusable};
@@ -53,7 +53,8 @@ pub struct HarvestParts {
 
 pub struct Harvest {
     parts: HarvestParts,
-    /// In bytes, what the model could read in time and within its limits. Only in memory, because it can be faster after a restart.
+    /// In bytes, what the model could read in time and within its limits. Only in memory, because it can be faster after
+    /// a restart.
     most_bytes: AtomicUsize,
 }
 
@@ -105,17 +106,29 @@ impl Harvest {
         }
         let asker = Asker { backends, redactor, too_long: TOO_LONG };
         let text = format!("{transcript}{END}");
-        let asked = Question { system: prompt, text, schema: &schema, max_tokens, tried: stretch.tried };
+        let tried = stretch.tried;
+        let asked = Question { system: prompt, text, schema: &schema, max_tokens, tried };
         let Answer { object, backend, usage } = match asker.ask(asked).await? {
             Ok(answer) => answer,
-            Err(Failure { error, is_about_the_text, sentence, backend }) => {
+            Err(failure) => {
+                let why = |counts| Unusable {
+                    counts,
+                    sentence: failure.sentence.clone(),
+                    backend: failure.backend.clone(),
+                    usage: Default::default(),
+                };
+                if !tried {
+                    store.fail_harvest(&stretch, why(false), now + started.elapsed()).await?;
+                }
+                let is_about_the_text = tried || asker.is_about_the_text(&failure).await;
                 // Some providers limit the tokens of each minute, and a small request still has room in that.
-                let is_too_much =
-                    matches!(error, LlmError::TimedOut | LlmError::ContextTooLarge | LlmError::RateLimited { .. });
+                let is_too_much = matches!(
+                    failure.error,
+                    LlmError::TimedOut | LlmError::ContextTooLarge | LlmError::RateLimited { .. }
+                );
                 let counts = is_about_the_text && !(is_too_much && self.shorten(&mut stretch, room, &transcript));
-                let why = Unusable { counts, sentence: sentence.clone(), backend, usage: Default::default() };
-                self.give_up(&stretch, why, now + started.elapsed()).await?;
-                return if is_about_the_text { Ok(()) } else { Err(Error::Endpoint(sentence)) };
+                self.give_up(&stretch, why(counts), now + started.elapsed()).await?;
+                return if is_about_the_text { Ok(()) } else { Err(Error::Endpoint(failure.sentence)) };
             }
         };
         let backend = Some(backend);

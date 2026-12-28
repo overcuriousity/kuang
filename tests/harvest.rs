@@ -876,6 +876,23 @@ async fn a_stop_during_the_request_saves_nothing_twice() {
     assert_eq!(b.memories().await.len(), 1);
 }
 
+/// The small request can bring the server down, or give way to a run.
+#[tokio::test]
+async fn a_failure_is_saved_before_the_small_request() {
+    let mut b = bench().await;
+    let thread = b.thread("a").await;
+    b.say(thread, &[User("I live in Bonn, near the river.")]).await;
+    b.server.reply(Reply::Status(500, "{}".into()));
+    b.server.reply(Reply::Slow(std::time::Duration::from_secs(60)));
+    let job = b.job();
+    tokio::select! {
+        done = job.next(LATER) => panic!("it ended first: {done:?}"),
+        () = until(|| b.server.requests().len() == 2) => {}
+    }
+    b.t.reopen().await;
+    assert_eq!(b.harvests().await, [("trying".to_owned(), 0, 0, 0)]);
+}
+
 #[tokio::test]
 async fn a_stretch_that_was_read_in_the_meantime_saves_nothing() {
     let b = bench().await;

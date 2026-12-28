@@ -61,14 +61,20 @@ pub fn any_of(terms: &[String]) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" OR "))
 }
 
-/// Endings differ between the forms of a word. A number has none.
 fn term(word: &str) -> String {
+    start_of(word).map_or_else(|| quoted(word), |start| format!("{}*", quoted(&start)))
+}
+
+/// Endings differ between the forms of a word. Nothing if it is only found as it is: a number has no ending.
+fn start_of(word: &str) -> Option<String> {
     let length = word.chars().count();
-    if length < SHORTEST_CUT || word.chars().any(char::is_numeric) {
-        return quoted(word);
-    }
-    let start: String = word.chars().take(length - CUT).collect();
-    format!("{}*", quoted(&start))
+    let is_cut = length >= SHORTEST_CUT && !word.chars().any(char::is_numeric);
+    is_cut.then(|| word.chars().take(length - CUT).collect())
+}
+
+/// Whether a search for the one word finds the other. Both are as [`words_at`] gives them.
+pub(super) fn is_start_of(word: &str, other: &str) -> bool {
+    start_of(word).map_or_else(|| word == other, |start| other.starts_with(&start))
 }
 
 /// In quotation marks nothing has a meaning for FTS5, and no run has such a mark in it.
@@ -206,7 +212,7 @@ fn places(chars: &[char], terms: &[String]) -> Vec<(Range<usize>, usize)> {
 }
 
 /// The words as [`runs`] parts them, each character of a script without spaces for itself, with their places.
-fn words_at(chars: &[char]) -> Vec<(Range<usize>, String)> {
+pub(super) fn words_at(chars: &[char]) -> Vec<(Range<usize>, String)> {
     let mut words: Vec<(Range<usize>, String)> = Vec::new();
     // Whether the last word goes on, and whether it is one of a script without spaces.
     let mut open: Option<bool> = None;

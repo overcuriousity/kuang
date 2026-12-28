@@ -105,6 +105,13 @@ pub(crate) struct Beside {
     pub(crate) is_mutual: bool,
 }
 
+impl Beside {
+    /// Those that need not be compared again once there is an answer.
+    pub(crate) fn compared(&self) -> Vec<i64> {
+        if self.is_mutual { vec![self.memory, self.nearest] } else { vec![self.memory] }
+    }
+}
+
 impl Store {
     /// It waits for approval if content from outside was in view and the owner has not stated it. Refused when it is
     /// said to be stated with such content in view, but is not what was quoted.
@@ -185,12 +192,14 @@ impl Store {
 
     /// Puts one memory in the place of two, or one of them in the place of the other. All stay, and undoing the change
     /// brings them back. False, with nothing changed, when one is no longer active, when what the owner has stated would
-    /// go, or when some memory, whatever its state is, says the new text already.
+    /// go, when some memory, whatever its state is, says the new text already, or when there would be a new text and one
+    /// of the two is from outside. Those in `compared` then count as that, also once the change is undone.
     pub async fn merge(
         &self,
         first: i64,
         second: i64,
         relation: &Relation,
+        compared: &[i64],
         now: OffsetDateTime,
     ) -> Result<bool, Error> {
         let mut tx = self.write().await?;
@@ -206,16 +215,19 @@ impl Store {
             _ if first == second => return Ok(false),
             Relation::FirstSaysAll if !other.stated => into(&one, &other)?,
             Relation::SecondSaysAll if !one.stated => into(&other, &one)?,
-            Relation::BothNeeded(text) if !one.stated && !other.stated && same_as(&mut tx, text).await?.is_empty() => {
+            // The owner has approved what came from outside as it was written, and not a new sentence.
+            Relation::BothNeeded(text)
+                if ![&one, &other].iter().any(|memory| memory.stated || memory.outside)
+                    && same_as(&mut tx, text).await?.is_empty() =>
+            {
                 let new = NewMemory {
                     content: text.clone(),
                     source: Source::Merge,
                     stated: false,
-                    outside: one.outside || other.outside,
+                    outside: false,
                     quote: None,
                     asked: None,
                 };
-                // Also with content from outside, because the owner has approved that.
                 let state = MemoryState::Active;
                 let id = insert(&mut tx, &new, state, now).await?;
                 let standing = Standing { state, stated: false, replaced_by: None };
@@ -226,11 +238,25 @@ impl Store {
         };
         let change = NewChange { what: What::Merged, by: Source::Merge, run: None, undoes: None, now };
         record(&mut tx, change, &items).await?;
-        // For the case that it is undone.
-        sqlx::query!("UPDATE memories SET compared = 1 WHERE id IN (?, ?)", first, second).execute(&mut *tx).await?;
+        for memory in compared {
+            sqlx::query!("UPDATE memories SET compared = 1 WHERE id = ?", memory).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         self.nudge_librarian();
         Ok(true)
+    }
+
+    /// Whether a change has merged these two before. If both are active, that was undone.
+    pub(crate) async fn were_merged(&self, one: i64, other: i64) -> Result<bool, Error> {
+        let merged = sqlx::query_scalar!(
+            r#"SELECT c.id AS "id!" FROM changes c
+               JOIN changed a ON a.change_id = c.id AND a.kind = 'memory' AND a.item = ?
+               JOIN changed b ON b.change_id = c.id AND b.kind = 'memory' AND b.item = ?
+               WHERE c.what = 'merged' LIMIT 1"#,
+            one,
+            other
+        );
+        Ok(merged.fetch_optional(&self.pool).await?.is_some())
     }
 
     /// The oldest active memory that was not compared yet and has a vector by this model, and whether a model has failed
@@ -261,7 +287,8 @@ impl Store {
     }
 
     /// Notes that a model gave nothing that can be used about the two. They are compared again after a pause, or both
-    /// stay as they are once that has counted the third time.
+    /// stay as they are once that has counted the third time. The tries are those of the memory, whichever is the nearest
+    /// one by then, so that no memory can lead to more of them.
     pub(crate) async fn fail_comparison(&self, beside: Beside, counts: bool, now: OffsetDateTime) -> Result<(), Error> {
         let Beside { memory, nearest, is_mutual } = beside;
         let mut tx = self.write().await?;
@@ -533,6 +560,13 @@ pub(super) async fn set_standing(db: &mut SqliteConnection, id: i64, standing: &
     } else {
         drop_words(db, Indexed::Memory, id).await
     }
+}
+
+/// Whether a memory that a change has left as it was is still where it was. That the owner has stated it since is no
+/// reason to keep the change.
+pub(super) fn is_in_place(now: &Value, then: &Value) -> Result<bool, Error> {
+    let (now, then) = (read(now)?, read(then)?);
+    Ok((now.state, now.replaced_by) == (then.state, then.replaced_by))
 }
 
 /// What becomes of a memory when the change that added it is undone.

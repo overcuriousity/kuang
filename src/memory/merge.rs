@@ -12,7 +12,8 @@ use time::OffsetDateTime;
 
 use crate::error::Error;
 use crate::llm::Pool;
-use crate::memory::asking::{Answer, Asker, Failure, NO_ANSWER, Question, is_an_example};
+use crate::memory::asking::{Answer, Asker, NO_ANSWER, Question, is_an_example};
+use crate::memory::details::Details;
 use crate::memory::embed::Embedder;
 use crate::memory::librarian::{Did, Job};
 use crate::memory::search::similarity;
@@ -52,8 +53,8 @@ pub struct Merges {
 enum Step {
     /// Nothing is near enough to it.
     Alone(i64),
-    /// The owner has stated both, so no answer would change anything.
-    BothStated(Beside),
+    /// The owner has stated both, so no answer would change anything, or has undone it when they were merged before.
+    Settled(Beside),
     Ask(Box<Pair>),
 }
 
@@ -87,8 +88,11 @@ impl Merges {
         else {
             return Ok(None);
         };
+        if store.were_merged(older.id, newer.id).await? {
+            return Ok(Some(Step::Settled(beside)));
+        }
         Ok(Some(match (older.stated, newer.stated) {
-            (true, true) => Step::BothStated(beside),
+            (true, true) => Step::Settled(beside),
             (false, true) => Step::Ask(Box::new(Pair { first: newer, second: older, beside, tried })),
             _ => Step::Ask(Box::new(Pair { first: older, second: newer, beside, tried })),
         }))
@@ -99,25 +103,29 @@ impl Merges {
         let MergeParts { store, backends, prompt, redactor, .. } = &self.parts;
         let Pair { first, second, beside, tried } = *pair;
         // As JSON, so that no text can end its quotation.
-        let quoted = |memory: &Memory| json!(readable(&redactor.clean(&memory.content)));
-        let text = format!("First: {}\nSecond: {}\n\n{END}", quoted(&first), quoted(&second));
+        let shown = [&first, &second].map(|memory| readable(&redactor.clean(&memory.content)));
+        let text = format!("First: {}\nSecond: {}\n\n{END}", json!(shown[0]), json!(shown[1]));
         let schema = schema();
         let max_tokens = backends.longest_answer(MAX_TOKENS);
         let asker = Asker { backends, redactor, too_long: TOO_LONG };
         let asked = Question { system: prompt, text, schema: &schema, max_tokens, tried };
         let Answer { object, backend, usage } = match asker.ask(asked).await? {
             Ok(answer) => answer,
-            Err(Failure { is_about_the_text, sentence, .. }) => {
-                self.give_up(beside, is_about_the_text, &sentence, now + started.elapsed()).await?;
-                return if is_about_the_text { Ok(()) } else { Err(Error::Endpoint(sentence)) };
+            Err(failure) => {
+                if !tried {
+                    store.fail_comparison(beside, false, now + started.elapsed()).await?;
+                }
+                let counts = tried || asker.is_about_the_text(&failure).await;
+                self.give_up(beside, counts, &failure.sentence, now + started.elapsed()).await?;
+                return if counts { Ok(()) } else { Err(Error::Endpoint(failure.sentence)) };
             }
         };
         let most_chars = [&first, &second].map(|memory| memory.content.chars().count()).into_iter().max();
         let most_chars = most_chars.unwrap_or_default().max(MOST_CHARS);
-        let Some(relation) = object.and_then(|object| self.relation(&object, most_chars)) else {
+        let Some(relation) = object.and_then(|object| self.relation(&object, &shown, most_chars)) else {
             return self.give_up(beside, true, NO_ANSWER, now + started.elapsed()).await;
         };
-        let is_merged = store.merge(first.id, second.id, &relation, now).await?;
+        let is_merged = store.merge(first.id, second.id, &relation, &beside.compared(), now).await?;
         if !is_merged {
             store.set_compared(beside).await?;
         }
@@ -131,15 +139,19 @@ impl Merges {
         self.parts.store.fail_comparison(beside, counts, now).await
     }
 
-    /// Nothing if the answer has not the form that was asked for.
-    fn relation(&self, object: &Value, most_chars: usize) -> Option<Relation> {
+    /// Nothing if the answer has not the form that was asked for. One by which something would be invented or lost counts
+    /// as different, because two memories are better than a wrong one.
+    fn relation(&self, object: &Value, shown: &[String; 2], most_chars: usize) -> Option<Relation> {
+        let [first, second] = shown.each_ref().map(|text| Details::of(text));
+        let or_different = |is_sound: bool, relation| if is_sound { relation } else { Relation::Different };
         Some(match object["relation"].as_str()? {
-            FIRST_SAYS_ALL => Relation::FirstSaysAll,
-            SECOND_SAYS_ALL => Relation::SecondSaysAll,
+            FIRST_SAYS_ALL => or_different(first.has_all_of(&second), Relation::FirstSaysAll),
+            SECOND_SAYS_ALL => or_different(second.has_all_of(&first), Relation::SecondSaysAll),
             DIFFERENT => Relation::Different,
-            // Two memories are better than a bad one.
             BOTH_NEEDED => {
-                self.merged(object["text"].as_str()?, most_chars).map_or(Relation::Different, Relation::BothNeeded)
+                let text = self.merged(object["text"].as_str()?, most_chars);
+                let text = text.filter(|text| Details::of(text).joins([&first, &second]));
+                text.map_or(Relation::Different, Relation::BothNeeded)
             }
             _ => return None,
         })
@@ -167,7 +179,7 @@ impl Job for Merges {
         match self.step(now).await? {
             None => return Ok(Did::Nothing),
             Some(Step::Alone(memory)) => self.parts.store.set_alone(memory).await?,
-            Some(Step::BothStated(beside)) => self.parts.store.set_compared(beside).await?,
+            Some(Step::Settled(beside)) => self.parts.store.set_compared(beside).await?,
             Some(Step::Ask(pair)) => self.ask(pair, now).await?,
         }
         Ok(Did::Something)

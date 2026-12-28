@@ -258,6 +258,8 @@ impl Turn {
         let did = tokio::select! {
             biased;
             did = self.job.next(now) => did,
+            // If the job had just saved its answer, `due_since` is that of work that is done, and what it has to ask
+            // next waits less than the longest wait. Only the job could tell, and it is not worth asking it.
             () = run_wants_it => return Ok(None),
         };
         self.due_since = None;

@@ -35,10 +35,10 @@ pub(super) struct Answer {
     pub(super) usage: Usage,
 }
 
+/// To be saved before [`Asker::is_about_the_text`], which can end in the middle: then it is known the next time that this
+/// text has failed.
 pub(super) struct Failure {
     pub(super) error: LlmError,
-    /// Whether the model would have answered to something else, so that this counts as a try.
-    pub(super) is_about_the_text: bool,
     pub(super) sentence: String,
     pub(super) backend: Option<String>,
 }
@@ -60,7 +60,6 @@ impl Asker<'_> {
                 Ok(Answer { object, backend, usage: completion.usage })
             }
             Err(error) => Err(Failure {
-                is_about_the_text: tried || self.is_about_the_text(&error).await,
                 sentence: self.sentence(&error),
                 backend: Some(error.backend).filter(|name| !name.is_empty()),
                 error: error.error,
@@ -82,9 +81,10 @@ impl Asker<'_> {
         self.backends.call(&request, &mut |_| {}).await.map(|_| ())
     }
 
-    /// A model that is away or takes nothing says nothing about the text, which would otherwise be passed over.
-    async fn is_about_the_text(&self, error: &PoolError) -> bool {
-        match error.error {
+    /// Whether the model would have answered to something else, so that this counts as a try of a text that has not
+    /// failed before. One that is away or takes nothing says nothing about the text, which would otherwise be passed over.
+    pub(super) async fn is_about_the_text(&self, failure: &Failure) -> bool {
+        match failure.error {
             LlmError::ContextTooLarge => true,
             LlmError::Unreachable | LlmError::Unauthorized | LlmError::RateLimited { .. } => false,
             LlmError::TimedOut | LlmError::BadResponse(_) | LlmError::Status(_) => self.probe().await.is_ok(),

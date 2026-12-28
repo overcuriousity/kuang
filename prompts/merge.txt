@@ -15,7 +15,7 @@ Facts with nearly the same words can be different: another name, place, number o
 
 Answer with one JSON object and nothing else: {"relation": "...", "text": "..."}
 - relation: one of the four words above.
-- text: only for "both_needed", otherwise "". One sentence with everything that the two facts say and nothing else, in their language, with at most 300 characters.
+- text: only for "both_needed", otherwise "". One sentence with everything that the two facts say and nothing else, in their language and as far as possible in their words, with at most 300 characters. It has every name and every number of both, written in the same way.
 
 # Examples
 

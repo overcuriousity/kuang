@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.id AS \"id!\" FROM changes c\n               JOIN changed a ON a.change_id = c.id AND a.kind = 'memory' AND a.item = ?\n               JOIN changed b ON b.change_id = c.id AND b.kind = 'memory' AND b.item = ?\n               WHERE c.what = 'merged' LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6a3f9dfbd90a3555c631f6a24fc812c9d02375e7d59673ad3666f68589e904a3"
+}

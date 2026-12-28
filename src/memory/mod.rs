@@ -1,6 +1,7 @@
 //! What Kuang keeps of what it has learned.
 
 mod asking;
+mod details;
 pub mod embed;
 pub mod harvest;
 pub mod librarian;
