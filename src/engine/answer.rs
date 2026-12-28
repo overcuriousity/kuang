@@ -188,8 +188,8 @@ impl Engine {
         // What the model said itself after it had read something from outside is not from there.
         let messages = messages.iter().filter(|m| m.outside && m.role != Role::Assistant).map(|m| m.content.as_str());
         let summary = summary.iter().filter(|s| s.outside).map(|s| s.content.as_str());
-        let tasks = frame.tasks.iter().flat_map(|tasks| &tasks.outside).map(String::as_str);
-        let memories = frame.memories.iter().flat_map(|memories| &memories.outside).map(String::as_str);
+        let tasks = frame.lists.tasks.iter().flat_map(|tasks| &tasks.outside).map(String::as_str);
+        let memories = frame.lists.memories.iter().flat_map(|memories| &memories.outside).map(String::as_str);
         let (own, quoted) = Outside::new(summary.chain(messages).chain(memories).chain(tasks)).split(found);
         let names = |calls: &[Rescued]| calls.iter().map(|c| c.call.name.clone()).collect::<Vec<_>>();
         if !own.is_empty() {

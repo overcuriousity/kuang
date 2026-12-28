@@ -12,7 +12,7 @@ use kuang::store::{Role, Run, RunStatus, Step, StepKind, StepStatus, Task, TaskF
 use kuang::tools::args::{check_args, coerce_args};
 use kuang::tools::defs::defs;
 use kuang::tools::translate::{Translated, read};
-use kuang::tools::{tasks, workers};
+use kuang::tools::{skills, tasks, workers};
 use serde_json::{Map, Value, json};
 use support::engine::{Fixture, calls, engine_with, failed, until};
 use support::model_server::{ModelServer, Reply};
@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 const TASK: &str = "task";
 const WORKER: &str = "worker_delegation";
+const SKILL: &str = "skill";
 const NOT_TRANSLATED: &str = "This call could not be understood; make it again in simpler words, with one thing in \
 each call.";
 const ALONE: &str = "Give description and nothing else, as a text that says what is to be done.";
@@ -347,7 +348,8 @@ async fn the_translator_is_given_what_it_needs_and_nothing_of_the_conversation()
     let text = prompt(&f, 4);
     assert!(text.contains("There are no open workers.") && text.ends_with("Find secret {now} moss"), "{text}");
     assert!(
-        text.contains("orchestrator: worker_delegation, task, append_memory;") && !text.contains("Water the moss"),
+        text.contains("orchestrator: worker_delegation, task, append_memory, skill;")
+            && !text.contains("Water the moss"),
         "{text}"
     );
     for left in ["{arguments}", "{numbers}", "{description}"] {
@@ -439,6 +441,12 @@ fn the_tools_take_every_example_of_the_prompts() {
     assert!(calls.len() > 12 && updates.contains(&&weekly), "{calls:?}");
     assert!(updates.iter().all(|args| args["execution_mode"].is_null()), "{updates:?}");
 
+    let skill = include_str!("../prompts/translate_skill.txt");
+    let calls = taken(SKILL, skill, |args| skills::Asked::read(args).map(drop));
+    let action = |wanted: &str| calls.iter().filter(|args| args["action"] == wanted).count();
+    assert!(action("add") > 2 && action("read") > 0 && action("search") > 0, "{calls:?}");
+    assert!(examples(skill).iter().any(|(_, answers)| matches!(&answers[..], [Translated::Refused(_)])));
+
     let calls = taken(WORKER, worker, |args| workers::Asked::read(args, now, "UTC").map(drop));
     assert!(calls.len() > 9 && calls.iter().any(|args| args["context"].is_array()), "{calls:?}");
     let asks = |(_, answers): &(&str, Vec<Translated>)| {
@@ -479,6 +487,12 @@ async fn the_model_is_shown_one_argument_and_may_copy_the_form_it_sees_later() {
     for tool in request["tools"].as_array().unwrap() {
         let (name, parameters) = (&tool["function"]["name"], &tool["function"]["parameters"]);
         let names: Vec<&String> = parameters["properties"].as_object().unwrap().keys().collect();
+        if name == SKILL {
+            // Reading and searching need no more words than the arguments.
+            assert_eq!(names, ["action", "description", "skill_name", "query"]);
+            assert_eq!(parameters["required"], json!(["action"]));
+            continue;
+        }
         let is_plain = [TASK, WORKER].contains(&name.as_str().unwrap());
         assert_eq!(names == ["description"], is_plain, "{name}: {names:?}");
         assert_eq!(parameters["required"] == json!(["description"]), is_plain);
@@ -497,6 +511,37 @@ async fn the_model_is_shown_one_argument_and_may_copy_the_form_it_sees_later() {
     let run = f.ask("go").await;
     assert_eq!(f.steps(&run).await, ["model done", "tool done", "model done"]);
     assert_eq!(contents(&f).await, ["Water the moss", "Rest"]);
+}
+
+#[tokio::test]
+async fn a_skill_is_described_only_when_it_is_saved() {
+    let f = plain().await;
+    let saved = json!({"action": "add", "skill_name": "backup", "summary": "Saves a database",
+                       "documentation": "1. Run it\n2. Look"});
+    // With the action or without it.
+    for asked in [json!({"action": "add", "description": "Run it, then look"}), json!({"description": "Run it"})] {
+        f.server.reply(calls(&[(SKILL, asked)]));
+        f.server.reply(answer(&saved));
+        f.server.reply(Reply::Text("Done.".into()));
+        let run = f.ask("go").await;
+        assert_eq!(f.steps(&run).await, ["model done", "translation done", "tool done", "model done"]);
+    }
+    let documentation = f.store.store.skill("backup").await.unwrap().unwrap().current.unwrap().documentation;
+    assert_eq!(documentation, "1. Run it\n2. Look");
+    let text = prompt(&f, 1);
+    assert!(text.contains("There are no skills yet.") && text.ends_with("Run it, then look"), "{text}");
+    assert!(text.contains("- documentation (text): "), "{text}");
+    // So that a change gets the name that is there.
+    assert!(prompt(&f, 4).contains("Names of the skills there are: backup."), "{}", prompt(&f, 4));
+
+    f.server.reply(calls(&[(SKILL, json!({"action": "read", "skill_name": "backup"}))]));
+    f.server.reply(Reply::Text("Done.".into()));
+    let run = f.ask("go").await;
+    assert_eq!(f.steps(&run).await, ["model done", "tool done", "model done"]);
+    f.server.reply(calls(&[(SKILL, json!({"action": "read", "description": "How to save it"}))]));
+    f.server.reply(Reply::Text("Done.".into()));
+    let run = f.ask("go").await;
+    assert_eq!(f.steps(&run).await, ["model done", "tool failed", "model done"]);
 }
 
 #[tokio::test]
@@ -719,7 +764,7 @@ async fn a_worker_describes_its_calls_in_plain_words_too() {
     let text = prompt(&f, before + 1);
     // It knows only those that it has started, and these have fewer tools.
     assert!(
-        text.contains("There are no open workers.") && text.contains("orchestrator: task, append_memory;"),
+        text.contains("There are no open workers.") && text.contains("orchestrator: task, append_memory, skill;"),
         "{text}"
     );
     let system = f.server.requests()[before]["messages"][0]["content"].as_str().unwrap().to_owned();

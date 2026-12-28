@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM skills\n               WHERE (?1 IS NULL OR state = ?1) AND (NOT ?2 OR (state = 'active' AND version_id IS NOT NULL))\n               ORDER BY name LIMIT ?3",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "572e6bbfcc310eaf43ab32a3a2ec7d7dbd9e4250219be5cde20185c04b81428e"
+}

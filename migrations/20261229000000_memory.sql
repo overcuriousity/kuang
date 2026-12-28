@@ -27,7 +27,7 @@ CREATE TABLE skill_versions (
   created_at TEXT NOT NULL, UNIQUE (skill_id, version), UNIQUE (run_id, asked_message, asked_call));
 CREATE TABLE skill_reads (
   run_id INTEGER NOT NULL REFERENCES runs(id), version_id INTEGER NOT NULL REFERENCES skill_versions(id),
-  PRIMARY KEY (run_id, version_id));
+  PRIMARY KEY (version_id, run_id)) WITHOUT ROWID;
 
 CREATE TABLE changes (
   id INTEGER PRIMARY KEY,

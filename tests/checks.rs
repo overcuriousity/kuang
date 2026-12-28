@@ -197,6 +197,18 @@ fn a_saved_memory_is_no_claim_that_a_file_was_changed() {
 }
 
 #[test]
+fn a_saved_skill_is_no_claim_that_a_file_was_changed() {
+    let open = |action: &str, status| {
+        let call = call("skill", json!({"action": action}), status, "ok");
+        Question::open(&facts(&["skill", "write_file"], vec![call], "I have written that down."))
+    };
+    assert_eq!(open("add", StepStatus::Done), [ClaimedLookup]);
+    assert_eq!(open("add", StepStatus::Failed), [ClaimedLookup, ClaimedChange]);
+    // What a skill says about a file is not what is in there now.
+    assert_eq!(open("read", StepStatus::Done), [ClaimedLookup, ClaimedChange]);
+}
+
+#[test]
 fn looking_back_is_no_look_up() {
     let open =
         |status| Question::open(&facts(&["recall"], vec![call("recall", json!({}), status, "x")], "You said so."));

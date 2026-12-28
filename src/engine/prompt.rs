@@ -8,8 +8,9 @@ use time::OffsetDateTime;
 use crate::config::Checks;
 use crate::error::Error;
 use crate::store::memories::Memory;
+use crate::store::skills::{Rate, Skill};
 use crate::store::{Finding, RunStatus, Summary, Task, Verdict, WorkerState};
-use crate::tools::defs::{TASK, TOOL_NAMES, ToolDef, WORKER_DELEGATION};
+use crate::tools::defs::{SKILL, TASK, TOOL_NAMES, ToolDef, WORKER_DELEGATION};
 use crate::tools::path::{flat, marked, one_line, readable, start_of, without_headings, without_marks};
 use crate::tools::tasks::standing;
 use crate::tools::{shorten, translate};
@@ -22,6 +23,8 @@ const ERROR_CHARS: usize = 500;
 
 /// In the system prompt.
 const MOST_TASKS: usize = 20;
+/// Below this a success rate says little.
+const FEWEST_VERDICTS: u32 = 3;
 
 const HISTORY: &str = "{history}";
 const ARGUMENTS: &str = "{arguments}";
@@ -30,15 +33,16 @@ const NUMBERS: &str = "{numbers}";
 const DESCRIPTION: &str = "{description}";
 const OUTSIDE_SECTION: &str = "outside content";
 /// Without these a model is offered tools and sent reports that nothing has told it about.
-const TOOL_SECTIONS: [&str; 4] = ["tasks", "delegation", "system events", "memory"];
+const TOOL_SECTIONS: [&str; 5] = ["tasks", "delegation", "system events", "memory", "skills"];
 /// What a section requires that is only for calls described in plain words, or only for the others.
 const PLAIN: &str = "plain_calls";
 const STRUCTURED: &str = "structured_calls";
 const BASE: &str = include_str!("../../prompts/base.txt");
 const WORKER: &str = include_str!("../../prompts/worker.txt");
-const TRANSLATIONS: [(&str, &str); 2] = [
+const TRANSLATIONS: [(&str, &str); 3] = [
     (TASK, include_str!("../../prompts/translate_task.txt")),
     (WORKER_DELEGATION, include_str!("../../prompts/translate_worker_delegation.txt")),
+    (SKILL, include_str!("../../prompts/translate_skill.txt")),
 ];
 const FALLBACK_LANGUAGE: &str = "en";
 const SEEDS: [(&str, &str); 7] = [
@@ -85,7 +89,7 @@ impl Prompts {
         if !missing.is_empty() {
             tracing::warn!(
                 "{} lacks the sections {}; take them over from the prompts/base.txt of this version, or the model does not \
-                 know how to use tasks, workers and memories.",
+                 know how to use tasks, workers, memories and skills.",
                 path.display(),
                 missing.join(", ")
             );
@@ -101,14 +105,16 @@ impl Prompts {
 
         let places = [
             (ARGUMENTS, "the arguments of the tool belong"),
-            (NOW, "the current time belongs"),
-            (NUMBERS, "the numbers of tasks or workers belong"),
+            (NUMBERS, "the numbers of tasks or workers, or the names of skills, belong"),
             (DESCRIPTION, "the description belongs"),
+            // Last, because nothing about a skill depends on it.
+            (NOW, "the current time belongs"),
         ];
         let translations = TRANSLATIONS
             .iter()
             .map(|(tool, built_in)| {
-                Ok((*tool, template(&dir.join(format!("translate_{tool}.txt")), built_in, &places)?))
+                let places = if *tool == SKILL { &places[..places.len() - 1] } else { &places };
+                Ok((*tool, template(&dir.join(format!("translate_{tool}.txt")), built_in, places)?))
             })
             .collect::<Result<_, Error>>()?;
 
@@ -128,15 +134,21 @@ impl Prompts {
         now: OffsetDateTime,
         timezone: &str,
         summary: Option<&Summary>,
-        memories: Option<&MemoryList>,
-        tasks: Option<&TaskList>,
+        lists: &Lists,
     ) -> String {
-        assembled(&self.base, tools, now, timezone, summary, memories, tasks)
+        assembled(&self.base, tools, now, timezone, summary, lists)
     }
 
     /// As [`Prompts::system`], for a worker.
-    pub fn worker(&self, tools: &[ToolDef], now: OffsetDateTime, timezone: &str, summary: Option<&Summary>) -> String {
-        assembled(&self.worker, tools, now, timezone, summary, None, None)
+    pub fn worker(
+        &self,
+        tools: &[ToolDef],
+        now: OffsetDateTime,
+        timezone: &str,
+        summary: Option<&Summary>,
+        lists: &Lists,
+    ) -> String {
+        assembled(&self.worker, tools, now, timezone, summary, lists)
     }
 
     pub fn seed(&self, language: &str) -> &str {
@@ -154,7 +166,7 @@ impl Prompts {
     }
 
     /// For the model that turns a description into calls of this tool. `numbers` is a sentence with those of the tasks
-    /// or workers that the call may name. Nothing for a tool that is not described.
+    /// or workers that the call may name, or with the names of the skills. Nothing for a tool that is not described.
     pub fn translation(
         &self,
         tool: &ToolDef,
@@ -208,8 +220,7 @@ fn assembled(
     now: OffsetDateTime,
     timezone: &str,
     summary: Option<&Summary>,
-    memories: Option<&MemoryList>,
-    tasks: Option<&TaskList>,
+    lists: &Lists,
 ) -> String {
     let plain = tools.iter().any(translate::is_plain);
     let has_one = |name: &str| match name {
@@ -224,11 +235,21 @@ fn assembled(
     if let Some(summary) = summary {
         parts.push(format!("# Summary of the earlier conversation\n\n{}", summary_text(summary)));
     }
-    parts.extend(memories.map(|memories| memories.text.clone()));
-    parts.extend(tasks.map(|tasks| tasks.text.clone()));
+    let Lists { memories, skills, tasks } = lists;
+    parts.extend(memories.as_ref().map(|memories| memories.text.clone()));
+    parts.extend(skills.as_ref().map(|skills| skills.text.clone()));
+    parts.extend(tasks.as_ref().map(|tasks| tasks.text.clone()));
     // Last, so that a model server can reuse what it has cached of the text before.
     parts.push(format!("Current date and time: {}", local(now, timezone)));
     parts.join("\n\n")
+}
+
+/// What a system prompt is given from the store besides the summary.
+#[derive(Debug, Clone, Default)]
+pub struct Lists {
+    pub memories: Option<MemoryList>,
+    pub skills: Option<SkillList>,
+    pub tasks: Option<TaskList>,
 }
 
 /// The section of the system prompt with what is known about the owner.
@@ -263,6 +284,38 @@ impl MemoryList {
     /// because the start alone can say something else.
     pub(crate) fn line(memory: &Memory) -> String {
         format!("{}{}", Self::BEFORE, without_headings(&without_marks(&readable(&memory.content))))
+    }
+}
+
+/// The section of the system prompt with the skills that can be read.
+#[derive(Debug, Clone)]
+pub struct SkillList {
+    pub text: String,
+}
+
+impl SkillList {
+    pub(super) const HEADING: &str = "# Your skills\n\nRead one with the action read of skill before you do what it is \
+                                      for. In brackets is how often work with it was confirmed.\n";
+
+    /// Of the shortest line: a name and a summary of one character each.
+    pub(super) const SHORTEST: usize = "\n- n: s".len();
+
+    /// Those of `skills` that have a version in use, by name. Nothing when there are none.
+    pub fn new(mut skills: Vec<Skill>) -> Option<Self> {
+        skills.sort_by_key(|skill| skill.name.to_lowercase());
+        let lines: String = skills.iter().map(Self::line).collect();
+        (!lines.is_empty()).then(|| Self { text: format!("{}{lines}", Self::HEADING) })
+    }
+
+    /// With the line break before it, and nothing for a skill without a version in use. The summary is one line, so that
+    /// it cannot pass for a part of the prompt.
+    pub(crate) fn line(skill: &Skill) -> String {
+        let Some(current) = &skill.current else { return String::new() };
+        let Rate { met, not_met } = skill.rate;
+        let judged = met + not_met;
+        let rate = if judged < FEWEST_VERDICTS { String::new() } else { format!(" ({met} of {judged} confirmed)") };
+        let summary = without_headings(&without_marks(&readable(&current.summary)));
+        format!("\n- {}{rate}: {summary}", skill.name)
     }
 }
 

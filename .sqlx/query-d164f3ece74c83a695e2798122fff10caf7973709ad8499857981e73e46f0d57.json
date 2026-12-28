@@ -1,0 +1,83 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.id AS \"id!\", name, state AS \"state: SkillState\", version_id,\n                  (SELECT COUNT(*) FROM skill_versions WHERE skill_id = s.id AND state = 'waiting') AS \"waiting!: u32\",\n                  (SELECT COUNT(*) FROM skill_reads x JOIN runs r ON r.id = x.run_id\n                   WHERE x.version_id = s.version_id AND r.verdict = 'met'\n                     AND (?2 IS NULL OR julianday(r.ended_at) <= julianday(?2))) AS \"met!: u32\",\n                  (SELECT COUNT(*) FROM skill_reads x JOIN runs r ON r.id = x.run_id\n                   WHERE x.version_id = s.version_id AND r.verdict = 'not_met'\n                     AND (?2 IS NULL OR julianday(r.ended_at) <= julianday(?2))) AS \"not_met!: u32\"\n           FROM skills s WHERE s.id = ?1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "name",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "state: SkillState",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "name": "version_id",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "version_id"
+          }
+        }
+      },
+      {
+        "name": "waiting!: u32",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "met!: u32",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "not_met!: u32",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d164f3ece74c83a695e2798122fff10caf7973709ad8499857981e73e46f0d57"
+}

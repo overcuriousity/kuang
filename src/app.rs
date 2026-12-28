@@ -87,6 +87,7 @@ pub fn service(
         workers: settings.workers.clone(),
         context: settings.context.clone(),
         memory: settings.memory.clone(),
+        skills: settings.skills.clone(),
         search,
         events,
         redactor: redactor.clone(),

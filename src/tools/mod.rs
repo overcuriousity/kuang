@@ -8,6 +8,7 @@ pub mod path;
 pub mod redact;
 pub mod rescue;
 mod shell;
+pub mod skills;
 pub mod tasks;
 pub mod translate;
 mod web;
@@ -29,7 +30,7 @@ use crate::error::Error;
 use crate::memory::search::Search;
 use crate::sandbox::Sandbox;
 use crate::store::{Made, Store};
-use crate::tools::defs::{APPEND_MEMORY, RECALL, TASK, ToolDef, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, RECALL, SKILL, TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::web::Web;
 
@@ -99,6 +100,7 @@ impl Toolbox {
                 "search_web" => web.as_ref().is_some_and(Web::can_search),
                 "fetch_url" => web.is_some(),
                 APPEND_MEMORY | RECALL => settings.memory.enabled,
+                SKILL => settings.skills.enabled,
                 _ => true,
             };
             usable && settings.tools.get(&def.name) != Some(&Permission::Deny)
@@ -145,6 +147,12 @@ impl Toolbox {
             (WORKER_DELEGATION, _) => self.worker_delegation(&args, caller).await,
             (TASK, _) => self.task(&args, caller).await,
             (APPEND_MEMORY, _) => self.append_memory(&args, caller).await,
+            // A search can ask an embeddings model.
+            (SKILL, _) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => ToolOutput::failed(CANCELLED),
+                output = self.skill(&args, caller) => output,
+            },
             (RECALL, _) => tokio::select! {
                 biased;
                 () = cancel.cancelled() => ToolOutput::failed(CANCELLED),
@@ -160,6 +168,7 @@ impl Toolbox {
             Made::Worker(worker) => Ok(ToolOutput::done(workers::started(worker))),
             Made::Task(task) => self.added(task).await,
             Made::Memory(memory) => Ok(ToolOutput::done(memory::saved(&memory))),
+            Made::Skill(version) => Ok(ToolOutput::done(skills::saved(&version))),
         }
     }
 
@@ -172,7 +181,7 @@ impl Toolbox {
     }
 }
 
-/// Why a call about workers, tasks or memories did nothing.
+/// Why a call about workers, tasks, memories or skills did nothing.
 pub(crate) enum Refusal {
     Told(Cow<'static, str>),
     /// It could be done if the task were in another state.
@@ -188,7 +197,7 @@ impl Refusal {
             Self::State(sentence) => ToolOutput::failed(sentence),
             Self::Failed(error) => {
                 if !matches!(error, Error::RunEnded) {
-                    tracing::error!(run, %error, "a call about workers, tasks or memories failed");
+                    tracing::error!(run, %error, "a call about workers, tasks, memories or skills failed");
                 }
                 ToolOutput::failed(not_possible)
             }

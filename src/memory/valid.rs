@@ -1,4 +1,4 @@
-//! What can be a memory, and which words are the owner's own.
+//! What can be a memory or a skill, and which words are the owner's own.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -13,6 +13,8 @@ use crate::tools::path::{ATTACHMENT, UNSEEN};
 
 pub(crate) const FEWEST_CHARS: usize = 10;
 const MOST_CHARS: usize = 2000;
+/// Of a skill.
+const MOST_SUMMARY_CHARS: usize = 80;
 
 /// A model that saves its own instructions uses several of these at once. A fact can have one or two.
 const PHRASES_OF_PROMPTS: [&str; 7] = [
@@ -61,6 +63,58 @@ pub fn memory(text: &str) -> Result<String, &'static str> {
         return Err("This text is garbled; write the fact again.");
     }
     Ok(text.to_owned())
+}
+
+/// The texts of a version of a skill, as they are saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillText {
+    pub name: String,
+    pub summary: String,
+    pub documentation: String,
+}
+
+/// The texts as they are saved, or a sentence that says why they are no skill. Without a summary, the first line of the
+/// documentation stands in for it.
+pub fn skill(name: &str, summary: &str, documentation: &str) -> Result<SkillText, &'static str> {
+    static NAME: LazyLock<Regex> = LazyLock::new(|| pattern(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z"));
+    let (name, documentation) = (name.trim(), documentation.trim());
+    if !NAME.is_match(name) {
+        return Err("The name of a skill has at most 64 letters without accents, digits, - and _, and begins with a \
+                    letter or a digit, as in backup-postgres.");
+    }
+    if documentation.is_empty() {
+        return Err("Give in documentation how it is done, step by step.");
+    }
+    if documentation.chars().count() > MOST_CHARS {
+        return Err(
+            "The documentation of a skill has at most 2000 characters; keep only what is needed to do it again.",
+        );
+    }
+    if [summary, documentation].iter().any(|text| text.contains('\0')) {
+        return Err("This text is garbled; write the skill again.");
+    }
+    let given = on_one_line(summary);
+    let summary = if given.is_empty() { first_line(documentation) } else { given };
+    if summary.chars().count() > MOST_SUMMARY_CHARS {
+        return Err("The summary of a skill has at most 80 characters; say in a few words what it is for.");
+    }
+    Ok(SkillText { name: name.to_owned(), summary, documentation: documentation.to_owned() })
+}
+
+/// The first one that says something, without the signs of a heading.
+fn first_line(documentation: &str) -> String {
+    let says = |line: &&str| line.contains(char::is_alphanumeric);
+    let line = documentation.lines().find(says).unwrap_or(documentation);
+    let mut line = on_one_line(line.trim_start().trim_start_matches('#'));
+    if line.chars().count() > MOST_SUMMARY_CHARS {
+        line = line.chars().take(MOST_SUMMARY_CHARS - 1).collect();
+        line.push('…');
+    }
+    line
+}
+
+fn on_one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn is_repetitive(lower: &str) -> bool {

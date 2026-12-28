@@ -83,7 +83,7 @@ passkeys = true
 # inline_rounds = 3              # rounds of tool calls in an answer before the rest goes to a worker; 0: no limit
 
 # [app.plain_calls]
-# enabled = false                # small models describe tasks and workers in words; a second request makes the call
+# enabled = false                # small models describe tasks, workers and new skills in words; a second request makes the call
 
 # [app.checks]                   # each costs one more request to a model
 # answers = true                 # ask after an answer whether it claims what did not happen
@@ -119,18 +119,18 @@ passkeys = true
 # query_prefix = "search_query: "  # optional, as the model wants it
 # document_prefix = "search_document: "
 
-# Procedures that Kuang has learned.
+# Procedures that Kuang has learned. The tool skill saves, reads and finds them.
 # [app.skills]
-# enabled = true
-# shown = 20                     # skills listed in a prompt at most; 0: none, they are only found by a search
+# enabled = true                 # false: no tool skill, and no list in prompts
+# shown = 20                     # skills listed in a prompt at most, in a twentieth of context_size; 0: none, only a search finds them
 # draft = true                   # draft skills from confirmed runs
 
 # The tools of each kind of worker. These four are built in; one of the same name replaces it, and others can be added.
 # [app.profiles.researcher]
 # tools = ["search_web", "fetch_url"]
 # [app.profiles.file_worker]
-# tools = ["execute_shell", "read_file", "write_file"]
+# tools = ["execute_shell", "read_file", "write_file", "skill"]
 # [app.profiles.full_worker]
-# tools = ["execute_shell", "read_file", "write_file", "search_web", "fetch_url"]
+# tools = ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", "skill"]
 # [app.profiles.orchestrator]
-# tools = ["worker_delegation", "task", "append_memory"]
+# tools = ["worker_delegation", "task", "append_memory", "skill"]

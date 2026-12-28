@@ -11,12 +11,12 @@ use crate::error::Error;
 use crate::store::{
     self, CheckAnswer, Conversation, NewCheck, Question, Role, Run, RunKind, Step, StepKind, StepStatus,
 };
-use crate::tools::defs::{APPEND_MEMORY, TASK, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, SKILL, TASK, WORKER_DELEGATION};
 use crate::tools::path::marked;
 use crate::tools::sha256;
 
-/// A call of one of these can have brought in what an answer says it has found. `recall` is not among them: it gives what
-/// was said about a file or a page, and not what is in there now.
+/// A call of one of these can have brought in what an answer says it has found. `recall` and `skill` are not among
+/// them: they give what was said about a file or a page, and not what is in there now.
 const LOOKUPS: [&str; 4] = ["read_file", SHELL, "search_web", "fetch_url"];
 const CHANGES: [&str; 2] = ["write_file", SHELL];
 const SHELL: &str = "execute_shell";
@@ -121,8 +121,9 @@ impl Facts {
         self.calls.iter().any(|call| call.ran && tools.contains(&call.name.as_str()))
     }
 
-    fn changed_task(&self) -> bool {
-        self.calls.iter().any(|call| call.name == TASK && call.ran && changes(&call.name, &call.input))
+    /// Whether a call of this tool did more than to look.
+    fn changed(&self, tool: &str) -> bool {
+        self.calls.iter().any(|call| call.name == tool && call.ran && changes(&call.name, &call.input))
     }
 
     fn started_worker(&self) -> bool {
@@ -137,6 +138,7 @@ pub(crate) fn changes(tool: &str, input: &Value) -> bool {
     match tool {
         TASK => input["action"].as_str().is_some_and(|action| TASK_CHANGES.contains(&action)),
         WORKER_DELEGATION => !asks_for_status(tool, input),
+        SKILL => input["action"] == "add",
         _ => CHANGES.contains(&tool),
     }
 }
@@ -155,10 +157,13 @@ impl Question {
             Self::Objective => facts.worker,
             _ if facts.worker => false,
             Self::ClaimedWorker => facts.offers(&[WORKER_DELEGATION]) && !facts.started_worker(),
-            Self::ClaimedTask => facts.offers(&[TASK]) && !facts.changed_task(),
+            Self::ClaimedTask => facts.offers(&[TASK]) && !facts.changed(TASK),
             Self::ClaimedLookup => !facts.did(&LOOKUPS) && !facts.reports,
             // A judge would take "I have noted that" for a file that was written.
-            Self::ClaimedChange => facts.offers(&CHANGES) && !facts.did(&CHANGES) && !facts.did(&[APPEND_MEMORY]),
+            Self::ClaimedChange => {
+                let noted = facts.did(&[APPEND_MEMORY]) || facts.changed(SKILL);
+                facts.offers(&CHANGES) && !facts.did(&CHANGES) && !noted
+            }
             Self::EmptyPromise => facts.calls.is_empty() && !only_asks(&facts.answer),
         };
         Self::ALL.into_iter().filter(is_open).collect()

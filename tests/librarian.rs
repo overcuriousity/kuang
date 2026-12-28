@@ -75,10 +75,10 @@ async fn remember(store: &Store, content: &str, outside: bool) -> i64 {
 }
 
 async fn skill(pool: &SqlitePool, name: &str, summary: &str) -> i64 {
-    let sql = "INSERT INTO skills (name, state, created_at) VALUES (?, 'active', '')";
+    let sql = "INSERT INTO skills (name, state, created_at) VALUES (?, 'active', '2026-01-01 00:00:00+00:00')";
     let skill = sqlx::query(sql).bind(name).execute(pool).await.unwrap().last_insert_rowid();
     let sql = "INSERT INTO skill_versions (skill_id, version, summary, documentation, state, source, created_at)
-               VALUES (?, 1, ?, 'Step by step.', 'approved', 'chat', '')";
+               VALUES (?, 1, ?, 'Step by step.', 'approved', 'chat', '2026-01-01 00:00:00+00:00')";
     let version = sqlx::query(sql).bind(skill).bind(summary).execute(pool).await.unwrap().last_insert_rowid();
     let sql = "UPDATE skills SET version_id = ? WHERE id = ?";
     sqlx::query(sql).bind(version).bind(skill).execute(pool).await.unwrap();

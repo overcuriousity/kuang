@@ -3,7 +3,7 @@
 mod support;
 
 use kuang::engine::context::{estimate, fit};
-use kuang::engine::prompt::Prompts;
+use kuang::engine::prompt::{Lists, Prompts};
 use kuang::store::{Message, Role, ToolCall};
 use kuang::tools::path::marked;
 use kuang::tools::shorten;
@@ -178,7 +178,8 @@ fn the_outside_content_section_cannot_be_left_out() {
         let data = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(data.path().join("prompts")).unwrap();
         std::fs::write(data.path().join("prompts/base.txt"), base).unwrap();
-        let text = Prompts::load(data.path()).unwrap().system(&[], OffsetDateTime::UNIX_EPOCH, "UTC", None, None, None);
+        let text =
+            Prompts::load(data.path()).unwrap().system(&[], OffsetDateTime::UNIX_EPOCH, "UTC", None, &Lists::default());
         assert_eq!(text.matches(sentence).count(), usize::from(!own), "{text}");
         assert_eq!(text.contains("My own warning."), own, "{text}");
     }
@@ -198,7 +199,10 @@ fn an_override_from_before_workers_and_tasks_is_used_with_a_warning_that_names_w
     std::fs::write(&path, "My own base.\n<!-- section: tasks requires: task -->\nMy tasks.").unwrap();
     let log = warned();
     assert!(log.contains(" WARN ") && log.contains(&*path.to_string_lossy()), "{log}");
-    assert!(log.contains("lacks the sections delegation, system events, memory;") && log.lines().count() == 1, "{log}");
+    assert!(
+        log.contains("lacks the sections delegation, system events, memory, skills;") && log.lines().count() == 1,
+        "{log}"
+    );
     std::fs::write(&path, include_str!("../prompts/base.txt")).unwrap();
     assert_eq!(warned(), "");
 }

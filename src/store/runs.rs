@@ -271,20 +271,21 @@ impl Store {
     }
 
     /// How many answers of the run before the last one had a call that was really made, of a tool other than these.
-    pub async fn rounds_of_calls(&self, run: i64, except: [&str; 4]) -> Result<u32, Error> {
-        let [one, two, three, four] = except;
+    pub async fn rounds_of_calls(&self, run: i64, except: [&str; 5]) -> Result<u32, Error> {
+        let [one, two, three, four, five] = except;
         Ok(sqlx::query_scalar!(
             r#"SELECT COUNT(DISTINCT (SELECT MAX(m.seq) FROM steps m
                                       WHERE m.run_id = t.run_id AND m.kind = 'model' AND m.seq < t.seq)) AS "count: u32"
                FROM steps t
                WHERE t.run_id = ?1 AND t.kind = 'tool' AND t.ended_at IS NOT NULL AND NOT t.refused
-                     AND t.name NOT IN (?2, ?3, ?4, ?5)
+                     AND t.name NOT IN (?2, ?3, ?4, ?5, ?6)
                      AND t.seq < (SELECT MAX(seq) FROM steps WHERE run_id = ?1 AND kind = 'model')"#,
             run,
             one,
             two,
             three,
-            four
+            four,
+            five
         )
         .fetch_one(&self.pool)
         .await?)

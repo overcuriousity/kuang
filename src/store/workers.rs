@@ -6,6 +6,7 @@ use time::{OffsetDateTime, UtcOffset};
 
 use super::memories::{Memory, saved_by};
 use super::messages::insert;
+use super::skills::{self, Versioned};
 use super::tasks::added_by;
 use super::threads::touch;
 use super::{NewMessage, Role, Run, RunKind, RunStatus, StepKind, Store, Verdict, runs};
@@ -168,6 +169,8 @@ pub enum Made {
     Task(i64),
     /// As it is now.
     Memory(Box<Memory>),
+    /// As it is now.
+    Skill(Box<Versioned>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,7 +210,10 @@ impl Store {
         if let Some(task) = added_by(&mut db, run, message, call).await? {
             return Ok(Some(Made::Task(task)));
         }
-        Ok(saved_by(&mut db, run, message, call).await?.map(|memory| Made::Memory(Box::new(memory))))
+        if let Some(memory) = saved_by(&mut db, run, message, call).await? {
+            return Ok(Some(Made::Memory(Box::new(memory))));
+        }
+        Ok(skills::saved_by(&mut db, run, message, call).await?.map(|version| Made::Skill(Box::new(version))))
     }
 
     /// The ids of all the calls that were made of the same description as this one of the last answer, in a list as

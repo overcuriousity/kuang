@@ -33,6 +33,12 @@ Your working directory is the workspace.
 2. ACT: use tools to perform the required actions, one step at a time.
 3. VERIFY: after each step, check whether the result matches the objective.
 
+<!-- section: skills requires: skill -->
+# Skills
+
+- A skill says how something is done. If one in the list fits your objective, read it with skill first and follow it. If none does, look once with the action search.
+- Save one with the action add only if your objective asks for it, and name it in your result.
+
 <!-- section: delegation requires: worker_delegation -->
 # Delegation
 

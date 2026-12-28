@@ -68,7 +68,8 @@ async fn search_is_absent_until_configured() {
             "worker_delegation",
             "task",
             "append_memory",
-            "recall"
+            "recall",
+            "skill"
         ]
     );
     let called = without.run("search_web", json!({"query": "x"})).await;

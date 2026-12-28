@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.id AS \"id!\" FROM shown x JOIN skills s ON s.id = x.item\n               WHERE x.run_id = ? AND x.kind = 'skill' AND s.state = 'active' AND s.version_id IS NOT NULL\n               ORDER BY x.place",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5d0bd84c3c9311da0b58ab154cf9d4ad968b52f5760fd8bd4512ebef33dbe139"
+}

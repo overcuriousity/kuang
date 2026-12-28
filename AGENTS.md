@@ -29,7 +29,7 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 - Clones of a `Store` share the nudge that wakes the keeper. Clone the one there is; what a second `Store::new` changes is only seen up to a minute later.
 - What becomes due by itself needs its time in `Rounds::next_time`. Functions that depend on the time take `now`.
 - `src/tools/consent.rs` says which changes of tasks need the owner's yes whatever the settings say. A new way to have a worker act again and again, or after `/new`, belongs there too. `worker_delegation` with `not_before` does not ask: it runs once, keeps the outside mark, ends with `/new`, and can do no more than a worker that starts at once.
-- `prompts/` holds the prompts; the sentences around reports and results are in `src/engine/prompt.rs`. A change of the arguments of `task` or `worker_delegation` also concerns `prompts/translate_*.txt`, whose examples the tests carry out.
+- `prompts/` holds the prompts; the sentences around reports and results are in `src/engine/prompt.rs`. A change of the arguments of `task`, `worker_delegation` or `skill` also concerns `prompts/translate_*.txt`, whose examples the tests carry out.
 
 ## Memories
 
@@ -42,6 +42,16 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 - What `recall` gives takes at most a tenth of the context of the model asked first, or 2,000 characters if that is more. A memory is never cut, so one that does not fit is left out whole.
 - Workers are given none and cannot use `recall`, and guests neither read nor write any.
 - Memory is on in `tests/support`: with an empty table a prompt has no memories and no request more. Only the jobs that ask a model are off.
+
+## Skills
+
+A skill is a procedure under a name, with versions whose text never changes. The tool `skill` (`src/tools/skills.rs`) saves, reads and finds them; `src/store/skills.rs` has the rest.
+
+- What is read is text that the model is meant to follow, and has no outside mark. So nothing but the version in use is ever given to a model, and that is always an approved one. `record` refuses a change after which it would not be.
+- A version that the owner has not written waits if outside content was in view, or if the version in use is the owner's. The version in use stays. What brings a deleted skill back does not bring its earlier text back while the new one waits.
+- Every change of a skill or a version goes through `record`, which also keeps the words of the version in use and drops the vector of another one.
+- The rate comes from `runs.verdict` alone, over the runs that have read the version in use. A prompt has it from three verdicts on, and only from runs that had ended when the run began, so that a prompt stays the same while its run works.
+- `src/engine/known.rs` chooses the list together with the memories, for workers too, by their objective, and in at most a twentieth of the context. Only a run that is offered `skill` has a list. Guests have none.
 
 ## The librarian
 

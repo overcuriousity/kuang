@@ -11,13 +11,16 @@ use crate::engine::compact::question;
 use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::llm::{Finish, LlmError, Request};
+use crate::store::skills::SkillFilter;
 use crate::store::{
     Asker, Message, NewMessage, Role, Run, StepEnd, StepKind, StepStatus, TaskFilter, TaskMode, TaskStatus, ToolCall,
     Usage,
 };
-use crate::tools::defs::{TASK, ToolDef};
+use crate::tools::defs::{SKILL, TASK, ToolDef};
 use crate::tools::translate::{Translated, calls, list_of_tasks, read};
 
+/// How many names of skills the prompt has.
+const MOST_NAMES: u32 = 100;
 /// How often a model is asked for one description.
 const ATTEMPTS: u32 = 2;
 const AGAIN: &str = "That cannot be used. Answer with the JSON only: one object with the arguments of a call, or an \
@@ -140,9 +143,18 @@ impl Engine {
         Ok(Translation { made: Err(NOT_UNDERSTOOD.to_owned()), backend, usage })
     }
 
-    /// A sentence with the numbers of the tasks or workers that a call of the run may name.
+    /// A sentence with the numbers of the tasks or workers that a call of the run may name, or with the names of skills.
     async fn numbers(&self, run: &Run, scope: &Scope, tool: &ToolDef) -> Result<String, Error> {
         let store = &self.parts.store;
+        if tool.name == SKILL {
+            let skills = store.skills(&SkillFilter { usable: true, limit: Some(MOST_NAMES), state: None }).await?;
+            let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+            return Ok(if names.is_empty() {
+                "There are no skills yet.".to_owned()
+            } else {
+                format!("Names of the skills there are: {}.", names.join(", "))
+            });
+        }
         let (what, numbers): (_, Vec<String>) = if tool.name == TASK {
             let thread = scope.worker.as_ref().map_or(run.thread_id, |worker| worker.thread);
             let tasks = store.tasks_in(thread, TaskFilter::Only(TaskStatus::Active)).await?;

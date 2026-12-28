@@ -7,7 +7,7 @@ use sqlx::types::Json;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::{Store, memories};
+use super::{Store, memories, skills};
 use crate::error::Error;
 
 /// Who made something, and who changed it.
@@ -58,6 +58,9 @@ pub enum What {
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Memory,
+    Skill,
+    /// Of a skill.
+    Version,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -125,6 +128,8 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
     for Changed { kind, item, before, after } in items {
         match kind {
             Kind::Memory => memories::set_standing(db, *item, after).await?,
+            Kind::Skill => skills::set_standing(db, *item, after).await?,
+            Kind::Version => skills::set_version_standing(db, *item, after).await?,
         }
         let (before, after) = (before.as_ref().map(Json), Json(after));
         sqlx::query!(
@@ -142,6 +147,9 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
     for changed in items {
         match changed.kind {
             Kind::Memory => memories::check_alone(db, changed).await?,
+            Kind::Skill => skills::check_in_use(db, changed.item).await?,
+            // Whatever takes one back that is in use changes its skill too.
+            Kind::Version => {}
         }
     }
     Ok(id)
@@ -178,8 +186,8 @@ impl Store {
     }
 
     /// Gives everything that the change touched the state from before, or changes nothing. What the change has added
-    /// becomes deleted. Undoing is a change too, so it can be undone in turn. Refused when a memory would come back
-    /// that another one says already.
+    /// becomes deleted, and a version of a skill rejected. Undoing is a change too, so it can be undone in turn. Refused
+    /// when a memory would come back that another one says already, or a version that is no longer approved.
     pub async fn undo(&self, change: i64, now: OffsetDateTime) -> Result<Undone, Error> {
         let mut tx = self.write().await?;
         let changed = items(&mut tx, change).await?;
@@ -194,6 +202,8 @@ impl Store {
         for Changed { kind, item, before, after } in changed {
             let present = match kind {
                 Kind::Memory => memories::standing(&mut tx, item).await?,
+                Kind::Skill => skills::standing(&mut tx, item).await?,
+                Kind::Version => skills::version_standing(&mut tx, item).await?,
             };
             if present.as_ref() != Some(&after) {
                 later = later.max(last_change(&mut tx, kind, item).await?);
@@ -202,6 +212,8 @@ impl Store {
             let restored = match (before, kind) {
                 (Some(before), _) => before,
                 (None, Kind::Memory) => memories::taken_back(&after)?,
+                (None, Kind::Skill) => skills::taken_back()?,
+                (None, Kind::Version) => skills::version_taken_back()?,
             };
             back.push(Changed { kind, item, before: Some(after), after: restored });
         }

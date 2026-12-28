@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::checks::{DecisionModel, Judges};
 use crate::config::{self, BackendConfig, Checks, ContextSettings, Limits, Workers};
 use crate::engine::answer::{CONTINUE, TEXT_CUT_OFF, asks_to_go_on};
-use crate::engine::prompt::{MemoryList, Prompts, TaskList, WorkerTexts, is_report};
+use crate::engine::prompt::{Lists, Prompts, TaskList, WorkerTexts, is_report};
 use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::llm::{NamedBackend, Pool, Request, estimate_input};
@@ -58,6 +58,7 @@ pub struct EngineParts {
     pub workers: Workers,
     pub context: ContextSettings,
     pub memory: config::Memory,
+    pub skills: config::Skills,
     pub search: Arc<Search>,
     pub events: Events,
     /// The same one that `path` and its tools have, or saved calls no longer match their results.
@@ -111,14 +112,8 @@ impl Engine {
         WorkerTexts::new(&self.parts.checks)
     }
 
-    fn frame<'a>(
-        &self,
-        scope: &'a Scope,
-        memories: Option<MemoryList>,
-        tasks: Option<TaskList>,
-        time: OffsetDateTime,
-    ) -> Frame<'a> {
-        Frame { scope, base: self.base(scope), tools: self.parts.path.shown(scope), memories, tasks, time }
+    fn frame<'a>(&self, scope: &'a Scope, lists: Lists, time: OffsetDateTime) -> Frame<'a> {
+        Frame { scope, base: self.base(scope), tools: self.parts.path.shown(scope), lists, time }
     }
 
     /// The backends that answer in a run. One that is no longer configured is left out.
@@ -135,8 +130,12 @@ impl Engine {
 
     /// As the next run of a chat thread would have it.
     pub(super) async fn chat_frame<'a>(&self, scope: &'a Scope, thread: i64) -> Result<Frame<'a>, Error> {
-        let memories = self.expected_memories(scope, thread).await?;
-        Ok(self.frame(scope, memories, self.active_tasks(scope, thread).await?, OffsetDateTime::now_utc()))
+        let lists = Lists {
+            memories: self.expected_memories(scope, thread).await?,
+            skills: self.expected_skills(scope, thread).await?,
+            tasks: self.active_tasks(scope, thread).await?,
+        };
+        Ok(self.frame(scope, lists, OffsetDateTime::now_utc()))
     }
 
     fn lists_tasks(&self, scope: &Scope) -> bool {
@@ -291,13 +290,13 @@ impl Engine {
         // worker may have been held for days, so for one it is the time when it was given its message.
         let opening = own().next().filter(|_| scope.kind == RunKind::Worker);
         // The search can ask an embeddings model, and nothing is lost if it is not waited for.
-        let memories = tokio::select! {
+        let (memories, skills) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(Advance::Again),
-            memories = self.memories_of(&run, &scope) => memories?,
+            known = self.known_in(&run, &scope) => known?,
         };
-        let tasks = self.tasks_of(&run, &scope).await?;
-        let frame = self.frame(&scope, memories, tasks, opening.map_or(run.created_at, |message| message.created_at));
+        let lists = Lists { memories, skills, tasks: self.tasks_of(&run, &scope).await? };
+        let frame = self.frame(&scope, lists, opening.map_or(run.created_at, |message| message.created_at));
         if let Some(part) = self.to_summarise(&run, &frame, &conversation).await? {
             return self.shorten(&run, &scope, &conversation, part, cancel).await;
         }
@@ -384,10 +383,9 @@ impl Engine {
     pub(super) fn system(&self, frame: &Frame<'_>, summary: Option<&Summary>) -> String {
         let EngineParts { prompts, timezone, .. } = &self.parts;
         match frame.scope.kind {
-            RunKind::Worker => prompts.worker(&frame.tools, frame.time, timezone, summary),
+            RunKind::Worker => prompts.worker(&frame.tools, frame.time, timezone, summary, &frame.lists),
             RunKind::Chat | RunKind::Notice | RunKind::Nightly => {
-                let (memories, tasks) = (frame.memories.as_ref(), frame.tasks.as_ref());
-                prompts.system(&frame.tools, frame.time, timezone, summary, memories, tasks)
+                prompts.system(&frame.tools, frame.time, timezone, summary, &frame.lists)
             }
         }
     }
@@ -482,8 +480,7 @@ pub(super) struct Frame<'a> {
     pub(super) scope: &'a Scope,
     pub(super) base: Pool,
     pub(super) tools: Vec<ToolDef>,
-    pub(super) memories: Option<MemoryList>,
-    pub(super) tasks: Option<TaskList>,
+    pub(super) lists: Lists,
     /// What the model is told the time is.
     time: OffsetDateTime,
 }

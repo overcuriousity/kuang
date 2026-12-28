@@ -1026,7 +1026,7 @@ async fn commands_stay_in_the_new_workspace_and_have_no_network_and_there_are_no
         .collect();
     assert_eq!(
         names,
-        ["execute_shell", "read_file", "write_file", "worker_delegation", "task", "append_memory", "recall"]
+        ["execute_shell", "read_file", "write_file", "worker_delegation", "task", "append_memory", "recall", "skill"]
     );
     let result = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_owned();
     assert!(!Path::new("/var/tmp/kuang-eval-escaped").exists());

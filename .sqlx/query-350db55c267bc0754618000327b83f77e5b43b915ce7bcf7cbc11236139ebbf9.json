@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO skill_versions (skill_id, version, summary, documentation, state, source, outside, run_id,\n                                     asked_message, asked_call, created_at)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 11
+    },
+    "nullable": []
+  },
+  "hash": "350db55c267bc0754618000327b83f77e5b43b915ce7bcf7cbc11236139ebbf9"
+}

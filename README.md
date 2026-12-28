@@ -120,7 +120,7 @@ A thread can differ from the configuration. `/set` lists its settings, `/set inl
 - `language`: the language in which `/new` greets.
 - `lite`: `on` leaves workers out, so everything is done in the answer itself. Tasks still use them.
 - `inline_rounds`: rounds of tool calls in an answer before the rest goes to a worker; 0 is no limit.
-- `plain_calls`: `on` lets the model describe tasks and workers in plain words, which a second request turns into a call. It helps small models that get many arguments wrong.
+- `plain_calls`: `on` lets the model describe tasks, workers and new skills in plain words, which a second request turns into a call. It helps small models that get many arguments wrong.
 
 ## What commands can do
 

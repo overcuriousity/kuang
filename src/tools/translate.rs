@@ -5,9 +5,11 @@ use serde_json::{Map, Value, json};
 
 use crate::store::ToolCall;
 use crate::tools::args::{parse_args, read_json, without_fences};
-use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
+use crate::tools::defs::{SKILL, TASK, ToolDef, WORKER_DELEGATION};
 
 const DESCRIPTION: &str = "description";
+/// None has an argument of the name [`DESCRIPTION`].
+const DESCRIBED: [&str; 3] = [TASK, WORKER_DELEGATION, SKILL];
 /// In one description.
 const MOST_CALLS: usize = 20;
 
@@ -39,6 +41,7 @@ pub(crate) fn plain(def: &ToolDef) -> Option<ToolDef> {
             "What is to be done, with every path, address, name and number that is needed. Put steps that need each \
              other into one description and say so. Name existing workers by their numbers.",
         ),
+        SKILL => return Some(plain_skill(def)),
         _ => return None,
     };
     let parameters = json!({
@@ -49,19 +52,48 @@ pub(crate) fn plain(def: &ToolDef) -> Option<ToolDef> {
     Some(ToolDef { description: what.into(), parameters, ..def.clone() })
 }
 
+/// Only the text of a skill is hard to write as an argument. To read or to find one, a name or some words are enough.
+fn plain_skill(def: &ToolDef) -> ToolDef {
+    let argument = |name: &str| def.parameters["properties"][name].clone();
+    let parameters = json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["add", "read", "search"],
+                "description": "add saves a skill, read gives the whole text of one, search finds some.",
+            },
+            DESCRIPTION: {
+                "type": "string",
+                "description": "For add, with nothing beside it: the name of the skill and, in plain words, how it is \
+                                done, with every step, command and path, and what to watch out for.",
+            },
+            "skill_name": {"type": "string", "description": "Only for read: the name of the skill."},
+            "query": argument("query"),
+        },
+        "required": ["action"],
+    });
+    ToolDef { parameters, ..def.clone() }
+}
+
 /// Whether this is what [`plain`] gives.
 pub(crate) fn is_plain(def: &ToolDef) -> bool {
-    [TASK, WORKER_DELEGATION].contains(&def.name.as_str()) && !def.parameters["properties"][DESCRIPTION].is_null()
+    DESCRIBED.contains(&def.name.as_str()) && !def.parameters["properties"][DESCRIPTION].is_null()
 }
 
-/// Whether the arguments are meant to describe the call. No tool that can be described has an argument of this name.
+/// Whether the arguments are meant to describe the call.
 pub(crate) fn describes(tool: &str, args: &Map<String, Value>) -> bool {
-    [TASK, WORKER_DELEGATION].contains(&tool) && args.contains_key(DESCRIPTION)
+    DESCRIBED.contains(&tool) && args.contains_key(DESCRIPTION)
 }
 
-/// What a call says in plain words, if it says nothing else.
+/// What a call says in plain words, if it says nothing else. A skill is only described when it is saved, so that action
+/// can be there too.
 pub(crate) fn description(call: &ToolCall) -> Option<String> {
-    let args = parse_args(&call.arguments).ok().filter(|args| args.len() == 1 && describes(&call.name, args))?;
+    let mut args = parse_args(&call.arguments).ok()?;
+    if call.name == SKILL && args.get("action").is_some_and(|action| action == "add") {
+        args.remove("action");
+    }
+    let args = Some(args).filter(|args| args.len() == 1 && describes(&call.name, args))?;
     let text = args.get(DESCRIPTION)?.as_str()?.trim();
     (!text.is_empty()).then(|| text.to_owned())
 }

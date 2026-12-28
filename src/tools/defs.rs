@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use crate::background::schedule::{LONGEST_INTERVAL, SHORTEST_INTERVAL};
 
-pub const TOOL_NAMES: [&str; 9] = [
+pub const TOOL_NAMES: [&str; 10] = [
     "execute_shell",
     "read_file",
     "write_file",
@@ -12,11 +12,13 @@ pub const TOOL_NAMES: [&str; 9] = [
     TASK,
     APPEND_MEMORY,
     RECALL,
+    SKILL,
 ];
 pub(crate) const WORKER_DELEGATION: &str = "worker_delegation";
 pub(crate) const TASK: &str = "task";
 pub(crate) const APPEND_MEMORY: &str = "append_memory";
 pub(crate) const RECALL: &str = "recall";
+pub(crate) const SKILL: &str = "skill";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDef {
@@ -271,6 +273,36 @@ pub fn defs() -> Vec<ToolDef> {
             read_only: true,
             repeatable: true,
             outside: true,
+        },
+        ToolDef {
+            name: SKILL.into(),
+            description: "Save, read or find a skill: how something is done that will come up again. Actions: add, \
+                          read, search. Example: {\"action\": \"read\", \"skill_name\": \"backup-postgres\"}"
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "read", "search"],
+                        "description": "add saves a skill, or a new version of the one with this name. read gives the \
+                                        whole text of one. search finds some by what they are for.",
+                    },
+                    "skill_name": text(
+                        "For add and read: letters, digits, - and _, such as backup-postgres. At most 64.",
+                    ),
+                    "summary": text("For add: what it is for, in at most 80 characters."),
+                    "documentation": text(
+                        "Required for add: the steps, each with its command or path, and what to watch out for. At most \
+                         2000 characters. It replaces the whole text of the version before.",
+                    ),
+                    "query": text("Required for search: what the skill is to be for."),
+                },
+                "required": ["action"],
+            }),
+            read_only: false,
+            repeatable: true,
+            outside: false,
         },
     ]
 }

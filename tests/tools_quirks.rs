@@ -195,11 +195,11 @@ async fn a_denied_tool_is_neither_offered_nor_run() {
     let t = tools_with(&settings).await;
     assert_eq!(
         t.names(),
-        ["execute_shell", "read_file", "fetch_url", "worker_delegation", "task", "append_memory", "recall"]
+        ["execute_shell", "read_file", "fetch_url", "worker_delegation", "task", "append_memory", "recall", "skill"]
     );
     let done = t.run("write_file", json!({"path": "a", "content": "x"})).await;
     let expected = "There is no tool named write_file; use one of execute_shell, read_file, fetch_url, \
-                    worker_delegation, task, append_memory, recall.";
+                    worker_delegation, task, append_memory, recall, skill.";
     assert_eq!((done.text.as_str(), done.ok), (expected, false));
     assert!(!t.place.workspace.join("a").exists());
 }
@@ -258,7 +258,7 @@ fn only_the_web_tools_are_offered_where_nothing_can_be_confined() {
         let t = tools_with(&allowing(&[])).await;
         (t.names().iter().map(|n| (*n).to_owned()).collect::<Vec<_>>(), waits.text())
     });
-    assert_eq!(names, ["fetch_url", "worker_delegation", "task", "append_memory", "recall"]);
+    assert_eq!(names, ["fetch_url", "worker_delegation", "task", "append_memory", "recall", "skill"]);
     assert_eq!(log.matches("WARN").count(), 1, "{log}");
     assert!(log.contains("Commands and file tools are off because this kernel has no Landlock"), "{log}");
 }

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM vectors WHERE kind = 'skill' AND item = ?1\n           AND (SELECT version_id FROM skills WHERE id = ?1) IS NOT ?2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "fe5164fbb1a1cb9393626b362ab82961c17698d30d0b492156f9f26159657149"
+}

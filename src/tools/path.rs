@@ -19,7 +19,7 @@ use crate::store::{
     ToolCall, Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
-use crate::tools::defs::{APPEND_MEMORY, RECALL, TASK, ToolDef, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, RECALL, SKILL, TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::workers::{MOST_HOPS, MOST_OPEN};
 use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox, translate};
@@ -29,10 +29,10 @@ const DECLINED: &str = "The owner declined this call.";
 const ASKED_ANEW: &str = "The task has changed since you were asked, so you are asked again.";
 const NO_OWNER: &str =
     "This call needs the approval of the owner, who is not part of this conversation; go on without it.";
-/// The others would open the workspace, the tasks and the memories of the owner.
+/// The others would open the workspace, the tasks, the memories and the skills of the owner.
 const GUEST_TOOLS: [&str; 2] = ["search_web", "fetch_url"];
 /// Calls of these are the business of the chat itself, however many rounds it has made.
-const NOT_FOR_WORKERS: [&str; 4] = [WORKER_DELEGATION, TASK, APPEND_MEMORY, RECALL];
+const NOT_FOR_WORKERS: [&str; 5] = [WORKER_DELEGATION, TASK, APPEND_MEMORY, RECALL, SKILL];
 const LINE_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,6 +534,9 @@ pub(crate) fn line(name: &str, args: &Value) -> String {
         let entry = args["entry"].as_str().unwrap_or_default();
         return one_line(&format!("{name}: {entry}{}", quote.unwrap_or_default()));
     }
+    if name == SKILL {
+        return one_line(&skill_line(args));
+    }
     let main = ["command", "path", "url", "query", "objective", "action", "description"]
         .iter()
         .find_map(|key| args[key].as_str());
@@ -560,6 +563,18 @@ fn task_line(args: &Value) -> String {
     }
     if let Some(prompt) = args["ai_prompt"].as_str() {
         text.push_str(&format!("; ai_prompt: {prompt}"));
+    }
+    text
+}
+
+fn skill_line(args: &Value) -> String {
+    let given = |key: &str| args[key].as_str();
+    let about: Vec<&str> = ["action", "skill_name", "query", "description"].into_iter().filter_map(given).collect();
+    let mut text = format!("{SKILL}: {}", about.join(" "));
+    for key in ["summary", "documentation"] {
+        if let Some(value) = given(key) {
+            text.push_str(&format!("; {key}: {value}"));
+        }
     }
     text
 }

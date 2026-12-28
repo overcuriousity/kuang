@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.name || char(10) || v.summary || char(10) || v.documentation AS \"text!: String\"\n           FROM skills s JOIN skill_versions v ON v.id = s.version_id WHERE s.id = ? AND s.state = 'active'",
+  "describe": {
+    "columns": [
+      {
+        "name": "text!: String",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "79edd5dd93289537e149910d3d6ee5dea76a2b452238103d47a2aa73429ee28a"
+}

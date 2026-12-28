@@ -352,6 +352,7 @@ fn default_merge_similarity() -> f32 {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Skills {
+    /// Without it there is no tool for skills, and none are in a prompt.
     pub enabled: bool,
     /// Listed in a prompt at most. With 0 they are only found by a search.
     pub shown: u32,
@@ -375,9 +376,9 @@ pub struct Profile {
 fn built_in_profiles() -> BTreeMap<String, Profile> {
     let profiles: [(&str, &[&str]); 4] = [
         ("researcher", &["search_web", "fetch_url"]),
-        ("file_worker", &["execute_shell", "read_file", "write_file"]),
-        ("full_worker", &["execute_shell", "read_file", "write_file", "search_web", "fetch_url"]),
-        ("orchestrator", &["worker_delegation", "task", "append_memory"]),
+        ("file_worker", &["execute_shell", "read_file", "write_file", "skill"]),
+        ("full_worker", &["execute_shell", "read_file", "write_file", "search_web", "fetch_url", "skill"]),
+        ("orchestrator", &["worker_delegation", "task", "append_memory", "skill"]),
     ];
     let owned = |tools: &[&str]| Profile { tools: tools.iter().map(|tool| (*tool).to_owned()).collect() };
     profiles.into_iter().map(|(name, tools)| (name.to_owned(), owned(tools))).collect()
@@ -682,7 +683,7 @@ mod tests {
         let settings: Settings = toml::from_str(given).unwrap();
         assert_eq!(settings.profile_names(), ["file_worker", "full_worker", "orchestrator", "reader", "researcher"]);
         assert_eq!(settings.profile("researcher").unwrap().tools, ["fetch_url"]);
-        assert_eq!(settings.profile("full_worker").unwrap().tools.len(), 5);
+        assert_eq!(settings.profile("full_worker").unwrap().tools.len(), 6);
         assert!(settings.profile("painter").is_none());
         assert_eq!(toml::from_str::<Settings>("").unwrap().profiles, Settings::default().profiles);
     }

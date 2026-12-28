@@ -86,6 +86,7 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
         workers: settings.workers.clone(),
         context: settings.context.clone(),
         memory: settings.memory.clone(),
+        skills: settings.skills.clone(),
         search,
         events: events.clone(),
         redactor,
