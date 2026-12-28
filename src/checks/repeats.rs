@@ -12,6 +12,11 @@ pub fn is_repeated<'a>(answer: &str, earlier: impl IntoIterator<Item = &'a str>)
     long_enough(&answer) && earlier.into_iter().filter(long_enough).any(|other| likeness(answer, other) > ALIKE)
 }
 
+/// Whether two texts of any length say nearly the same.
+pub fn is_alike(one: &str, other: &str) -> bool {
+    one.trim() == other.trim() || likeness(one, other) > ALIKE
+}
+
 /// The share of the groups of three characters that both texts have, from 0 to 1. It takes no longer for long texts than
 /// reading them, and it needs no words, which not every language separates.
 fn likeness(one: &str, other: &str) -> f64 {

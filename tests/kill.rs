@@ -75,6 +75,9 @@ base_url = "{}"
 model = "m"
 [app.roles]
 base = ["local"]
+[app.checks]
+answers = false
+workers = false
 {more}
 "#,
             model.url()

@@ -193,6 +193,7 @@ impl Live {
             Event::Background
             | Event::Queued
             | Event::Started
+            | Event::Checked { .. }
             | Event::ToolStarted { .. }
             | Event::ToolEnded { .. } => None,
         };

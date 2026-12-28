@@ -1,7 +1,7 @@
 use oc_kit::OcError;
 use serde_json::Value;
-use sqlx::SqliteConnection;
 use sqlx::types::Json;
+use sqlx::{Sqlite, SqliteConnection, Transaction};
 use time::OffsetDateTime;
 
 use super::messages::{self, insert};
@@ -529,11 +529,35 @@ impl Store {
     /// Closes the run, its unfinished steps and its open tool calls. False when the run had already ended. Only a held
     /// run can be skipped, and it cannot be done; false for these too. Only a run that is done keeps its verdict.
     pub async fn end_run(&self, run: i64, status: RunStatus, error: Option<&str>) -> Result<bool, Error> {
+        self.end_open_run(self.write().await?, run, status, error).await
+    }
+
+    /// Ends a run that somebody stops, and gives how, or nothing when it had already ended. While only the check of its
+    /// answer is under way, nothing is missing from it, so it is done.
+    pub async fn stop_run(&self, run: i64) -> Result<Option<RunStatus>, Error> {
+        let mut tx = self.write().await?;
+        let checking = sqlx::query!(
+            r#"SELECT s.id AS "id!" FROM steps s JOIN runs r ON r.id = s.run_id
+               WHERE s.run_id = ? AND r.kind <> 'worker' AND s.kind = 'check' AND s.ended_at IS NULL LIMIT 1"#,
+            run
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let status = if checking.is_some() { RunStatus::Done } else { RunStatus::Cancelled };
+        Ok(self.end_open_run(tx, run, status, None).await?.then_some(status))
+    }
+
+    async fn end_open_run(
+        &self,
+        mut tx: Transaction<'static, Sqlite>,
+        run: i64,
+        status: RunStatus,
+        error: Option<&str>,
+    ) -> Result<bool, Error> {
         if !status.has_ended() {
             return Err(Error::Impossible);
         }
         let now = OffsetDateTime::now_utc();
-        let mut tx = self.write().await?;
         let Some(ended) = sqlx::query!(
             r#"UPDATE runs SET status = ?1, error = ?2, ended_at = ?3,
                                verdict = CASE ?1 WHEN 'done' THEN verdict ELSE 'unknown' END

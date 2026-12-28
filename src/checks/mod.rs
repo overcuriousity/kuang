@@ -9,4 +9,4 @@ mod repeats;
 pub use evidence::{Evidence, evidence, under_way};
 pub use judge::{Judgement, Judges};
 pub use questions::{Call, Facts, Wordings, correction};
-pub use repeats::is_repeated;
+pub use repeats::{is_alike, is_repeated};

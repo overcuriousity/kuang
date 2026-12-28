@@ -172,6 +172,12 @@ pub(super) enum EventKind {
         message: i64,
         markdown: String,
     },
+    /// A check has found that this reply claims what did not happen. `questions` names what, such as `claimed_task`.
+    /// Another reply can follow that puts it right.
+    Checked {
+        message: i64,
+        questions: Vec<String>,
+    },
     Ended {
         status: RunStatus,
         error: Option<String>,
@@ -192,6 +198,7 @@ impl EventKind {
             Self::ToolEnded { .. } => "tool_ended",
             Self::ApprovalNeeded { .. } => "approval_needed",
             Self::Reply { .. } => "reply",
+            Self::Checked { .. } => "checked",
             Self::Ended { .. } => "ended",
             Self::Background => "background",
         }
@@ -207,6 +214,9 @@ impl EventKind {
             Event::ToolEnded { step, ok } => Self::ToolEnded { step, ok },
             Event::ApprovalNeeded { step, line, why } => Self::ApprovalNeeded { step, line, why },
             Event::Reply { message, markdown } => Self::Reply { message, markdown },
+            Event::Checked { message, questions } => {
+                Self::Checked { message, questions: questions.iter().map(ToString::to_string).collect() }
+            }
             Event::Ended { status, error } => Self::Ended { status, error },
             Event::Background => Self::Background,
         }

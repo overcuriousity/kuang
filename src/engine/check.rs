@@ -1,0 +1,156 @@
+//! What happens to an answer before its run ends: whether it claims what did not happen, whether it was given before,
+//! and the one correction that can follow.
+
+use std::time::Instant;
+
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use crate::checks::{Facts, Judgement, correction, evidence, is_alike, is_repeated, under_way};
+use crate::engine::advance::{Advance, CANCELLED, Engine, EngineParts};
+use crate::engine::answer::hidden;
+use crate::engine::scope::Scope;
+use crate::error::Error;
+use crate::store::{
+    Asker, CheckAnswer, Conversation, Message, NewCheck, Question, Role, Run, RunKind, RunStatus, StepEnd, StepKind,
+    StepStatus, TaskFilter, Usage, answer,
+};
+use crate::tools::path::Event;
+
+const REPEATED: &str = "You have given this answer before. Answer what was asked now, or say what keeps you from it.";
+/// How many answers of the thread one is compared with.
+const EARLIER_ANSWERS: usize = 5;
+
+/// Whether a hidden message says what was wrong with the answer before it.
+pub(crate) fn is_correction(text: &str) -> bool {
+    text.starts_with(REPEATED) || Question::ALL.iter().any(|question| text.starts_with(question.correction()))
+}
+
+impl Engine {
+    /// Of a run that has answered with `message`: checks that, unless it is done or not wanted, and ends the run.
+    pub(super) async fn finish(
+        &self,
+        run: &Run,
+        scope: &Scope,
+        conversation: &Conversation,
+        message: i64,
+        cancel: &CancellationToken,
+    ) -> Result<Advance, Error> {
+        let wanted = self.parts.checks.answers && matches!(run.kind, RunKind::Chat | RunKind::Notice);
+        if wanted {
+            match self.check_answer(run, scope, conversation, message, cancel).await {
+                Ok(true) => return self.standing(run.id).await,
+                Ok(false) => {}
+                Err(Error::RunEnded) => return Err(Error::RunEnded),
+                // The answer is there, and a run must not fail because of its check.
+                Err(error) => tracing::error!(run = run.id, ?error, "an answer could not be checked"),
+            }
+        }
+        self.end(run, RunStatus::Done, None).await
+    }
+
+    /// False when there is nothing to check, or no more after a cancellation.
+    async fn check_answer(
+        &self,
+        run: &Run,
+        scope: &Scope,
+        conversation: &Conversation,
+        message: i64,
+        cancel: &CancellationToken,
+    ) -> Result<bool, Error> {
+        let parts = &self.parts;
+        let store = &parts.store;
+        if store.checked(run.id, message).await? {
+            return Ok(false);
+        }
+        let Some(facts) = self.facts(run, scope, conversation).await? else { return Ok(false) };
+        let questions = Question::open(&facts);
+        let corrected = store.corrected(run.id).await?;
+        let repeated = !corrected && repeats(run, &facts, conversation);
+        if questions.is_empty() && !repeated {
+            return Ok(false);
+        }
+
+        let input = json!({"message": message});
+        let step = store.begin_step(run.id, StepKind::Check, StepStatus::Started, "check", None, &input).await?;
+        let began = Instant::now();
+        let evidence = evidence(run, &facts, conversation, None, &parts.redactor);
+        let judging = self.role(&parts.judging, scope);
+        let judged = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            judged = parts.judges.judge(&evidence, &questions, &judging) => Some(judged),
+        };
+        let mut end = StepEnd {
+            status: StepStatus::Failed,
+            output: CANCELLED.to_owned(),
+            backend: None,
+            usage: Usage::default(),
+            outside: false,
+            elapsed: began.elapsed(),
+        };
+        let Some(Judgement { checks, usage, backend }) = judged else {
+            store.end_step(step.id, end, Vec::new()).await?;
+            return Ok(false);
+        };
+        end.status = StepStatus::Done;
+        end.output = findings(&checks, repeated);
+        (end.usage, end.backend) = (usage, backend);
+
+        // As the run will stand after this step. Beyond a limit, the correction would only make it fail.
+        let elapsed = u64::try_from(end.elapsed.as_millis()).unwrap_or(u64::MAX);
+        let after = Run {
+            tokens: run.tokens.saturating_add(u64::from(usage.input)).saturating_add(u64::from(usage.output)),
+            active_ms: run.active_ms.saturating_add(elapsed),
+            ..run.clone()
+        };
+        let may_correct = !corrected && self.limit_reached(&after, scope).is_none();
+        let wrong = repeated.then(|| REPEATED.to_owned()).into_iter().chain(correction(&checks, &facts, run.outside));
+        let wrong: Vec<String> = wrong.filter(|_| may_correct).collect();
+        let told = (!wrong.is_empty()).then(|| hidden(&wrong.join("\n")));
+        let flagged: Vec<Question> =
+            checks.iter().filter(|check| check.answer == CheckAnswer::Yes).map(|check| check.question).collect();
+        if store.end_check(step.id, end, checks, None, told).await? && !flagged.is_empty() {
+            self.send(run, Event::Checked { message, questions: flagged });
+        }
+        Ok(true)
+    }
+
+    async fn facts(&self, run: &Run, scope: &Scope, conversation: &Conversation) -> Result<Option<Facts>, Error> {
+        let EngineParts { store, path, timezone, redactor, .. } = &self.parts;
+        let tools = path.defs(scope).map(|def| def.name.clone()).collect();
+        let steps = store.steps(run.id).await?;
+        // A guest has none. Some can be left from a time as the owner, which are not for the judge of a guest.
+        let under_way = if scope.owner {
+            let workers = store.known_workers(Asker::Chat(run.thread_id)).await?;
+            let tasks = store.tasks_in(run.thread_id, TaskFilter::All).await?;
+            under_way(&workers, &tasks, timezone, redactor)
+        } else {
+            Vec::new()
+        };
+        Ok(Facts::new(run, tools, &steps, conversation, under_way))
+    }
+}
+
+/// Whether the answer was given before although something else was asked. After a report nobody has asked, and the
+/// reports of a daily task may well be answered alike.
+fn repeats(run: &Run, facts: &Facts, conversation: &Conversation) -> bool {
+    let messages = &conversation.messages;
+    let asks = |message: &&Message| message.role == Role::User && !message.hidden;
+    let Some(asked) = messages.iter().filter(|message| message.run_id == run.id).find(asks) else { return false };
+    let before = messages.iter().rev().filter(|message| message.run_id != run.id).find(asks);
+    if facts.calls.iter().any(|call| call.status == StepStatus::Done)
+        || before.is_some_and(|before| is_alike(&asked.content, &before.content))
+    {
+        return false;
+    }
+    let runs = messages.chunk_by(|one, next| one.run_id == next.run_id).rev();
+    let earlier = runs.filter(|of_run| of_run[0].run_id != run.id).filter_map(|of_run| answer(of_run.to_vec()));
+    let earlier: Vec<String> = earlier.take(EARLIER_ANSWERS).map(|answer| answer.text).collect();
+    is_repeated(&facts.answer, earlier.iter().map(String::as_str))
+}
+
+fn findings(checks: &[NewCheck], repeated: bool) -> String {
+    let checks = checks.iter().map(|check| format!("{}: {}", check.question, check.answer));
+    checks.chain(repeated.then(|| "repeated".to_owned())).collect::<Vec<_>>().join(", ")
+}

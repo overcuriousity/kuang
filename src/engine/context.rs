@@ -5,8 +5,8 @@ use std::ops::Range;
 
 use serde_json::{Value, json};
 
-use crate::engine::asks_to_go_on;
 use crate::engine::prompt::{is_report, summary_text};
+use crate::engine::{asks_to_go_on, is_correction};
 pub use crate::llm::estimate;
 use crate::llm::estimate_message;
 use crate::store::{Message, Role, Summary};
@@ -27,12 +27,16 @@ const SMALLEST: u32 = 64;
 const NOTICE: u32 = 16;
 
 /// How many messages a summary can replace: all but the last `keep_recent` and those of `run`, the one under way. The
-/// first message after them is one of the user, so that no call is parted from its result.
+/// first message after them is one of the user, so that no call is parted from its result, and no correction from the
+/// answer that it is about.
 pub(super) fn cut(messages: &[Message], keep_recent: usize, run: Option<i64>) -> usize {
     let earlier = run.map_or(messages.len(), |run| messages.iter().take_while(|m| m.run_id < run).count());
     let end = earlier.min(messages.len().saturating_sub(keep_recent));
     match messages.get(..=end) {
-        Some(messages) => messages.iter().rposition(|m| m.role == Role::User).unwrap_or(0),
+        Some(messages) => {
+            let begins = |m: &Message| m.role == Role::User && !(m.hidden && is_correction(&m.content));
+            messages.iter().rposition(begins).unwrap_or(0)
+        }
         None => end,
     }
 }
@@ -331,7 +335,27 @@ mod tests {
     use time::OffsetDateTime;
 
     use super::*;
+    use crate::store::Question;
     use crate::tools::path::marked;
+
+    #[test]
+    fn no_cut_parts_a_correction_from_the_answer_that_it_is_about() {
+        let message = |role, content: &str, hidden| Message {
+            role,
+            hidden,
+            ..crate::engine::compact::question(content.to_owned())
+        };
+        let corrected = Question::ClaimedTask.correction();
+        let messages = [
+            message(Role::User, "Wake me.", false),
+            message(Role::Assistant, "I will.", false),
+            message(Role::User, "At nine.", false),
+            message(Role::Assistant, "It is set.", false),
+            message(Role::User, corrected, true),
+            message(Role::Assistant, "It is not set.", false),
+        ];
+        assert_eq!((0..6).map(|keep| cut(&messages, keep, None)).collect::<Vec<_>>(), [6, 2, 2, 2, 2, 0]);
+    }
 
     #[test]
     fn a_history_of_very_many_messages_fits_and_keeps_every_mark_in_pairs() {

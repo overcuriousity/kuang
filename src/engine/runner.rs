@@ -52,8 +52,10 @@ struct Busy {
 /// The run that the task of a thread is working on.
 struct Current {
     run: i64,
-    /// Only cancelled after the run was ended as cancelled. The task then sends `Ended`, as its last word on the run.
+    /// Only cancelled after the run was ended.
     cancel: CancellationToken,
+    /// How it was ended with that. The task then sends `Ended`, as its last word on the run.
+    stopped: Option<RunStatus>,
     let_go: CancellationToken,
 }
 
@@ -74,7 +76,8 @@ impl Runner {
         self.inner.wake(thread);
     }
 
-    /// Ends the run, if it has not ended, and waits until nothing works on it any more.
+    /// Ends the run as [`crate::store::Store::stop_run`] does, if it has not ended, and waits until nothing works on it
+    /// any more.
     pub async fn cancel(&self, run: i64) -> Result<(), Error> {
         self.stop(run).await.map(drop)
     }
@@ -154,7 +157,8 @@ impl Inner {
             };
             let (cancel, let_go) = (CancellationToken::new(), CancellationToken::new());
             if let Some(busy) = self.state().busy.get_mut(&thread) {
-                busy.current = Some(Current { run: run.id, cancel: cancel.clone(), let_go: let_go.clone() });
+                busy.current =
+                    Some(Current { run: run.id, cancel: cancel.clone(), stopped: None, let_go: let_go.clone() });
             }
             let ended = tokio::select! {
                 biased;
@@ -162,18 +166,13 @@ impl Inner {
                 // Given back when the run ends or waits, so that a worker does not keep out those it waits for.
                 _place = self.place(&run) => self.drive(&run, &cancel).await,
             };
-            let cancelled = {
-                let mut state = self.state();
-                if let Some(busy) = state.busy.get_mut(&thread) {
-                    busy.current = None;
-                }
-                cancel.is_cancelled()
-            };
-            if cancelled {
-                self.engine.send_ended(&run, RunStatus::Cancelled, None);
+            let current = self.state().busy.get_mut(&thread).and_then(|busy| busy.current.take());
+            let stopped = current.and_then(|current| current.stopped);
+            if let Some(status) = stopped {
+                self.engine.send_ended(&run, status, None);
             }
             let_go.cancel();
-            if !ended && !cancelled {
+            if !ended && stopped.is_none() {
                 return;
             }
         }
@@ -234,12 +233,13 @@ impl Inner {
     async fn stop(self: Arc<Self>, run: i64) -> Result<bool, Error> {
         let run = self.engine.store().run(run).await?;
         // First, so that it counts also when the server stops now.
-        let ended = self.engine.store().end_run(run.id, RunStatus::Cancelled, None).await?;
+        let ended = self.engine.store().stop_run(run.id).await?;
         let let_go = {
-            let state = self.state();
-            let current = state.busy.get(&run.thread_id).and_then(|busy| busy.current.as_ref());
+            let mut state = self.state();
+            let current = state.busy.get_mut(&run.thread_id).and_then(|busy| busy.current.as_mut());
             current.filter(|current| current.run == run.id).map(|current| {
-                if ended {
+                if ended.is_some() {
+                    current.stopped = ended;
                     current.cancel.cancel();
                 }
                 current.let_go.clone()
@@ -248,8 +248,8 @@ impl Inner {
         let gone = match let_go {
             Some(let_go) => tokio::time::timeout(LET_GO, let_go.cancelled()).await.is_ok(),
             None => {
-                if ended {
-                    self.engine.send_ended(&run, RunStatus::Cancelled, None);
+                if let Some(status) = ended {
+                    self.engine.send_ended(&run, status, None);
                 }
                 true
             }

@@ -252,7 +252,7 @@ fn assistant(content: String, tool_calls: Vec<ToolCall>) -> NewMessage {
     NewMessage { role: Role::Assistant, content, tool_calls, call_id: None, hidden: false, outside: false }
 }
 
-fn hidden(text: &str) -> NewMessage {
+pub(super) fn hidden(text: &str) -> NewMessage {
     NewMessage {
         role: Role::User,
         content: text.to_owned(),

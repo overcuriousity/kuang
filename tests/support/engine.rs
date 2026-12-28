@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kuang::checks::Judges;
 use kuang::config::Settings;
 use kuang::engine::prompt::Prompts;
 use kuang::engine::{Advance, Engine, EngineParts, Runner, recover};
@@ -65,7 +66,11 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
         let named = |name: &String| backends.iter().find(|b| b.config.name == *name).unwrap().clone();
         Pool::new(names.iter().map(named).collect())
     };
+    let data = place.workspace.parent().unwrap();
     Engine::new(EngineParts {
+        judges: Judges::new(data, settings, store.clone(), redactor.clone()).unwrap(),
+        judging: pool(&settings.roles.checks),
+        checks: settings.checks.clone(),
         store,
         base: pool(&settings.roles.base),
         compaction: pool(&settings.roles.compaction),
@@ -73,7 +78,7 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
         backends: backends.clone(),
         plain_calls: settings.plain_calls.enabled,
         path,
-        prompts: Prompts::load(place.workspace.parent().unwrap()).unwrap(),
+        prompts: Prompts::load(data).unwrap(),
         limits: settings.limits.clone(),
         workers: settings.workers.clone(),
         context: settings.context.clone(),

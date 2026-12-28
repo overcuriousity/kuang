@@ -7,7 +7,8 @@ use time::OffsetDateTime;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{BackendConfig, ContextSettings, Limits, Workers};
+use crate::checks::Judges;
+use crate::config::{BackendConfig, Checks, ContextSettings, Limits, Workers};
 use crate::engine::answer::{CONTINUE, TEXT_CUT_OFF, asks_to_go_on};
 use crate::engine::prompt::{Prompts, TaskList, WorkerTexts, is_report};
 use crate::engine::scope::Scope;
@@ -43,6 +44,10 @@ pub struct EngineParts {
     pub compaction: Pool,
     /// Empty means the same as `base`.
     pub translation: Pool,
+    /// Who checks answers. Empty means the same as `base`.
+    pub judging: Pool,
+    pub judges: Judges,
+    pub checks: Checks,
     /// Every configured one, for threads that have one of their own.
     pub backends: Vec<Arc<NamedBackend>>,
     pub plain_calls: bool,
@@ -214,15 +219,15 @@ impl Engine {
         let conversation = store.context(&run).await?;
         let own = || conversation.messages.iter().filter(|message| message.run_id == run.id);
         // Before the limits, because nothing is missing from an answer that uses up the last of one.
-        let answered = own().next_back().is_some_and(|m| m.role == Role::Assistant && m.tool_calls.is_empty());
+        let answer = own().next_back().filter(|m| m.role == Role::Assistant && m.tool_calls.is_empty());
         // One that has nothing to say while its workers are open is not asked again before their report, or it would
         // soon fail and they would be stopped with it.
         let silent = own().next_back().is_some_and(|m| m.hidden && m.content == CONTINUE);
-        if (answered || silent) && scope.waits_for_workers() && store.open_children(run.id).await? {
+        if (answer.is_some() || silent) && scope.waits_for_workers() && store.open_children(run.id).await? {
             return self.wait_for_workers(&run).await;
         }
-        if answered {
-            return self.end(&run, RunStatus::Done, None).await;
+        if let Some(answer) = answer {
+            return self.finish(&run, &scope, &conversation, answer.id, cancel).await;
         }
         // Without its tools a worker could only make its result up.
         if let Some(profile) = scope.profile.as_deref().filter(|name| !self.parts.path.has_profile(name)) {
@@ -281,7 +286,7 @@ impl Engine {
         self.ask_model(&run, &frame, &conversation, cancel).await
     }
 
-    fn limit_reached(&self, run: &Run, scope: &Scope) -> Option<String> {
+    pub(super) fn limit_reached(&self, run: &Run, scope: &Scope) -> Option<String> {
         if let Some(worker) = &scope.worker {
             let extensions = self.most_extensions(worker);
             if extensions_needed(run, worker) > extensions {
@@ -419,6 +424,7 @@ impl Engine {
             | Event::ToolStarted { .. }
             | Event::ToolEnded { .. }
             | Event::ApprovalNeeded { .. }
+            | Event::Checked { .. }
             | Event::Background => {}
         }
         self.parts.events.send(Envelope { thread: run.thread_id, run: run.id, event });

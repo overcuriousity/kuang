@@ -487,6 +487,27 @@ async fn a_call_without_an_event_does_not_repeat_the_answer() {
 }
 
 #[tokio::test]
+async fn a_corrected_answer_follows_the_one_that_was_wrong() {
+    let s = setup_with(|s| s.checks.answers = true).await;
+    let queue = || {
+        let wrong = json!({"claimed_task": {"quote": "set the reminder", "verdict": "yes"}});
+        let nothing = json!({"claimed_task": {"quote": "", "verdict": "no"}});
+        s.model.reply(text("I have set the reminder."));
+        s.model.reply(text(&wrong.to_string()));
+        s.model.reply(text("No, I have not set it."));
+        s.model.reply(text(&nothing.to_string()));
+    };
+    queue();
+    let out = s.run(&["chat", "go"], None).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "No, I have not set it.\n"), "{}", stderr(&out));
+    queue();
+    let (code, shown) = Terminal::open(&s, "chat go").end().await;
+    // Between them can be a line that says that the answer starts again.
+    assert!(code == 0 && shown.starts_with("I have set the reminder.\n"), "{shown}");
+    assert!(shown.ends_with("\nNo, I have not set it.\n"), "{shown}");
+}
+
+#[tokio::test]
 async fn status_is_for_people_and_for_scripts() {
     let s = setup().await;
     let out = s.run(&["status"], None).await;
@@ -733,6 +754,9 @@ provider = "openai"
 model = "m"
 [app.roles]
 base = ["local"]
+[app.checks]
+answers = false
+workers = false
 "#;
 
 /// The real server in its own process, once it answers.

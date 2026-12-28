@@ -1,5 +1,6 @@
 mod advance;
 mod answer;
+mod check;
 mod compact;
 pub mod context;
 pub mod prompt;
@@ -10,6 +11,7 @@ mod translate;
 
 pub use advance::{Advance, Engine, EngineParts};
 pub(crate) use answer::{TEXT_CUT_OFF, asks_to_go_on};
+pub(crate) use check::is_correction;
 pub use compact::Compacted;
 pub(crate) use recover::INTERRUPTED;
 pub use recover::recover;

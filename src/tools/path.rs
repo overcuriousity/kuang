@@ -10,12 +10,13 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Permission, Settings};
+use crate::engine::INTERRUPTED;
 use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::sandbox::LEFT_RUNNING;
 use crate::store::{
-    NewMessage, Role, Run, RunKind, RunStatus, STOPPED_WHILE_RUNNING, StepEnd, StepKind, StepStatus, Store, ToolCall,
-    Usage,
+    NewMessage, Question, Role, Run, RunKind, RunStatus, STOPPED_WHILE_RUNNING, Step, StepEnd, StepKind, StepStatus,
+    Store, ToolCall, Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
 use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
@@ -23,6 +24,7 @@ use crate::tools::redact::Redactor;
 use crate::tools::workers::{MOST_HOPS, MOST_OPEN};
 use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox, translate};
 
+const SAME_RESULT: &str = "This call has given the same result twice; do something else or answer.";
 const DECLINED: &str = "The owner declined this call.";
 const ASKED_ANEW: &str = "The task has changed since you were asked, so you are asked again.";
 const NO_OWNER: &str =
@@ -63,6 +65,11 @@ pub enum Event {
     Reply {
         message: i64,
         markdown: String,
+    },
+    /// A check has found that an answer claims what did not happen. If the answer is corrected, that comes after this.
+    Checked {
+        message: i64,
+        questions: Vec<Question>,
     },
     Ended {
         status: RunStatus,
@@ -253,6 +260,12 @@ impl ToolPath {
         };
         let input = self.redacted(&input);
 
+        // What the owner has approved is not taken back here either.
+        if approved.is_none() && self.gives_the_same(run, &name, &input).await? {
+            self.store.reject_call(run.id, &name, &id, &input, SAME_RESULT).await?;
+            return Ok(Outcome::Done);
+        }
+
         let (def, args) = match checked {
             Ok(checked) => checked,
             Err(sentence) => {
@@ -353,6 +366,26 @@ impl ToolPath {
         }
         self.send(run, Event::ToolEnded { step, ok: status == StepStatus::Done });
         Ok(if interrupted { Outcome::Cancelled } else { Outcome::Done })
+    }
+
+    /// Whether the last two calls like this one in the run had the same result.
+    async fn gives_the_same(&self, run: &Run, name: &str, input: &Value) -> Result<bool, Error> {
+        // A command can wait for something.
+        if name == "execute_shell" {
+            return Ok(false);
+        }
+        let steps = self.store.steps(run.id).await?;
+        let is_result = |step: &&Step| {
+            let output = step.output.as_deref();
+            matches!(step.status, StepStatus::Done | StepStatus::Failed)
+                && ![Some(SAME_RESULT), Some(INTERRUPTED), Some(ASKED_ANEW)].contains(&output)
+        };
+        let alike = |step: &&Step| step.kind == StepKind::Tool && step.name == name && step.input == *input;
+        let mut last = steps.iter().rev().filter(alike).filter(is_result);
+        Ok(match (last.next(), last.next()) {
+            (Some(last), Some(before)) => last.status == before.status && last.output == before.output,
+            _ => false,
+        })
     }
 
     /// As [`Toolbox::needs_consent`], for a call of any tool.
