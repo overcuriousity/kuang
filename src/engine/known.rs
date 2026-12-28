@@ -4,7 +4,7 @@ use crate::engine::advance::{Engine, EngineParts};
 use crate::engine::prompt::MemoryList;
 use crate::engine::scope::Scope;
 use crate::error::Error;
-use crate::memory::valid::typed;
+use crate::memory::valid::{FEWEST_CHARS, typed};
 use crate::store::memories::{Memory, MemoryFilter, MemoryState};
 use crate::store::{Run, RunKind};
 
@@ -58,7 +58,7 @@ impl Engine {
 
         let mut choice = Choice::new(memory.shown as usize, self.room(scope));
         for id in ranked {
-            if choice.is_full() {
+            if choice.is_over() {
                 break;
             }
             if choice.chosen.iter().any(|memory| memory.id == id) {
@@ -137,11 +137,50 @@ impl Choice {
         self.chosen.len() >= self.most
     }
 
+    /// Nor is there room for the shortest memory. One that is offered all the same is still looked at, because without
+    /// its hidden characters it can be shorter.
+    fn is_over(&self) -> bool {
+        self.is_full() || self.left < MemoryList::BEFORE.len() + FEWEST_CHARS
+    }
+
     fn offer(&mut self, memory: Memory) {
         let length = MemoryList::line(&memory).len();
         if !self.is_full() && length <= self.left {
             self.left -= length;
             self.chosen.push(memory);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::OffsetDateTime;
+
+    use super::*;
+    use crate::store::memories::Source;
+
+    #[test]
+    fn with_no_room_for_the_shortest_memory_the_choice_is_over() {
+        let memory = |chars: usize| Memory {
+            id: 1,
+            content: "x".repeat(chars),
+            state: MemoryState::Active,
+            source: Source::Owner,
+            stated: true,
+            outside: false,
+            replaced_by: None,
+            run_id: None,
+            quote: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let after = |left: usize| {
+            let mut choice = Choice { chosen: Vec::new(), most: 9, left: MemoryList::line(&memory(50)).len() + left };
+            assert!(!choice.is_over());
+            choice.offer(memory(50));
+            choice.is_over()
+        };
+        let shortest = MemoryList::line(&memory(10)).len();
+        assert!(!after(shortest));
+        assert!(after(shortest - 1));
     }
 }

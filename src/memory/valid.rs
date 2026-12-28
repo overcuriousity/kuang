@@ -11,7 +11,7 @@ use serde::de::IgnoredAny;
 use crate::store::{Message, Role};
 use crate::tools::path::{ATTACHMENT, UNSEEN};
 
-const FEWEST_CHARS: usize = 10;
+pub(crate) const FEWEST_CHARS: usize = 10;
 const MOST_CHARS: usize = 2000;
 
 /// A model that saves its own instructions uses several of these at once. A fact can have one or two.
