@@ -266,13 +266,13 @@ async fn a_worker_waiting_for_a_place_can_be_cancelled() {
     let [second, third] = waiting[..] else { panic!("{waiting:?}") };
     let busy = workers.into_iter().find(|run| !waiting.contains(run)).unwrap();
 
-    // One through the runner, the other through the keeper.
+    // One as the user does it, the other as the model does.
     let alice = f.user().await;
     let cancelled = service.cancel(&alice, second);
     tokio::time::timeout(Duration::from_secs(5), cancelled).await.expect("it waits for a place").unwrap();
     assert_eq!(f.store.store.cancel_workers(f.thread, Which::One(third)).await.unwrap(), [third]);
 
-    assert_eq!(status(&f, second).await, RunStatus::Cancelled);
+    assert_eq!(f.ended(second).await.status, RunStatus::Cancelled);
     assert_eq!(f.ended(third).await.status, RunStatus::Cancelled);
     assert_eq!(status(&f, busy).await, RunStatus::Running);
     go.cancel();
