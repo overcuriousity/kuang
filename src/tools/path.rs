@@ -591,15 +591,17 @@ pub(crate) fn readable(text: &str) -> String {
 }
 
 /// Whether this joiner or variation selector says something about the character before it. At most one of a kind does,
-/// and only where scripts and emoji have them, because whole texts can be hidden in such characters.
+/// because whole texts can be hidden in such characters. For the same reason a selector stays only where most readers
+/// would miss it: behind what can be an emoji or a plain sign, and behind Mongolian letters. The variants of Chinese
+/// characters go, and so do the tags that make a flag of a black one, which is then left.
 fn belongs_to(before: char, c: char) -> bool {
-    static HAN: LazyLock<Regex> = LazyLock::new(|| pattern(r"\p{Han}"));
-    let is_selector = |c: char| matches!(c, '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+    static EMOJI: LazyLock<Regex> = LazyLock::new(|| pattern(r"\p{Emoji}"));
+    static MONGOLIAN: LazyLock<Regex> = LazyLock::new(|| pattern(r"[\p{Mongolian}&&\p{L}]"));
+    let follows = |class: &Regex| class.is_match(before.encode_utf8(&mut [0; 4]));
     let is_joiner = |c: char| matches!(c, '\u{200c}' | '\u{200d}');
     match c {
-        '\u{e0100}'..='\u{e01ef}' => HAN.is_match(before.encode_utf8(&mut [0; 4])),
-        c if is_selector(c) && before.is_ascii() => before.is_ascii_digit() || "#*".contains(before),
-        c if is_selector(c) => !is_selector(before) && !is_joiner(before),
+        '\u{fe0e}' | '\u{fe0f}' => follows(&EMOJI),
+        '\u{180b}'..='\u{180d}' | '\u{180f}' => follows(&MONGOLIAN),
         c => is_joiner(c) && !before.is_ascii() && !is_joiner(before),
     }
 }

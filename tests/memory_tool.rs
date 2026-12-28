@@ -604,7 +604,7 @@ async fn a_quoted_call_is_known_by_the_text_as_it_was_saved() {
 
 #[tokio::test]
 async fn a_prompt_shows_the_characters_of_a_memory_and_no_codes() {
-    let f = engine().await;
+    let f = engine_with(|s| s.memory.shown = 20).await;
     let cases = [
         ("Le rendez-vous est à\u{202f}9\u{a0}h\u{3000}pile.", "Le rendez-vous est à 9 h pile."),
         (
@@ -612,7 +612,13 @@ async fn a_prompt_shows_the_characters_of_a_memory_and_no_codes() {
             "Her sign is ❤\u{fe0f}\u{200d}🔥 and 1\u{fe0f}\u{20e3}.",
         ),
         ("The user says می\u{200c}خواهم often.", "The user says می\u{200c}خواهم often."),
-        ("The user lives in 葛\u{e0100}城.", "The user lives in 葛\u{e0100}城."),
+        ("Call her on ☎\u{fe0e}, not é\u{fe0f} or 茶\u{fe0e}.", "Call her on ☎\u{fe0e}, not é or 茶."),
+        ("The user lives in 葛\u{e0100}城, not 逢\u{fe00}.", "The user lives in 葛城, not 逢."),
+        ("The user reads ᠠ\u{180b}\u{180c}, not a\u{180b}.", "The user reads ᠠ\u{180b}, not a."),
+        (
+            "The user's flag is 🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f} there.",
+            "The user's flag is 🏴 there.",
+        ),
         ("The num\u{ad}ber\u{200b} is \u{202e}123\u{202c}.\u{feff}", "The number is 123."),
         // Hidden text, one character of it after each letter or many after one.
         ("Tea is\u{fe01} g\u{200d}ood 🍵\u{fe0f}\u{fe0e}\u{fe01}\u{e0101}.", "Tea is good 🍵\u{fe0f}."),
