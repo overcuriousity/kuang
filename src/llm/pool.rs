@@ -81,6 +81,11 @@ impl Pool {
         self.backends.iter().map(|named| &named.config)
     }
 
+    /// The name and the host of each backend.
+    pub fn hosts(&self) -> impl Iterator<Item = (&str, String)> {
+        self.backends.iter().map(|named| (named.config.name.as_str(), named.backend.host()))
+    }
+
     /// Must not be called on an empty pool.
     pub fn primary(&self) -> &BackendConfig {
         &self.backends[0].config

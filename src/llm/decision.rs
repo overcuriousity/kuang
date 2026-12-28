@@ -61,6 +61,11 @@ impl DecisionClient {
         Ok(Self { http, format: settings.format, model: settings.model.clone() })
     }
 
+    /// The host and port, as a person would name the server.
+    pub fn host(&self) -> String {
+        self.http.host()
+    }
+
     /// Probabilities by question name; one without a usable answer is missing. A question for yes or no has only that
     /// of `yes`, a choice has that of each value.
     pub async fn ask(

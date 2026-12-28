@@ -11,7 +11,7 @@ use kuang::config::{APP, Settings};
 use kuang::config_file::{deployment, read, settings};
 use kuang::sandbox::{self, Sandbox, policy};
 use kuang::service::Service;
-use kuang::{Error, app, client, db};
+use kuang::{Error, app, client, db, eval};
 use oc_kit::OcError;
 use oc_kit::config::OcConfig;
 use oc_kit::identity::{password, users};
@@ -46,6 +46,9 @@ enum Command {
     /// Manage accounts.
     #[command(subcommand)]
     User(UserCommand),
+    /// Measure how good the configured models are.
+    #[command(subcommand)]
+    Eval(eval::Command),
     #[command(flatten)]
     Client(client::Command),
     /// Supervise one confined operation.
@@ -120,6 +123,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             }
         }
         Command::SandboxRun | Command::SandboxExec | Command::Client(_) => Err(Error::Impossible),
+        Command::Eval(command) => eval::run(config, command).await.map(|()| ExitCode::SUCCESS),
         Command::User(UserCommand::Add { username, admin, display_name }) => {
             let (pool, data) = open(config).await?;
             let pw = password::generate(20);

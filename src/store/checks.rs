@@ -542,6 +542,28 @@ impl Store {
         .await?)
     }
 
+    /// What was judged and what the right answer is, of the checks of this question in this wording that a person has
+    /// marked in runs of their own. The newest first.
+    pub async fn marked_checks(
+        &self,
+        user: i64,
+        question: Question,
+        wording: &str,
+    ) -> Result<Vec<(String, CheckAnswer)>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT c.evidence, c.mark AS "mark!: CheckAnswer"
+               FROM checks c JOIN runs r ON r.id = c.run_id JOIN threads t ON t.id = r.thread_id
+               WHERE c.question = ? AND c.wording = ? AND c.mark IS NOT NULL AND t.user_id = ?
+               ORDER BY c.id DESC"#,
+            question,
+            wording,
+            user
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| (row.evidence, row.mark)).collect())
+    }
+
     /// Takes the place of the one before. `examples` is on how many it was measured.
     pub async fn save_threshold(
         &self,

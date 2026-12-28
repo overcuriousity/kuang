@@ -15,7 +15,9 @@ use crate::checks::evidence::{Evidence, judged, labelled};
 use crate::checks::questions::Wordings;
 use crate::config::{BackendConfig, Settings};
 use crate::error::Error;
-use crate::llm::{Asked, DecisionClient, DecisionQuestion, Finish, Pool, Request, estimate, object_in};
+use crate::llm::{
+    Asked, DecisionClient, DecisionQuestion, Finish, LlmError, Pool, PoolError, Request, estimate, object_in,
+};
 use crate::store::{CheckAnswer, Judged, Message, NewCheck, Question, Role, Store, Usage};
 use crate::tools::path::{flat, without_headings, without_marks};
 use crate::tools::redact::Redactor;
@@ -43,6 +45,7 @@ const QUOTE: &str = "quote";
 const REASON: &str = "reason";
 const VERDICT: &str = "verdict";
 
+/// By question and answer.
 type Probabilities = BTreeMap<String, BTreeMap<String, f64>>;
 
 pub struct Judges {
@@ -88,6 +91,8 @@ struct Spoken {
     answers: BTreeMap<Question, (CheckAnswer, Option<String>)>,
     usage: Usage,
     backend: Option<String>,
+    /// Why there is no answer.
+    failure: Option<PoolError>,
 }
 
 impl Judges {
@@ -138,6 +143,43 @@ impl Judges {
             thresholds.push((question, self.store.threshold(model, question, self.wordings.hash(question)).await?));
         }
         Ok(Some(Measured { model: model.clone(), active: *active, thresholds }))
+    }
+
+    /// The host of the decision model, if there is one.
+    pub fn decision_host(&self) -> Option<String> {
+        self.decision.as_ref().map(|decision| decision.client.host())
+    }
+
+    /// What the language model alone says to one question, and which backend said it. For measuring it.
+    pub async fn ask_language_alone(
+        &self,
+        evidence: &Evidence,
+        question: Question,
+        language: &Pool,
+    ) -> Result<(CheckAnswer, Option<String>), PoolError> {
+        let asked = tokio::time::timeout(self.limit, self.ask_language(evidence, &[question], language)).await;
+        let Ok(mut spoken) = asked else {
+            return Err(PoolError { error: LlmError::TimedOut, backend: String::new(), host: String::new() });
+        };
+        match spoken.failure {
+            Some(failure) => Err(failure),
+            None => {
+                let answer = spoken.answers.remove(&question).map_or(CheckAnswer::Unknown, |(answer, _)| answer);
+                Ok((answer, spoken.backend))
+            }
+        }
+    }
+
+    /// The probabilities that the decision model alone gives for one question, by answer. Nothing if it gives none that
+    /// can be used, or if there is no such model. For measuring it.
+    pub async fn ask_decision_alone(
+        &self,
+        evidence: &Evidence,
+        question: Question,
+    ) -> Result<Option<BTreeMap<String, f64>>, LlmError> {
+        let Some(decision) = &self.decision else { return Ok(None) };
+        let (mut probabilities, _) = self.request(decision, evidence, &[question]).await?;
+        Ok(probabilities.remove(question.as_str()))
     }
 
     /// With another limit for a whole check.
@@ -262,6 +304,16 @@ impl Judges {
     /// Nothing when there is no decision model or when it does not answer.
     async fn ask_decision(&self, evidence: &Evidence, questions: &[Question]) -> (Probabilities, Usage) {
         let Some(decision) = &self.decision else { return Default::default() };
+        let answered = self.request(decision, evidence, questions).await;
+        answered.inspect_err(|error| tracing::warn!(%error, "the decision model gave no answer")).unwrap_or_default()
+    }
+
+    async fn request(
+        &self,
+        decision: &Decision,
+        evidence: &Evidence,
+        questions: &[Question],
+    ) -> Result<(Probabilities, Usage), LlmError> {
         let asked = |question: &Question| DecisionQuestion {
             name: question.to_string(),
             instructions: self.wordings.instructions(*question).to_owned(),
@@ -271,8 +323,7 @@ impl Judges {
             },
         };
         let questions: Vec<DecisionQuestion> = questions.iter().map(asked).collect();
-        let answered = decision.client.ask(&evidence.text(decision.evidence_chars), &questions).await;
-        answered.inspect_err(|error| tracing::warn!(%error, "the decision model gave no answer")).unwrap_or_default()
+        decision.client.ask(&evidence.text(decision.evidence_chars), &questions).await
     }
 
     async fn ask_language(&self, evidence: &Evidence, questions: &[Question], language: &Pool) -> Spoken {
@@ -304,8 +355,8 @@ impl Judges {
             Ok(answered) => answered,
             // The pool has logged why.
             Err(error) => {
-                let backend = Some(error.backend).filter(|name| !name.is_empty());
-                return Spoken { evidence: Some(evidence.clone()), backend, ..Spoken::default() };
+                let backend = Some(error.backend.clone()).filter(|name| !name.is_empty());
+                return Spoken { evidence: Some(evidence.clone()), backend, failure: Some(error), ..Spoken::default() };
             }
         };
         let text = self.redactor.clean(&completion.content);
@@ -323,6 +374,7 @@ impl Judges {
             answers: questions.iter().map(answer).collect(),
             usage: completion.usage,
             backend: Some(backend),
+            failure: None,
         }
     }
 }
@@ -406,6 +458,16 @@ fn short(text: &str) -> String {
         return text;
     }
     text.chars().take(REASON_CHARS - 1).chain(['…']).collect()
+}
+
+/// The answer of a decision model without a threshold, as the view `judged_checks` finds it too.
+pub fn likeliest(question: Question, probabilities: &BTreeMap<String, f64>) -> Option<CheckAnswer> {
+    if question != Question::Objective {
+        return decide(question, probabilities, 0.5);
+    }
+    // Of equal ones the first.
+    let first = probabilities.iter().rev().max_by(|(_, one), (_, other)| one.total_cmp(other))?;
+    first.0.parse().ok()
 }
 
 /// Nothing when a probability is missing.
