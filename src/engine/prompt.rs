@@ -10,7 +10,7 @@ use crate::error::Error;
 use crate::store::memories::Memory;
 use crate::store::{Finding, RunStatus, Summary, Task, Verdict, WorkerState};
 use crate::tools::defs::{TASK, TOOL_NAMES, ToolDef, WORKER_DELEGATION};
-use crate::tools::path::{flat, marked, one_line, readable, without_headings, without_marks};
+use crate::tools::path::{flat, marked, one_line, readable, start_of, without_headings, without_marks};
 use crate::tools::tasks::standing;
 use crate::tools::{shorten, translate};
 
@@ -281,7 +281,7 @@ impl TaskList {
         let mut outside = Vec::new();
         for task in shown {
             // On one line, so that it cannot pass for a part of this prompt.
-            let content = quoted(&task.content);
+            let content = without_marks(&start_of(readable(&task.content)));
             let content = if task.outside {
                 outside.extend([content.clone(), task.content.clone()]);
                 marked(&format!("task {}", task.id), &content)

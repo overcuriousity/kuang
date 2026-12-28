@@ -608,7 +608,11 @@ fn belongs_to(before: char, c: char) -> bool {
 
 /// The start of what [`flat`] gives.
 pub(crate) fn one_line(text: &str) -> String {
-    let mut line = flat(text);
+    start_of(flat(text))
+}
+
+/// Of a text on one line, as much as a short line has room for.
+pub(crate) fn start_of(mut line: String) -> String {
     if line.chars().count() > LINE_CHARS {
         line = line.chars().take(LINE_CHARS - 1).collect();
         line.push('…');
