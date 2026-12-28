@@ -21,6 +21,9 @@ use crate::engine::prompt::{Prompts, WorkerTexts};
 use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
 use crate::llm::NamedBackend;
+use crate::memory::embed::{self, Embedder};
+use crate::memory::librarian::{self, Librarian, LibrarianParts};
+use crate::store::index::IndexStatus;
 use crate::store::{
     Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, Known, Message, NewMessage, Origin, Role,
     Run, RunStatus, Setting, SettingName, Step, StepStatus, Store, Task, TaskFilter, TaskStatus, Thread,
@@ -40,6 +43,7 @@ pub const CHECK_PAGE: u32 = 20;
 /// Of the workers in a list.
 const LAST_ENDED: u32 = 20;
 const OWNER_ONLY: &str = "This command is for the owner only.";
+const NO_MEMORY: &str = "Memory and skills are off in the configuration.";
 const RESTARTS: &str = "Kuang restarts now and is back in a moment.";
 const NO_SYSTEMD: &str = "Kuang does not run under systemd here, so restart it yourself.";
 /// Kept as the reason of a task that a person has completed.
@@ -73,6 +77,8 @@ pub struct Status {
     pub context_size: u32,
     /// In all threads of the user.
     pub open_runs: u32,
+    /// Nothing for a guest, and when memory and skills are off.
+    pub memory: Option<IndexStatus>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +108,8 @@ pub struct ServiceParts {
     pub prompts: Prompts,
     /// Every configured one, whether a role uses it or not.
     pub backends: Vec<Arc<NamedBackend>>,
+    /// Nothing when none is configured.
+    pub embedder: Option<Arc<Embedder>>,
     pub shell: Result<(), String>,
     /// Something starts the server again when it ends with a failure.
     pub supervised: bool,
@@ -112,6 +120,7 @@ pub struct Service {
     parts: Arc<ServiceParts>,
     /// Empty until `resume`.
     keeper: Arc<OnceLock<Keeper>>,
+    librarian: Arc<OnceLock<Librarian>>,
     /// Cancelled once nothing more will happen.
     closing: CancellationToken,
     /// Cancelled once somebody has asked for a restart.
@@ -121,7 +130,8 @@ pub struct Service {
 impl Service {
     pub fn new(parts: ServiceParts) -> Self {
         let (closing, restarting) = (CancellationToken::new(), CancellationToken::new());
-        Self { parts: Arc::new(parts), keeper: Arc::default(), closing, restarting }
+        let (keeper, librarian) = (Arc::default(), Arc::default());
+        Self { parts: Arc::new(parts), keeper, librarian, closing, restarting }
     }
 
     pub fn is_owner(&self, user: &User) -> bool {
@@ -724,14 +734,78 @@ impl Service {
             context_used,
             context_size,
             open_runs: parts.store.open_run_count(user.id).await?,
+            memory: if self.is_owner(user) { self.index_status().await? } else { None },
+        })
+    }
+
+    /// Nothing when memory and skills are off.
+    async fn index_status(&self) -> Result<Option<IndexStatus>, Error> {
+        let ServiceParts { store, settings, embedder, .. } = &*self.parts;
+        let kinds = librarian::kinds(settings);
+        if kinds.is_empty() {
+            return Ok(None);
+        }
+        let model = embedder.as_ref().map(|embedder| embedder.model());
+        store.index_status(settings.owner.trim(), &kinds, model).await.map(Some)
+    }
+
+    async fn memory_command(&self) -> Result<String, Error> {
+        let ServiceParts { settings, embedder, .. } = &*self.parts;
+        let Some(status) = self.index_status().await? else { return Ok(NO_MEMORY.to_owned()) };
+        let count = |on: bool, count: u32| if on { count.to_string() } else { "off".to_owned() };
+        let by_meaning = match embedder {
+            None => "off, because app.memory.embeddings is not set".to_owned(),
+            Some(embedder) => match embedder.query("test").await {
+                Ok(_) => "works".to_owned(),
+                Err(error) => format!("does not work. {}", embed::sentence(&error)),
+            },
+        };
+        let mut lines = vec![
+            format!("Memories: {}", count(settings.memory.enabled, status.memories)),
+            format!("Skills: {}", count(settings.skills.enabled, status.skills)),
+            format!("Waiting for your approval: {}", status.waiting),
+            format!("Search by meaning: {by_meaning}"),
+        ];
+        if status.missing_vectors > 0 {
+            lines.push(format!("Without a vector yet: {}", status.missing_vectors));
+        }
+        if status.messages > 0 {
+            lines.push(format!("Messages still to be indexed: {}", status.messages));
+        }
+        Ok(lines.join("\n"))
+    }
+
+    async fn rebuild_index(&self) -> Result<String, Error> {
+        if librarian::kinds(&self.parts.settings).is_empty() {
+            return Ok(NO_MEMORY.to_owned());
+        }
+        self.parts.store.reset_index().await?;
+        let status = self.index_status().await?;
+        if let Some(librarian) = self.librarian.get() {
+            librarian.start_over();
+        }
+        let to_do: Vec<String> = status
+            .into_iter()
+            .flat_map(|status| [(status.messages, "message", "to read"), (status.missing_vectors, "vector", "to make")])
+            .filter(|(count, ..)| *count > 0)
+            .map(|(count, what, to_do)| format!("{} {to_do}", counted(count, what)))
+            .collect();
+        Ok(if to_do.is_empty() {
+            "The index is rebuilt.".to_owned()
+        } else {
+            format!("The index is being rebuilt, with {}. Until then searches find less.", to_do.join(" and "))
         })
     }
 
     /// Goes on with what the last stop of the server left. To be called once, before anything else, and only while no
     /// other server uses the same data.
     pub async fn resume(&self) -> Result<(), Error> {
-        let ServiceParts { store, engine, runner, settings, .. } = &*self.parts;
+        let ServiceParts { store, engine, runner, settings, embedder, .. } = &*self.parts;
         let open_threads = recover(store, engine.tools()).await?;
+        self.librarian.get_or_init(|| {
+            let jobs = librarian::jobs(store, settings, embedder.as_ref());
+            Librarian::start(LibrarianParts { store: store.clone(), jobs })
+        });
         let (store, engine, runner) = (store.clone(), engine.clone(), runner.clone());
         let settings = settings.clone();
         self.keeper.get_or_init(|| Keeper::start(KeeperParts { store, engine, settings, runner, open_threads }));
@@ -743,6 +817,9 @@ impl Service {
         // First, so that it starts nothing new.
         if let Some(keeper) = self.keeper.get() {
             keeper.shutdown().await;
+        }
+        if let Some(librarian) = self.librarian.get() {
+            librarian.shutdown().await;
         }
         self.parts.runner.shutdown().await;
         self.closing.cancel();
@@ -774,6 +851,21 @@ impl Service {
                 }
             }
             Command::Set(rest) => self.set_command(user, thread, &rest).await?,
+            Command::Memory(rest) => {
+                self.check_owner(user)?;
+                if !rest.is_empty() {
+                    return Err(unprocessable(commands::alone("memory")));
+                }
+                self.memory_command().await?
+            }
+            Command::RebuildIndex(rest) => {
+                self.check_owner(user)?;
+                if !rest.is_empty() {
+                    return Err(unprocessable(commands::alone("rebuild-index")));
+                }
+                let service = self.clone();
+                to_the_end(async move { service.rebuild_index().await }).await?
+            }
             Command::Restart(rest) => {
                 self.check_owner(user)?;
                 if !rest.is_empty() {
@@ -871,12 +963,22 @@ impl fmt::Display for Status {
         writeln!(f, "Shell: {}", self.shell.as_ref().map_or_else(String::as_str, |()| "available"))?;
         writeln!(f, "Checks: {}", self.checks.in_words())?;
         writeln!(f, "Context: {} of {} tokens", self.context_used, self.context_size)?;
-        write!(f, "Open runs: {}", self.open_runs)
+        write!(f, "Open runs: {}", self.open_runs)?;
+        if let Some(IndexStatus { memories, skills, waiting, .. }) = self.memory {
+            let memories = if memories == 1 { "1 memory".to_owned() } else { format!("{memories} memories") };
+            write!(f, "\nMemory: {memories}, {}, {waiting} waiting for your approval", counted(skills, "skill"))?;
+        }
+        Ok(())
     }
 }
 
 fn message(content: String, hidden: bool, outside: bool) -> NewMessage {
     NewMessage { role: Role::User, content, tool_calls: Vec::new(), call_id: None, hidden, outside }
+}
+
+/// `1 skill`, `2 skills`
+fn counted(count: u32, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
 /// `a`, `one of a or b`, `one of a, b or c`

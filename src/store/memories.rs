@@ -100,6 +100,7 @@ impl Store {
         }
         let added = add(&mut tx, memory, None, now).await?;
         tx.commit().await?;
+        self.nudge_librarian();
         Ok(added)
     }
 
@@ -119,6 +120,7 @@ impl Store {
         };
         let added = add(&mut tx, new, Some(old), now).await?;
         tx.commit().await?;
+        self.nudge_librarian();
         Ok(Some(added))
     }
 
@@ -143,6 +145,7 @@ impl Store {
         let item = changed(&memory, Standing { state: to, ..memory.standing() })?;
         record(&mut tx, NewChange::by_owner(what, OffsetDateTime::now_utc()), &[item]).await?;
         tx.commit().await?;
+        self.nudge_librarian();
         Ok(true)
     }
 
@@ -156,6 +159,7 @@ impl Store {
         let item = changed(&memory, read(&before)?)?;
         record(&mut tx, NewChange::by_owner(What::Restored, OffsetDateTime::now_utc()), &[item]).await?;
         tx.commit().await?;
+        self.nudge_librarian();
         Ok(true)
     }
 

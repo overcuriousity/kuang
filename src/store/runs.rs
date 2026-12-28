@@ -658,6 +658,7 @@ impl Store {
         }
         touch(&mut tx, ended.thread_id, now).await?;
         tx.commit().await?;
+        self.nudge_librarian();
         Ok(self.changed(true))
     }
 }

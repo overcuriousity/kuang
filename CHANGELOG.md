@@ -22,6 +22,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `[app.decision]` adds a decision model, which at first only answers beside the language model. With `active = true` it decides the questions for which it has a threshold.
 - `kuang eval checks` measures the judges and proposes thresholds. `kuang eval tasks` lets a model do twelve small tasks and counts how many it gets right, with checks and without.
 - Tool calls that are written in the form of the Qwen coder models are read.
+- `/memory` says how many memories and skills there are and whether search by meaning works, and `/rebuild-index` makes the search index again. After the update, earlier messages are indexed in the background.
 
 ### Changed
 

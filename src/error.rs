@@ -19,6 +19,9 @@ pub enum Error {
         /// The operation may have begun, and so may have changed something.
         started: bool,
     },
+    /// A server that is asked for something, such as the one for embeddings, has not given it. The whole sentence.
+    #[error("{0}")]
+    Endpoint(String),
     #[error("{0}")]
     Kit(#[from] OcError),
 }
@@ -37,7 +40,7 @@ impl From<Error> for OcError {
             Error::Database(e) => e.into(),
             e @ Error::RunEnded => OcError::Conflict(e.to_string()),
             Error::TaskState(m) => OcError::Conflict(m),
-            e @ (Error::Impossible | Error::Sandbox { .. }) => OcError::internal(e),
+            e @ (Error::Impossible | Error::Sandbox { .. } | Error::Endpoint(_)) => OcError::internal(e),
             Error::Kit(e) => e,
         }
     }

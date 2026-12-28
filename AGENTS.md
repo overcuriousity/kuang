@@ -31,6 +31,15 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 - `src/tools/consent.rs` says which changes of tasks need the owner's yes whatever the settings say. A new way to have a worker act again and again, or after `/new`, belongs there too. `worker_delegation` with `not_before` does not ask: it runs once, keeps the outside mark, ends with `/new`, and can do no more than a worker that starts at once.
 - `prompts/` holds the prompts; the sentences around reports and results are in `src/engine/prompt.rs`. A change of the arguments of `task` or `worker_delegation` also concerns `prompts/translate_*.txt`, whose examples the tests carry out.
 
+## The librarian
+
+`src/memory/librarian.rs` does what nobody waits for: the index of earlier messages and the vectors. It is a loop of its own, because a request to a model must never hold up the keeper.
+
+- Something new to do is a `Job`, added in `jobs` in the same file. It finds out from the tables what there is to do, does one step for each call of `next`, and saves it in one transaction, because it can be dropped anywhere. No transaction is open while a model is asked.
+- A job that fails pauses, from one minute up to an hour, and the others go on. `Store::nudge_librarian` wakes the loop; whatever makes a memory or a skill active or ends a run calls it after the commit.
+- Only messages in the owner's chats are indexed, and only from `index_state.last_message` on. `/rebuild-index` empties the index and changes no memory.
+- `tests/support` and `kuang eval tasks` switch off the jobs that ask a model.
+
 ## Checks
 
 A check is a step of the run whose answer it is about, made after the answer and before the run ends (`src/engine/check.rs`). So a restart and the limits treat it like any other step. A stop during the check of a chat answer ends the run as `done`, because the answer is there (`Store::stop_run`). It never fails a run, and `Store::end_check` saves the answers, the verdict and the one correction of a run in one transaction. `tests/kill_checks.rs` kills the server around it.

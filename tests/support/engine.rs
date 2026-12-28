@@ -8,6 +8,7 @@ use kuang::config::Settings;
 use kuang::engine::prompt::Prompts;
 use kuang::engine::{Advance, Engine, EngineParts, Runner, recover};
 use kuang::llm::{NamedBackend, Pool};
+use kuang::memory::embed::Embedder;
 use kuang::service::{Sent, Service, ServiceParts};
 use kuang::store::{Message, NewMessage, Origin, Role, Run, RunStatus};
 use kuang::tools::Toolbox;
@@ -102,6 +103,8 @@ impl Fixture {
 
     pub fn service_for(&self, open_threads: Vec<i64>) -> Service {
         let backends = self.settings.backends.iter().map(|b| Arc::new(NamedBackend::new(b).unwrap())).collect();
+        let embeddings = self.settings.memory.embeddings.as_ref();
+        let embedder = embeddings.map(|s| Arc::new(Embedder::new(s, Redactor::new([KEY.to_owned()])).unwrap()));
         Service::new(ServiceParts {
             store: self.store.store.clone(),
             engine: self.engine.clone(),
@@ -109,6 +112,7 @@ impl Fixture {
             settings: Arc::new(self.settings.clone()),
             prompts: Prompts::load(self.place.workspace.parent().unwrap()).unwrap(),
             backends,
+            embedder,
             shell: self.place.sandbox.shell_available().map_err(|reason| reason.to_string()),
             supervised: self.supervised,
         })

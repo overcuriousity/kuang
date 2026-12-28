@@ -1,5 +1,6 @@
 //! What can be a memory, and which words are the owner's own.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -83,6 +84,13 @@ pub(crate) fn sameness(text: &str) -> String {
 /// What the owner has typed of a message, without what is attached to it.
 pub(crate) fn typed(content: &str) -> &str {
     content.split_once(ATTACHMENT.0).map_or(content, |(typed, _)| typed).trim_end()
+}
+
+/// What a user has typed and the text that is attached to it, without the mark around that.
+pub(crate) fn unmarked(content: &str) -> Cow<'_, str> {
+    let Some((_, attached)) = content.split_once(ATTACHMENT.0) else { return Cow::Borrowed(content) };
+    let attached = attached.strip_suffix(ATTACHMENT.1).unwrap_or(attached);
+    Cow::Owned(format!("{}\n\n{attached}", typed(content)))
 }
 
 /// What the owner has typed around the quoted words, as it was typed: the whole message if it has at most 500

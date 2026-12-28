@@ -99,6 +99,7 @@ async fn status_names_every_backend_without_its_key_and_without_using_tokens() {
         "Checks: off".into(),
         format!("Context: {used} of 32768 tokens"),
         "Open runs: 1".into(),
+        "Memory: 0 memories, 0 skills, 0 waiting for your approval".into(),
     ];
     assert_eq!(shown.lines().collect::<Vec<_>>(), expected);
     assert!(!shown.contains(KEY));

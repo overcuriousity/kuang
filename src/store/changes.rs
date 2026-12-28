@@ -211,6 +211,7 @@ impl Store {
         let new = NewChange { undoes: Some(change), ..NewChange::by_owner(What::Undone, now) };
         let undone = record(&mut tx, new, &back).await?;
         tx.commit().await?;
+        self.nudge_librarian();
         Ok(Undone::Done(undone))
     }
 }

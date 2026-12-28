@@ -500,7 +500,7 @@ async fn a_guest_is_told_of_the_commands_that_a_guest_can_use() {
     assert_eq!(names(list), [&everyone[..], &["/set", "/commands"]].concat());
     assert_eq!(
         names(say(&f, "/commands").await),
-        [&everyone[..], &["/tasks", "/workers", "/set", "/restart", "/commands"]].concat()
+        [&everyone[..], &["/tasks", "/workers", "/set", "/memory", "/rebuild-index", "/restart", "/commands"]].concat()
     );
     for text in
         ["/tasks", "/tasks pause 1", "/tasks nonsense", "/workers", "/workers cancel all", "/restart", "/restart now"]

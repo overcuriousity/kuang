@@ -32,7 +32,8 @@ pub struct App {
     _place: sandbox::Place,
 }
 
-/// Without checks, which are on otherwise: their requests would take the replies that a test has queued for others.
+/// Without checks and without the jobs of the librarian that ask a model, which are on otherwise: their requests would
+/// take the replies that a test has queued for others.
 pub fn settings() -> Settings {
     let checks = Checks { answers: false, workers: false, ..Checks::default() };
     let mut s = Settings { owner: "alice".into(), checks, ..Settings::default() };
@@ -47,6 +48,7 @@ pub fn settings() -> Settings {
         reasoning: false,
     });
     s.roles.base.push("local".into());
+    (s.memory.harvest, s.memory.merge, s.skills.draft) = (false, false, false);
     s
 }
 

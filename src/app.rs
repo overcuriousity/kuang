@@ -20,6 +20,7 @@ use crate::engine::prompt::Prompts;
 use crate::engine::{Engine, EngineParts, Runner};
 use crate::error::Error;
 use crate::llm::{NamedBackend, Pool};
+use crate::memory::embed::Embedder;
 use crate::sandbox::Sandbox;
 use crate::service::{Service, ServiceParts};
 use crate::state::{AppState, BRANDING};
@@ -82,13 +83,15 @@ pub fn service(
         workers: settings.workers.clone(),
         context: settings.context.clone(),
         events,
-        redactor,
+        redactor: redactor.clone(),
         timezone: settings.timezone.clone(),
     }));
+    let embedder = settings.memory.embeddings.as_ref().map(|settings| Embedder::new(settings, redactor.clone()));
+    let embedder = embedder.transpose()?.map(Arc::new);
     let runner = Runner::start(engine.clone(), Vec::new());
     // It is inherited like INVOCATION_ID, but tells a service from a server that was started by hand within one.
     let supervised = std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == std::process::id().to_string());
-    Ok(Service::new(ServiceParts { store, engine, runner, settings, prompts, backends, shell, supervised }))
+    Ok(Service::new(ServiceParts { store, engine, runner, settings, prompts, backends, embedder, shell, supervised }))
 }
 
 pub async fn build(

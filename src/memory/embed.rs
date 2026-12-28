@@ -46,6 +46,11 @@ impl Embedder {
         &self.model
     }
 
+    /// How many texts one request has at most.
+    pub(super) fn batch(&self) -> usize {
+        self.settings.batch.max(1)
+    }
+
     pub(super) fn min_similarity(&self) -> f32 {
         self.settings.min_similarity
     }
@@ -53,7 +58,7 @@ impl Embedder {
     /// One vector of length 1 for each text, in the same order. If one text is refused, there are none.
     pub async fn documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
         let mut vectors = Vec::with_capacity(texts.len());
-        for texts in texts.chunks(self.settings.batch.max(1)) {
+        for texts in texts.chunks(self.batch()) {
             let texts = texts.iter().map(|text| self.prepared(&self.settings.document_prefix, text)).collect();
             vectors.extend(self.ask(&self.documents, texts).await?);
         }

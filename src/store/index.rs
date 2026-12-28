@@ -1,11 +1,12 @@
 //! What a search looks through: the words of memories, skills, messages and runs, and the vectors of all but messages.
 //! Both can be made again from the rows they are of.
 
+use futures_util::TryStreamExt;
 use sqlx::SqliteConnection;
 
-use super::Store;
+use super::{Role, Store};
 use crate::error::Error;
-use crate::memory::words;
+use crate::memory::{valid, words};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type)]
 #[sqlx(rename_all = "snake_case")]
@@ -22,6 +23,24 @@ const FEWEST_ROWS: i64 = 8;
 /// A word that more than one of so many rows have is common.
 const COMMON: i64 = 4;
 
+/// So much text goes into one transaction, or a reply would have to wait for it. A single message can have more.
+const MOST_BYTES: usize = 1_000_000;
+
+/// What there is to find, and what is still to be done for that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexStatus {
+    /// Active ones.
+    pub memories: u32,
+    /// Active ones with a version in use.
+    pub skills: u32,
+    /// Of the owner's messages, those that are not indexed yet.
+    pub messages: u32,
+    /// What cannot be found by meaning yet, or not at all because the endpoint refuses the text.
+    pub missing_vectors: u32,
+    /// Memories and versions of skills that the owner has not decided about.
+    pub waiting: u32,
+}
+
 /// The same statement for the table of the kind. A name cannot be bound, and only a literal is checked when it is built.
 macro_rules! in_table_of {
     ($kind:expr, $statement:ident) => {
@@ -36,7 +55,11 @@ macro_rules! in_table_of {
 
 /// For a transaction that makes the item one that can be found. The text takes the place of the one before.
 pub(super) async fn set_words(db: &mut SqliteConnection, kind: Indexed, item: i64, text: &str) -> Result<(), Error> {
-    let text = words::indexed(text);
+    insert_words(db, kind, item, &words::indexed(text)).await
+}
+
+/// `text` is made by [`words::indexed`].
+async fn insert_words(db: &mut SqliteConnection, kind: Indexed, item: i64, text: &str) -> Result<(), Error> {
     macro_rules! insert {
         ($table:tt) => {
             sqlx::query!("INSERT OR REPLACE INTO " + $table + " (rowid, text) VALUES (?, ?)", item, text)
@@ -66,6 +89,143 @@ impl Store {
 
     pub async fn drop_words(&self, kind: Indexed, item: i64) -> Result<(), Error> {
         drop_words(&mut *self.pool.acquire().await?, kind, item).await
+    }
+
+    /// Makes the next visible messages in conversations of this user ones that can be found, at most `most` of them.
+    /// False when none is left. A message never changes, and what is saved later has a higher id, so each is read once.
+    pub async fn index_messages(&self, username: &str, most: u32) -> Result<bool, Error> {
+        let state = sqlx::query!(
+            r#"SELECT last_message, (SELECT COALESCE(MAX(id), 0) FROM messages) AS "newest!: i64" FROM index_state"#
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if state.newest <= state.last_message {
+            return Ok(false);
+        }
+        // Read and prepared before the transaction, which keeps every other writer waiting.
+        let mut prepared = Vec::new();
+        let (mut last, mut bytes) = (state.last_message, 0);
+        {
+            let mut rows = sqlx::query!(
+                r#"SELECT id AS "id!", role AS "role: Role", content FROM messages m
+                   WHERE id > ?1 AND id <= ?2 AND role IN ('user','assistant') AND NOT hidden
+                     AND EXISTS (SELECT 1 FROM threads t JOIN oc_users u ON u.id = t.user_id
+                                 WHERE t.id = m.thread_id AND t.origin <> 'worker' AND u.username = ?3 COLLATE NOCASE)
+                   ORDER BY id LIMIT ?4"#,
+                state.last_message,
+                state.newest,
+                username,
+                most
+            )
+            .fetch(&self.pool);
+            let mut read = 0;
+            loop {
+                if read == most || bytes >= MOST_BYTES {
+                    break;
+                }
+                let Some(row) = rows.try_next().await? else {
+                    // Not the last of these: those of others behind it need not be looked at again.
+                    last = state.newest;
+                    break;
+                };
+                (last, read) = (row.id, read + 1);
+                bytes += row.content.len();
+                let text = if row.role == Role::User { valid::unmarked(&row.content) } else { row.content.into() };
+                if !text.trim().is_empty() {
+                    prepared.push((row.id, words::indexed(&text)));
+                }
+            }
+        }
+        let mut tx = self.write().await?;
+        let moved =
+            sqlx::query!("UPDATE index_state SET last_message = ? WHERE last_message = ?", last, state.last_message)
+                .execute(&mut *tx)
+                .await?;
+        // Otherwise the index was emptied meanwhile.
+        if moved.rows_affected() == 1 {
+            for (message, text) in &prepared {
+                insert_words(&mut tx, Indexed::Message, *message, text).await?;
+            }
+            tx.commit().await?;
+        }
+        Ok(true)
+    }
+
+    /// Empties the index. The words of memories and skills are written again at once, because otherwise only a change of
+    /// their state would do that. The librarian does the rest once it is told to start over, so that what there is to do
+    /// can be counted before.
+    pub async fn reset_index(&self) -> Result<(), Error> {
+        let mut tx = self.write().await?;
+        for kind in [Indexed::Memory, Indexed::Skill, Indexed::Message, Indexed::Run] {
+            macro_rules! empty {
+                ($table:tt) => {
+                    sqlx::query!("INSERT INTO " + $table + " (" + $table + ") VALUES ('delete-all')")
+                        .execute(&mut *tx)
+                        .await?
+                };
+            }
+            in_table_of!(kind, empty);
+        }
+        sqlx::query!("DELETE FROM vectors").execute(&mut *tx).await?;
+        sqlx::query!("UPDATE index_state SET last_message = 0").execute(&mut *tx).await?;
+        let memories = sqlx::query!(r#"SELECT id AS "id!", content FROM memories WHERE state = 'active'"#)
+            .fetch_all(&mut *tx)
+            .await?;
+        for memory in memories {
+            set_words(&mut tx, Indexed::Memory, memory.id, &memory.content).await?;
+        }
+        let skills = sqlx::query!(
+            r#"SELECT s.id AS "id!", s.name || char(10) || v.summary || char(10) || v.documentation AS "text!: String"
+               FROM skills s JOIN skill_versions v ON v.id = s.version_id WHERE s.state = 'active'"#
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for skill in skills {
+            set_words(&mut tx, Indexed::Skill, skill.id, &skill.text).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Only what is among `kinds` counts as still to be done, and vectors only with a `model`.
+    pub async fn index_status(
+        &self,
+        username: &str,
+        kinds: &[Indexed],
+        model: Option<&str>,
+    ) -> Result<IndexStatus, Error> {
+        let of_messages = kinds.contains(&Indexed::Message);
+        let of_memories = kinds.contains(&Indexed::Memory);
+        let of_skills = kinds.contains(&Indexed::Skill);
+        Ok(sqlx::query_as!(
+            IndexStatus,
+            r#"SELECT
+                 (SELECT COUNT(*) FROM memories WHERE state = 'active') AS "memories!: u32",
+                 (SELECT COUNT(*) FROM skills WHERE state = 'active' AND version_id IS NOT NULL) AS "skills!: u32",
+                 (SELECT COUNT(*) FROM messages m
+                  WHERE ?1 AND id > (SELECT last_message FROM index_state) AND role IN ('user','assistant')
+                    AND NOT hidden
+                    AND EXISTS (SELECT 1 FROM threads t JOIN oc_users u ON u.id = t.user_id
+                                WHERE t.id = m.thread_id AND t.origin <> 'worker' AND u.username = ?2 COLLATE NOCASE)
+                 ) AS "messages!: u32",
+                 (SELECT COUNT(*) FROM memories m
+                  WHERE ?3 AND ?5 IS NOT NULL AND state = 'active'
+                    AND NOT EXISTS (SELECT 1 FROM vectors WHERE kind = 'memory' AND item = m.id AND model = ?5))
+                 + (SELECT COUNT(*) FROM skills s
+                    WHERE ?4 AND ?5 IS NOT NULL AND state = 'active' AND version_id IS NOT NULL
+                      AND NOT EXISTS (SELECT 1 FROM vectors WHERE kind = 'skill' AND item = s.id AND model = ?5)
+                 ) AS "missing_vectors!: u32",
+                 (SELECT COUNT(*) FROM memories WHERE state = 'waiting')
+                 + (SELECT COUNT(*) FROM skill_versions v JOIN skills s ON s.id = v.skill_id
+                    WHERE v.state = 'waiting' AND s.state = 'active') AS "waiting!: u32""#,
+            of_messages,
+            username,
+            of_memories,
+            of_skills,
+            model
+        )
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Those of the [`words::terms`] that some but not many rows of this kind have. In a small index nothing is common.

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM vectors",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "605e01fd696e0a25594756946ae59d60bc2e62dbe45b414b40082e2cff671b7e"
+}

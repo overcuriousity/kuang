@@ -1,0 +1,607 @@
+//! The loop that keeps the search index up to date, and the commands about it.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use kuang::Error;
+use kuang::config::Embeddings;
+use kuang::memory::embed::Embedder;
+use kuang::memory::librarian::{Did, Job, Librarian, LibrarianParts, Messages, Vectors, boxed};
+use kuang::memory::search::Search;
+use kuang::store::index::{IndexStatus, Indexed};
+use kuang::store::memories::{Added, NewMemory, Source};
+use kuang::store::{Origin, Store};
+use kuang::tools::path::marked;
+use kuang::tools::redact::Redactor;
+use serde_json::{Value, json};
+use sqlx::SqlitePool;
+use support::engine::{Fixture, engine, engine_with, reply, run_id};
+use support::model_server::{ModelServer, Reply};
+use support::{TestStore, add_user, store};
+use time::OffsetDateTime;
+use tokio::time::Instant;
+use url::Url;
+
+const BOTH: [Indexed; 2] = [Indexed::Memory, Indexed::Skill];
+
+fn embeddings(base_url: Url) -> Embeddings {
+    Embeddings {
+        base_url,
+        api_key: None,
+        model: "embeddinggemma-300m".into(),
+        dimensions: None,
+        batch: 32,
+        max_chars: 2000,
+        min_similarity: 0.3,
+        merge_similarity: 0.8,
+        query_prefix: String::new(),
+        document_prefix: String::new(),
+    }
+}
+
+fn vectors_of(store: &Store, settings: &Embeddings) -> Vectors {
+    let embedder = Embedder::new(settings, Redactor::new([])).unwrap();
+    Vectors::new(store.clone(), Arc::new(embedder), BOTH.to_vec())
+}
+
+/// Refuses each request with a text that says "unreadable".
+fn endpoint(body: &Value) -> (Duration, Reply) {
+    let texts: Vec<&str> = body["input"].as_array().unwrap().iter().map(|text| text.as_str().unwrap()).collect();
+    if texts.iter().any(|text| text.contains("unreadable")) {
+        return (Duration::ZERO, Reply::Status(500, r#"{"error": "cannot be read"}"#.into()));
+    }
+    let vector = |(index, text): (usize, &&str)| json!({"index": index, "embedding": [text.len(), 1.0]});
+    let data: Vec<Value> = texts.iter().enumerate().map(vector).collect();
+    (Duration::ZERO, Reply::Status(200, json!({"data": data}).to_string()))
+}
+
+fn broken(_: &Value) -> (Duration, Reply) {
+    (Duration::ZERO, Reply::Status(500, "{}".into()))
+}
+
+async fn remember(store: &Store, content: &str, outside: bool) -> i64 {
+    let content = content.to_owned();
+    let memory = NewMemory { content, source: Source::Chat, stated: false, outside, quote: None, asked: None };
+    match store.add_memory(memory, OffsetDateTime::now_utc()).await.unwrap() {
+        Added::New(memory) => memory.id,
+        Added::Known(known) => panic!("already there: {known:?}"),
+    }
+}
+
+async fn skill(pool: &SqlitePool, name: &str, summary: &str) -> i64 {
+    let sql = "INSERT INTO skills (name, state, created_at) VALUES (?, 'active', '')";
+    let skill = sqlx::query(sql).bind(name).execute(pool).await.unwrap().last_insert_rowid();
+    let sql = "INSERT INTO skill_versions (skill_id, version, summary, documentation, state, source, created_at)
+               VALUES (?, 1, ?, 'Step by step.', 'approved', 'chat', '')";
+    let version = sqlx::query(sql).bind(skill).bind(summary).execute(pool).await.unwrap().last_insert_rowid();
+    let sql = "UPDATE skills SET version_id = ? WHERE id = ?";
+    sqlx::query(sql).bind(version).bind(skill).execute(pool).await.unwrap();
+    skill
+}
+
+/// Messages of a run in the thread of this user, each as its role, whether it is hidden, and its text.
+async fn say(t: &TestStore, user: i64, thread: &str, messages: &[(&str, bool, &str)]) -> Vec<i64> {
+    let thread = t.store.thread(user, Some(thread), Origin::Web).await.unwrap().id;
+    let sql = "INSERT INTO runs (thread_id, kind, status, created_at) VALUES (?, 'chat', 'done', '')";
+    let run = sqlx::query(sql).bind(thread).execute(&t.pool).await.unwrap().last_insert_rowid();
+    in_run(&t.pool, thread, run, messages).await
+}
+
+async fn in_run(pool: &SqlitePool, thread: i64, run: i64, messages: &[(&str, bool, &str)]) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for (role, hidden, content) in messages {
+        let sql = "INSERT INTO messages (thread_id, run_id, role, hidden, content, created_at)
+                   VALUES (?, ?, ?, ?, ?, '')";
+        let message = sqlx::query(sql).bind(thread).bind(run).bind(role).bind(hidden).bind(content);
+        ids.push(message.execute(pool).await.unwrap().last_insert_rowid());
+    }
+    ids
+}
+
+async fn numbers(pool: &SqlitePool, sql: &'static str) -> Vec<i64> {
+    sqlx::query_scalar(sql).fetch_all(pool).await.unwrap()
+}
+
+async fn indexed(t: &TestStore) -> Vec<i64> {
+    numbers(&t.pool, "SELECT rowid FROM words_messages ORDER BY rowid").await
+}
+
+async fn with_vectors(t: &TestStore) -> Vec<i64> {
+    numbers(&t.pool, "SELECT item FROM vectors WHERE kind = 'memory' ORDER BY item").await
+}
+
+async fn found(store: &Store, text: &str) -> Vec<i64> {
+    let search = Search::new(store.clone(), "alice", None);
+    search.messages(text, 10, None).await.unwrap().into_iter().map(|found| found.item).collect()
+}
+
+/// Until the job has nothing left to do; how often it did something.
+async fn finish(job: &impl Job) -> usize {
+    for times in 0..100 {
+        if job.next(OffsetDateTime::now_utc()).await.unwrap() == Did::Nothing {
+            return times;
+        }
+    }
+    panic!("the job does not end");
+}
+
+/// Until this query gives something else than 0.
+async fn until(pool: &SqlitePool, sql: &'static str) {
+    let start = std::time::Instant::now();
+    while numbers(pool, sql).await == [0] {
+        assert!(start.elapsed() < Duration::from_secs(10), "not yet: {sql}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn earlier_messages_are_indexed_once_across_restarts() {
+    let mut t = store().await;
+    let texts: Vec<String> = (0..1203).map(|n| format!("Message about topic{n}")).collect();
+    let messages: Vec<_> = texts.iter().map(|text| ("user", false, text.as_str())).collect();
+    let ids = say(&t, t.user, "a", &messages).await;
+
+    let job = Messages::new(t.store.clone(), " Alice ");
+    assert_eq!(job.next(OffsetDateTime::now_utc()).await.unwrap(), Did::Something);
+    assert_eq!(indexed(&t).await, ids[..500], "500 at a time");
+
+    t.reopen().await;
+    assert_eq!(finish(&Messages::new(t.store.clone(), "alice")).await, 2);
+    assert_eq!(indexed(&t).await, ids);
+    assert_eq!(found(&t.store, "topic1100").await, [ids[1100]]);
+
+    t.reopen().await;
+    let new = say(&t, t.user, "a", &[("assistant", false, "An answer about giraffes")]).await;
+    assert_eq!(finish(&Messages::new(t.store.clone(), "alice")).await, 1);
+    assert_eq!(indexed(&t).await, [ids, new.clone()].concat());
+    assert_eq!(found(&t.store, "giraffes").await, new);
+}
+
+#[tokio::test]
+async fn a_guests_messages_are_not_indexed() {
+    let t = store().await;
+    let guest = add_user(&t.pool, "guest").await;
+    say(&t, guest, "g", &[("user", false, "The guest likes giraffes")]).await;
+    let own = [
+        ("user", false, "I like giraffes"),
+        ("assistant", false, "Giraffes are tall"),
+        ("assistant", false, " \n"),
+        ("tool", false, "giraffes.txt"),
+        ("user", true, "A report about giraffes"),
+    ];
+    let ids = say(&t, t.user, "a", &own).await;
+    let worker = support::worker_run(&t.pool, t.user, "w", "done").await;
+    let thread = t.store.run(worker).await.unwrap().thread_id;
+    in_run(&t.pool, thread, worker, &[("user", false, "Look for giraffes")]).await;
+
+    finish(&Messages::new(t.store.clone(), "alice")).await;
+
+    assert_eq!(indexed(&t).await, ids[..2]);
+}
+
+#[tokio::test]
+async fn an_attachment_is_indexed_without_the_mark_around_it() {
+    let t = store().await;
+    let both = format!("Read this.\n\n{}", marked("attachment", "It is about giraffes."));
+    let alone = marked("attachment", "Zebras");
+    let ids = say(&t, t.user, "a", &[("user", false, &both), ("user", false, &alone)]).await;
+    finish(&Messages::new(t.store.clone(), "alice")).await;
+    assert_eq!(found(&t.store, "read").await, [ids[0]]);
+    assert_eq!(found(&t.store, "giraffes").await, [ids[0]]);
+    assert_eq!(found(&t.store, "zebras").await, [ids[1]]);
+    for mark in ["outside", "attachment", "source"] {
+        assert_eq!(found(&t.store, mark).await, Vec::<i64>::new(), "{mark}");
+    }
+}
+
+#[tokio::test]
+async fn many_long_messages_are_indexed_in_several_steps() {
+    let t = store().await;
+    let long = "giraffe ".repeat(50_000);
+    let ids = say(&t, t.user, "a", &[("user", false, long.as_str()); 5]).await;
+    assert_eq!(finish(&Messages::new(t.store.clone(), "alice")).await, 2);
+    assert_eq!(indexed(&t).await, ids);
+}
+
+#[tokio::test]
+async fn nothing_is_written_when_nothing_is_new() {
+    let t = store().await;
+    let guest = add_user(&t.pool, "guest").await;
+    say(&t, t.user, "a", &[("user", false, "I like giraffes")]).await;
+    say(&t, guest, "g", &[("user", false, "Me too")]).await;
+    let job = Messages::new(t.store.clone(), "alice");
+    finish(&job).await;
+    // Of this connection, so it changes when another one has written.
+    let mut db = t.pool.acquire().await.unwrap();
+    let version = async |db: &mut sqlx::SqliteConnection| -> i64 {
+        sqlx::query_scalar("PRAGMA data_version").fetch_one(db).await.unwrap()
+    };
+    let before = version(&mut db).await;
+    assert_eq!(finish(&job).await, 0, "messages of guests are not looked at again");
+    assert_eq!(version(&mut db).await, before);
+}
+
+#[tokio::test]
+async fn a_changed_model_gives_new_vectors() {
+    let (t, server) = (store().await, ModelServer::start().await);
+    server.follow(endpoint);
+    let ids =
+        [remember(&t.store, "The user likes tea.", false).await, remember(&t.store, "Tom is a cat.", false).await];
+    remember(&t.store, "This one waits for approval.", true).await;
+    let skill = skill(&t.pool, "backup", "Copies the files").await;
+    let mut settings = embeddings(server.url());
+    finish(&vectors_of(&t.store, &settings)).await;
+    assert_eq!(with_vectors(&t).await, ids);
+    assert_eq!(server.requests().len(), 2, "one for each kind");
+    assert_eq!(finish(&vectors_of(&t.store, &settings)).await, 0);
+    assert_eq!(server.requests().len(), 2);
+
+    settings.dimensions = Some(2);
+    finish(&vectors_of(&t.store, &settings)).await;
+
+    assert_eq!(server.requests().len(), 4);
+    let model = "embeddinggemma-300m@2";
+    let items = async |kind, model| -> Vec<i64> {
+        t.store.vectors(kind, model).await.unwrap().into_iter().map(|(item, _)| item).collect()
+    };
+    assert_eq!(items(Indexed::Memory, model).await, ids);
+    assert_eq!(items(Indexed::Skill, model).await, [skill]);
+    assert_eq!(items(Indexed::Memory, "embeddinggemma-300m").await, Vec::<i64>::new());
+}
+
+#[tokio::test]
+async fn vectors_are_made_in_batches() {
+    let (t, server) = (store().await, ModelServer::start().await);
+    server.follow(endpoint);
+    for n in 0..5 {
+        remember(&t.store, &format!("The user has {n} cats."), false).await;
+    }
+    let settings = Embeddings { batch: 2, ..embeddings(server.url()) };
+    assert_eq!(finish(&vectors_of(&t.store, &settings)).await, 3);
+    let sizes: Vec<_> = server.requests().iter().map(|body| body["input"].as_array().unwrap().len()).collect();
+    assert_eq!(sizes, [2, 2, 1]);
+}
+
+#[tokio::test]
+async fn a_refused_text_does_not_stop_the_others() {
+    let (t, server) = (store().await, ModelServer::start().await);
+    server.follow(endpoint);
+    let refused = remember(&t.store, "This is unreadable for it.", false).await;
+    let mut good = Vec::new();
+    for n in 0..4 {
+        good.push(remember(&t.store, &format!("The user has {n} cats."), false).await);
+    }
+    let settings = Embeddings { batch: 2, ..embeddings(server.url()) };
+    let job = vectors_of(&t.store, &settings);
+    finish(&job).await;
+    assert_eq!(with_vectors(&t).await, good);
+
+    let asked = server.requests().len();
+    good.push(remember(&t.store, "The user likes tea.", false).await);
+    finish(&job).await;
+    assert_eq!(with_vectors(&t).await, good);
+    assert_eq!(server.requests().len(), asked + 1, "the refused one is left out");
+
+    job.start_over();
+    server.follow(|body| endpoint(&json!({"input": vec!["x"; body["input"].as_array().unwrap().len()]})));
+    finish(&job).await;
+    assert_eq!(with_vectors(&t).await, [vec![refused], good].concat());
+}
+
+#[tokio::test]
+async fn an_endpoint_that_refuses_everything_is_no_reason_to_leave_a_text_out() {
+    let (t, server) = (store().await, ModelServer::start().await);
+    server.follow(broken);
+    let ids =
+        [remember(&t.store, "The user likes tea.", false).await, remember(&t.store, "Tom is a cat.", false).await];
+    let job = vectors_of(&t.store, &embeddings(server.url()));
+    let error = job.next(OffsetDateTime::now_utc()).await.unwrap_err().to_string();
+    assert_eq!(error, "The embeddings endpoint answered with status 500. Check its log.");
+    assert_eq!(server.requests().len(), 2, "not each text alone");
+    server.follow(endpoint);
+    finish(&job).await;
+    assert_eq!(with_vectors(&t).await, ids);
+}
+
+#[tokio::test]
+async fn rebuilding_the_index_changes_no_memory() {
+    let (t, server) = (store().await, ModelServer::start().await);
+    server.follow(endpoint);
+    let active = remember(&t.store, "The user likes giraffes.", false).await;
+    let deleted = remember(&t.store, "The user hates giraffes.", false).await;
+    t.store.delete_memory(deleted).await.unwrap();
+    remember(&t.store, "The user owns giraffes.", true).await;
+    let skill = skill(&t.pool, "feed", "How to feed giraffes").await;
+    let messages = say(&t, t.user, "a", &[("user", false, "I saw giraffes")]).await;
+    let (job, vectors) = (Messages::new(t.store.clone(), "alice"), vectors_of(&t.store, &embeddings(server.url())));
+    finish(&job).await;
+    finish(&vectors).await;
+    let rows = async |sql: &'static str| -> Vec<String> { sqlx::query_scalar(sql).fetch_all(&t.pool).await.unwrap() };
+    let memories = "SELECT id || state || content || stated || compared FROM memories ORDER BY id";
+    let changes = "SELECT change_id || kind || item || after FROM changed ORDER BY 1";
+    let before = (rows(memories).await, rows(changes).await);
+    let status = async || {
+        t.store
+            .index_status("alice", &[&BOTH[..], &[Indexed::Message]].concat(), Some("embeddinggemma-300m"))
+            .await
+            .unwrap()
+    };
+    let all = IndexStatus { memories: 1, skills: 1, messages: 0, missing_vectors: 0, waiting: 1 };
+    assert_eq!(status().await, all);
+
+    t.store.reset_index().await.unwrap();
+
+    assert_eq!((rows(memories).await, rows(changes).await), before);
+    assert_eq!(status().await, IndexStatus { messages: 1, missing_vectors: 2, ..all });
+    // Only a change of its state writes the words of a memory, so nothing else would bring them back.
+    let search = Search::new(t.store.clone(), "alice", None);
+    let first = |found: Vec<kuang::memory::search::Found>| found.iter().map(|found| found.item).collect::<Vec<_>>();
+    assert_eq!(first(search.memories("giraffes", 10).await.unwrap()), [active]);
+    assert_eq!(first(search.skills("giraffes", 10).await.unwrap()), [skill]);
+    assert_eq!(found(&t.store, "giraffes").await, Vec::<i64>::new());
+
+    finish(&job).await;
+    finish(&vectors).await;
+    assert_eq!(status().await, all);
+    assert_eq!(found(&t.store, "giraffes").await, messages);
+}
+
+/// Does what it is told and remembers when it was asked, in minutes from the start.
+struct Told {
+    does: fn(usize) -> Result<Did, Error>,
+    start: Instant,
+    asked: Arc<Mutex<Vec<u64>>>,
+    started_over: Arc<AtomicUsize>,
+}
+
+impl Told {
+    fn new(does: fn(usize) -> Result<Did, Error>) -> Self {
+        Self { does, start: Instant::now(), asked: Arc::default(), started_over: Arc::default() }
+    }
+}
+
+impl Job for Told {
+    fn name(&self) -> &'static str {
+        "told"
+    }
+
+    async fn next(&self, _: OffsetDateTime) -> Result<Did, Error> {
+        let times = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(self.start.elapsed().as_secs() / 60);
+            asked.len()
+        };
+        (self.does)(times)
+    }
+
+    fn start_over(&self) {
+        self.started_over.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn fails(_: usize) -> Result<Did, Error> {
+    Err(Error::Impossible)
+}
+
+/// No job of these tests asks it for anything.
+fn no_database() -> Store {
+    Store::new(SqlitePool::connect_lazy("sqlite::memory:").unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_failing_job_does_not_stop_the_others() {
+    let (failing, works) = (Told::new(fails), Told::new(|_| Ok(Did::Nothing)));
+    let panics = Told::new(|_| {
+        assert!(std::hint::black_box(false), "this panic is part of the test");
+        Ok(Did::Nothing)
+    });
+    let asked = [&failing, &panics, &works].map(|job| job.asked.clone());
+    let jobs = vec![boxed(failing), boxed(panics), boxed(works)];
+    let librarian = Librarian::start(LibrarianParts { store: no_database(), jobs });
+    tokio::time::sleep(Duration::from_secs(200 * 60 + 30)).await;
+    librarian.shutdown().await;
+
+    let [failing, panics, works] = asked.map(|asked| asked.lock().unwrap().clone());
+    assert_eq!(failing, [0, 1, 3, 7, 15, 31, 63, 123, 183]);
+    assert_eq!(panics, failing);
+    assert_eq!(works, (0..=200).collect::<Vec<_>>(), "every minute");
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_success_the_pauses_begin_anew() {
+    let job = Told::new(|times| if times == 4 { Ok(Did::Nothing) } else { fails(times) });
+    let asked = job.asked.clone();
+    let librarian = Librarian::start(LibrarianParts { store: no_database(), jobs: vec![boxed(job)] });
+    tokio::time::sleep(Duration::from_secs(11 * 60 + 30)).await;
+    librarian.shutdown().await;
+    assert_eq!(*asked.lock().unwrap(), [0, 1, 3, 7, 8, 9, 11]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_jobs_take_turns_and_say_when_they_want_to_be_asked_again() {
+    static LAST: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+    let busy = Told::new(|times| {
+        LAST.lock().unwrap().push("busy");
+        Ok(if times < 3 { Did::Something } else { Did::Nothing })
+    });
+    let later = Told::new(|times| {
+        LAST.lock().unwrap().push("later");
+        let soon = OffsetDateTime::now_utc() + Duration::from_secs(20);
+        Ok(if times == 3 { Did::NotBefore(soon) } else { Did::Nothing })
+    });
+    let jobs = vec![boxed(busy), boxed(later)];
+    let librarian = Librarian::start(LibrarianParts { store: no_database(), jobs });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let turns = ["busy", "later", "busy", "later", "busy", "later"];
+    assert_eq!(*LAST.lock().unwrap(), turns);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(LAST.lock().unwrap().len(), 8);
+    librarian.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn starting_over_ends_the_pauses() {
+    let job = Told::new(fails);
+    let (asked, started_over) = (job.asked.clone(), job.started_over.clone());
+    let librarian = Librarian::start(LibrarianParts { store: no_database(), jobs: vec![boxed(job)] });
+    tokio::time::sleep(Duration::from_secs(4 * 60 + 30)).await;
+    assert_eq!(started_over.load(Ordering::Relaxed), 0);
+    librarian.start_over();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    librarian.shutdown().await;
+    assert_eq!(*asked.lock().unwrap(), [0, 1, 3, 4, 5]);
+    assert_eq!(started_over.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn it_stops_within_a_second_during_a_request() {
+    let (t, server) = (store().await, ModelServer::start().await);
+    server.reply(Reply::Slow(Duration::from_secs(60)));
+    remember(&t.store, "The user likes tea.", false).await;
+    let jobs = vec![boxed(vectors_of(&t.store, &embeddings(server.url())))];
+    let librarian = Librarian::start(LibrarianParts { store: t.store.clone(), jobs });
+    support::engine::until(|| !server.requests().is_empty()).await;
+    let began = std::time::Instant::now();
+    librarian.shutdown().await;
+    assert!(began.elapsed() < Duration::from_secs(1));
+    librarian.shutdown().await;
+}
+
+/// An engine and an embeddings endpoint of its own, so that nothing of it is among the requests to the model.
+async fn with_embeddings() -> (Fixture, ModelServer) {
+    let server = ModelServer::start().await;
+    server.follow(endpoint);
+    let url = server.url();
+    (engine_with(|settings| settings.memory.embeddings = Some(embeddings(url))).await, server)
+}
+
+#[tokio::test]
+async fn a_new_memory_and_the_end_of_a_run_wake_it() {
+    let (f, server) = with_embeddings().await;
+    let service = f.service();
+    service.resume().await.unwrap();
+    // Until it rests; a look by the clock comes only after a minute.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let memory = remember(&f.store.store, "The user likes tea.", true).await;
+    f.store.store.approve_memory(memory).await.unwrap();
+    until(&f.store.pool, "SELECT COUNT(*) FROM vectors").await;
+
+    f.server.reply(Reply::Text("They are tall.".into()));
+    let sent = service.send(&f.user().await, f.thread, "What about giraffes?", None).await.unwrap();
+    f.ended(run_id(sent)).await;
+    until(&f.store.pool, "SELECT COUNT(*) = 2 FROM words_messages").await;
+    assert_eq!((f.server.requests().len(), server.requests().len()), (1, 1));
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn without_memory_nothing_is_indexed() {
+    let (mut f, server) = with_embeddings().await;
+    remember(&f.store.store, "The user likes tea.", false).await;
+    skill(&f.store.pool, "feed", "How to feed giraffes").await;
+    f.send("I like giraffes").await;
+    end_all(&f).await;
+    f.restart(|settings| settings.memory.enabled = false);
+    let service = f.service();
+    service.resume().await.unwrap();
+    until(&f.store.pool, "SELECT COUNT(*) FROM vectors").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    service.shutdown().await;
+    let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM vectors").fetch_all(&f.store.pool).await.unwrap();
+    assert_eq!((kinds, server.requests().len()), (vec!["skill".to_owned()], 1));
+    assert_eq!(numbers(&f.store.pool, "SELECT COUNT(*) FROM words_messages").await, [0]);
+}
+
+/// As if the messages had been answered, so that the runner has nothing to do.
+async fn end_all(f: &Fixture) {
+    sqlx::query("UPDATE runs SET status = 'done'").execute(&f.store.pool).await.unwrap();
+}
+
+async fn command(f: &Fixture, service: &kuang::service::Service, text: &str) -> String {
+    reply(service.send(&f.user().await, f.thread, text, None).await.unwrap())
+}
+
+#[tokio::test]
+async fn memory_says_what_there_is_and_whether_search_by_meaning_works() {
+    let (mut f, server) = with_embeddings().await;
+    remember(&f.store.store, "The user likes tea.", false).await;
+    remember(&f.store.store, "The user likes coffee.", true).await;
+    skill(&f.store.pool, "feed", "How to feed giraffes").await;
+    let service = f.service();
+    let said = command(&f, &service, "/memory").await;
+    assert_eq!(
+        said,
+        "Memories: 1\nSkills: 1\nWaiting for your approval: 1\nSearch by meaning: works\nWithout a vector yet: 2"
+    );
+    let status = command(&f, &service, "/status").await;
+    assert!(status.ends_with("\nMemory: 1 memory, 1 skill, 1 waiting for your approval"), "{status}");
+
+    server.follow(broken);
+    let said = command(&f, &service, "/memory").await;
+    let sentence = "The embeddings endpoint answered with status 500. Check its log.";
+    assert!(said.contains(&format!("\nSearch by meaning: does not work. {sentence}\n")), "{said}");
+
+    f.restart(|settings| settings.memory.embeddings = None);
+    let said = command(&f, &f.service(), "/memory").await;
+    assert!(said.ends_with("\nSearch by meaning: off, because app.memory.embeddings is not set"), "{said}");
+
+    f.restart(|settings| settings.memory.enabled = false);
+    let service = f.service();
+    assert!(command(&f, &service, "/memory").await.starts_with("Memories: off\nSkills: 1\n"));
+    f.restart(|settings| settings.skills.enabled = false);
+    let service = f.service();
+    for text in ["/memory", "/rebuild-index"] {
+        assert_eq!(command(&f, &service, text).await, "Memory and skills are off in the configuration.");
+    }
+    assert!(!command(&f, &service, "/status").await.contains("Memory:"));
+}
+
+#[tokio::test]
+async fn rebuild_index_says_how_much_there_is_to_do_and_does_it() {
+    let (f, server) = with_embeddings().await;
+    remember(&f.store.store, "The user likes tea.", false).await;
+    f.send("I like giraffes").await;
+    end_all(&f).await;
+    let service = f.service();
+    service.resume().await.unwrap();
+    until(&f.store.pool, "SELECT COUNT(*) FROM vectors").await;
+    until(&f.store.pool, "SELECT COUNT(*) FROM words_messages").await;
+    assert_eq!(server.requests().len(), 1);
+
+    let said = command(&f, &service, "/rebuild-index").await;
+
+    assert_eq!(
+        said,
+        "The index is being rebuilt, with 1 message to read and 1 vector to make. Until then searches find less."
+    );
+    until(&f.store.pool, "SELECT COUNT(*) FROM vectors").await;
+    until(&f.store.pool, "SELECT COUNT(*) FROM words_messages").await;
+    assert_eq!(server.requests().len(), 2);
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_empty_index_is_rebuilt_at_once() {
+    let f = engine().await;
+    assert_eq!(command(&f, &f.service(), "/rebuild-index").await, "The index is rebuilt.");
+}
+
+#[tokio::test]
+async fn a_guest_learns_nothing_of_the_memory() {
+    let (f, server) = with_embeddings().await;
+    let (service, guest) = (f.service(), f.user_named("guest").await);
+    let thread = f.store.store.thread(guest.id, None, Origin::Web).await.unwrap().id;
+    let of_guest = async |text| reply(service.send(&guest, thread, text, None).await.unwrap());
+    for text in ["/memory", "/memory now", "/rebuild-index", "/rebuild-index now"] {
+        assert_eq!(of_guest(text).await, "This command is for the owner only.", "{text}");
+    }
+    assert!(!of_guest("/status").await.contains("Memory:"));
+    assert_eq!(server.requests().len(), 0);
+    let of_owner = command(&f, &service, "/memory now").await;
+    assert_eq!(of_owner, "Send /memory on its own, without any text after it.");
+}

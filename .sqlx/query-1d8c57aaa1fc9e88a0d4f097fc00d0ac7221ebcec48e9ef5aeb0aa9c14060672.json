@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO words_messages (words_messages) VALUES ('delete-all')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "1d8c57aaa1fc9e88a0d4f097fc00d0ac7221ebcec48e9ef5aeb0aa9c14060672"
+}

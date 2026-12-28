@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE index_state SET last_message = ? WHERE last_message = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "f48be60c182aeb948d22a66459ca8cf38868b8740b1a5e95ffb4ba66be821df2"
+}

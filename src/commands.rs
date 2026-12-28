@@ -13,6 +13,8 @@ pub enum Command {
     Tasks(String),
     Workers(String),
     Set(String),
+    Memory(String),
+    RebuildIndex(String),
     Restart(String),
     Commands,
 }
@@ -35,7 +37,7 @@ pub enum TaskAction {
 }
 
 /// For the owner, and for a guest if there is something in it for one.
-const LIST: [(&str, Option<&str>); 10] = {
+const LIST: [(&str, Option<&str>); 12] = {
     const fn same(line: &str) -> (&str, Option<&str>) {
         (line, Some(line))
     }
@@ -60,6 +62,8 @@ const LIST: [(&str, Option<&str>); 10] = {
             "/set: list the settings of this thread; /set lite on changes one, /set lite default takes it back",
             Some("/set: show the language that /new greets in; /set language de changes it"),
         ),
+        ("/memory: say how many memories and skills there are and whether search by meaning works", None),
+        ("/rebuild-index: make the search index of memories, skills and messages again", None),
         ("/restart: restart the server", None),
         same("/commands: show this list"),
     ]
@@ -89,6 +93,8 @@ pub fn parse(text: &str) -> Input {
         "tasks" => return Input::Command(Command::Tasks(rest.to_owned())),
         "workers" => return Input::Command(Command::Workers(rest.to_owned())),
         "set" => return Input::Command(Command::Set(rest.to_owned())),
+        "memory" => return Input::Command(Command::Memory(rest.to_owned())),
+        "rebuild-index" => return Input::Command(Command::RebuildIndex(rest.to_owned())),
         "restart" => return Input::Command(Command::Restart(rest.to_owned())),
         "new" => Command::New,
         "compact" => Command::Compact,

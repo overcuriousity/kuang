@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", role AS \"role: Role\", content FROM messages m\n                   WHERE id > ?1 AND id <= ?2 AND role IN ('user','assistant') AND NOT hidden\n                     AND EXISTS (SELECT 1 FROM threads t JOIN oc_users u ON u.id = t.user_id\n                                 WHERE t.id = m.thread_id AND t.origin <> 'worker' AND u.username = ?3 COLLATE NOCASE)\n                   ORDER BY id LIMIT ?4",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "role: Role",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "name": "content",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "content"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "75c737cbdfc0965701a36118bc1ce57dc24be296d6f19abff4d03676722c1e40"
+}

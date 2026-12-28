@@ -82,6 +82,9 @@ impl Bench {
         settings.sandbox.write_paths.clear();
         // Its thresholds are in the configured database, and without one it changes nothing.
         settings.decision = None;
+        // Work beside the tasks would count as theirs, and nothing of them is worth keeping.
+        (settings.memory.harvest, settings.memory.merge, settings.skills.draft) = (false, false, false);
+        settings.memory.embeddings = None;
         let mut protected = policy::protected(&cfg.data_dir(APP), config);
         protected.extend(policy::secret_files(config)?);
         let redactor = Redactor::new(secrets(&cfg, &settings));
