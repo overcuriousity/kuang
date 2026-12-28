@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE steps SET corrected = 1 WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "2c9feb7bdd6d841f8c80ab7d9353c9ce8d8f9b8cde552dbe9f38656b4433b130"
+}

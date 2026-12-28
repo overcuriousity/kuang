@@ -1052,7 +1052,7 @@ async fn runs_that_end_while_the_store_settles_lose_nothing() {
 #[tokio::test]
 async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
     // Of what runs and tools ask for, by a part of each query. Those of every round of the keeper name their index,
-    // and so does the one for the page of tasks.
+    // and so do the ones for the page of tasks and for the marks of a chat.
     let of_runs = [
         ("open_children", "FROM workflows f WHERE parent_run = ? AND (status = 'open'"),
         ("take_reports", "FROM workflows f WHERE parent_run = ? AND status = 'ended'"),
@@ -1086,7 +1086,7 @@ async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
             );
         }
     }
-    assert_eq!(naming_one, 8);
+    assert_eq!(naming_one, 9);
     found.sort_unstable();
     let mut wanted = of_runs.map(|(name, _)| name);
     wanted.sort_unstable();

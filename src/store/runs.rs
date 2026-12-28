@@ -527,7 +527,7 @@ impl Store {
     }
 
     /// Closes the run, its unfinished steps and its open tool calls. False when the run had already ended. Only a held
-    /// run can be skipped, and it cannot be done; false for these too.
+    /// run can be skipped, and it cannot be done; false for these too. Only a run that is done keeps its verdict.
     pub async fn end_run(&self, run: i64, status: RunStatus, error: Option<&str>) -> Result<bool, Error> {
         if !status.has_ended() {
             return Err(Error::Impossible);
@@ -535,7 +535,8 @@ impl Store {
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
         let Some(ended) = sqlx::query!(
-            r#"UPDATE runs SET status = ?1, error = ?2, ended_at = ?3
+            r#"UPDATE runs SET status = ?1, error = ?2, ended_at = ?3,
+                               verdict = CASE ?1 WHEN 'done' THEN verdict ELSE 'unknown' END
                WHERE id = ?4 AND ((status = 'held' AND ?1 <> 'done')
                                   OR (status IN ('queued','running','waiting') AND ?1 <> 'skipped'))
                RETURNING thread_id, outside AS "outside: bool""#,
@@ -549,6 +550,9 @@ impl Store {
         else {
             return Ok(false);
         };
+        if status != RunStatus::Done {
+            sqlx::query!("UPDATE workers SET reason = NULL WHERE run_id = ?", run).execute(&mut *tx).await?;
+        }
         let mut running = sqlx::query_scalar!(
             r#"SELECT call_id AS "call_id!" FROM steps
                WHERE run_id = ? AND kind = 'tool' AND status = 'started' AND ended_at IS NULL AND call_id IS NOT NULL"#,

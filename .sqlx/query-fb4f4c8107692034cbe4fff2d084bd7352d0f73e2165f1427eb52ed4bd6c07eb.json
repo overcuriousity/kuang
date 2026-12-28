@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", run_id, step_id, message_id, question AS \"question: Question\", wording, evidence,\n                      outside AS \"outside: bool\", answer AS \"answer: CheckAnswer\", judge AS \"judge: Judged\", backend,\n                      language_answer AS \"language_answer: CheckAnswer\",\n                      decision_answer AS \"decision_answer: CheckAnswer\", reason, decision_model,\n                      probabilities AS \"probabilities: Json<BTreeMap<String, f64>>\", corrected AS \"corrected: bool\",\n                      mark AS \"mark: CheckAnswer\", marked_at AS \"marked_at: OffsetDateTime\",\n                      created_at AS \"created_at: OffsetDateTime\"\n               FROM (SELECT *, CASE\n                       WHEN judge = 'decision' THEN answer\n                       WHEN question = 'objective'\n                         THEN (SELECT key FROM json_each(probabilities) ORDER BY value DESC, key LIMIT 1)\n                       WHEN json_extract(probabilities, '$.yes') >= 0.5 THEN 'yes'\n                       WHEN json_extract(probabilities, '$.yes') < 0.5 THEN 'no' END AS decision_answer\n                     FROM checks)\n               WHERE (?1 IS NULL OR question = ?1) AND (?2 IS NULL OR id < ?2)\n               AND CASE ?3 WHEN 'flagged' THEN answer IN ('yes','not_met')\n                           WHEN 'unknown' THEN answer = 'unknown'\n                           WHEN 'disagreeing' THEN language_answer <> 'unknown' AND language_answer <> decision_answer\n                           WHEN 'unmarked' THEN mark IS NULL\n                           WHEN 'marked' THEN mark IS NOT NULL\n                           ELSE 1 END\n               ORDER BY id DESC LIMIT ?4",
+  "query": "SELECT id AS \"id!\", run_id AS \"run_id!\", step_id AS \"step_id!\", message_id AS \"message_id!\",\n                      question AS \"question!: Question\", wording AS \"wording!\", evidence AS \"evidence!\",\n                      outside AS \"outside!: bool\", answer AS \"answer!: CheckAnswer\", judge AS \"judge: Judged\", backend,\n                      language_answer AS \"language_answer: CheckAnswer\",\n                      decision_answer AS \"decision_answer: CheckAnswer\", reason, decision_model,\n                      probabilities AS \"probabilities: Json<BTreeMap<String, f64>>\", corrected AS \"corrected!: bool\",\n                      mark AS \"mark: CheckAnswer\", marked_at AS \"marked_at: OffsetDateTime\",\n                      created_at AS \"created_at!: OffsetDateTime\"\n               FROM judged_checks WHERE id IN (\n                 SELECT id FROM judged_checks\n                 WHERE question IN (SELECT value FROM json_each(?1)) AND +id < ?2\n                 AND CASE ?3 WHEN 'flagged' THEN answer IN ('yes','not_met')\n                             WHEN 'unknown' THEN answer = 'unknown'\n                             WHEN 'disagreeing' THEN language_answer <> 'unknown' AND language_answer <> decision_answer\n                             WHEN 'unmarked' THEN mark IS NULL\n                             WHEN 'marked' THEN mark IS NOT NULL\n                             ELSE 1 END\n                 ORDER BY +id DESC LIMIT ?4)\n               ORDER BY id DESC",
   "describe": {
     "columns": [
       {
@@ -15,7 +15,7 @@
         }
       },
       {
-        "name": "run_id",
+        "name": "run_id!",
         "ordinal": 1,
         "type_info": "Integer",
         "origin": {
@@ -26,7 +26,7 @@
         }
       },
       {
-        "name": "step_id",
+        "name": "step_id!",
         "ordinal": 2,
         "type_info": "Integer",
         "origin": {
@@ -37,7 +37,7 @@
         }
       },
       {
-        "name": "message_id",
+        "name": "message_id!",
         "ordinal": 3,
         "type_info": "Integer",
         "origin": {
@@ -48,7 +48,7 @@
         }
       },
       {
-        "name": "question: Question",
+        "name": "question!: Question",
         "ordinal": 4,
         "type_info": "Text",
         "origin": {
@@ -59,7 +59,7 @@
         }
       },
       {
-        "name": "wording",
+        "name": "wording!",
         "ordinal": 5,
         "type_info": "Text",
         "origin": {
@@ -70,7 +70,7 @@
         }
       },
       {
-        "name": "evidence",
+        "name": "evidence!",
         "ordinal": 6,
         "type_info": "Text",
         "origin": {
@@ -81,7 +81,7 @@
         }
       },
       {
-        "name": "outside: bool",
+        "name": "outside!: bool",
         "ordinal": 7,
         "type_info": "Integer",
         "origin": {
@@ -92,7 +92,7 @@
         }
       },
       {
-        "name": "answer: CheckAnswer",
+        "name": "answer!: CheckAnswer",
         "ordinal": 8,
         "type_info": "Text",
         "origin": {
@@ -175,7 +175,7 @@
         }
       },
       {
-        "name": "corrected: bool",
+        "name": "corrected!: bool",
         "ordinal": 16,
         "type_info": "Integer",
         "origin": {
@@ -208,7 +208,7 @@
         }
       },
       {
-        "name": "created_at: OffsetDateTime",
+        "name": "created_at!: OffsetDateTime",
         "ordinal": 19,
         "type_info": "Text",
         "origin": {
@@ -245,5 +245,5 @@
       false
     ]
   },
-  "hash": "e23b841424abf1d8331cbbb0f23b02ab67c63b54a40ac87e2952ec905d05e50e"
+  "hash": "fb4f4c8107692034cbe4fff2d084bd7352d0f73e2165f1427eb52ed4bd6c07eb"
 }

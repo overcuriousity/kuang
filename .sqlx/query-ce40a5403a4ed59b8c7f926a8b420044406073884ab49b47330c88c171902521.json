@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT c.id AS \"id!\" FROM steps s JOIN checks c ON c.step_id = s.id\n           WHERE s.run_id = ? AND s.kind = 'check' AND c.corrected LIMIT 1",
+  "query": "SELECT id AS \"id!\" FROM steps WHERE run_id = ? AND corrected LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -9,7 +9,7 @@
         "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "checks",
+            "table": "steps",
             "name": "id"
           }
         }
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "46cb38ebc66e2b77412f7cca7c9729558edb25226d08fc1247492861a54621ea"
+  "hash": "ce40a5403a4ed59b8c7f926a8b420044406073884ab49b47330c88c171902521"
 }

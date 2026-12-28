@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use kuang::Error;
+use kuang::engine::recover;
 use kuang::store::{
     CheckAnswer, CheckFilter, Judged, NewCheck, NewMessage, NewWorker, OnlyChecks, Origin, Parent, Question, Role, Run,
     RunStatus, Spawned, StepEnd, StepKind, StepStatus, Usage, Verdict,
@@ -241,6 +242,7 @@ async fn what_does_not_belong_together_is_not_saved() {
     let met = || check(Question::Objective, CheckAnswer::Met);
     let failed = StepEnd { status: StepStatus::Failed, ..done() };
     let task = |answer| check(Question::ClaimedTask, answer);
+    let judged_by = |answer, judge| NewCheck { judge, ..check(Question::ClaimedTask, answer) };
     let step = f.begin(run, message).await;
     for (name, end, checks, verdict, correction) in [
         ("a failed step", failed, vec![task(no)], None, None),
@@ -248,7 +250,15 @@ async fn what_does_not_belong_together_is_not_saved() {
         ("a verdict without a check", done(), vec![task(no)], Some((Verdict::Met, None)), None),
         ("a check without its verdict", done(), vec![met()], None, None),
         ("another verdict", done(), vec![met()], Some((Verdict::NotMet, None)), None),
-        ("a correction of nothing", done(), vec![task(no)], None, Some(correction())),
+        (
+            "an unknown answer of a judge",
+            done(),
+            vec![judged_by(CheckAnswer::Unknown, Some(Judged::Language))],
+            None,
+            None,
+        ),
+        ("an answer of nobody", done(), vec![judged_by(yes, None)], None, None),
+        ("two answers of one judge", done(), vec![NewCheck { language_answer: Some(no), ..task(yes) }], None, None),
     ] {
         let saved = store.end_check(step, end, checks, verdict, correction).await;
         assert!(matches!(saved, Err(Error::Impossible)), "{name}: {saved:?}");
@@ -267,6 +277,76 @@ async fn what_does_not_belong_together_is_not_saved() {
     let model = store.begin_step(run, StepKind::Model, StepStatus::Started, "m", None, &input).await.unwrap().id;
     let saved = store.end_check(model, done(), vec![task(no)], None, None).await;
     assert!(matches!(saved, Err(Error::Impossible)), "another kind of step: {saved:?}");
+}
+
+#[tokio::test]
+async fn a_correction_needs_no_check_that_found_something_and_is_the_only_one() {
+    for checks in [Vec::new(), vec![check(Question::ClaimedTask, CheckAnswer::No)]] {
+        let f = fixture().await;
+        let store = &f.t.store;
+        let message = f.answer(f.chat.id, "Done.").await;
+        let step = f.begin(f.chat.id, message).await;
+        assert!(!store.corrected(f.chat.id).await.unwrap());
+        assert!(store.end_check(step, done(), checks.clone(), None, Some(correction())).await.unwrap());
+
+        assert!(store.corrected(f.chat.id).await.unwrap());
+        assert!(store.checked(f.chat.id, message).await.unwrap());
+        assert_eq!(f.messages_of(f.chat.id).await, ["go", "Done.", "No tool did it."]);
+        let saved = store.checks(&CheckFilter::default(), None, 50).await.unwrap();
+        assert_eq!(saved.len(), checks.len());
+        assert!(saved.iter().all(|check| !check.corrected));
+
+        let message = f.answer(f.chat.id, "Done!").await;
+        let step = f.begin(f.chat.id, message).await;
+        let flagged = vec![check(Question::ClaimedTask, CheckAnswer::Yes)];
+        for checks in [Vec::new(), flagged] {
+            let second = store.end_check(step, done(), checks, None, Some(correction())).await;
+            assert!(matches!(second, Err(Error::Impossible)), "{second:?}");
+        }
+        assert_eq!(f.messages_of(f.chat.id).await, ["go", "Done.", "No tool did it.", "Done!"]);
+    }
+}
+
+#[tokio::test]
+async fn a_worker_that_ends_without_a_result_has_no_verdict() {
+    for status in [RunStatus::Failed, RunStatus::Cancelled] {
+        let f = fixture().await;
+        let store = &f.t.store;
+        let run = f.worker().await;
+        f.judged(run, CheckAnswer::NotMet, Verdict::NotMet, "Nothing was counted.", true).await;
+        let id = f.listed(None, OnlyChecks::All).await[0];
+        assert!(store.mark_check(id, Some(CheckAnswer::Met)).await.unwrap());
+        assert_eq!(f.verdict(run).await, Verdict::Met);
+
+        assert!(store.end_run(run, status, None).await.unwrap());
+
+        assert_eq!((f.verdict(run).await, f.reason(run).await), (Verdict::Unknown, None));
+        assert_eq!(f.listed(None, OnlyChecks::Marked).await, [id]);
+        for mark in [Some(CheckAnswer::Blocked), None] {
+            assert!(store.mark_check(id, mark).await.unwrap());
+            assert_eq!(f.verdict(run).await, Verdict::Unknown);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_check_that_stops_the_server_three_times_is_given_up() {
+    let f = fixture().await;
+    let store = &f.t.store;
+    let earlier = f.answer(f.chat.id, "Wait.").await;
+    f.begin(f.chat.id, earlier).await;
+    recover(store, &[]).await.unwrap();
+    let message = f.answer(f.chat.id, "Done.").await;
+    for attempt in 1..=3 {
+        assert!(!store.checked(f.chat.id, message).await.unwrap(), "{attempt}");
+        f.begin(f.chat.id, message).await;
+        recover(store, &[]).await.unwrap();
+    }
+
+    assert!(store.checked(f.chat.id, message).await.unwrap());
+    assert!(!store.checked(f.chat.id, earlier).await.unwrap());
+    assert!(!store.corrected(f.chat.id).await.unwrap());
+    assert!(store.open_steps(f.chat.id).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -294,7 +374,8 @@ async fn a_mark_on_an_objective_sets_the_verdict() {
     // Taking the mark back restores what the judge said.
     assert!(store.mark_check(*last, None).await.unwrap());
     assert_eq!(f.verdict(run).await, Verdict::Blocked);
-    assert_eq!(f.reason(run).await.as_deref(), Some("There is no moss."));
+    let worker = store.worker(run).await.unwrap().unwrap();
+    assert_eq!(worker.reason.as_deref(), Some("There is no moss."));
     let taken_back = store.checks(&CheckFilter::default(), None, 1).await.unwrap().remove(0);
     assert_eq!((taken_back.mark, taken_back.marked_at), (None, None));
     assert!(!store.mark_check(999, Some(CheckAnswer::Met)).await.unwrap());
@@ -407,7 +488,7 @@ async fn checks_are_counted_by_question_and_answer() {
 }
 
 #[tokio::test]
-async fn the_answers_of_a_thread_with_a_yes_are_found_through_an_index() {
+async fn the_answers_of_a_thread_with_a_yes_are_flagged() {
     let f = fixture().await;
     let (yes, no) = (CheckAnswer::Yes, CheckAnswer::No);
     let first = f
@@ -426,23 +507,47 @@ async fn the_answers_of_a_thread_with_a_yes_are_found_through_an_index() {
     let other = f.t.store.thread(f.t.user, Some("b"), Origin::Web).await.unwrap().id;
     assert!(f.t.store.flagged(other).await.unwrap().is_empty());
 
-    // The other two are asked in every step of a run.
-    let asked = ["SELECT c.message_id, c.question", "s.input, '$.message') = ?", "AND c.corrected"];
-    let mut found = 0;
+    // The owner has the last word.
+    let ids = f.listed(None, OnlyChecks::Flagged).await;
+    assert!(f.t.store.mark_check(ids[0], Some(no)).await.unwrap());
+    assert!(f.t.store.mark_check(ids[1], Some(yes)).await.unwrap());
+    assert_eq!(f.t.store.flagged(f.thread).await.unwrap(), wanted[..2]);
+    assert!(f.t.store.mark_check(ids[0], None).await.unwrap());
+    assert_eq!(f.t.store.flagged(f.thread).await.unwrap(), wanted);
+}
+
+/// The rows of checks hold the evidence, so what is looked for in many of them has to be in an index.
+#[tokio::test]
+async fn no_question_about_checks_reads_through_the_table() {
+    let asked = [
+        ("flagged", "SELECT c.message_id, c.question"),
+        ("checked", "s.input, '$.message') = ?"),
+        ("corrected", "WHERE run_id = ? AND corrected"),
+        ("interrupted", "input, '$.message') = ?2"),
+        ("checks", "SELECT id FROM judged_checks"),
+        ("check_counts", "COUNT(mark)"),
+        ("take_verdict", "SELECT COALESCE(c.mark, c.answer)"),
+    ];
+    let f = fixture().await;
+    let mut found = Vec::new();
     for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.sqlx")).unwrap() {
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
         let query = saved["query"].as_str().unwrap();
-        if !asked.iter().any(|part| query.contains(part)) {
-            continue;
-        }
-        found += 1;
+        let Some((name, _)) = asked.iter().find(|(_, part)| query.contains(part)) else { continue };
+        found.push(*name);
         let plan = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
         let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&f.t.pool).await.unwrap();
         for (.., step) in plan {
-            assert!(!step.starts_with("SCAN") && !step.contains("AUTOMATIC"), "{step}: {query}");
+            let reads = step.starts_with("SCAN") || step.starts_with("SEARCH");
+            let few = step.starts_with("SEARCH") && step.contains("=?") && !step.contains("INDEX checks_judged");
+            let light = step.contains("COVERING INDEX checks_judged") || step.contains("json_each");
+            assert!(!reads || few || light, "{name}: {step}");
         }
     }
-    assert_eq!(found, asked.len());
+    found.sort_unstable();
+    let mut wanted = asked.map(|(name, _)| name);
+    wanted.sort_unstable();
+    assert_eq!(found, wanted);
 }
 
 #[tokio::test]

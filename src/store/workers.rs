@@ -56,6 +56,8 @@ pub struct Worker {
     pub extensions: u32,
     pub needs: Vec<i64>,
     pub not_before: Option<OffsetDateTime>,
+    /// Why the judge gave its last verdict. A mark of the owner does not change it.
+    pub reason: Option<String>,
 }
 
 /// Workers that are linked by what they need.
@@ -692,7 +694,7 @@ async fn find(db: &mut SqliteConnection, run: i64) -> Result<Option<Worker>, Err
     let Some(row) = sqlx::query!(
         r#"SELECT w.workflow_id, f.thread_id, f.task_id, w.parent_run, w.depth AS "depth: u8", w.profile, w.objective,
                   w.seconds AS "seconds: u32", w.extensions AS "extensions: u32",
-                  w.not_before AS "not_before: OffsetDateTime"
+                  w.not_before AS "not_before: OffsetDateTime", w.reason
            FROM workers w JOIN workflows f ON f.id = w.workflow_id WHERE w.run_id = ?"#,
         run
     )
@@ -714,6 +716,7 @@ async fn find(db: &mut SqliteConnection, run: i64) -> Result<Option<Worker>, Err
         extensions: row.extensions,
         needs: needs(db, run).await?,
         not_before: row.not_before,
+        reason: row.reason,
     }))
 }
 

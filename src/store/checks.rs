@@ -79,12 +79,12 @@ pub struct Check {
     pub judge: Option<Judged>,
     pub backend: Option<String>,
     pub language_answer: Option<CheckAnswer>,
-    /// What the decision model said, if it was asked: the answer where it was the judge, otherwise the likelier one.
+    /// As the view `judged_checks` finds it: where the decision model was not the judge, no threshold counts.
     pub decision_answer: Option<CheckAnswer>,
     pub reason: Option<String>,
     pub decision_model: Option<String>,
     pub probabilities: Option<BTreeMap<String, f64>>,
-    /// It has led to a correction.
+    /// What it found has led to a correction.
     pub corrected: bool,
     /// The right answer, as the owner says.
     pub mark: Option<CheckAnswer>,
@@ -104,7 +104,7 @@ pub struct CheckFilter {
 pub enum OnlyChecks {
     #[default]
     All,
-    /// Those that a correction can follow.
+    /// The judge found something that is wrong with the answer.
     Flagged,
     Unknown,
     /// Both judges gave an answer, and not the same one.
@@ -176,7 +176,7 @@ impl CheckAnswer {
         }
     }
 
-    /// Something is wrong with the judged answer that its model can put right.
+    /// Something is wrong with the judged answer that its model may put right.
     fn is_flagged(self) -> bool {
         matches!(self, Self::Yes | Self::NotMet)
     }
@@ -215,7 +215,12 @@ impl FromStr for CheckAnswer {
 impl NewCheck {
     fn is_consistent(&self) -> bool {
         let fits = |answer: &CheckAnswer| *answer == CheckAnswer::Unknown || self.question.answers().contains(answer);
-        fits(&self.answer) && self.language_answer.as_ref().is_none_or(fits)
+        let judged = match self.judge {
+            None => self.answer == CheckAnswer::Unknown,
+            Some(Judged::Decision) => self.answer != CheckAnswer::Unknown,
+            Some(Judged::Language) => self.answer != CheckAnswer::Unknown && self.language_answer == Some(self.answer),
+        };
+        judged && fits(&self.answer) && self.language_answer.as_ref().is_none_or(fits)
     }
 
     fn verdict(&self) -> Option<Verdict> {
@@ -239,7 +244,7 @@ impl Store {
     /// The step has the id of the judged message as `message` in its input. It always ends as done: a judge without an
     /// answer gives `unknown`, and only a step that was cut off has to be made again. The verdict is that of the check
     /// of the objective, because it is found out from there again when a mark is taken back. There can be one
-    /// correction in a run, and only of something that a check has found.
+    /// correction in a run. It need not come from a check: what code finds by itself has none.
     pub async fn end_check(
         &self,
         step: i64,
@@ -251,8 +256,7 @@ impl Store {
         let corrects = correction.is_some();
         let possible = end.status == StepStatus::Done
             && checks.iter().all(NewCheck::is_consistent)
-            && verdict.as_ref().map(|(verdict, _)| *verdict) == checks.iter().find_map(NewCheck::verdict)
-            && (!corrects || checks.iter().any(|check| check.answer.is_flagged()));
+            && verdict.as_ref().map(|(verdict, _)| *verdict) == checks.iter().find_map(NewCheck::verdict);
         if !possible {
             return Err(Error::Impossible);
         }
@@ -271,8 +275,11 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Impossible)?;
-        if corrects && has_correction(&mut tx, judged.run).await? {
-            return Err(Error::Impossible);
+        if corrects {
+            if has_correction(&mut tx, judged.run).await? {
+                return Err(Error::Impossible);
+            }
+            sqlx::query!("UPDATE steps SET corrected = 1 WHERE id = ?", step).execute(&mut *tx).await?;
         }
         for check in checks {
             let corrected = corrects && check.answer.is_flagged();
@@ -315,10 +322,12 @@ impl Store {
         Ok(true)
     }
 
-    /// Whether the check of this answer has ended. One that was cut off does not count.
+    /// Whether the check of this answer has ended or was given up. One that was only cut off does not count.
     pub async fn checked(&self, run: i64, message: i64) -> Result<bool, Error> {
         let step = sqlx::query!(
-            r#"SELECT s.id AS "id!" FROM steps s WHERE s.run_id = ? AND s.kind = 'check' AND s.status = 'done'
+            r#"SELECT s.id AS "id!" FROM steps s WHERE s.run_id = ? AND s.kind = 'check'
+               -- The end of a run leaves an open step as unknown too, but without an output.
+               AND (s.status = 'done' OR (s.status = 'unknown' AND s.output IS NOT NULL))
                AND json_extract(s.input, '$.message') = ? LIMIT 1"#,
             run,
             message
@@ -328,37 +337,52 @@ impl Store {
         Ok(step.is_some())
     }
 
-    /// Whether a check has led to a correction in this run.
+    /// How many checks of this answer have ended with `output`.
+    pub async fn interrupted_checks(&self, run: i64, message: i64, output: &str) -> Result<u32, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "count: u32" FROM steps
+               WHERE run_id = ?1 AND kind = 'check' AND status = 'failed'
+               AND json_extract(input, '$.message') = ?2 AND output = ?3"#,
+            run,
+            message,
+            output
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Whether a step that checks an answer has led to a correction in this run.
     pub async fn corrected(&self, run: i64) -> Result<bool, Error> {
         has_correction(&mut *self.pool.acquire().await?, run).await
     }
 
     /// The newest first, at most `limit` that are older than the check `before`.
     pub async fn checks(&self, filter: &CheckFilter, before: Option<i64>, limit: u32) -> Result<Vec<Check>, Error> {
+        let questions = filter.question.map_or(Question::ALL.to_vec(), |question| vec![question]);
+        let questions = Json(questions.into_iter().map(Question::as_str).collect::<Vec<_>>());
+        let before = before.unwrap_or(i64::MAX);
+        // The ids come from the index alone. The plus signs keep SQLite from going through the rows in their order.
         let rows = sqlx::query!(
-            r#"SELECT id AS "id!", run_id, step_id, message_id, question AS "question: Question", wording, evidence,
-                      outside AS "outside: bool", answer AS "answer: CheckAnswer", judge AS "judge: Judged", backend,
+            r#"SELECT id AS "id!", run_id AS "run_id!", step_id AS "step_id!", message_id AS "message_id!",
+                      question AS "question!: Question", wording AS "wording!", evidence AS "evidence!",
+                      outside AS "outside!: bool", answer AS "answer!: CheckAnswer", judge AS "judge: Judged", backend,
                       language_answer AS "language_answer: CheckAnswer",
                       decision_answer AS "decision_answer: CheckAnswer", reason, decision_model,
-                      probabilities AS "probabilities: Json<BTreeMap<String, f64>>", corrected AS "corrected: bool",
+                      probabilities AS "probabilities: Json<BTreeMap<String, f64>>", corrected AS "corrected!: bool",
                       mark AS "mark: CheckAnswer", marked_at AS "marked_at: OffsetDateTime",
-                      created_at AS "created_at: OffsetDateTime"
-               FROM (SELECT *, CASE
-                       WHEN judge = 'decision' THEN answer
-                       WHEN question = 'objective'
-                         THEN (SELECT key FROM json_each(probabilities) ORDER BY value DESC, key LIMIT 1)
-                       WHEN json_extract(probabilities, '$.yes') >= 0.5 THEN 'yes'
-                       WHEN json_extract(probabilities, '$.yes') < 0.5 THEN 'no' END AS decision_answer
-                     FROM checks)
-               WHERE (?1 IS NULL OR question = ?1) AND (?2 IS NULL OR id < ?2)
-               AND CASE ?3 WHEN 'flagged' THEN answer IN ('yes','not_met')
-                           WHEN 'unknown' THEN answer = 'unknown'
-                           WHEN 'disagreeing' THEN language_answer <> 'unknown' AND language_answer <> decision_answer
-                           WHEN 'unmarked' THEN mark IS NULL
-                           WHEN 'marked' THEN mark IS NOT NULL
-                           ELSE 1 END
-               ORDER BY id DESC LIMIT ?4"#,
-            filter.question,
+                      created_at AS "created_at!: OffsetDateTime"
+               FROM judged_checks WHERE id IN (
+                 SELECT id FROM judged_checks
+                 WHERE question IN (SELECT value FROM json_each(?1)) AND +id < ?2
+                 AND CASE ?3 WHEN 'flagged' THEN answer IN ('yes','not_met')
+                             WHEN 'unknown' THEN answer = 'unknown'
+                             WHEN 'disagreeing' THEN language_answer <> 'unknown' AND language_answer <> decision_answer
+                             WHEN 'unmarked' THEN mark IS NULL
+                             WHEN 'marked' THEN mark IS NOT NULL
+                             ELSE 1 END
+                 ORDER BY +id DESC LIMIT ?4)
+               ORDER BY id DESC"#,
+            questions,
             before,
             filter.only,
             limit
@@ -391,7 +415,8 @@ impl Store {
     }
 
     /// Saves what the right answer is, or takes that back. The verdict of a worker follows the check of its last
-    /// answer. False when there is no such check. Refused for an answer that the question does not have.
+    /// answer, unless it has failed or was cancelled; `workers.reason` stays that of the judge. False when there is no
+    /// such check. Refused for an answer that the question does not have.
     pub async fn mark_check(&self, id: i64, mark: Option<CheckAnswer>) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let Some(check) =
@@ -417,34 +442,29 @@ impl Store {
 
     /// In the order of the names.
     pub async fn check_counts(&self) -> Result<Vec<CheckCount>, Error> {
-        // The answer of the decision model is found as in `checks`.
         Ok(sqlx::query_as!(
             CheckCount,
-            r#"SELECT question AS "question: Question", answer AS "answer: CheckAnswer", COUNT(*) AS "checks!: u32",
+            r#"SELECT question AS "question!: Question", answer AS "answer!: CheckAnswer", COUNT(*) AS "checks!: u32",
                       COUNT(mark) AS "marked!: u32", COUNT(*) FILTER (WHERE mark = answer) AS "right!: u32",
                       COUNT(*) FILTER (WHERE language_answer <> 'unknown' AND decision_answer IS NOT NULL)
                         AS "compared!: u32",
                       COUNT(*) FILTER (WHERE language_answer <> 'unknown' AND language_answer = decision_answer)
                         AS "agreed!: u32"
-               FROM (SELECT question, answer, mark, language_answer, CASE
-                       WHEN judge = 'decision' THEN answer
-                       WHEN question = 'objective'
-                         THEN (SELECT key FROM json_each(probabilities) ORDER BY value DESC, key LIMIT 1)
-                       WHEN json_extract(probabilities, '$.yes') >= 0.5 THEN 'yes'
-                       WHEN json_extract(probabilities, '$.yes') < 0.5 THEN 'no' END AS decision_answer
-                     FROM checks)
+               FROM judged_checks
                GROUP BY question, answer ORDER BY question, answer"#
         )
         .fetch_all(&self.pool)
         .await?)
     }
 
-    /// The visible answers of the thread of which a check says yes to something, with what it is.
+    /// The visible answers of the thread of which a check says yes to something, with what it is, without those of
+    /// which the owner says no.
     pub async fn flagged(&self, thread: i64) -> Result<Vec<(i64, Question)>, Error> {
         let rows = sqlx::query!(
             r#"SELECT c.message_id, c.question AS "question: Question"
-               FROM messages m JOIN checks c ON c.message_id = m.id
+               FROM messages m CROSS JOIN checks c INDEXED BY checks_yes ON c.message_id = m.id
                WHERE m.thread_id = ? AND m.role = 'assistant' AND NOT m.hidden AND c.answer = 'yes'
+               AND c.mark IS NOT 'no'
                ORDER BY m.id, c.id"#,
             thread
         )
@@ -492,23 +512,20 @@ impl Store {
 }
 
 async fn has_correction(db: &mut SqliteConnection, run: i64) -> Result<bool, Error> {
-    let corrected = sqlx::query!(
-        r#"SELECT c.id AS "id!" FROM steps s JOIN checks c ON c.step_id = s.id
-           WHERE s.run_id = ? AND s.kind = 'check' AND c.corrected LIMIT 1"#,
-        run
-    )
-    .fetch_optional(db)
-    .await?;
+    let corrected = sqlx::query!(r#"SELECT id AS "id!" FROM steps WHERE run_id = ? AND corrected LIMIT 1"#, run)
+        .fetch_optional(db)
+        .await?;
     Ok(corrected.is_some())
 }
 
-/// The one of the last answer that was judged, as the owner says or otherwise the judge.
+/// The one of the last answer that was judged, as the owner says or otherwise the judge. A run that ended without a
+/// result has none.
 async fn take_verdict(db: &mut SqliteConnection, run: i64) -> Result<(), Error> {
     sqlx::query!(
         "UPDATE runs SET verdict = (SELECT COALESCE(c.mark, c.answer) FROM steps s JOIN checks c ON c.step_id = s.id
                                     WHERE s.run_id = runs.id AND c.question = 'objective'
                                     ORDER BY s.seq DESC LIMIT 1)
-         WHERE id = ?",
+         WHERE id = ? AND status NOT IN ('failed','cancelled','skipped')",
         run
     )
     .execute(db)

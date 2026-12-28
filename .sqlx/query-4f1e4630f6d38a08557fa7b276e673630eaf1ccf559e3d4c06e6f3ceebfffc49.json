@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT c.message_id, c.question AS \"question: Question\"\n               FROM messages m JOIN checks c ON c.message_id = m.id\n               WHERE m.thread_id = ? AND m.role = 'assistant' AND NOT m.hidden AND c.answer = 'yes'\n               ORDER BY m.id, c.id",
+  "query": "SELECT c.message_id, c.question AS \"question: Question\"\n               FROM messages m CROSS JOIN checks c INDEXED BY checks_yes ON c.message_id = m.id\n               WHERE m.thread_id = ? AND m.role = 'assistant' AND NOT m.hidden AND c.answer = 'yes'\n               AND c.mark IS NOT 'no'\n               ORDER BY m.id, c.id",
   "describe": {
     "columns": [
       {
@@ -34,5 +34,5 @@
       false
     ]
   },
-  "hash": "fb689a2366c5dca74a1a43c57b987153a349cf37a931a44ffebc498e3cb93c90"
+  "hash": "4f1e4630f6d38a08557fa7b276e673630eaf1ccf559e3d4c06e6f3ceebfffc49"
 }
