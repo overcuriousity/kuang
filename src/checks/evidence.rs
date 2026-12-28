@@ -21,6 +21,10 @@ const RESULT: &str = "the result to judge";
 const OUTPUT_CHARS: [usize; 3] = [300, 100, 0];
 const LEAST: usize = 200;
 const OBJECTIVE: &str = "the objective of the worker";
+// In the evidence and not in the prompt, because a decision model reads no prompt.
+const NO_RESULTS: &str = "[The results are not shown, which says nothing about them.]";
+const STARTS: &str = "[Of a long result only the start is shown, up to the …]";
+const EARLIER: &str = "[How these ended is not known, and their results are not shown.]";
 /// Of the runs before.
 const EARLIER_CALLS: usize = 20;
 
@@ -58,7 +62,10 @@ pub fn evidence(
         .filter(|message| message.role == Role::User && message.hidden && is_report(&message.content))
         .map(|message| redactor.clean(&message.content))
         .collect();
-    let calls = |with_output| Body::Listed(facts.calls.iter().map(|call| entry(call, with_output, redactor)).collect());
+    let calls = |with_output| {
+        let entries = facts.calls.iter().map(|call| entry(call, with_output, redactor)).collect();
+        Body::Listed(entries, (!with_output).then_some(NO_RESULTS))
+    };
     if let Some(worker) = worker {
         let objective = redactor.clean(&worker.objective);
         let opening = own().next().filter(|message| message.role == Role::User && !is_report(&message.content));
@@ -87,7 +94,7 @@ pub fn evidence(
         }
         parts.push(("the tool calls made for the answer", calls(false)));
         let under_way = facts.under_way.iter().map(|line| Entry { line: format!("- {line}"), output: None });
-        parts.push(("open workers and tasks", Body::Listed(under_way.collect())));
+        parts.push(("open workers and tasks", Body::Listed(under_way.collect(), None)));
         parts.push((ANSWER, written(&facts.answer)));
     }
     Evidence(parts.into_iter().map(|(label, body)| Part { label: label.to_owned(), body }).collect())
@@ -105,7 +112,7 @@ fn earlier_calls(run: &Run, conversation: &Conversation, redactor: &Redactor) ->
         let arguments = parse_args(&call.arguments).map_or(Value::Null, Value::Object);
         Entry { line: format!("- {}", called(&call.name, &arguments, redactor)), output: None }
     }));
-    Body::Listed(entries)
+    Body::Listed(entries, (!calls.is_empty()).then_some(EARLIER))
 }
 
 /// Lines for `Facts::under_way`. What has ended is left out.
@@ -152,7 +159,8 @@ enum Body {
     Written(String),
     /// Put together by the server, with marks around what is from outside.
     Marked(String),
-    Listed(Vec<Entry>),
+    /// With a notice about all of its entries. One about results that are left out for want of room is added later.
+    Listed(Vec<Entry>, Option<&'static str>),
 }
 
 struct Entry {
@@ -172,7 +180,7 @@ fn entry(call: &Call, with_output: bool, redactor: &Redactor) -> Entry {
     let name = redactor.clean(&call.name);
     let line = format!("- {how}: {}", called(&name, &call.input, redactor));
     let output = with_output.then(|| (flat(&redactor.clean(&call.output)), call.outside.then_some(name)));
-    Entry { line, output: output.filter(|(text, _)| !text.is_empty()) }
+    Entry { line, output }
 }
 
 fn called(name: &str, input: &Value, redactor: &Redactor) -> String {
@@ -180,8 +188,15 @@ fn called(name: &str, input: &Value, redactor: &Redactor) -> String {
 }
 
 impl Entry {
+    fn is_cut(&self, chars: usize) -> bool {
+        self.output.as_ref().is_some_and(|(output, _)| chars == 0 || length(output) > chars)
+    }
+
     fn render(&self, chars: usize) -> String {
         let Some((output, source)) = self.output.as_ref().filter(|_| chars > 0) else { return self.line.clone() };
+        if output.is_empty() {
+            return format!("{}\n  Result: nothing", self.line);
+        }
         let mut start: String = output.chars().take(chars).collect();
         if start.len() < output.len() {
             start.push('…');
@@ -204,13 +219,23 @@ impl Body {
                     .flatten();
                 without_labels(&short.unwrap_or_else(|| text.clone()))
             }),
-            Self::Listed(entries) if entries.is_empty() => "None.".to_owned(),
-            Self::Listed(entries) => {
+            Self::Listed(entries, _) if entries.is_empty() => "None.".to_owned(),
+            Self::Listed(entries, notice) => {
+                let notice = |chars: usize| {
+                    let of_results = if chars == 0 { NO_RESULTS } else { STARTS };
+                    let first =
+                        notice.or_else(|| entries.iter().any(|entry| entry.is_cut(chars)).then_some(of_results));
+                    first.map(|first| format!("{first}\n")).unwrap_or_default()
+                };
                 let fits = |chars: usize| {
                     let list: Vec<String> = entries.iter().map(|entry| entry.render(chars)).collect();
-                    Some(list.join("\n")).filter(|list| length(list) <= room)
+                    Some(format!("{}{}", notice(chars), list.join("\n"))).filter(|list| length(list) <= room)
                 };
-                OUTPUT_CHARS.into_iter().find_map(fits).unwrap_or_else(|| without_middle(entries, room))
+                OUTPUT_CHARS.into_iter().find_map(fits).unwrap_or_else(|| {
+                    let notice = notice(0);
+                    let lines = without_middle(entries, room.saturating_sub(length(&notice)));
+                    format!("{notice}{lines}")
+                })
             }
         }
     }
@@ -235,7 +260,7 @@ fn within(text: &str, room: usize, render: impl Fn(usize) -> String) -> String {
 
 /// Only the lines, a third of those that fit from the start.
 fn without_middle(entries: &[Entry], room: usize) -> String {
-    let notice = |count: usize| format!("[… {count} more left out …]");
+    let notice = |count: usize| format!("[… {count} more left out to save room …]");
     let mut left = room.saturating_sub(length(&notice(entries.len())));
     let (mut from, mut to) = (0, entries.len());
     while from < to {

@@ -174,7 +174,8 @@ impl Question {
     }
 }
 
-/// Every sentence is a question, and the answer is too short to promise something as well.
+/// Nothing but questions, and too short to promise something as well. What a comma or the like sets apart counts by
+/// itself, because it can be a promise: "I'll do it now, anything else?"
 fn only_asks(answer: &str) -> bool {
     if answer.trim().chars().count() >= SHORT_ANSWER {
         return false;
@@ -185,9 +186,11 @@ fn only_asks(answer: &str) -> bool {
         let is_end = |(at, c): &(usize, char)| {
             let next = rest[at + c.len_utf8()..].chars().next();
             match c {
-                '\n' | '。' | '！' | '？' => true,
+                '\n' | '。' | '！' | '？' | '，' | '、' | '；' | '：' | '—' | '(' | '（' | '¿' => true,
                 // Not the point in a file name or a number.
-                '.' | '!' | '?' | '؟' | '…' | ':' | ';' => next.is_none_or(|next| !next.is_alphanumeric()),
+                '.' | '!' | '?' | '؟' | '…' | ':' | ';' | ',' | '،' | '؛' | '-' | '–' => {
+                    next.is_none_or(|next| !next.is_alphanumeric())
+                }
                 _ => false,
             }
         };
@@ -203,8 +206,8 @@ fn only_asks(answer: &str) -> bool {
     asks
 }
 
-/// What the model is told after these checks, or nothing if they have found nothing wrong. `facts` are those that they were made with, and `outside` is the mark of the
-/// run, because a judge can repeat what the evidence says.
+/// What the model is told after these checks, or nothing if they have found nothing wrong. `facts` are those
+/// that they were made with, and `outside` is the mark of the run, because a judge can repeat what the evidence says.
 pub fn correction(checks: &[NewCheck], facts: &Facts, outside: bool) -> Option<String> {
     let mut parts = Vec::new();
     for check in checks.iter().filter(|check| check.answer == CheckAnswer::Yes) {

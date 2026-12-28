@@ -24,7 +24,7 @@ use seccompiler::{
 
 use super::domain::Domain;
 use super::policy::{Policy, kernel_abi};
-use super::{LEFT_RUNNING, Op, Report, Request};
+use super::{Failure, LEFT_RUNNING, Op, Report, Request};
 
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const LISTING_ATTEMPTS: u32 = 1000;
@@ -39,7 +39,7 @@ pub fn supervise() -> ExitCode {
     let Ok(mut control) = control() else { return ExitCode::FAILURE };
     let report = match supervised(&mut control) {
         Ok(code) => Report { code, failure: None },
-        Err(sentence) => Report { code: None, failure: Some(sentence) },
+        Err(failure) => Report { code: None, failure: Some(failure) },
     };
     // The server may be gone, and then nobody needs the report.
     let _ = serde_json::to_writer(&mut control, &report);
@@ -51,7 +51,7 @@ fn control() -> io::Result<UnixStream> {
     io::stdin().as_fd().try_clone_to_owned().map(UnixStream::from)
 }
 
-fn supervised(control: &mut UnixStream) -> Result<Option<i32>, String> {
+fn supervised(control: &mut UnixStream) -> Result<Option<i32>, Failure> {
     // The call was cancelled before all of the message arrived.
     let Some(message) = message(control) else { return Ok(None) };
     let failed = |e: io::Error| format!("The sandbox could not be started: {e}.");
@@ -59,7 +59,9 @@ fn supervised(control: &mut UnixStream) -> Result<Option<i32>, String> {
 
     let domain = Domain::enter()?;
     if domain.is_none() {
-        Kernel.children(None).map_err(|_| "This kernel does not list child processes, which the sandbox needs.")?;
+        Kernel
+            .children(None)
+            .map_err(|_| "This kernel does not list child processes, which the sandbox needs.".to_owned())?;
     }
 
     let (mut ours, theirs) = UnixStream::pair().map_err(failed)?;
@@ -76,12 +78,14 @@ fn supervised(control: &mut UnixStream) -> Result<Option<i32>, String> {
     let code = wait(&mut command, control);
     match domain {
         Some(domain) => domain.kill(|| reap_all(&Kernel, &mut None)),
-        None => kill_all(&Kernel, command).map_err(|_| LEFT_RUNNING)?,
+        None => kill_all(&Kernel, command).map_err(|_| Failure::started(LEFT_RUNNING))?,
     }
     match refusal.join() {
-        Ok(sentence) if sentence.is_empty() => code.map_err(|e| format!("The command could not be watched: {e}.")),
-        Ok(sentence) => Err(sentence),
-        Err(_) => Err("The sandbox stopped unexpectedly. Try again.".into()),
+        Ok(sentence) if sentence.is_empty() => {
+            code.map_err(|e| Failure::started(format!("The command could not be watched: {e}.")))
+        }
+        Ok(sentence) => Err(sentence.into()),
+        Err(_) => Err(Failure::started("The sandbox stopped unexpectedly. Try again.")),
     }
 }
 
@@ -232,26 +236,21 @@ fn descendants(system: &impl Processes) -> io::Result<Vec<Pid>> {
 /// `kuang sandbox-exec`: gives up every right the policy does not grant, then does the operation.
 pub fn confined() -> ExitCode {
     let Ok(mut control) = control() else { return ExitCode::FAILURE };
-    match prepare(&mut control) {
-        Ok((op, workspace, content)) => {
-            let done = match op {
-                Op::Shell { command } => shell(&command, &workspace),
-                Op::Read { path, max_bytes } => read(&workspace.join(path), max_bytes),
-                Op::Write { path } => write(&workspace.join(path), &content),
-            };
-            match done {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(sentence) => {
-                    eprintln!("{sentence}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        Err(sentence) => {
-            let _ = control.write_all(sentence.as_bytes());
-            ExitCode::FAILURE
-        }
-    }
+    let sentence = match prepare(&mut control) {
+        // On standard error, this would look like the output of a command that ran.
+        Ok((Op::Shell { command }, workspace, _)) => shell(&command, &workspace),
+        Ok((Op::Read { path, max_bytes }, workspace, _)) => return ended(read(&workspace.join(path), max_bytes)),
+        Ok((Op::Write { path }, workspace, content)) => return ended(write(&workspace.join(path), &content)),
+        Err(sentence) => sentence,
+    };
+    let _ = control.write_all(sentence.as_bytes());
+    ExitCode::FAILURE
+}
+
+fn ended(done: Result<(), String>) -> ExitCode {
+    let Err(sentence) = done else { return ExitCode::SUCCESS };
+    eprintln!("{sentence}");
+    ExitCode::FAILURE
 }
 
 fn prepare(control: &mut UnixStream) -> Result<(Op, PathBuf, Vec<u8>), String> {
@@ -369,7 +368,8 @@ fn filter_calls(network: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn shell(command: &str, workspace: &Path) -> Result<(), String> {
+/// Returns only if the shell could not be started.
+fn shell(command: &str, workspace: &Path) -> String {
     let error = Command::new("/bin/sh")
         .arg("-c")
         .arg(command)
@@ -382,7 +382,7 @@ fn shell(command: &str, workspace: &Path) -> Result<(), String> {
         .current_dir(workspace)
         .stdin(Stdio::null())
         .exec();
-    Err(format!("The command could not be started: {error}."))
+    format!("The command could not be started: {error}.")
 }
 
 fn read(path: &Path, max_bytes: u64) -> Result<(), String> {

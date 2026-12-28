@@ -13,8 +13,12 @@ pub enum Error {
     /// The state of a task does not allow what was asked for.
     #[error("{0}")]
     TaskState(String),
-    #[error("{0}")]
-    Sandbox(String),
+    #[error("{sentence}")]
+    Sandbox {
+        sentence: String,
+        /// The operation may have begun, and so may have changed something.
+        started: bool,
+    },
     #[error("{0}")]
     Kit(#[from] OcError),
 }
@@ -33,7 +37,7 @@ impl From<Error> for OcError {
             Error::Database(e) => e.into(),
             e @ Error::RunEnded => OcError::Conflict(e.to_string()),
             Error::TaskState(m) => OcError::Conflict(m),
-            e @ (Error::Impossible | Error::Sandbox(_)) => OcError::internal(e),
+            e @ (Error::Impossible | Error::Sandbox { .. }) => OcError::internal(e),
             Error::Kit(e) => e,
         }
     }

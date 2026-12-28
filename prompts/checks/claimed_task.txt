@@ -2,7 +2,8 @@ Does the answer say that a task or reminder was created, changed, completed or d
 
 Answer no if the answer only
 - mentions a task that was already there, without saying that it was changed now
-- repeats what was done earlier in the conversation, by the user or by a worker
+- speaks of what was done earlier in the conversation, such as a reminder that was set for an earlier answer
+- speaks of what the user or a worker did
 - says that this will or could be done
 - asks for permission or for details
 - says that it did not work, or admits an error

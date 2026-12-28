@@ -7,6 +7,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::Error;
+
 pub use policy::{Policy, Unavailable, unavailable, unconfinable};
 pub(crate) use run::KEEP;
 pub use run::{Finished, Sandbox};
@@ -43,5 +45,30 @@ struct Report {
     /// None when a signal ended the operation.
     code: Option<i32>,
     /// Why there is no result.
-    failure: Option<String>,
+    failure: Option<Failure>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Failure {
+    sentence: String,
+    /// False only if the operation has certainly not begun.
+    started: bool,
+}
+
+impl Failure {
+    fn started(sentence: impl Into<String>) -> Self {
+        Self { sentence: sentence.into(), started: true }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(sentence: String) -> Self {
+        Self { sentence, started: false }
+    }
+}
+
+impl From<Failure> for Error {
+    fn from(Failure { sentence, started }: Failure) -> Self {
+        Self::Sandbox { sentence, started }
+    }
 }

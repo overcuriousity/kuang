@@ -116,8 +116,8 @@ impl Judges {
         })
     }
 
-    /// Asks about an evidence. Never fails: a question without a usable answer is
-    /// unknown. `language` are the backends that judge.
+    /// Asks about an evidence. Never fails: a question without a usable answer is unknown. `language` are
+    /// the backends that judge.
     pub async fn judge(&self, evidence: &Evidence, questions: &[Question], language: &Pool) -> Judgement {
         if questions.is_empty() {
             return Judgement::default();

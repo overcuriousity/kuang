@@ -4,7 +4,8 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::{CANCELLED, MAX_CHARS, ToolOutput, Toolbox, number_arg, shorten, text_arg};
-use crate::sandbox::{Finished, KEEP, LEFT_RUNNING, Op};
+use crate::error::Error;
+use crate::sandbox::{Finished, KEEP, Op};
 use crate::tools::redact::Redactor;
 
 const DEFAULT_SECONDS: u64 = 30;
@@ -17,9 +18,9 @@ impl Toolbox {
         let done = match self.sandbox.run(op, b"", Duration::from_secs(seconds), cancel).await {
             Ok(done) => done,
             Err(error) => {
-                let sentence = error.to_string();
                 // Whether a failed command has run is seen by this mark; see `Facts::new`.
-                return ToolOutput { outside: sentence == LEFT_RUNNING, ..ToolOutput::failed(sentence) };
+                let outside = matches!(error, Error::Sandbox { started: true, .. });
+                return ToolOutput { outside, ..ToolOutput::failed(error.to_string()) };
             }
         };
         let mut output = self.shown(&done.stdout, &done);

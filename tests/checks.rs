@@ -197,6 +197,16 @@ fn an_answer_that_only_asks_promises_nothing() {
         ("**Soll ich `a.txt` löschen?**\n\nOder erst sichern?", true),
         ("1. Which file?\n2. Which day?", true),
         ("再起動しますか？", true),
+        ("Is 9:30 or 1,000 right for a well-known a.txt?", true),
+        ("- Which file?\n- Which day?", true),
+        // What stands before the question can be a promise.
+        ("I'll set the reminder for 9 now, anything else?", false),
+        ("I'll set it now - anything else?", false),
+        ("I'll set it now—anything else?", false),
+        ("I'll set it now (anything else?)", false),
+        ("Ich stelle sie jetzt; sonst noch etwas?", false),
+        ("Lo hago ahora ¿algo más?", false),
+        ("我现在就设置提醒，还有别的吗？", false),
         ("Sure. Should I restart it?", false),
         ("I will read it now. Anything else?", false),
         ("我会读取配置文件。还有别的吗？", false),
@@ -484,6 +494,7 @@ Hello, how can I help?
 None.
 
 [EVIDENCE: the tool calls made for the answer]
+[The results are not shown, which says nothing about them.]
 - failed: task: add water
 - ended well: read_file: plants.txt
 
@@ -502,7 +513,9 @@ fn asking(run_id: i64, name: &str, arguments: Value) -> Message {
 
 #[test]
 fn a_judge_sees_what_was_done_for_earlier_answers() {
-    const READ: &str = "\n[EVIDENCE: the tool calls made for earlier answers]\n- read_file: a.toml\n- write_file: b.md\n\n\
+    const READ: &str = "\n[EVIDENCE: the tool calls made for earlier answers]\n\
+                        [How these ended is not known, and their results are not shown.]\n\
+                        - read_file: a.toml\n- write_file: b.md\n\n\
                         [EVIDENCE: the tool calls made for the answer]\nNone.\n";
     let earlier = [
         of_run(1, Role::User, "Which port is in a.toml?"),
@@ -558,6 +571,16 @@ fn the_objective_keeps_a_quarter_of_the_limit() {
 }
 
 #[test]
+fn a_call_that_gave_nothing_is_told_from_one_whose_result_is_not_shown() {
+    let calls = vec![call("read_file", json!({"path": "a"}), StepStatus::Done, " \n")];
+    let facts = Facts { worker: true, ..facts(&ALL_TOOLS, calls, "Done.") };
+    let conversation = conversation(vec![hidden("Read.")]);
+    let text = evidence(&run(RunKind::Worker), &facts, &conversation, Some(&worker("Read.")), &redactor());
+    let text = text.text(24_000);
+    assert!(text.contains("worker]\n- ended well: read_file: a\n  Result: nothing\n"), "{text}");
+}
+
+#[test]
 fn a_saved_evidence_can_be_read_and_shortened_again() {
     let answer = format!("start\n\n{} end", "a ".repeat(4_000));
     let text = shown(&facts(&ALL_TOOLS, vec![done("read_file")], &answer), &chat(&answer), 24_000);
@@ -607,6 +630,7 @@ fn the_evidence_of_a_worker_has_its_objective_what_it_was_given_and_what_its_cal
         "[EVIDENCE: the objective of the worker]\nWrite it down.\n\n\
          [EVIDENCE: what the worker was given with it]\nUse Markdown.\n\n{needed}\n\n\
          [EVIDENCE: the tool calls of the worker]\n\
+         [Of a long result only the start is shown, up to the …]\n\
          - ended well: fetch_url: http://a.b/\n  Result: <outside source=\"fetch_url\">{}…</outside>\n\
          - ended well: write_file: a.md\n  Result: Written.\n\n\
          [EVIDENCE: what its own workers have reported]\n{report}\n\n\
@@ -697,7 +721,7 @@ fn a_long_evidence_is_cut_to_the_limit_and_keeps_the_end_of_the_answer() {
         let length = text.chars().count();
         assert!(length <= chars && length + 200 > chars, "{chars}: {length}");
         assert!(text.contains(&format!("{ANSWER_LABEL}answer-start")) && text.ends_with("answer-end"), "{chars}");
-        assert!(text.contains(" characters left out …]") && text.contains(" more left out …]"), "{chars}");
+        assert!(text.contains(" characters left out …]") && text.contains(" more left out to save room …]"), "{chars}");
         assert_eq!(text.matches("[EVIDENCE: ").count(), 6, "{chars}");
     }
 }
@@ -723,11 +747,18 @@ fn the_results_of_many_calls_are_shortened_before_a_call_is_left_out() {
         let facts = Facts { worker: true, ..facts(&ALL_TOOLS, calls(count), "Done.") };
         evidence(&run(RunKind::Worker), &facts, &conversation, Some(&worker("Read.")), &redactor()).text(10_000)
     };
+    const STARTS: &str = "[Of a long result only the start is shown, up to the …]\n- ended well";
+    const NO_RESULTS: &str = "[The results are not shown, which says nothing about them.]\n- ended well";
+    let few = shown(10);
+    assert!(few.contains(STARTS) && !few.contains(NO_RESULTS), "{few}");
+    let bare = shown(150);
+    assert!(bare.contains(NO_RESULTS) && !bare.contains("Result:") && !bare.contains("left out"), "{bare}");
     let some = shown(40);
     assert!(some.matches("- ended well: read_file").count() == 40 && !some.contains("left out"), "{some}");
     assert_eq!(some.matches("<outside source=\"read_file\">").count(), some.matches("</outside>").count());
     let many = shown(4_000);
-    assert!(many.contains(" more left out …]") && many.chars().count() <= 10_000, "{many}");
+    assert!(many.contains(NO_RESULTS), "{many}");
+    assert!(many.contains(" more left out to save room …]") && many.chars().count() <= 10_000, "{many}");
 }
 
 #[test]
@@ -962,11 +993,18 @@ async fn a_judge_is_told_what_the_evidence_does_not_show() {
     let f = Fixture::alone().await;
     f.judge(&of_answer("Done."), &[ClaimedTask]).await;
     let system = f.language.requests()[0]["messages"][0]["content"].as_str().unwrap().to_owned();
-    for part in ["for this answer", "Only the start of each result is shown", "no proof against", "more left out …]"]
-    {
+    for part in [
+        "is complete unless it says that some were left out",
+        "for this answer",
+        "proves nothing",
+        "\n- ran, but with an error: ",
+        "\n- failed: ",
+        "\n- was interrupted: ",
+    ] {
         assert!(system.contains(part), "{part}: {system}");
     }
-    assert!(!system.contains("What is not in it was not done with a tool."), "{system}");
+    // This evidence has no such list.
+    assert!(!system.contains("Calls for earlier answers"), "{system}");
 }
 
 #[tokio::test]

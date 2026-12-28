@@ -10,7 +10,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use super::policy::{Policy, Unavailable, kernel_abi, unavailable, unconfinable};
-use super::{LEFT_RUNNING, Op, Report, Request};
+use super::{Failure, LEFT_RUNNING, Op, Report, Request};
 use crate::error::Error;
 
 /// How much of the start and of the end of a long output is kept.
@@ -64,11 +64,11 @@ impl Sandbox {
         cancel: &CancellationToken,
     ) -> Result<Finished, Error> {
         if matches!(op, Op::Shell { .. }) {
-            self.shell_available().map_err(|e| Error::Sandbox(e.to_string()))?;
+            self.shell_available().map_err(|e| Failure::from(e.to_string()))?;
         }
         tokio::fs::create_dir_all(&self.workspace)
             .await
-            .map_err(|e| Error::Sandbox(format!("The workspace cannot be created: {e}.")))?;
+            .map_err(|e| Failure::from(format!("The workspace cannot be created: {e}.")))?;
         let mut out = match op {
             Op::Read { max_bytes, .. } => Kept::new(usize::try_from(max_bytes).unwrap_or(usize::MAX), 0),
             _ => Kept::new(KEEP, KEEP),
@@ -76,7 +76,7 @@ impl Sandbox {
         let mut err = Kept::new(KEEP, KEEP);
         let message = self.message(op, stdin)?;
 
-        let not_started = |e: std::io::Error| Error::Sandbox(format!("The sandbox could not be started: {e}."));
+        let not_started = |e: std::io::Error| Failure::from(format!("The sandbox could not be started: {e}."));
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(not_started)?;
         ours.set_nonblocking(true).map_err(not_started)?;
         let mut child = Command::new(&self.exe)
@@ -110,17 +110,17 @@ impl Sandbox {
             // This closes the control pipe, which makes the supervisor kill everything.
             drop(control);
             if tokio::time::timeout(GRACE, work.as_mut()).await.is_err() {
-                return Err(Error::Sandbox(LEFT_RUNNING.into()));
+                return Err(Failure::started(LEFT_RUNNING).into());
             }
         }
         drop(work);
 
         let report = serde_json::from_slice::<Report>(&report).ok();
         let code = match report {
-            Some(Report { failure: Some(sentence), .. }) => return Err(Error::Sandbox(sentence)),
+            Some(Report { failure: Some(failure), .. }) => return Err(failure.into()),
             Some(Report { code, .. }) => code.filter(|_| !stopped),
             // Without its supervisor, nothing has stopped the command.
-            None => return Err(Error::Sandbox(LEFT_RUNNING.into())),
+            None => return Err(Failure::started(LEFT_RUNNING).into()),
         };
         let cut = out.cut || err.cut;
         Ok(Finished { code, stdout: out.into_bytes(), stderr: err.into_bytes(), cut, timed_out })
@@ -130,7 +130,7 @@ impl Sandbox {
     fn message(&self, op: Op, content: &[u8]) -> Result<Vec<u8>, Error> {
         let request = Request { policy: self.policy.clone(), workspace: self.workspace.clone(), op };
         let line = serde_json::to_vec(&request)
-            .map_err(|e| Error::Sandbox(format!("The operation cannot be passed to the sandbox: {e}.")))?;
+            .map_err(|e| Failure::from(format!("The operation cannot be passed to the sandbox: {e}.")))?;
         let length = (line.len() + 1 + content.len()) as u64;
         Ok([&length.to_le_bytes()[..], &line, b"\n", content].concat())
     }
