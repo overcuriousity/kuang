@@ -30,7 +30,13 @@ patterns! {
     WRAPPER = r"(?is)<\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>(.*?)(?:<\s*/\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>|\[/\w+\])";
     WRAPPER_TAG = r"(?i)<\s*/?\s*(?:\w+:)?\s*(?:tool|function)_calls?\s*>|\[/?TOOL_CALL\]";
     EMPTY_WRAPPER = r"(?i)<\s*(?:\w+:)?\s*(?:tool|function)_calls?\s*>\s*<\s*/\s*(?:\w+:)?\s*(?:tool|function)_calls?\s*>";
-    VALUE_WRAPPER = r"(?i)(<\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>)|(```(?:tool_call|json|tool)\s*\n)|\[TOOL_CALL\]";
+    VALUE_WRAPPER = r#"(?i)(<\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>)|(```(?:tool_call|json|tool)\s*\n)|(<\s*(?:\w+:)?\s*(?:tool|function)_calls\s*>|<\s*invoke(?:\s+name\s*=\s*['"][^'"]+['"])?\s*>)|\[TOOL_CALL\]"#;
+    UNREAD_WRAPPER_END = r"(?i)<\s*/\s*(?:\w+:)?\s*(?:(?:tool|function)_calls|invoke)\s*>";
+    TOOL_NAME = r"^\w+\s*";
+    FUNCTION_START = r"(?i)<\s*function\s*=\s*[^<>\s]+\s*>";
+    FUNCTION_END = r"(?i)<\s*/\s*function\s*>";
+    FUNCTION_PARAMETER = r"(?i)<\s*parameter\s*=";
+    BACKTICKS_OR_BLANK_LINE = r"`+|\n[ \t\r]*\n";
     TAG_WRAPPER_END = r"(?i)<\s*/\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>|\[/\w+\]";
     FENCE_END = r"```";
     BRACKET_WRAPPER_END = r"(?i)\[/TOOL_CALL\]";
@@ -92,7 +98,7 @@ pub fn rescue_with_source(content: &str, known: &[&str], others: &[&str]) -> Vec
     let mut seen = HashSet::new();
     let mut calls: Vec<Rescued> = Vec::new();
     let mut last: Option<&str> = None;
-    for Written { name, arguments, source } in outermost(content, written) {
+    for Written { name, arguments, source } in without_quoted(content, outermost(content, written)) {
         if !seen.insert((name.clone(), arguments.clone())) {
             continue;
         }
@@ -148,7 +154,45 @@ fn outermost<'t>(content: &str, mut written: Vec<Written<'t>>) -> Vec<Written<'t
         }
         true
     });
-    written.retain(|call| !call.name.is_empty());
+    written
+}
+
+/// Leaves out what is no call and what stands in inline backticks. A fence is not one of those, because small models
+/// put their only call into one.
+fn without_quoted<'t>(content: &str, mut written: Vec<Written<'t>>) -> Vec<Written<'t>> {
+    let span = |call: &Written<'_>| {
+        let start = call.source.as_ptr() as usize - content.as_ptr() as usize;
+        (start, start + call.source.len())
+    };
+    // The backticks in the text around the calls, each with its paragraph, which no inline code goes beyond.
+    let mut ticks = Vec::new();
+    let mut paragraph = 0;
+    let mut done = 0;
+    for (from, to) in written.iter().map(span).chain([(content.len(), content.len())]) {
+        for m in BACKTICKS_OR_BLANK_LINE.find_iter(content.get(done..from).unwrap_or_default()) {
+            if !m.as_str().starts_with('`') {
+                paragraph += 1;
+            } else if m.len() < 3 {
+                ticks.push((done + m.start(), m.len(), paragraph));
+            }
+        }
+        done = done.max(to);
+    }
+    let mut quotes = Vec::new();
+    let mut next = 0;
+    while let Some(&(start, length, paragraph)) = ticks.get(next) {
+        next += 1;
+        let same = ticks[next..].iter().take_while(|tick| tick.2 == paragraph).position(|tick| tick.1 == length);
+        if let Some(more) = same {
+            quotes.push((start, ticks[next + more].0));
+            next += more + 1;
+        }
+    }
+    written.retain(|call| {
+        let (from, to) = span(call);
+        let quote = quotes.get(quotes.partition_point(|quote| quote.1 < to));
+        !call.name.is_empty() && quote.is_none_or(|quote| from < quote.0)
+    });
     written
 }
 
@@ -158,6 +202,7 @@ fn scan<'t>(content: &'t str, known: &[&str], others: &[&str]) -> Vec<Written<'t
         return found.calls;
     }
     found.wrapped_values(content);
+    found.function_blocks(content);
     for m in WRAPPER.captures_iter(content) {
         found.invoke_blocks(group(&m, 1));
     }
@@ -214,12 +259,20 @@ impl<'t> Found<'_, 't> {
     }
 
     /// `<tool_call>…</tool_call>`, a fence or `[TOOL_CALL]…[/TOOL_CALL]` with JSON in it. Whatever is wrong with the
-    /// JSON, nothing in it is a call of its own.
+    /// JSON, nothing in it is a call of its own. Nor is it in `<tool_calls>`, in `<invoke>` or behind the name of a
+    /// tool, where JSON is not read.
     fn wrapped_values(&mut self, content: &'t str) {
         let mut done = 0;
         for m in VALUE_WRAPPER.captures_iter(content) {
             let start = m.get_match().start();
-            let body = content[m.get_match().end()..].trim_start();
+            let mut body = content[m.get_match().end()..].trim_start();
+            let mut unread = m.get(3).is_some();
+            // With a prefix it is a block that ends with the name of its tool.
+            if let Some(name) = TOOL_NAME.find(body).filter(|_| m.get(1).is_some_and(|tag| !tag.as_str().contains(':')))
+            {
+                body = &body[name.end()..];
+                unread = true;
+            }
             if start < done || !VALUE_START.is_match(body) {
                 continue;
             }
@@ -227,6 +280,7 @@ impl<'t> Found<'_, 't> {
             let closer = match m.get(1) {
                 Some(_) => &TAG_WRAPPER_END,
                 None if fence => &FENCE_END,
+                None if unread => &UNREAD_WRAPPER_END,
                 None => &BRACKET_WRAPPER_END,
             };
             let body_start = content.len() - body.len();
@@ -243,13 +297,27 @@ impl<'t> Found<'_, 't> {
             let source = &content[start..done];
             // Data can look like this too.
             let others = if fence { std::mem::take(&mut self.others) } else { self.others };
-            let is_call = directly.is_some_and(|end| self.json_body(&content[body_start..end], source));
+            let is_call = !unread && directly.is_some_and(|end| self.json_body(&content[body_start..end], source));
             if fence {
                 self.others = others;
             }
             if !is_call {
                 self.add_nothing(source);
             }
+        }
+    }
+
+    /// `<function=name>…</function>`, which is not read. Its values are not escaped and can have its end in them, so the
+    /// last end counts. Without one it takes all of the text, unless it is a mere mention.
+    fn function_blocks(&mut self, content: &'t str) {
+        let Some(mut first) = FUNCTION_START.find(content) else { return };
+        if let Some(end) = FUNCTION_END.find_iter(content).last().map(|m| m.end()).filter(|end| *end > first.end()) {
+            self.add_nothing(&content[first.start()..end]);
+            let Some(later) = FUNCTION_START.find_at(content, end) else { return };
+            first = later;
+        }
+        if FUNCTION_PARAMETER.find_at(content, first.end()).is_some() {
+            self.add_nothing(&content[first.start()..]);
         }
     }
 

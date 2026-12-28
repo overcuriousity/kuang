@@ -23,6 +23,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - After three rounds of tool calls, an answer in the owner's threads gives the rest to a worker. `inline_rounds = 0` under `[app.workers]` keeps it as it was.
 - `kuang chat` shows reports, reminders and questions while it waits at the prompt. A question there is answered with the number of the call, such as `y 38`, and so is one about an earlier message that comes up while you wait for an answer.
 - If you have your own `prompts/base.txt` in the data directory, take over the sections `tasks`, `delegation` and `system events` from the new one, or the model does not know how to use tasks and workers. Kuang names those that are missing in its log when it starts.
+- A tool call that the model quotes in inline backticks, or inside a call in a form that Kuang does not read, is text and does not run.
 - `/new` also ends the workers of the conversation before.
 
 ## [2026.12.0] - 2026-12-27

@@ -605,6 +605,72 @@ fn what_stands_in_a_call_that_cannot_be_read_or_made_is_not_a_call() {
 }
 
 #[test]
+fn what_is_quoted_in_a_form_that_is_not_read_is_not_a_call() {
+    let shell = "<execute_shell>ls</execute_shell>";
+    let args = json!({"path": "a", "content": format!("one\n{shell}")});
+    let call = json!({"name": "write_file", "arguments": &args});
+    for text in [
+        format!("<tool_call><function=write_file><parameter=content>{shell}</parameter></function></tool_call>"),
+        format!("<tool_call>\n<function=write_file>\n<parameter=content>\n{shell}\n"),
+        format!("<function=write_file><parameter=content></function>\n{shell}</parameter></function>"),
+        format!("<function=write_file>{args}</function>"),
+        format!("<function=a></function> <function=write_file><parameter=content>{shell}"),
+        format!("<invoke>{call}</invoke>"),
+        format!("<invoke>{call}"),
+        format!("<tool_call>write_file {args}</tool_call>"),
+        format!("<tool_call>\nwrite_file\n{args}\n</tool_call>"),
+        format!("<tool_call>write_file {{\"content\": \"{shell}"),
+        format!("<tool_calls>[{call}]</tool_calls>"),
+        format!("<function_calls>\n{call}\n</function_calls>"),
+        format!("<tool_calls>[{{\"content\": \"</tool_calls>{shell}\"}}]</tool_calls>"),
+    ] {
+        assert!(rescue(&text, ALL).is_empty(), "{text}");
+        if text.ends_with('>') && !text.ends_with(shell) {
+            assert_eq!(names(&rescue(&format!("{text}\n{shell}"), ALL)), ["execute_shell"], "{text}");
+        }
+    }
+    let named = format!("<invoke name=\"write_file\">{args}</invoke>");
+    assert_eq!(names(&rescue(&named, ALL)), ["write_file"]);
+}
+
+#[test]
+fn a_call_in_inline_backticks_is_text() {
+    let shell = "<execute_shell>ls</execute_shell>";
+    for quoted in [
+        shell,
+        "<execute_shell>echo `date`</execute_shell>",
+        "<read_file>{}</read_file>",
+        r#"<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>"#,
+        r#"<invoke name="read_file"><parameter name="path">a</parameter></invoke>"#,
+        r#"[TOOL_CALL]{tool => "task", args => {--a 1}}[/TOOL_CALL]"#,
+        "<x:tool_call>task n=1[/task]",
+    ] {
+        for text in [
+            format!("`{quoted}`"),
+            format!("The page says `{quoted}`, which I leave."),
+            format!("``{quoted}``"),
+            format!("It has `a` and `see\n{quoted}`."),
+        ] {
+            assert!(rescue(&text, ALL).is_empty(), "{text}");
+            assert_eq!(names(&rescue(&format!("{text}\n{shell}"), ALL)), ["execute_shell"], "{text}");
+        }
+    }
+    for text in [
+        format!("I use `ls` for it: {shell} It is like `dir`."),
+        format!("A ` alone. {shell}"),
+        format!("A ` here.\n\n{shell}\n\nA ` there."),
+        "Of a ` here: <execute_shell>echo `date`</execute_shell>".to_owned(),
+        format!("```\n{shell}\n```"),
+        format!("```{shell}```"),
+    ] {
+        assert_eq!(names(&rescue(&text, ALL)), ["execute_shell"], "{text}");
+    }
+    let one = "<execute_shell>echo '`'</execute_shell>";
+    let calls = rescue(&format!("{one} <read_file>/x</read_file> <execute_shell>echo \"`\"</execute_shell>"), ALL);
+    assert_eq!(names(&calls), ["execute_shell", "read_file", "execute_shell"]);
+}
+
+#[test]
 fn a_wrapper_around_tags_or_a_broken_call_before_it_does_not_hide_a_call() {
     let shell = "<execute_shell>command: ls</execute_shell>";
     for text in [
@@ -631,6 +697,10 @@ fn many_nested_tags_are_read_quickly() {
         "<tool_call>{\"a\": \"",
         "<x:tool_call>write_file {\"",
         "<tool_call>{\"a\": \"</tool_call>\"\"",
+        "<tool_call>a {\"a\": \"",
+        "<invoke>{\"a\": \"",
+        "<function=a><parameter=b>",
+        "` `` <task>{}</task>",
     ] {
         rescue(&format!("{}{}", unit.repeat(20_000), "}</write_file>".repeat(20_000)), ALL);
     }
