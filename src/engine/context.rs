@@ -6,7 +6,7 @@ use std::ops::Range;
 use serde_json::{Value, json};
 
 use crate::engine::asks_to_go_on;
-use crate::engine::prompt::summary_text;
+use crate::engine::prompt::{is_report, summary_text};
 pub use crate::llm::estimate;
 use crate::llm::estimate_message;
 use crate::store::{Message, Role, Summary};
@@ -44,10 +44,11 @@ pub(super) fn history(prior: Option<&Summary>, messages: &[Message], room: u32) 
     // For the word before each message and the brackets around each call.
     let frames = messages.iter().map(|m| 6 * (1 + m.tool_calls.len())).sum::<usize>();
     let taken = estimate(&parts[0]).saturating_add(u32::try_from(frames).unwrap_or(u32::MAX));
-    // Hidden messages are the server's own and say nothing about the conversation.
-    let told = messages.iter().filter(|m| !m.hidden).cloned().collect();
+    // Other hidden messages are the server's own and say nothing about the conversation.
+    let told = messages.iter().filter(|m| !m.hidden || is_report(&m.content)).cloned().collect();
     for message in fit(told, room.saturating_sub(taken)) {
         let speaker = match message.role {
+            Role::User if message.hidden => "REPORT",
             Role::User => "USER",
             Role::Assistant => "ASSISTANT",
             Role::Tool => "TOOL",
