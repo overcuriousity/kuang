@@ -387,7 +387,8 @@ fn a_correction_says_what_was_claimed_and_what_to_do_now() {
 
 #[test]
 fn the_correction_of_a_worker_quotes_the_reason_with_the_mark_of_its_run() {
-    let go_on = "Go on until it is reached. If it cannot be, say what stands in the way.";
+    let go_on = "Go on until it is reached, and then give the whole result again, not only the new part. If it cannot be \
+                 reached, say what stands in the way.";
     let checks = [found(Objective, NotMet, Some("The file is missing."))];
     let first = Objective.correction();
     assert_eq!(
