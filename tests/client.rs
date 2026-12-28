@@ -1408,10 +1408,11 @@ async fn a_failed_look_at_earlier_runs_costs_neither_the_stream_nor_many_request
     let streams = s.streams.load(Ordering::SeqCst);
     let mut terminal = Terminal::open(&s, "chat 'and now?'");
     support::engine::until(|| s.failing_looks.load(Ordering::SeqCst) < 1000).await;
-    tokio::time::sleep(Duration::from_millis(1700)).await;
+    let first = Instant::now();
+    // After half a second and after another one, or later on a busy machine.
+    support::engine::until(|| s.failing_looks.load(Ordering::SeqCst) < 998).await;
     let failed = 1000 - s.failing_looks.swap(0, Ordering::SeqCst);
-    // At once, after half a second and after another one.
-    assert!((2..=4).contains(&failed), "{failed}");
+    assert!(first.elapsed() > Duration::from_millis(1300), "{failed} in {:?}", first.elapsed());
     let step = number_after(&terminal, 1, ".\n").await;
     assert_eq!(streams - s.streams.load(Ordering::SeqCst), 1);
     s.model.reply(text("Then not."));
