@@ -57,7 +57,15 @@ impl Tools {
 
     /// A call of the owner's chat.
     pub fn owner(&self) -> Caller<'_> {
-        Caller { scope: &self.scope, outside: false, said_at: OffsetDateTime::now_utc(), run: 1, message: 1, call: "c" }
+        Caller {
+            scope: &self.scope,
+            outside: false,
+            said_at: OffsetDateTime::now_utc(),
+            run: 1,
+            message: 1,
+            call: "c",
+            context_size: 32768,
+        }
     }
 
     pub fn names(&self) -> Vec<&str> {

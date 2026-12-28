@@ -9,7 +9,7 @@ use crate::store::memories::{Memory, MemoryFilter, MemoryState};
 use crate::store::{Run, RunKind};
 
 /// Of the context of the model: what is left has to hold the conversation, and `fit` cannot shorten memories.
-const PART_OF_CONTEXT: u32 = 10;
+pub(crate) const PART_OF_CONTEXT: u32 = 10;
 /// How many are tried beyond those that are shown, in the place of some that are too long.
 const FURTHER: u32 = 100;
 

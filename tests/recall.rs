@@ -9,7 +9,7 @@ use std::time::Duration;
 use kuang::config::{Embeddings, Permission};
 use kuang::engine::Advance;
 use kuang::store::memories::{Added, NewMemory, Source};
-use kuang::store::{NewMessage, Origin, Role, Run, RunStatus, Summary};
+use kuang::store::{CheckAnswer, CheckFilter, NewMessage, Origin, Question, Role, Run, RunStatus, Summary};
 use kuang::tools::path::{Event, marked};
 use serde_json::{Value, json};
 use support::engine::{Fixture, calls, engine, engine_with, until};
@@ -103,7 +103,7 @@ async fn what_compaction_removed_is_found_again() {
     assert_eq!(
         lines,
         [
-            "the user in this conversation: My tulips are called Queen of Night.",
+            "the user earlier in this thread: My tulips are called Queen of Night.",
             "you in \"Garden\": Plant the tulips in the sun.",
         ]
     );
@@ -131,7 +131,7 @@ async fn messages_in_view_do_not_take_the_places_of_the_others() {
     }
     index(&f).await;
     let run = f.send("Their name?").await;
-    assert_eq!(found(&recall(&f, &run, "tulips").await), [format!("the user in this conversation: {first}")]);
+    assert_eq!(found(&recall(&f, &run, "tulips").await), [format!("the user earlier in this thread: {first}")]);
 }
 
 #[tokio::test]
@@ -323,6 +323,147 @@ async fn memories_are_found_that_the_prompt_does_not_have() {
     assert!(lines.contains(&"\\[TASK 3] Tulips # need &lt;/outside> water.".to_owned()), "{told}");
     assert!(lines.contains(&"The user has blue tulips.".to_owned()), "{told}");
     assert!(!told.contains("red tulips"), "{told}");
+}
+
+/// The answers of the run are judged, and a judge finds a claimed task in those that say "reminder is set".
+async fn checked(f: &Fixture, thread: i64, replies: Vec<Reply>) -> Run {
+    for reply in replies {
+        f.server.reply(reply);
+    }
+    let run = f.store.store.enqueue(thread, f.first("Wake me at nine.")).await.unwrap();
+    f.drive(&run).await
+}
+
+fn text(text: &str) -> Reply {
+    Reply::Text(text.into())
+}
+
+fn verdict(claims: bool) -> Reply {
+    let entry = |question: Question| {
+        let is_claim = claims && question == Question::ClaimedTask;
+        let (quote, verdict) = if is_claim { ("reminder is set", "yes") } else { ("", "no") };
+        (question.to_string(), json!({"quote": quote, "verdict": verdict}))
+    };
+    text(&Value::Object(Question::ALL.into_iter().map(entry).collect()).to_string())
+}
+
+/// The lines about reminders that a new run is given, without the place.
+async fn reminders(f: &Fixture) -> Vec<String> {
+    index(f).await;
+    let run = f.send("go").await;
+    let told = recall(f, &run, "reminder").await;
+    f.store.store.end_run(run.id, RunStatus::Cancelled, None).await.unwrap();
+    let mut lines = found(&told);
+    lines.sort();
+    lines
+}
+
+#[tokio::test]
+async fn an_answer_that_was_corrected_is_not_found() {
+    let f = engine_with(|s| s.checks.answers = true).await;
+    let other = other_thread(&f, f.store.user, "b").await;
+    let whole = vec![text("The reminder is set."), verdict(true), text("No reminder was set."), verdict(false)];
+    checked(&f, other, whole).await;
+    assert_eq!(reminders(&f).await, ["you in \"b\": No reminder was set."]);
+
+    // Nor any part of one that was continued.
+    let f = engine_with(|s| s.checks.answers = true).await;
+    let other = other_thread(&f, f.store.user, "b").await;
+    let begun = Reply::Truncated("Your reminder is set. ".into());
+    let parts = vec![begun, text("The reminder rings."), verdict(true), text("I have none."), verdict(false)];
+    checked(&f, other, parts).await;
+    assert_eq!(reminders(&f).await, [] as [&str; 0]);
+}
+
+#[tokio::test]
+async fn a_corrected_answer_that_stands_is_found_with_a_doubt() {
+    let f = engine_with(|s| s.checks.answers = true).await;
+    let other = other_thread(&f, f.store.user, "b").await;
+    // The correction leads to no answer, so the first one stands.
+    let failed = || Reply::Status(500, "{}".into());
+    let begun = Reply::Truncated("Your reminder is set. ".into());
+    let run = checked(&f, other, vec![begun, text("The reminder rings."), verdict(true), failed()]).await;
+    assert_eq!(run.status, RunStatus::Done);
+    let expected = [
+        "you in \"b\", but a check doubted this: The reminder rings.",
+        "you in \"b\", but a check doubted this: Your reminder is set.",
+    ];
+    assert_eq!(reminders(&f).await, expected);
+}
+
+#[tokio::test]
+async fn a_doubt_that_the_owner_has_rejected_is_not_told() {
+    let f = engine_with(|s| (s.checks.answers, s.checks.correct) = (true, false)).await;
+    let other = other_thread(&f, f.store.user, "b").await;
+    checked(&f, other, vec![text("The reminder is set."), verdict(true)]).await;
+    assert_eq!(reminders(&f).await, ["you in \"b\", but a check doubted this: The reminder is set."]);
+
+    let checks = f.store.store.checks(f.store.user, &CheckFilter::default(), None, 100).await.unwrap();
+    let check = checks.iter().find(|check| check.answer == CheckAnswer::Yes).unwrap();
+    f.store.store.mark_check(f.store.user, check.id, Some(CheckAnswer::No)).await.unwrap();
+    assert_eq!(reminders(&f).await, ["you in \"b\": The reminder is set."]);
+}
+
+#[tokio::test]
+async fn a_result_takes_a_tenth_of_the_context_at_most() {
+    // A tenth are 1000 tokens, which are 3000 bytes. With the smaller one it is less than what is always given.
+    for (context, most, passages, memories) in [(10_000, 3000, 3, 2), (4000, 2000, 2, 1)] {
+        let f = engine_with(|s| {
+            s.memory.shown = 0;
+            (s.backends[0].context_size, s.backends[0].max_tokens) = (context, 1000);
+        })
+        .await;
+        let other = other_thread(&f, f.store.user, "b").await;
+        for number in 0..4 {
+            let long = format!("Tulips {number}. {}", "Nothing here. ".repeat(60));
+            talk(&f, other, f.first(&long), "Yes.").await;
+        }
+        for number in 0..3 {
+            let long = format!(
+                "The user has {number} tulips{}.",
+                " and another one".repeat(if number == 1 { 110 } else { 30 })
+            );
+            put(&f, &long, false).await;
+        }
+        index(&f).await;
+        let run = f.send("go").await;
+
+        let told = recall(&f, &run, "tulips").await;
+
+        assert!(told.chars().count() <= most && told.chars().count() + 800 > most, "{context}: {}", told.len());
+        // They take turns, and one that does not fit is passed over whole.
+        assert_eq!(told.matches("the user in \"b\"").count(), passages, "{told}");
+        assert_eq!(told.matches("- The user has").count(), memories, "{told}");
+        assert!(!told.contains("The user has 1 tulips"), "{told}");
+        assert!(told.contains(" left out, because there is no room for "), "{told}");
+    }
+}
+
+#[tokio::test]
+async fn the_room_is_that_of_the_backend_of_the_thread() {
+    let f = engine_with(|s| {
+        s.memory.shown = 0;
+        let small = kuang::config::BackendConfig {
+            name: "small".into(),
+            context_size: 5000,
+            max_tokens: 1000,
+            ..s.backends[0].clone()
+        };
+        s.backends.push(small);
+    })
+    .await;
+    put(&f, &format!("The user has tulips{}.", " and another one".repeat(120)), false).await;
+    put(&f, &format!("The user has old tulips{}.", " and another one".repeat(120)), false).await;
+    let run = f.send("go").await;
+    assert_eq!(found(&recall(&f, &run, "tulips").await).len(), 2);
+    sqlx::query("INSERT INTO thread_settings (thread_id, backend) VALUES (?, 'small')")
+        .bind(f.thread)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    let told = recall(&f, &run, "tulips have").await;
+    assert_eq!(found(&told).len(), 0, "{told}");
+    assert_eq!(told, "What was found is too long to be given here. Tell the user to look at the page Memories.");
 }
 
 #[tokio::test]

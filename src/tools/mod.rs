@@ -76,6 +76,8 @@ pub struct Caller<'a> {
     pub message: i64,
     /// The id of the call as it is saved.
     pub call: &'a str,
+    /// That of the model which is asked first in the run.
+    pub context_size: u32,
 }
 
 impl Toolbox {

@@ -197,10 +197,11 @@ fn a_saved_memory_is_no_claim_that_a_file_was_changed() {
 }
 
 #[test]
-fn looking_back_is_a_look_up() {
+fn looking_back_is_no_look_up() {
     let open =
         |status| Question::open(&facts(&["recall"], vec![call("recall", json!({}), status, "x")], "You said so."));
-    assert_eq!(open(StepStatus::Done), []);
+    // It finds what was said about a file or a page, and not what is in there now.
+    assert_eq!(open(StepStatus::Done), [ClaimedLookup]);
     assert_eq!(open(StepStatus::Failed), [ClaimedLookup]);
 }
 

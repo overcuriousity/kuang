@@ -61,9 +61,16 @@ impl Search {
         self.both(Indexed::Skill, text, most, MessageFilter::default()).await
     }
 
-    /// Messages in the owner's conversations, by words alone, the best first.
+    /// Messages in the owner's conversations, by words alone, the best first. Without answers that a correction has
+    /// taken the place of, because they would come back as something that was said and is right.
+    /// [`Store::doubted`] says of the others whether a check has found something wrong with them.
     pub async fn messages(&self, text: &str, most: usize, filter: MessageFilter) -> Result<Vec<Found>, Error> {
-        self.both(Indexed::Message, text, most, filter).await
+        let mut found = self.both(Indexed::Message, text, LIST as usize, filter).await?;
+        let items: Vec<i64> = found.iter().map(|found| found.item).collect();
+        let corrected = self.store.taken_back(&items).await?;
+        found.retain(|found| !corrected.contains(&found.item));
+        found.truncate(most);
+        Ok(found)
     }
 
     /// How many messages [`Search::messages`] would look through, but cannot find yet.

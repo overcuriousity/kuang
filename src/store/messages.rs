@@ -294,6 +294,17 @@ pub(crate) fn answer(messages: Vec<Message>) -> Option<Answer> {
     answer
 }
 
+/// The messages that the answer is made of whose last one this is.
+pub(super) fn parts(of_run: &[Message], last: i64) -> Vec<i64> {
+    let before = of_run.iter().rev().skip_while(|message| message.id != last);
+    let of_answer = before.take_while(|message| match message.role {
+        Role::Assistant => message.tool_calls.is_empty(),
+        Role::User => message.hidden && asks_to_go_on(&message.content),
+        Role::Tool => false,
+    });
+    of_answer.filter(|message| message.role == Role::Assistant).map(|message| message.id).collect()
+}
+
 /// Of a run that has ended. If a correction has led to no whole answer, the one before it stands, unless
 /// `first_stands` says that it does not; see [`first_answer_stands`].
 pub(crate) fn final_answer(messages: Vec<Message>, first_stands: bool) -> Option<Answer> {

@@ -48,7 +48,8 @@ pub struct MessageFilter {
     /// Only those that are older than this one.
     pub before: Option<i64>,
     pub since: Option<OffsetDateTime>,
-    /// Of this thread only those that are archived. Its runs have the others in view.
+    /// Of this thread only those that are archived. Its runs have the others in view. When the context is full, `fit`
+    /// shortens some of these, and then what it has cut out of them is neither in view nor found.
     pub not_in_view_of: Option<i64>,
 }
 

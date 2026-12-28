@@ -354,7 +354,8 @@ impl ToolPath {
         // Read now, because an earlier call of the same answer may have brought outside content in.
         let caller = {
             let outside = self.store.run(run.id).await?.outside;
-            Caller { scope, outside, said_at, run: run.id, message, call: &id }
+            let context_size = self.settings.context_size(scope.backend.as_deref());
+            Caller { scope, outside, said_at, run: run.id, message, call: &id, context_size }
         };
         let began = Instant::now();
         let output = self.tools.run(&def.name, &args, caller, cancel).await;

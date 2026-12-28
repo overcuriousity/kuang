@@ -3,7 +3,7 @@ mod answer;
 mod check;
 mod compact;
 pub mod context;
-mod known;
+pub(crate) mod known;
 pub mod prompt;
 mod recover;
 mod runner;

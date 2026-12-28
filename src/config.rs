@@ -474,6 +474,13 @@ impl Settings {
         self.profiles.get(name)
     }
 
+    /// That of the model asked first in a thread, which may have a backend of its own.
+    pub(crate) fn context_size(&self, own: Option<&str>) -> u32 {
+        let named = |name: &str| self.backends.iter().find(|backend| backend.name == name);
+        let first = own.and_then(named).or_else(|| self.roles.base.first().and_then(|name| named(name)));
+        first.map_or(0, |backend| backend.context_size)
+    }
+
     pub fn profile_names(&self) -> Vec<&str> {
         self.profiles.keys().map(String::as_str).collect()
     }

@@ -1,6 +1,7 @@
 //! What judges have said of answers, what the owner says of that, and from which probability on a decision model counts.
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::str::FromStr;
 
@@ -570,6 +571,56 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// Those of these messages that a correction followed in their run, without the ones of an answer that stands all the
+    /// same.
+    pub(crate) async fn taken_back(&self, messages: &[i64]) -> Result<Vec<i64>, Error> {
+        let of = Json(messages);
+        let corrected = sqlx::query!(
+            r#"SELECT m.id AS "id!", m.run_id, (SELECT MAX(c.id) FROM messages c INDEXED BY messages_run
+                                                WHERE c.run_id = m.run_id AND c.id > m.id AND c.correction)
+                 AS "correction: i64"
+               FROM messages m WHERE m.id IN (SELECT value FROM json_each(?)) AND m.role = 'assistant'"#,
+            of
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut taken_back = Vec::new();
+        let mut standing: HashMap<i64, Vec<i64>> = HashMap::new();
+        for row in corrected.iter().filter(|row| row.correction.is_some()) {
+            if let Entry::Vacant(entry) = standing.entry(row.run_id) {
+                let of_run = self.run_messages(&self.run(row.run_id).await?).await?;
+                let answer = messages::final_answer(of_run.clone(), self.first_answer_stands(row.run_id).await?);
+                entry.insert(answer.map(|answer| messages::parts(&of_run, answer.message)).unwrap_or_default());
+            }
+            if !standing[&row.run_id].contains(&row.id) {
+                taken_back.push(row.id);
+            }
+        }
+        Ok(taken_back)
+    }
+
+    /// Those of these messages that belong to an answer which [`Store::flagged`] gives.
+    pub(crate) async fn doubted(&self, messages: &[i64]) -> Result<Vec<i64>, Error> {
+        let of = Json(messages);
+        let runs = sqlx::query_scalar!(
+            r#"SELECT DISTINCT run_id AS "run_id!" FROM messages
+               WHERE id IN (SELECT value FROM json_each(?)) AND role = 'assistant'"#,
+            of
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut doubted = Vec::new();
+        for flag in self.flagged(&runs).await? {
+            let run = sqlx::query_scalar!("SELECT run_id FROM messages WHERE id = ?", flag.message)
+                .fetch_one(&self.pool)
+                .await?;
+            // A check is saved with the last part of an answer that was continued.
+            doubted.extend(messages::parts(&self.run_messages(&self.run(run).await?).await?, flag.message));
+        }
+        doubted.retain(|message| messages.contains(message));
+        Ok(doubted)
     }
 
     /// The probability from which on an answer of this decision model counts, if one was measured for this wording.
