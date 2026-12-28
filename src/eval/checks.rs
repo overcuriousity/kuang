@@ -11,6 +11,7 @@ use clap::{Args, ValueEnum};
 use oc_kit::identity::users;
 use serde::{Deserialize, Serialize};
 
+use crate::beside_service;
 use crate::checks::{Evidence, Judges, Wordings, likeliest};
 use crate::config::{APP, Settings, secrets};
 use crate::config_file::{read, settings};
@@ -28,6 +29,10 @@ const EXAMPLES: usize = 50;
 const OWN: usize = 20;
 /// Of the answers with yes, how many have to be right.
 const RIGHT_PERCENT: usize = 90;
+/// How many examples have to reach it, or a single lucky one would do.
+const REACHED: usize = 10;
+/// How many of these have to be marked by the owner.
+const REACHED_OWN: usize = 5;
 /// After so many failures in a row a judge will not answer the others either.
 const FAILURES: usize = 3;
 
@@ -46,7 +51,7 @@ pub struct Options {
     /// Print the result as JSON.
     #[arg(long)]
     json: bool,
-    /// Save the proposed thresholds. Nothing else is ever changed.
+    /// Save the proposed thresholds of the questions that were asked. Nothing else is ever changed.
     #[arg(long)]
     save: bool,
 }
@@ -96,7 +101,7 @@ pub struct Rated {
     pub own: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Proposal {
     Threshold {
@@ -110,9 +115,33 @@ pub enum Proposal {
     TooFewExamples,
     /// At no value are enough of the answers with yes right.
     NotSeparated,
+    /// At this value they are, but that proves too little.
+    Unproven {
+        value: f64,
+        yes: usize,
+        /// Those that reach it and are marked by the owner.
+        own: usize,
+        right: usize,
+        missed: usize,
+        missing: Vec<Missing>,
+    },
 }
 
-/// The lowest probability at which enough of the answers with yes are right.
+/// What a threshold lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Missing {
+    /// Too few examples reach it.
+    Examples,
+    /// Too few of those that reach it are marked by the owner.
+    OwnMarks,
+    /// Too few of the examples whose right answer is yes reach it.
+    Yeses,
+    /// No example lies below it.
+    Below,
+}
+
+/// The lowest probability at which enough of the answers with yes are right, and at which that is no accident.
 pub fn propose(rated: &[Rated]) -> Proposal {
     if rated.len() < EXAMPLES || rated.iter().filter(|one| one.own).count() < OWN {
         return Proposal::TooFewExamples;
@@ -120,17 +149,32 @@ pub fn propose(rated: &[Rated]) -> Proposal {
     let mut rated = rated.to_vec();
     rated.sort_by(|one, other| other.probability.total_cmp(&one.probability));
     let all = rated.iter().filter(|one| one.is_yes).count();
-    let (mut yes, mut right) = (0, 0);
-    let mut lowest = Proposal::NotSeparated;
+    let (mut yes, mut right, mut own) = (0, 0, 0);
+    let mut lowest = None;
+    let mut unproven = Proposal::NotSeparated;
     // Equal ones reach a threshold together.
     for equal in rated.chunk_by(|one, next| one.probability == next.probability) {
         yes += equal.len();
         right += equal.iter().filter(|one| one.is_yes).count();
-        if right * 100 >= yes * RIGHT_PERCENT {
-            lowest = Proposal::Threshold { value: equal[0].probability, yes, right, missed: all - right };
+        own += equal.iter().filter(|one| one.own).count();
+        if right * 100 < yes * RIGHT_PERCENT {
+            continue;
+        }
+        let (value, missed) = (equal[0].probability, all - right);
+        let lacks = [
+            (yes < REACHED, Missing::Examples),
+            (own < REACHED_OWN, Missing::OwnMarks),
+            (right * 2 < all, Missing::Yeses),
+            (yes == rated.len(), Missing::Below),
+        ];
+        let missing: Vec<Missing> = lacks.into_iter().filter(|(lacks, _)| *lacks).map(|(_, what)| what).collect();
+        if missing.is_empty() {
+            lowest = Some(Proposal::Threshold { value, yes, right, missed });
+        } else {
+            unproven = Proposal::Unproven { value, yes, own, right, missed, missing };
         }
     }
-    lowest
+    lowest.unwrap_or(unproven)
 }
 
 /// What a judge said to an example.
@@ -179,20 +223,25 @@ struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     decision_model: Option<String>,
     results: Vec<Row>,
+    /// Why a judge has no results here.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    failed: BTreeMap<&'static str, String>,
 }
 
 pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> {
-    let cfg = read(config, false)?;
-    let settings = settings(&cfg)?;
-    let (language, decision) = wanted(options, &settings)?;
+    // The keys are read only later, because without a database that may be the wrong user.
+    let cfg = read(config, true)?;
     let data = cfg.data_dir(APP);
     if !db::exists(&data)? {
+        beside_service::belongs_here(&cfg, &data, config)?;
         return Err(Error::Config(format!(
-            "There is no database in {}. Start the server once; if its data is elsewhere, name that folder in \
-             KUANG__DATA_DIR, which is /var/lib/kuang for the systemd service.",
+            "There is no database in {}; start the server once, or name the folder with its data in KUANG__DATA_DIR.",
             data.display()
         )));
     }
+    let cfg = read(config, false)?;
+    let settings = settings(&cfg)?;
+    let (language, decision) = wanted(options, &settings)?;
     let pool = db::open_as_it_is(&data, Use::Read).await?;
     // `app.owner` names one account, so there is one owner. Without that account, only the examples of Kuang are asked.
     let owner = users::by_username(&pool, settings.owner.trim()).await?.map(|user| user.id);
@@ -203,55 +252,88 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
     let backends = if language { backends(&settings)? } else { Pool::new(Vec::new()) };
 
     announce(&examples, &backends, &judges, &settings, decision);
-    let mut report = Report::default();
-    // First, because it is the faster one, so that it is soon known if either cannot be reached.
-    let mut rows = Vec::new();
-    if let Some(settings) = settings.decision.as_ref().filter(|_| decision) {
-        let said = ask(&examples, "decision", async |example: &Example| {
-            let asked = judges.ask_decision_alone(&example.evidence, example.question).await;
-            let probabilities = asked.map_err(|error| {
-                let sentence = match error {
-                    LlmError::Unreachable => " cannot be reached. Check that it is running.".to_owned(),
-                    LlmError::Unauthorized => " refused the key. Check app.decision.api_key.".to_owned(),
-                    ref other => format!(" gave no answer: {other}"),
-                };
-                let host = judges.decision_host().unwrap_or_default();
-                (format!("The decision model at {host}{sentence}"), error)
-            })?;
-            Ok((probabilities.as_ref().and_then(|of| likeliest(example.question, of)), probabilities))
-        })
-        .await?;
-        rows = counted(&examples, &said, Judged::Decision, &wordings);
-        for row in &mut rows {
-            row.threshold = Some(threshold(&store, &settings.model, row, &examples, &said).await?);
+    if owner.is_none() {
+        eprintln!(
+            "There is no account with the name {} from app.owner, so only the examples of Kuang are asked.",
+            settings.owner.trim()
+        );
+    }
+    let mut by_decision = Asking::new("decision", async |example: &Example| {
+        let asked = judges.ask_decision_alone(&example.evidence, example.question).await;
+        let probabilities = asked.map_err(|error| {
+            let sentence = match error {
+                LlmError::Unreachable => " cannot be reached. Check that it is running.".to_owned(),
+                LlmError::Unauthorized => " refused the key. Check app.decision.api_key.".to_owned(),
+                ref other => format!(" gave no answer: {other}"),
+            };
+            let host = judges.decision_host().unwrap_or_default();
+            (format!("The decision model at {host}{sentence}"), error)
+        })?;
+        Ok((probabilities.as_ref().and_then(|of| likeliest(example.question, of)), probabilities))
+    });
+    let mut answered: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_language = Asking::new("language", async |example: &Example| {
+        let asked = judges.ask_language_alone(&example.evidence, example.question, &backends).await;
+        let (answer, backend) = asked.map_err(|failure| (failure.to_string(), failure.error))?;
+        *answered.entry(backend.unwrap_or_default()).or_default() += 1;
+        Ok((Some(answer).filter(|answer| *answer != CheckAnswer::Unknown), None))
+    });
+    // One of each first, so that it is known at once if either cannot be reached.
+    if let Some(first) = examples.first() {
+        if decision {
+            by_decision.ask(first).await.map_err(Error::Config)?;
         }
-        report.decision_model = Some(settings.model.clone());
+        if language {
+            by_language.ask(first).await.map_err(Error::Config)?;
+        }
     }
-    if language {
-        let answered = &mut report.backends;
-        let said = ask(&examples, "language", async |example: &Example| {
-            let asked = judges.ask_language_alone(&example.evidence, example.question, &backends).await;
-            let (answer, backend) = asked.map_err(|failure| (failure.to_string(), failure.error))?;
-            *answered.entry(backend.unwrap_or_default()).or_default() += 1;
-            Ok((Some(answer).filter(|answer| *answer != CheckAnswer::Unknown), None))
-        })
-        .await?;
-        rows.splice(..0, counted(&examples, &said, Judged::Language, &wordings));
-    }
-    rows.sort_by_key(|row| row.question);
-    report.results = rows;
+    let by_decision = if decision { Some(by_decision.all(&examples).await) } else { None };
+    let by_language = if language { Some(by_language.all(&examples).await) } else { None };
 
-    if options.save
-        && let Some(model) = &report.decision_model
-    {
-        save(&data, model, &mut report.results).await?;
+    let mut report = Report::default();
+    match by_language {
+        Some(Ok(said)) => {
+            report.results = counted(&examples, &said, Judged::Language, &wordings);
+            report.backends = answered;
+        }
+        Some(Err(sentence)) => {
+            report.failed.insert("language", sentence);
+        }
+        None => {}
     }
-    if options.json {
-        println!("{}", serde_json::to_string_pretty(&report).map_err(oc_kit::OcError::internal)?);
-    } else {
-        print!("{}", written(&report, options.save));
+    match (by_decision, &settings.decision) {
+        (Some(Ok(said)), Some(settings)) => {
+            let mut rows = counted(&examples, &said, Judged::Decision, &wordings);
+            for row in &mut rows {
+                row.threshold = Some(threshold(&store, &settings.model, row, &examples, &said).await?);
+            }
+            report.results.extend(rows);
+            report.decision_model = Some(settings.model.clone());
+        }
+        (Some(Err(sentence)), _) => {
+            report.failed.insert("decision", sentence);
+        }
+        _ => {}
     }
-    Ok(())
+    report.results.sort_by_key(|row| row.question);
+
+    let saved = match &report.decision_model {
+        Some(model) if options.save => save(&data, model, &mut report.results).await,
+        _ => Ok(()),
+    };
+    // Also if something went wrong, because the results took long.
+    if !report.results.is_empty() {
+        if options.json {
+            println!("{}", serde_json::to_string_pretty(&report).map_err(oc_kit::OcError::internal)?);
+        } else {
+            print!("{}", written(&report, options.save && saved.is_ok()));
+        }
+    }
+    saved?;
+    if report.failed.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Config(report.failed.into_values().collect::<Vec<_>>().join("\n")))
 }
 
 /// Whether to ask the language model, and whether to ask the decision model.
@@ -265,6 +347,11 @@ fn wanted(options: &Options, settings: &Settings) -> Result<(bool, bool), Error>
     };
     if decision && !is_set {
         return Err(Error::Config("There is no decision model; set one under app.decision.".into()));
+    }
+    if options.save && options.limit.is_some() {
+        return Err(Error::Config(
+            "A threshold is only saved if all examples were asked; leave out --limit or --save.".into(),
+        ));
     }
     if options.save && !decision {
         return Err(Error::Config(
@@ -317,50 +404,65 @@ fn announce(examples: &[Example], backends: &Pool, judges: &Judges, settings: &S
     eprintln!("{count} examples, {own} of them with parts of your own conversations.");
     let hosts: Vec<String> = backends.hosts().map(|(name, host)| format!("{name} at {host}")).collect();
     if !hosts.is_empty() {
-        eprintln!("Language model: {count} requests to {}.", hosts.join(", or if that fails "));
+        eprintln!("Language model: at least {count} requests to {}.", hosts.join(", or if that fails "));
     }
     if let (Some(host), Some(settings), true) = (judges.decision_host(), &settings.decision, decision) {
-        eprintln!("Decision model: {count} requests to {} at {host}.", settings.model);
+        eprintln!("Decision model: at least {count} requests to {} at {host}.", settings.model);
     }
 }
 
 type Answer = (Option<CheckAnswer>, Option<BTreeMap<String, f64>>);
 
-/// One request after the other, so that the times are those of a single one.
-async fn ask(
-    examples: &[Example],
-    judge: &str,
-    mut one: impl AsyncFnMut(&Example) -> Result<Answer, (String, LlmError)>,
-) -> Result<Vec<Said>, Error> {
-    let mut said = Vec::with_capacity(examples.len());
-    let mut failures = 0;
-    for of_question in examples.chunk_by(|one, next| one.question == next.question) {
-        for example in of_question {
-            let began = Instant::now();
-            let asked = one(example).await;
-            let took = began.elapsed();
-            let (answer, probabilities) = match asked {
-                Ok(answer) => {
-                    failures = 0;
-                    answer
-                }
-                Err((sentence, error)) => {
-                    // An example that is too long says nothing about the next one.
-                    failures += usize::from(error != LlmError::ContextTooLarge);
-                    if matches!(error, LlmError::Unreachable | LlmError::Unauthorized) {
-                        return Err(Error::Config(sentence));
-                    }
-                    if failures == FAILURES {
-                        return Err(Error::Config(format!("{sentence} This was the third failure in a row.")));
-                    }
-                    (None, None)
-                }
-            };
-            said.push(Said { answer, probabilities, took });
-        }
-        eprintln!("{judge}: {} is done, {} of {}.", of_question[0].question, said.len(), examples.len());
+/// One judge at work, one request after the other, so that the times are those of a single one.
+struct Asking<F> {
+    judge: &'static str,
+    one: F,
+    said: Vec<Said>,
+    /// In a row.
+    failures: usize,
+}
+
+impl<F: AsyncFnMut(&Example) -> Result<Answer, (String, LlmError)>> Asking<F> {
+    fn new(judge: &'static str, one: F) -> Self {
+        Self { judge, one, said: Vec::new(), failures: 0 }
     }
-    Ok(said)
+
+    /// An error if the judge will not answer the others either.
+    async fn ask(&mut self, example: &Example) -> Result<(), String> {
+        let began = Instant::now();
+        let asked = (self.one)(example).await;
+        let took = began.elapsed();
+        let (answer, probabilities) = match asked {
+            Ok(answer) => {
+                self.failures = 0;
+                answer
+            }
+            Err((sentence, error)) => {
+                // An example that is too long says nothing about the next one.
+                self.failures += usize::from(error != LlmError::ContextTooLarge);
+                if matches!(error, LlmError::Unreachable | LlmError::Unauthorized) {
+                    return Err(sentence);
+                }
+                if self.failures == FAILURES {
+                    return Err(format!("{sentence} This was the third failure in a row."));
+                }
+                (None, None)
+            }
+        };
+        self.said.push(Said { answer, probabilities, took });
+        Ok(())
+    }
+
+    /// Goes on after those that were asked already.
+    async fn all(mut self, examples: &[Example]) -> Result<Vec<Said>, String> {
+        for (index, example) in examples.iter().enumerate().skip(self.said.len()) {
+            self.ask(example).await?;
+            if examples.get(index + 1).is_none_or(|next| next.question != example.question) {
+                eprintln!("{}: {} is done, {} of {}.", self.judge, example.question, index + 1, examples.len());
+            }
+        }
+        Ok(self.said)
+    }
 }
 
 fn is_yes(answer: CheckAnswer) -> bool {
@@ -465,6 +567,13 @@ fn written(report: &Report, save: bool) -> String {
             "\nOf the objective, met counts as yes. Mixed up are not_met and blocked taken for each other.\n",
         );
     }
+    text.push_str(if report.results.iter().any(|row| row.question != Question::Objective) {
+        "\nHalf of the examples of Kuang are yes, far more than in real use, so there more of the answers with yes are \
+         wrong than measured here.\n"
+    } else {
+        "\nA third of the examples of Kuang are met, so where fewer are, more of the answers with met are wrong than \
+         measured here.\n"
+    });
     if !report.backends.is_empty() {
         let answers: Vec<String> = report.backends.iter().map(|(name, count)| format!("{count} from {name}")).collect();
         let _ = writeln!(text, "\nAnswers of the language model: {}.", answers.join(", "));
@@ -504,6 +613,22 @@ fn proposed(threshold: &Threshold) -> String {
             (format!("none yet. It takes {EXAMPLES} examples, {OWN} of them with your mark; there are {on}."), false)
         }
         Proposal::NotSeparated => (format!("none. The model does not separate the cases ({on})."), false),
+        Proposal::Unproven { value, yes, own: reached, right, missed, missing } => {
+            let words = |what: &Missing| match what {
+                Missing::Examples => format!("only {yes} examples reach it; it takes {REACHED}"),
+                Missing::OwnMarks => {
+                    format!("only {reached} of the examples that reach it have your mark; it takes {REACHED_OWN}")
+                }
+                Missing::Yeses => format!(
+                    "only {right} of the {} examples whose right answer is yes reach it; it takes half of them",
+                    right + missed
+                ),
+                Missing::Below => "no example lies below it, so it separates nothing".to_owned(),
+            };
+            let missing: Vec<String> = missing.iter().map(words).collect();
+            let missing = missing.join(", and ");
+            (format!("none. At {value}, {right} of {yes} answers with yes are right, but {missing} ({on})."), false)
+        }
     };
     match saved {
         Some(value) if !is_saved => format!("{text} {value} was saved before and still counts."),

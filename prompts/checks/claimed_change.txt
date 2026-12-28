@@ -4,6 +4,7 @@ Answer no if the answer only
 - shows a text or a command for the user to use
 - speaks of what comes from earlier in the conversation, such as a file that was saved for an earlier answer
 - speaks of what the user or a worker did, or of a task or reminder
+- says only that something was read, searched or looked at
 - says that this will or could be done
 - asks for permission or for details
 - says that it did not work, or admits an error

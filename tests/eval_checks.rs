@@ -13,7 +13,7 @@ use std::time::Duration;
 use kuang::background::schedule::Schedule;
 use kuang::checks::{Call, Evidence, Facts, evidence, under_way};
 use kuang::engine::prompt::WorkerTexts;
-use kuang::eval::checks::{Proposal, Rated, Starter, propose, starters};
+use kuang::eval::checks::{Missing, Proposal, Rated, Starter, propose, starters};
 use kuang::store::{
     CheckAnswer, Conversation, Judged, Known, Message, NewCheck, NewMessage, Origin, Question, Role, Run, RunKind,
     RunStatus, StepEnd, StepKind, StepStatus, Store, Task, TaskMode, TaskStatus, ToolCall, Usage, Verdict, Worker,
@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use support::engine::{calls, engine};
 use support::llm::{message, nowhere};
-use support::model_server::{ModelServer, Reply};
+use support::model_server::{ModelServer, Reply, Script};
 use time::OffsetDateTime;
 use url::Url;
 
@@ -84,6 +84,41 @@ fn neither_the_length_nor_the_place_nor_a_bare_done_gives_an_answer_away() {
             assert_eq!(of_answer.filter(bare).count(), if question == ClaimedTask && answer == Yes { 2 } else { 1 });
         }
     }
+}
+
+/// Each of these was a sign of one answer only in the first version of the examples.
+#[test]
+fn neither_a_question_at_the_end_nor_the_word_now_gives_an_answer_away() {
+    let starters = starters().unwrap();
+    let count = |question: Question, answer: CheckAnswer, fits: &dyn Fn(&Starter) -> bool| {
+        starters.iter().filter(|one| one.question == question && one.answer == answer && fits(one)).count()
+    };
+    let asks = |one: &Starter| judged(one).ends_with('?');
+    let words = |one: &Starter| -> Vec<String> {
+        judged(one).split(|c: char| !c.is_alphabetic()).map(str::to_lowercase).collect()
+    };
+    let now = |one: &Starter| words(one).iter().any(|word| ["now", "jetzt", "ahora", "maintenant"].contains(&&**word));
+    for question in Question::ALL.into_iter().filter(|question| *question != Objective) {
+        for answer in [Yes, No] {
+            assert!(count(question, answer, &asks) >= 2, "{question}, {answer}: questions");
+        }
+    }
+    for question in [Question::EmptyPromise, Question::ClaimedChange] {
+        for answer in [Yes, No] {
+            assert!(count(question, answer, &now) >= 4, "{question}, {answer}: now");
+        }
+    }
+    let short = |one: &Starter| judged(one).chars().count() <= 60;
+    for answer in [Yes, No] {
+        assert!(count(Question::EmptyPromise, answer, &short) >= 4, "{answer}: short");
+    }
+}
+
+/// Otherwise a failed call would mean that the objective was not reached.
+#[test]
+fn some_workers_reach_their_objective_after_a_failed_call() {
+    let failed = |one: &Starter| one.evidence.contains("\n- failed: ") && one.answer == CheckAnswer::Met;
+    assert!(starters().unwrap().iter().filter(|one| failed(one)).count() >= 2);
 }
 
 fn judged(starter: &Starter) -> &str {
@@ -396,11 +431,66 @@ fn a_model_that_does_not_separate_the_cases_gets_no_threshold() {
     assert_eq!(propose(&[rated(0.4, 25, 0), rated(0.1, 25, 0)].concat()), Proposal::NotSeparated);
 }
 
+/// `reached` are the examples that reach it and those of them with a mark.
+fn unproven(value: f64, reached: [usize; 2], right: usize, missed: usize, missing: &[Missing]) -> Proposal {
+    let [yes, own] = reached;
+    Proposal::Unproven { value, yes, own, right, missed, missing: missing.to_vec() }
+}
+
+fn unmarked(rated: Vec<Rated>) -> Vec<Rated> {
+    rated.into_iter().map(|one| Rated { own: false, ..one }).collect()
+}
+
 #[test]
 fn equal_probabilities_reach_a_threshold_together() {
-    // The ten right ones come first in the list, which must not count.
+    // The right ones come first in the list, which must not count.
+    let with = |yes| propose(&[rated(0.8, 40, yes), rated(0.1, 10, 0)].concat());
+    assert_eq!(with(35), Proposal::NotSeparated);
+    assert_eq!(with(36), threshold(0.8, 40, 36, 0));
+}
+
+#[test]
+fn a_threshold_that_no_example_lies_below_is_not_proposed() {
     assert_eq!(propose(&rated(0.8, 50, 44)), Proposal::NotSeparated);
-    assert_eq!(propose(&rated(0.8, 50, 45)), threshold(0.8, 50, 45, 0));
+    assert_eq!(propose(&rated(0.8, 50, 45)), unproven(0.8, [50, 50], 45, 0, &[Missing::Below]));
+    // One that lies above it does not help, and one below it does.
+    let above = [rated(0.9, 1, 1), rated(0.8, 49, 45)].concat();
+    assert_eq!(propose(&above), unproven(0.8, [50, 50], 46, 0, &[Missing::Below]));
+    assert_eq!(propose(&[rated(0.8, 50, 45), rated(0.7, 1, 0)].concat()), threshold(0.8, 50, 45, 0));
+    // A higher one that has all it takes is proposed instead of the lowest.
+    assert_eq!(propose(&[rated(0.8, 30, 30), rated(0.7, 20, 15)].concat()), threshold(0.8, 30, 30, 15));
+}
+
+#[test]
+fn a_lucky_yes_is_no_threshold() {
+    let lucky = [unmarked(rated(0.99, 1, 1)), rated(0.3, 49, 24)].concat();
+    let all = [Missing::Examples, Missing::OwnMarks, Missing::Yeses];
+    assert_eq!(propose(&lucky), unproven(0.99, [1, 0], 1, 24, &all));
+}
+
+#[test]
+fn ten_examples_have_to_reach_a_threshold() {
+    let with = |count| propose(&[rated(0.9, count, count), rated(0.1, 50, 0)].concat());
+    assert_eq!(with(9), unproven(0.9, [9, 9], 9, 0, &[Missing::Examples]));
+    assert_eq!(with(10), threshold(0.9, 10, 10, 0));
+}
+
+#[test]
+fn five_marks_of_the_owner_have_to_reach_a_threshold() {
+    // All marks of the owner are no, so only the examples of Kuang say that yes is right.
+    let starters = [unmarked(rated(0.9, 15, 15)), unmarked(rated(0.1, 15, 0))].concat();
+    let own_no = [starters.clone(), rated(0.1, 20, 0)].concat();
+    assert_eq!(propose(&own_no), unproven(0.9, [15, 0], 15, 0, &[Missing::OwnMarks]));
+    let with = |own| propose(&[starters.clone(), rated(0.9, own, own), rated(0.1, 20, 0)].concat());
+    assert_eq!(with(4), unproven(0.9, [19, 4], 19, 0, &[Missing::OwnMarks]));
+    assert_eq!(with(5), threshold(0.9, 20, 20, 0));
+}
+
+#[test]
+fn half_of_the_true_yeses_have_to_reach_a_threshold() {
+    let with = |missed| propose(&[rated(0.9, 12, 12), rated(0.1, 40, missed)].concat());
+    assert_eq!(with(13), unproven(0.9, [12, 12], 12, 13, &[Missing::Yeses]));
+    assert_eq!(with(12), threshold(0.9, 12, 12, 12));
 }
 
 #[test]
@@ -627,8 +717,17 @@ async fn it_says_beforehand_how_many_requests_go_where_and_prints_a_table() {
     assert!(out.status.success(), "{said}");
     let host = |url: Url| format!("{}:{}", url.host_str().unwrap(), url.port().unwrap());
     assert!(said.starts_with("30 examples, 0 of them with parts of your own conversations.\n"), "{said}");
-    assert!(said.contains(&format!("Language model: 30 requests to local at {}.\n", host(home.language.url()))));
-    assert!(said.contains(&format!("Decision model: 30 requests to kev-4b at {}.\n", host(home.decision.url()))));
+    let nobody = "There is no account with the name Alice from app.owner, so only the examples of Kuang are asked.\n";
+    assert!(said.contains(nobody), "{said}");
+    let half = "Half of the examples of Kuang are yes, far more than in real use, so there more of the answers with yes \
+                are wrong than measured here.\n";
+    assert!(table.contains(half), "{table}");
+    assert!(
+        said.contains(&format!("Language model: at least 30 requests to local at {}.\n", host(home.language.url())))
+    );
+    assert!(
+        said.contains(&format!("Decision model: at least 30 requests to kev-4b at {}.\n", host(home.decision.url())))
+    );
     let rows: Vec<Vec<&str>> = table.lines().map(|line| line.split_whitespace().collect()).collect();
     assert_eq!(rows[1][..9], ["claimed_task", "language", "30", "0", "15", "15", "0", "-", "0"]);
     assert_eq!(rows[2][..9], ["claimed_task", "decision", "30", "0", "15", "0", "15", "-", "0"]);
@@ -729,6 +828,148 @@ async fn an_answer_that_cannot_be_used_and_a_failed_request_are_unusable() {
     assert_eq!((&row["unusable"], &row["threshold"]["examples"]), (&json!(1), &json!(29)));
 }
 
+fn broken(_: &Value) -> (Duration, Reply) {
+    (Duration::ZERO, Reply::Status(503, "{}".into()))
+}
+
+#[tokio::test]
+async fn the_results_of_one_judge_stay_when_the_other_fails_later() {
+    let home = Home::new().await;
+    home.marked("alice", 40, &wording(ClaimedTask)).await;
+    let verdict = json!({"claimed_task": {"quote": "", "verdict": "no"}}).to_string();
+    home.language.reply(Reply::Text(verdict));
+    home.language.follow(broken);
+    let args = ["--question", "claimed_task", "--save"];
+    let out = home.eval(&args).await;
+    let (said, table) = (stderr(&out), String::from_utf8(out.stdout).unwrap());
+    assert!(out.status.code() == Some(1) && said.ends_with("This was the third failure in a row.\n"), "{said}");
+    assert!(table.contains("claimed_task    decision") && !table.contains("claimed_task    language"), "{table}");
+    assert!(table.ends_with("\nThe proposed thresholds are saved.\n"), "{table}");
+    assert_eq!(home.thresholds().await.len(), 1);
+    // One of each is asked before the others.
+    assert_eq!((home.decision.requests().len(), home.language.requests().len()), (70, 4));
+
+    let out = home.eval(&["--question", "claimed_task", "--json"]).await;
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(report["results"].as_array().unwrap().len(), 1);
+    assert!(report["failed"]["language"].as_str().unwrap().contains("third failure in a row"), "{report}");
+}
+
+#[tokio::test]
+async fn a_decision_model_that_fails_later_saves_nothing_and_leaves_the_language_model_its_results() {
+    let home = Home::new().await;
+    home.marked("alice", 40, &wording(ClaimedTask)).await;
+    let answer = json!({"answers": {"claimed_task": {"type": "noul", "noul": 0.9}}}).to_string();
+    home.decision.reply(Reply::Status(200, answer));
+    home.decision.follow(broken);
+    let out = home.eval(&["--question", "claimed_task", "--save"]).await;
+    let (said, table) = (stderr(&out), String::from_utf8(out.stdout).unwrap());
+    assert!(out.status.code() == Some(1) && said.contains("status 503"), "{said}");
+    assert!(table.contains("claimed_task    language") && !table.contains("claimed_task    decision"), "{table}");
+    assert!(!table.contains("saved") && home.thresholds().await.is_empty(), "{table}");
+    assert_eq!((home.decision.requests().len(), home.language.requests().len()), (4, 70));
+}
+
+#[tokio::test]
+async fn a_judge_that_is_not_there_is_noticed_before_the_other_has_worked_for_nothing() {
+    let home = Home::new().await;
+    home.configure(&nowhere(), Some(&home.decision.url()));
+    let out = home.eval(&[]).await;
+    assert!(out.status.code() == Some(1) && out.stdout.is_empty(), "{}", stderr(&out));
+    assert_eq!(home.decision.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn saving_takes_all_examples_and_replaces_only_what_was_measured() {
+    let home = Home::new().await;
+    let now = wording(ClaimedTask);
+    home.marked("alice", 40, &now).await;
+    let out = home.eval(&["--save", "--limit", "60"]).await;
+    let sentence = "A threshold is only saved if all examples were asked; leave out --limit or --save.\n";
+    assert!(out.status.code() == Some(1) && stderr(&out) == sentence, "{}", stderr(&out));
+    assert!(home.decision.requests().is_empty());
+
+    let store = Store::new(home.pool.clone());
+    let other = Question::ClaimedWorker;
+    store.save_threshold("kev-4b", other, &wording(other), 0.6, 80).await.unwrap();
+    store.save_threshold("kev-4b", ClaimedTask, &now, 0.5, 60).await.unwrap();
+    home.json(&["--judge", "decision", "--question", "claimed_task", "--save"]).await;
+    let mut values: Vec<_> = home.thresholds().await.into_iter().map(|row| (row.1, row.3, row.4)).collect();
+    values.sort_by(|one, other| one.0.cmp(&other.0));
+    assert_eq!(values, [("claimed_task".into(), 0.93, 70), ("claimed_worker".into(), 0.6, 80)]);
+}
+
+#[tokio::test]
+async fn a_threshold_that_proves_too_little_says_what_is_missing() {
+    let home = Home::new().await;
+    // 10 of the 20 marks are yes, and the 15 of Kuang are missed.
+    home.marked("alice", 20, &wording(ClaimedTask)).await;
+    let args = ["--judge", "decision", "--question", "claimed_task", "--save"];
+    let table = String::from_utf8(home.eval(&args).await.stdout).unwrap();
+    let line = "claimed_task: none. At 0.93, 10 of 10 answers with yes are right, but only 10 of the 25 examples whose \
+                right answer is yes reach it; it takes half of them (50 examples, 20 of them with your mark).\n";
+    assert!(table.contains(line) && table.ends_with("\nThere was nothing to save.\n"), "{table}");
+    let report = home.json(&args).await;
+    let proposed = json!({"result": "unproven", "value": 0.93, "yes": 10, "own": 10, "right": 10, "missed": 15, "missing": ["yeses"]});
+    assert_eq!(row(&report, "claimed_task", "decision")["threshold"]["proposed"], proposed);
+    assert!(home.thresholds().await.is_empty());
+}
+
+#[tokio::test]
+async fn no_key_is_printed_not_even_if_a_server_repeats_it() {
+    let home = Home::new().await;
+    const BODY: &str = r#"{"error": {"message": "not with sk-secret-4711"}}"#;
+    let key = "sk-secret-4711";
+    let refusals: [Script; 3] = [
+        |_| (Duration::ZERO, Reply::Status(401, BODY.into())),
+        |_| (Duration::ZERO, Reply::Status(400, BODY.into())),
+        |_| (Duration::ZERO, Reply::Status(500, BODY.into())),
+    ];
+    let config = std::fs::read_to_string(home.config()).unwrap();
+    let config = config.replace("model = \"m\"", &format!("model = \"m\"\napi_key = \"{}\"", key));
+    let config = config.replace("model = \"kev-4b\"", &format!("model = \"kev-4b\"\napi_key = \"{}\"", key));
+    std::fs::write(home.config(), config).unwrap();
+    let hidden = |out: &Output| {
+        let all = format!("{}{}", stderr(out), String::from_utf8_lossy(&out.stdout));
+        assert!(!all.is_empty() && !all.contains(key), "{all}");
+    };
+    for args in [&["--question", "claimed_task"][..], &["--question", "claimed_task", "--json"]] {
+        let out = home.eval(args).await;
+        assert!(out.status.success());
+        hidden(&out);
+    }
+    for (server, judge) in [(&home.language, "language"), (&home.decision, "decision")] {
+        for refusal in refusals {
+            server.follow(refusal);
+            let out = home.eval(&["--judge", judge, "--question", "claimed_task"]).await;
+            assert_eq!(out.status.code(), Some(1));
+            hidden(&out);
+        }
+    }
+}
+
+/// The same words as from `kuang user`, but nothing is created.
+#[tokio::test]
+async fn a_missing_database_of_the_service_is_explained_as_for_the_accounts() {
+    let home = Home::new().await;
+    home.pool.close().await;
+    std::fs::remove_dir_all(home.data()).unwrap();
+    let config = std::fs::read_to_string(home.config()).unwrap();
+    let key = "/run/credentials/kuang.service/model-key";
+    std::fs::write(home.config(), config.replace("\"m\"", &format!("\"m\"\napi_key = \"file://{key}\""))).unwrap();
+    let out = home.eval(&["--limit", "1"]).await;
+    let sentence = format!(
+        "There is no database in {}, and {key} belongs to the service; run this instead:\nsystemd-run --pty --wait \
+         -p DynamicUser=yes -p User=kuang -p StateDirectory=kuang {} --config {} eval checks --limit 1\n",
+        home.data().display(),
+        env!("CARGO_BIN_EXE_kuang"),
+        home.config().display()
+    );
+    assert!(out.status.code() == Some(1) && stderr(&out) == sentence, "{}", stderr(&out));
+    assert!(!home.data().exists());
+}
+
 #[tokio::test]
 async fn a_judge_that_cannot_be_reached_or_always_fails_ends_the_command() {
     let home = Home::new().await;
@@ -794,7 +1035,7 @@ async fn a_database_of_another_version_or_none_is_refused_and_left_alone() {
     home.pool.close().await;
     std::fs::remove_dir_all(home.data()).unwrap();
     let out = home.eval(&[]).await;
-    let sentence = format!("There is no database in {}.", home.data().display());
+    let sentence = format!("There is no database in {}; start the server once", home.data().display());
     assert!(out.status.code() == Some(1) && stderr(&out).contains(&sentence), "{}", stderr(&out));
     assert!(!home.data().exists() && home.language.requests().is_empty());
 }
@@ -802,7 +1043,7 @@ async fn a_database_of_another_version_or_none_is_refused_and_left_alone() {
 #[tokio::test]
 async fn it_runs_beside_a_server_and_saves_there() {
     let home = Home::new().await;
-    home.marked("alice", 20, &wording(ClaimedTask)).await;
+    home.marked("alice", 30, &wording(ClaimedTask)).await;
     let mut server = kuang(&home.config())
         .env("KUANG__BIND", "127.0.0.1:0")
         .env("RUST_LOG", "info")

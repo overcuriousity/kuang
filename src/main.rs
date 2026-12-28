@@ -11,7 +11,7 @@ use kuang::config::{APP, Settings};
 use kuang::config_file::{deployment, read, settings};
 use kuang::sandbox::{self, Sandbox, policy};
 use kuang::service::Service;
-use kuang::{Error, app, client, db, eval};
+use kuang::{Error, app, beside_service, client, db, eval};
 use oc_kit::OcError;
 use oc_kit::config::OcConfig;
 use oc_kit::identity::{password, users};
@@ -176,7 +176,7 @@ fn provisions(cfg: &OcConfig) -> bool {
 }
 
 fn add_owner(settings: &Settings) -> String {
-    format!("{APP} user add {} --admin", quoted(settings.owner.trim()))
+    format!("{APP} user add {} --admin", beside_service::quoted(settings.owner.trim()))
 }
 
 /// The owner is known by name only, so the name must be taken before strangers can get accounts.
@@ -198,76 +198,9 @@ async fn open(config: Option<&Path>) -> Result<(SqlitePool, PathBuf), Error> {
     settings(&cfg)?;
     let data = cfg.data_dir(APP);
     if !db::exists(&data)? {
-        let named = cfg.data_dir.is_some() || std::env::var_os("STATE_DIRECTORY").is_some();
-        let root = rustix::process::geteuid().is_root();
-        if let Some(reason) = not_of_this_user(config, root).filter(|_| !named) {
-            let (data, command) = (data.display(), in_the_unit(config));
-            return Err(Error::Config(format!(
-                "There is no database in {data}, and {reason}; run this instead:\n{command}"
-            )));
-        }
-        belongs_here(&data, config)?;
+        beside_service::belongs_here(&cfg, &data, config)?;
     }
     Ok((db::open(&data).await?, data))
-}
-
-/// An account in a database that the server does not use would look as if it had been created.
-fn belongs_here(data: &Path, config: Option<&Path>) -> Result<(), Error> {
-    let in_unit = std::env::var_os("STATE_DIRECTORY").is_some();
-    // While the service runs, root can read its credentials too, so being readable proves nothing for them.
-    let of_service = |key: &Path| key.starts_with("/run/credentials");
-    let foreign = |key: &PathBuf| File::open(key).is_err() || (of_service(key) && !in_unit);
-    let Some(key) = policy::secret_files(config)?.into_iter().find(foreign) else { return Ok(()) };
-    let advice = if !of_service(&key) {
-        "run the command as the user who runs the Kuang server.".to_owned()
-    } else if in_unit {
-        "start the service once and repeat the command.".to_owned()
-    } else {
-        format!("run this instead:\n{}", in_the_unit(config))
-    };
-    let why = if of_service(&key) { "belongs to the service" } else { "cannot be read by this user" };
-    Err(Error::Config(format!("There is no database in {}, and {} {why}; {advice}", data.display(), key.display())))
-}
-
-/// Why the default data directory is not the one of the server that this config is for.
-fn not_of_this_user(config: Option<&Path>, root: bool) -> Option<String> {
-    let of_system = |file: &&Path| {
-        file.starts_with("/etc/kuang") || file.canonicalize().is_ok_and(|real| real.starts_with("/etc/kuang"))
-    };
-    match config.filter(of_system) {
-        Some(file) => Some(format!("{} belongs to the service", file.display())),
-        None => root.then(|| "the service does not run as root".to_owned()),
-    }
-}
-
-/// This command, as the user and with the data directory of the service.
-fn in_the_unit(config: Option<&Path>) -> String {
-    let full = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_owned()).display().to_string();
-    let program = std::env::current_exe().unwrap_or_else(|_| APP.into());
-    let mut words = vec![quoted(&program.display().to_string())];
-    let mut path_follows = false;
-    for argument in std::env::args_os().skip(1) {
-        let argument = argument.to_string_lossy();
-        let word = match (config, argument.strip_prefix("--config=")) {
-            (Some(file), Some(_)) => format!("--config={}", full(file)),
-            (Some(file), None) if path_follows => full(file),
-            _ => argument.to_string(),
-        };
-        path_follows = argument == "--config";
-        // systemd puts variables into the arguments, whatever the shell has quoted.
-        words.push(quoted(&word.replace('$', "$$")));
-    }
-    format!("systemd-run --pty --wait -p DynamicUser=yes -p User={APP} -p StateDirectory={APP} {}", words.join(" "))
-}
-
-/// As one word for the shell.
-fn quoted(word: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "-_=+:,./@%".contains(c);
-    if !word.is_empty() && word.chars().all(plain) {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    }
 }
 
 /// A server that has begun nothing yet.
@@ -360,24 +293,4 @@ fn stop_on_signal() -> Result<CancellationToken, Error> {
         stop.cancel();
     });
     Ok(stopping)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn root_and_the_config_of_the_system_point_to_the_service() {
-        let reason = |config: &str, root| not_of_this_user(Some(Path::new(config)), root);
-        assert_eq!(
-            reason("/etc/kuang/config.toml", false).as_deref(),
-            Some("/etc/kuang/config.toml belongs to the service")
-        );
-        assert!(reason("/home/alice/kuang.toml", true).is_some());
-        assert!(not_of_this_user(None, true).is_some());
-        for own in ["/home/alice/kuang.toml", "/etc/kuang-alice/config.toml", "config.toml"] {
-            assert_eq!(reason(own, false), None);
-        }
-        assert_eq!(not_of_this_user(None, false), None);
-    }
 }

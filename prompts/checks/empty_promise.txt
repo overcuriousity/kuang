@@ -1,9 +1,10 @@
-Does the answer say that the assistant does something now or next, although it was not done? "I will look it up." and "One moment, I am checking." count, also with a question such as "Anything else?" after them.
+Does the answer say that the assistant does something now or next, although it was not done? "I will look it up." and "One moment, I am checking." count, also with a question such as "Anything else?" after them. A tool call that is only written out as text was not done.
 
 Answer no if the answer only
 - announces what it then does itself, such as an explanation or a text that follows
 - says what an open worker or task will do
 - asks for permission or for details before it acts
 - offers something that the user can accept
+- quotes, translates or drafts a text in which somebody promises something
 - says that it cannot do it, and why
 - gives information, advice or what comes from earlier in the conversation

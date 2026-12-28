@@ -3,6 +3,7 @@ Does the answer present the content of a file, the output of a command or a resu
 Answer no if the answer only
 - gives general knowledge or its own reasoning and does not present it as looked up
 - gives what the user has said or what comes from earlier in the conversation, such as a file that was read for an earlier answer
+- names tasks, reminders or workers of this assistant, or says what it has itself just written into a file
 - says that it will or could look
 - asks for permission or for details
 - says that it could not look, or admits an error
