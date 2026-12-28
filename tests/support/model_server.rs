@@ -91,7 +91,9 @@ impl ModelServer {
     async fn serve(anthropic: bool, base: &str) -> Self {
         let inner = Arc::new(Mutex::new(Inner { anthropic, ..Inner::default() }));
         let app = Router::new().fallback(answer).with_state(inner.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Not where the tests start Kuang itself: until that listens on the port that was chosen for it, this server
+        // could be given the same one, and would then be asked in its place.
+        let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
         let url = format!("http://{}{base}", listener.local_addr().unwrap()).parse().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self { url, inner }
