@@ -508,6 +508,23 @@ async fn a_corrected_answer_follows_the_one_that_was_wrong() {
 }
 
 #[tokio::test]
+async fn the_first_answer_is_printed_when_its_correction_fails() {
+    let s = setup_with(|s| s.checks.answers = true).await;
+    let queue = || {
+        let wrong = json!({"claimed_task": {"quote": "set the reminder", "verdict": "yes"}});
+        s.model.reply(text("I have set the reminder."));
+        s.model.reply(text(&wrong.to_string()));
+        s.model.reply(Reply::Status(500, "{}".into()));
+    };
+    queue();
+    let out = s.run(&["chat", "go"], None).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "I have set the reminder.\n"), "{}", stderr(&out));
+    queue();
+    let (code, shown) = Terminal::open(&s, "chat go").end().await;
+    assert_eq!((code, shown.as_str()), (0, "I have set the reminder.\n"));
+}
+
+#[tokio::test]
 async fn status_is_for_people_and_for_scripts() {
     let s = setup().await;
     let out = s.run(&["status"], None).await;

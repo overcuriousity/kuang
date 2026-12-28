@@ -10,6 +10,7 @@ use sqlx::types::Json;
 use time::OffsetDateTime;
 
 use super::{NewMessage, StepEnd, StepStatus, Store, Verdict, runs};
+use crate::engine::context::has_marks;
 use crate::error::Error;
 
 const DOES_NOT_FIT: &str = "This answer does not fit the question of the check.";
@@ -73,7 +74,7 @@ pub struct Check {
     pub question: Question,
     pub wording: String,
     pub evidence: String,
-    /// The evidence, and so the reason, may have come from outside.
+    /// The run has the outside mark, or there is marked text in the evidence, so the reason can come from outside too.
     pub outside: bool,
     pub answer: CheckAnswer,
     pub judge: Option<Judged>,
@@ -280,10 +281,13 @@ impl Store {
                 return Err(Error::Impossible);
             }
             sqlx::query!("UPDATE steps SET corrected = 1 WHERE id = ?", step).execute(&mut *tx).await?;
+            // The user can have rated the answer while it was checked, and another one now takes its place.
+            sqlx::query!("UPDATE runs SET verdict = 'unknown' WHERE id = ?", judged.run).execute(&mut *tx).await?;
         }
         for check in checks {
             let corrected = corrects && check.answer.is_flagged();
             let probabilities = check.probabilities.map(Json);
+            let outside = judged.outside || has_marks(&check.evidence);
             sqlx::query!(
                 "INSERT INTO checks (run_id, step_id, message_id, question, wording, evidence, outside, answer, judge,
                                      backend, language_answer, reason, decision_model, probabilities, corrected,
@@ -295,7 +299,7 @@ impl Store {
                 check.question,
                 check.wording,
                 check.evidence,
-                judged.outside,
+                outside,
                 check.answer,
                 check.judge,
                 check.backend,

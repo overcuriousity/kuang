@@ -24,6 +24,9 @@ use crate::tools::redact::Redactor;
 const MAX_TOKENS: u32 = 1024;
 /// How long the decision model may take after the language model has answered, when it only answers beside it.
 const GRACE: Duration = Duration::from_secs(2);
+/// For all requests of one check together. A busy language model alone can take minutes, and the next message waits for
+/// the end of the run.
+const LIMIT: Duration = Duration::from_secs(120);
 const REASON_CHARS: usize = 300;
 /// A shorter quote is in any answer. An ideograph says as much as two letters.
 const QUOTE_LETTERS: usize = 3;
@@ -47,6 +50,7 @@ pub struct Judges {
     store: Store,
     redactor: Redactor,
     decision: Option<Decision>,
+    limit: Duration,
 }
 
 struct Decision {
@@ -107,6 +111,7 @@ impl Judges {
             wordings: Wordings::load(data_dir)?,
             store,
             redactor,
+            limit: LIMIT,
             decision: decision.map(|(settings, client)| Decision {
                 client,
                 model: settings.model.clone(),
@@ -116,12 +121,42 @@ impl Judges {
         })
     }
 
+    /// With another limit for a whole check.
+    pub fn limited_to(self, limit: Duration) -> Self {
+        Self { limit, ..self }
+    }
+
     /// Asks about an evidence. Never fails: a question without a usable answer is unknown. `language` are
     /// the backends that judge.
     pub async fn judge(&self, evidence: &Evidence, questions: &[Question], language: &Pool) -> Judgement {
         if questions.is_empty() {
             return Judgement::default();
         }
+        let judged = tokio::time::timeout(self.limit, self.ask_all(evidence, questions, language)).await;
+        judged.unwrap_or_else(|_| {
+            tracing::warn!(seconds = self.limit.as_secs(), "a check took too long and was given up");
+            let shown = evidence.text(EVIDENCE_CHARS);
+            let checks = questions.iter().map(|question| self.unknown(*question, &shown)).collect();
+            Judgement { checks, ..Judgement::default() }
+        })
+    }
+
+    fn unknown(&self, question: Question, evidence: &str) -> NewCheck {
+        NewCheck {
+            question,
+            wording: self.wordings.hash(question).to_owned(),
+            evidence: evidence.to_owned(),
+            answer: CheckAnswer::Unknown,
+            judge: None,
+            backend: None,
+            language_answer: None,
+            reason: None,
+            decision_model: None,
+            probabilities: None,
+        }
+    }
+
+    async fn ask_all(&self, evidence: &Evidence, questions: &[Question], language: &Pool) -> Judgement {
         let thresholds = self.thresholds(questions).await;
         let ask = |questions: Vec<Question>| async move { self.ask_language(evidence, &questions, language).await };
         let mut decided = BTreeMap::new();
@@ -144,16 +179,9 @@ impl Judges {
         let check = |question: &Question| {
             let probabilities = probabilities.get(question.as_str()).cloned();
             let check = NewCheck {
-                question: *question,
-                wording: self.wordings.hash(*question).to_owned(),
-                evidence: shown.clone(),
-                answer: CheckAnswer::Unknown,
-                judge: None,
-                backend: None,
-                language_answer: None,
-                reason: None,
                 decision_model: model.filter(|_| probabilities.is_some()).cloned(),
                 probabilities,
+                ..self.unknown(*question, &shown)
             };
             if let Some(answer) = decided.get(question) {
                 let chars = self.decision.as_ref().map_or(EVIDENCE_CHARS, |decision| decision.evidence_chars);

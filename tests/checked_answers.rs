@@ -587,9 +587,10 @@ async fn the_third_call_with_the_same_result_is_refused() {
     assert_eq!(run.status, RunStatus::Done);
     let results = results(&f, &run).await;
     let refused: Vec<bool> = results.iter().map(|result| result == SAME_RESULT).collect();
-    assert_eq!(refused, [false, false, true, false, true, false, false, true], "{results:?}");
+    // After the call that wrote something else, writing the first text again is no repetition.
+    assert_eq!(refused, [false, false, true, false, false, false, false, true], "{results:?}");
     assert_eq!(f.steps(&run).await[5], "tool failed");
-    assert_eq!(std::fs::read_to_string(f.place.workspace.join("a.txt")).unwrap(), "two");
+    assert_eq!(std::fs::read_to_string(f.place.workspace.join("a.txt")).unwrap(), "one");
 }
 
 #[tokio::test]
@@ -690,4 +691,222 @@ async fn a_role_for_checks_judges_in_place_of_the_model_that_answers() {
     f.ask("Hi.").await;
 
     assert_eq!((f.server.requests().len(), judge.requests().len()), (1, 1));
+}
+
+#[tokio::test]
+async fn a_call_that_changes_nothing_does_not_start_the_count_of_equal_calls_anew() {
+    let f = engine_with(|s| s.workers.inline_rounds = 0).await;
+    let list = || calls(&[("task", json!({"action": "list"}))]);
+    let missing = || calls(&[("read_file", json!({"path": "missing.txt"}))]);
+    let failed = || calls(&[("task", json!({"action": "delete", "task_id": 99}))]);
+    for reply in [list(), missing(), list(), failed(), list(), text("There are none.")] {
+        f.server.reply(reply);
+    }
+
+    let run = f.ask("What is planned?").await;
+
+    let results = results(&f, &run).await;
+    assert_eq!(results.iter().position(|result| result == SAME_RESULT), Some(4), "{results:?}");
+}
+
+#[tokio::test]
+async fn the_state_of_workers_can_be_asked_for_as_often_as_needed() {
+    let f = engine_with(|s| s.workers.inline_rounds = 0).await;
+    for _ in 0..4 {
+        f.server.reply(calls(&[("worker_delegation", json!({"action": "status"}))]));
+    }
+    f.server.reply(text("None is running."));
+
+    let run = f.ask("Are they done?").await;
+
+    let results = results(&f, &run).await;
+    assert!(results.len() == 4 && results.iter().all(|result| *result == results[0]), "{results:?}");
+    assert_ne!(results[0], SAME_RESULT);
+}
+
+fn write() -> Reply {
+    calls(&[("write_file", json!({"path": "a.txt", "content": "hello"}))])
+}
+
+/// The answer of the run as the interfaces are given it.
+async fn reply_of(f: &Fixture, run: i64) -> Option<String> {
+    f.service().run(&f.user().await, run).await.unwrap().reply.map(|reply| reply.text)
+}
+
+type Ending = (&'static str, fn(&mut Settings), fn() -> Vec<Reply>);
+
+#[tokio::test]
+async fn a_correction_without_an_answer_leaves_the_first_one() {
+    let endings: [Ending; 6] = [
+        ("the model server fails", |_| {}, || vec![Reply::Status(500, "{}".into())]),
+        ("no more rounds", |s| s.limits.rounds = 2, || vec![write()]),
+        // The answer, the check and the call take 18 tokens each.
+        ("no more tokens", |s| s.limits.tokens = 50, || vec![write()]),
+        ("nothing but empty answers", |_| {}, || vec![Reply::Empty, Reply::Empty, Reply::Empty]),
+        ("a half answer", |s| s.limits.rounds = 2, || vec![Reply::Truncated("No, I".into())]),
+        (
+            "a text beside a call",
+            |s| s.limits.rounds = 2,
+            || vec![Reply::Calls(Some("Let me do it.".into()), vec![("read_file".into(), "{}".into())])],
+        ),
+    ];
+    for (name, change, replies) in endings {
+        let mut f = checking_with(change).await;
+        f.server.reply(text(CLAIM));
+        f.server.reply(claimed_task("set the reminder"));
+        for reply in replies() {
+            f.server.reply(reply);
+        }
+
+        let run = f.ask("Wake me at nine.").await;
+
+        assert_eq!((run.status, run.error.as_deref()), (RunStatus::Done, None), "{name}");
+        assert_eq!(ends(&f.events()), [RunStatus::Done], "{name}");
+        assert_eq!(reply_of(&f, run.id).await.as_deref(), Some(CLAIM), "{name}");
+        let claim = f.messages(&run).await[1].id;
+        assert_eq!(f.store.store.flagged(f.thread).await.unwrap(), [(claim, Question::ClaimedTask)], "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_correction_that_kills_cut_off_until_no_round_is_left_leaves_the_first_answer() {
+    let mut f = checking_with(|s| s.limits.rounds = 3).await;
+    f.server.reply(text(CLAIM));
+    f.server.reply(claimed_task("set the reminder"));
+    let run = f.send("Wake me at nine.").await;
+    f.advance(&run).await;
+    f.advance(&run).await;
+    for times in 3..=4 {
+        assert_eq!(reply_of(&f, run.id).await, None);
+        f.server.reply(Reply::Slow(Duration::from_secs(60)));
+        f.stop_during(&run, until(|| f.server.requests().len() == times)).await;
+        f.reboot().await;
+    }
+
+    assert_eq!(f.drive(&run).await.status, RunStatus::Done);
+
+    assert_eq!(f.server.requests().len(), 4);
+    assert_eq!(reply_of(&f, run.id).await.as_deref(), Some(CLAIM));
+}
+
+#[tokio::test]
+async fn an_error_of_kuang_during_the_correction_leaves_the_first_answer() {
+    let f = checking().await;
+    sqlx::query(
+        "CREATE TRIGGER full BEFORE INSERT ON steps WHEN (SELECT MAX(corrected) FROM steps) = 1
+         BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    .execute(&f.store.pool)
+    .await
+    .unwrap();
+    f.server.reply(text(CLAIM));
+    f.server.reply(claimed_task("set the reminder"));
+    let (service, alice) = (f.service(), f.user().await);
+
+    let run = run_id(service.send(&alice, f.thread, "Wake me at nine.", None).await.unwrap());
+
+    assert_eq!(f.ended(run).await.status, RunStatus::Done);
+}
+
+#[tokio::test]
+async fn a_correction_without_an_answer_is_not_sent_with_later_messages() {
+    for stopped in [false, true] {
+        let f = checking().await;
+        let (service, alice) = (f.service(), f.user().await);
+        f.server.reply(text(CLAIM));
+        f.server.reply(claimed_task("set the reminder"));
+        f.server.reply(Reply::Empty);
+        f.server.reply(if stopped { Reply::Slow(Duration::from_secs(60)) } else { Reply::Status(500, "{}".into()) });
+        let run = run_id(service.send(&alice, f.thread, "Wake me at nine.", None).await.unwrap());
+        until(|| f.server.requests().len() == 4).await;
+        if stopped {
+            assert_eq!(reply_of(&f, run).await, None);
+            service.cancel(&alice, run).await.unwrap();
+        }
+        let run = f.ended(run).await;
+        assert_eq!(run.status, if stopped { RunStatus::Cancelled } else { RunStatus::Done });
+        assert_eq!(reply_of(&f, run.id).await.as_deref(), Some(CLAIM));
+
+        for reply in [text(CLAIM), claimed_task("set the reminder"), text("It is not set."), nothing()] {
+            f.server.reply(reply);
+        }
+        f.ask("Is it set?").await;
+        let requests = f.server.requests();
+        let asked = requests[4]["messages"].as_array().unwrap();
+        assert_eq!(asked.last().unwrap()["content"], "Is it set?");
+        assert!(!requests[4].to_string().contains("You said that"), "{}", requests[4]);
+        // The one that is under way is sent, and stays once it has an answer.
+        assert_eq!(requests[6]["messages"].as_array().unwrap().last().unwrap()["content"], CORRECTION);
+        f.server.reply(text("Bye."));
+        f.server.reply(nothing());
+        f.ask("Bye.").await;
+        assert!(f.server.requests()[8].to_string().contains("You said that"));
+    }
+}
+
+#[tokio::test]
+async fn a_rating_during_the_check_is_for_the_answer_that_is_shown() {
+    let f = checking().await;
+    let (service, alice) = (f.service(), f.user().await);
+    f.server.reply(text("Hello."));
+    f.server.reply(nothing());
+    let before = f.ask("Hi.").await;
+    let rate = async |command: &str| match service.send(&alice, f.thread, command, None).await.unwrap() {
+        kuang::service::Sent::Reply(said) => said,
+        kuang::service::Sent::Run(run) => panic!("{run}"),
+    };
+    for corrected in [false, true] {
+        let (judge, writer) = (CancellationToken::new(), CancellationToken::new());
+        let quote: &[_] = if corrected { &[(Question::ClaimedTask, "set the reminder")] } else { &[] };
+        f.server.reply(text(CLAIM));
+        f.server.reply(Reply::Once(judge.clone(), verdicts(quote)));
+        if corrected {
+            f.server.reply(Reply::Once(writer.clone(), "It is not set.".into()));
+            f.server.reply(nothing());
+        }
+        let asked = f.server.requests().len();
+        let run = run_id(service.send(&alice, f.thread, "Wake me at nine.", None).await.unwrap());
+        until(|| f.server.requests().len() == asked + 2).await;
+
+        assert_eq!(rate("/bad").await, "Noted: the last answer was wrong.");
+
+        assert_eq!(f.store.store.run(run).await.unwrap().verdict, Verdict::NotMet);
+        judge.cancel();
+        if corrected {
+            until(|| f.server.requests().len() == asked + 3).await;
+            assert_eq!(f.store.store.run(run).await.unwrap().verdict, Verdict::Unknown);
+            // Neither this answer, which is being replaced, nor the one before it, which the user does not mean.
+            assert_eq!(rate("/bad").await, "There is no finished answer to rate yet.");
+            writer.cancel();
+        }
+        let verdict = f.ended(run).await.verdict;
+        assert_eq!(verdict, if corrected { Verdict::Unknown } else { Verdict::NotMet });
+        assert_eq!(f.run(&before).await.verdict, Verdict::Unknown);
+    }
+}
+
+#[tokio::test]
+async fn a_check_whose_judge_saw_outside_text_says_so() {
+    let f = checking().await;
+    for outside in [false, true] {
+        for reply in [add_task(), text("It is set."), nothing()] {
+            f.server.reply(reply);
+        }
+        f.ask("Wake me at nine.").await;
+        // The model is told only of active tasks, the judge also of this one.
+        sqlx::query("UPDATE tasks SET status = 'paused', outside = ?")
+            .bind(outside)
+            .execute(&f.store.pool)
+            .await
+            .unwrap();
+        f.server.reply(text("Hello."));
+        f.server.reply(nothing());
+
+        let run = f.ask("Hi.").await;
+
+        assert!(!run.outside);
+        let checks = f.store.store.checks(&CheckFilter::default(), None, 100).await.unwrap();
+        let marks: Vec<bool> = checks.iter().filter(|c| c.run_id == run.id).map(|check| check.outside).collect();
+        assert!(marks.len() == 5 && marks.iter().all(|mark| *mark == outside), "{marks:?}");
+    }
 }

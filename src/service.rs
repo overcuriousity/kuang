@@ -23,6 +23,7 @@ use crate::llm::NamedBackend;
 use crate::store::{
     Answer, Asker, Known, Message, NewMessage, Origin, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus,
     Store, Task, TaskFilter, TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer,
+    final_answer,
 };
 use crate::tools::path::{Envelope, marked};
 use crate::tools::tasks::{self, Act};
@@ -74,7 +75,7 @@ pub struct Status {
 pub struct RunDetail {
     pub run: Run,
     pub steps: Vec<Step>,
-    /// The answer of the run, as far as the model has given it.
+    /// The answer of the run, as far as the model has given it. Nothing while it is being corrected.
     pub reply: Option<Answer>,
 }
 
@@ -520,7 +521,9 @@ impl Service {
         // The run first: an answer is saved before its run ends, so a run that is done is never without it.
         let run = store.owned_run(user.id, run).await?;
         let steps = store.steps(run.id).await?;
-        let reply = answer(store.run_messages(&run).await?);
+        let messages = store.run_messages(&run).await?;
+        // Whoever follows a run relies on there being none while a second answer is written.
+        let reply = if run.status.has_ended() { final_answer(messages) } else { answer(messages) };
         Ok(RunDetail { run, steps, reply })
     }
 

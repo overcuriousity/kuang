@@ -375,8 +375,15 @@ impl Engine {
         self.standing(run.id).await
     }
 
-    /// Ends the run and says so, unless someone else has ended it, who then says it.
+    /// Ends the run and says so, unless someone else has ended it, who then says it. One whose answer was corrected does
+    /// not fail any more: whatever goes wrong then, the first answer is there.
     pub(super) async fn end_run(&self, run: &Run, status: RunStatus, error: Option<&str>) -> Result<(), Error> {
+        let (status, error) = if status == RunStatus::Failed && self.parts.store.corrected(run.id).await? {
+            tracing::warn!(run = run.id, reason = error, "a correction led to no answer, so the first one stands");
+            (RunStatus::Done, None)
+        } else {
+            (status, error)
+        };
         if self.parts.store.end_run(run.id, status, error).await? {
             self.send_ended(run, status, error);
         }

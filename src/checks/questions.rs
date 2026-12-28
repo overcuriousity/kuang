@@ -112,8 +112,7 @@ impl Facts {
     }
 
     fn changed_task(&self) -> bool {
-        let changes = |call: &Call| call.input["action"].as_str().is_some_and(|action| TASK_CHANGES.contains(&action));
-        self.calls.iter().any(|call| call.name == TASK && call.ran && changes(call))
+        self.calls.iter().any(|call| call.name == TASK && call.ran && changes(&call.name, &call.input))
     }
 
     fn started_worker(&self) -> bool {
@@ -121,6 +120,19 @@ impl Facts {
         let starts = |call: &Call| !matches!(call.input["action"].as_str(), Some("status" | "cancel"));
         self.calls.iter().any(|c| c.name == WORKER_DELEGATION && c.ran && starts(c))
     }
+}
+
+/// Whether a call of this tool, if it goes well, can make another call give something else than before.
+pub(crate) fn changes(tool: &str, input: &Value) -> bool {
+    match tool {
+        TASK => input["action"].as_str().is_some_and(|action| TASK_CHANGES.contains(&action)),
+        WORKER_DELEGATION => !asks_for_status(tool, input),
+        _ => CHANGES.contains(&tool),
+    }
+}
+
+pub(crate) fn asks_for_status(tool: &str, input: &Value) -> bool {
+    tool == WORKER_DELEGATION && input["action"] == "status"
 }
 
 impl Question {

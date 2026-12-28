@@ -1298,3 +1298,24 @@ async fn what_a_judge_gives_can_be_saved_as_it_is() {
     assert!(store.end_check(step.id, end(), judgement.checks.clone(), None, None).await.unwrap());
     assert_eq!(store.checks(&Default::default(), None, 10).await.unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn a_check_that_takes_too_long_leaves_every_question_unknown() {
+    let limit = Duration::from_millis(200);
+    let evidence = of_answer(REMINDER);
+    for busy in [false, true] {
+        let f = Fixture::new(true).await;
+        f.threshold(ClaimedTask, 0.5).await;
+        f.gives(&json!({"claimed_task": {"noul": 0.9}}));
+        // The pool waits by itself for a server that is busy.
+        f.language.reply(if busy { Reply::Status(429, "30".into()) } else { Reply::Slow(Duration::from_secs(60)) });
+        let judges = f.judges(Duration::from_secs(10)).limited_to(limit);
+
+        let started = Instant::now();
+        let judgement = judges.judge(&evidence, &[ClaimedTask, EmptyPromise], &f.pool()).await;
+
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(answers(&judgement), [Unknown, Unknown]);
+        assert!(judgement.checks.iter().all(|check| check.judge.is_none() && check.evidence.contains("reminder")));
+    }
+}

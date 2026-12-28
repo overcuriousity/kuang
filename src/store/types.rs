@@ -180,6 +180,16 @@ pub struct Message {
     pub created_at: OffsetDateTime,
 }
 
+/// What a call has given.
+#[derive(Debug, Clone)]
+pub struct CallResult {
+    /// The number of its step.
+    pub seq: i64,
+    pub status: StepStatus,
+    pub input: Value,
+    pub output: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Answer {
     /// The last of the messages that the text is made of.

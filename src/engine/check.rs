@@ -13,7 +13,7 @@ use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::store::{
     Asker, CheckAnswer, Conversation, Message, NewCheck, Question, Role, Run, RunKind, RunStatus, StepEnd, StepKind,
-    StepStatus, TaskFilter, Usage, answer,
+    StepStatus, TaskFilter, Usage, final_answer,
 };
 use crate::tools::path::Event;
 
@@ -24,6 +24,18 @@ const EARLIER_ANSWERS: usize = 5;
 /// Whether a hidden message says what was wrong with the answer before it.
 pub(crate) fn is_correction(text: &str) -> bool {
     text.starts_with(REPEATED) || Question::ALL.iter().any(|question| text.starts_with(question.correction()))
+}
+
+/// Without the corrections of runs before `run` that got no answer, and what followed them. The model would take one for
+/// a part of the next message of the user.
+pub(super) fn without_unanswered(messages: &[Message], run: i64) -> Vec<Message> {
+    let is_correction = |m: &Message| m.role == Role::User && m.hidden && is_correction(&m.content);
+    let kept = |of_run: &'_ [Message]| {
+        let at = of_run.iter().rposition(is_correction).filter(|_| of_run[0].run_id != run);
+        at.filter(|at| of_run[*at..].iter().all(|m| m.role != Role::Assistant)).unwrap_or(of_run.len())
+    };
+    let runs = messages.chunk_by(|one, next| one.run_id == next.run_id);
+    runs.flat_map(|of_run| &of_run[..kept(of_run)]).cloned().collect()
 }
 
 impl Engine {
@@ -97,6 +109,8 @@ impl Engine {
         end.output = findings(&checks, repeated);
         (end.usage, end.backend) = (usage, backend);
 
+        // Read now, because the start of the step can have set it.
+        let outside = store.run(run.id).await?.outside;
         // As the run will stand after this step. Beyond a limit, the correction would only make it fail.
         let elapsed = u64::try_from(end.elapsed.as_millis()).unwrap_or(u64::MAX);
         let after = Run {
@@ -105,7 +119,7 @@ impl Engine {
             ..run.clone()
         };
         let may_correct = !corrected && self.limit_reached(&after, scope).is_none();
-        let wrong = repeated.then(|| REPEATED.to_owned()).into_iter().chain(correction(&checks, &facts, run.outside));
+        let wrong = repeated.then(|| REPEATED.to_owned()).into_iter().chain(correction(&checks, &facts, outside));
         let wrong: Vec<String> = wrong.filter(|_| may_correct).collect();
         let told = (!wrong.is_empty()).then(|| hidden(&wrong.join("\n")));
         let flagged: Vec<Question> =
@@ -145,7 +159,7 @@ fn repeats(run: &Run, facts: &Facts, conversation: &Conversation) -> bool {
         return false;
     }
     let runs = messages.chunk_by(|one, next| one.run_id == next.run_id).rev();
-    let earlier = runs.filter(|of_run| of_run[0].run_id != run.id).filter_map(|of_run| answer(of_run.to_vec()));
+    let earlier = runs.filter(|of_run| of_run[0].run_id != run.id).filter_map(|of_run| final_answer(of_run.to_vec()));
     let earlier: Vec<String> = earlier.take(EARLIER_ANSWERS).map(|answer| answer.text).collect();
     is_repeated(&facts.answer, earlier.iter().map(String::as_str))
 }

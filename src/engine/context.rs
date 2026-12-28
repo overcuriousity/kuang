@@ -262,6 +262,11 @@ fn pieces(content: &str) -> Vec<Piece<'_>> {
     pieces
 }
 
+/// Whether there is outside content in a text that has no unmarked `<outside` in it.
+pub(crate) fn has_marks(text: &str) -> bool {
+    parted(text).is_some()
+}
+
 /// What is before the first outside content, its opening mark with the line break before it, what is in it, and what
 /// comes after its closing mark.
 fn parted(content: &str) -> Option<(&str, &str, &str, &str)> {

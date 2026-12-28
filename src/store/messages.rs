@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 use super::threads::touch;
 use super::workers::drop_in;
 use super::{Answer, Conversation, Message, NewMessage, Role, Run, StepEnd, Store, Summary, ToolCall, runs};
-use crate::engine::{TEXT_CUT_OFF, asks_to_go_on};
+use crate::engine::{TEXT_CUT_OFF, asks_to_go_on, is_correction};
 use crate::error::Error;
 
 impl Store {
@@ -269,6 +269,14 @@ pub(crate) fn answer(messages: Vec<Message>) -> Option<Answer> {
         answer.continues = continued;
     }
     answer
+}
+
+/// Of a run that has ended. If a correction has led to no whole answer, the one before it stands.
+pub(crate) fn final_answer(messages: Vec<Message>) -> Option<Answer> {
+    let is_corrected = |m: &Message| m.role == Role::User && m.hidden && is_correction(&m.content);
+    let Some(at) = messages.iter().position(is_corrected) else { return answer(messages) };
+    let before = messages[..at].to_vec();
+    answer(messages).filter(|second| !second.continues).or_else(|| answer(before))
 }
 
 /// It stays in the table, like the messages.

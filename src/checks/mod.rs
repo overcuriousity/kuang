@@ -9,4 +9,5 @@ mod repeats;
 pub use evidence::{Evidence, evidence, under_way};
 pub use judge::{Judgement, Judges};
 pub use questions::{Call, Facts, Wordings, correction};
+pub(crate) use questions::{asks_for_status, changes};
 pub use repeats::{is_alike, is_repeated};

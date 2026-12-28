@@ -337,8 +337,7 @@ async fn every_action_works_and_says_what_it_did() {
 
     let said = one(&f, &chat, json!({"action": "resume", "task_id": id.to_string()})).await;
     assert_eq!(said, format!("Resumed task {id}: Check the post, daily at 09:00, next on {when}."));
-    // The very same call as the two before would be refused.
-    let said = one(&f, &chat, json!({"action": "list", "status": "active"})).await;
+    let said = one(&f, &chat, json!({"action": "list"})).await;
     assert_eq!(said, format!("Task {id}, active, daily at 09:00, next on {when}: Check the post."));
 
     let said = one(&f, &chat, json!({"action": "complete", "task_id": id, "reason": "No more post."})).await;

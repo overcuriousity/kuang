@@ -112,6 +112,15 @@ async fn a_refused_schema_is_not_sent_again_after_waiting_for_a_busy_server() {
     }
 }
 
+#[test]
+fn a_log_has_a_line_that_a_thread_without_one_was_the_first_to_reach() {
+    let say = || tracing::warn!("said");
+    let log = Waits::record();
+    std::thread::spawn(say).join().unwrap();
+    say();
+    assert_eq!(log.text().matches("said").count(), 1);
+}
+
 #[tokio::test]
 async fn the_log_warns_of_a_server_that_takes_no_schemas_and_names_it() {
     let waits = Waits::record();

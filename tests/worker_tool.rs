@@ -805,7 +805,6 @@ async fn a_worker_does_not_start_without_one_that_was_refused_before_it() {
     }
     assert_eq!(workers(&f).await.len(), 2);
     // Another action that failed, or another answer, does not matter.
-    let after = json!({"objective": "c", "depends_on_previous": true});
     let said = say(&f, &chat, &[json!({"objective": "a"}), json!({"action": "cancel", "target": 99}), after]).await;
     assert!(said[2].starts_with("Worker "), "{said:?}");
 }

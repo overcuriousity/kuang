@@ -6,7 +6,9 @@ use time::OffsetDateTime;
 
 use super::messages::{self, insert};
 use super::threads::touch;
-use super::{NewMessage, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, Usage, Verdict};
+use super::{
+    CallResult, NewMessage, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, Usage, Verdict,
+};
 use crate::error::Error;
 
 const NOT_DONE: &str = "Not done: the run was stopped.";
@@ -168,13 +170,20 @@ impl Store {
         Ok(tried.is_some())
     }
 
-    /// Sets the verdict of the newest run that has ended, not counting those that were stopped before they began.
-    /// False when there is none.
+    /// Sets the verdict of the newest run that has ended, not counting those that were stopped before they began, or of
+    /// the one that has answered and is still being checked. False when there is none, and when its answer is being
+    /// corrected: the user has that one before them, but it is not the last word.
     pub async fn rate_last_run(&self, thread: i64, verdict: Verdict) -> Result<bool, Error> {
         let done = sqlx::query!(
-            "UPDATE runs SET verdict = ? WHERE id = (
-               SELECT MAX(id) FROM runs WHERE thread_id = ? AND status IN ('done','failed','cancelled')
-               AND EXISTS (SELECT 1 FROM steps WHERE run_id = runs.id))",
+            "UPDATE runs SET verdict = ?1 WHERE id = (
+               SELECT MAX(id) FROM runs r WHERE thread_id = ?2 AND EXISTS (SELECT 1 FROM steps WHERE run_id = r.id)
+               AND (status IN ('done','failed','cancelled') OR (status IN ('running','waiting') AND (
+                 EXISTS (SELECT 1 FROM steps WHERE run_id = r.id AND corrected)
+                 OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages
+                     WHERE thread_id = ?2 AND run_id = r.id ORDER BY id DESC LIMIT 1)))))
+             AND (status IN ('done','failed','cancelled')
+                  OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages
+                      WHERE thread_id = ?2 AND run_id = runs.id ORDER BY id DESC LIMIT 1))",
             verdict,
             thread
         )
@@ -433,6 +442,39 @@ impl Store {
     /// The steps of the run that still wait for something: a decision, their start or their result.
     pub async fn open_steps(&self, run: i64) -> Result<Vec<Step>, Error> {
         self.steps_of(run, true).await
+    }
+
+    /// What the calls of this tool in the run have given, the last first. A call that was cut off is left out.
+    pub async fn results_of(&self, run: i64, tool: &str) -> Result<Vec<CallResult>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT seq, status AS "status: StepStatus", input AS "input: Json<Value>", output AS "output!" FROM steps
+               WHERE run_id = ? AND kind = 'tool' AND name = ? AND status IN ('done','failed') AND output IS NOT NULL
+               ORDER BY seq DESC"#,
+            run,
+            tool
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let result = rows.into_iter().map(|row| CallResult {
+            seq: row.seq,
+            status: row.status,
+            input: row.input.0,
+            output: row.output,
+        });
+        Ok(result.collect())
+    }
+
+    /// The tool and input of each call of the run that has ended well after the step with this number.
+    pub async fn calls_done_after(&self, run: i64, seq: i64) -> Result<Vec<(String, Value)>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT name, input AS "input: Json<Value>" FROM steps
+               WHERE run_id = ? AND kind = 'tool' AND status = 'done' AND seq > ?"#,
+            run,
+            seq
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| (row.name, row.input.0)).collect())
     }
 
     /// Every step of the run, in order.

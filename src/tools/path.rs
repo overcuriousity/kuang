@@ -9,14 +9,15 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
+use crate::checks::{asks_for_status, changes};
 use crate::config::{Permission, Settings};
 use crate::engine::INTERRUPTED;
 use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::sandbox::LEFT_RUNNING;
 use crate::store::{
-    NewMessage, Question, Role, Run, RunKind, RunStatus, STOPPED_WHILE_RUNNING, Step, StepEnd, StepKind, StepStatus,
-    Store, ToolCall, Usage,
+    CallResult, NewMessage, Question, Role, Run, RunKind, RunStatus, STOPPED_WHILE_RUNNING, StepEnd, StepKind,
+    StepStatus, Store, ToolCall, Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
 use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
@@ -368,24 +369,21 @@ impl ToolPath {
         Ok(if interrupted { Outcome::Cancelled } else { Outcome::Done })
     }
 
-    /// Whether the last two calls like this one in the run had the same result.
+    /// Whether the last two calls like this one in the run had the same result, with nothing changed since the first.
     async fn gives_the_same(&self, run: &Run, name: &str, input: &Value) -> Result<bool, Error> {
-        // A command can wait for something.
-        if name == "execute_shell" {
+        // A command can wait for something, and so can a look at the workers.
+        if name == "execute_shell" || asks_for_status(name, input) {
             return Ok(false);
         }
-        let steps = self.store.steps(run.id).await?;
-        let is_result = |step: &&Step| {
-            let output = step.output.as_deref();
-            matches!(step.status, StepStatus::Done | StepStatus::Failed)
-                && ![Some(SAME_RESULT), Some(INTERRUPTED), Some(ASKED_ANEW)].contains(&output)
-        };
-        let alike = |step: &&Step| step.kind == StepKind::Tool && step.name == name && step.input == *input;
-        let mut last = steps.iter().rev().filter(alike).filter(is_result);
-        Ok(match (last.next(), last.next()) {
-            (Some(last), Some(before)) => last.status == before.status && last.output == before.output,
-            _ => false,
-        })
+        let results = self.store.results_of(run.id, name).await?;
+        let is_result = |of: &&CallResult| ![SAME_RESULT, INTERRUPTED, ASKED_ANEW].contains(&of.output.as_str());
+        let mut alike = results.iter().filter(|of| of.input == *input).filter(is_result);
+        let (Some(last), Some(before)) = (alike.next(), alike.next()) else { return Ok(false) };
+        if (last.status, &last.output) != (before.status, &before.output) {
+            return Ok(false);
+        }
+        let since = self.store.calls_done_after(run.id, before.seq).await?;
+        Ok(!since.iter().any(|(tool, given)| changes(tool, given) && (tool != name || given != input)))
     }
 
     /// As [`Toolbox::needs_consent`], for a call of any tool.

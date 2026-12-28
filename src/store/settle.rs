@@ -3,7 +3,7 @@
 use sqlx::SqliteConnection;
 use time::OffsetDateTime;
 
-use super::messages::{self, answer, insert};
+use super::messages::{self, final_answer, insert};
 use super::threads::touch;
 use super::workers::needs;
 use super::{NewMessage, Notice, Role, Run, RunKind, RunStatus, Store, TaskMode, WorkerState, firing, runs};
@@ -220,7 +220,7 @@ async fn read_text(db: &mut SqliteConnection, worker: &mut WorkerState) -> Resul
     let written = |content: &String| !content.trim().is_empty();
     let last = messages.iter().rev().filter(|m| m.role == Role::Assistant).map(|m| &m.content);
     let last = last.filter(|_| run.status != RunStatus::Done).find(|content| written(content)).cloned();
-    worker.text = answer(messages).map(|answer| answer.text).filter(written).or(last);
+    worker.text = final_answer(messages).map(|answer| answer.text).filter(written).or(last);
     Ok(())
 }
 

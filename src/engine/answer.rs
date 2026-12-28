@@ -6,6 +6,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::advance::{Advance, CANCELLED, Engine, Frame};
+use crate::engine::check::without_unanswered;
 use crate::engine::context::fit;
 use crate::error::Error;
 use crate::llm::{Completion, Finish, LlmError, PoolError, Progress, Request, estimate_input};
@@ -107,8 +108,9 @@ impl Engine {
         let fixed = estimate_input(&request);
         let mut budget = model.context_size.saturating_sub(fixed).saturating_sub(model.max_tokens);
         let mut retried = false;
+        let messages = without_unanswered(&conversation.messages, draft.run.id);
         loop {
-            let messages = fit(conversation.messages.clone(), budget);
+            let messages = fit(messages.clone(), budget);
             let request = Request { messages: &messages, ..request };
             match frame.base.call(&request, &mut |progress| draft.take(progress)).await {
                 // The estimate was too low, or the server has less room than its settings say.
