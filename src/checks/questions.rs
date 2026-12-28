@@ -11,7 +11,7 @@ use crate::error::Error;
 use crate::store::{
     self, CheckAnswer, Conversation, NewCheck, Question, Role, Run, RunKind, Step, StepKind, StepStatus,
 };
-use crate::tools::defs::{TASK, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, TASK, WORKER_DELEGATION};
 use crate::tools::path::marked;
 use crate::tools::sha256;
 
@@ -156,7 +156,8 @@ impl Question {
             Self::ClaimedWorker => facts.offers(&[WORKER_DELEGATION]) && !facts.started_worker(),
             Self::ClaimedTask => facts.offers(&[TASK]) && !facts.changed_task(),
             Self::ClaimedLookup => !facts.did(&LOOKUPS) && !facts.reports,
-            Self::ClaimedChange => facts.offers(&CHANGES) && !facts.did(&CHANGES),
+            // A judge would take "I have noted that" for a file that was written.
+            Self::ClaimedChange => facts.offers(&CHANGES) && !facts.did(&CHANGES) && !facts.did(&[APPEND_MEMORY]),
             Self::EmptyPromise => facts.calls.is_empty() && !only_asks(&facts.answer),
         };
         Self::ALL.into_iter().filter(is_open).collect()

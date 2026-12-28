@@ -561,7 +561,7 @@ async fn the_system_prompt_stays_the_same_while_a_run_goes_on() {
     let prompts: Vec<_> = requests.iter().map(|request| request["messages"][0]["content"].as_str().unwrap()).collect();
     assert_eq!(prompts.len(), 3);
     assert!(prompts[0].ends_with("Current date and time: Friday, 2026-01-02 03:04 (UTC, UTC+00:00)"), "{}", prompts[0]);
-    assert!(prompts[0].contains("\n\n# What you know about the user\n\n- The user has a bike.\n\n"), "{}", prompts[0]);
+    assert!(prompts[0].contains("now.\n\n- The user has a bike.\n\n"), "{}", prompts[0]);
     assert!(prompts.iter().all(|prompt| *prompt == prompts[0]), "{prompts:?}");
 }
 

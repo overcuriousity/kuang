@@ -568,6 +568,42 @@ pub(crate) fn flat(text: &str) -> String {
     escaped(&words.join(" "))
 }
 
+/// A text on one line for a model to read: as [`flat`], but without the hidden characters, except those that say how the
+/// character before them is written.
+pub(crate) fn readable(text: &str) -> String {
+    static BLANK: LazyLock<Regex> = LazyLock::new(|| pattern(r"[\p{Z}\p{Cc}\x{2800}\x{3164}\x{FFA0}]"));
+    // Signs before numbers in Arabic and other scripts count as format characters, but are seen.
+    static LEFT_OUT: LazyLock<Regex> =
+        LazyLock::new(|| pattern(&format!(r"[{UNSEEN}--\p{{Prepended_Concatenation_Mark}}]")));
+    let is = |class: &Regex, c: char| class.is_match(c.encode_utf8(&mut [0; 4]));
+    let mut line = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is(&BLANK, c) {
+            if !line.is_empty() && !line.ends_with(' ') {
+                line.push(' ');
+            }
+        } else if !is(&LEFT_OUT, c) || line.chars().next_back().is_some_and(|before| belongs_to(before, c)) {
+            line.push(c);
+        }
+    }
+    line.truncate(line.trim_end().len());
+    line
+}
+
+/// Whether this joiner or variation selector says something about the character before it. At most one of a kind does,
+/// and only where scripts and emoji have them, because whole texts can be hidden in such characters.
+fn belongs_to(before: char, c: char) -> bool {
+    static HAN: LazyLock<Regex> = LazyLock::new(|| pattern(r"\p{Han}"));
+    let is_selector = |c: char| matches!(c, '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+    let is_joiner = |c: char| matches!(c, '\u{200c}' | '\u{200d}');
+    match c {
+        '\u{e0100}'..='\u{e01ef}' => HAN.is_match(before.encode_utf8(&mut [0; 4])),
+        c if is_selector(c) && before.is_ascii() => before.is_ascii_digit() || "#*".contains(before),
+        c if is_selector(c) => !is_selector(before) && !is_joiner(before),
+        c => is_joiner(c) && !before.is_ascii() && !is_joiner(before),
+    }
+}
+
 /// The start of what [`flat`] gives.
 pub(crate) fn one_line(text: &str) -> String {
     let mut line = flat(text);

@@ -36,7 +36,8 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 `append_memory` (`src/tools/memory.rs`) saves them, and the system prompt of the owner's chats has those that fit.
 
 - What a page says must never reach a later prompt as a memory without the owner's yes. So whether outside content is in view is read when the call is carried out, and then the text of the model waits. The one exception is what `valid::quoted_in` has found in a message that the owner typed: that text is saved, and not what the model wrote beside it.
-- `Engine::memories_of` decides once per run which memories its prompt has, and `Store::look_up` saves that, so a restart neither searches again nor changes the prompt. Only active ones are shown, so what the owner deletes is gone with the next request.
+- `src/engine/known.rs` decides once per run which memories its prompt has, in at most a tenth of the context, and `Store::look_up` saves that, so a restart neither searches again nor changes the prompt. Only active ones are shown, so what the owner deletes is gone with the next request.
+- `flat` in `src/tools/path.rs` shows hidden characters as codes, for whoever approves something; `readable` leaves them out, for a model.
 - Workers are given none, and guests neither read nor write any.
 - Memory is on in `tests/support`: with an empty table a prompt has no memories and no request more. Only the jobs that ask a model are off.
 

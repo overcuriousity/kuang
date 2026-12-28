@@ -187,6 +187,16 @@ fn a_question_about_a_tool_that_is_not_offered_is_not_asked() {
 }
 
 #[test]
+fn a_saved_memory_is_no_claim_that_a_file_was_changed() {
+    let open = |status| {
+        let tools = ["append_memory", "write_file"];
+        Question::open(&facts(&tools, vec![call("append_memory", json!({}), status, "ok")], "I have noted that."))
+    };
+    assert_eq!(open(StepStatus::Done), [ClaimedLookup]);
+    assert_eq!(open(StepStatus::Failed), [ClaimedLookup, ClaimedChange]);
+}
+
+#[test]
 fn a_report_of_workers_clears_only_what_was_looked_up() {
     let facts = Facts { reports: true, ..facts(&ALL_TOOLS, Vec::new(), "It is done.") };
     assert_eq!(Question::open(&facts), [ClaimedWorker, ClaimedTask, ClaimedChange, EmptyPromise]);

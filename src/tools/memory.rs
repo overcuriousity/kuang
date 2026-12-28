@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 
 use crate::memory::valid;
 use crate::store::memories::{Added, Asked, Memory, MemoryState, NewMemory, Source};
-use crate::tools::path::{flat, without_marks};
+use crate::tools::path::{readable, without_marks};
 use crate::tools::{Caller, Refusal, ToolOutput, Toolbox, text_arg};
 
 const UNFIT_QUOTE: &str = "The owner's words around this quote are too short or not fit to be a memory by themselves; \
@@ -73,7 +73,7 @@ pub(super) fn saved(memory: &Memory) -> String {
         MemoryState::Active if memory.outside && memory.stated && memory.quote.as_ref() == Some(content) => {
             format!(
                 "Saved as memory {id} in the owner's own words, because outside content is in view: \"{}\"",
-                without_marks(&flat(content))
+                without_marks(&readable(content))
             )
         }
         MemoryState::Active => format!("Saved as memory {id}."),

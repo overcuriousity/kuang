@@ -102,7 +102,7 @@ passkeys = true
 # What Kuang remembers about you.
 # [app.memory]
 # enabled = true                 # false: no memory tools, nothing in prompts, no harvest
-# shown = 10                     # memories in a prompt at most; 0: none, they are only found by a search
+# shown = 10                     # memories in a prompt at most, in a tenth of context_size; 0: none, only a search finds them
 # harvest = true                 # look for facts in earlier conversations
 # merge = true                   # make one of two memories that say nearly the same; needs embeddings
 
