@@ -356,11 +356,15 @@ fn example() -> toml::Table {
 
 #[test]
 fn the_example_shows_the_settings_of_the_checks_with_their_defaults() {
-    let shown: Settings = example()["app"].clone().try_into().unwrap();
+    let app = &example()["app"];
+    let keys: Vec<&str> = app["checks"].as_table().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["answers", "workers"]);
+    assert!(app["roles"].get("checks").is_some());
+    let shown: Settings = app.clone().try_into().unwrap();
     assert_eq!(shown.checks, Checks::default());
     assert_eq!(shown.roles.checks, Roles::default().checks);
 
-    let decision = example()["app"]["decision"].as_table().unwrap().clone();
+    let decision = app["decision"].as_table().unwrap().clone();
     let keys: Vec<&str> = decision.keys().map(String::as_str).collect();
     assert_eq!(keys, ["active", "api_key", "base_url", "context_chars", "format", "model"]);
     let needed = decision.into_iter().filter(|(key, _)| ["base_url", "format", "model"].contains(&key.as_str()));

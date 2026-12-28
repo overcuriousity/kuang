@@ -33,7 +33,7 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 
 ## Checks
 
-A check is a step of the run whose answer it is about, made after the answer and before the run ends (`src/engine/check.rs`). So a restart, a stop and the limits treat it like any other step. It never fails a run, and `Store::end_check` saves the answers, the verdict and the one correction of a run in one transaction.
+A check is a step of the run whose answer it is about, made after the answer and before the run ends (`src/engine/check.rs`). So a restart and the limits treat it like any other step. A stop during the check of a chat answer ends the run as `done`, because the answer is there (`Store::stop_run`). It never fails a run, and `Store::end_check` saves the answers, the verdict and the one correction of a run in one transaction. `tests/kill_checks.rs` kills the server around it.
 
 - Code decides first which questions are open (`Question::open` in `src/checks/questions.rs`), then a judge answers them (`src/checks/judge.rs`). No usable answer is `unknown`, which corrects nothing and confirms nothing.
 - A wording in `prompts/checks/` and its thresholds and marks belong together: they are kept under the hash of the wording. After a change of one, the old ones no longer count, and the labels in `evals/checks.jsonl` for that question have to be read again.

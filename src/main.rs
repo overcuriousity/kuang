@@ -278,3 +278,52 @@ fn spawn_watchdog() {
         }
     });
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use kuang::config::Settings;
+
+    use super::*;
+
+    const README: &str = include_str!("../README.md");
+
+    fn blocks(kind: &str) -> Vec<&'static str> {
+        let start = format!("```{kind}\n");
+        README.split(&start).skip(1).map(|rest| rest.split("```").next().unwrap()).collect()
+    }
+
+    /// As a shell would, for the little that the README uses of one.
+    fn words(line: &str) -> Vec<String> {
+        let command = line.split(" <").next().unwrap();
+        let part = |(index, part): (usize, &str)| match index % 2 {
+            0 => part.split_whitespace().map(str::to_owned).collect(),
+            _ => vec![part.to_owned()],
+        };
+        command.split('"').enumerate().flat_map(part).collect()
+    }
+
+    #[test]
+    fn the_commands_in_the_readme_can_be_given() {
+        let in_text = README.split('`').skip(1).step_by(2);
+        let lines = blocks("sh").into_iter().flat_map(str::lines).chain(in_text);
+        let commands: Vec<&str> = lines.filter(|line| line.starts_with("kuang ")).collect();
+        assert!(commands.iter().any(|line| line.contains("eval tasks")), "{commands:?}");
+        for command in commands {
+            assert!(Cli::try_parse_from(words(command)).is_ok(), "{command}");
+        }
+    }
+
+    #[test]
+    fn the_settings_in_the_readme_can_be_read() {
+        let blocks = blocks("toml");
+        assert!(blocks.len() >= 3);
+        for block in blocks {
+            let app = block.parse::<toml::Table>().unwrap()["app"].clone();
+            let settings: Settings = app.try_into().unwrap();
+            if !settings.owner.is_empty() {
+                settings.validate().unwrap();
+            }
+        }
+    }
+}

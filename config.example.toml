@@ -91,7 +91,7 @@ passkeys = true
 # A decision model gives probabilities for the questions of the checks. It is sent parts of the conversation.
 # [app.decision]
 # format = "systemone"           # or "decisions"
-# base_url = "http://127.0.0.1:8080/v1"  # no user name or password in it
+# base_url = "http://127.0.0.1:8090/v1"  # no user name or password in it
 # api_key = "file:///run/secrets/decision-key"  # one under 8 characters is not hidden in replies and logs
 # model = "kev-4b"
 # active = false                 # false: its answers are only saved beside the language model's
