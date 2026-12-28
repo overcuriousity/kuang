@@ -52,7 +52,8 @@ if [ $name = systemctl ]; then
     enable|start|restart)
       [ "\$1" != enable ] || : >"$work/enabled"
       if [ "\$1 \$2" != "enable kuang" ]; then
-        [ -e "$work/dies-early" ] || { mkdir -p "$root/var/lib/private/kuang"; : >"$root/var/lib/private/kuang/kuang.sqlite"; }
+        # Each version leaves its mark in the data, as a migration does.
+        [ -e "$work/dies-early" ] || { mkdir -p "$root/var/lib/private/kuang"; "$root/usr/local/bin/kuang" --version >>"$root/var/lib/private/kuang/kuang.sqlite"; }
         [ ! -e "$work/dies-early" ] && [ ! -e "$work/dies-late" ] && : >"$work/active"
       fi ;;
     stop) rm -f "$work/active" ;;
@@ -118,6 +119,12 @@ installed() { "$root/usr/local/bin/kuang" --version | cut -d' ' -f2; }
 
 same_version() {
   grep -q "^# from $(installed)$" "$root/etc/systemd/system/kuang.service" || fail "$1: the program is $(installed), and the unit is not"
+  same_data "$1"
+}
+
+# An older version must not go on with data that a newer one has changed.
+same_data() {
+  [ "$(installed)" != 1.0.0 ] || ! grep -qs "1\.0\.1" "$root/var/lib/private/kuang/kuang.sqlite" || fail "$1: the data is that of 1.0.1"
 }
 
 says() { grep -q "$2" "$work/out" || fail "$1: does not say: $2"; }
@@ -228,6 +235,9 @@ run 1.0.1
 says "$at" "rolled back to 1.0.0"
 [ "$(installed)" = 1.0.0 ] || fail "$at: not back"
 [ -e "$work/active" ] || fail "$at: not running"
+same_data "$at"
+grep -q "1\.0\.0" "$root/var/lib/private/kuang/kuang.sqlite" || fail "$at: the data before the update is gone"
+grep -q "1\.0\.1" "$root/var/lib/private/kuang.failed."*/kuang.sqlite || fail "$at: the data of 1.0.1 is not kept"
 
 at="same version after a repair by hand"
 repaired
