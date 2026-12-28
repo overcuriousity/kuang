@@ -340,7 +340,10 @@ async fn a_question_that_the_settings_do_not_ask_says_why() {
     };
     assert_eq!(
         (&approval["input"], &approval["why"]),
-        (&task, &json!("A worker asks for this and not you. It adds a task that a worker does by itself."))
+        (
+            &task,
+            &json!("A worker asks for this and not you. It adds a task that a worker does by itself, daily at 09:00.")
+        )
     );
 
     // The chat then answers to the report of the worker, and asks for the same.

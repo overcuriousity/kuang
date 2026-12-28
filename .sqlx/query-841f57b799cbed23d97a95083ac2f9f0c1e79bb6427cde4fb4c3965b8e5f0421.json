@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", thread_id, content, status AS \"status: TaskStatus\", schedule, mode AS \"mode: TaskMode\",\n                  prompt, profile, outside AS \"outside: bool\", next_at AS \"next_at: OffsetDateTime\",\n                  fired AS \"fired: u32\", failures AS \"failures: u32\",\n                  last_fired_at AS \"last_fired_at: OffsetDateTime\", last_result, reason, asked_run,\n                  asked_message, asked_call, created_at AS \"created_at: OffsetDateTime\",\n                  ended_at AS \"ended_at: OffsetDateTime\", deleted_at AS \"deleted_at: OffsetDateTime\"\n           FROM tasks WHERE id = ?",
+  "query": "SELECT id AS \"id!\", thread_id, content, status AS \"status: TaskStatus\", schedule, mode AS \"mode: TaskMode\",\n                  prompt, profile, outside AS \"outside: bool\", result_outside AS \"result_outside: bool\", next_at AS \"next_at: OffsetDateTime\",\n                  fired AS \"fired: u32\", failures AS \"failures: u32\",\n                  last_fired_at AS \"last_fired_at: OffsetDateTime\", last_result, reason, asked_run,\n                  asked_message, asked_call, created_at AS \"created_at: OffsetDateTime\",\n                  ended_at AS \"ended_at: OffsetDateTime\", deleted_at AS \"deleted_at: OffsetDateTime\"\n           FROM tasks WHERE id = ?",
   "describe": {
     "columns": [
       {
@@ -103,8 +103,19 @@
         }
       },
       {
-        "name": "next_at: OffsetDateTime",
+        "name": "result_outside: bool",
         "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "result_outside"
+          }
+        }
+      },
+      {
+        "name": "next_at: OffsetDateTime",
+        "ordinal": 10,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -115,7 +126,7 @@
       },
       {
         "name": "fired: u32",
-        "ordinal": 10,
+        "ordinal": 11,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -126,7 +137,7 @@
       },
       {
         "name": "failures: u32",
-        "ordinal": 11,
+        "ordinal": 12,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -137,7 +148,7 @@
       },
       {
         "name": "last_fired_at: OffsetDateTime",
-        "ordinal": 12,
+        "ordinal": 13,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -148,7 +159,7 @@
       },
       {
         "name": "last_result",
-        "ordinal": 13,
+        "ordinal": 14,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -159,7 +170,7 @@
       },
       {
         "name": "reason",
-        "ordinal": 14,
+        "ordinal": 15,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -170,7 +181,7 @@
       },
       {
         "name": "asked_run",
-        "ordinal": 15,
+        "ordinal": 16,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -181,7 +192,7 @@
       },
       {
         "name": "asked_message",
-        "ordinal": 16,
+        "ordinal": 17,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -192,7 +203,7 @@
       },
       {
         "name": "asked_call",
-        "ordinal": 17,
+        "ordinal": 18,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -203,7 +214,7 @@
       },
       {
         "name": "created_at: OffsetDateTime",
-        "ordinal": 18,
+        "ordinal": 19,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -214,7 +225,7 @@
       },
       {
         "name": "ended_at: OffsetDateTime",
-        "ordinal": 19,
+        "ordinal": 20,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -225,7 +236,7 @@
       },
       {
         "name": "deleted_at: OffsetDateTime",
-        "ordinal": 20,
+        "ordinal": 21,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -248,6 +259,7 @@
       true,
       true,
       false,
+      false,
       true,
       false,
       false,
@@ -262,5 +274,5 @@
       true
     ]
   },
-  "hash": "804f52939b11f9c5bcfc0be219207a4f24fce27d773ce11bb77385c7bd2b5967"
+  "hash": "841f57b799cbed23d97a95083ac2f9f0c1e79bb6427cde4fb4c3965b8e5f0421"
 }

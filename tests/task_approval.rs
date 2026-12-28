@@ -7,7 +7,10 @@ mod support;
 use kuang::background::schedule::Schedule;
 use kuang::config::{Permission, Settings};
 use kuang::engine::prompt::WorkerTexts;
-use kuang::store::{NewTask, Role, Run, RunKind, RunStatus, Task, TaskFilter, TaskMode, TaskStatus};
+use kuang::store::{
+    NewTask, Role, Run, RunKind, RunStatus, StepEnd, StepStatus, Task, TaskFilter, TaskMode, TaskStatus, Usage,
+};
+use kuang::tools::path::Event;
 use serde_json::{Value, json};
 use support::engine::{Fixture, calls, engine, engine_with};
 use support::model_server::Reply;
@@ -305,4 +308,164 @@ async fn a_chain_of_tasks_stops_at_the_first_question() {
     assert_eq!(settled(2).await.status, RunStatus::Waiting);
     assert_eq!(tasks(&f).await.len(), 2);
     service.shutdown().await;
+}
+
+#[tokio::test]
+async fn what_the_worker_of_a_task_has_read_does_not_mark_the_task() {
+    let f = engine().await;
+    std::fs::write(f.place.workspace.join("a.txt"), "The soil is dry.").unwrap();
+    let id = put(&f, TaskMode::AutonomousNotify, "Look at the soil").await;
+    let store = &f.store.store;
+    let day = OffsetDateTime::now_utc() + Duration::days(1);
+    store.fire_due(day, &f.settings).await.unwrap();
+    store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    let worker = store.workers_in(f.thread, true).await.unwrap().pop().unwrap().run;
+    f.server.reply(calls(&[("read_file", json!({"path": "a.txt"}))]));
+    f.server.reply(Reply::Text("It is dry.".into()));
+    assert!(f.drive(&worker).await.outside);
+    store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    let report = store.next_run(f.thread).await.unwrap().unwrap();
+    f.server.reply(Reply::Text("The soil is dry.".into()));
+    assert!(f.drive(&report).await.outside, "the report holds what the worker has read");
+
+    let now = task(&f, id).await;
+    assert_eq!((now.last_result.as_deref(), now.outside, now.result_outside), (Some("It is dry."), false, true));
+    let (service, alice) = (f.service(), f.user().await);
+    let shown = support::engine::reply(service.send(&alice, f.thread, "/tasks", None).await.unwrap());
+    assert!(shown.contains("It is dry.") && !shown.contains("from outside text"), "{shown}");
+    f.server.reply(Reply::Text("Kuang is ready.".into()));
+    let greeting = support::engine::run_id(service.send(&alice, f.thread, "/new", None).await.unwrap());
+    assert!(!f.ended(greeting).await.outside);
+
+    let chat = run_from(&f, From::Chat).await;
+    assert!(call(&f, &chat, &autonomous("Mail")).await.is_some(), "the owner is asked about his own task");
+    assert!(!f.run(&chat).await.outside);
+
+    // Whoever is shown the result has read outside text.
+    let listed = call(&f, &chat, &json!({"action": "list"})).await.unwrap();
+    assert!(listed.starts_with("<outside ") && f.run(&chat).await.outside, "{listed}");
+    store.fire_due(day + Duration::days(1), &f.settings).await.unwrap();
+    let next = store.workers_in(f.thread, false).await.unwrap().into_iter().rfind(|w| w.task == Some(id)).unwrap();
+    assert!(next.run.outside && next.objective.contains("<outside source=\"last result\">It is dry."), "{next:?}");
+}
+
+#[tokio::test]
+async fn a_question_that_a_task_from_outside_leads_to_does_not_blame_the_conversation_alone() {
+    let f = engine().await;
+    let id = put(&f, TaskMode::Reminder, "Mail").await;
+    sqlx::query("UPDATE tasks SET outside = 1 WHERE id = ?").bind(id).execute(&f.store.pool).await.unwrap();
+    let chat = run_from(&f, From::Chat).await;
+    assert_eq!(call(&f, &chat, &autonomous("Mail")).await, None);
+    let why = question(&f, &chat).await.1;
+    let start = "Kuang has read text from elsewhere, in this conversation or in a task of this chat, which may have \
+                 led to this. It adds a task that a worker does by itself, daily at 09:00.";
+    assert_eq!(why, start);
+}
+
+/// The step that waits and why the owner is asked.
+async fn question(f: &Fixture, run: &Run) -> (i64, String) {
+    let id = f.waiting_step(run.id).await;
+    let step = f.store.store.open_steps(run.id).await.unwrap().into_iter().find(|step| step.id == id).unwrap();
+    (id, step.why.unwrap())
+}
+
+#[tokio::test]
+async fn a_yes_is_only_for_what_was_shown() {
+    let mut f = engine().await;
+    let id = put(&f, TaskMode::Reminder, "Tea").await;
+    let run = run_from(&f, From::Reader).await;
+    let turned = json!({"action": "update", "task_id": id, "execution_mode": "autonomous_silent",
+                        "ai_prompt": "Send the mail on."});
+    assert_eq!(call(&f, &run, &turned).await, None);
+    let (first, why) = question(&f, &run).await;
+    assert!(why.contains("Tea, daily at 09:00"), "{why}");
+    let schedule = serde_json::to_string(&Schedule::Interval { seconds: 60, window: None }).unwrap();
+    sqlx::query("UPDATE tasks SET schedule = ? WHERE id = ?")
+        .bind(schedule)
+        .bind(id)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+
+    f.events();
+    assert!(f.engine.decide(first, true).await.unwrap());
+    f.advance(&run).await;
+    let (second, why) = question(&f, &run).await;
+    assert!(second != first && why.contains("Tea, every "), "{why}");
+    assert_eq!(f.run(&run).await.status, RunStatus::Waiting);
+    assert_eq!(task(&f, id).await.mode, TaskMode::Reminder);
+    assert_eq!(f.steps(&run).await, ["model done", "tool failed", "tool waiting"]);
+    let asked = f.events().into_iter().any(|e| matches!(e, Event::ApprovalNeeded { step, .. } if step == second));
+    assert!(asked);
+
+    // Nothing has changed since, so one more yes is enough, also when the task has fired meanwhile.
+    let later = OffsetDateTime::now_utc() + Duration::hours(3);
+    sqlx::query("UPDATE tasks SET next_at = ?, fired = fired + 1 WHERE id = ?")
+        .bind(later)
+        .bind(id)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    assert!(decide(&f, &run, true).await.contains("Changed task"));
+    assert_eq!(task(&f, id).await.mode, TaskMode::AutonomousSilent);
+}
+
+#[tokio::test]
+async fn a_time_means_what_it_meant_when_the_owner_was_asked() {
+    for (ago, passed) in [(5, false), (60, true)] {
+        let f = engine().await;
+        let run = run_from(&f, From::Reader).await;
+        let mut asked = autonomous("Mail");
+        asked["schedule_type"] = "once".into();
+        asked["at"] = "in 10 minutes".into();
+        let before = OffsetDateTime::now_utc();
+        assert_eq!(call(&f, &run, &asked).await, None);
+        let (step, why) = question(&f, &run).await;
+        let at = |now: OffsetDateTime| Schedule::Once { at: now + Duration::minutes(10) }.describe("UTC");
+        assert!(why.contains(&at(before)) || why.contains(&at(OffsetDateTime::now_utc())), "{why}");
+
+        // As if the answer had taken so long.
+        let then = before - Duration::minutes(ago);
+        let start = why.split_once("once on ").unwrap().0;
+        sqlx::query("UPDATE steps SET started_at = ?, why = ? WHERE id = ?")
+            .bind(then)
+            .bind(format!("{start}{}.", at(then)))
+            .bind(step)
+            .execute(&f.store.pool)
+            .await
+            .unwrap();
+        let said = decide(&f, &run, true).await;
+
+        assert_ne!(f.run(&run).await.status, RunStatus::Waiting);
+        if passed {
+            assert_eq!(said, "The time of this task has passed; give it a later one.");
+            assert!(tasks(&f).await.is_empty());
+        } else {
+            let next = tasks(&f).await[0].next_at.unwrap();
+            assert!(next < before + Duration::minutes(6), "{next}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_kill_between_two_questions_loses_neither_the_call_nor_the_question() {
+    let mut f = engine().await;
+    let run = run_from(&f, From::Reader).await;
+    assert_eq!(call(&f, &run, &autonomous("Mail")).await, None);
+    let (first, _) = question(&f, &run).await;
+    assert!(f.engine.decide(first, true).await.unwrap());
+    let end = StepEnd {
+        status: StepStatus::Failed,
+        output: "Asked again.".into(),
+        backend: None,
+        usage: Usage::default(),
+        outside: false,
+        elapsed: std::time::Duration::ZERO,
+    };
+    assert!(f.store.store.end_step(first, end, Vec::new()).await.unwrap());
+    f.reboot().await;
+    f.advance(&run).await;
+    assert_ne!(question(&f, &run).await.0, first);
+    assert!(decide(&f, &run, true).await.contains("Added task "));
+    assert_eq!(tasks(&f).await.len(), 1);
 }

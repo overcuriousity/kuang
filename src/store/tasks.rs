@@ -48,8 +48,10 @@ pub struct Task {
     pub mode: TaskMode,
     pub prompt: Option<String>,
     pub profile: Option<String>,
-    /// What it says, or what came of it, may have come from outside.
+    /// What it says may have come from outside.
     pub outside: bool,
+    /// What came of it, or why it was completed, may have come from outside.
+    pub result_outside: bool,
     /// Of a task that is not active, when it would have been due.
     pub next_at: Option<OffsetDateTime>,
     /// Without the times that were left out.
@@ -203,7 +205,7 @@ impl Store {
     pub async fn complete_task(&self, id: i64, reason: &str, outside: bool) -> Result<bool, Error> {
         let now = OffsetDateTime::now_utc();
         let done = sqlx::query!(
-            "UPDATE tasks SET status = 'completed', reason = ?, outside = outside OR ?, ended_at = ?
+            "UPDATE tasks SET status = 'completed', reason = ?, result_outside = result_outside OR ?, ended_at = ?
              WHERE id = ? AND status IN ('active','paused')",
             reason,
             outside,
@@ -389,6 +391,7 @@ impl Store {
             TaskRow,
             r#"SELECT id AS "id!", thread_id, content, status AS "status: TaskStatus", schedule,
                       mode AS "mode: TaskMode", prompt, profile, outside AS "outside: bool",
+                      result_outside AS "result_outside: bool",
                       next_at AS "next_at: OffsetDateTime", fired AS "fired: u32", failures AS "failures: u32",
                       last_fired_at AS "last_fired_at: OffsetDateTime", last_result, reason, asked_run, asked_message,
                       asked_call, created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime",
@@ -475,6 +478,7 @@ pub(super) struct TaskRow {
     pub(super) prompt: Option<String>,
     pub(super) profile: Option<String>,
     pub(super) outside: bool,
+    pub(super) result_outside: bool,
     pub(super) next_at: Option<OffsetDateTime>,
     pub(super) fired: u32,
     pub(super) failures: u32,
@@ -501,6 +505,7 @@ impl From<TaskRow> for Task {
             prompt: r.prompt,
             profile: r.profile,
             outside: r.outside,
+            result_outside: r.result_outside,
             next_at: r.next_at,
             fired: r.fired,
             failures: r.failures,
@@ -537,7 +542,7 @@ pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Ta
     Ok(sqlx::query_as!(
         TaskRow,
         r#"SELECT id AS "id!", thread_id, content, status AS "status: TaskStatus", schedule, mode AS "mode: TaskMode",
-                  prompt, profile, outside AS "outside: bool", next_at AS "next_at: OffsetDateTime",
+                  prompt, profile, outside AS "outside: bool", result_outside AS "result_outside: bool", next_at AS "next_at: OffsetDateTime",
                   fired AS "fired: u32", failures AS "failures: u32",
                   last_fired_at AS "last_fired_at: OffsetDateTime", last_result, reason, asked_run,
                   asked_message, asked_call, created_at AS "created_at: OffsetDateTime",

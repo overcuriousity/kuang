@@ -81,7 +81,9 @@ CREATE TABLE tasks (
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','paused','completed','deleted')),
   schedule TEXT,                 -- JSON of Schedule; NULL for a goal without a time
   mode TEXT NOT NULL CHECK (mode IN ('reminder','autonomous_notify','autonomous_silent')),
-  prompt TEXT, profile TEXT, outside INTEGER NOT NULL DEFAULT 0,
+  prompt TEXT, profile TEXT,
+  outside INTEGER NOT NULL DEFAULT 0,         -- of what it says
+  result_outside INTEGER NOT NULL DEFAULT 0,  -- of last_result and reason
   next_at TEXT, fired INTEGER NOT NULL DEFAULT 0,
   failures INTEGER NOT NULL DEFAULT 0,  -- in a row, of autonomous runs
   last_fired_at TEXT, last_result TEXT, reason TEXT,

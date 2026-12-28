@@ -1455,7 +1455,8 @@ async fn the_terminal_says_why_it_asks_what_the_settings_do_not_ask() {
     s.model.reply(calls(&[("task", task.clone())]));
     s.app.st.service.resume().await.unwrap();
     let step = number_of_question(&terminal, 1).await;
-    let why = "}\nA worker asks for this and not you. It adds a task that a worker does by itself.\nWorker ";
+    let why =
+        "}\nA worker asks for this and not you. It adds a task that a worker does by itself, daily at 09:00.\nWorker ";
     assert!(terminal.shown().contains(why), "{}", terminal.shown());
 
     s.model.reply(text("It is planned."));
@@ -1470,7 +1471,8 @@ async fn the_terminal_says_why_it_asks_what_the_settings_do_not_ask() {
     s.model.reply(text("Then not."));
     let mut terminal = Terminal::open(&s, "chat 'go on'");
     terminal.wait_for("[y/N] ").await;
-    let why = "}\nKuang has read text from elsewhere in this conversation, which may have led to this. It adds a task";
+    let why = "}\nKuang has read text from elsewhere, in this conversation or in a task of this chat, which may have led to \
+               this. It adds a task";
     assert!(terminal.shown().contains(why), "{}", terminal.shown());
     terminal.type_in("\n");
     assert_eq!(terminal.end().await.0, 0);

@@ -18,6 +18,7 @@ use std::sync::LazyLock;
 use oc_kit::OcError;
 use regex::Regex;
 use serde_json::{Map, Value};
+use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Permission, Settings};
@@ -62,6 +63,8 @@ pub struct Caller<'a> {
     pub scope: &'a Scope,
     /// The run has seen outside content, which then may be in what it writes.
     pub outside: bool,
+    /// When the call was made or, if the owner was asked, what he was shown. Its times count from here.
+    pub said_at: OffsetDateTime,
     pub run: i64,
     /// The one of the assistant that holds the call.
     pub message: i64,

@@ -390,28 +390,21 @@ impl Toolbox {
     }
 
     async fn manage(&self, args: &Map<String, Value>, caller: Caller<'_>) -> Result<ToolOutput, Refusal> {
-        let now = OffsetDateTime::now_utc();
-        let asked = Asked::read(args, now, &self.timezone)?;
+        let asked = Asked::read(args, caller.said_at, &self.timezone)?;
         let thread = self.chat_thread(caller).await?;
         match asked {
-            Asked::Add(draft) => self.add_task(draft, thread, caller, now).await,
+            Asked::Add(draft) => self.add_task(draft, thread, caller).await,
             Asked::List(filter) => {
                 let tasks = self.store.tasks_in(thread, filter).await?;
                 Ok(list(tasks, filter, &self.timezone))
             }
-            Asked::To(id, act) => self.act(id, act, thread, caller, now).await,
+            Asked::To(id, act) => self.act(id, act, thread, caller).await,
         }
     }
 
-    async fn add_task(
-        &self,
-        draft: Draft,
-        thread: i64,
-        caller: Caller<'_>,
-        now: OffsetDateTime,
-    ) -> Result<ToolOutput, Refusal> {
+    async fn add_task(&self, draft: Draft, thread: i64, caller: Caller<'_>) -> Result<ToolOutput, Refusal> {
         let asked = AskedBy { run: caller.run, message: caller.message, call: caller.call.to_owned() };
-        let id = self.save_task(draft, thread, caller.outside, Some(asked), now).await?;
+        let id = self.save_task(draft, thread, caller.outside, Some(asked)).await?;
         Ok(self.added(id).await?)
     }
 
@@ -421,14 +414,14 @@ impl Toolbox {
         thread: i64,
         outside: bool,
         asked: Option<AskedBy>,
-        now: OffsetDateTime,
     ) -> Result<i64, Refusal> {
         if draft.mode != TaskMode::Reminder {
             self.usable_profile(draft.profile.as_deref())?;
         }
         let Draft { content, schedule, mode, prompt, profile } = draft;
         let task = NewTask { thread, content, schedule, mode, prompt, profile, outside, asked };
-        let (Added::New(id) | Added::Already(id)) = self.store.add_task(task, now, &self.timezone).await?;
+        let (Added::New(id) | Added::Already(id)) =
+            self.store.add_task(task, OffsetDateTime::now_utc(), &self.timezone).await?;
         Ok(id)
     }
 
@@ -436,7 +429,7 @@ impl Toolbox {
     pub(crate) async fn add_for_user(&self, thread: i64, args: Map<String, Value>) -> Result<i64, Refusal> {
         let now = OffsetDateTime::now_utc();
         match self.read_for_user("add", None, args, now)? {
-            Asked::Add(draft) => self.save_task(draft, thread, false, None, now).await,
+            Asked::Add(draft) => self.save_task(draft, thread, false, None).await,
             Asked::List(_) | Asked::To(..) => Err(Error::Impossible.into()),
         }
     }
@@ -504,16 +497,9 @@ impl Toolbox {
         Err(format!("A worker with the profile {profile} would have no tool; {instead}.").into())
     }
 
-    async fn act(
-        &self,
-        id: i64,
-        act: Act,
-        thread: i64,
-        caller: Caller<'_>,
-        now: OffsetDateTime,
-    ) -> Result<ToolOutput, Refusal> {
+    async fn act(&self, id: i64, act: Act, thread: i64, caller: Caller<'_>) -> Result<ToolOutput, Refusal> {
         let task = self.task_in(thread, id, act == Act::Delete).await?;
-        self.apply(&task, act, caller.outside, now).await
+        self.apply(&task, act, caller.outside, caller.said_at).await
     }
 
     /// The task of this number, if it belongs to the chat thread.
@@ -536,13 +522,15 @@ impl Toolbox {
     }
 
     /// Does this to a task that the one who asks may change. `outside`: what is asked for may have come from outside.
+    /// The times in it count from `said_at`.
     pub(crate) async fn apply(
         &self,
         task: &Task,
         act: Act,
         outside: bool,
-        now: OffsetDateTime,
+        said_at: OffsetDateTime,
     ) -> Result<ToolOutput, Refusal> {
+        let now = OffsetDateTime::now_utc();
         let (store, timezone, id) = (&self.store, &self.timezone, task.id);
         let mut effect = String::new();
         if matches!(act, Act::Pause | Act::Complete(_) | Act::Delete)
@@ -565,7 +553,7 @@ impl Toolbox {
             (Act::Resume, TaskStatus::Active) => return already("is active"),
             (Act::Resume, TaskStatus::Paused) => ("Resumed", store.resume_task(id, now, timezone).await?),
             (Act::Update(edit), _) => {
-                let change = TaskChange { outside, ..self.usable_change(edit, task, now)? };
+                let change = TaskChange { outside, ..self.usable_change(edit, task, said_at)? };
                 effect = effects(&change, task);
                 ("Changed", store.change_task(id, change, now, timezone).await?)
             }
@@ -686,7 +674,11 @@ pub(crate) fn list(mut tasks: Vec<Task>, filter: TaskFilter, timezone: &str) -> 
         }
         chars = (chars / 2).max(FEWEST_CHARS);
     };
-    ToolOutput { text: shorten(&text, MAX_CHARS), ok: true, outside: tasks.iter().any(|task| task.outside) }
+    ToolOutput {
+        text: shorten(&text, MAX_CHARS),
+        ok: true,
+        outside: tasks.iter().any(|task| task.outside || task.result_outside),
+    }
 }
 
 /// With so many characters of each of its texts.

@@ -209,7 +209,7 @@ async fn fire_in(
                         needs: Vec::new(),
                         not_before: None,
                         run_if_failed: false,
-                        outside: task.outside,
+                        outside: task.outside || task.result_outside,
                     };
                     spawn_in(db, &worker, now).await?;
                     // One that is not due again is completed when its workflow ends.
@@ -302,7 +302,7 @@ fn objective(task: &TaskRow, timezone: &str) -> String {
     let mut text = format!("{prompt}\n\nThis task has run {} {times}, last on {}.", task.fired, local(last, timezone));
     if let Some(result) = &task.last_result {
         let result = shorten(result, RESULT_CHARS);
-        let result = if task.outside { marked("last result", &result) } else { result };
+        let result = if task.result_outside { marked("last result", &result) } else { result };
         text.push_str(&format!(" Last result: {result}"));
     }
     text
@@ -374,6 +374,7 @@ pub(super) struct Subject {
     pub(super) thread_id: i64,
     pub(super) content: String,
     pub(super) mode: TaskMode,
+    /// Of what is told of it here.
     pub(super) outside: bool,
     pub(super) status: TaskStatus,
 }
@@ -408,11 +409,11 @@ pub(super) async fn take_result(
     .await?;
     Ok(sqlx::query_as!(
         Subject,
-        r#"UPDATE tasks SET last_result = ?, outside = outside OR ?,
+        r#"UPDATE tasks SET last_result = ?, result_outside = ?,
                             failures = CASE ? WHEN 'done' THEN 0 WHEN 'cancelled' THEN failures ELSE failures + 1 END
            WHERE id = ?
-           RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode", outside AS "outside: bool",
-                     status AS "status: TaskStatus""#,
+           RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode",
+                     (outside OR result_outside) AS "outside!: bool", status AS "status: TaskStatus""#,
         result,
         outside,
         status,

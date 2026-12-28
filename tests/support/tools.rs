@@ -12,6 +12,7 @@ use kuang::engine::scope::Scope;
 use kuang::tools::redact::Redactor;
 use kuang::tools::{Caller, ToolOutput, Toolbox};
 use serde_json::Value;
+use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use super::TestStore;
@@ -54,7 +55,7 @@ impl Tools {
 
     /// A call of the owner's chat.
     pub fn owner(&self) -> Caller<'_> {
-        Caller { scope: &self.scope, outside: false, run: 1, message: 1, call: "c" }
+        Caller { scope: &self.scope, outside: false, said_at: OffsetDateTime::now_utc(), run: 1, message: 1, call: "c" }
     }
 
     pub fn names(&self) -> Vec<&str> {

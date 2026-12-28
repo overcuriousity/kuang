@@ -439,8 +439,10 @@ pub(super) struct TaskView {
     pub(super) execution_mode: TaskMode,
     pub(super) ai_prompt: Option<String>,
     pub(super) profile: Option<String>,
-    /// What it says, or what came of it, may have come from elsewhere than you.
+    /// What it says may have come from elsewhere than you.
     pub(super) outside: bool,
+    /// What came of it, or why it was completed, may have come from elsewhere than you.
+    pub(super) result_outside: bool,
     pub(super) fired: u32,
     /// How many of its workers have failed since one succeeded.
     pub(super) failures: u32,
@@ -470,6 +472,7 @@ impl TaskView {
             ai_prompt: task.prompt,
             profile: task.profile,
             outside: task.outside,
+            result_outside: task.result_outside,
             fired: task.fired,
             failures: task.failures,
             last_fired_at: task.last_fired_at,

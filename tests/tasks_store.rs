@@ -817,7 +817,8 @@ async fn what_a_task_has_seen_from_outside_stays_marked() {
     assert!(f.t.store.end_run(worker, RunStatus::Done, None).await.unwrap());
     let report = f.settle("2026-12-27 09:02").await.queued.remove(0);
     assert!(report.outside);
-    assert!(f.task(id).await.outside);
+    let task = f.task(id).await;
+    assert!(task.result_outside && !task.outside, "the task itself is as the owner wrote it");
 
     f.fire("2026-12-28 09:00").await;
 

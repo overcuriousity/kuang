@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
+use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Permission, Settings};
@@ -23,6 +24,7 @@ use crate::tools::workers::{MOST_HOPS, MOST_OPEN};
 use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox, translate};
 
 const DECLINED: &str = "The owner declined this call.";
+const ASKED_ANEW: &str = "The task has changed since you were asked, so you are asked again.";
 const NO_OWNER: &str =
     "This call needs the approval of the owner, who is not part of this conversation; go on without it.";
 /// The others would open the workspace of the owner.
@@ -270,12 +272,16 @@ impl ToolPath {
         };
         let line = line(&def.name, &input);
 
-        // What the owner has approved is not asked again.
-        let why = if def.name == TASK && approved.is_none() {
+        let shown = earlier.filter(|_| approved.is_some());
+        // A time such as `09:00` means what it meant when the owner was asked.
+        let said_at = shown.map_or_else(OffsetDateTime::now_utc, |step| step.started_at);
+        let why = if def.name == TASK {
             // Read now, because an earlier call of the same answer may have brought outside content in.
             let now = self.store.run(run.id).await?;
-            match self.tools.needs_consent(&args, &now, scope).await {
+            match self.tools.needs_consent(&args, &now, scope, said_at).await {
                 Ok(why) => why,
+                // The tool refuses it with the same sentence.
+                Err(_) if approved.is_some() => None,
                 Err(sentence) => {
                     let sentence = self.redactor.clean(&sentence);
                     self.store.reject_call(run.id, &name, &id, &input, &sentence).await?;
@@ -285,6 +291,17 @@ impl ToolPath {
         } else {
             None
         };
+        // The task can have changed since the owner was asked, and the yes was not for that. A kill before the new
+        // question leaves a call without a step, which is asked about as any other.
+        let outdated = shown.filter(|step| why.is_some() && why != step.why);
+        if let Some(step) = outdated {
+            let end = ended(StepStatus::Failed, ASKED_ANEW.to_owned(), false, Duration::ZERO);
+            if !self.store.end_step(step.id, end, Vec::new()).await? {
+                return Ok(Outcome::Cancelled);
+            }
+            self.send(run, Event::ToolEnded { step: step.id, ok: false });
+        }
+        let approved = approved.filter(|_| outdated.is_none());
 
         let step = match approved {
             Some(step) => {
@@ -310,7 +327,7 @@ impl ToolPath {
         // Read now, because an earlier call of the same answer may have brought outside content in.
         let caller = {
             let outside = self.store.run(run.id).await?.outside;
-            Caller { scope, outside, run: run.id, message, call: &id }
+            Caller { scope, outside, said_at, run: run.id, message, call: &id }
         };
         let began = Instant::now();
         let output = self.tools.run(&def.name, &args, caller, cancel).await;
