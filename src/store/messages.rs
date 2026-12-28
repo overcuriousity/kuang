@@ -275,8 +275,9 @@ pub(crate) fn answer(messages: Vec<Message>) -> Option<Answer> {
 pub(crate) fn final_answer(messages: Vec<Message>) -> Option<Answer> {
     let is_corrected = |m: &Message| m.role == Role::User && m.hidden && is_correction(&m.content);
     let Some(at) = messages.iter().position(is_corrected) else { return answer(messages) };
+    let is_unfinished = messages.last().is_some_and(|m| m.hidden && asks_to_go_on(&m.content));
     let before = messages[..at].to_vec();
-    answer(messages).filter(|second| !second.continues).or_else(|| answer(before))
+    answer(messages).filter(|_| !is_unfinished).or_else(|| answer(before))
 }
 
 /// It stays in the table, like the messages.

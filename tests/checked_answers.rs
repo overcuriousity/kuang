@@ -14,7 +14,7 @@ use kuang::store::{CheckAnswer, CheckFilter, NewMessage, Question, Run, RunStatu
 use kuang::tools::path::Event;
 use oc_kit::config::OcConfig;
 use serde_json::{Value, json};
-use support::engine::{Fixture, calls, engine, engine_with, run_id, until};
+use support::engine::{Fixture, calls, cut_off_call, engine, engine_with, run_id, until};
 use support::llm::{Waits, config, nowhere};
 use support::model_server::{ModelServer, Reply};
 use support::tools::Site;
@@ -278,6 +278,23 @@ async fn cancelling_the_correction_ends_the_run_as_cancelled() {
 
     assert_eq!(f.store.store.run(run).await.unwrap().status, RunStatus::Cancelled);
     assert_eq!(ends(&f.events()), [RunStatus::Cancelled]);
+}
+
+#[tokio::test]
+async fn cancelling_after_half_a_call_of_the_correction_leaves_the_first_answer() {
+    let f = checking().await;
+    let (service, alice) = (f.service(), f.user().await);
+    f.server.reply(text(CLAIM));
+    f.server.reply(claimed_task("set the reminder"));
+    f.server.reply(cut_off_call("Let me do it."));
+    f.server.reply(Reply::Slow(Duration::from_secs(60)));
+    let run = run_id(service.send(&alice, f.thread, "Wake me at nine.", None).await.unwrap());
+    until(|| f.server.requests().len() == 4).await;
+
+    service.cancel(&alice, run).await.unwrap();
+
+    assert_eq!(f.store.store.run(run).await.unwrap().status, RunStatus::Cancelled);
+    assert_eq!(reply_of(&f, run).await.as_deref(), Some(CLAIM));
 }
 
 #[tokio::test]
@@ -737,7 +754,7 @@ type Ending = (&'static str, fn(&mut Settings), fn() -> Vec<Reply>);
 
 #[tokio::test]
 async fn a_correction_without_an_answer_leaves_the_first_one() {
-    let endings: [Ending; 6] = [
+    let endings: [Ending; 9] = [
         ("the model server fails", |_| {}, || vec![Reply::Status(500, "{}".into())]),
         ("no more rounds", |s| s.limits.rounds = 2, || vec![write()]),
         // The answer, the check and the call take 18 tokens each.
@@ -748,6 +765,17 @@ async fn a_correction_without_an_answer_leaves_the_first_one() {
             "a text beside a call",
             |s| s.limits.rounds = 2,
             || vec![Reply::Calls(Some("Let me do it.".into()), vec![("read_file".into(), "{}".into())])],
+        ),
+        ("a text beside half a call", |s| s.limits.rounds = 2, || vec![cut_off_call("Let me do it.")]),
+        (
+            "a text beside half a call, then a server that fails",
+            |_| {},
+            || vec![cut_off_call("Let me do it."), Reply::Status(500, "{}".into())],
+        ),
+        (
+            "a text beside half a call, then empty answers",
+            |_| {},
+            || vec![cut_off_call("Let me do it."), Reply::Empty, Reply::Empty, Reply::Empty],
         ),
     ];
     for (name, change, replies) in endings {
@@ -766,6 +794,17 @@ async fn a_correction_without_an_answer_leaves_the_first_one() {
         let claim = f.messages(&run).await[1].id;
         assert_eq!(f.store.store.flagged(f.thread).await.unwrap(), [(claim, Question::ClaimedTask)], "{name}");
     }
+}
+
+#[tokio::test]
+async fn a_text_beside_half_a_call_stays_the_reply_of_a_run_without_a_correction() {
+    let f = checking_with(|s| s.limits.rounds = 1).await;
+    f.server.reply(cut_off_call("Let me do it."));
+
+    let run = f.ask("Write it down.").await;
+
+    assert_eq!(run.status, RunStatus::Failed);
+    assert_eq!(reply_of(&f, run.id).await.as_deref(), Some("Let me do it."));
 }
 
 #[tokio::test]

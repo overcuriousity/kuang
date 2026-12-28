@@ -19,7 +19,7 @@ use kuang::store::{
 use oc_kit::config::OcConfig;
 use serde_json::{Value, json};
 use support::api::token;
-use support::engine::{Fixture, calls, engine_with, reply, run_id, until};
+use support::engine::{Fixture, calls, cut_off_call, engine_with, reply, run_id, until};
 use support::model_server::Reply;
 use support::tools::Site;
 use support::{app_with, body};
@@ -397,8 +397,9 @@ async fn a_second_result_that_is_not_judged_does_not_keep_the_first_verdict() {
 #[tokio::test]
 async fn a_correction_that_brings_no_second_result_leaves_the_first_with_its_verdict() {
     let empty = || vec![Reply::Empty, Reply::Empty, Reply::Empty];
-    let failing = [vec![Reply::Status(400, "{}".into())], empty(), vec![Reply::Truncated("Du".into())]];
-    for (rounds, replies_after) in [10, 10, 2].into_iter().zip(failing) {
+    let half_a_call = vec![cut_off_call("Let me dig.")];
+    let failing = [vec![Reply::Status(400, "{}".into())], empty(), vec![Reply::Truncated("Du".into())], half_a_call];
+    for (rounds, replies_after) in [10, 10, 2, 2].into_iter().zip(failing) {
         let f = checking_with(|s| s.workers.rounds = rounds).await;
         let worker = worker(&f, "Dig").await;
         replies(&f, corrected().into_iter().take(2).chain(replies_after));
