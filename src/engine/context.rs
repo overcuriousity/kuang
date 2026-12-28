@@ -5,8 +5,8 @@ use std::ops::Range;
 
 use serde_json::{Value, json};
 
+use crate::engine::asks_to_go_on;
 use crate::engine::prompt::{is_report, summary_text};
-use crate::engine::{asks_to_go_on, is_correction};
 pub use crate::llm::estimate;
 use crate::llm::estimate_message;
 use crate::store::{Message, Role, Summary};
@@ -34,7 +34,7 @@ pub(super) fn cut(messages: &[Message], keep_recent: usize, run: Option<i64>) ->
     let end = earlier.min(messages.len().saturating_sub(keep_recent));
     match messages.get(..=end) {
         Some(messages) => {
-            let begins = |m: &Message| m.role == Role::User && !(m.hidden && is_correction(&m.content));
+            let begins = |m: &Message| m.role == Role::User && !m.correction;
             messages.iter().rposition(begins).unwrap_or(0)
         }
         None => end,
@@ -340,7 +340,6 @@ mod tests {
     use time::OffsetDateTime;
 
     use super::*;
-    use crate::store::Question;
     use crate::tools::path::marked;
 
     #[test]
@@ -350,13 +349,12 @@ mod tests {
             hidden,
             ..crate::engine::compact::question(content.to_owned())
         };
-        let corrected = Question::ClaimedTask.correction();
         let messages = [
             message(Role::User, "Wake me.", false),
             message(Role::Assistant, "I will.", false),
             message(Role::User, "At nine.", false),
             message(Role::Assistant, "It is set.", false),
-            message(Role::User, corrected, true),
+            Message { correction: true, ..message(Role::User, "Nothing was set.", true) },
             message(Role::Assistant, "It is not set.", false),
         ];
         assert_eq!((0..6).map(|keep| cut(&messages, keep, None)).collect::<Vec<_>>(), [6, 2, 2, 2, 2, 0]);
@@ -374,6 +372,7 @@ mod tests {
             call_id: None,
             hidden: false,
             outside: true,
+            correction: false,
             created_at: OffsetDateTime::UNIX_EPOCH,
         };
         let messages: Vec<Message> = (0..200).map(message).collect();

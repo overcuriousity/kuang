@@ -149,9 +149,10 @@ async fn a_result_that_misses_the_objective_is_corrected_and_judged_again() {
     f.drive(&worker).await;
 
     assert_eq!(finding(&f, &worker).await, (RunStatus::Done, Verdict::Met, Some("Dug.".into())));
-    let correction = "Your result does not reach the objective yet.\nReason: Nothing was dug.\nGo on until it is \
-                      reached, and then give the whole result again, not only the new part. If it cannot be reached, \
-                      say what stands in the way.";
+    let correction = "Your result does not reach the objective yet.\nReason: Nothing was dug.\nIf it is \
+                      reached after all, change nothing and give the whole result again.\nOtherwise go on until it is \
+                      reached. Do not repeat a call that already did its work. Then give the whole result again, not \
+                      only the new part. If it cannot be reached, say what stands in the way.";
     assert_eq!(hidden(&f, &worker).await, [correction]);
     assert_eq!(told(&f.server.requests()[2]), correction);
     let report = report(&f).await;
@@ -170,8 +171,48 @@ async fn a_result_that_misses_the_objective_twice_is_reported_as_not_confirmed()
     assert_eq!(f.server.requests().len(), 4, "there is one correction");
     assert_eq!(finding(&f, &worker).await, (RunStatus::Done, Verdict::NotMet, Some("Still no hole.".into())));
     let id = worker.id;
-    let wanted = format!("[WORKER {id} NOT CONFIRMED: Still no hole]\n\nWorker {id} (Dig): not confirmed.\nDug!");
+    let wanted = format!(
+        "[WORKER {id} NOT CONFIRMED: Still no hole]\n\nWorker {id} (Dig): not confirmed. Its first result is at /runs/{id}.\nDug!"
+    );
     assert_eq!(report(&f).await, wanted);
+}
+
+#[tokio::test]
+async fn without_corrections_a_missed_objective_is_only_reported() {
+    let f = checking_with(|s| s.checks.correct = false).await;
+    let worker = worker(&f, "Dig").await;
+    replies(&f, [text("I will."), judge("not_met", "No hole.")]);
+
+    f.drive(&worker).await;
+
+    assert_eq!((f.server.requests().len(), hidden(&f, &worker).await.len()), (2, 0));
+    assert_eq!(finding(&f, &worker).await, (RunStatus::Done, Verdict::NotMet, Some("No hole.".into())));
+    let id = worker.id;
+    let wanted = format!("[WORKER {id} NOT CONFIRMED: No hole]\n\nWorker {id} (Dig): not confirmed.\nI will.");
+    assert_eq!(report(&f).await, wanted);
+}
+
+#[tokio::test]
+async fn a_worker_that_fails_after_its_correction_has_done_something_has_failed() {
+    let dig = || calls(&[("write_file", json!({"path": "hole.txt", "content": "deep"}))]);
+    let empty = || vec![Reply::Empty, Reply::Empty, Reply::Empty];
+    for (rounds, sentence, replies_after) in [
+        (10, "400", vec![Reply::Status(400, "{}".into())]),
+        (10, "returned nothing three times", empty()),
+        (3, "Stopped after 3 rounds.", vec![dig()]),
+    ] {
+        let f = checking_with(|s| s.workers.rounds = rounds).await;
+        let worker = worker(&f, "Dig").await;
+        replies(&f, corrected().into_iter().take(2).chain([dig()]).chain(replies_after));
+
+        let ended = f.drive(&worker).await;
+
+        assert_eq!(ended.status, RunStatus::Failed, "{sentence}");
+        assert!(ended.error.as_deref().unwrap().contains(sentence), "{:?}", ended.error);
+        assert_eq!(finding(&f, &worker).await, (RunStatus::Failed, Verdict::Unknown, None));
+        let report = report(&f).await;
+        assert!(report.starts_with(&format!("[WORKER {} FAILED]\n", worker.id)), "{report}");
+    }
 }
 
 #[tokio::test]

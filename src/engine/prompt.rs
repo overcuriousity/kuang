@@ -16,7 +16,8 @@ use crate::tools::{shorten, translate};
 /// Of the text that a worker is given from each one it needs.
 const RESULT_CHARS: usize = 8_000;
 const REPORT_CHARS: usize = 30_000;
-const REASON_CHARS: usize = 500;
+/// Of the error of a worker.
+const ERROR_CHARS: usize = 500;
 
 /// In the system prompt.
 const MOST_TASKS: usize = 20;
@@ -460,6 +461,9 @@ impl WorkerTexts {
                 Verdict::Unknown if self.checks => "done, but not checked.".into(),
                 Verdict::Met | Verdict::Unknown => "done.".into(),
                 // The heading says why.
+                Verdict::NotMet if worker.revised => {
+                    format!("not confirmed. Its first result is at /runs/{}.", worker.worker)
+                }
                 Verdict::NotMet => "not confirmed.".into(),
                 Verdict::Blocked => said(&worker.finding())
                     .map_or_else(|| "blocked.".to_owned(), |reason| format!("blocked: {reason}.")),
@@ -516,7 +520,7 @@ fn notes(worker: i64) -> String {
 
 fn reason(worker: &WorkerState) -> String {
     match (&worker.error, worker.status) {
-        (Some(error), _) => without_headings(&shorten(error.trim_end_matches('.'), REASON_CHARS)),
+        (Some(error), _) => without_headings(&shorten(error.trim_end_matches('.'), ERROR_CHARS)),
         (None, RunStatus::Cancelled) => "it was cancelled".into(),
         (None, RunStatus::Done) => "it wrote nothing".into(),
         (None, _) => "the reason is not known".into(),

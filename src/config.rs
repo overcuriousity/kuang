@@ -211,23 +211,27 @@ pub struct Checks {
     pub answers: bool,
     /// Whether a worker reached its objective.
     pub workers: bool,
+    /// Whether the model is told what a check has found, and has one chance to put it right. Otherwise that is only
+    /// marked.
+    pub correct: bool,
 }
 
 impl Checks {
     /// Which are on.
-    pub fn in_words(&self) -> &'static str {
-        match (self.answers, self.workers) {
+    pub fn in_words(&self) -> String {
+        let which = match (self.answers, self.workers) {
             (true, true) => "of answers and of workers",
             (true, false) => "of answers only",
             (false, true) => "of workers only",
-            (false, false) => "off",
-        }
+            (false, false) => return "off".to_owned(),
+        };
+        format!("{which}{}", if self.correct { "" } else { ", without corrections" })
     }
 }
 
 impl Default for Checks {
     fn default() -> Self {
-        Self { answers: true, workers: true }
+        Self { answers: true, workers: true, correct: true }
     }
 }
 

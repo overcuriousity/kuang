@@ -29,7 +29,8 @@ const GRACE: Duration = Duration::from_secs(2);
 /// For all requests of one check together. A busy language model alone can take minutes, and the next message waits for
 /// the end of the run.
 const LIMIT: Duration = Duration::from_secs(120);
-const REASON_CHARS: usize = 300;
+/// Of a reason or a quote.
+const EXPLANATION_CHARS: usize = 300;
 /// A shorter quote is in any answer. An ideograph says as much as two letters.
 const QUOTE_LETTERS: usize = 3;
 /// For the language model, as far as it has room. The settings of a decision model say it for that one.
@@ -76,7 +77,7 @@ pub struct Judgement {
 
 /// The decision model, and from which probability on its answers count.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Measured {
+pub struct DecisionModel {
     pub model: String,
     pub active: bool,
     /// Of every question, as it is worded now.
@@ -98,23 +99,25 @@ struct Spoken {
 impl Judges {
     pub fn new(data_dir: &Path, settings: &Settings, store: Store, redactor: Redactor) -> Result<Self, Error> {
         let client = settings.decision.as_ref().map(DecisionClient::new).transpose()?;
-        Self::with_client(client, data_dir, settings, store, redactor)
+        Self::with_client(client, LIMIT, data_dir, settings, store, redactor)
     }
 
-    /// For tests, which cannot wait as long for a decision model.
-    pub fn with_timeout(
-        limit: Duration,
+    /// For tests, which cannot wait as long for a decision model or for the whole check.
+    pub fn with_limits(
+        decision: Duration,
+        whole: Duration,
         data_dir: &Path,
         settings: &Settings,
         store: Store,
         redactor: Redactor,
     ) -> Result<Self, Error> {
-        let client = settings.decision.as_ref().map(|decision| DecisionClient::with_timeout(decision, limit));
-        Self::with_client(client.transpose()?, data_dir, settings, store, redactor)
+        let client = settings.decision.as_ref().map(|settings| DecisionClient::with_timeout(settings, decision));
+        Self::with_client(client.transpose()?, whole, data_dir, settings, store, redactor)
     }
 
     fn with_client(
         client: Option<DecisionClient>,
+        limit: Duration,
         data_dir: &Path,
         settings: &Settings,
         store: Store,
@@ -125,7 +128,7 @@ impl Judges {
             wordings: Wordings::load(data_dir)?,
             store,
             redactor,
-            limit: LIMIT,
+            limit,
             decision: decision.map(|(settings, client)| Decision {
                 client,
                 model: settings.model.clone(),
@@ -136,13 +139,13 @@ impl Judges {
     }
 
     /// Nothing without a decision model.
-    pub async fn measured(&self) -> Result<Option<Measured>, Error> {
+    pub async fn decision_model(&self) -> Result<Option<DecisionModel>, Error> {
         let Some(Decision { model, active, .. }) = &self.decision else { return Ok(None) };
         let mut thresholds = Vec::new();
         for question in Question::ALL {
             thresholds.push((question, self.store.threshold(model, question, self.wordings.hash(question)).await?));
         }
-        Ok(Some(Measured { model: model.clone(), active: *active, thresholds }))
+        Ok(Some(DecisionModel { model: model.clone(), active: *active, thresholds }))
     }
 
     /// The host of the decision model, if there is one.
@@ -180,11 +183,6 @@ impl Judges {
         let Some(decision) = &self.decision else { return Ok(None) };
         let (mut probabilities, _) = self.request(decision, evidence, &[question]).await?;
         Ok(probabilities.remove(question.as_str()))
-    }
-
-    /// With another limit for a whole check.
-    pub fn limited_to(self, limit: Duration) -> Self {
-        Self { limit, ..self }
     }
 
     /// Asks about an evidence. Never fails: a question without a usable answer is unknown. `language` are
@@ -348,6 +346,7 @@ impl Judges {
             call_id: None,
             hidden: false,
             outside: false,
+            correction: false,
             created_at: OffsetDateTime::now_utc(),
         }];
         let request = Request { system: &system, messages: &messages, tools: &[], max_tokens, schema: Some(&schema) };
@@ -454,10 +453,10 @@ fn plain(text: &str) -> String {
 /// One line with nothing in it that could pass for something else where it is shown to a model again.
 fn short(text: &str) -> String {
     let text = without_headings(&without_marks(&flat(text)));
-    if text.chars().count() <= REASON_CHARS {
+    if text.chars().count() <= EXPLANATION_CHARS {
         return text;
     }
-    text.chars().take(REASON_CHARS - 1).chain(['…']).collect()
+    text.chars().take(EXPLANATION_CHARS - 1).chain(['…']).collect()
 }
 
 /// The answer of a decision model without a threshold, as the view `judged_checks` finds it too.

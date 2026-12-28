@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO checks (user_id, run_id, step_id, message_id, question, wording, evidence_id, outside, answer, judge,\n                                     backend, language_answer, reason, decision_model, probabilities, corrected,\n                                     created_at)\n                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 17
+    },
+    "nullable": []
+  },
+  "hash": "478324fd30fdb5e4654eed8444da3aed263417409c8526aeec3e3cfb267a45b7"
+}

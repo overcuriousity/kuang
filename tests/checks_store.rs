@@ -526,16 +526,41 @@ async fn the_answers_of_a_thread_with_a_yes_are_flagged() {
     assert_eq!(f.flagged(f.thread).await, wanted);
 }
 
-/// The rows of checks hold the evidence, so what is looked for in many of them has to be in an index.
+#[tokio::test]
+async fn an_evidence_is_saved_once_for_all_questions_of_a_check_that_were_judged_by_it() {
+    let f = fixture().await;
+    let (task, worker, lookup) = (Question::ClaimedTask, Question::ClaimedWorker, Question::ClaimedLookup);
+    let shown = |question, evidence: &str| NewCheck { evidence: evidence.into(), ..check(question, CheckAnswer::No) };
+    // A judge with less room was shown less.
+    f.checked(vec![shown(task, "all of it"), shown(worker, "a part"), shown(lookup, "all of it")]).await;
+    f.checked(vec![shown(task, "all of it")]).await;
+
+    let kept: Vec<(i64, String)> =
+        sqlx::query_as("SELECT step_id, text FROM evidence ORDER BY id").fetch_all(&f.t.pool).await.unwrap();
+    let texts: Vec<&str> = kept.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(texts, ["all of it", "a part", "all of it"]);
+    assert!(kept[0].0 == kept[1].0 && kept[1].0 != kept[2].0, "{kept:?}");
+    let checks = f.t.store.checks(f.t.user, &CheckFilter::default(), None, 50).await.unwrap();
+    let read: Vec<(Question, &str)> = checks.iter().map(|check| (check.question, check.evidence.as_str())).collect();
+    assert_eq!(read, [(task, "all of it"), (lookup, "all of it"), (worker, "a part"), (task, "all of it")]);
+    let one = f.t.store.check(f.t.user, checks[2].id).await.unwrap().unwrap();
+    assert_eq!(one.evidence, "a part");
+    assert!(f.t.store.mark_check(f.t.user, one.id, Some(CheckAnswer::Yes)).await.unwrap());
+    let marked = f.t.store.marked_checks(f.t.user, worker, &one.wording).await.unwrap();
+    assert_eq!(marked, [("a part".to_owned(), CheckAnswer::Yes)]);
+}
+
+/// What is looked for in many checks has to be in an index, and no evidence is read to find them.
 #[tokio::test]
 async fn no_question_about_checks_reads_through_the_table() {
     let asked = [
         ("flagged", "INDEXED BY checks_yes"),
         ("checked", "s.input, '$.message') = ?"),
         ("corrected", "WHERE run_id = ? AND corrected"),
+        ("first_answer_stands", "c.corrected AND NOT EXISTS"),
         ("interrupted", "input, '$.message') = ?2"),
         ("checks", "SELECT id FROM judged_checks"),
-        ("check", "FROM judged_checks WHERE id = ? AND user_id"),
+        ("check", "WHERE c.id = ? AND user_id"),
         ("marked_checks", "wording = ? AND mark IS NOT NULL"),
         ("checks_in", "FROM steps s CROSS JOIN checks c"),
         ("check_counts", "COUNT(mark)"),
@@ -549,15 +574,21 @@ async fn no_question_about_checks_reads_through_the_table() {
     for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.sqlx")).unwrap() {
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
         let query = saved["query"].as_str().unwrap();
+        let reads_evidence = query.contains("JOIN evidence");
         let Some((name, _)) = asked.iter().find(|(_, part)| query.contains(part)) else { continue };
         found.push(*name);
+        let shows = ["checks", "check", "marked_checks"].contains(name);
+        assert_eq!(reads_evidence, shows, "{name}");
         let plan = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
         let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&f.t.pool).await.unwrap();
         for (.., step) in plan {
             let reads = step.starts_with("SCAN") || step.starts_with("SEARCH");
             let few = step.starts_with("SEARCH") && step.contains("=?") && !step.contains("INDEX checks_judged");
-            let light = step.contains("COVERING INDEX checks_judged") || step.contains("json_each");
+            let no_table = step == "SCAN CONSTANT ROW" || step.contains("json_each");
+            let light = no_table || step.contains("COVERING INDEX checks_judged");
             assert!(!reads || few || light, "{name}: {step}");
+            // By the number that a check already found has.
+            assert!(!step.contains(" e ") || step == "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)", "{name}: {step}");
         }
     }
     found.sort_unstable();

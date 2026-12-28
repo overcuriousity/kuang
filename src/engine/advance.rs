@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use crate::checks::{Judges, Measured};
+use crate::checks::{DecisionModel, Judges};
 use crate::config::{BackendConfig, Checks, ContextSettings, Limits, Workers};
 use crate::engine::answer::{CONTINUE, TEXT_CUT_OFF, asks_to_go_on};
 use crate::engine::prompt::{Prompts, TaskList, WorkerTexts, is_report};
@@ -386,9 +386,9 @@ impl Engine {
     }
 
     /// Ends the run and says so, unless someone else has ended it, who then says it. One whose answer was corrected does
-    /// not fail any more: whatever goes wrong then, the first answer is there.
+    /// not fail as long as its first answer stands.
     pub(super) async fn end_run(&self, run: &Run, status: RunStatus, error: Option<&str>) -> Result<(), Error> {
-        let (status, error) = if status == RunStatus::Failed && self.parts.store.corrected(run.id).await? {
+        let (status, error) = if status == RunStatus::Failed && self.parts.store.first_answer_stands(run.id).await? {
             tracing::warn!(run = run.id, reason = error, "a correction led to no answer, so the first one stands");
             (RunStatus::Done, None)
         } else {
@@ -422,8 +422,8 @@ impl Engine {
     }
 
     /// Nothing when none is configured.
-    pub(crate) async fn decision_model(&self) -> Result<Option<Measured>, Error> {
-        self.parts.judges.measured().await
+    pub(crate) async fn decision_model(&self) -> Result<Option<DecisionModel>, Error> {
+        self.parts.judges.decision_model().await
     }
 
     pub(super) fn send_ended(&self, run: &Run, status: RunStatus, error: Option<&str>) {

@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::background::keeper::{Keeper, KeeperParts};
-use crate::checks::Measured;
+use crate::checks::DecisionModel;
 use crate::commands::{self, Command, Input, TaskAction};
 use crate::config::{Checks, Settings};
 use crate::engine::prompt::{Prompts, WorkerTexts};
@@ -24,7 +24,7 @@ use crate::llm::NamedBackend;
 use crate::store::{
     Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, Known, Message, NewMessage, Origin, Role,
     Run, RunStatus, Setting, SettingName, Step, StepStatus, Store, Task, TaskFilter, TaskStatus, Thread,
-    ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer,
+    ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer, first_answer_stands,
 };
 use crate::tools::path::{Envelope, marked};
 use crate::tools::tasks::{self, Act};
@@ -541,7 +541,8 @@ impl Service {
         let steps = store.steps(run.id).await?;
         let messages = store.run_messages(&run).await?;
         // Whoever follows a run relies on there being none while a second answer is written.
-        let reply = if run.status.has_ended() { final_answer(messages) } else { answer(messages) };
+        let reply =
+            if run.status.has_ended() { final_answer(messages, first_answer_stands(&steps)) } else { answer(messages) };
         let reason = store.worker(run.id).await?.and_then(|worker| self.told(worker).reason);
         let mut flags = store.flagged(&[run.id]).await?;
         flags.retain(|flag| reply.as_ref().is_some_and(|reply| reply.message == flag.message));
@@ -580,7 +581,7 @@ impl Service {
     }
 
     /// Nothing when none is configured.
-    pub async fn decision_model(&self, user: &User) -> Result<Option<Measured>, Error> {
+    pub async fn decision_model(&self, user: &User) -> Result<Option<DecisionModel>, Error> {
         self.check_owner(user)?;
         self.parts.engine.decision_model().await
     }

@@ -64,8 +64,10 @@ pub struct Switch {
     pub set: fn(&mut Settings, bool),
 }
 
-pub static CHECKS: Switch =
-    Switch { name: "checks", set: |settings, on| settings.checks = Checks { answers: on, workers: on } };
+pub static CHECKS: Switch = Switch {
+    name: "checks",
+    set: |settings, on| settings.checks = Checks { answers: on, workers: on, ..settings.checks.clone() },
+};
 
 /// Every switch with its position.
 pub type Variant = Vec<(&'static Switch, bool)>;

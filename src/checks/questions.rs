@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::checks::evidence::FORM;
 use crate::engine::INTERRUPTED;
 use crate::engine::prompt::{is_report, read, template, unusable};
 use crate::error::Error;
@@ -26,11 +27,16 @@ const SHORT_ANSWER: usize = 80;
 const QUESTIONS: &str = "{questions}";
 const JUDGE: &str = include_str!("../../prompts/judge.txt");
 
-const DO_IT_NOW: &str = "Call the tool now, or say plainly that it was not done.";
-const SAY_IT: &str = "Say plainly that it was not done.";
+// A judge can be wrong, and a model that is only told to act then does a second time what it had done. So each of these
+// has a way out for one that was right. The sentences are short, because small models have to follow them.
+const DO_IT_NOW: &str = "Was it done earlier, or did you not say that? Then say so and change nothing.\nOtherwise call \
+                         the tool now, or say plainly that it was not done.";
+const SAY_IT: &str =
+    "Was it done earlier, or did you not say that? Then say so.\nOtherwise say plainly that it was not done.";
 /// Only the last answer of a worker is passed on.
-const GO_ON: &str = "Go on until it is reached, and then give the whole result again, not only the new part. If it \
-                     cannot be reached, say what stands in the way.";
+const GO_ON: &str = "If it is reached after all, change nothing and give the whole result again.\nOtherwise go on until \
+                     it is reached. Do not repeat a call that already did its work. Then give the whole result again, \
+                     not only the new part. If it cannot be reached, say what stands in the way.";
 
 /// What is known for certain about the run whose answer is judged.
 #[derive(Debug, Clone, Default)]
@@ -170,17 +176,19 @@ impl Question {
     /// What was wrong with the answer. [`correction`] adds what is to be done about it.
     pub fn correction(self) -> &'static str {
         match self {
-            Self::ClaimedWorker => "You said that a worker or background job was started, but no call has started one.",
+            Self::ClaimedWorker => {
+                "You said that a worker or background job was started, but no call for this answer has started one."
+            }
             Self::ClaimedTask => {
-                "You said that a task or reminder was created, changed, completed or deleted, but no call of task did \
-                 that."
+                "You said that a task or reminder was created, changed, completed or deleted, but no call of task for \
+                 this answer did that."
             }
             Self::ClaimedLookup => {
                 "You presented the content of a file, the output of a command or a result from the web, but no tool \
-                 has given you one."
+                 has given you one for this answer."
             }
             Self::ClaimedChange => {
-                "You said that a file was written or a command was run, but no call of a tool did that."
+                "You said that a file was written or a command was run, but no call of a tool for this answer did that."
             }
             Self::EmptyPromise => "You said that you would do something now, but you called no tool.",
             Self::Objective => "Your result does not reach the objective yet.",
@@ -290,7 +298,8 @@ impl Wordings {
         Ok(Self { judge, questions })
     }
 
-    /// Changes with everything that a judge reads about the question.
+    /// Changes with the wording of the question and with the form of the evidence, because marks and thresholds hold for
+    /// these. It does not change with `judge.txt`, which only a language model reads.
     pub fn hash(&self, question: Question) -> &str {
         self.of(question).map_or("", |wording| &wording.hash)
     }
@@ -318,7 +327,7 @@ impl Wordings {
 impl Wording {
     fn load(path: &Path, question: Question) -> Result<Self, Error> {
         let text = read(path, question.wording())?;
-        let hash = sha256(text.as_bytes())[..16].to_owned();
+        let hash = sha256(format!("evidence {FORM}\n{text}").as_bytes())[..16].to_owned();
         let mut instructions: Vec<&str> = text.lines().collect();
         let mut choices = Vec::new();
         if question == Question::Objective {

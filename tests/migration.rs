@@ -6,6 +6,9 @@ mod support;
 
 use std::collections::BTreeSet;
 
+use kuang::store::{
+    CheckAnswer, CheckFilter, Judged, NewCheck, NewMessage, Question, Role, StepEnd, StepKind, StepStatus, Usage,
+};
 use sqlx::{AssertSqlSafe, SqlitePool};
 use support::add_user;
 
@@ -130,6 +133,13 @@ async fn a_stage_two_database_keeps_everything() {
         INSERT INTO messages (id, thread_id, run_id, role, content, created_at) VALUES
           (21, 3, 5, 'user', 'What grows?', '2026-12-27T10:00:00Z'),
           (22, 3, 5, 'assistant', 'Moss.', '2026-12-27T10:01:00Z');
+        INSERT INTO runs (id, thread_id, kind, status, created_at) VALUES
+          (9, 3, 'chat', 'running', '2026-12-27T10:06:00Z');
+        INSERT INTO messages (id, thread_id, run_id, role, content, hidden, created_at) VALUES
+          (23, 3, 9, 'user', 'Water it.', 0, '2026-12-27T10:06:00Z'),
+          (24, 3, 9, 'user', 'You said that you would do something now, but you called no tool.', 1,
+           '2026-12-27T10:06:30Z'),
+          (25, 3, 9, 'assistant', 'It is watered.', 0, '2026-12-27T10:07:00Z');
         INSERT INTO workflows (id, thread_id, parent_run, status, created_at) VALUES
           (7, 3, 5, 'ended', '2026-12-27T10:01:00Z');
         INSERT INTO workers (run_id, workflow_id, parent_run, asked_message, asked_call, depth, profile, objective,
@@ -158,9 +168,50 @@ async fn a_stage_two_database_keeps_everything() {
     assert!(old_indexes.is_subset(&indexes(&pool).await));
     let reason: Option<String> = sqlx::query_scalar("SELECT reason FROM workers").fetch_one(&pool).await.unwrap();
     assert_eq!(reason, None);
+    let corrections: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM messages WHERE correction").fetch_all(&pool).await.unwrap();
+    assert!(corrections.is_empty(), "stage 2 has made none, whatever a message says");
     let store = kuang::store::Store::new(pool);
     assert!(store.flagged(&[1, 2, 3]).await.unwrap().is_empty());
-    assert_eq!(store.threshold("m", kuang::store::Question::Objective, "w").await.unwrap(), None);
+    assert_eq!(store.threshold("m", Question::Objective, "w").await.unwrap(), None);
+
+    // A run that was under way goes on, and its answer can be checked.
+    let input = serde_json::json!({"message": 25});
+    let step = store.begin_step(9, StepKind::Check, StepStatus::Started, "check", None, &input).await.unwrap();
+    let end = StepEnd {
+        status: StepStatus::Done,
+        output: "claimed_task: yes".into(),
+        backend: None,
+        usage: Usage::default(),
+        outside: false,
+        elapsed: std::time::Duration::ZERO,
+    };
+    let check = NewCheck {
+        question: Question::ClaimedTask,
+        wording: "w".into(),
+        evidence: "It is watered.".into(),
+        answer: CheckAnswer::Yes,
+        judge: Some(Judged::Language),
+        backend: None,
+        language_answer: Some(CheckAnswer::Yes),
+        reason: None,
+        decision_model: None,
+        probabilities: None,
+    };
+    let told = NewMessage {
+        role: Role::User,
+        content: "Look again.".into(),
+        tool_calls: Vec::new(),
+        call_id: None,
+        hidden: true,
+        outside: false,
+    };
+    assert!(store.end_check(step.id, end, vec![check], None, Some(told)).await.unwrap());
+    let saved = store.checks(alice, &CheckFilter::default(), None, 10).await.unwrap();
+    assert_eq!((saved.len(), saved[0].evidence.as_str()), (1, "It is watered."));
+    let messages = store.run_messages(&store.run(9).await.unwrap()).await.unwrap();
+    let corrections: Vec<&str> = messages.iter().filter(|m| m.correction).map(|m| m.content.as_str()).collect();
+    assert_eq!(corrections, ["Look again."]);
 }
 
 #[tokio::test]
@@ -178,10 +229,12 @@ async fn every_reference_names_a_table_that_is_there() {
 
     let found: BTreeSet<_> = found.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())).collect();
     let expected = [
+        ("checks", "evidence_id", "evidence"),
         ("checks", "message_id", "messages"),
         ("checks", "run_id", "runs"),
         ("checks", "step_id", "steps"),
         ("checks", "user_id", "oc_users"),
+        ("evidence", "step_id", "steps"),
         ("messages", "run_id", "runs"),
         ("messages", "thread_id", "threads"),
         ("runs", "thread_id", "threads"),

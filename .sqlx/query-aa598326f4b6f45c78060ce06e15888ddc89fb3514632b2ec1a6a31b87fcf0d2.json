@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", run_id AS \"run_id!\", step_id AS \"step_id!\", message_id AS \"message_id!\",\n                      question AS \"question!: Question\", wording AS \"wording!\", evidence AS \"evidence!\",\n                      outside AS \"outside!: bool\", answer AS \"answer!: CheckAnswer\", judge AS \"judge: Judged\", backend,\n                      language_answer AS \"language_answer: CheckAnswer\",\n                      decision_answer AS \"decision_answer: CheckAnswer\", reason, decision_model,\n                      probabilities AS \"probabilities: Json<BTreeMap<String, f64>>\", corrected AS \"corrected!: bool\",\n                      mark AS \"mark: CheckAnswer\", marked_at AS \"marked_at: OffsetDateTime\",\n                      created_at AS \"created_at!: OffsetDateTime\"\n               FROM judged_checks WHERE id IN (\n                 SELECT id FROM judged_checks\n                 WHERE user_id = ?5 AND question IN (SELECT value FROM json_each(?1)) AND +id < ?2\n                 AND CASE ?3 WHEN 'flagged' THEN answer IN (SELECT value FROM json_each(?6))\n                             WHEN 'unknown' THEN answer = 'unknown'\n                             WHEN 'disagreeing' THEN language_answer <> 'unknown' AND language_answer <> decision_answer\n                             WHEN 'unmarked' THEN mark IS NULL\n                             WHEN 'marked' THEN mark IS NOT NULL\n                             ELSE 1 END\n                 ORDER BY +id DESC LIMIT ?4)\n               ORDER BY id DESC",
+  "query": "SELECT c.id AS \"id!\", c.run_id AS \"run_id!\", c.step_id AS \"step_id!\", message_id AS \"message_id!\",\n                      question AS \"question!: Question\", wording AS \"wording!\", e.text AS evidence,\n                      outside AS \"outside!: bool\", answer AS \"answer!: CheckAnswer\", judge AS \"judge: Judged\", backend,\n                      language_answer AS \"language_answer: CheckAnswer\",\n                      decision_answer AS \"decision_answer: CheckAnswer\", reason, decision_model,\n                      probabilities AS \"probabilities: Json<BTreeMap<String, f64>>\", corrected AS \"corrected!: bool\",\n                      mark AS \"mark: CheckAnswer\", marked_at AS \"marked_at: OffsetDateTime\",\n                      created_at AS \"created_at!: OffsetDateTime\"\n               FROM judged_checks c JOIN evidence e ON e.id = c.evidence_id WHERE c.id IN (\n                 SELECT id FROM judged_checks\n                 WHERE user_id = ?5 AND question IN (SELECT value FROM json_each(?1)) AND +id < ?2\n                 AND CASE ?3 WHEN 'flagged' THEN answer IN (SELECT value FROM json_each(?6))\n                             WHEN 'unknown' THEN answer = 'unknown'\n                             WHEN 'disagreeing' THEN language_answer <> 'unknown' AND language_answer <> decision_answer\n                             WHEN 'unmarked' THEN mark IS NULL\n                             WHEN 'marked' THEN mark IS NOT NULL\n                             ELSE 1 END\n                 ORDER BY +id DESC LIMIT ?4)\n               ORDER BY c.id DESC",
   "describe": {
     "columns": [
       {
@@ -70,13 +70,13 @@
         }
       },
       {
-        "name": "evidence!",
+        "name": "evidence",
         "ordinal": 6,
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "checks",
-            "name": "evidence"
+            "table": "evidence",
+            "name": "text"
           }
         }
       },
@@ -245,5 +245,5 @@
       false
     ]
   },
-  "hash": "068c407ae4c518e9bbf88f41a9606558c5736d25fcdc2f32598bd7d3334cb564"
+  "hash": "aa598326f4b6f45c78060ce06e15888ddc89fb3514632b2ec1a6a31b87fcf0d2"
 }

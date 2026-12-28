@@ -19,7 +19,7 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 pub use checks::*;
 pub use firing::*;
 pub use measure::*;
-pub(crate) use messages::{answer, final_answer};
+pub(crate) use messages::{answer, final_answer, first_answer_stands};
 pub(crate) use runs::STOPPED_WHILE_RUNNING;
 pub use settings::*;
 pub use settle::*;

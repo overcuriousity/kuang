@@ -94,6 +94,8 @@ pub struct WorkerState {
     /// Of one that is done, its answer; of any other that has ended, what it wrote last. Never blank. Nothing also
     /// where it is not used, and so was not read.
     pub text: Option<String>,
+    /// The text is not its first result, which was corrected. Not known without a text.
+    pub revised: bool,
 }
 
 impl WorkerState {

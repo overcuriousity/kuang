@@ -34,7 +34,7 @@ pub struct App {
 
 /// Without checks, which are on otherwise: their requests would take the replies that a test has queued for others.
 pub fn settings() -> Settings {
-    let checks = Checks { answers: false, workers: false };
+    let checks = Checks { answers: false, workers: false, ..Checks::default() };
     let mut s = Settings { owner: "alice".into(), checks, ..Settings::default() };
     s.backends.push(BackendConfig {
         name: "local".into(),

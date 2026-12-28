@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use super::turn::visible;
 use super::{Ctx, Fields, Id, owners_only, workbench};
-use crate::checks::Measured;
+use crate::checks::DecisionModel;
 use crate::engine::prompt::shown;
 use crate::state::AppState;
 use crate::store::{Check, CheckAnswer, CheckCount, CheckFilter, Judged, OnlyChecks, Question};
@@ -266,18 +266,18 @@ fn counted(counts: &[CheckCount]) -> Vec<Count> {
     Question::ALL.into_iter().filter_map(of).collect()
 }
 
-fn decision(measured: Measured) -> Facts {
-    let state = if measured.active {
+fn decision(model: DecisionModel) -> Facts {
+    let state = if model.active {
         "Active: it decides the questions for which it has a threshold."
     } else {
         "Not active: its answers are only saved beside those of the language model."
     };
-    let with = measured.thresholds.iter().filter_map(|(question, threshold)| {
+    let with = model.thresholds.iter().filter_map(|(question, threshold)| {
         threshold.map(|threshold| format!("{} ({})", label(*question), percent(threshold)))
     });
-    let without = measured.thresholds.iter().filter(|(_, threshold)| threshold.is_none());
+    let without = model.thresholds.iter().filter(|(_, threshold)| threshold.is_none());
     let (with, without) = (with.collect::<Vec<_>>(), without.map(|(question, _)| label(*question)).collect::<Vec<_>>());
-    let mut rows = vec![Fact::new("Decision model", measured.model.clone()), Fact::new("State", state)];
+    let mut rows = vec![Fact::new("Decision model", model.model.clone()), Fact::new("State", state)];
     if !with.is_empty() {
         rows.push(Fact::new("Threshold", with.join(", ")));
     }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use kuang::background::schedule::Schedule;
-use kuang::config::Permission;
+use kuang::config::{Checks, Permission};
 use kuang::store::{Added, NewTask, NewWorker, Origin, Parent, Spawned, Store, TaskMode};
 use oc_kit::config::OcConfig;
 use serde_json::{Value, json};
@@ -941,12 +941,15 @@ async fn hand_over(a: &App, user: i64) {
 
 #[tokio::test]
 async fn the_status_says_which_checks_are_on() {
-    let a = app_with(OcConfig::default(), |s| s.checks.answers = true).await;
-    let token = token(&a, "alice").await;
-    let status = json(get(&a, "/api/v1/status", &token).await).await;
-    assert_eq!(status["checks"], json!({"answers": true, "workers": false}));
-    let thread = thread(&a, &token, "garden").await;
-    let res = post(&a, &format!("/api/v1/threads/{thread}/messages"), &token, &json!({"text": "/status"})).await;
-    let said = json(res).await["reply"].as_str().unwrap().to_owned();
-    assert!(said.contains("\nChecks: of answers only\n"), "{said}");
+    for (correct, line) in [(true, "of answers only"), (false, "of answers only, without corrections")] {
+        let checks = Checks { answers: true, workers: false, correct };
+        let a = app_with(OcConfig::default(), |s| s.checks = checks).await;
+        let token = token(&a, "alice").await;
+        let status = json(get(&a, "/api/v1/status", &token).await).await;
+        assert_eq!(status["checks"], json!({"answers": true, "workers": false, "correct": correct}));
+        let thread = thread(&a, &token, "garden").await;
+        let res = post(&a, &format!("/api/v1/threads/{thread}/messages"), &token, &json!({"text": "/status"})).await;
+        let said = json(res).await["reply"].as_str().unwrap().to_owned();
+        assert!(said.contains(&format!("\nChecks: {line}\n")), "{said}");
+    }
 }

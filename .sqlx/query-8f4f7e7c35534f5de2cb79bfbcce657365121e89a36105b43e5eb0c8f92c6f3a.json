@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", thread_id, run_id, role AS \"role: Role\", content,\n                      tool_calls AS \"tool_calls: Json<Vec<ToolCall>>\", call_id, hidden AS \"hidden: bool\",\n                      outside AS \"outside: bool\", created_at AS \"created_at: OffsetDateTime\"\n               FROM messages WHERE run_id BETWEEN ? AND ? AND thread_id = ? AND role <> 'tool' ORDER BY run_id, id",
+  "query": "SELECT id AS \"id!\", thread_id, run_id, role AS \"role: Role\", content,\n                  tool_calls AS \"tool_calls: Json<Vec<ToolCall>>\", call_id, hidden AS \"hidden: bool\",\n                  outside AS \"outside: bool\", correction AS \"correction: bool\", created_at AS \"created_at: OffsetDateTime\"\n           FROM messages WHERE thread_id = ? AND run_id = ? ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -103,8 +103,19 @@
         }
       },
       {
-        "name": "created_at: OffsetDateTime",
+        "name": "correction: bool",
         "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "correction"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 10,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -115,7 +126,7 @@
       }
     ],
     "parameters": {
-      "Right": 3
+      "Right": 2
     },
     "nullable": [
       false,
@@ -127,8 +138,9 @@
       true,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "98b4ca3b4cd67e7873238e88212f3e713e7de0bdb8a7c7241d0443939a6f8600"
+  "hash": "8f4f7e7c35534f5de2cb79bfbcce657365121e89a36105b43e5eb0c8f92c6f3a"
 }

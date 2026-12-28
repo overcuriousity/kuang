@@ -718,11 +718,13 @@ pub(super) struct ChecksView {
     pub(super) answers: bool,
     /// Whether a worker has reached its objective.
     pub(super) workers: bool,
+    /// Whether the model has one chance to put right what a check has found.
+    pub(super) correct: bool,
 }
 
 impl From<Checks> for ChecksView {
-    fn from(Checks { answers, workers }: Checks) -> Self {
-        Self { answers, workers }
+    fn from(Checks { answers, workers, correct }: Checks) -> Self {
+        Self { answers, workers, correct }
     }
 }
 

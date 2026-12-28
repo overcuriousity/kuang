@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM steps c WHERE c.run_id = ?1 AND c.corrected AND NOT EXISTS (\n             SELECT 1 FROM steps t WHERE t.run_id = ?1 AND t.seq > c.seq AND t.kind = 'tool' AND t.status = 'done'))\n           AS \"stands!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "stands!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6fea4a64d3b7b8dbf296da06873de81abb95ec602914b95a5df9be37214a59ee"
+}

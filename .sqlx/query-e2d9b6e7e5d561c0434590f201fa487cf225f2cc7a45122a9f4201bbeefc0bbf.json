@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", run_id, seq, kind AS \"kind: StepKind\", status AS \"status: StepStatus\", name,\n                      call_id, input AS \"input: Json<serde_json::Value>\", why, NULL AS \"output: String\", backend,\n                      tokens_in AS \"tokens_in: u32\", tokens_out AS \"tokens_out: u32\", outside AS \"outside: bool\",\n                      started_at AS \"started_at: OffsetDateTime\", ended_at AS \"ended_at: OffsetDateTime\"\n               FROM steps WHERE run_id BETWEEN ? AND ? AND run_id IN (SELECT id FROM runs WHERE thread_id = ?)\n               ORDER BY run_id, seq",
+  "query": "SELECT id AS \"id!\", run_id, seq, kind AS \"kind: StepKind\", status AS \"status: StepStatus\", name,\n                      call_id, input AS \"input: Json<serde_json::Value>\", why, NULL AS \"output: String\", backend,\n                      tokens_in AS \"tokens_in: u32\", tokens_out AS \"tokens_out: u32\", outside AS \"outside: bool\",\n                      corrected AS \"corrected: bool\",\n                      started_at AS \"started_at: OffsetDateTime\", ended_at AS \"ended_at: OffsetDateTime\"\n               FROM steps WHERE run_id BETWEEN ? AND ? AND run_id IN (SELECT id FROM runs WHERE thread_id = ?)\n               ORDER BY run_id, seq",
   "describe": {
     "columns": [
       {
@@ -153,8 +153,19 @@
         }
       },
       {
-        "name": "started_at: OffsetDateTime",
+        "name": "corrected: bool",
         "ordinal": 14,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "corrected"
+          }
+        }
+      },
+      {
+        "name": "started_at: OffsetDateTime",
+        "ordinal": 15,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -165,7 +176,7 @@
       },
       {
         "name": "ended_at: OffsetDateTime",
-        "ordinal": 15,
+        "ordinal": 16,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -194,8 +205,9 @@
       false,
       false,
       false,
+      false,
       true
     ]
   },
-  "hash": "d1a57b025b672cf16b2a96310521c5513b56760b489bbb26e9cba249db8170df"
+  "hash": "e2d9b6e7e5d561c0434590f201fa487cf225f2cc7a45122a9f4201bbeefc0bbf"
 }

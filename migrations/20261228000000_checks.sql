@@ -1,10 +1,13 @@
+-- What a judge was shown, once for all questions of a check that were judged by the same text.
+CREATE TABLE evidence (
+  id INTEGER PRIMARY KEY, step_id INTEGER NOT NULL REFERENCES steps(id), text TEXT NOT NULL);
 CREATE TABLE checks (
   id INTEGER PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES oc_users(id),   -- whose run it is, and so who may read the evidence
   run_id INTEGER NOT NULL REFERENCES runs(id),
   step_id INTEGER NOT NULL REFERENCES steps(id), message_id INTEGER NOT NULL REFERENCES messages(id),
-  question TEXT NOT NULL, wording TEXT NOT NULL,      -- first 16 hex digits of the SHA-256 of the wording
-  evidence TEXT NOT NULL, outside INTEGER NOT NULL,
+  question TEXT NOT NULL, wording TEXT NOT NULL,      -- the hash of the wording and of the form of the evidence
+  evidence_id INTEGER NOT NULL REFERENCES evidence(id), outside INTEGER NOT NULL,
   answer TEXT NOT NULL CHECK (answer IN ('yes','no','met','not_met','blocked','unknown')),
   judge TEXT CHECK (judge IN ('language','decision')),
   backend TEXT, language_answer TEXT, reason TEXT,
@@ -12,7 +15,7 @@ CREATE TABLE checks (
   corrected INTEGER NOT NULL DEFAULT 0,
   mark TEXT, marked_at TEXT, created_at TEXT NOT NULL, UNIQUE (step_id, question));
 CREATE INDEX checks_message ON checks(message_id);
--- Rows hold the evidence, so these have all that is counted and filtered by, and all that a chat asks for.
+-- These have all that is counted and filtered by, and all that a chat asks for, so that no row is read for it.
 CREATE INDEX checks_judged
   ON checks(user_id, question, answer, mark, judge, language_answer, probabilities, wording);
 CREATE INDEX checks_yes ON checks(message_id, question, mark) WHERE answer = 'yes';
@@ -40,3 +43,5 @@ CREATE VIEW worker_reasons AS SELECT w.run_id, CASE
 ALTER TABLE tasks ADD COLUMN result_worker INTEGER REFERENCES runs(id);
 -- Whether the check of this step has led to a correction. That of a repeated answer has no row in `checks`.
 ALTER TABLE steps ADD COLUMN corrected INTEGER NOT NULL DEFAULT 0;
+-- Whether the message is that correction. Its wording can change with every version.
+ALTER TABLE messages ADD COLUMN correction INTEGER NOT NULL DEFAULT 0;

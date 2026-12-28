@@ -4,8 +4,11 @@ use time::OffsetDateTime;
 
 use super::threads::touch;
 use super::workers::drop_in;
-use super::{Answer, Conversation, Message, NewMessage, Role, Run, StepEnd, Store, Summary, ToolCall, runs};
-use crate::engine::{TEXT_CUT_OFF, asks_to_go_on, is_correction};
+use super::{
+    Answer, Conversation, Message, NewMessage, Role, Run, Step, StepEnd, StepKind, StepStatus, Store, Summary,
+    ToolCall, runs,
+};
+use crate::engine::{TEXT_CUT_OFF, asks_to_go_on};
 use crate::error::Error;
 
 impl Store {
@@ -26,7 +29,7 @@ impl Store {
             MessageRow,
             r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
                       tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
-                      outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
+                      outside AS "outside: bool", correction AS "correction: bool", created_at AS "created_at: OffsetDateTime"
                FROM messages WHERE thread_id = ? AND id > ? AND NOT hidden ORDER BY id LIMIT ?"#,
             thread,
             after,
@@ -44,7 +47,7 @@ impl Store {
             MessageRow,
             r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
                       tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
-                      outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
+                      outside AS "outside: bool", correction AS "correction: bool", created_at AS "created_at: OffsetDateTime"
                FROM messages WHERE thread_id = ?1 AND run_id <= ?2 AND role = 'user' AND NOT hidden
                -- A new conversation begins with a hidden message too, but is not about a report.
                AND run_id >= COALESCE((SELECT MAX(id) FROM runs WHERE thread_id = ?1 AND id <= ?2 AND kind = 'chat'
@@ -83,7 +86,7 @@ impl Store {
             MessageRow,
             r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
                       tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
-                      outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
+                      outside AS "outside: bool", correction AS "correction: bool", created_at AS "created_at: OffsetDateTime"
                FROM messages WHERE thread_id = ? AND run_id <= ? AND archived_at IS NULL ORDER BY run_id, id"#,
             thread,
             last_run
@@ -207,6 +210,7 @@ pub(super) struct MessageRow {
     pub(super) call_id: Option<String>,
     pub(super) hidden: bool,
     pub(super) outside: bool,
+    pub(super) correction: bool,
     pub(super) created_at: OffsetDateTime,
 }
 
@@ -222,6 +226,7 @@ impl From<MessageRow> for Message {
             call_id: r.call_id,
             hidden: r.hidden,
             outside: r.outside,
+            correction: r.correction,
             created_at: r.created_at,
         }
     }
@@ -233,7 +238,7 @@ pub(super) async fn of_run(db: &mut SqliteConnection, run: &Run) -> Result<Vec<M
         MessageRow,
         r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
                   tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
-                  outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
+                  outside AS "outside: bool", correction AS "correction: bool", created_at AS "created_at: OffsetDateTime"
            FROM messages WHERE thread_id = ? AND run_id = ? ORDER BY id"#,
         run.thread_id,
         run.id
@@ -271,13 +276,21 @@ pub(crate) fn answer(messages: Vec<Message>) -> Option<Answer> {
     answer
 }
 
-/// Of a run that has ended. If a correction has led to no whole answer, the one before it stands.
-pub(crate) fn final_answer(messages: Vec<Message>) -> Option<Answer> {
-    let is_corrected = |m: &Message| m.role == Role::User && m.hidden && is_correction(&m.content);
-    let Some(at) = messages.iter().position(is_corrected) else { return answer(messages) };
+/// Of a run that has ended. If a correction has led to no whole answer, the one before it stands, unless
+/// `first_stands` says that it does not; see [`first_answer_stands`].
+pub(crate) fn final_answer(messages: Vec<Message>, first_stands: bool) -> Option<Answer> {
+    let correction = messages.iter().position(|message| message.correction).filter(|_| first_stands);
+    let Some(at) = correction else { return answer(messages) };
     let is_unfinished = messages.last().is_some_and(|m| m.hidden && asks_to_go_on(&m.content));
     let before = messages[..at].to_vec();
     answer(messages).filter(|_| !is_unfinished).or_else(|| answer(before))
+}
+
+/// Whether an answer was corrected, and no call has ended well since. After one that has, the answer can be untrue in
+/// another way than its check says. `steps` are all those of the run.
+pub(crate) fn first_answer_stands(steps: &[Step]) -> bool {
+    let mut since = steps.iter().skip_while(|step| !step.corrected);
+    since.next().is_some() && !since.any(|step| step.kind == StepKind::Tool && step.status == StepStatus::Done)
 }
 
 /// It stays in the table, like the messages.

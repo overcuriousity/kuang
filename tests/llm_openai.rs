@@ -40,6 +40,7 @@ async fn ask(server: &ModelServer) -> (Result<Completion, LlmError>, Vec<String>
         call_id: None,
         hidden: false,
         outside: false,
+        correction: false,
         created_at: OffsetDateTime::UNIX_EPOCH,
     }];
     let request = Request { system: "Be brief.", messages: &messages, tools: &[], max_tokens: 100, schema: None };

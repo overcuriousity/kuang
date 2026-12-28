@@ -16,6 +16,7 @@ use kuang::store::{
 use kuang::tools::path::marked;
 use kuang::tools::redact::Redactor;
 use serde_json::{Value, json};
+use sha2::Digest;
 use support::engine::{calls, engine_with};
 use support::llm::{backend, config, message, nowhere, until};
 use support::model_server::{ModelServer, Reply};
@@ -118,6 +119,7 @@ fn step(kind: StepKind, status: StepStatus, name: &str) -> Step {
         backend: None,
         usage: Usage::default(),
         outside: true,
+        corrected: false,
         started_at: OffsetDateTime::UNIX_EPOCH,
         ended_at: None,
     }
@@ -316,6 +318,17 @@ fn every_question_has_a_short_wording_with_a_hash_of_its_own() {
 }
 
 #[test]
+fn a_hash_covers_the_form_of_the_evidence_too() {
+    let of = |text: &str| {
+        let bytes = sha2::Sha256::digest(text);
+        bytes.iter().take(8).map(|byte| format!("{byte:02x}")).collect::<String>()
+    };
+    let (wordings, text) = (built_in(), ClaimedTask.wording().trim());
+    assert_eq!(wordings.hash(ClaimedTask), of(&format!("evidence 1\n{text}")));
+    assert_ne!(wordings.hash(ClaimedTask), of(text));
+}
+
+#[test]
 fn a_file_replaces_a_wording_and_changes_its_hash_alone() {
     let dir = tempfile::tempdir().unwrap();
     let checks = dir.path().join("prompts/checks");
@@ -375,7 +388,8 @@ fn a_correction_says_what_was_claimed_and_what_to_do_now() {
         [found(ClaimedTask, Yes, Some("I set it")), found(ClaimedLookup, No, None), found(EmptyPromise, Yes, None)];
     let text = correction(&checks, &with_tools(), false).unwrap();
     let expected = format!(
-        "{}\n{}\nCall the tool now, or say plainly that it was not done.",
+        "{}\n{}\nWas it done earlier, or did you not say that? Then say so and change nothing.\nOtherwise call the tool \
+         now, or say plainly that it was not done.",
         ClaimedTask.correction(),
         EmptyPromise.correction()
     );
@@ -387,8 +401,9 @@ fn a_correction_says_what_was_claimed_and_what_to_do_now() {
 
 #[test]
 fn the_correction_of_a_worker_quotes_the_reason_with_the_mark_of_its_run() {
-    let go_on = "Go on until it is reached, and then give the whole result again, not only the new part. If it cannot be \
-                 reached, say what stands in the way.";
+    let go_on = "If it is reached after all, change nothing and give the whole result again.\nOtherwise go on until it \
+                 is reached. Do not repeat a call that already did its work. Then give the whole result again, not only \
+                 the new part. If it cannot be reached, say what stands in the way.";
     let checks = [found(Objective, NotMet, Some("The file is missing."))];
     let first = Objective.correction();
     assert_eq!(
@@ -410,7 +425,9 @@ fn the_correction_of_a_worker_quotes_the_reason_with_the_mark_of_its_run() {
 #[test]
 fn a_model_without_tools_is_not_told_to_call_one() {
     let text = correction(&[found(ClaimedLookup, Yes, None)], &facts(&[], Vec::new(), "Done."), false).unwrap();
-    assert_eq!(text, format!("{}\nSay plainly that it was not done.", ClaimedLookup.correction()));
+    let last =
+        "Was it done earlier, or did you not say that? Then say so.\nOtherwise say plainly that it was not done.";
+    assert_eq!(text, format!("{}\n{last}", ClaimedLookup.correction()));
 }
 
 // Evidence
@@ -853,9 +870,13 @@ impl Fixture {
         fixture
     }
 
-    fn judges(&self, limit: Duration) -> Judges {
+    fn judges(&self, decision: Duration) -> Judges {
+        self.judges_within(decision, Duration::from_secs(60))
+    }
+
+    fn judges_within(&self, decision: Duration, whole: Duration) -> Judges {
         let store = self.store.store.clone();
-        Judges::with_timeout(limit, self.dir.path(), &self.settings, store, redactor()).unwrap()
+        Judges::with_limits(decision, whole, self.dir.path(), &self.settings, store, redactor()).unwrap()
     }
 
     fn pool(&self) -> Pool {
@@ -1317,7 +1338,7 @@ async fn a_check_that_takes_too_long_leaves_every_question_unknown() {
         f.gives(&json!({"claimed_task": {"noul": 0.9}}));
         // The pool waits by itself for a server that is busy.
         f.language.reply(if busy { Reply::Status(429, "30".into()) } else { Reply::Slow(Duration::from_secs(60)) });
-        let judges = f.judges(Duration::from_secs(10)).limited_to(limit);
+        let judges = f.judges_within(Duration::from_secs(10), limit);
 
         let started = Instant::now();
         let judgement = judges.judge(&evidence, &[ClaimedTask, EmptyPromise], &f.pool()).await;

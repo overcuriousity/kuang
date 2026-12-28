@@ -266,6 +266,7 @@ fn message(role: Role, content: &str, tool_calls: Vec<ToolCall>, call_id: Option
         call_id: call_id.map(str::to_owned),
         hidden: false,
         outside: false,
+        correction: false,
         created_at: OffsetDateTime::UNIX_EPOCH,
     }
 }

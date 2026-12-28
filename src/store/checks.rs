@@ -55,8 +55,9 @@ pub enum Judged {
 #[derive(Debug, Clone)]
 pub struct NewCheck {
     pub question: Question,
-    /// The first 16 hex digits of the SHA-256 of the wording.
+    /// As [`crate::checks::Wordings::hash`] gives it.
     pub wording: String,
+    /// What its judge was shown. Saved once for all checks of a step that have the same.
     pub evidence: String,
     pub answer: CheckAnswer,
     /// Whose answer it is; nothing when it is unknown.
@@ -298,9 +299,9 @@ impl Store {
         }
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
-        if runs::close_step(&mut tx, step, end, correction.into_iter().collect(), None).await?.is_none() {
+        let Some(closed) = runs::close_step(&mut tx, step, end, correction.into_iter().collect(), None).await? else {
             return Ok(false);
-        }
+        };
         let judged = sqlx::query!(
             r#"SELECT r.id AS "run!", r.outside AS "outside: bool", m.id AS "message!", t.user_id AS "user!"
                FROM steps s JOIN runs r ON r.id = s.run_id JOIN threads t ON t.id = r.thread_id
@@ -316,15 +317,31 @@ impl Store {
                 return Err(Error::Impossible);
             }
             sqlx::query!("UPDATE steps SET corrected = 1 WHERE id = ?", step).execute(&mut *tx).await?;
+            for message in &closed.messages {
+                sqlx::query!("UPDATE messages SET correction = 1 WHERE id = ?", message).execute(&mut *tx).await?;
+            }
             // The user can have rated the answer while it was checked, and another one now takes its place.
             sqlx::query!("UPDATE runs SET verdict = 'unknown' WHERE id = ?", judged.run).execute(&mut *tx).await?;
         }
+        let mut shown: Vec<(String, i64)> = Vec::new();
         for check in checks {
             let corrected = corrects && check.answer.is_flagged();
             let outside = check.is_outside(judged.outside);
+            let evidence = match shown.iter().find(|(text, _)| *text == check.evidence) {
+                Some((_, id)) => *id,
+                None => {
+                    let saved =
+                        sqlx::query!("INSERT INTO evidence (step_id, text) VALUES (?, ?)", step, check.evidence)
+                            .execute(&mut *tx)
+                            .await?;
+                    let id = saved.last_insert_rowid();
+                    shown.push((check.evidence, id));
+                    id
+                }
+            };
             let probabilities = check.probabilities.map(Json);
             sqlx::query!(
-                "INSERT INTO checks (user_id, run_id, step_id, message_id, question, wording, evidence, outside, answer, judge,
+                "INSERT INTO checks (user_id, run_id, step_id, message_id, question, wording, evidence_id, outside, answer, judge,
                                      backend, language_answer, reason, decision_model, probabilities, corrected,
                                      created_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -334,7 +351,7 @@ impl Store {
                 judged.message,
                 check.question,
                 check.wording,
-                check.evidence,
+                evidence,
                 outside,
                 check.answer,
                 check.judge,
@@ -396,6 +413,11 @@ impl Store {
         Ok(self.correcting_step(run).await?.is_some())
     }
 
+    /// As the function of this name in [`super::messages`] finds it from the steps.
+    pub async fn first_answer_stands(&self, run: i64) -> Result<bool, Error> {
+        first_answer_stands(&mut *self.pool.acquire().await?, run).await
+    }
+
     /// The step that has led to the correction in this run.
     pub async fn correcting_step(&self, run: i64) -> Result<Option<i64>, Error> {
         correcting_step(&mut *self.pool.acquire().await?, run).await
@@ -417,15 +439,15 @@ impl Store {
         // The ids come from the index alone. The plus signs keep SQLite from going through the rows in their order.
         let rows = sqlx::query_as!(
             CheckRow,
-            r#"SELECT id AS "id!", run_id AS "run_id!", step_id AS "step_id!", message_id AS "message_id!",
-                      question AS "question!: Question", wording AS "wording!", evidence AS "evidence!",
+            r#"SELECT c.id AS "id!", c.run_id AS "run_id!", c.step_id AS "step_id!", message_id AS "message_id!",
+                      question AS "question!: Question", wording AS "wording!", e.text AS evidence,
                       outside AS "outside!: bool", answer AS "answer!: CheckAnswer", judge AS "judge: Judged", backend,
                       language_answer AS "language_answer: CheckAnswer",
                       decision_answer AS "decision_answer: CheckAnswer", reason, decision_model,
                       probabilities AS "probabilities: Json<BTreeMap<String, f64>>", corrected AS "corrected!: bool",
                       mark AS "mark: CheckAnswer", marked_at AS "marked_at: OffsetDateTime",
                       created_at AS "created_at!: OffsetDateTime"
-               FROM judged_checks WHERE id IN (
+               FROM judged_checks c JOIN evidence e ON e.id = c.evidence_id WHERE c.id IN (
                  SELECT id FROM judged_checks
                  WHERE user_id = ?5 AND question IN (SELECT value FROM json_each(?1)) AND +id < ?2
                  AND CASE ?3 WHEN 'flagged' THEN answer IN (SELECT value FROM json_each(?6))
@@ -435,7 +457,7 @@ impl Store {
                              WHEN 'marked' THEN mark IS NOT NULL
                              ELSE 1 END
                  ORDER BY +id DESC LIMIT ?4)
-               ORDER BY id DESC"#,
+               ORDER BY c.id DESC"#,
             questions,
             before,
             filter.only,
@@ -452,15 +474,15 @@ impl Store {
     pub async fn check(&self, user: i64, id: i64) -> Result<Option<Check>, Error> {
         let row = sqlx::query_as!(
             CheckRow,
-            r#"SELECT id AS "id!", run_id AS "run_id!", step_id AS "step_id!", message_id AS "message_id!",
-                      question AS "question!: Question", wording AS "wording!", evidence AS "evidence!",
+            r#"SELECT c.id AS "id!", c.run_id AS "run_id!", c.step_id AS "step_id!", message_id AS "message_id!",
+                      question AS "question!: Question", wording AS "wording!", e.text AS evidence,
                       outside AS "outside!: bool", answer AS "answer!: CheckAnswer", judge AS "judge: Judged", backend,
                       language_answer AS "language_answer: CheckAnswer",
                       decision_answer AS "decision_answer: CheckAnswer", reason, decision_model,
                       probabilities AS "probabilities: Json<BTreeMap<String, f64>>", corrected AS "corrected!: bool",
                       mark AS "mark: CheckAnswer", marked_at AS "marked_at: OffsetDateTime",
                       created_at AS "created_at!: OffsetDateTime"
-               FROM judged_checks WHERE id = ? AND user_id = ?"#,
+               FROM judged_checks c JOIN evidence e ON e.id = c.evidence_id WHERE c.id = ? AND user_id = ?"#,
             id,
             user
         )
@@ -571,8 +593,8 @@ impl Store {
         wording: &str,
     ) -> Result<Vec<(String, CheckAnswer)>, Error> {
         let rows = sqlx::query!(
-            r#"SELECT c.evidence, c.mark AS "mark!: CheckAnswer"
-               FROM checks c WHERE c.id IN (
+            r#"SELECT e.text, c.mark AS "mark!: CheckAnswer"
+               FROM checks c JOIN evidence e ON e.id = c.evidence_id WHERE c.id IN (
                  SELECT id FROM checks WHERE user_id = ? AND question = ? AND wording = ? AND mark IS NOT NULL)
                ORDER BY c.id DESC"#,
             user,
@@ -581,7 +603,7 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(|row| (row.evidence, row.mark)).collect())
+        Ok(rows.into_iter().map(|row| (row.text, row.mark)).collect())
     }
 
     /// Takes the place of the one before. `examples` is on how many it was measured.
@@ -660,6 +682,17 @@ impl From<CheckRow> for Check {
     }
 }
 
+pub(super) async fn first_answer_stands(db: &mut SqliteConnection, run: i64) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM steps c WHERE c.run_id = ?1 AND c.corrected AND NOT EXISTS (
+             SELECT 1 FROM steps t WHERE t.run_id = ?1 AND t.seq > c.seq AND t.kind = 'tool' AND t.status = 'done'))
+           AS "stands!: bool""#,
+        run
+    )
+    .fetch_one(db)
+    .await?)
+}
+
 async fn correcting_step(db: &mut SqliteConnection, run: i64) -> Result<Option<i64>, Error> {
     let corrected = sqlx::query!(r#"SELECT id AS "id!" FROM steps WHERE run_id = ? AND corrected LIMIT 1"#, run)
         .fetch_optional(db)
@@ -687,7 +720,8 @@ pub(super) async fn keep_verdict_of_result(db: &mut SqliteConnection, run: &Run)
 }
 
 async fn is_result_judged(db: &mut SqliteConnection, run: &Run) -> Result<bool, Error> {
-    let result = messages::final_answer(messages::of_run(db, run).await?).map(|answer| answer.message);
+    // One that is done has its answer, or its first one stands.
+    let result = messages::final_answer(messages::of_run(db, run).await?, true).map(|answer| answer.message);
     let judged = sqlx::query!(
         r#"SELECT id AS "id!" FROM checks WHERE message_id = ? AND question = 'objective' LIMIT 1"#,
         result

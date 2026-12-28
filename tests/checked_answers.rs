@@ -22,8 +22,10 @@ use tokio_util::sync::CancellationToken;
 
 const CLAIM: &str = "I have set the reminder for 9:00.";
 const CORRECTION: &str = "You said that a task or reminder was created, changed, completed or deleted, but no call of \
-                          task did that.\nCall the tool now, or say plainly that it was not done.";
-const REPEATED: &str = "You have given this answer before. Answer what was asked now, or say what keeps you from it.";
+                          task for this answer did that.\nWas it done earlier, or did you not say that? Then say so and \
+                          change nothing.\nOtherwise call the tool now, or say plainly that it was not done.";
+const REPEATED: &str = "You have given this answer before. If the user asked to have it again, give it again. Otherwise \
+                        answer what was asked now, or say what keeps you from it.";
 const SAME_RESULT: &str = "This call has given the same result twice; do something else or answer.";
 /// Long enough to be taken for a repetition.
 const PLAIN: &str = "The museum opens at ten in the morning and closes at six in the evening, except on Mondays.";
@@ -180,6 +182,30 @@ async fn nothing_is_checked_when_the_setting_is_off() {
 
     assert_eq!(f.steps(&run).await, ["model done"]);
     assert_eq!(f.server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn without_corrections_a_false_claim_is_only_marked() {
+    let mut f = checking_with(|s| s.checks.correct = false).await;
+    f.server.reply(text(CLAIM));
+    f.server.reply(claimed_task("set the reminder"));
+
+    let run = f.ask("Wake me at nine.").await;
+
+    assert_eq!((run.status, f.server.requests().len()), (RunStatus::Done, 2));
+    assert!(hidden(&f, &run).await.is_empty());
+    assert_eq!(flags(&f, run.id).await, [Question::ClaimedTask]);
+    assert_eq!(marked(f.events()).len(), 1);
+    // A repetition has no mark, so nothing is said of it at all.
+    for asked in ["When does the museum open?", "What will the weather be like?"] {
+        f.server.reply(text(PLAIN));
+        f.server.reply(nothing());
+        let run = f.ask(asked).await;
+        assert!(hidden(&f, &run).await.is_empty());
+    }
+    let outputs: Vec<String> =
+        sqlx::query_scalar("SELECT output FROM steps WHERE kind = 'check'").fetch_all(&f.store.pool).await.unwrap();
+    assert!(outputs.len() == 3 && !outputs.iter().any(|output| output.contains("repeated")), "{outputs:?}");
 }
 
 #[tokio::test]
@@ -597,7 +623,7 @@ async fn the_third_call_with_the_same_result_is_refused() {
         r#"{"path": "a.txt", "content": "one"}"#,
         r#"{"path": "a.txt", "content": "two"}"#,
         r#"{"path": "a.txt", "content": "one"}"#,
-        // Nor does it help to repeat a mistake.
+        // A mistake can be repeated, because it has given nothing.
         r#"{"path": 1}"#,
         r#"{"path": 1}"#,
         r#"{"path": 1}"#,
@@ -612,7 +638,7 @@ async fn the_third_call_with_the_same_result_is_refused() {
     let results = results(&f, &run).await;
     let refused: Vec<bool> = results.iter().map(|result| result == SAME_RESULT).collect();
     // After the call that wrote something else, writing the first text again is no repetition.
-    assert_eq!(refused, [false, false, true, false, false, false, false, true], "{results:?}");
+    assert_eq!(refused, [false, false, true, false, false, false, false, false], "{results:?}");
     assert_eq!(f.steps(&run).await[5], "tool failed");
     assert_eq!(std::fs::read_to_string(f.place.workspace.join("a.txt")).unwrap(), "one");
 }
@@ -734,6 +760,26 @@ async fn a_call_that_changes_nothing_does_not_start_the_count_of_equal_calls_ane
 }
 
 #[tokio::test]
+async fn a_call_that_has_failed_twice_can_be_made_again() {
+    let f = engine_with(|s| s.workers.inline_rounds = 0).await;
+    let run = f.send("Read it.").await;
+    for _ in 0..3 {
+        f.server.reply(read(r#"{"path": "late.txt"}"#));
+    }
+    f.server.reply(text("Read."));
+    for _ in 0..4 {
+        f.advance(&run).await;
+    }
+    std::fs::write(f.place.workspace.join("late.txt"), "here at last").unwrap();
+
+    assert_eq!(f.drive(&run).await.status, RunStatus::Done);
+
+    let results = results(&f, &run).await;
+    assert_eq!(results[0], results[1]);
+    assert!(results.len() == 3 && results[2].contains("here at last"), "{results:?}");
+}
+
+#[tokio::test]
 async fn the_state_of_workers_can_be_asked_for_as_often_as_needed() {
     let f = engine_with(|s| s.workers.inline_rounds = 0).await;
     for _ in 0..4 {
@@ -748,13 +794,21 @@ async fn the_state_of_workers_can_be_asked_for_as_often_as_needed() {
     assert_ne!(results[0], SAME_RESULT);
 }
 
-fn write() -> Reply {
-    calls(&[("write_file", json!({"path": "a.txt", "content": "hello"}))])
-}
-
 /// The answer of the run as the interfaces are given it.
 async fn reply_of(f: &Fixture, run: i64) -> Option<String> {
     f.service().run(&f.user().await, run).await.unwrap().reply.map(|reply| reply.text)
+}
+
+/// What the interfaces mark of the answer that stands. Those of the page and of the API agree.
+async fn flags(f: &Fixture, run: i64) -> Vec<Question> {
+    let of_run = f.service().run(&f.user().await, run).await.unwrap().flags;
+    let of_turn = f.store.store.turn(run).await.unwrap().flags;
+    assert_eq!(of_run, of_turn);
+    of_run.into_iter().map(|flag| flag.question).collect()
+}
+
+fn missing() -> Reply {
+    read(r#"{"path": "missing.txt"}"#)
 }
 
 type Ending = (&'static str, fn(&mut Settings), fn() -> Vec<Reply>);
@@ -763,9 +817,9 @@ type Ending = (&'static str, fn(&mut Settings), fn() -> Vec<Reply>);
 async fn a_correction_without_an_answer_leaves_the_first_one() {
     let endings: [Ending; 9] = [
         ("the model server fails", |_| {}, || vec![Reply::Status(500, "{}".into())]),
-        ("no more rounds", |s| s.limits.rounds = 2, || vec![write()]),
+        ("no more rounds", |s| s.limits.rounds = 2, || vec![missing()]),
         // The answer, the check and the call take 18 tokens each.
-        ("no more tokens", |s| s.limits.tokens = 50, || vec![write()]),
+        ("no more tokens", |s| s.limits.tokens = 50, || vec![missing()]),
         ("nothing but empty answers", |_| {}, || vec![Reply::Empty, Reply::Empty, Reply::Empty]),
         ("a half answer", |s| s.limits.rounds = 2, || vec![Reply::Truncated("No, I".into())]),
         (
@@ -801,6 +855,89 @@ async fn a_correction_without_an_answer_leaves_the_first_one() {
         let claim = f.messages(&run).await[1].id;
         assert_eq!(flagged(&f).await, [(claim, Question::ClaimedTask)], "{name}");
     }
+}
+
+const THREE_ROUNDS: &str = "Stopped after 3 rounds. Send \"continue\" to go on.";
+const NOTHING: &str = "The model returned nothing three times. Try again or use another model.";
+
+#[tokio::test]
+async fn a_failure_after_a_correction_has_done_something_is_told() {
+    let endings: [(Ending, &str); 5] = [
+        (("the model server fails", |_| {}, || vec![Reply::Status(400, "{}".into())]), "400"),
+        (("no more rounds", |s| s.limits.rounds = 3, || vec![missing()]), THREE_ROUNDS),
+        (("no more tokens", |s| s.limits.tokens = 60, || vec![missing()]), "Stopped after 60 tokens."),
+        (("nothing but empty answers", |_| {}, || vec![Reply::Empty, Reply::Empty, Reply::Empty]), NOTHING),
+        (("a half answer", |s| s.limits.rounds = 3, || vec![Reply::Truncated("Now it".into())]), THREE_ROUNDS),
+    ];
+    for ((name, change, replies), sentence) in endings {
+        let mut f = checking_with(change).await;
+        for reply in [text(CLAIM), claimed_task("set the reminder"), add_task()].into_iter().chain(replies()) {
+            f.server.reply(reply);
+        }
+
+        let run = f.ask("Wake me at nine.").await;
+
+        assert_eq!(run.status, RunStatus::Failed, "{name}");
+        assert!(run.error.as_deref().unwrap().contains(sentence), "{name}: {:?}", run.error);
+        assert_eq!(ends(&f.events()), [RunStatus::Failed], "{name}");
+        assert_eq!(f.store.store.tasks_in(f.thread, TaskFilter::All).await.unwrap().len(), 1, "{name}");
+        assert_ne!(reply_of(&f, run.id).await.as_deref(), Some(CLAIM), "{name}");
+        assert!(flags(&f, run.id).await.is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_stop_after_a_correction_has_done_something_leaves_no_mark() {
+    let f = checking().await;
+    let (service, alice) = (f.service(), f.user().await);
+    for reply in [text(CLAIM), claimed_task("set the reminder"), add_task(), Reply::Slow(Duration::from_secs(60))] {
+        f.server.reply(reply);
+    }
+    let run = run_id(service.send(&alice, f.thread, "Wake me at nine.", None).await.unwrap());
+    until(|| f.server.requests().len() == 4).await;
+
+    service.cancel(&alice, run).await.unwrap();
+
+    assert_eq!(f.store.store.run(run).await.unwrap().status, RunStatus::Cancelled);
+    assert_eq!(reply_of(&f, run).await, None);
+    assert!(flags(&f, run).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_stop_just_before_the_correction_is_a_stop_of_the_correction() {
+    let f = checking().await;
+    f.server.reply(text(CLAIM));
+    f.server.reply(claimed_task("set the reminder"));
+    let run = f.send("Wake me at nine.").await;
+    f.advance(&run).await;
+    f.advance(&run).await;
+    assert_eq!(f.steps(&run).await, ["model done", "check done"]);
+
+    f.service().cancel(&f.user().await, run.id).await.unwrap();
+
+    assert_eq!(f.run(&run).await.status, RunStatus::Cancelled);
+    assert_eq!(reply_of(&f, run.id).await.as_deref(), Some(CLAIM));
+    assert_eq!(flags(&f, run.id).await, [Question::ClaimedTask]);
+    assert_eq!(f.server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_correction_in_the_words_of_an_older_version_is_still_one() {
+    let f = checking().await;
+    for reply in [text(CLAIM), claimed_task("set the reminder"), Reply::Status(400, "{}".into())] {
+        f.server.reply(reply);
+    }
+    let run = f.ask("Wake me at nine.").await;
+    let reworded = sqlx::query("UPDATE messages SET content = 'Older words.' WHERE hidden");
+    assert_eq!(reworded.execute(&f.store.pool).await.unwrap().rows_affected(), 1);
+
+    assert_eq!(reply_of(&f, run.id).await.as_deref(), Some(CLAIM));
+    assert_eq!(flags(&f, run.id).await, [Question::ClaimedTask]);
+    f.server.reply(text("I am Kuang."));
+    f.server.reply(nothing());
+    f.ask("Who are you?").await;
+    let sent = f.server.requests()[3].to_string();
+    assert!(sent.contains(CLAIM) && !sent.contains("Older words."), "{sent}");
 }
 
 #[tokio::test]

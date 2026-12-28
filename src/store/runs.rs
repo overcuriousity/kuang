@@ -20,7 +20,7 @@ pub(super) struct Closed {
     run: i64,
     thread: i64,
     /// The ids of the messages saved with the step, in order.
-    messages: Vec<i64>,
+    pub(super) messages: Vec<i64>,
 }
 
 impl Store {
@@ -384,6 +384,7 @@ impl Store {
             backend: None,
             usage: Usage::default(),
             outside: false,
+            corrected: false,
             started_at: now,
             ended_at: None,
         })
@@ -445,23 +446,18 @@ impl Store {
         self.steps_of(run, true).await
     }
 
-    /// What the calls of this tool in the run have given, the last first. A call that was cut off is left out.
+    /// What the calls of this tool in the run that have ended well have given, the last first.
     pub async fn results_of(&self, run: i64, tool: &str) -> Result<Vec<CallResult>, Error> {
         let rows = sqlx::query!(
-            r#"SELECT seq, status AS "status: StepStatus", input AS "input: Json<Value>", output AS "output!" FROM steps
-               WHERE run_id = ? AND kind = 'tool' AND name = ? AND status IN ('done','failed') AND output IS NOT NULL
+            r#"SELECT seq, input AS "input: Json<Value>", output AS "output!" FROM steps
+               WHERE run_id = ? AND kind = 'tool' AND name = ? AND status = 'done' AND output IS NOT NULL
                ORDER BY seq DESC"#,
             run,
             tool
         )
         .fetch_all(&self.pool)
         .await?;
-        let result = rows.into_iter().map(|row| CallResult {
-            seq: row.seq,
-            status: row.status,
-            input: row.input.0,
-            output: row.output,
-        });
+        let result = rows.into_iter().map(|row| CallResult { seq: row.seq, input: row.input.0, output: row.output });
         Ok(result.collect())
     }
 
@@ -489,6 +485,7 @@ impl Store {
             r#"SELECT id AS "id!", run_id, seq, kind AS "kind: StepKind", status AS "status: StepStatus", name,
                       call_id, input AS "input: Json<Value>", why, output, backend, tokens_in AS "tokens_in: u32",
                       tokens_out AS "tokens_out: u32", outside AS "outside: bool",
+                      corrected AS "corrected: bool",
                       started_at AS "started_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM steps WHERE run_id = ?1 AND (NOT ?2 OR status IN ('waiting','approved','started')) ORDER BY seq"#,
             run,
@@ -680,6 +677,7 @@ pub(super) struct StepRow {
     pub(super) tokens_in: u32,
     pub(super) tokens_out: u32,
     pub(super) outside: bool,
+    pub(super) corrected: bool,
     pub(super) started_at: OffsetDateTime,
     pub(super) ended_at: Option<OffsetDateTime>,
 }
@@ -700,6 +698,7 @@ impl From<StepRow> for Step {
             backend: r.backend,
             usage: Usage { input: r.tokens_in, output: r.tokens_out },
             outside: r.outside,
+            corrected: r.corrected,
             started_at: r.started_at,
             ended_at: r.ended_at,
         }

@@ -164,6 +164,8 @@ pub struct Step {
     pub backend: Option<String>,
     pub usage: Usage,
     pub outside: bool,
+    /// It has checked an answer, and that was then corrected.
+    pub corrected: bool,
     pub started_at: OffsetDateTime,
     pub ended_at: Option<OffsetDateTime>,
 }
@@ -179,6 +181,8 @@ pub struct Message {
     pub call_id: Option<String>,
     pub hidden: bool,
     pub outside: bool,
+    /// Hidden, and says what was wrong with the answer before it.
+    pub correction: bool,
     pub created_at: OffsetDateTime,
 }
 
@@ -187,7 +191,6 @@ pub struct Message {
 pub struct CallResult {
     /// The number of its step.
     pub seq: i64,
-    pub status: StepStatus,
     pub input: Value,
     pub output: String,
 }

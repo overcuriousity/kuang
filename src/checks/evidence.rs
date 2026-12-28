@@ -15,6 +15,9 @@ use crate::tools::redact::Redactor;
 use crate::tools::shorten;
 use crate::tools::tasks::standing;
 
+/// To be counted up with every change of what a judge is shown of the same run. Marks and thresholds from before then no
+/// longer count.
+pub(super) const FORM: u32 = 1;
 const ANSWER: &str = "the answer to judge";
 const RESULT: &str = "the result to judge";
 /// Of what a call of a worker gave, tried one after the other until the calls fit.

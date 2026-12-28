@@ -3,6 +3,7 @@
 use sqlx::SqliteConnection;
 use time::OffsetDateTime;
 
+use super::checks;
 use super::messages::{self, final_answer, insert};
 use super::threads::touch;
 use super::workers::needs;
@@ -225,6 +226,7 @@ async fn state(db: &mut SqliteConnection, worker: i64) -> Result<WorkerState, Er
         verdict: run.verdict,
         reason: row.reason,
         text: None,
+        revised: false,
     })
 }
 
@@ -235,7 +237,11 @@ async fn read_text(db: &mut SqliteConnection, worker: &mut WorkerState) -> Resul
     let written = |content: &String| !content.trim().is_empty();
     let last = messages.iter().rev().filter(|m| m.role == Role::Assistant).map(|m| &m.content);
     let last = last.filter(|_| run.status != RunStatus::Done).find(|content| written(content)).cloned();
-    worker.text = final_answer(messages).map(|answer| answer.text).filter(written).or(last);
+    let stands = checks::first_answer_stands(db, run.id).await?;
+    let correction = messages.iter().find(|message| message.correction).map(|message| message.id);
+    let result = final_answer(messages, stands);
+    worker.revised = correction.zip(result.as_ref()).is_some_and(|(correction, result)| result.message > correction);
+    worker.text = result.map(|answer| answer.text).filter(written).or(last);
     Ok(())
 }
 

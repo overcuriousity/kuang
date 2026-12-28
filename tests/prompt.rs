@@ -38,6 +38,7 @@ fn message(role: Role, content: impl Into<String>) -> Message {
         call_id: None,
         hidden: false,
         outside: false,
+        correction: false,
         created_at: now(),
     }
 }

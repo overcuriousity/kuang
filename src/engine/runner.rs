@@ -14,7 +14,8 @@ use crate::engine::{Advance, Engine};
 use crate::error::Error;
 use crate::store::{Run, RunKind, RunStatus};
 
-/// A cancelled command has five seconds to end before it is given up.
+/// How long a stop of a run waits for its step. A command is killed after five seconds, and what it gave still has to be
+/// saved.
 const LET_GO: Duration = Duration::from_secs(10);
 /// How long a stop of the server waits for the steps under way.
 const GRACE: Duration = Duration::from_secs(10);

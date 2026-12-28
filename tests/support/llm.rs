@@ -102,6 +102,7 @@ pub fn message(role: Role, content: &str) -> Message {
         call_id: None,
         hidden: false,
         outside: false,
+        correction: false,
         created_at: OffsetDateTime::UNIX_EPOCH,
     }
 }
