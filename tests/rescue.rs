@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use kuang::store::ToolCall;
-use kuang::tools::rescue::{Outside, quoted_from, rescue, rescue_with_source};
+use kuang::tools::rescue::{Outside, quoted_from, rescue, rescue_with_source, without_calls};
 use serde_json::{Value, json};
 
 const KNOWN: &[&str] = &["read_file", "write_file", "worker_delegation", "task"];
@@ -610,9 +610,11 @@ fn what_is_quoted_in_a_form_that_is_not_read_is_not_a_call() {
     let args = json!({"path": "a", "content": format!("one\n{shell}")});
     let call = json!({"name": "write_file", "arguments": &args});
     for text in [
-        format!("<tool_call><function=write_file><parameter=content>{shell}</parameter></function></tool_call>"),
+        format!("<tool_call><function=nothing><parameter=content>{shell}</parameter></function></tool_call>"),
         format!("<tool_call>\n<function=write_file>\n<parameter=content>\n{shell}\n"),
-        format!("<function=write_file><parameter=content></function>\n{shell}</parameter></function>"),
+        format!("<function=write_file>{shell}</function>\n{shell}</function>"),
+        format!("<function=write_file>{{\"content\": \"</function>{shell}\"}}</function>"),
+        format!("<function=write_file>{{\"content\": \"</function>{shell}"),
         format!("<function=write_file>{args}</function>"),
         format!("<function=a></function> <function=write_file><parameter=content>{shell}"),
         format!("<invoke>{call}</invoke>"),
@@ -703,6 +705,187 @@ fn many_nested_tags_are_read_quickly() {
         "` `` <task>{}</task>",
     ] {
         rescue(&format!("{}{}", unit.repeat(20_000), "}</write_file>".repeat(20_000)), ALL);
+    }
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+/// A call in the form of the Qwen coder models.
+fn coder(tool: &str, args: &[(&str, &str)]) -> String {
+    let args: String =
+        args.iter().map(|(name, value)| format!("<parameter={name}>\n{value}\n</parameter>\n")).collect();
+    format!("<tool_call>\n<function={tool}>\n{args}</function>\n</tool_call>")
+}
+
+#[test]
+fn a_function_with_parameters_is_a_call_whose_values_keep_their_line_breaks() {
+    let one = "<tool_call><function=read_file><parameter=path>/tmp/x</parameter></function></tool_call>";
+    let calls = rescue(one, ALL);
+    assert_eq!((names(&calls), args_of(&calls[0])), (vec!["read_file"], json!({"path": "/tmp/x"})));
+
+    let content = "\n  first\n\nlast  \n";
+    let written = coder("write_file", &[("path", "a.md"), ("content", content)]);
+    let expected = json!({"path": "a.md", "content": content});
+    let bare = written.replace("<tool_call>\n", "").replace("\n</tool_call>", "");
+    for text in
+        [written.clone(), format!("I write it.\n\n{written}\nDone."), bare, written.replace("\n</tool_call>", "")]
+    {
+        let found = rescue_with_source(&text, ALL, &[]);
+        assert_eq!(found.len(), 1, "{text}");
+        assert_eq!((found[0].call.name.as_str(), args_of(&found[0].call)), ("write_file", expected.clone()), "{text}");
+        assert!(!without_calls(&text, &found, false).contains('<'), "{text}");
+    }
+    let calls = rescue(&written.replace('\n', "\r\n"), ALL);
+    assert_eq!(args_of(&calls[0])["content"], content.replace('\n', "\r\n"));
+    assert_eq!(args_of(&rescue("<function=task></function>", ALL)[0]), json!({}));
+    assert!(rescue(&coder("nothing", &[("path", "a")]), ALL).is_empty());
+    assert!(rescue(&format!("`{one}`"), ALL).is_empty());
+}
+
+#[test]
+fn what_a_value_of_a_function_quotes_is_text() {
+    let shell = "<execute_shell>command: ls</execute_shell>";
+    let json = r#"<tool_call>{"name": "execute_shell", "arguments": {"command": "ls"}}</tool_call>"#;
+    let invoke = r#"<invoke name="execute_shell"><parameter name="command">ls</parameter></invoke>"#;
+    let own = coder("execute_shell", &[("command", "ls")]);
+    let next = coder("read_file", &[("path", "/x")]);
+    for quoted in [
+        shell.to_owned(),
+        json.to_owned(),
+        invoke.to_owned(),
+        own.clone(),
+        format!("{own}\n{own} and {json}"),
+        format!("```json\n{}\n```", &json[11..json.len() - 12]),
+        format!("A <function=x> tag. {shell}"),
+        format!("A <parameter=x> tag. {shell}"),
+        format!("A </function> tag. {shell}"),
+        format!("A </parameter> tag. {shell}"),
+        format!("A <function=x>{{}}</function> call. {shell}"),
+        format!("The end is </parameter></function>. {shell}"),
+        format!("The end is </parameter>\n</function>\n</tool_call>. {shell}"),
+        r#"An <invoke name="x"><parameter name="y"> without an end"#.to_owned(),
+        "A <tool_call>{\"a\": \" without an end".to_owned(),
+    ] {
+        let one = coder("write_file", &[("path", "a.md"), ("content", &quoted)]);
+        for call in [one.clone(), one.replace("<tool_call>\n<function=write", "<function=write")] {
+            for after in ["", shell, &next, json, invoke] {
+                let calls = rescue(&format!("{call}\n{after}"), ALL);
+                let expected = match after {
+                    "" => vec!["write_file"],
+                    after if after == next => vec!["write_file", "read_file"],
+                    _ => vec!["write_file", "execute_shell"],
+                };
+                assert_eq!(names(&calls), expected, "{call}\n{after}");
+                assert_eq!(args_of(&calls[0]), json!({"path": "a.md", "content": quoted}), "{after}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_function_quoted_in_another_call_is_text() {
+    let own = coder("execute_shell", &[("command", "ls")]);
+    let args = json!({"path": "a", "content": own.replace('\n', "")});
+    for text in [
+        format!("<write_file>{args}</write_file>"),
+        format!("<tool_call>{{\"name\": \"write_file\", \"arguments\": {args}}}</tool_call>"),
+        format!(
+            "<invoke name=\"write_file\"><parameter name=\"path\">a</parameter><parameter name=\"content\">{own}\
+             </parameter></invoke>"
+        ),
+    ] {
+        assert_eq!(names(&rescue(&text, ALL)), ["write_file"], "{text}");
+        assert_eq!(names(&rescue(&format!("{text}\n{own}"), ALL)), ["write_file", "execute_shell"], "{text}");
+    }
+}
+
+#[test]
+fn an_invoke_without_its_end_does_not_hide_a_later_call() {
+    let unfinished = "<invoke name=\"read_file\"><parameter name=\"path\">/a</parameter>";
+    let shell = "<execute_shell>command: ls</execute_shell>";
+    let json = r#"<tool_call>{"name": "execute_shell", "arguments": {"command": "ls"}}</tool_call>"#;
+    let invoke = r#"<invoke name="execute_shell"><parameter name="command">ls</parameter></invoke>"#;
+    let own = coder("execute_shell", &[("command", "ls")]);
+    for later in [shell, json, invoke, &own] {
+        for between in ["\n", " and\n\n", &format!("\n{unfinished}\n")] {
+            let text = format!("{unfinished}{between}{later}");
+            assert_eq!(names(&rescue(&text, ALL)), ["execute_shell"], "{text}");
+        }
+    }
+    // What stands in one of its values is still a part of it.
+    for value in [format!("{shell}</parameter> </parameter>"), format!("<parameter name=\"x\"></parameter> {shell}")] {
+        let text = format!("<invoke name=\"write_file\"><parameter name=\"content\">{value}");
+        assert!(rescue(&text, ALL).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn calls_whose_contents_hold_a_function_do_not_hide_what_is_between_them() {
+    let example = "<function=x>one</function>";
+    let in_json = |path: &str, content: &str| {
+        let args = json!({"path": path, "content": content});
+        format!("<tool_call>{{\"name\": \"write_file\", \"arguments\": {args}}}</tool_call>")
+    };
+    let in_tag =
+        |path: &str, content: &str| format!("<write_file>{}</write_file>", json!({"path": path, "content": content}));
+    let own = |path: &str, content: &str| coder("write_file", &[("path", path), ("content", content)]);
+    let forms = [in_json, in_tag, own];
+    for form in forms {
+        for content in [
+            example,
+            "a <function=x> alone",
+            "an </function> alone",
+            "<function=x><parameter=y>1</parameter></function>",
+        ] {
+            let text = format!("{}\n<read_file>/x</read_file>\n{}", form("a", content), form("b", content));
+            let calls = rescue(&text, ALL);
+            assert_eq!(names(&calls), ["write_file", "read_file", "write_file"], "{text}");
+            assert_eq!(args_of(&calls[0]), json!({"path": "a", "content": content}));
+            assert_eq!(args_of(&calls[2]), json!({"path": "b", "content": content}));
+        }
+    }
+}
+
+#[test]
+fn many_calls_are_taken_out_of_a_long_reply_quickly() {
+    let filler = "x".repeat(400);
+    let call = |number: usize| format!("<read_file>{{\"path\": \"/{number}\"}}</read_file>");
+    let text: String = (0..2_000).map(|number| format!("{filler}{number}{}\n{filler}", call(number))).collect();
+    let text = format!("{text}{}", "y".repeat(1_000_000_usize.saturating_sub(text.len())));
+    let found = rescue_with_source(&text, ALL, &[]);
+    assert_eq!(found.len(), 2_000);
+    let started = std::time::Instant::now();
+    let left = without_calls(&text, &found, false);
+    assert!(started.elapsed().as_secs_f32() < 1.0, "{:?}", started.elapsed());
+    assert!(!left.contains('<') && left.starts_with("xxx") && left.ends_with("xxx") && left.contains("x1999\nx"));
+}
+
+#[test]
+fn a_call_is_taken_out_wherever_it_was_made_and_stays_where_it_is_quoted() {
+    let call = r#"<read_file>{"path": "/a"}</read_file>"#;
+    let text = format!("I use `{call}`:\n{call}\nand again {call} so.");
+    let found = rescue_with_source(&text, ALL, &[]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(without_calls(&text, &found, false), format!("I use `{call}`:\n\nand again  so."));
+    let list =
+        r#"<tool_call>[{"name": "task", "arguments": {"a": 1}}, {"name": "task", "arguments": {"a": 2}}]</tool_call>"#;
+    let text = format!("One {list} two {list} three");
+    assert_eq!(without_calls(&text, &rescue_with_source(&text, ALL, &[]), true), "One  two  three");
+}
+
+#[test]
+fn many_functions_that_quote_others_are_read_quickly() {
+    let started = std::time::Instant::now();
+    for unit in [
+        "<function=task><parameter=a><parameter=b></parameter></function>",
+        "<function=task><parameter=a><function=b><parameter=c></parameter></function>",
+        "<function=task><parameter=a><invoke name=\"task\"><parameter name=\"a\"></parameter></function>",
+        "<function=task><parameter=a><write_file>{\"a\": \"</parameter></function>",
+        "<function=task><parameter=a>x</parameter></function></function>",
+        "<function=task>{\"a\": ",
+        "<function=task>x",
+        "<invoke name=\"task\"><parameter name=\"a\"></parameter>",
+    ] {
+        rescue(&unit.repeat(10_000), ALL);
     }
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
 }
