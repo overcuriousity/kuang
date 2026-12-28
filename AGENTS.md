@@ -27,7 +27,7 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 - Each change of theirs is one transaction and finds out from the tables what is due, so that a kill at any moment neither loses nor repeats it. `tests/kill.rs` checks that.
 - Clones of a `Store` share the nudge that wakes the keeper. Clone the one there is; what a second `Store::new` changes is only seen up to a minute later.
 - What becomes due by itself needs its time in `Rounds::next_time`. Functions that depend on the time take `now`.
-- `src/tools/consent.rs` says which changes of tasks need the owner's yes whatever the settings say. A new way to have a worker act later belongs there too.
+- `src/tools/consent.rs` says which changes of tasks need the owner's yes whatever the settings say. A new way to have a worker act again and again, or after `/new`, belongs there too. `worker_delegation` with `not_before` does not ask: it runs once, keeps the outside mark, ends with `/new`, and can do no more than a worker that starts at once.
 - `prompts/` holds the prompts; the sentences around reports and results are in `src/engine/prompt.rs`. A change of the arguments of `task` or `worker_delegation` also concerns `prompts/translate_*.txt`, whose examples the tests carry out.
 
 ## Commands
