@@ -19,7 +19,7 @@ use crate::store::{
     ToolCall, Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
-use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::workers::{MOST_HOPS, MOST_OPEN};
 use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox, translate};
@@ -29,8 +29,10 @@ const DECLINED: &str = "The owner declined this call.";
 const ASKED_ANEW: &str = "The task has changed since you were asked, so you are asked again.";
 const NO_OWNER: &str =
     "This call needs the approval of the owner, who is not part of this conversation; go on without it.";
-/// The others would open the workspace of the owner.
+/// The others would open the workspace, the tasks and the memories of the owner.
 const GUEST_TOOLS: [&str; 2] = ["search_web", "fetch_url"];
+/// Calls of these are the business of the chat itself, however many rounds it has made.
+const NOT_FOR_WORKERS: [&str; 3] = [WORKER_DELEGATION, TASK, APPEND_MEMORY];
 const LINE_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,12 +155,12 @@ impl ToolPath {
     async fn limited(&self, run: &Run, scope: &Scope, tool: &str) -> Result<Option<String>, Error> {
         let limit = scope.inline_rounds;
         let counts = limit > 0
-            && ![WORKER_DELEGATION, TASK].contains(&tool)
+            && !NOT_FOR_WORKERS.contains(&tool)
             && scope.kind != RunKind::Worker
             && scope.hops < MOST_HOPS
             && self.defs(scope).any(|def| def.name == WORKER_DELEGATION);
         if !counts
-            || self.store.rounds_of_calls(run.id, [WORKER_DELEGATION, TASK]).await? < limit
+            || self.store.rounds_of_calls(run.id, NOT_FOR_WORKERS).await? < limit
             || self.store.open_worker_count(run.thread_id).await? >= MOST_OPEN
         {
             return Ok(None);
@@ -523,6 +525,11 @@ fn pattern(pattern: &str) -> Regex {
 pub(crate) fn line(name: &str, args: &Value) -> String {
     if name == TASK {
         return one_line(&task_line(args));
+    }
+    if name == APPEND_MEMORY {
+        let quote = args["quote"].as_str().map(|quote| format!("; quote: {quote}"));
+        let entry = args["entry"].as_str().unwrap_or_default();
+        return one_line(&format!("{name}: {entry}{}", quote.unwrap_or_default()));
     }
     let main = ["command", "path", "url", "query", "objective", "action", "description"]
         .iter()

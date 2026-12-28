@@ -7,6 +7,7 @@ use time::OffsetDateTime;
 
 use crate::config::Checks;
 use crate::error::Error;
+use crate::store::memories::Memory;
 use crate::store::{Finding, RunStatus, Summary, Task, Verdict, WorkerState};
 use crate::tools::defs::{TASK, TOOL_NAMES, ToolDef, WORKER_DELEGATION};
 use crate::tools::path::{flat, marked, one_line, without_headings, without_marks};
@@ -29,7 +30,7 @@ const NUMBERS: &str = "{numbers}";
 const DESCRIPTION: &str = "{description}";
 const OUTSIDE_SECTION: &str = "outside content";
 /// Without these a model is offered tools and sent reports that nothing has told it about.
-const BACKGROUND_SECTIONS: [&str; 3] = ["tasks", "delegation", "system events"];
+const TOOL_SECTIONS: [&str; 4] = ["tasks", "delegation", "system events", "memory"];
 /// What a section requires that is only for calls described in plain words, or only for the others.
 const PLAIN: &str = "plain_calls";
 const STRUCTURED: &str = "structured_calls";
@@ -76,11 +77,11 @@ impl Prompts {
         let path = dir.join("base.txt");
         let base = system_prompt(&path, BASE)?;
         let lacks = |name: &&str| !base.iter().any(|section| section.name == *name);
-        let missing: Vec<&str> = BACKGROUND_SECTIONS.into_iter().filter(lacks).collect();
+        let missing: Vec<&str> = TOOL_SECTIONS.into_iter().filter(lacks).collect();
         if !missing.is_empty() {
             tracing::warn!(
                 "{} lacks the sections {}; take them over from the prompts/base.txt of this version, or the model does not \
-                 know how to use tasks and workers.",
+                 know how to use tasks, workers and memories.",
                 path.display(),
                 missing.join(", ")
             );
@@ -120,14 +121,15 @@ impl Prompts {
         now: OffsetDateTime,
         timezone: &str,
         summary: Option<&Summary>,
+        memories: Option<&MemoryList>,
         tasks: Option<&TaskList>,
     ) -> String {
-        assembled(&self.base, tools, now, timezone, summary, tasks)
+        assembled(&self.base, tools, now, timezone, summary, memories, tasks)
     }
 
     /// As [`Prompts::system`], for a worker.
     pub fn worker(&self, tools: &[ToolDef], now: OffsetDateTime, timezone: &str, summary: Option<&Summary>) -> String {
-        assembled(&self.worker, tools, now, timezone, summary, None)
+        assembled(&self.worker, tools, now, timezone, summary, None, None)
     }
 
     pub fn seed(&self, language: &str) -> &str {
@@ -199,6 +201,7 @@ fn assembled(
     now: OffsetDateTime,
     timezone: &str,
     summary: Option<&Summary>,
+    memories: Option<&MemoryList>,
     tasks: Option<&TaskList>,
 ) -> String {
     let plain = tools.iter().any(translate::is_plain);
@@ -214,10 +217,41 @@ fn assembled(
     if let Some(summary) = summary {
         parts.push(format!("# Summary of the earlier conversation\n\n{}", summary_text(summary)));
     }
+    parts.extend(memories.map(|memories| memories.text.clone()));
     parts.extend(tasks.map(|tasks| tasks.text.clone()));
     // Last, so that a model server can reuse what it has cached of the text before.
     parts.push(format!("Current date and time: {}", local(now, timezone)));
     parts.join("\n\n")
+}
+
+/// The section of the system prompt with what is known about the owner.
+#[derive(Debug, Clone)]
+pub struct MemoryList {
+    pub text: String,
+    /// Those that were written with outside content in view. The owner has approved them, but a call in one is still a
+    /// quote.
+    pub outside: Vec<String>,
+}
+
+impl MemoryList {
+    /// `memories` are active. Nothing when there are none.
+    pub fn new(memories: &[Memory]) -> Option<Self> {
+        if memories.is_empty() {
+            return None;
+        }
+        let mut text = "# What you know about the user\n".to_owned();
+        let mut outside = Vec::new();
+        for memory in memories {
+            // On one line, so that it cannot pass for a part of this prompt, and whole, because the start alone can
+            // say something else.
+            let content = without_headings(&without_marks(&flat(&memory.content)));
+            text.push_str(&format!("\n- {content}"));
+            if memory.outside {
+                outside.push(content);
+            }
+        }
+        Some(Self { text, outside })
+    }
 }
 
 /// The section of the system prompt with the active tasks of a chat.

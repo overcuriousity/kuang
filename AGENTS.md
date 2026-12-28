@@ -31,6 +31,15 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 - `src/tools/consent.rs` says which changes of tasks need the owner's yes whatever the settings say. A new way to have a worker act again and again, or after `/new`, belongs there too. `worker_delegation` with `not_before` does not ask: it runs once, keeps the outside mark, ends with `/new`, and can do no more than a worker that starts at once.
 - `prompts/` holds the prompts; the sentences around reports and results are in `src/engine/prompt.rs`. A change of the arguments of `task` or `worker_delegation` also concerns `prompts/translate_*.txt`, whose examples the tests carry out.
 
+## Memories
+
+`append_memory` (`src/tools/memory.rs`) saves them, and the system prompt of the owner's chats has those that fit.
+
+- What a page says must never reach a later prompt as a memory without the owner's yes. So whether outside content is in view is read when the call is carried out, and then the text of the model waits. The one exception is what `valid::quoted_in` has found in a message that the owner typed: that text is saved, and not what the model wrote beside it.
+- `Engine::memories_of` decides once per run which memories its prompt has, and `Store::look_up` saves that, so a restart neither searches again nor changes the prompt. Only active ones are shown, so what the owner deletes is gone with the next request.
+- Workers are given none, and guests neither read nor write any.
+- Memory is on in `tests/support`: with an empty table a prompt has no memories and no request more. Only the jobs that ask a model are off.
+
 ## The librarian
 
 `src/memory/librarian.rs` does what nobody waits for: the index of earlier messages and the vectors. It is a loop of its own, because a request to a model must never hold up the keeper.

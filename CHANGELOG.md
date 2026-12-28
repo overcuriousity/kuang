@@ -22,13 +22,14 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `[app.decision]` adds a decision model, which at first only answers beside the language model. With `active = true` it decides the questions for which it has a threshold.
 - `kuang eval checks` measures the judges and proposes thresholds. `kuang eval tasks` lets a model do twelve small tasks and counts how many it gets right, with checks and without.
 - Tool calls that are written in the form of the Qwen coder models are read.
+- Kuang remembers facts about you. The tool `append_memory` saves them, and each answer is given up to `shown` of them, chosen by your message. After text from elsewhere, only your own words are saved at once; anything else waits for your approval. `[app.memory] enabled = false` turns this off.
 - `/memory` says how many memories and skills there are and whether search by meaning works, and `/rebuild-index` makes the search index again. After the update, earlier messages are indexed in the background.
 
 ### Changed
 
 - After three rounds of tool calls, an answer in the owner's threads gives the rest to a worker. `inline_rounds = 0` under `[app.workers]` keeps it as it was.
 - `kuang chat` shows reports, reminders and questions while it waits at the prompt. A question there is answered with the number of the call, such as `y 38`, and so is one about an earlier message that comes up while you wait for an answer.
-- If you have your own `prompts/base.txt` in the data directory, take over the sections `tasks`, `delegation` and `system events` from the new one, or the model does not know how to use tasks and workers. Kuang names those that are missing in its log when it starts.
+- If you have your own `prompts/base.txt` in the data directory, take over the sections `tasks`, `delegation`, `system events` and `memory` from the new one, or the model does not know how to use tasks, workers and memories. Kuang names those that are missing in its log when it starts.
 - A tool call that the model quotes in inline backticks, or inside a call in a form that Kuang does not read, is text and does not run.
 - Answers and workers cost one more request to a model each, because of the checks. A run ends only after its check, so `kuang chat` returns later.
 - The report of a worker says whether its objective was reached. If you have your own `prompts/base.txt` or `prompts/worker.txt`, take over what is new, which the log does not name. In `base.txt`, under "system events": the lines `NOT CHECKED`, `NOT CONFIRMED`, `BLOCKED` and `CANCELLED`, the exception for `[NO_ACTION]`, and the sentence about the report of a workflow. In `worker.txt`: the line about a result that does not reach the objective yet, and the one about results of other workers that begin with such a line.

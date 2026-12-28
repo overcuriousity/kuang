@@ -133,4 +133,4 @@ passkeys = true
 # [app.profiles.full_worker]
 # tools = ["execute_shell", "read_file", "write_file", "search_web", "fetch_url"]
 # [app.profiles.orchestrator]
-# tools = ["worker_delegation", "task"]
+# tools = ["worker_delegation", "task", "append_memory"]

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT looked_up AS \"looked_up: bool\" FROM runs WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "looked_up: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "looked_up"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "74796e5249fad3a97001806331390427c80183132b51375a602fe5ac23cda7ec"
+}

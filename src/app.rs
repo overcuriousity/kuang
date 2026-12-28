@@ -21,6 +21,7 @@ use crate::engine::{Engine, EngineParts, Runner};
 use crate::error::Error;
 use crate::llm::{NamedBackend, Pool};
 use crate::memory::embed::Embedder;
+use crate::memory::search::Search;
 use crate::sandbox::Sandbox;
 use crate::service::{Service, ServiceParts};
 use crate::state::{AppState, BRANDING};
@@ -66,6 +67,9 @@ pub fn service(
     let pool = |names: &[String]| {
         Pool::new(names.iter().filter_map(|n| backends.iter().find(|b| b.config.name == *n).cloned()).collect())
     };
+    let embedder = settings.memory.embeddings.as_ref().map(|settings| Embedder::new(settings, redactor.clone()));
+    let embedder = embedder.transpose()?.map(Arc::new);
+    let search = Arc::new(Search::new(store.clone(), &settings.owner, embedder.clone()));
     let tools = Toolbox::new(store.clone(), sandbox, &settings, redactor.clone());
     let engine = Arc::new(Engine::new(EngineParts {
         store: store.clone(),
@@ -82,12 +86,12 @@ pub fn service(
         limits: settings.limits.clone(),
         workers: settings.workers.clone(),
         context: settings.context.clone(),
+        memory: settings.memory.clone(),
+        search,
         events,
         redactor: redactor.clone(),
         timezone: settings.timezone.clone(),
     }));
-    let embedder = settings.memory.embeddings.as_ref().map(|settings| Embedder::new(settings, redactor.clone()));
-    let embedder = embedder.transpose()?.map(Arc::new);
     let runner = Runner::start(engine.clone(), Vec::new());
     // It is inherited like INVOCATION_ID, but tells a service from a server that was started by hand within one.
     let supervised = std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == std::process::id().to_string());

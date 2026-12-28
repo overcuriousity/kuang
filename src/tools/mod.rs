@@ -3,6 +3,7 @@ mod consent;
 pub mod defs;
 mod files;
 mod html;
+mod memory;
 pub mod path;
 pub mod redact;
 pub mod rescue;
@@ -27,7 +28,7 @@ use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::sandbox::Sandbox;
 use crate::store::{Made, Store};
-use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::web::Web;
 
@@ -93,6 +94,7 @@ impl Toolbox {
                 "read_file" | "write_file" => files,
                 "search_web" => web.as_ref().is_some_and(Web::can_search),
                 "fetch_url" => web.is_some(),
+                APPEND_MEMORY => settings.memory.enabled,
                 _ => true,
             };
             usable && settings.tools.get(&def.name) != Some(&Permission::Deny)
@@ -138,6 +140,7 @@ impl Toolbox {
             ("fetch_url", Some(web)) => web.fetch_url(&args, caller.scope.owner, cancel).await,
             (WORKER_DELEGATION, _) => self.worker_delegation(&args, caller).await,
             (TASK, _) => self.task(&args, caller).await,
+            (APPEND_MEMORY, _) => self.append_memory(&args, caller).await,
             _ => ToolOutput::failed(format!("The tool {name} cannot be used; choose another one.")),
         }
     }
@@ -147,6 +150,7 @@ impl Toolbox {
         match made {
             Made::Worker(worker) => Ok(ToolOutput::done(workers::started(worker))),
             Made::Task(task) => self.added(task).await,
+            Made::Memory(memory) => Ok(ToolOutput::done(memory::saved(&memory))),
         }
     }
 
@@ -159,7 +163,7 @@ impl Toolbox {
     }
 }
 
-/// Why a call about workers or tasks did nothing.
+/// Why a call about workers, tasks or memories did nothing.
 pub(crate) enum Refusal {
     Told(Cow<'static, str>),
     /// It could be done if the task were in another state.
@@ -175,7 +179,7 @@ impl Refusal {
             Self::State(sentence) => ToolOutput::failed(sentence),
             Self::Failed(error) => {
                 if !matches!(error, Error::RunEnded) {
-                    tracing::error!(run, %error, "a call about workers or tasks failed");
+                    tracing::error!(run, %error, "a call about workers, tasks or memories failed");
                 }
                 ToolOutput::failed(not_possible)
             }

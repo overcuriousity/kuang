@@ -189,7 +189,8 @@ impl Engine {
         let messages = messages.iter().filter(|m| m.outside && m.role != Role::Assistant).map(|m| m.content.as_str());
         let summary = summary.iter().filter(|s| s.outside).map(|s| s.content.as_str());
         let tasks = frame.tasks.iter().flat_map(|tasks| &tasks.outside).map(String::as_str);
-        let (own, quoted) = Outside::new(summary.chain(messages).chain(tasks)).split(found);
+        let memories = frame.memories.iter().flat_map(|memories| &memories.outside).map(String::as_str);
+        let (own, quoted) = Outside::new(summary.chain(messages).chain(memories).chain(tasks)).split(found);
         let names = |calls: &[Rescued]| calls.iter().map(|c| c.call.name.clone()).collect::<Vec<_>>();
         if !own.is_empty() {
             tracing::info!(names = ?names(&own), "tool calls were taken from the text of a reply");

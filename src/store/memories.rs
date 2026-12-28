@@ -94,7 +94,7 @@ impl Store {
         }
         let mut tx = self.write().await?;
         if let Some(asked) = &memory.asked
-            && let Some(before) = saved_by(&mut tx, asked).await?
+            && let Some(before) = saved_by(&mut tx, asked.run, asked.message, &asked.call).await?
         {
             return Ok(Added::New(before));
         }
@@ -182,6 +182,16 @@ impl Store {
             filter.source,
             filter.before,
             filter.limit
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The active ones that the owner has stated, the newest first, by their numbers.
+    pub async fn newest_stated(&self, most: u32) -> Result<Vec<i64>, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM memories WHERE state = 'active' AND stated ORDER BY id DESC LIMIT ?"#,
+            most
         )
         .fetch_all(&self.pool)
         .await?)
@@ -312,12 +322,18 @@ async fn same_as(db: &mut SqliteConnection, content: &str) -> Result<Vec<Memory>
     Ok(rows.into_iter().filter(|memory| sameness(&memory.content) == wanted).collect())
 }
 
-async fn saved_by(db: &mut SqliteConnection, asked: &Asked) -> Result<Option<Memory>, Error> {
+/// What this call has saved before.
+pub(super) async fn saved_by(
+    db: &mut SqliteConnection,
+    run: i64,
+    message: i64,
+    call: &str,
+) -> Result<Option<Memory>, Error> {
     let id = sqlx::query_scalar!(
         r#"SELECT id AS "id!" FROM memories WHERE run_id = ? AND asked_message = ? AND asked_call = ?"#,
-        asked.run,
-        asked.message,
-        asked.call
+        run,
+        message,
+        call
     )
     .fetch_optional(&mut *db)
     .await?;

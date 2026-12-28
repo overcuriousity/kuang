@@ -2,10 +2,11 @@ use serde_json::{Value, json};
 
 use crate::background::schedule::{LONGEST_INTERVAL, SHORTEST_INTERVAL};
 
-pub const TOOL_NAMES: [&str; 7] =
-    ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", WORKER_DELEGATION, TASK];
+pub const TOOL_NAMES: [&str; 8] =
+    ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", WORKER_DELEGATION, TASK, APPEND_MEMORY];
 pub(crate) const WORKER_DELEGATION: &str = "worker_delegation";
 pub(crate) const TASK: &str = "task";
+pub(crate) const APPEND_MEMORY: &str = "append_memory";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDef {
@@ -219,6 +220,26 @@ pub fn defs() -> Vec<ToolDef> {
             read_only: false,
             repeatable: true,
             outside: true,
+        },
+        ToolDef {
+            name: APPEND_MEMORY.into(),
+            description: "Save one lasting fact about the user, which later conversations are given. Example: \
+                          {\"entry\": \"The user is allergic to nuts.\", \"quote\": \"I'm allergic to nuts\"}"
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "entry": text("One fact as a whole sentence that is understood without this conversation."),
+                    "quote": text(
+                        "The words of the user that say so, copied exactly from a message of theirs. Leave it out if \
+                         they did not say it.",
+                    ),
+                },
+                "required": ["entry"],
+            }),
+            read_only: false,
+            repeatable: true,
+            outside: false,
         },
     ]
 }

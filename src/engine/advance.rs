@@ -8,12 +8,15 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::checks::{DecisionModel, Judges};
-use crate::config::{BackendConfig, Checks, ContextSettings, Limits, Workers};
+use crate::config::{self, BackendConfig, Checks, ContextSettings, Limits, Workers};
 use crate::engine::answer::{CONTINUE, TEXT_CUT_OFF, asks_to_go_on};
-use crate::engine::prompt::{Prompts, TaskList, WorkerTexts, is_report};
+use crate::engine::prompt::{MemoryList, Prompts, TaskList, WorkerTexts, is_report};
 use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::llm::{NamedBackend, Pool, Request, estimate_input};
+use crate::memory::search::Search;
+use crate::memory::valid::typed;
+use crate::store::memories::{Memory, MemoryFilter, MemoryState};
 use crate::store::{
     Conversation, Message, Notice, Question, Role, Run, RunKind, RunStatus, Step, StepStatus, Store, Summary,
     TaskFilter, TaskStatus, ToolCall, Worker,
@@ -56,6 +59,8 @@ pub struct EngineParts {
     pub limits: Limits,
     pub workers: Workers,
     pub context: ContextSettings,
+    pub memory: config::Memory,
+    pub search: Arc<Search>,
     pub events: Events,
     /// The same one that `path` and its tools have, or saved calls no longer match their results.
     pub redactor: Redactor,
@@ -108,8 +113,14 @@ impl Engine {
         WorkerTexts::new(&self.parts.checks)
     }
 
-    fn frame<'a>(&self, scope: &'a Scope, tasks: Option<TaskList>, time: OffsetDateTime) -> Frame<'a> {
-        Frame { scope, base: self.base(scope), tools: self.parts.path.shown(scope), tasks, time }
+    fn frame<'a>(
+        &self,
+        scope: &'a Scope,
+        memories: Option<MemoryList>,
+        tasks: Option<TaskList>,
+        time: OffsetDateTime,
+    ) -> Frame<'a> {
+        Frame { scope, base: self.base(scope), tools: self.parts.path.shown(scope), memories, tasks, time }
     }
 
     /// The backends that answer in a run. One that is no longer configured is left out.
@@ -126,7 +137,88 @@ impl Engine {
 
     /// As the next run of a chat thread would have it.
     pub(super) async fn chat_frame<'a>(&self, scope: &'a Scope, thread: i64) -> Result<Frame<'a>, Error> {
-        Ok(self.frame(scope, self.active_tasks(scope, thread).await?, OffsetDateTime::now_utc()))
+        let memories = self.expected_memories(scope, thread).await?;
+        Ok(self.frame(scope, memories, self.active_tasks(scope, thread).await?, OffsetDateTime::now_utc()))
+    }
+
+    /// They are the owner's, and a worker is told what it needs. One that reads pages is better off without the rest.
+    fn lists_memories(&self, scope: &Scope) -> bool {
+        self.parts.memory.enabled && scope.owner && scope.kind != RunKind::Worker
+    }
+
+    /// The memories that the prompt of the run was given at its start. One that is no longer active is gone at once.
+    async fn memories_of(&self, run: &Run, scope: &Scope) -> Result<Option<MemoryList>, Error> {
+        if !self.lists_memories(scope) {
+            return Ok(None);
+        }
+        let store = &self.parts.store;
+        if !store.has_looked_up(run.id).await? {
+            store.look_up(run.id, &self.memories_about(run).await?, &[]).await?;
+        }
+        Ok(MemoryList::new(&store.shown_memories(run.id).await?))
+    }
+
+    /// The numbers of all active memories if there is room for them, otherwise of those that have to do with what the
+    /// user wrote last. Places that are left go to the newest that the owner has stated.
+    async fn memories_about(&self, run: &Run) -> Result<Vec<i64>, Error> {
+        let EngineParts { store, memory, search, .. } = &self.parts;
+        if let Some(all) = self.all_memories().await? {
+            return Ok(all.iter().map(|memory| memory.id).collect());
+        }
+        // In a run that a report has begun, this is the message before it.
+        let said = store.last_said(run.thread_id, run.id).await?;
+        let said = said.as_ref().map(|message| typed(&message.content)).unwrap_or_default();
+        let most = memory.shown as usize;
+        let mut chosen: Vec<i64> = match search.memories(said, most).await {
+            Ok(found) => found.into_iter().map(|found| found.item).collect(),
+            Err(error) => {
+                tracing::error!(run = run.id, ?error, "the memories for a prompt could not be searched");
+                Vec::new()
+            }
+        };
+        for stated in store.newest_stated(memory.shown).await? {
+            if chosen.len() < most && !chosen.contains(&stated) {
+                chosen.push(stated);
+            }
+        }
+        Ok(chosen)
+    }
+
+    /// The oldest first, so that a new one leaves the text before it as it was. Nothing if there are more than a prompt
+    /// has room for.
+    async fn all_memories(&self) -> Result<Option<Vec<Memory>>, Error> {
+        let most = self.parts.memory.shown;
+        if most == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let mut active = self.newest_memories(most.saturating_add(1)).await?;
+        active.reverse();
+        Ok(Some(active).filter(|active| active.len() <= most as usize))
+    }
+
+    async fn newest_memories(&self, limit: u32) -> Result<Vec<Memory>, Error> {
+        let filter = MemoryFilter { state: Some(MemoryState::Active), source: None, before: None, limit };
+        self.parts.store.memories(&filter).await
+    }
+
+    /// For an estimate of what the next request of a chat thread takes. Which ones it will be given depends on what the
+    /// user writes, so those of the last run stand in for them, or else the newest.
+    async fn expected_memories(&self, scope: &Scope, thread: i64) -> Result<Option<MemoryList>, Error> {
+        if !self.lists_memories(scope) {
+            return Ok(None);
+        }
+        if let Some(all) = self.all_memories().await? {
+            return Ok(MemoryList::new(&all));
+        }
+        let store = &self.parts.store;
+        let mut expected = match store.last_looked_up(thread).await? {
+            Some(run) => store.shown_memories(run).await?,
+            None => Vec::new(),
+        };
+        if expected.is_empty() {
+            expected = self.newest_memories(self.parts.memory.shown).await?;
+        }
+        Ok(MemoryList::new(&expected))
     }
 
     fn lists_tasks(&self, scope: &Scope) -> bool {
@@ -280,8 +372,14 @@ impl Engine {
         // Not the time of this round: a changed system prompt makes a model server read the whole conversation again. A
         // worker may have been held for days, so for one it is the time when it was given its message.
         let opening = own().next().filter(|_| scope.kind == RunKind::Worker);
+        // The search can ask an embeddings model, and nothing is lost if it is not waited for.
+        let memories = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(Advance::Again),
+            memories = self.memories_of(&run, &scope) => memories?,
+        };
         let tasks = self.tasks_of(&run, &scope).await?;
-        let frame = self.frame(&scope, tasks, opening.map_or(run.created_at, |message| message.created_at));
+        let frame = self.frame(&scope, memories, tasks, opening.map_or(run.created_at, |message| message.created_at));
         if let Some(part) = self.to_summarise(&run, &frame, &conversation).await? {
             return self.shorten(&run, &scope, &conversation, part, cancel).await;
         }
@@ -370,7 +468,8 @@ impl Engine {
         match frame.scope.kind {
             RunKind::Worker => prompts.worker(&frame.tools, frame.time, timezone, summary),
             RunKind::Chat | RunKind::Notice | RunKind::Nightly => {
-                prompts.system(&frame.tools, frame.time, timezone, summary, frame.tasks.as_ref())
+                let (memories, tasks) = (frame.memories.as_ref(), frame.tasks.as_ref());
+                prompts.system(&frame.tools, frame.time, timezone, summary, memories, tasks)
             }
         }
     }
@@ -465,6 +564,7 @@ pub(super) struct Frame<'a> {
     pub(super) scope: &'a Scope,
     pub(super) base: Pool,
     pub(super) tools: Vec<ToolDef>,
+    pub(super) memories: Option<MemoryList>,
     pub(super) tasks: Option<TaskList>,
     /// What the model is told the time is.
     time: OffsetDateTime,

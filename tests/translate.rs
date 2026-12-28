@@ -346,7 +346,10 @@ async fn the_translator_is_given_what_it_needs_and_nothing_of_the_conversation()
     asked(&f, WORKER, "Find secret {now} moss", &json!({"objective": "Find moss"})).await;
     let text = prompt(&f, 4);
     assert!(text.contains("There are no open workers.") && text.ends_with("Find secret {now} moss"), "{text}");
-    assert!(text.contains("orchestrator: worker_delegation, task;") && !text.contains("Water the moss"), "{text}");
+    assert!(
+        text.contains("orchestrator: worker_delegation, task, append_memory;") && !text.contains("Water the moss"),
+        "{text}"
+    );
     for left in ["{arguments}", "{numbers}", "{description}"] {
         assert!(!text.contains(left), "{left}: {text}");
     }
@@ -715,7 +718,10 @@ async fn a_worker_describes_its_calls_in_plain_words_too() {
     assert_eq!(workers(&f).await[1].parent_run, Some(lead.id));
     let text = prompt(&f, before + 1);
     // It knows only those that it has started, and these have fewer tools.
-    assert!(text.contains("There are no open workers.") && text.contains("orchestrator: task;"), "{text}");
+    assert!(
+        text.contains("There are no open workers.") && text.contains("orchestrator: task, append_memory;"),
+        "{text}"
+    );
     let system = f.server.requests()[before]["messages"][0]["content"].as_str().unwrap().to_owned();
     assert!(!system.contains("objective and context"), "{system}");
     assert_eq!(translations(&f, &lead).await[0].status, StepStatus::Done);

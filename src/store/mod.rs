@@ -11,6 +11,7 @@ mod messages;
 mod runs;
 mod settings;
 mod settle;
+mod shown;
 mod tasks;
 mod threads;
 mod turns;

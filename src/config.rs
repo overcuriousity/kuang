@@ -370,7 +370,7 @@ fn built_in_profiles() -> BTreeMap<String, Profile> {
         ("researcher", &["search_web", "fetch_url"]),
         ("file_worker", &["execute_shell", "read_file", "write_file"]),
         ("full_worker", &["execute_shell", "read_file", "write_file", "search_web", "fetch_url"]),
-        ("orchestrator", &["worker_delegation", "task"]),
+        ("orchestrator", &["worker_delegation", "task", "append_memory"]),
     ];
     let owned = |tools: &[&str]| Profile { tools: tools.iter().map(|tool| (*tool).to_owned()).collect() };
     profiles.into_iter().map(|(name, tools)| (name.to_owned(), owned(tools))).collect()
