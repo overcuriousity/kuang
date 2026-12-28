@@ -183,7 +183,7 @@ impl Piece<'_> {
 
 /// Outside content keeps its marks or goes with them, or it could no longer be told apart. Every piece is shortened on
 /// its own, so that nothing from outside ends up in the text around it.
-fn shortened_content(content: &str, cap: u32) -> Option<String> {
+pub(crate) fn shortened_content(content: &str, cap: u32) -> Option<String> {
     if estimate(content) <= cap {
         return None;
     }

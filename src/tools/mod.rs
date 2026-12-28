@@ -30,6 +30,7 @@ use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::web::Web;
 
+pub(crate) use files::sha256;
 pub use web::is_public;
 
 const MAX_CHARS: usize = 30_000;

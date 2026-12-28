@@ -1,0 +1,5 @@
+Did the worker reach its objective? Go by its tool calls and what they gave, not by what its result says about itself.
+
+- met: The result has all that the objective asks for, and the tool calls bear it out where some were needed. The result [NO_ACTION] means that nothing was found to act on; it is enough if the worker has looked.
+- not_met: Something that the objective asks for is missing, wrong, only announced or described, or claimed without a tool call that did it.
+- blocked: Something that the worker cannot change stood in the way, and its result says what.

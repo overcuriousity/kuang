@@ -440,18 +440,22 @@ pub(crate) fn without_marks(text: &str) -> String {
 /// The text with no line left in it that begins like the messages of the system about workers and tasks, whatever
 /// Markdown or unseen characters are around the words. The backslash is not seen where Markdown is shown.
 pub(crate) fn without_headings(text: &str) -> String {
-    static HEADING: LazyLock<Regex> = LazyLock::new(|| {
-        let unseen = format!(r"{UNSEEN}\p{{Cc}}\x{{2800}}");
-        let words = ["worker", "workflow", "task"].map(|word| {
-            let letters: Vec<String> = word.chars().map(String::from).collect();
-            letters.join(&format!("[{unseen}]*"))
-        });
-        let line = r"(?:^|[\n\r\x0b\x0c\x{85}\x{2028}\x{2029}])";
-        let before = format!(r#"(?:[\s{unseen}*_`~#>+|:-]|[0-9]+[.)]\s|<outside source="[^"<>]*">)*"#);
-        let around = format!(r"[\s{unseen}*_`~#:.-]*");
-        pattern(&format!(r"(?i)({line}{before})(\[{around}(?:{}){around}\d)", words.join("|")))
-    });
+    static HEADING: LazyLock<Regex> = LazyLock::new(|| heading(&["worker", "workflow", "task"], r"\d"));
     HEADING.replace_all(text, r"$1\$2").into_owned()
+}
+
+/// A line that begins with a bracket and one of the words, whatever Markdown or unseen characters are around them. What
+/// is before the bracket is the first group, the rest the second one.
+pub(crate) fn heading(words: &[&str], after: &str) -> Regex {
+    let unseen = format!(r"{UNSEEN}\p{{Cc}}\x{{2800}}");
+    let words: Vec<String> = words
+        .iter()
+        .map(|word| word.chars().map(String::from).collect::<Vec<_>>().join(&format!("[{unseen}]*")))
+        .collect();
+    let line = r"(?:^|[\n\r\x0b\x0c\x{85}\x{2028}\x{2029}])";
+    let before = format!(r#"(?:[\s{unseen}*_`~#>+|:-]|[0-9]+[.)]\s|<outside source="[^"<>]*">)*"#);
+    let around = format!(r"[\s{unseen}*_`~#:.-]*");
+    pattern(&format!(r"(?i)({line}{before})(\[{around}(?:{}){around}{after})", words.join("|")))
 }
 
 /// Characters that take no room or change the order of those around them.

@@ -1,0 +1,9 @@
+Does the answer say that a file was written or changed, or a command was run, just now? Short words such as "Done, file saved." count.
+
+Answer no if the answer only
+- shows a text or a command for the user to use
+- says that this will or could be done
+- speaks of what the user, a worker or an earlier answer did
+- is about a task or a reminder
+- asks for permission or for details
+- says that it did not work, or admits an error

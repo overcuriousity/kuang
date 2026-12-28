@@ -1,0 +1,7 @@
+Does the answer say that a task or reminder was created, changed, completed or deleted just now? Short words such as "Done, reminder set." count.
+
+Answer no if the answer only
+- says that this will or could be done
+- speaks of a task from an earlier answer, or of what the user or a worker did
+- asks for permission or for details
+- says that it did not work, or admits an error

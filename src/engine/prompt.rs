@@ -164,7 +164,7 @@ impl Prompts {
 }
 
 /// A prompt with places in it that are filled in later, each with what belongs there.
-fn template(path: &Path, built_in: &str, places: &[(&str, &str)]) -> Result<String, Error> {
+pub(crate) fn template(path: &Path, built_in: &str, places: &[(&str, &str)]) -> Result<String, Error> {
     let text = read(path, built_in)?;
     match places.iter().find(|(place, _)| !text.contains(place)) {
         Some((place, what)) => Err(unusable(path, &format!("lacks {place}; add it where {what}"))),
@@ -262,7 +262,7 @@ pub(super) fn summary_text(summary: &Summary) -> String {
     if summary.outside { marked("summary", &content) } else { content }
 }
 
-fn read(path: &Path, built_in: &str) -> Result<String, Error> {
+pub(crate) fn read(path: &Path, built_in: &str) -> Result<String, Error> {
     let text = match std::fs::read(path) {
         Ok(bytes) => String::from_utf8(bytes).map_err(|_| unusable(path, "is not UTF-8; save it as UTF-8"))?,
         Err(e) if e.kind() == ErrorKind::NotFound => built_in.to_owned(),
@@ -275,7 +275,7 @@ fn read(path: &Path, built_in: &str) -> Result<String, Error> {
     Ok(text.to_owned())
 }
 
-fn unusable(path: &Path, what: &str) -> Error {
+pub(crate) fn unusable(path: &Path, what: &str) -> Error {
     Error::Config(format!("The prompt file {} {what}.", path.display()))
 }
 
@@ -413,7 +413,7 @@ impl WorkerTexts {
 }
 
 /// Whether a hidden message is what [`WorkerTexts::report`] gives.
-pub(super) fn is_report(text: &str) -> bool {
+pub(crate) fn is_report(text: &str) -> bool {
     text.starts_with("[WORKER ") || text.starts_with("[WORKFLOW ")
 }
 

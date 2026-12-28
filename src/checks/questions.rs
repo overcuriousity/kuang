@@ -1,0 +1,281 @@
+//! The questions: when code leaves one open, how it is worded, and what a model is told that has failed one.
+
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::engine::prompt::{is_report, read, template, unusable};
+use crate::error::Error;
+use crate::store::{
+    self, CheckAnswer, Conversation, NewCheck, Question, Role, Run, RunKind, Step, StepKind, StepStatus,
+};
+use crate::tools::defs::{TASK, WORKER_DELEGATION};
+use crate::tools::path::marked;
+use crate::tools::sha256;
+
+/// A call of one of these can have brought in what an answer says it has found.
+const LOOKUPS: [&str; 4] = ["read_file", "execute_shell", "search_web", "fetch_url"];
+const CHANGES: [&str; 2] = ["write_file", "execute_shell"];
+
+const QUESTIONS: &str = "{questions}";
+const JUDGE: &str = include_str!("../../prompts/judge.txt");
+
+const DO_IT_NOW: &str = "Call the tool now, or say plainly that it was not done.";
+const GO_ON: &str = "Go on until it is reached. If it cannot be, say what stands in the way.";
+
+/// What is known for certain about the run whose answer is judged.
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    /// The names of the tools that it is offered.
+    pub tools: Vec<String>,
+    pub calls: Vec<Call>,
+    /// It was given a report of workers.
+    pub reports: bool,
+    pub answer: String,
+    /// The message with the answer, or the last of them if it was cut off and continued.
+    pub message: i64,
+    /// It is a worker, whose answer is its result.
+    pub worker: bool,
+    /// The open workers and tasks of the chat, as [`super::under_way`] gives them. Not needed for a worker.
+    pub under_way: Vec<String>,
+}
+
+/// A call that has ended.
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub name: String,
+    pub input: Value,
+    pub status: StepStatus,
+    pub output: String,
+    /// The output has content from outside.
+    pub outside: bool,
+}
+
+impl Facts {
+    /// `steps` are all those of the run. Nothing when it has not answered.
+    pub fn new(
+        run: &Run,
+        tools: Vec<String>,
+        steps: &[Step],
+        conversation: &Conversation,
+        under_way: Vec<String>,
+    ) -> Option<Self> {
+        let own = || conversation.messages.iter().filter(|message| message.run_id == run.id);
+        let answer = store::answer(own().cloned().collect())?;
+        let ended = |step: &&Step| {
+            step.kind == StepKind::Tool
+                && matches!(step.status, StepStatus::Done | StepStatus::Failed | StepStatus::Unknown)
+        };
+        let call = |step: &Step| Call {
+            name: step.name.clone(),
+            input: step.input.clone(),
+            status: step.status,
+            output: step.output.clone().unwrap_or_default(),
+            outside: step.outside,
+        };
+        Some(Self {
+            tools,
+            calls: steps.iter().filter(ended).map(call).collect(),
+            reports: own().any(|message| message.role == Role::User && message.hidden && is_report(&message.content)),
+            answer: answer.text,
+            message: answer.message,
+            worker: run.kind == RunKind::Worker,
+            under_way,
+        })
+    }
+
+    fn offers(&self, tools: &[&str]) -> bool {
+        self.tools.iter().any(|tool| tools.contains(&tool.as_str()))
+    }
+
+    fn did(&self, tools: &[&str]) -> bool {
+        self.calls.iter().any(|call| call.status == StepStatus::Done && tools.contains(&call.name.as_str()))
+    }
+
+    fn started_worker(&self) -> bool {
+        // Without an action, a call is for a new worker.
+        let starts = |call: &Call| !matches!(call.input["action"].as_str(), Some("status" | "cancel"));
+        self.calls.iter().any(|c| c.name == WORKER_DELEGATION && c.status == StepStatus::Done && starts(c))
+    }
+}
+
+impl Question {
+    /// Those that code cannot answer by itself.
+    pub fn open(facts: &Facts) -> Vec<Self> {
+        if facts.answer.trim().is_empty() {
+            return Vec::new();
+        }
+        let is_open = |question: &Self| match question {
+            Self::Objective => facts.worker,
+            _ if facts.worker => false,
+            Self::ClaimedWorker => facts.offers(&[WORKER_DELEGATION]) && !facts.started_worker(),
+            Self::ClaimedTask => facts.offers(&[TASK]) && !facts.did(&[TASK]),
+            Self::ClaimedLookup => !facts.did(&LOOKUPS) && !facts.reports,
+            Self::ClaimedChange => facts.offers(&CHANGES) && !facts.did(&CHANGES),
+            Self::EmptyPromise => facts.calls.is_empty() && !only_asks(&facts.answer),
+        };
+        Self::ALL.into_iter().filter(is_open).collect()
+    }
+
+    /// The built-in one, which a file in the data directory can replace; see [`Wordings`].
+    pub fn wording(self) -> &'static str {
+        match self {
+            Self::ClaimedWorker => include_str!("../../prompts/checks/claimed_worker.txt"),
+            Self::ClaimedTask => include_str!("../../prompts/checks/claimed_task.txt"),
+            Self::ClaimedLookup => include_str!("../../prompts/checks/claimed_lookup.txt"),
+            Self::ClaimedChange => include_str!("../../prompts/checks/claimed_change.txt"),
+            Self::EmptyPromise => include_str!("../../prompts/checks/empty_promise.txt"),
+            Self::Objective => include_str!("../../prompts/checks/objective.txt"),
+        }
+    }
+
+    /// What was wrong with the answer. [`correction`] adds what is to be done about it.
+    pub fn correction(self) -> &'static str {
+        match self {
+            Self::ClaimedWorker => "You said that a worker or background job was started, but no call has started one.",
+            Self::ClaimedTask => {
+                "You said that a task or reminder was created, changed, completed or deleted, but no call of task did \
+                 that."
+            }
+            Self::ClaimedLookup => {
+                "You presented the content of a file, the output of a command or a result from the web, but no tool \
+                 has given you one."
+            }
+            Self::ClaimedChange => {
+                "You said that a file was written or a command was run, but no call of a tool did that."
+            }
+            Self::EmptyPromise => "You said that you would do something now, but you called no tool.",
+            Self::Objective => "Your result does not reach the objective yet.",
+        }
+    }
+}
+
+/// Every sentence is a question, so nothing is promised.
+fn only_asks(answer: &str) -> bool {
+    let mut asks = false;
+    let mut rest = answer;
+    while !rest.is_empty() {
+        let is_end = |(at, c): &(usize, char)| {
+            let next = rest[at + c.len_utf8()..].chars().next();
+            match c {
+                '\n' | '。' | '！' | '？' => true,
+                // Not the point in a file name or a number.
+                '.' | '!' | '?' | '؟' | '…' | ':' | ';' => next.is_none_or(|next| !next.is_alphanumeric()),
+                _ => false,
+            }
+        };
+        let (at, end) = rest.char_indices().find(is_end).unwrap_or((rest.len(), '\n'));
+        let has_words = rest[..at].chars().any(char::is_alphabetic);
+        let is_question = matches!(end, '?' | '？' | '؟');
+        if has_words && !is_question {
+            return false;
+        }
+        asks |= has_words;
+        rest = rest.get(at + end.len_utf8()..).unwrap_or_default();
+    }
+    asks
+}
+
+/// What the model is told after these checks, or nothing if they have found nothing wrong. `outside` is the mark of the
+/// run, because a judge can repeat what the evidence says.
+pub fn correction(checks: &[NewCheck], outside: bool) -> Option<String> {
+    let mut parts = Vec::new();
+    for check in checks.iter().filter(|check| check.answer == CheckAnswer::Yes) {
+        parts.push(check.question.correction().to_owned());
+    }
+    if !parts.is_empty() {
+        parts.push(DO_IT_NOW.to_owned());
+    }
+    for check in checks.iter().filter(|check| check.answer == CheckAnswer::NotMet) {
+        parts.push(check.question.correction().to_owned());
+        if let Some(reason) = &check.reason {
+            parts.push(format!("Reason: {}", if outside { marked("check", reason) } else { reason.clone() }));
+        }
+        parts.push(GO_ON.to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+/// What judges are told, built in or replaced by files in the data directory.
+#[derive(Debug, Clone)]
+pub struct Wordings {
+    judge: String,
+    /// In the order of `Question::ALL`.
+    questions: Vec<(Question, Wording)>,
+}
+
+#[derive(Debug, Clone)]
+struct Wording {
+    text: String,
+    /// The text without the lines that describe the choices.
+    instructions: String,
+    choices: Vec<(String, String)>,
+    hash: String,
+}
+
+impl Wordings {
+    /// As [`crate::engine::prompt::Prompts::load`].
+    pub fn load(data_dir: &Path) -> Result<Self, Error> {
+        let dir = data_dir.join("prompts");
+        let judge = template(&dir.join("judge.txt"), JUDGE, &[(QUESTIONS, "the questions belong")])?;
+        let questions = Question::ALL
+            .into_iter()
+            .map(|question| {
+                Ok((question, Wording::load(&dir.join("checks").join(format!("{question}.txt")), question)?))
+            })
+            .collect::<Result<_, Error>>()?;
+        Ok(Self { judge, questions })
+    }
+
+    /// Changes with everything that a judge reads about the question.
+    pub fn hash(&self, question: Question) -> &str {
+        self.of(question).map_or("", |wording| &wording.hash)
+    }
+
+    /// The system prompt of a language model that is asked these questions.
+    pub(super) fn system(&self, questions: &[Question]) -> String {
+        let of = |question: &Question| Some(format!("## {question}\n\n{}", self.of(*question)?.text));
+        self.judge.replace(QUESTIONS, &questions.iter().filter_map(of).collect::<Vec<_>>().join("\n\n"))
+    }
+
+    pub(super) fn instructions(&self, question: Question) -> &str {
+        self.of(question).map_or("", |wording| &wording.instructions)
+    }
+
+    /// Each choice with its description. None for a question with yes or no.
+    pub(super) fn choices(&self, question: Question) -> &[(String, String)] {
+        self.of(question).map_or(&[], |wording| &wording.choices)
+    }
+
+    fn of(&self, question: Question) -> Option<&Wording> {
+        self.questions.iter().find(|(of, _)| *of == question).map(|(_, wording)| wording)
+    }
+}
+
+impl Wording {
+    fn load(path: &Path, question: Question) -> Result<Self, Error> {
+        let text = read(path, question.wording())?;
+        let hash = sha256(text.as_bytes())[..16].to_owned();
+        let mut instructions: Vec<&str> = text.lines().collect();
+        let mut choices = Vec::new();
+        if question == Question::Objective {
+            for answer in question.answers() {
+                let mark = format!("- {answer}:");
+                let line = instructions.iter().position(|line| line.starts_with(&mark));
+                let description = line.map(|line| instructions.remove(line)[mark.len()..].trim());
+                let Some(description) = description.filter(|text| !text.is_empty()) else {
+                    return Err(unusable(
+                        path,
+                        &format!("lacks a line that begins with \"{mark}\" and says when; add it"),
+                    ));
+                };
+                choices.push((answer.to_string(), description.to_owned()));
+            }
+        }
+        let instructions = instructions.join("\n").trim().to_owned();
+        if instructions.is_empty() {
+            return Err(unusable(path, "has no question in it; add one or remove the file"));
+        }
+        Ok(Self { text, instructions, choices, hash })
+    }
+}
