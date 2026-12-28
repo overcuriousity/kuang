@@ -17,6 +17,7 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.12.2/ma
 - `src/` one crate: the server and the command line in one binary.
 - `templates/`, `assets/` pages, CSS and JavaScript.
 - `prompts/` what the models are told; built into the binary, and replaced by files of the same names in `<data_dir>/prompts`.
+- `evals/` the examples and tasks of `kuang eval`; built into the binary.
 - `tests/` integration tests; run them as a normal user, not as root.
 
 ## Background work
@@ -29,6 +30,17 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 - What becomes due by itself needs its time in `Rounds::next_time`. Functions that depend on the time take `now`.
 - `src/tools/consent.rs` says which changes of tasks need the owner's yes whatever the settings say. A new way to have a worker act again and again, or after `/new`, belongs there too. `worker_delegation` with `not_before` does not ask: it runs once, keeps the outside mark, ends with `/new`, and can do no more than a worker that starts at once.
 - `prompts/` holds the prompts; the sentences around reports and results are in `src/engine/prompt.rs`. A change of the arguments of `task` or `worker_delegation` also concerns `prompts/translate_*.txt`, whose examples the tests carry out.
+
+## Checks
+
+A check is a step of the run whose answer it is about, made after the answer and before the run ends (`src/engine/check.rs`). So a restart, a stop and the limits treat it like any other step. It never fails a run, and `Store::end_check` saves the answers, the verdict and the one correction of a run in one transaction.
+
+- Code decides first which questions are open (`Question::open` in `src/checks/questions.rs`), then a judge answers them (`src/checks/judge.rs`). No usable answer is `unknown`, which corrects nothing and confirms nothing.
+- A wording in `prompts/checks/` and its thresholds and marks belong together: they are kept under the hash of the wording. After a change of one, the old ones no longer count, and the labels in `evals/checks.jsonl` for that question have to be read again.
+- A new question needs an entry in `Question` (`src/store/checks.rs`), with its place in `Question::ALL`; when it is open, its wording, its correction and its words for the chat in `src/checks/questions.rs`; a file in `prompts/checks/`; its words in `src/web/checks.rs`; and examples in `evals/checks.jsonl`.
+- What a judge is shown is made in `src/checks/evidence.rs` only. It is data for the judge, so text in it must not be able to look like one of its headings. A change of its form also concerns the examples, which `tests/eval_checks.rs` says.
+- Evidence of a guest's run is not for the owner: whatever reads `checks` for a person names `user_id`.
+- `tests/support` switches the checks off, because most tests count requests or queue replies. Tests about checks switch them on.
 
 ## Commands
 

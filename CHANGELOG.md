@@ -17,6 +17,11 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Tasks written after reading text from elsewhere are marked on the Tasks page, in `/tasks` and in `kuang tasks`.
 - `[app.plain_calls]` lets small models describe tasks and workers in plain words. `app.roles.translation` names the model that turns them into calls.
 - The API has routes for tasks, workers, workflows, the runs and the settings of a thread.
+- Checks: after an answer, a judge is asked whether it claims what did not happen, and after a worker, whether it reached its objective. The model is corrected once, and an answer that stays wrong is marked in the chat. `[app.checks]` turns them off, and `app.roles.checks` names another judge.
+- A Checks page, where you see what the judges have said and mark whether they were right. The API has `/checks` for it.
+- `[app.decision]` adds a decision model, which at first only answers beside the language model. With `active = true` it decides the questions for which it has a threshold.
+- `kuang eval checks` measures the judges and proposes thresholds. `kuang eval tasks` lets a model do twelve small tasks and counts how many it gets right, with checks and without.
+- Tool calls that are written in the form of the Qwen coder models are read.
 
 ### Changed
 
@@ -24,6 +29,10 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `kuang chat` shows reports, reminders and questions while it waits at the prompt. A question there is answered with the number of the call, such as `y 38`, and so is one about an earlier message that comes up while you wait for an answer.
 - If you have your own `prompts/base.txt` in the data directory, take over the sections `tasks`, `delegation` and `system events` from the new one, or the model does not know how to use tasks and workers. Kuang names those that are missing in its log when it starts.
 - A tool call that the model quotes in inline backticks, or inside a call in a form that Kuang does not read, is text and does not run.
+- Answers and workers cost one more request to a model each, because of the checks. A run ends only after its check, so `kuang chat` returns later.
+- The report of a worker says whether its objective was reached. If you have your own `prompts/base.txt` or `prompts/worker.txt`, take over the lines about `NOT CHECKED`, `NOT CONFIRMED` and `BLOCKED`; the log does not name these.
+- A call that has given the same result twice is refused the third time, and an answer that repeats an earlier one although something else was asked is corrected.
+- A tool call that stands in full in a text from elsewhere does not run when the model repeats it.
 - `/new` also ends the workers of the conversation before.
 - The first start after the update takes a while on a large database, because it rewrites the tables of runs and messages.
 

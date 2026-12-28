@@ -60,6 +60,44 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 
 `kuang tasks` lists the active and the paused tasks of all chats with the time each is due next. `--all` adds the completed ones, and `--json` is for scripts.
 
+## Checks
+
+A model can say that it has done what it has not. So once an answer is there, a judge is asked whether it claims a worker, a reminder, a lookup, a written file or a command although no such call ended well, or promises something and stops. The model then gets one chance to put it right, and an answer that stays wrong is marked in the chat. A worker is judged by its objective, and its report says when that was not reached or not checked.
+
+- A check costs one more request to a model for each answer that is checked, and a corrected answer is checked again. Where every such claim is ruled out by the calls that were made, nothing is asked. You read the answer before its check, but your next message waits for the end of it, two minutes at most.
+- The judge is a model too, so it misses false claims and doubts true ones. How often is not known: it has not been measured with real models yet.
+- The judge gets parts of the conversation. It is the model that also answers, unless `app.roles.checks` names another. `[app.checks]` turns the checks of answers and those of workers off.
+
+The Checks page, linked from the chat, lists what the judge has said and what it was shown. Mark there whether it was right, or how a worker really ended. A false alarm that you mark as wrong goes from the chat, and your marks are what the judges are measured by.
+
+### A decision model
+
+A decision model gives probabilities instead of text. Add one, and at first it is only asked beside the language model, which still decides. It is sent the same parts of the conversation, in a request of its own:
+
+```toml
+[app.decision]
+format = "systemone"  # or "decisions"
+base_url = "http://127.0.0.1:8080/v1"
+model = "kev-4b"
+```
+
+It decides a question only from a threshold on, which needs at least 50 examples of that question, 20 of them marked by you. Once there are enough, this proposes thresholds and saves them:
+
+```sh
+kuang --config config.toml eval checks --judge decision --save
+```
+
+Then set `active = true` and restart Kuang. Questions without a threshold stay with the language model, and so do all whose wording a new version of Kuang changes, until you measure again.
+
+### Measuring your models
+
+```sh
+kuang --config config.toml eval checks
+kuang --config config.toml eval tasks --checks both
+```
+
+The first counts how often each judge is right about the examples that come with Kuang, which a language model has written, and about the checks that you have marked. The second lets the model do twelve small tasks, with and without checks, and counts how many it gets right. Both send many requests, and first say how much there is to do. Where Kuang runs as a service, the first prints the command that reaches its data; the second needs no data, but does not run as root.
+
 ## Settings of a thread
 
 A thread can differ from the configuration. `/set` lists its settings, `/set inline_rounds 5` changes one, and `/set inline_rounds default` takes it back; the chat page has them under "Settings of this thread".

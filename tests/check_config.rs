@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+use kuang::config::{Checks, DecisionSettings, Roles, Settings};
+
 const BACKEND: &str = r#"
 [[app.backends]]
 name = "local"
@@ -338,4 +340,31 @@ fn a_password_in_the_address_of_the_decision_model_is_refused_without_repeating_
         assert!(said.contains(sentence), "{said}");
         assert!(!said.contains("hunter2"), "{said}");
     }
+}
+
+/// The example with all its settings switched on, which are comments there.
+fn example() -> toml::Table {
+    let is_key = |key: &str| key.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+    let is_setting = |text: &&str| text.starts_with('[') || text.split_once(" = ").is_some_and(|(key, _)| is_key(key));
+    let text: String = include_str!("../config.example.toml")
+        .lines()
+        .map(|line| format!("{}\n", line.strip_prefix("# ").filter(is_setting).unwrap_or(line)))
+        .collect();
+    // The files of the keys are not there.
+    text.replace("file://", "").parse().unwrap()
+}
+
+#[test]
+fn the_example_shows_the_settings_of_the_checks_with_their_defaults() {
+    let shown: Settings = example()["app"].clone().try_into().unwrap();
+    assert_eq!(shown.checks, Checks::default());
+    assert_eq!(shown.roles.checks, Roles::default().checks);
+
+    let decision = example()["app"]["decision"].as_table().unwrap().clone();
+    let keys: Vec<&str> = decision.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["active", "api_key", "base_url", "context_chars", "format", "model"]);
+    let needed = decision.into_iter().filter(|(key, _)| ["base_url", "format", "model"].contains(&key.as_str()));
+    let least: DecisionSettings = needed.collect::<toml::Table>().try_into().unwrap();
+    let shown = shown.decision.unwrap();
+    assert_eq!((shown.active, shown.context_chars), (least.active, least.context_chars));
 }
