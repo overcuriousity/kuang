@@ -55,7 +55,7 @@ pub struct HarvestParts {
 
 pub struct Harvest {
     parts: HarvestParts,
-    /// In bytes, what the model could read in time. Only in memory, because it can be faster after a restart.
+    /// In bytes, what the model could read in time and within its limits. Only in memory, because it can be faster after a restart.
     most_bytes: AtomicUsize,
 }
 
@@ -116,7 +116,11 @@ impl Harvest {
             Ok(answered) => answered,
             Err(error) => {
                 let is_its_fault = stretch.tried || self.is_about_the_text(&error).await;
-                let is_too_much = matches!(error.error, LlmError::TimedOut | LlmError::ContextTooLarge);
+                // Some providers limit the tokens of each minute, and a small request still has room in that.
+                let is_too_much = matches!(
+                    error.error,
+                    LlmError::TimedOut | LlmError::ContextTooLarge | LlmError::RateLimited { .. }
+                );
                 let counts = is_its_fault && !(is_too_much && self.shorten(&mut stretch, room, &transcript));
                 let sentence = self.sentence(&error);
                 let backend = Some(error.backend).filter(|name| !name.is_empty());

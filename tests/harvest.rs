@@ -493,6 +493,46 @@ async fn only_the_smallest_stretch_that_does_not_fit_is_counted() {
     assert_each_mark_was_read(&b.read());
 }
 
+/// Until the client no longer waits for a server that is busy.
+fn is_busy(b: &Bench) {
+    for _ in 0..6 {
+        b.server.reply(Reply::Status(429, "0".into()));
+    }
+}
+
+/// As with a provider that has a limit of tokens for each minute and still lets small requests through.
+#[tokio::test]
+async fn a_stretch_that_is_too_much_for_a_rate_limit_is_made_smaller() {
+    let mut b = bench().await;
+    long_conversation(&b).await;
+    assert!(b.job().next(LATER).await.is_err());
+    b.is_there();
+    is_busy(&b);
+    assert_eq!(b.job().next(LATER + PAUSE).await.unwrap(), Did::Something);
+    assert_eq!(b.harvests().await, [("trying".to_owned(), 0, 0, 0)], "that is no try");
+
+    b.t.reopen().await;
+    let before = b.read();
+    b.server.follow(nothing_found);
+    b.finish(LATER + PAUSE * 2).await;
+    let after = &b.read()[before.len()..];
+    assert!(after[0].len() <= before[0].len() / 2, "{} {}", before[0].len(), after[0].len());
+    assert!(b.harvests().await.iter().all(|(status, tries, ..)| status == "done" && *tries == 0));
+    assert_each_mark_was_read(after);
+}
+
+#[tokio::test]
+async fn a_rate_limit_counts_against_the_smallest_stretch() {
+    let b = bench().await;
+    let thread = b.thread("a").await;
+    b.say(thread, &[User("I live in Bonn, near the river.")]).await;
+    assert!(b.job().next(LATER).await.is_err());
+    b.is_there();
+    is_busy(&b);
+    assert_eq!(b.job().next(LATER + PAUSE).await.unwrap(), Did::Something);
+    assert_eq!(b.harvests().await, [("trying".to_owned(), 1, 0, 0)]);
+}
+
 #[tokio::test]
 async fn a_fact_that_is_not_in_the_words_of_the_owner_is_dropped() {
     let b = bench().await;
