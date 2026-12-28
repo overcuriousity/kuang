@@ -150,7 +150,8 @@ async fn a_result_that_misses_the_objective_is_corrected_and_judged_again() {
 
     assert_eq!(finding(&f, &worker).await, (RunStatus::Done, Verdict::Met, Some("Dug.".into())));
     let correction = "Your result does not reach the objective yet.\nReason: Nothing was dug.\nGo on until it is \
-                      reached. If it cannot be, say what stands in the way.";
+                      reached, and then give the whole result again, not only the new part. If it cannot be reached, \
+                      say what stands in the way.";
     assert_eq!(hidden(&f, &worker).await, [correction]);
     assert_eq!(told(&f.server.requests()[2]), correction);
     let report = report(&f).await;

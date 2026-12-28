@@ -28,7 +28,9 @@ const JUDGE: &str = include_str!("../../prompts/judge.txt");
 
 const DO_IT_NOW: &str = "Call the tool now, or say plainly that it was not done.";
 const SAY_IT: &str = "Say plainly that it was not done.";
-const GO_ON: &str = "Go on until it is reached. If it cannot be, say what stands in the way.";
+/// Only the last answer of a worker is passed on.
+const GO_ON: &str = "Go on until it is reached, and then give the whole result again, not only the new part. If it \
+                     cannot be reached, say what stands in the way.";
 
 /// What is known for certain about the run whose answer is judged.
 #[derive(Debug, Clone, Default)]
