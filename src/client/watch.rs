@@ -201,6 +201,11 @@ impl Watch {
         let mut question = None;
         for id in self.open.clone() {
             let run = server.run(id).await?;
+            // At once, not only after the look at the workers. Otherwise a line for a call whose run the user has seen
+            // end would still be taken for a decision.
+            for step in run.steps.iter().filter(|step| step.status != "waiting") {
+                self.forget(step.id);
+            }
             if run.status.has_ended() {
                 self.open.remove(&id);
                 return Ok(Some(run));

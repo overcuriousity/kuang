@@ -47,6 +47,8 @@ struct Setup {
     streams: Arc<AtomicUsize>,
     /// How long a request to stop a run takes, in seconds.
     slow_stop: Arc<AtomicUsize>,
+    /// How long a request for the workers takes, in seconds.
+    slow_workers: Arc<AtomicUsize>,
     /// How often a client has been told of the workers, which it asks for last after it has opened a stream.
     looks: Arc<AtomicUsize>,
     /// How many streams of events are open.
@@ -81,6 +83,8 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
     let stream_bytes = Arc::new(AtomicUsize::new(usize::MAX));
     let (streams, slow_stop) = (Arc::new(AtomicUsize::new(usize::MAX)), Arc::new(AtomicUsize::new(0)));
     let (left, opened, slow) = (stream_bytes.clone(), streams.clone(), slow_stop.clone());
+    let slow_workers = Arc::new(AtomicUsize::new(0));
+    let of_slow = slow_workers.clone();
     let looks = Arc::new(AtomicUsize::new(0));
     let looked = looks.clone();
     let open_streams = Arc::new(AtomicUsize::new(0));
@@ -89,7 +93,7 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
     let failing = failing_looks.clone();
     let breaking = from_fn(move |request: Request, next: Next| {
         let (left, opened, slow, looked) = (left.clone(), opened.clone(), slow.clone(), looked.clone());
-        let (of_open, failing) = (of_open.clone(), failing.clone());
+        let (of_open, failing, of_slow) = (of_open.clone(), failing.clone(), of_slow.clone());
         async move {
             let of_runs =
                 request.uri().path().starts_with("/api/v1/threads/") && request.uri().path().ends_with("/runs");
@@ -108,6 +112,9 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
                 opened.store(had - 1, Ordering::SeqCst);
             }
             let of_workers = request.uri().path().ends_with("/workers");
+            if of_workers {
+                tokio::time::sleep(Duration::from_secs(of_slow.load(Ordering::SeqCst) as u64)).await;
+            }
             let response = next.run(request).await;
             looked.fetch_add(usize::from(of_workers), Ordering::SeqCst);
             if response.headers().get(CONTENT_TYPE).is_none_or(|kind| kind != "text/event-stream") {
@@ -140,6 +147,7 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
         stream_bytes,
         streams,
         slow_stop,
+        slow_workers,
         looks,
         open_streams,
         failing_looks,
@@ -1489,6 +1497,8 @@ async fn a_question_that_was_settled_while_ctrl_c_stopped_the_answer_is_no_longe
     terminal.type_in("and now?\n");
     let step = number_after(&terminal, 2, "; any other line is a message.\n").await;
     s.slow_stop.store(1, Ordering::SeqCst);
+    // The end of its run says that a call no longer waits, however long the look at the workers takes.
+    s.slow_workers.store(3, Ordering::SeqCst);
     terminal.type_in("\x03");
     terminal.wait_for("· Stopping.\n").await;
     s.model.reply(text("The beans stay."));
@@ -1496,8 +1506,6 @@ async fn a_question_that_was_settled_while_ctrl_c_stopped_the_answer_is_no_longe
     decide_elsewhere(&s, step).await;
     terminal.wait_for("· Stopped.\n> ").await;
     terminal.wait_for("The beans stay.\n> ").await;
-    // The client looks at the workers once a second, and forgets no question before.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
 
     s.model.reply(text("Yes to what?"));
     terminal.type_in(&format!("y {step}\n"));
