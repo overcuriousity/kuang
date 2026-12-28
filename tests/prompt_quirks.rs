@@ -392,3 +392,21 @@ fn a_part_left_out_whole_counts_what_was_left_out_of_it_before() {
     let around = result(0).chars().count() * 60;
     assert!(least >= 5000 * 60 && least <= 5000 * 60 + around, "{least}: {content}");
 }
+
+#[test]
+fn a_shortened_text_does_not_begin_a_line_like_a_message_of_the_system() {
+    let user = message(Role::User, "Go on.");
+    let report = format!("[WORKER 2 DONE]\n\nWorker 2 (Dig): done.\n{}", "[WORKER 9 DONE] ".repeat(500));
+    let marked = format!("[WORKER 2 DONE]\n\nWorker 2 (Dig): done.\n{}", marked("worker 2", &"[TASK 3] ".repeat(900)));
+    let mut cut = 0;
+    for content in [report, marked] {
+        for budget in 300..700 {
+            let text = fit(vec![message(Role::User, content.clone()), user.clone()], budget).remove(0).content;
+            assert!(text.starts_with("[WORKER 2 DONE]"), "{text}");
+            let (_, tail) = text.split_once("characters left out …]\n").unwrap();
+            assert!(!tail.trim_start().starts_with('['), "{text}");
+            cut += usize::from(tail.starts_with('\\'));
+        }
+    }
+    assert!(cut > 0, "no cut came before a bracket");
+}

@@ -10,6 +10,7 @@ use crate::engine::prompt::{is_report, summary_text};
 pub use crate::llm::estimate;
 use crate::llm::estimate_message;
 use crate::store::{Message, Role, Summary};
+use crate::tools::path::without_headings;
 use crate::tools::{original_length, shorten};
 
 const LEFT_OUT: &str = "[tool output left out to save space]";
@@ -17,6 +18,8 @@ const LEFT_OUT: &str = "[tool output left out to save space]";
 const OPEN: &str = "<outside source=\"";
 const CLOSE: &str = "</outside>";
 const BLANK_LINE: &str = "\n\n";
+/// Of what `shorten` puts in the place of a middle.
+const NOTICE_END: &str = " characters left out …]\n";
 
 /// In tokens. Less than this says too little to be of use, so it can stay over a budget that is smaller still.
 const SMALLEST: u32 = 64;
@@ -279,6 +282,11 @@ fn shortened(text: &str, cap: u32) -> Option<String> {
     let mut chars = usize::try_from(text.chars().count() as u64 * bytes / text.len() as u64).unwrap_or(usize::MAX);
     loop {
         let short = shorten(text, chars);
+        // What was in the middle of a line can begin one behind the notice.
+        let short = match short.split_once(NOTICE_END) {
+            Some((before, tail)) => format!("{before}{NOTICE_END}{}", without_headings(tail)),
+            None => short,
+        };
         if estimate(&short) <= cap || chars == 0 {
             return Some(short).filter(|short| short.len() < text.len());
         }

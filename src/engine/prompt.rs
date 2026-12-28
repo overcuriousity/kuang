@@ -252,7 +252,8 @@ impl TaskList {
 
 /// A summary as a model is given it.
 pub(super) fn summary_text(summary: &Summary) -> String {
-    if summary.outside { marked("summary", &summary.content) } else { summary.content.clone() }
+    let content = without_headings(&summary.content);
+    if summary.outside { marked("summary", &content) } else { content }
 }
 
 fn read(path: &Path, built_in: &str) -> Result<String, Error> {
@@ -335,8 +336,8 @@ pub struct Opening<'a> {
 
 impl WorkerTexts {
     pub fn opening(&self, opening: &Opening<'_>) -> String {
-        let mut parts = vec![opening.objective.to_owned()];
-        parts.extend(opening.context.map(str::to_owned));
+        let mut parts = vec![without_headings(opening.objective)];
+        parts.extend(opening.context.map(without_headings));
         parts.extend(opening.needs.iter().map(|need| match need.result() {
             Some(text) => {
                 let text = passed_on(need, &shorten(text, RESULT_CHARS));
