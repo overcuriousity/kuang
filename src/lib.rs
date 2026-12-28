@@ -14,6 +14,7 @@ pub mod eval;
 pub mod llm;
 #[cfg(feature = "matrix")]
 pub mod matrix;
+pub mod memory;
 pub mod sandbox;
 pub mod service;
 pub mod signals;

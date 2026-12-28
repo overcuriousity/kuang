@@ -1,0 +1,134 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", content, state AS \"state: MemoryState\", source AS \"source: Source\",\n                  stated AS \"stated: bool\", outside AS \"outside: bool\", replaced_by, run_id, quote,\n                  created_at AS \"created_at: OffsetDateTime\"\n           FROM memories WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "content",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "content"
+          }
+        }
+      },
+      {
+        "name": "state: MemoryState",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "name": "source: Source",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "name": "stated: bool",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "stated"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "replaced_by",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "replaced_by"
+          }
+        }
+      },
+      {
+        "name": "run_id",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "quote",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "quote"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 9,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "e49400b0b0a8e9d42671533ddefda7c58ac9b8d53759e1434adab66603685797"
+}

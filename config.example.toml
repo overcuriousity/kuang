@@ -47,6 +47,7 @@ passkeys = true
 # compaction = []                # empty: the same as base
 # translation = []               # empty: the same as base; only used with app.plain_calls
 # checks = []                    # who judges answers and workers; empty: the same as base
+# memory = []                    # harvest, merging and drafts of skills; empty: the same as base
 
 # [app.limits]
 # rounds = 30
@@ -97,6 +98,32 @@ passkeys = true
 # model = "kev-4b"
 # active = false                 # false: its answers are only saved beside the language model's
 # context_chars = 24000          # evidence is shortened in the middle to this, at least 2000
+
+# What Kuang remembers about you.
+# [app.memory]
+# enabled = true                 # false: no memory tools, nothing in prompts, no harvest
+# shown = 10                     # memories in a prompt at most; 0: none, they are only found by a search
+# harvest = true                 # look for facts in earlier conversations
+# merge = true                   # make one of two memories that say nearly the same; needs embeddings
+
+# An embeddings model finds memories by their meaning. It is sent memories, skills and what is searched for.
+# [app.memory.embeddings]
+# base_url = "http://127.0.0.1:8081/v1"  # no user name or password in it
+# api_key = "file:///run/secrets/embeddings-key"  # one under 8 characters is not hidden in replies and logs
+# model = "embeddinggemma-300m"
+# dimensions = 768               # optional; sent only if it is set
+# batch = 32                     # texts in one request at most
+# max_chars = 2000               # longer texts are cut
+# min_similarity = 0.3           # from 0 to 1; what is less similar is not found by its meaning
+# merge_similarity = 0.8         # from 0 to 1; what is less similar is not merged
+# query_prefix = "search_query: "  # optional, as the model wants it
+# document_prefix = "search_document: "
+
+# Procedures that Kuang has learned.
+# [app.skills]
+# enabled = true
+# shown = 20                     # skills listed in a prompt at most; 0: none, they are only found by a search
+# draft = true                   # draft skills from confirmed runs
 
 # The tools of each kind of worker. These four are built in; one of the same name replaces it, and others can be added.
 # [app.profiles.researcher]

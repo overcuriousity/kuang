@@ -1,0 +1,65 @@
+CREATE TABLE memories (
+  id INTEGER PRIMARY KEY, content TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('waiting','active','replaced','rejected','deleted')),
+  source TEXT NOT NULL CHECK (source IN ('owner','chat','worker','harvest','merge','dream','import')),
+  stated INTEGER NOT NULL DEFAULT 0,     -- the owner said or wrote it
+  outside INTEGER NOT NULL DEFAULT 0,    -- written with outside content in view
+  replaced_by INTEGER REFERENCES memories(id),
+  run_id INTEGER REFERENCES runs(id), asked_message INTEGER, asked_call TEXT, quote TEXT,
+  compared INTEGER NOT NULL DEFAULT 0,   -- looked at for near duplicates
+  created_at TEXT NOT NULL, UNIQUE (run_id, asked_message, asked_call));
+CREATE INDEX memories_state ON memories(state, id);
+
+CREATE TABLE skills (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  state TEXT NOT NULL CHECK (state IN ('active','deleted')),
+  version_id INTEGER REFERENCES skill_versions(id),   -- the one in use; NULL while the first one waits
+  created_at TEXT NOT NULL);
+CREATE TABLE skill_versions (
+  id INTEGER PRIMARY KEY, skill_id INTEGER NOT NULL REFERENCES skills(id), version INTEGER NOT NULL,
+  summary TEXT NOT NULL, documentation TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('waiting','approved','rejected')),
+  source TEXT NOT NULL CHECK (source IN ('owner','chat','worker','draft','import')),
+  outside INTEGER NOT NULL DEFAULT 0,
+  run_id INTEGER REFERENCES runs(id), asked_message INTEGER, asked_call TEXT,
+  created_at TEXT NOT NULL, UNIQUE (skill_id, version), UNIQUE (run_id, asked_message, asked_call));
+CREATE TABLE skill_reads (
+  run_id INTEGER NOT NULL REFERENCES runs(id), version_id INTEGER NOT NULL REFERENCES skill_versions(id),
+  PRIMARY KEY (run_id, version_id));
+
+CREATE TABLE changes (
+  id INTEGER PRIMARY KEY,
+  what TEXT NOT NULL CHECK (what IN ('added','edited','merged','approved','rejected','deleted','restored','chosen','undone')),
+  by TEXT NOT NULL CHECK (by IN ('owner','chat','worker','harvest','merge','draft','dream','import')),
+  run_id INTEGER REFERENCES runs(id), undoes INTEGER UNIQUE REFERENCES changes(id), created_at TEXT NOT NULL);
+CREATE TABLE changed (           -- what one change did; the values are JSON
+  change_id INTEGER NOT NULL REFERENCES changes(id),
+  kind TEXT NOT NULL CHECK (kind IN ('memory','skill','version')), item INTEGER NOT NULL,
+  before TEXT, after TEXT NOT NULL, PRIMARY KEY (change_id, kind, item)) WITHOUT ROWID;
+CREATE INDEX changed_item ON changed(kind, item, change_id);
+
+CREATE TABLE shown (             -- what the prompt of a run was given
+  run_id INTEGER NOT NULL REFERENCES runs(id), kind TEXT NOT NULL CHECK (kind IN ('memory','skill')),
+  item INTEGER NOT NULL, place INTEGER NOT NULL, PRIMARY KEY (run_id, kind, item)) WITHOUT ROWID;
+ALTER TABLE runs ADD COLUMN looked_up INTEGER NOT NULL DEFAULT 0;
+
+-- rowid = item * 4 + kind (0 memory, 1 skill, 2 message, 3 run). The text is what words.rs makes of it.
+CREATE VIRTUAL TABLE words USING fts5(text, content='', contentless_delete=1, tokenize="unicode61 remove_diacritics 2");
+CREATE TABLE vectors (
+  kind TEXT NOT NULL CHECK (kind IN ('memory','skill','run')), item INTEGER NOT NULL,
+  model TEXT NOT NULL, vector BLOB NOT NULL,   -- f32, little endian, of length 1
+  PRIMARY KEY (kind, item)) WITHOUT ROWID;
+CREATE TABLE index_state (one INTEGER PRIMARY KEY CHECK (one = 1), last_message INTEGER NOT NULL DEFAULT 0);
+INSERT INTO index_state (one) VALUES (1);
+
+CREATE TABLE harvests (          -- the stretches of a thread that were read
+  id INTEGER PRIMARY KEY, thread_id INTEGER NOT NULL REFERENCES threads(id),
+  first_message INTEGER NOT NULL, last_message INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('done','failed')), found INTEGER NOT NULL, saved INTEGER NOT NULL,
+  error TEXT, backend TEXT, tokens INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+CREATE INDEX harvests_thread ON harvests(thread_id, last_message);
+CREATE TABLE drafts (
+  id INTEGER PRIMARY KEY, status TEXT NOT NULL CHECK (status IN ('done','nothing','failed')),
+  version_id INTEGER REFERENCES skill_versions(id), backend TEXT, tokens INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL);
+CREATE TABLE draft_runs (run_id INTEGER PRIMARY KEY REFERENCES runs(id), draft_id INTEGER NOT NULL REFERENCES drafts(id));

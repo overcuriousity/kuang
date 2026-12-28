@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use kuang::config::{Checks, DecisionSettings, Roles, Settings};
+use kuang::config::{Checks, DecisionSettings, Embeddings, Memory, Roles, Settings};
 
 const BACKEND: &str = r#"
 [[app.backends]]
@@ -73,6 +73,8 @@ fn a_role_must_name_a_configured_backend() {
     assert_refused(&toml, "app.roles.translation names z, which is not in app.backends.");
     let toml = config("owner = \"alice\"", &format!("{BACKEND}checks = [\"w\"]\n"));
     assert_refused(&toml, "app.roles.checks names w, which is not in app.backends.");
+    let toml = config("owner = \"alice\"", &format!("{BACKEND}memory = [\"v\"]\n"));
+    assert_refused(&toml, "app.roles.memory names v, which is not in app.backends.");
 }
 
 #[test]
@@ -371,4 +373,96 @@ fn the_example_shows_the_settings_of_the_checks_with_their_defaults() {
     let least: DecisionSettings = needed.collect::<toml::Table>().try_into().unwrap();
     let shown = shown.decision.unwrap();
     assert_eq!((shown.active, shown.context_chars), (least.active, least.context_chars));
+}
+
+const EMBEDDINGS: &str = r#"
+[app.memory.embeddings]
+base_url = "http://127.0.0.1:8081/v1"
+model = "embeddinggemma-300m"
+"#;
+
+#[test]
+fn embeddings_are_optional_and_need_only_their_address_and_model() {
+    let dir = tempdir();
+    let more =
+        "dimensions = 1\nbatch = 1\nmax_chars = 1\nmin_similarity = 0\nmerge_similarity = 1.0\napi_key = \"k\"\n";
+    let nothing_shown = "[app.memory]\nshown = 0\n[app.skills]\nshown = 0\n";
+    for rest in [EMBEDDINGS.to_owned(), format!("{EMBEDDINGS}{more}"), nothing_shown.to_owned()] {
+        let out = run(dir.path(), &config("owner = \"alice\"", &format!("{BACKEND}{rest}")));
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
+fn embeddings_that_cannot_be_used_are_refused() {
+    let zero = |key: &str| format!("Set app.memory.embeddings.{key} to a number above zero.");
+    let range = |key: &str| format!("Set app.memory.embeddings.{key} to a number from 0 to 1.");
+    let add = |line: &str| format!("{line}\nmodel =");
+    for (from, to, sentence) in [
+        ("http://", "ftp://".into(), "app.memory.embeddings.base_url must start with http:// or https://.".into()),
+        ("embeddinggemma-300m", " ".into(), "Set app.memory.embeddings.model to the name of a model.".into()),
+        ("model =", "modell =".into(), "modell".into()),
+        ("base_url = \"http://127.0.0.1:8081/v1\"\n", String::new(), "base_url".into()),
+        ("model =", add("dimensions = 0"), zero("dimensions")),
+        ("model =", add("batch = 0"), zero("batch")),
+        ("model =", add("max_chars = 0"), zero("max_chars")),
+        ("model =", add("min_similarity = 1.1"), range("min_similarity")),
+        ("model =", add("merge_similarity = -0.1"), range("merge_similarity")),
+        ("model =", add("merge_similarity = nan"), range("merge_similarity")),
+    ] {
+        let toml = config("owner = \"alice\"", &format!("{BACKEND}{}", EMBEDDINGS.replace(from, &to)));
+        assert_refused(&toml, &sentence);
+    }
+    for section in ["memory", "skills"] {
+        let toml = config("owner = \"alice\"", &format!("{BACKEND}\n[app.{section}]\nshwn = 3"));
+        assert_refused(&toml, "shwn");
+    }
+}
+
+#[test]
+fn a_password_in_the_address_of_the_embeddings_is_refused_without_repeating_it() {
+    for (address, sentence) in [
+        ("http://me:hunter2@127.0.0.1", "app.memory.embeddings.base_url must not have a user name or password in it"),
+        ("http://me:hunter2@k.lan:99999", "app.memory.embeddings.base_url is not a valid address"),
+    ] {
+        let embeddings = EMBEDDINGS.replace("http://127.0.0.1:8081", address);
+        let said = refusal(&config("owner = \"alice\"", &format!("{BACKEND}{embeddings}")));
+        assert!(said.contains(sentence), "{said}");
+        assert!(!said.contains("hunter2"), "{said}");
+    }
+}
+
+#[test]
+fn the_example_shows_the_settings_of_memory_and_skills_with_their_defaults() {
+    let app = &example()["app"];
+    let keys = |table: &toml::Value| table.as_table().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&app["memory"]), ["embeddings", "enabled", "harvest", "merge", "shown"]);
+    assert_eq!(keys(&app["skills"]), ["draft", "enabled", "shown"]);
+    assert!(app["roles"].get("memory").is_some());
+    let shown: Settings = app.clone().try_into().unwrap();
+    let usual = Settings::default();
+    let plain = |memory: &Memory| (memory.enabled, memory.shown, memory.harvest, memory.merge);
+    assert_eq!(plain(&shown.memory), plain(&usual.memory));
+    assert_eq!(shown.skills, usual.skills);
+    assert_eq!(shown.roles.memory, usual.roles.memory);
+
+    let embeddings = app["memory"]["embeddings"].as_table().unwrap().clone();
+    let expected = [
+        "api_key",
+        "base_url",
+        "batch",
+        "dimensions",
+        "document_prefix",
+        "max_chars",
+        "merge_similarity",
+        "min_similarity",
+        "model",
+        "query_prefix",
+    ];
+    assert_eq!(embeddings.keys().collect::<Vec<_>>(), expected);
+    let needed = embeddings.into_iter().filter(|(key, _)| ["base_url", "model"].contains(&key.as_str()));
+    let least: Embeddings = needed.collect::<toml::Table>().try_into().unwrap();
+    let shown = shown.memory.embeddings.unwrap();
+    let defaults = |e: &Embeddings| (e.batch, e.max_chars, e.min_similarity, e.merge_similarity);
+    assert_eq!(defaults(&shown), defaults(&least));
 }

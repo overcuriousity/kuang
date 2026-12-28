@@ -1,0 +1,373 @@
+//! Memories. The text of one never changes: an edit adds another one. The owner alone has any.
+
+use oc_kit::OcError;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::SqliteConnection;
+use time::{OffsetDateTime, UtcOffset};
+use utoipa::ToSchema;
+
+pub use super::AskedBy as Asked;
+use super::Store;
+pub use super::changes::Source;
+use super::changes::{Changed, Kind, NewChange, What, before_last, record};
+use crate::error::Error;
+use crate::memory::valid::sameness;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
+#[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryState {
+    /// For the owner's approval. No prompt has it.
+    Waiting,
+    Active,
+    /// By an edit, a merge, or the same text that did not have to wait.
+    Replaced,
+    Rejected,
+    Deleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Memory {
+    pub id: i64,
+    pub content: String,
+    pub state: MemoryState,
+    pub source: Source,
+    /// The owner has said or written it.
+    pub stated: bool,
+    /// It was written with content from outside in view.
+    pub outside: bool,
+    pub replaced_by: Option<i64>,
+    pub run_id: Option<i64>,
+    /// The owner's own words for it.
+    pub quote: Option<String>,
+    pub created_at: OffsetDateTime,
+}
+
+/// The content is redacted, and has passed [`crate::memory::valid::memory`].
+#[derive(Debug, Clone)]
+pub struct NewMemory {
+    pub content: String,
+    pub source: Source,
+    /// Only with a quotation that was found, or when the owner has written it: such a memory never waits.
+    pub stated: bool,
+    pub outside: bool,
+    pub quote: Option<String>,
+    /// The call that saves it, if one does.
+    pub asked: Option<Asked>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Added {
+    /// Also when the same call comes again, and then as the memory is now.
+    New(Memory),
+    /// This one says it already. Something automatic is also given one that is no longer used, because it must not
+    /// bring that back.
+    Known(Memory),
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryFilter {
+    pub state: Option<MemoryState>,
+    pub source: Option<Source>,
+    /// Only those that are older than this one.
+    pub before: Option<i64>,
+    pub limit: u32,
+}
+
+/// What a change can change of a memory. Saved as JSON in the log, so a change of its form needs a migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Standing {
+    state: MemoryState,
+    stated: bool,
+    replaced_by: Option<i64>,
+}
+
+impl Store {
+    /// It waits for approval if content from outside was in view and the owner has not stated it.
+    pub async fn add_memory(&self, memory: NewMemory, now: OffsetDateTime) -> Result<Added, Error> {
+        let mut tx = self.write().await?;
+        if let Some(asked) = &memory.asked
+            && let Some(before) = saved_by(&mut tx, asked).await?
+        {
+            return Ok(Added::New(before));
+        }
+        let added = add(&mut tx, memory, None, now).await?;
+        tx.commit().await?;
+        Ok(added)
+    }
+
+    /// Puts a memory with the new text, which the owner has written, in the place of this one. Nothing if this one is
+    /// neither active nor waiting. If another memory says the new text already, both stay.
+    pub async fn edit_memory(&self, id: i64, content: &str, now: OffsetDateTime) -> Result<Option<Added>, Error> {
+        let mut tx = self.write().await?;
+        let there = |memory: &Memory| matches!(memory.state, MemoryState::Active | MemoryState::Waiting);
+        let Some(old) = find(&mut tx, id).await?.filter(there) else { return Ok(None) };
+        let new = NewMemory {
+            content: content.to_owned(),
+            source: Source::Owner,
+            stated: true,
+            outside: false,
+            quote: None,
+            asked: None,
+        };
+        let added = add(&mut tx, new, Some(old), now).await?;
+        tx.commit().await?;
+        Ok(Some(added))
+    }
+
+    /// False when it does not wait. Refused when an active one says the same.
+    pub async fn approve_memory(&self, id: i64) -> Result<bool, Error> {
+        self.decide(id, What::Approved, MemoryState::Waiting, MemoryState::Active).await
+    }
+
+    /// False when it does not wait.
+    pub async fn reject_memory(&self, id: i64) -> Result<bool, Error> {
+        self.decide(id, What::Rejected, MemoryState::Waiting, MemoryState::Rejected).await
+    }
+
+    /// False when it is not active.
+    pub async fn delete_memory(&self, id: i64) -> Result<bool, Error> {
+        self.decide(id, What::Deleted, MemoryState::Active, MemoryState::Deleted).await
+    }
+
+    async fn decide(&self, id: i64, what: What, from: MemoryState, to: MemoryState) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        let Some(memory) = find(&mut tx, id).await?.filter(|memory| memory.state == from) else { return Ok(false) };
+        let item = changed(&memory, Standing { state: to, ..memory.standing() })?;
+        record(&mut tx, NewChange::by_owner(what, OffsetDateTime::now_utc()), &[item]).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Brings a rejected or deleted memory back as it was before. One that nobody has approved waits again. False when
+    /// it is neither, and refused when an active one says the same.
+    pub async fn restore_memory(&self, id: i64) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        let gone = |memory: &Memory| matches!(memory.state, MemoryState::Rejected | MemoryState::Deleted);
+        let Some(memory) = find(&mut tx, id).await?.filter(gone) else { return Ok(false) };
+        let Some(before) = before_last(&mut tx, Kind::Memory, id).await? else { return Ok(false) };
+        let item = changed(&memory, read(&before)?)?;
+        record(&mut tx, NewChange::by_owner(What::Restored, OffsetDateTime::now_utc()), &[item]).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Whatever its state is.
+    pub async fn memory(&self, id: i64) -> Result<Option<Memory>, Error> {
+        find(&mut *self.pool.acquire().await?, id).await
+    }
+
+    /// The newest first.
+    pub async fn memories(&self, filter: &MemoryFilter) -> Result<Vec<Memory>, Error> {
+        Ok(sqlx::query_as!(
+            Memory,
+            r#"SELECT id AS "id!", content, state AS "state: MemoryState", source AS "source: Source",
+                      stated AS "stated: bool", outside AS "outside: bool", replaced_by, run_id, quote,
+                      created_at AS "created_at: OffsetDateTime"
+               FROM memories
+               WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR source = ?2) AND (?3 IS NULL OR id < ?3)
+               ORDER BY id DESC LIMIT ?4"#,
+            filter.state,
+            filter.source,
+            filter.before,
+            filter.limit
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// How many memories wait for the owner's approval.
+    pub async fn count_waiting(&self) -> Result<u32, Error> {
+        Ok(sqlx::query_scalar!(r#"SELECT COUNT(*) AS "count: u32" FROM memories WHERE state = 'waiting'"#)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+}
+
+impl Memory {
+    fn standing(&self) -> Standing {
+        Standing { state: self.state, stated: self.stated, replaced_by: self.replaced_by }
+    }
+}
+
+/// With `old`, the new memory takes its place.
+async fn add(
+    db: &mut SqliteConnection,
+    new: NewMemory,
+    old: Option<Memory>,
+    now: OffsetDateTime,
+) -> Result<Added, Error> {
+    let run = new.asked.as_ref().map(|asked| asked.run);
+    let change = |what| NewChange { what, by: new.source, run, undoes: None, now };
+    let state = if new.outside && !new.stated { MemoryState::Waiting } else { MemoryState::Active };
+
+    let mut same = same_as(db, &new.content).await?;
+    // Or nobody could correct the case of a word.
+    same.retain(|memory| old.as_ref().is_none_or(|old| old.id != memory.id || memory.content == new.content));
+    let of = |state: MemoryState| same.iter().find(|memory| memory.state == state);
+    if let Some(known) = of(MemoryState::Active) {
+        let mut known = known.clone();
+        if new.stated && !known.stated {
+            let item = changed(&known, Standing { stated: true, ..known.standing() })?;
+            record(db, change(What::Added), &[item]).await?;
+            known.stated = true;
+        }
+        return Ok(Added::Known(known));
+    }
+    if state == MemoryState::Waiting
+        && let Some(known) = of(MemoryState::Waiting)
+    {
+        return Ok(Added::Known(known.clone()));
+    }
+    // What was replaced too: it was edited or merged away.
+    if new.source.is_automatic()
+        && let Some(gone) = same.iter().find(|memory| memory.state != MemoryState::Waiting)
+    {
+        return Ok(Added::Known(gone.clone()));
+    }
+
+    let id = insert(db, &new, state, now).await?;
+    let mut replaced: Vec<&Memory> = same.iter().filter(|memory| memory.state == MemoryState::Waiting).collect();
+    if let Some(old) = &old
+        && replaced.iter().all(|memory| memory.id != old.id)
+    {
+        replaced.push(old);
+    }
+    let gives_way = |memory: &&Memory| {
+        changed(memory, Standing { state: MemoryState::Replaced, replaced_by: Some(id), ..memory.standing() })
+    };
+    let mut items = replaced.iter().map(gives_way).collect::<Result<Vec<_>, _>>()?;
+    let standing = Standing { state, stated: new.stated, replaced_by: None };
+    items.push(Changed { kind: Kind::Memory, item: id, before: None, after: written(standing)? });
+    record(db, change(if old.is_some() { What::Edited } else { What::Added }), &items).await?;
+    find(db, id).await?.map(Added::New).ok_or(Error::Impossible)
+}
+
+/// Its state counts only once `record` has it.
+async fn insert(
+    db: &mut SqliteConnection,
+    new: &NewMemory,
+    state: MemoryState,
+    now: OffsetDateTime,
+) -> Result<i64, Error> {
+    let now = now.to_offset(UtcOffset::UTC);
+    let (run, message, call) = match &new.asked {
+        Some(Asked { run, message, call }) => (Some(run), Some(message), Some(call)),
+        None => (None, None, None),
+    };
+    Ok(sqlx::query!(
+        "INSERT INTO memories (content, state, source, stated, outside, run_id, asked_message, asked_call, quote,
+                               created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        new.content,
+        state,
+        new.source,
+        new.stated,
+        new.outside,
+        run,
+        message,
+        call,
+        new.quote,
+        now
+    )
+    .execute(db)
+    .await?
+    .last_insert_rowid())
+}
+
+/// Every memory that says the same but for case, whitespace and the full stop, the newest first. SQLite knows no other
+/// lower case than that of English, so each is compared here.
+async fn same_as(db: &mut SqliteConnection, content: &str) -> Result<Vec<Memory>, Error> {
+    let wanted = sameness(content);
+    let rows = sqlx::query_as!(
+        Memory,
+        r#"SELECT id AS "id!", content, state AS "state: MemoryState", source AS "source: Source",
+                  stated AS "stated: bool", outside AS "outside: bool", replaced_by, run_id, quote,
+                  created_at AS "created_at: OffsetDateTime"
+           FROM memories ORDER BY id DESC"#
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().filter(|memory| sameness(&memory.content) == wanted).collect())
+}
+
+async fn saved_by(db: &mut SqliteConnection, asked: &Asked) -> Result<Option<Memory>, Error> {
+    let id = sqlx::query_scalar!(
+        r#"SELECT id AS "id!" FROM memories WHERE run_id = ? AND asked_message = ? AND asked_call = ?"#,
+        asked.run,
+        asked.message,
+        asked.call
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+    match id {
+        Some(id) => find(db, id).await,
+        None => Ok(None),
+    }
+}
+
+async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Memory>, Error> {
+    Ok(sqlx::query_as!(
+        Memory,
+        r#"SELECT id AS "id!", content, state AS "state: MemoryState", source AS "source: Source",
+                  stated AS "stated: bool", outside AS "outside: bool", replaced_by, run_id, quote,
+                  created_at AS "created_at: OffsetDateTime"
+           FROM memories WHERE id = ?"#,
+        id
+    )
+    .fetch_optional(db)
+    .await?)
+}
+
+fn changed(memory: &Memory, after: Standing) -> Result<Changed, Error> {
+    let before = Some(written(memory.standing())?);
+    Ok(Changed { kind: Kind::Memory, item: memory.id, before, after: written(after)? })
+}
+
+fn written(standing: Standing) -> Result<Value, Error> {
+    serde_json::to_value(standing).map_err(|error| OcError::internal(error).into())
+}
+
+fn read(standing: &Value) -> Result<Standing, Error> {
+    Standing::deserialize(standing).map_err(|error| OcError::internal(error).into())
+}
+
+pub(super) async fn standing(db: &mut SqliteConnection, id: i64) -> Result<Option<Value>, Error> {
+    find(db, id).await?.map(|memory| written(memory.standing())).transpose()
+}
+
+/// Only for `record`.
+pub(super) async fn set_standing(db: &mut SqliteConnection, id: i64, standing: &Value) -> Result<(), Error> {
+    let Standing { state, stated, replaced_by } = read(standing)?;
+    sqlx::query!(
+        "UPDATE memories SET state = ?, stated = ?, replaced_by = ? WHERE id = ?",
+        state,
+        stated,
+        replaced_by,
+        id
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// What becomes of a memory when the change that added it is undone.
+pub(super) fn taken_back(after: &Value) -> Result<Value, Error> {
+    written(Standing { state: MemoryState::Deleted, ..read(after)? })
+}
+
+/// Refuses a change that makes a memory active while another active one says the same.
+pub(super) async fn check_alone(db: &mut SqliteConnection, changed: &Changed) -> Result<(), Error> {
+    let is_active = |standing: &Value| Ok::<_, Error>(read(standing)?.state == MemoryState::Active);
+    let was_active = changed.before.as_ref().map(is_active).transpose()?.unwrap_or(false);
+    if was_active || !is_active(&changed.after)? {
+        return Ok(());
+    }
+    let Some(memory) = find(db, changed.item).await? else { return Err(Error::Impossible) };
+    let other = |other: &&Memory| other.id != memory.id && other.state == MemoryState::Active;
+    match same_as(db, &memory.content).await?.iter().find(other) {
+        Some(other) => Err(OcError::Unprocessable(format!("Memory {} says that already.", other.id)).into()),
+        None => Ok(()),
+    }
+}

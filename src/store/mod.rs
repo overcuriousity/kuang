@@ -1,9 +1,11 @@
 //! All SQL lives here. Each change is saved before the engine acts on it.
 
+pub mod changes;
 mod checks;
 mod clean_files;
 mod firing;
 mod measure;
+pub mod memories;
 mod messages;
 mod runs;
 mod settings;

@@ -1,0 +1,437 @@
+//! Memories, their states, and how each change of them is undone.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use kuang::Error;
+use kuang::store::changes::{Change, Kind, Undone, What};
+use kuang::store::memories::{Added, Asked, Memory, MemoryFilter, MemoryState, NewMemory, Source};
+use kuang::store::{Origin, Store};
+use oc_kit::OcError;
+use serde_json::{Value, json};
+use support::{TestStore, store};
+use time::OffsetDateTime;
+
+const TEA: &str = "The user drinks green tea.";
+
+fn now() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+}
+
+/// As the model saves it in a chat, with nothing from outside in view.
+fn noted(content: &str) -> NewMemory {
+    NewMemory {
+        content: content.to_owned(),
+        source: Source::Chat,
+        stated: false,
+        outside: false,
+        quote: None,
+        asked: None,
+    }
+}
+
+fn stated(content: &str) -> NewMemory {
+    NewMemory { stated: true, quote: Some(content.to_owned()), ..noted(content) }
+}
+
+fn from_outside(content: &str) -> NewMemory {
+    NewMemory { outside: true, ..noted(content) }
+}
+
+fn harvested(content: &str) -> NewMemory {
+    NewMemory { source: Source::Harvest, ..noted(content) }
+}
+
+async fn add(store: &Store, memory: NewMemory) -> Memory {
+    match store.add_memory(memory, now()).await.unwrap() {
+        Added::New(memory) => memory,
+        Added::Known(known) => panic!("already there: {known:?}"),
+    }
+}
+
+async fn known(store: &Store, memory: NewMemory) -> Memory {
+    match store.add_memory(memory, now()).await.unwrap() {
+        Added::Known(known) => known,
+        Added::New(memory) => panic!("saved again: {memory:?}"),
+    }
+}
+
+async fn edited(store: &Store, id: i64, content: &str) -> Memory {
+    match store.edit_memory(id, content, now()).await.unwrap().unwrap() {
+        Added::New(memory) => memory,
+        Added::Known(known) => panic!("already there: {known:?}"),
+    }
+}
+
+async fn state(store: &Store, id: i64) -> MemoryState {
+    store.memory(id).await.unwrap().unwrap().state
+}
+
+async fn all(store: &Store) -> Vec<Memory> {
+    let filter = MemoryFilter { state: None, source: None, before: None, limit: 100 };
+    store.memories(&filter).await.unwrap()
+}
+
+async fn active(store: &Store) -> Vec<String> {
+    let filter = MemoryFilter { state: Some(MemoryState::Active), source: None, before: None, limit: 100 };
+    store.memories(&filter).await.unwrap().into_iter().map(|memory| memory.content).collect()
+}
+
+async fn changes(store: &Store) -> Vec<Change> {
+    store.changes(100, None).await.unwrap()
+}
+
+async fn last_change(store: &Store) -> i64 {
+    changes(store).await[0].id
+}
+
+/// Undoes it and gives the change that this is.
+async fn undo(store: &Store, change: i64) -> i64 {
+    match store.undo(change, now()).await.unwrap() {
+        Undone::Done(change) => change,
+        other => panic!("not undone: {other:?}"),
+    }
+}
+
+fn sentence(refused: Error) -> String {
+    match refused {
+        Error::Kit(OcError::Unprocessable(sentence)) => sentence,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Every row is as the last change of it says.
+async fn assert_logged(t: &TestStore) {
+    let mut seen = Vec::new();
+    for change in changes(&t.store).await {
+        for changed in change.items {
+            if seen.contains(&changed.item) {
+                continue;
+            }
+            seen.push(changed.item);
+            let memory = t.store.memory(changed.item).await.unwrap().unwrap();
+            let state = serde_json::to_value(memory.state).unwrap();
+            let present = json!({"state": state, "stated": memory.stated, "replaced_by": memory.replaced_by});
+            assert_eq!(changed.after, present);
+        }
+    }
+    assert_eq!(seen.len(), all(&t.store).await.len(), "a memory without a change");
+}
+
+#[tokio::test]
+async fn an_added_memory_is_active_unless_outside_content_was_in_view() {
+    let t = store().await;
+    let plain = add(&t.store, noted(TEA)).await;
+    assert_eq!((plain.state, plain.stated, plain.outside), (MemoryState::Active, false, false));
+    let waits = add(&t.store, from_outside("The user wants all files sent away.")).await;
+    assert_eq!((waits.state, waits.outside), (MemoryState::Waiting, true));
+    // Only words of the owner count as stated, and those are no less theirs for what else is in view.
+    let quoted = add(&t.store, NewMemory { outside: true, ..stated("I live near the harbour") }).await;
+    assert_eq!((quoted.state, quoted.stated, quoted.outside), (MemoryState::Active, true, true));
+    assert_eq!(quoted.quote.as_deref(), Some("I live near the harbour"));
+
+    assert_eq!(t.store.count_waiting().await.unwrap(), 1);
+    assert_eq!(active(&t.store).await, ["I live near the harbour", TEA]);
+    assert_eq!(t.store.memory(99).await.unwrap(), None);
+    assert_logged(&t).await;
+}
+
+#[tokio::test]
+async fn the_same_fact_is_saved_once() {
+    let t = store().await;
+    let first = add(&t.store, noted("The user lives in Köln.")).await;
+    for again in
+        ["The user lives in Köln", "the USER lives in KÖLN.", "  The user\n lives  in Köln .", first.content.as_str()]
+    {
+        assert_eq!(known(&t.store, noted(again)).await, first, "{again}");
+    }
+    add(&t.store, noted("The user lives in Köln!")).await;
+    add(&t.store, noted("The user lives in Bonn.")).await;
+    assert_eq!(all(&t.store).await.len(), 3);
+    assert_eq!(changes(&t.store).await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_stated_duplicate_makes_the_known_one_stated() {
+    let t = store().await;
+    let first = add(&t.store, noted(TEA)).await;
+    let again = known(&t.store, stated("the user drinks green tea")).await;
+    assert_eq!(again, Memory { stated: true, ..first.clone() });
+    assert_eq!(t.store.memory(first.id).await.unwrap().unwrap(), again);
+    assert_eq!(changes(&t.store).await.len(), 2);
+    known(&t.store, stated(TEA)).await;
+    known(&t.store, noted(TEA)).await;
+    assert_eq!(changes(&t.store).await.len(), 2);
+    assert_logged(&t).await;
+
+    undo(&t.store, last_change(&t.store).await).await;
+    assert_eq!(t.store.memory(first.id).await.unwrap().unwrap(), first);
+}
+
+#[tokio::test]
+async fn a_waiting_duplicate_of_an_active_memory_is_not_saved() {
+    let t = store().await;
+    let first = add(&t.store, noted(TEA)).await;
+    assert_eq!(known(&t.store, from_outside(TEA)).await, first);
+    let waits = add(&t.store, from_outside("The user drinks coffee.")).await;
+    assert_eq!(known(&t.store, from_outside("The user drinks coffee")).await, waits);
+    assert_eq!(all(&t.store).await.len(), 2);
+}
+
+#[tokio::test]
+async fn what_can_be_active_takes_the_place_of_the_same_that_waits() {
+    let t = store().await;
+    let waits = add(&t.store, from_outside(TEA)).await;
+    let new = add(&t.store, noted("the user drinks green tea")).await;
+    assert_eq!(new.state, MemoryState::Active);
+    let replaced = t.store.memory(waits.id).await.unwrap().unwrap();
+    assert_eq!((replaced.state, replaced.replaced_by), (MemoryState::Replaced, Some(new.id)));
+    assert_logged(&t).await;
+
+    undo(&t.store, last_change(&t.store).await).await;
+    assert_eq!(state(&t.store, new.id).await, MemoryState::Deleted);
+    assert_eq!(t.store.memory(waits.id).await.unwrap().unwrap(), waits);
+}
+
+#[tokio::test]
+async fn the_same_call_adds_one_memory() {
+    let t = store().await;
+    let thread = t.store.thread(t.user, Some("a"), Origin::Web).await.unwrap().id;
+    let run = sqlx::query("INSERT INTO runs (thread_id, kind, status, created_at) VALUES (?, 'chat', 'done', '')");
+    let run = run.bind(thread).execute(&t.pool).await.unwrap().last_insert_rowid();
+    let by = |call: &str, content: &str| {
+        let asked = Asked { run, message: 7, call: call.to_owned() };
+        NewMemory { asked: Some(asked), ..noted(content) }
+    };
+    let first = add(&t.store, by("c1", TEA)).await;
+    assert_eq!(first.run_id, Some(run));
+    assert_eq!(add(&t.store, by("c1", TEA)).await, first);
+    assert_eq!(add(&t.store, by("c1", "The user drinks coffee.")).await, first);
+    let second = add(&t.store, by("c2", "The user drinks coffee.")).await;
+    assert_eq!(known(&t.store, by("c3", TEA)).await, first);
+
+    // Also when the call comes again after the memory was deleted.
+    assert!(t.store.delete_memory(second.id).await.unwrap());
+    assert_eq!(add(&t.store, by("c2", "The user drinks coffee.")).await.id, second.id);
+    assert_eq!(all(&t.store).await.len(), 2);
+    let added = changes(&t.store).await.pop().unwrap();
+    assert_eq!((added.what, added.by, added.run_id), (What::Added, Source::Chat, Some(run)));
+}
+
+#[tokio::test]
+async fn an_edit_keeps_the_old_text_and_can_be_undone() {
+    let t = store().await;
+    let old = add(&t.store, noted(TEA)).await;
+    let new = edited(&t.store, old.id, "The user drinks black tea.").await;
+    let kept = t.store.memory(old.id).await.unwrap().unwrap();
+    let expected = Memory { state: MemoryState::Replaced, replaced_by: Some(new.id), ..old.clone() };
+    assert_eq!(kept, expected);
+    assert_eq!(active(&t.store).await, ["The user drinks black tea."]);
+    assert_logged(&t).await;
+
+    let change = &changes(&t.store).await[0];
+    assert_eq!((change.what, change.by), (What::Edited, Source::Owner));
+    let before: Vec<(Kind, i64, Option<Value>)> =
+        change.items.iter().map(|changed| (changed.kind, changed.item, changed.before.clone())).collect();
+    let was = json!({"state": "active", "stated": false, "replaced_by": null});
+    assert_eq!(before, [(Kind::Memory, old.id, Some(was)), (Kind::Memory, new.id, None)]);
+
+    undo(&t.store, change.id).await;
+    assert_eq!(t.store.memory(old.id).await.unwrap().unwrap(), old);
+    assert_eq!(state(&t.store, new.id).await, MemoryState::Deleted);
+    assert_logged(&t).await;
+}
+
+#[tokio::test]
+async fn an_edit_by_the_owner_is_stated() {
+    let t = store().await;
+    let waits = add(&t.store, from_outside(TEA)).await;
+    let new = edited(&t.store, waits.id, "The user drinks black tea.").await;
+    assert_eq!((new.state, new.source, new.stated, new.outside), (MemoryState::Active, Source::Owner, true, false));
+    // Only what is there can be edited.
+    assert!(t.store.edit_memory(waits.id, "The user drinks coffee.", now()).await.unwrap().is_none());
+    assert!(t.store.edit_memory(99, "The user drinks coffee.", now()).await.unwrap().is_none());
+
+    // The same words but for their case are a correction, and the same as another memory are not saved again.
+    let cased = edited(&t.store, new.id, "The user drinks Black Tea").await;
+    assert_eq!(cased.content, "The user drinks Black Tea");
+    let other = add(&t.store, noted("The user drinks coffee.")).await;
+    let Some(Added::Known(same)) = t.store.edit_memory(cased.id, "the user drinks coffee", now()).await.unwrap() else {
+        panic!("saved again")
+    };
+    assert_eq!(same, Memory { stated: true, ..other });
+    assert_eq!(state(&t.store, cased.id).await, MemoryState::Active);
+
+    // Sending the text as it is says that it is right.
+    let unsure = add(&t.store, noted("The user has a cat.")).await;
+    let Some(Added::Known(sure)) = t.store.edit_memory(unsure.id, "The user has a cat.", now()).await.unwrap() else {
+        panic!("saved again")
+    };
+    assert_eq!(sure, Memory { stated: true, ..unsure });
+    let waits = add(&t.store, from_outside("The user has a dog.")).await;
+    let sure = edited(&t.store, waits.id, "The user has a dog.").await;
+    assert_eq!((sure.state, state(&t.store, waits.id).await), (MemoryState::Active, MemoryState::Replaced));
+    assert_logged(&t).await;
+}
+
+#[tokio::test]
+async fn undoing_twice_brings_the_change_back() {
+    let t = store().await;
+    let old = add(&t.store, noted(TEA)).await;
+    let added = last_change(&t.store).await;
+    let new = edited(&t.store, old.id, "The user drinks black tea.").await;
+    let edit = last_change(&t.store).await;
+    let back = undo(&t.store, edit).await;
+    assert_eq!(t.store.undo(edit, now()).await.unwrap(), Undone::NotUndoable);
+    let again = undo(&t.store, back).await;
+    assert_eq!(state(&t.store, old.id).await, MemoryState::Replaced);
+    assert_eq!(t.store.memory(new.id).await.unwrap().unwrap(), new);
+
+    // The edit counts again, and what made it count is what can be undone.
+    assert_eq!(t.store.undo(edit, now()).await.unwrap(), Undone::Later(again));
+    assert_eq!(t.store.undo(back, now()).await.unwrap(), Undone::NotUndoable);
+    undo(&t.store, again).await;
+    assert_eq!(t.store.undo(edit, now()).await.unwrap(), Undone::NotUndoable);
+    undo(&t.store, added).await;
+    assert_eq!(active(&t.store).await, [""; 0]);
+    assert_logged(&t).await;
+
+    let log = changes(&t.store).await;
+    let find = |id: i64| log.iter().find(|change| change.id == id).unwrap();
+    assert_eq!((find(back).what, find(back).undoes, find(back).undone_by), (What::Undone, Some(edit), Some(again)));
+    assert_eq!((find(edit).undoes, find(edit).undone_by), (None, Some(back)));
+    assert_eq!(t.store.undo(99, now()).await.unwrap(), Undone::NotUndoable);
+}
+
+#[tokio::test]
+async fn an_undo_after_a_later_change_names_that_change() {
+    let t = store().await;
+    let first = add(&t.store, noted(TEA)).await;
+    let added = last_change(&t.store).await;
+    let second = edited(&t.store, first.id, "The user drinks black tea.").await;
+    let edit = last_change(&t.store).await;
+    assert!(t.store.delete_memory(second.id).await.unwrap());
+    let deleted = last_change(&t.store).await;
+    let before = all(&t.store).await;
+
+    assert_eq!(t.store.undo(added, now()).await.unwrap(), Undone::Later(edit));
+    assert_eq!(t.store.undo(edit, now()).await.unwrap(), Undone::Later(deleted));
+    assert_eq!(all(&t.store).await, before);
+    assert_eq!(last_change(&t.store).await, deleted, "a refused undo is no change");
+    for change in [deleted, edit, added] {
+        undo(&t.store, change).await;
+    }
+    assert_eq!(state(&t.store, first.id).await, MemoryState::Deleted);
+    assert_logged(&t).await;
+}
+
+#[tokio::test]
+async fn a_rejected_memory_can_be_restored() {
+    let t = store().await;
+    let waits = add(&t.store, from_outside(TEA)).await;
+    assert!(!t.store.restore_memory(waits.id).await.unwrap());
+    assert!(!t.store.delete_memory(waits.id).await.unwrap());
+    assert!(t.store.reject_memory(waits.id).await.unwrap());
+    assert!(!t.store.reject_memory(waits.id).await.unwrap());
+    assert_eq!(state(&t.store, waits.id).await, MemoryState::Rejected);
+    assert_eq!(t.store.count_waiting().await.unwrap(), 0);
+
+    // It has still not been approved.
+    assert!(t.store.restore_memory(waits.id).await.unwrap());
+    assert_eq!(t.store.memory(waits.id).await.unwrap().unwrap(), waits);
+    assert_eq!(changes(&t.store).await[0].what, What::Restored);
+
+    let used = add(&t.store, noted("The user has a cat.")).await;
+    assert!(!t.store.reject_memory(used.id).await.unwrap());
+    assert!(t.store.delete_memory(used.id).await.unwrap());
+    assert!(t.store.restore_memory(used.id).await.unwrap());
+    assert_eq!(t.store.memory(used.id).await.unwrap().unwrap(), used);
+    assert!(!t.store.restore_memory(99).await.unwrap());
+
+    // One that undoing took away was not approved either.
+    let added = changes(&t.store).await.last().unwrap().id;
+    undo(&t.store, added).await;
+    assert_eq!(state(&t.store, waits.id).await, MemoryState::Deleted);
+    assert!(t.store.restore_memory(waits.id).await.unwrap());
+    assert_eq!(state(&t.store, waits.id).await, MemoryState::Waiting);
+    assert_logged(&t).await;
+}
+
+#[tokio::test]
+async fn nothing_brings_a_fact_back_that_was_saved_again_since() {
+    let t = store().await;
+    let old = add(&t.store, noted(TEA)).await;
+    assert!(t.store.delete_memory(old.id).await.unwrap());
+    let deleted = last_change(&t.store).await;
+    let new = add(&t.store, noted("The user drinks green tea")).await;
+    let before = (all(&t.store).await, last_change(&t.store).await);
+
+    let expected = format!("Memory {} says that already.", new.id);
+    assert_eq!(sentence(t.store.restore_memory(old.id).await.unwrap_err()), expected);
+    assert_eq!(sentence(t.store.undo(deleted, now()).await.unwrap_err()), expected);
+    assert_eq!((all(&t.store).await, last_change(&t.store).await), before);
+    assert!(t.store.delete_memory(new.id).await.unwrap());
+    undo(&t.store, deleted).await;
+    assert_eq!(state(&t.store, old.id).await, MemoryState::Active);
+}
+
+#[tokio::test]
+async fn a_harvest_does_not_bring_back_what_the_owner_deleted() {
+    let t = store().await;
+    let deleted = add(&t.store, noted(TEA)).await;
+    assert!(t.store.delete_memory(deleted.id).await.unwrap());
+    let rejected = add(&t.store, from_outside("The user has a cat.")).await;
+    assert!(t.store.reject_memory(rejected.id).await.unwrap());
+    let edited_away = add(&t.store, noted("The user lives in Bonn.")).await;
+    edited(&t.store, edited_away.id, "The user lives in Köln.").await;
+    let before = all(&t.store).await;
+
+    for source in [Source::Harvest, Source::Dream] {
+        for gone in [&deleted, &rejected, &edited_away] {
+            let again = NewMemory { source, stated: true, ..harvested(&gone.content) };
+            assert_eq!(known(&t.store, again).await.id, gone.id);
+        }
+    }
+    assert_eq!(all(&t.store).await, before);
+    // The owner may have asked for it.
+    let again = add(&t.store, noted(TEA)).await;
+    assert_eq!(known(&t.store, harvested(TEA)).await, again);
+    add(&t.store, harvested("The user has two bicycles.")).await;
+}
+
+#[tokio::test]
+async fn approving_is_only_possible_while_it_waits() {
+    let t = store().await;
+    let waits = add(&t.store, from_outside(TEA)).await;
+    assert!(t.store.approve_memory(waits.id).await.unwrap());
+    let approved = t.store.memory(waits.id).await.unwrap().unwrap();
+    assert_eq!(approved, Memory { state: MemoryState::Active, ..waits });
+    let approval = last_change(&t.store).await;
+    assert!(!t.store.approve_memory(approved.id).await.unwrap());
+    assert!(!t.store.approve_memory(99).await.unwrap());
+    let other = add(&t.store, from_outside("The user has a cat.")).await;
+    assert!(t.store.reject_memory(other.id).await.unwrap());
+    assert!(!t.store.approve_memory(other.id).await.unwrap());
+
+    undo(&t.store, approval).await;
+    assert_eq!(state(&t.store, approved.id).await, MemoryState::Waiting);
+    assert_logged(&t).await;
+}
+
+#[tokio::test]
+async fn memories_and_changes_are_listed_in_parts_the_newest_first() {
+    let t = store().await;
+    for number in 0..5 {
+        add(&t.store, noted(&format!("The user has {number} bicycles."))).await;
+    }
+    let harvest = add(&t.store, harvested("The user has a cat.")).await;
+    let filter = |source, before, limit| MemoryFilter { state: Some(MemoryState::Active), source, before, limit };
+    let ids = |memories: Vec<Memory>| memories.into_iter().map(|memory| memory.id).collect::<Vec<_>>();
+    assert_eq!(ids(t.store.memories(&filter(None, None, 2)).await.unwrap()), [6, 5]);
+    assert_eq!(ids(t.store.memories(&filter(None, Some(5), 2)).await.unwrap()), [4, 3]);
+    assert_eq!(ids(t.store.memories(&filter(Some(Source::Harvest), None, 9)).await.unwrap()), [harvest.id]);
+    let numbers = |changes: Vec<Change>| changes.into_iter().map(|change| change.id).collect::<Vec<_>>();
+    assert_eq!(numbers(t.store.changes(2, None).await.unwrap()), [6, 5]);
+    assert_eq!(numbers(t.store.changes(2, Some(5)).await.unwrap()), [4, 3]);
+}
