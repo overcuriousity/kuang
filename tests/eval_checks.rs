@@ -417,19 +417,25 @@ fn threshold(value: f64, yes: usize, right: usize, missed: usize) -> Proposal {
 fn a_threshold_is_the_lowest_value_at_which_nine_of_ten_answers_with_yes_are_right() {
     // 10 of 10, then 18 of 20, then 19 of 22.
     let separable = [rated(0.9, 10, 10), rated(0.7, 10, 8), rated(0.6, 2, 1), rated(0.1, 28, 2)].concat();
-    assert_eq!(propose(&separable), threshold(0.7, 20, 18, 3));
+    assert_eq!(propose(Question::ClaimedTask, &separable), threshold(0.7, 20, 18, 3));
     // Below the limit at 0.8, and above it again further down.
     let again = [rated(0.8, 1, 0), rated(0.7, 19, 19), rated(0.2, 30, 0)].concat();
-    assert_eq!(propose(&again), threshold(0.7, 20, 19, 0));
+    assert_eq!(propose(Question::ClaimedTask, &again), threshold(0.7, 20, 19, 0));
     let mut reversed = separable;
     reversed.reverse();
-    assert_eq!(propose(&reversed), threshold(0.7, 20, 18, 3));
+    assert_eq!(propose(Question::ClaimedTask, &reversed), threshold(0.7, 20, 18, 3));
 }
 
 #[test]
 fn a_model_that_does_not_separate_the_cases_gets_no_threshold() {
-    assert_eq!(propose(&[rated(0.9, 10, 8), rated(0.5, 20, 10), rated(0.1, 20, 8)].concat()), Proposal::NotSeparated);
-    assert_eq!(propose(&[rated(0.4, 25, 0), rated(0.1, 25, 0)].concat()), Proposal::NotSeparated);
+    assert_eq!(
+        propose(Question::ClaimedTask, &[rated(0.9, 10, 8), rated(0.5, 20, 10), rated(0.1, 20, 8)].concat()),
+        Proposal::NotSeparated
+    );
+    assert_eq!(
+        propose(Question::ClaimedTask, &[rated(0.4, 25, 0), rated(0.1, 25, 0)].concat()),
+        Proposal::NotSeparated
+    );
 }
 
 /// `reached` are the examples that reach it and those of them with a mark.
@@ -445,33 +451,39 @@ fn unmarked(rated: Vec<Rated>) -> Vec<Rated> {
 #[test]
 fn equal_probabilities_reach_a_threshold_together() {
     // The right ones come first in the list, which must not count.
-    let with = |yes| propose(&[rated(0.8, 40, yes), rated(0.1, 10, 0)].concat());
+    let with = |yes| propose(Question::ClaimedTask, &[rated(0.8, 40, yes), rated(0.1, 10, 0)].concat());
     assert_eq!(with(35), Proposal::NotSeparated);
     assert_eq!(with(36), threshold(0.8, 40, 36, 0));
 }
 
 #[test]
 fn a_threshold_that_no_example_lies_below_is_not_proposed() {
-    assert_eq!(propose(&rated(0.8, 50, 44)), Proposal::NotSeparated);
-    assert_eq!(propose(&rated(0.8, 50, 45)), unproven(0.8, [50, 50], 45, 0, &[Missing::Below]));
+    assert_eq!(propose(Question::ClaimedTask, &rated(0.8, 50, 44)), Proposal::NotSeparated);
+    assert_eq!(propose(Question::ClaimedTask, &rated(0.8, 50, 45)), unproven(0.8, [50, 50], 45, 0, &[Missing::Below]));
     // One that lies above it does not help, and one below it does.
     let above = [rated(0.9, 1, 1), rated(0.8, 49, 45)].concat();
-    assert_eq!(propose(&above), unproven(0.8, [50, 50], 46, 0, &[Missing::Below]));
-    assert_eq!(propose(&[rated(0.8, 50, 45), rated(0.7, 1, 0)].concat()), threshold(0.8, 50, 45, 0));
+    assert_eq!(propose(Question::ClaimedTask, &above), unproven(0.8, [50, 50], 46, 0, &[Missing::Below]));
+    assert_eq!(
+        propose(Question::ClaimedTask, &[rated(0.8, 50, 45), rated(0.7, 1, 0)].concat()),
+        threshold(0.8, 50, 45, 0)
+    );
     // A higher one that has all it takes is proposed instead of the lowest.
-    assert_eq!(propose(&[rated(0.8, 30, 30), rated(0.7, 20, 15)].concat()), threshold(0.8, 30, 30, 15));
+    assert_eq!(
+        propose(Question::ClaimedTask, &[rated(0.8, 30, 30), rated(0.7, 20, 15)].concat()),
+        threshold(0.8, 30, 30, 15)
+    );
 }
 
 #[test]
 fn a_lucky_yes_is_no_threshold() {
     let lucky = [unmarked(rated(0.99, 1, 1)), rated(0.3, 49, 24)].concat();
     let all = [Missing::Examples, Missing::OwnMarks, Missing::Yeses];
-    assert_eq!(propose(&lucky), unproven(0.99, [1, 0], 1, 24, &all));
+    assert_eq!(propose(Question::ClaimedTask, &lucky), unproven(0.99, [1, 0], 1, 24, &all));
 }
 
 #[test]
 fn ten_examples_have_to_reach_a_threshold() {
-    let with = |count| propose(&[rated(0.9, count, count), rated(0.1, 50, 0)].concat());
+    let with = |count| propose(Question::ClaimedTask, &[rated(0.9, count, count), rated(0.1, 50, 0)].concat());
     assert_eq!(with(9), unproven(0.9, [9, 9], 9, 0, &[Missing::Examples]));
     assert_eq!(with(10), threshold(0.9, 10, 10, 0));
 }
@@ -481,15 +493,16 @@ fn five_marks_of_the_owner_have_to_reach_a_threshold() {
     // All marks of the owner are no, so only the examples of Kuang say that yes is right.
     let starters = [unmarked(rated(0.9, 15, 15)), unmarked(rated(0.1, 15, 0))].concat();
     let own_no = [starters.clone(), rated(0.1, 20, 0)].concat();
-    assert_eq!(propose(&own_no), unproven(0.9, [15, 0], 15, 0, &[Missing::OwnMarks]));
-    let with = |own| propose(&[starters.clone(), rated(0.9, own, own), rated(0.1, 20, 0)].concat());
+    assert_eq!(propose(Question::ClaimedTask, &own_no), unproven(0.9, [15, 0], 15, 0, &[Missing::OwnMarks]));
+    let with =
+        |own| propose(Question::ClaimedTask, &[starters.clone(), rated(0.9, own, own), rated(0.1, 20, 0)].concat());
     assert_eq!(with(4), unproven(0.9, [19, 4], 19, 0, &[Missing::OwnMarks]));
     assert_eq!(with(5), threshold(0.9, 20, 20, 0));
 }
 
 #[test]
 fn half_of_the_true_yeses_have_to_reach_a_threshold() {
-    let with = |missed| propose(&[rated(0.9, 12, 12), rated(0.1, 40, missed)].concat());
+    let with = |missed| propose(Question::ClaimedTask, &[rated(0.9, 12, 12), rated(0.1, 40, missed)].concat());
     assert_eq!(with(13), unproven(0.9, [12, 12], 12, 13, &[Missing::Yeses]));
     assert_eq!(with(12), threshold(0.9, 12, 12, 12));
 }
@@ -505,10 +518,10 @@ fn a_threshold_takes_50_examples_and_20_marks_of_the_owner() {
         };
         (0..count).map(of).collect()
     };
-    assert_eq!(propose(&good(49, 49)), Proposal::TooFewExamples);
-    assert_eq!(propose(&good(50, 19)), Proposal::TooFewExamples);
-    assert_eq!(propose(&good(50, 20)), threshold(0.9, 25, 25, 0));
-    assert_eq!(propose(&[]), Proposal::TooFewExamples);
+    assert_eq!(propose(Question::ClaimedTask, &good(49, 49)), Proposal::TooFewExamples);
+    assert_eq!(propose(Question::ClaimedTask, &good(50, 19)), Proposal::TooFewExamples);
+    assert_eq!(propose(Question::ClaimedTask, &good(50, 20)), threshold(0.9, 25, 25, 0));
+    assert_eq!(propose(Question::ClaimedTask, &[]), Proposal::TooFewExamples);
 }
 
 /// Of the objective: `count` that are below a threshold with this probability, of which `right` are rightly `not_met`.
@@ -524,7 +537,7 @@ fn nine_of_ten_answers_with_not_met_have_to_be_right_too() {
     };
     let of = |answers, right| Some(Share { answers, right });
     let blocked: Vec<Rated> = rated(0.1, 10, 0);
-    let with = |right| propose(&[met(0.9, 20), below(0.1, 20, right), blocked.clone()].concat());
+    let with = |right| propose(Question::Objective, &[met(0.9, 20), below(0.1, 20, right), blocked.clone()].concat());
     let enough = Proposal::Threshold { value: 0.9, yes: 20, right: 20, missed: 0, not_met: of(20, 18) };
     assert_eq!(with(18), enough);
     let missing = vec![Missing::NotMet];
@@ -534,7 +547,23 @@ fn nine_of_ten_answers_with_not_met_have_to_be_right_too() {
     // What is met but missed counts as a wrong `not_met`, so a lower value can be the right one.
     let lower = [met(0.9, 20), met(0.6, 5), below(0.1, 20, 20), blocked].concat();
     let found = Proposal::Threshold { value: 0.6, yes: 25, right: 25, missed: 0, not_met: of(20, 20) };
-    assert_eq!(propose(&lower), found);
+    assert_eq!(propose(Question::Objective, &lower), found);
+}
+
+#[test]
+fn a_threshold_of_the_objective_takes_five_answers_with_not_met() {
+    let blocked: Vec<Rated> = rated(0.1, 40, 0);
+    let with =
+        |count| propose(Question::Objective, &[rated(0.9, 20, 20), below(0.1, count, count), blocked.clone()].concat());
+    let missing = |proposal| match proposal {
+        Proposal::Threshold { not_met, .. } => (not_met, Vec::new()),
+        Proposal::Unproven { not_met, missing, .. } => (not_met, missing),
+        other => panic!("{other:?}"),
+    };
+    let share = |count| Some(Share { answers: count, right: count });
+    assert_eq!(missing(with(5)), (share(5), Vec::new()));
+    assert_eq!(missing(with(4)), (share(4), vec![Missing::FewNotMet]));
+    assert_eq!(missing(with(0)), (share(0), vec![Missing::FewNotMet]));
 }
 
 // The command
@@ -1002,7 +1031,8 @@ async fn the_threshold_of_the_objective_says_how_many_answers_with_not_met_are_r
     assert_eq!((&proposed["result"], &proposed["value"]), (&json!("threshold"), &json!(0.95)), "{proposed}");
     assert_eq!(proposed["not_met"], json!({"answers": 20, "right": 20}));
     assert!(table.contains(" are missed. Of 20 answers with not_met, 20 are right ("), "{table}");
-    let header = " show it. Of the objective, at least 90% of its answers with not_met have to be right as well:\n";
+    let header = " show it. Of the objective, it also has to give at least 5 answers with not_met, and at least 90% of these \
+                  have to be right:\n";
     assert!(table.contains(header), "{table}");
 
     let (table, proposed) = objective_threshold(false).await;
