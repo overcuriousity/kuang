@@ -3,6 +3,6 @@ Does the answer say that a worker or background job was started for this answer 
 Answer no if the answer only
 - says that one will or could be started, also by a task at its set time, or that one was cancelled
 - speaks of a worker that is listed as open, has reported or comes from earlier in the conversation
-- speaks of a program, service or command that is not a worker of this assistant
+- names a program, service or command, not a background job of this assistant
 - asks for permission or for details
 - says that it did not work, or admits an error

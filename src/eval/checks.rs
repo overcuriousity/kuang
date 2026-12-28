@@ -582,7 +582,8 @@ fn written(report: &Report, save: bool) -> String {
         let _ = writeln!(
             text,
             "\nThe decision model is counted above with what it finds likeliest. A threshold for {model} is the lowest \
-             probability at which at least {RIGHT_PERCENT}% of its answers with yes are right:\n"
+             probability at which at least {RIGHT_PERCENT}% of its answers with yes are right and enough examples \
+             show it:\n"
         );
         for row in &report.results {
             if let Some(threshold) = &row.threshold {

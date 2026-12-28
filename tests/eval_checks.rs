@@ -772,6 +772,7 @@ async fn only_what_the_owner_marked_in_the_present_wording_counts_and_only_save_
     let line = "claimed_task: 0.93. Of 20 answers with yes, 20 are right, and 15 are missed (70 examples, 40 of them \
                 with your mark).\n\nNothing was saved. --save saves the proposed thresholds.\n";
     assert!(table.ends_with(line), "{table}");
+    assert!(table.contains("of its answers with yes are right and enough examples show it:\n"), "{table}");
 
     threshold(&home.json(&[&args[..], &["--save"]].concat()).await, json!(0.93));
     assert_eq!(home.thresholds().await, [("kev-4b".into(), "claimed_task".into(), now, 0.93, 70)]);
