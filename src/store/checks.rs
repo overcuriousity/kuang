@@ -9,10 +9,11 @@ use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
-use super::{NewMessage, StepEnd, StepStatus, Store, Verdict, runs};
+use super::{NewMessage, Run, RunStatus, StepEnd, StepStatus, Store, Verdict, messages, runs};
 use crate::engine::context::has_marks;
 use crate::error::Error;
 
+const NOT_CHECKED: &str = "The result could not be checked.";
 const DOES_NOT_FIT: &str = "This answer does not fit the question of the check.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, sqlx::Type)]
@@ -224,7 +225,8 @@ impl NewCheck {
         judged && fits(&self.answer) && self.language_answer.as_ref().is_none_or(fits)
     }
 
-    fn verdict(&self) -> Option<Verdict> {
+    /// Of the check of an objective.
+    pub(crate) fn verdict(&self) -> Option<Verdict> {
         if self.question != Question::Objective {
             return None;
         }
@@ -419,8 +421,8 @@ impl Store {
     }
 
     /// Saves what the right answer is, or takes that back. The verdict of a worker follows the check of its last
-    /// answer, unless it has failed or was cancelled; `workers.reason` stays that of the judge. False when there is no
-    /// such check. Refused for an answer that the question does not have.
+    /// answer, unless it has failed or was cancelled, or that answer was not checked; `workers.reason` stays that of
+    /// the judge. False when there is no such check. Refused for an answer that the question does not have.
     pub async fn mark_check(&self, id: i64, mark: Option<CheckAnswer>) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let Some(check) =
@@ -438,7 +440,10 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         if check.question == Question::Objective {
-            take_verdict(&mut tx, check.run_id).await?;
+            let run = runs::find(&mut tx, check.run_id).await?.ok_or(Error::Impossible)?;
+            if run.status != RunStatus::Done || is_result_judged(&mut tx, &run).await? {
+                take_verdict(&mut tx, run.id).await?;
+            }
         }
         tx.commit().await?;
         Ok(true)
@@ -520,6 +525,36 @@ async fn has_correction(db: &mut SqliteConnection, run: i64) -> Result<bool, Err
         .fetch_optional(db)
         .await?;
     Ok(corrected.is_some())
+}
+
+/// Of a worker that ends as done. What was said of an answer before its result says nothing about that, so if the check
+/// of the result was given up, has failed or was no longer wanted, the verdict is unknown.
+pub(super) async fn keep_verdict_of_result(db: &mut SqliteConnection, run: &Run) -> Result<(), Error> {
+    if is_result_judged(db, run).await? {
+        return Ok(());
+    }
+    let last = sqlx::query!(
+        r#"SELECT CASE WHEN status = 'unknown' THEN output END AS given_up FROM steps
+           WHERE run_id = ? AND kind = 'check' ORDER BY seq DESC LIMIT 1"#,
+        run.id
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+    let reason = last.map(|last| last.given_up.unwrap_or_else(|| NOT_CHECKED.to_owned()));
+    sqlx::query!("UPDATE workers SET reason = ? WHERE run_id = ?", reason, run.id).execute(&mut *db).await?;
+    sqlx::query!("UPDATE runs SET verdict = 'unknown' WHERE id = ?", run.id).execute(db).await?;
+    Ok(())
+}
+
+async fn is_result_judged(db: &mut SqliteConnection, run: &Run) -> Result<bool, Error> {
+    let result = messages::final_answer(messages::of_run(db, run).await?).map(|answer| answer.message);
+    let judged = sqlx::query!(
+        r#"SELECT id AS "id!" FROM checks WHERE message_id = ? AND question = 'objective' LIMIT 1"#,
+        result
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(judged.is_some())
 }
 
 /// The one of the last answer that was judged, as the owner says or otherwise the judge. A run that ended without a

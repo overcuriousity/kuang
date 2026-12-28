@@ -704,7 +704,8 @@ async fn a_plain_call_written_as_text_is_one_too() {
 async fn a_worker_describes_its_calls_in_plain_words_too() {
     let f = plain().await;
     asked(&f, WORKER, "Lead", &json!({"objective": "Lead", "profile": "orchestrator"})).await;
-    let changes = f.store.store.settle(time::OffsetDateTime::now_utc(), &kuang::engine::prompt::WorkerTexts).await;
+    let changes =
+        f.store.store.settle(time::OffsetDateTime::now_utc(), &kuang::engine::prompt::WorkerTexts::default()).await;
     let lead = changes.unwrap().queued.remove(0);
     let before = f.server.requests().len();
     f.server.reply(described(WORKER, "Find moss"));

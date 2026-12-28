@@ -50,7 +50,7 @@ async fn run_from(f: &Fixture, from: From) -> Run {
                 .await
                 .unwrap();
             store.fire_due(OffsetDateTime::now_utc() + Duration::days(1), &f.settings).await.unwrap();
-            store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+            store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
             store.delete_task(id).await.unwrap();
             let worker = store.workers_in(f.thread, true).await.unwrap().pop().unwrap().run;
             if from == From::Worker {
@@ -58,7 +58,7 @@ async fn run_from(f: &Fixture, from: From) -> Run {
             }
             f.server.reply(Reply::Text("Planned.".into()));
             assert_eq!(f.drive(&worker).await.status, RunStatus::Done);
-            store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+            store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
             let run = store.next_run(f.thread).await.unwrap().unwrap();
             assert_eq!((run.kind, run.hops, run.outside), (RunKind::Chat, 1, false));
             run
@@ -383,12 +383,12 @@ async fn what_the_worker_of_a_task_has_read_does_not_mark_the_task() {
     let store = &f.store.store;
     let day = OffsetDateTime::now_utc() + Duration::days(1);
     store.fire_due(day, &f.settings).await.unwrap();
-    store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
     let worker = store.workers_in(f.thread, true).await.unwrap().pop().unwrap().run;
     f.server.reply(calls(&[("read_file", json!({"path": "a.txt"}))]));
     f.server.reply(Reply::Text("It is dry.".into()));
     assert!(f.drive(&worker).await.outside);
-    store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
     let report = store.next_run(f.thread).await.unwrap().unwrap();
     f.server.reply(Reply::Text("The soil is dry.".into()));
     assert!(f.drive(&report).await.outside, "the report holds what the worker has read");

@@ -6,7 +6,7 @@ use sqlx::SqliteConnection;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::{FIRED, Store};
+use super::{FIRED, Finding, Store, Verdict};
 use crate::background::schedule::Schedule;
 use crate::error::Error;
 
@@ -60,6 +60,8 @@ pub struct Task {
     pub failures: u32,
     pub last_fired_at: Option<OffsetDateTime>,
     pub last_result: Option<String>,
+    /// What the check said of the last result. Nothing when that is not the result of a worker.
+    pub finding: Option<Finding>,
     /// Why it was completed, or why it was paused if nobody asked for that.
     pub reason: Option<String>,
     pub asked_run: Option<i64>,
@@ -400,7 +402,10 @@ impl Store {
                       mode AS "mode: TaskMode", prompt, profile, outside AS "outside: bool",
                       result_outside AS "result_outside: bool",
                       next_at AS "next_at: OffsetDateTime", fired AS "fired: u32", failures AS "failures: u32",
-                      last_fired_at AS "last_fired_at: OffsetDateTime", last_result, reason, asked_run, asked_message,
+                      last_fired_at AS "last_fired_at: OffsetDateTime", last_result, result_worker,
+                      (SELECT verdict FROM runs WHERE id = result_worker) AS "result_verdict?: Verdict",
+                      (SELECT reason FROM worker_reasons WHERE run_id = result_worker) AS "result_reason?: String",
+                      reason, asked_run, asked_message,
                       asked_call, created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime",
                       deleted_at AS "deleted_at: OffsetDateTime"
                FROM tasks
@@ -504,6 +509,9 @@ pub(super) struct TaskRow {
     pub(super) failures: u32,
     pub(super) last_fired_at: Option<OffsetDateTime>,
     pub(super) last_result: Option<String>,
+    pub(super) result_worker: Option<i64>,
+    pub(super) result_verdict: Option<Verdict>,
+    pub(super) result_reason: Option<String>,
     pub(super) reason: Option<String>,
     pub(super) asked_run: Option<i64>,
     pub(super) asked_message: Option<i64>,
@@ -513,8 +521,20 @@ pub(super) struct TaskRow {
     pub(super) deleted_at: Option<OffsetDateTime>,
 }
 
+impl TaskRow {
+    pub(super) fn finding(&self) -> Option<Finding> {
+        Some(Finding {
+            worker: self.result_worker?,
+            verdict: self.result_verdict?,
+            reason: self.result_reason.clone(),
+            outside: self.result_outside,
+        })
+    }
+}
+
 impl From<TaskRow> for Task {
     fn from(r: TaskRow) -> Self {
+        let finding = r.finding();
         Self {
             id: r.id,
             thread_id: r.thread_id,
@@ -531,6 +551,7 @@ impl From<TaskRow> for Task {
             failures: r.failures,
             last_fired_at: r.last_fired_at,
             last_result: r.last_result,
+            finding,
             reason: r.reason,
             asked_run: r.asked_run,
             asked_message: r.asked_message,
@@ -564,7 +585,10 @@ pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Ta
         r#"SELECT id AS "id!", thread_id, content, status AS "status: TaskStatus", schedule, mode AS "mode: TaskMode",
                   prompt, profile, outside AS "outside: bool", result_outside AS "result_outside: bool", next_at AS "next_at: OffsetDateTime",
                   fired AS "fired: u32", failures AS "failures: u32",
-                  last_fired_at AS "last_fired_at: OffsetDateTime", last_result, reason, asked_run,
+                  last_fired_at AS "last_fired_at: OffsetDateTime", last_result, result_worker,
+                      (SELECT verdict FROM runs WHERE id = result_worker) AS "result_verdict?: Verdict",
+                      (SELECT reason FROM worker_reasons WHERE run_id = result_worker) AS "result_reason?: String",
+                      reason, asked_run,
                   asked_message, asked_call, created_at AS "created_at: OffsetDateTime",
                   ended_at AS "ended_at: OffsetDateTime", deleted_at AS "deleted_at: OffsetDateTime"
            FROM tasks WHERE id = ?"#,

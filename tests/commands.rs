@@ -48,7 +48,7 @@ fn asked_by(run: i64, objective: &str) -> Parent {
 }
 
 async fn settle(f: &Fixture) {
-    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
 }
 
 /// Workers that an answer has started and that nothing works on yet.

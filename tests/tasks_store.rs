@@ -119,7 +119,7 @@ impl Fixture {
     }
 
     async fn settle(&self, now: &str) -> Changes {
-        self.t.store.settle(at(now), &WorkerTexts).await.unwrap()
+        self.t.store.settle(at(now), &WorkerTexts::default()).await.unwrap()
     }
 
     async fn task(&self, id: i64) -> Task {

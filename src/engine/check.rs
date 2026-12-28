@@ -1,5 +1,5 @@
 //! What happens to an answer before its run ends: whether it claims what did not happen, whether it was given before,
-//! and the one correction that can follow.
+//! whether that of a worker reaches the objective, and the one correction that can follow.
 
 use std::time::Instant;
 
@@ -13,10 +13,12 @@ use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::store::{
     Asker, CheckAnswer, Conversation, Message, NewCheck, Question, Role, Run, RunKind, RunStatus, StepEnd, StepKind,
-    StepStatus, TaskFilter, Usage, final_answer,
+    StepStatus, TaskFilter, Usage, Verdict, final_answer,
 };
 use crate::tools::path::Event;
 
+/// Said of a worker.
+const NO_VERDICT: &str = "No judge gave a usable answer.";
 const REPEATED: &str = "You have given this answer before. Answer what was asked now, or say what keeps you from it.";
 /// How many answers of the thread one is compared with.
 const EARLIER_ANSWERS: usize = 5;
@@ -48,7 +50,11 @@ impl Engine {
         message: i64,
         cancel: &CancellationToken,
     ) -> Result<Advance, Error> {
-        let wanted = self.parts.checks.answers && matches!(run.kind, RunKind::Chat | RunKind::Notice);
+        let wanted = match run.kind {
+            RunKind::Chat | RunKind::Notice => self.parts.checks.answers,
+            RunKind::Worker => self.parts.checks.workers,
+            RunKind::Nightly => false,
+        };
         if wanted {
             match self.check_answer(run, scope, conversation, message, cancel).await {
                 Ok(true) => return self.standing(run.id).await,
@@ -86,7 +92,7 @@ impl Engine {
         let input = json!({"message": message});
         let step = store.begin_step(run.id, StepKind::Check, StepStatus::Started, "check", None, &input).await?;
         let began = Instant::now();
-        let evidence = evidence(run, &facts, conversation, None, &parts.redactor);
+        let evidence = evidence(run, &facts, conversation, scope.worker.as_ref(), &parts.redactor);
         let judging = self.role(&parts.judging, scope);
         let judged = tokio::select! {
             biased;
@@ -111,20 +117,28 @@ impl Engine {
 
         // Read now, because the start of the step can have set it.
         let outside = store.run(run.id).await?.outside;
-        // As the run will stand after this step. Beyond a limit, the correction would only make it fail.
+        // As the run will stand after this step. Beyond a limit, the correction would only make it fail, and the time
+        // of a check must not give a worker an extension.
         let elapsed = u64::try_from(end.elapsed.as_millis()).unwrap_or(u64::MAX);
         let after = Run {
             tokens: run.tokens.saturating_add(u64::from(usage.input)).saturating_add(u64::from(usage.output)),
             active_ms: run.active_ms.saturating_add(elapsed),
             ..run.clone()
         };
-        let may_correct = !corrected && self.limit_reached(&after, scope).is_none();
+        let has_room = self.limit_reached(&after, scope).is_none() && !Self::needs_extension(&after, scope);
+        let may_correct = !corrected && has_room;
         let wrong = repeated.then(|| REPEATED.to_owned()).into_iter().chain(correction(&checks, &facts, outside));
         let wrong: Vec<String> = wrong.filter(|_| may_correct).collect();
         let told = (!wrong.is_empty()).then(|| hidden(&wrong.join("\n")));
         let flagged: Vec<Question> =
             checks.iter().filter(|check| check.answer == CheckAnswer::Yes).map(|check| check.question).collect();
-        if store.end_check(step.id, end, checks, None, told).await? && !flagged.is_empty() {
+        let verdict = checks.iter().find_map(|check| {
+            let verdict = check.verdict()?;
+            // What a judge says beside an answer that cannot be used is no reason for anything.
+            let reason = if verdict == Verdict::Unknown { Some(NO_VERDICT.to_owned()) } else { check.reason.clone() };
+            Some((verdict, reason))
+        });
+        if store.end_check(step.id, end, checks, verdict, told).await? && !flagged.is_empty() {
             self.send(run, Event::Checked { message, questions: flagged });
         }
         Ok(true)
@@ -134,8 +148,9 @@ impl Engine {
         let EngineParts { store, path, timezone, redactor, .. } = &self.parts;
         let tools = path.defs(scope).map(|def| def.name.clone()).collect();
         let steps = store.steps(run.id).await?;
-        // A guest has none. Some can be left from a time as the owner, which are not for the judge of a guest.
-        let under_way = if scope.owner {
+        // A guest has none. Some can be left from a time as the owner, which are not for the judge of a guest. For a
+        // worker they do not matter, because its own have all reported.
+        let under_way = if scope.owner && scope.worker.is_none() {
             let workers = store.known_workers(Asker::Chat(run.thread_id)).await?;
             let tasks = store.tasks_in(run.thread_id, TaskFilter::All).await?;
             under_way(&workers, &tasks, timezone, redactor)

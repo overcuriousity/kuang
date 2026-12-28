@@ -7,7 +7,7 @@ use time::{OffsetDateTime, UtcOffset};
 use super::messages::insert;
 use super::tasks::added_by;
 use super::threads::touch;
-use super::{NewMessage, Role, Run, RunKind, RunStatus, StepKind, Store, runs};
+use super::{NewMessage, Role, Run, RunKind, RunStatus, StepKind, Store, Verdict, runs};
 use crate::error::Error;
 
 /// Workers can start workers, but those cannot.
@@ -56,7 +56,7 @@ pub struct Worker {
     pub extensions: u32,
     pub needs: Vec<i64>,
     pub not_before: Option<OffsetDateTime>,
-    /// Why the judge gave its last verdict. A mark of the owner does not change it.
+    /// Why the run has its verdict. Nothing when the owner has changed that.
     pub reason: Option<String>,
 }
 
@@ -88,6 +88,9 @@ pub struct WorkerState {
     pub status: RunStatus,
     pub error: Option<String>,
     pub outside: bool,
+    pub verdict: Verdict,
+    /// As [`Worker::reason`].
+    pub reason: Option<String>,
     /// Of one that is done, its answer; of any other that has ended, what it wrote last. Never blank. Nothing also
     /// where it is not used, and so was not read.
     pub text: Option<String>,
@@ -97,6 +100,21 @@ impl WorkerState {
     pub fn result(&self) -> Option<&str> {
         self.text.as_deref().filter(|_| self.status == RunStatus::Done)
     }
+
+    pub(crate) fn finding(&self) -> Finding {
+        Finding { worker: self.worker, verdict: self.verdict, reason: self.reason.clone(), outside: self.outside }
+    }
+}
+
+/// What the check said of the result of a worker that is done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub worker: i64,
+    pub verdict: Verdict,
+    /// As [`Worker::reason`].
+    pub reason: Option<String>,
+    /// The reason can come from outside.
+    pub outside: bool,
 }
 
 /// What a chat shows of a worker while it is under way.
@@ -117,6 +135,9 @@ pub struct Known {
     pub objective: String,
     pub status: RunStatus,
     pub outside: bool,
+    pub verdict: Verdict,
+    /// As [`Worker::reason`].
+    pub reason: Option<String>,
     pub created_at: OffsetDateTime,
     pub ended_at: Option<OffsetDateTime>,
 }
@@ -286,6 +307,8 @@ impl Store {
         Ok(sqlx::query_as!(
             Known,
             r#"SELECT w.run_id AS "worker!", w.objective, r.status AS "status: RunStatus", r.outside AS "outside: bool",
+                      r.verdict AS "verdict: Verdict",
+                      (SELECT reason FROM worker_reasons WHERE run_id = w.run_id) AS "reason?: String",
                       r.created_at AS "created_at: OffsetDateTime", r.ended_at AS "ended_at: OffsetDateTime"
                FROM workers w JOIN runs r ON r.id = w.run_id JOIN workflows f ON f.id = w.workflow_id
                WHERE ((f.thread_id = ?1 AND w.depth = 1) OR w.parent_run = ?2) AND NOT f.dropped ORDER BY w.run_id"#,
@@ -694,7 +717,8 @@ async fn find(db: &mut SqliteConnection, run: i64) -> Result<Option<Worker>, Err
     let Some(row) = sqlx::query!(
         r#"SELECT w.workflow_id, f.thread_id, f.task_id, w.parent_run, w.depth AS "depth: u8", w.profile, w.objective,
                   w.seconds AS "seconds: u32", w.extensions AS "extensions: u32",
-                  w.not_before AS "not_before: OffsetDateTime", w.reason
+                  w.not_before AS "not_before: OffsetDateTime",
+                  (SELECT reason FROM worker_reasons WHERE run_id = w.run_id) AS "reason?: String"
            FROM workers w JOIN workflows f ON f.id = w.workflow_id WHERE w.run_id = ?"#,
         run
     )

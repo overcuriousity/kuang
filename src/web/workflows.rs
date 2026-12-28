@@ -17,7 +17,7 @@ use crate::engine::prompt::shown;
 use crate::error::Error;
 use crate::service::WorkerDetail;
 use crate::state::AppState;
-use crate::store::{RunStatus, Step};
+use crate::store::{RunStatus, Step, Verdict, Worker};
 use crate::tools::path::{line, one_line};
 
 pub fn routes() -> Router<AppState> {
@@ -107,10 +107,26 @@ pub(super) fn state(detail: &WorkerDetail, others: &[WorkerDetail], timezone: &s
             Some(time) => quiet(&shown(time, timezone, "Starts on %Y-%m-%d at %H:%M")),
             None => quiet("Not released yet"),
         },
+        RunStatus::Done if worker.run.verdict == Verdict::NotMet => words("warning", Icon::Warning, "Not confirmed"),
+        RunStatus::Done if worker.run.verdict == Verdict::Blocked => words("warning", Icon::Warning, "Blocked"),
         RunStatus::Done => words("success", Icon::Success, "Done"),
         RunStatus::Failed => words("danger", Icon::Danger, "Failed"),
         RunStatus::Cancelled => words("warning", Icon::Warning, "Stopped"),
         RunStatus::Skipped => words("warning", Icon::Warning, "Skipped"),
+    }
+}
+
+/// What the check of a result has found, for a list of facts. Nothing for a worker that has none, and when results are
+/// not checked.
+pub(super) fn finding(worker: &Worker, checks: bool) -> Option<&'static str> {
+    if worker.run.status != RunStatus::Done {
+        return None;
+    }
+    match worker.run.verdict {
+        Verdict::Met => Some("Reached"),
+        Verdict::NotMet => Some("Not reached"),
+        Verdict::Blocked => Some("Not reached, because something stood in the way"),
+        Verdict::Unknown => checks.then_some("Not checked"),
     }
 }
 
@@ -141,6 +157,8 @@ struct Item {
     id: i64,
     state: Html,
     objective: String,
+    finding: Option<&'static str>,
+    reason: Option<String>,
     /// Each with whether it is on this page.
     needs: Vec<(i64, bool)>,
     not_before: Option<String>,
@@ -168,6 +186,8 @@ async fn workflow(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Pa
             id: run.id,
             state: state(detail, &details, timezone),
             objective: worker.objective.clone(),
+            finding: finding(worker, st.settings.checks.workers),
+            reason: worker.reason.clone(),
             needs: worker.needs.iter().map(here).collect(),
             not_before: worker.not_before.map(|time| shown(time, timezone, "%Y-%m-%d %H:%M")),
             profile: worker.profile.clone(),

@@ -12,7 +12,7 @@ use super::{
 };
 use crate::background::schedule::Schedule;
 use crate::config::Settings;
-use crate::engine::prompt::{quoted, shown};
+use crate::engine::prompt::{WorkerTexts, quoted, shown};
 use crate::error::Error;
 use crate::tools::path::{marked, without_headings};
 use crate::tools::shorten;
@@ -202,7 +202,7 @@ async fn fire_in(
                     }
                     let worker = NewWorker {
                         parent: Parent::Task { task: task.id },
-                        objective: objective(&task, timezone),
+                        objective: objective(&task, timezone, &WorkerTexts::new(settings)),
                         context: None,
                         profile: profile.to_owned(),
                         seconds: settings.workers.seconds,
@@ -267,6 +267,7 @@ impl After {
             "UPDATE tasks SET next_at = ?1, fired = fired + ?2,
                               last_fired_at = CASE WHEN ?2 THEN ?3 ELSE last_fired_at END,
                               last_result = COALESCE(?4, last_result),
+                              result_worker = CASE WHEN ?4 IS NULL THEN result_worker END,
                               status = CASE WHEN ?5 IS NULL THEN status ELSE 'completed' END,
                               reason = COALESCE(?5, reason),
                               ended_at = CASE WHEN ?5 IS NULL THEN ended_at ELSE ?3 END
@@ -295,7 +296,7 @@ async fn has_open_workflow(db: &mut SqliteConnection, task: &TaskRow) -> Result<
     Ok(open.is_some())
 }
 
-fn objective(task: &TaskRow, timezone: &str) -> String {
+fn objective(task: &TaskRow, timezone: &str, texts: &WorkerTexts) -> String {
     let prompt = task.prompt.as_deref().filter(|prompt| !prompt.trim().is_empty()).unwrap_or(&task.content);
     let Some(last) = task.last_fired_at.filter(|_| task.fired > 0) else { return prompt.to_owned() };
     let times = if task.fired == 1 { "time" } else { "times" };
@@ -303,7 +304,12 @@ fn objective(task: &TaskRow, timezone: &str) -> String {
     if let Some(result) = &task.last_result {
         let result = without_headings(&shorten(result, RESULT_CHARS));
         let result = if task.result_outside { marked("last result", &result) } else { result };
-        text.push_str(&format!(" Last result: {result}"));
+        let heading = task.finding().and_then(|finding| texts.heading(&finding));
+        text.push_str(&match heading {
+            // Not at the start of a line, because the whole text is escaped there once more when the worker is given it.
+            Some(heading) => format!(" Last result: {heading}\n{result}"),
+            None => format!(" Last result: {result}"),
+        });
     }
     text
 }
@@ -392,6 +398,7 @@ impl Subject {
 pub(super) async fn take_result(
     db: &mut SqliteConnection,
     task: i64,
+    worker: i64,
     status: RunStatus,
     result: &str,
     outside: bool,
@@ -410,12 +417,15 @@ pub(super) async fn take_result(
     // The mark is also that of the reason, which somebody can have given while the worker was at it.
     let mut subject = sqlx::query_as!(
         Subject,
-        r#"UPDATE tasks SET last_result = ?, result_outside = ? OR (reason IS NOT NULL AND result_outside),
+        r#"UPDATE tasks SET last_result = ?, result_worker = CASE ? WHEN 'done' THEN ? END,
+                            result_outside = ? OR (reason IS NOT NULL AND result_outside),
                             failures = CASE ? WHEN 'done' THEN 0 WHEN 'cancelled' THEN failures ELSE failures + 1 END
            WHERE id = ?
            RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode",
                      outside AS "outside: bool", status AS "status: TaskStatus""#,
         result,
+        status,
+        worker,
         outside,
         status,
         task

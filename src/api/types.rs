@@ -228,7 +228,10 @@ pub(super) struct RunView {
     pub(super) id: i64,
     pub(super) thread: i64,
     pub(super) status: RunStatus,
+    /// Of a worker, whether it has reached its objective; of an answer to you, your rating.
     pub(super) verdict: Verdict,
+    /// Why a worker has its verdict. It is the text of a model, or that of Kuang when the result was not checked.
+    pub(super) reason: Option<String>,
     /// No message of yours has led to it: it is a notice, or it answers a report of workers.
     pub(super) unasked: bool,
     /// Why the run failed.
@@ -299,12 +302,13 @@ impl From<Step> for StepView {
 }
 
 impl From<RunDetail> for RunView {
-    fn from(RunDetail { run, steps, reply }: RunDetail) -> Self {
+    fn from(RunDetail { run, steps, reason, reply }: RunDetail) -> Self {
         Self {
             id: run.id,
             thread: run.thread_id,
             status: run.status,
             verdict: run.verdict,
+            reason,
             unasked: run.is_unasked(),
             error: run.error,
             created_at: run.created_at,
@@ -459,6 +463,10 @@ pub(super) struct TaskView {
     #[serde(with = "time::serde::rfc3339::option")]
     pub(super) last_fired_at: Option<OffsetDateTime>,
     pub(super) last_result: Option<String>,
+    /// Whether the last result reaches what was asked for. Nothing when it is not the result of a worker.
+    pub(super) result_verdict: Option<Verdict>,
+    /// Why it has this verdict.
+    pub(super) result_reason: Option<String>,
     /// Why it was completed, or why Kuang has paused it.
     pub(super) reason: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
@@ -487,6 +495,8 @@ impl TaskView {
             failures: task.failures,
             last_fired_at: task.last_fired_at,
             last_result: task.last_result,
+            result_verdict: task.finding.as_ref().map(|finding| finding.verdict),
+            result_reason: task.finding.and_then(|finding| finding.reason),
             reason: task.reason,
             created_at: task.created_at,
             ended_at: task.ended_at,
@@ -508,6 +518,10 @@ pub(super) struct WorkerView {
     pub(super) objective: String,
     pub(super) profile: String,
     pub(super) status: RunStatus,
+    /// Whether it has reached its objective, as far as that was checked.
+    pub(super) verdict: Verdict,
+    /// Why it has this verdict. It is the text of a model, or that of Kuang when the result was not checked.
+    pub(super) reason: Option<String>,
     /// Why it failed.
     pub(super) error: Option<String>,
     /// The workers that it waits for before it starts.
@@ -550,6 +564,8 @@ impl From<WorkerDetail> for WorkerView {
             objective: worker.objective,
             profile: worker.profile,
             status: run.status,
+            verdict: run.verdict,
+            reason: worker.reason,
             error: run.error,
             needs: worker.needs,
             not_before: worker.not_before,

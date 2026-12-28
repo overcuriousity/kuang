@@ -672,6 +672,8 @@ fn open_workers_and_tasks_are_listed_with_the_mark_of_outside_content() {
         objective: "look it up".into(),
         status,
         outside: true,
+        verdict: Verdict::Unknown,
+        reason: None,
         created_at: OffsetDateTime::UNIX_EPOCH,
         ended_at: None,
     };
@@ -691,6 +693,7 @@ fn open_workers_and_tasks_are_listed_with_the_mark_of_outside_content() {
         failures: 0,
         last_fired_at: None,
         last_result: None,
+        finding: None,
         reason: None,
         asked_run: None,
         asked_message: None,

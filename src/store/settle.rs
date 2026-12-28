@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 use super::messages::{self, final_answer, insert};
 use super::threads::touch;
 use super::workers::needs;
-use super::{NewMessage, Notice, Role, Run, RunKind, RunStatus, Store, TaskMode, WorkerState, firing, runs};
+use super::{NewMessage, Notice, Role, Run, RunKind, RunStatus, Store, TaskMode, Verdict, WorkerState, firing, runs};
 use crate::engine::prompt::{Opening, WorkerTexts};
 use crate::error::Error;
 
@@ -159,7 +159,7 @@ impl Store {
     }
 
     /// Adds the reports that are due to the run of a worker that has started others. False when there are none.
-    pub async fn take_reports(&self, run: i64) -> Result<bool, Error> {
+    pub async fn take_reports(&self, run: i64, texts: &WorkerTexts) -> Result<bool, Error> {
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
         let Some(parent) = runs::find(&mut tx, run).await?.filter(|run| !run.status.has_ended()) else {
@@ -180,7 +180,7 @@ impl Store {
             for member in &mut members {
                 read_text(&mut tx, member).await?;
             }
-            let report = report(*workflow, &members, &WorkerTexts);
+            let report = report(*workflow, &members, texts);
             outside |= report.outside;
             sqlx::query!("UPDATE runs SET outside = outside OR ? WHERE id = ?", outside, run).execute(&mut *tx).await?;
             insert(&mut tx, parent.thread_id, run, &report, outside, now).await?;
@@ -209,8 +209,23 @@ impl Store {
 /// Without its text.
 async fn state(db: &mut SqliteConnection, worker: i64) -> Result<WorkerState, Error> {
     let run = runs::find(db, worker).await?.ok_or(Error::Impossible)?;
-    let objective = sqlx::query_scalar!("SELECT objective FROM workers WHERE run_id = ?", worker).fetch_one(db).await?;
-    Ok(WorkerState { worker, objective, status: run.status, error: run.error, outside: run.outside, text: None })
+    let row = sqlx::query!(
+        r#"SELECT objective, (SELECT reason FROM worker_reasons WHERE run_id = ?1) AS "reason?: String"
+           FROM workers WHERE run_id = ?1"#,
+        worker
+    )
+    .fetch_one(db)
+    .await?;
+    Ok(WorkerState {
+        worker,
+        objective: row.objective,
+        status: run.status,
+        error: run.error,
+        outside: run.outside,
+        verdict: run.verdict,
+        reason: row.reason,
+        text: None,
+    })
 }
 
 /// Of a worker that has ended.
@@ -433,17 +448,21 @@ async fn end_of_task(
     let mut members = members(db, workflow).await?;
     let worker = members.first_mut().ok_or(Error::Impossible)?;
     read_text(db, worker).await?;
-    let (status, outside) = (worker.status, worker.outside);
+    let (id, status, verdict, outside) = (worker.worker, worker.status, worker.verdict, worker.outside);
     let result = match status {
         RunStatus::Done => worker.text.as_deref().unwrap_or("The worker wrote nothing."),
         RunStatus::Cancelled => "Cancelled.",
         _ => worker.error.as_deref().unwrap_or("The reason is not known."),
     };
-    let task = firing::take_result(db, task, status, result, outside, now).await?;
+    let task = firing::take_result(db, task, id, status, result, outside, now).await?;
 
     let untold = match status {
         RunStatus::Cancelled => true,
-        RunStatus::Done => task.mode == TaskMode::AutonomousSilent || result.trim_start().starts_with(NO_ACTION),
+        // That there was nothing to do is no news, unless the check found that the worker cannot know.
+        RunStatus::Done => {
+            let is_doubted = matches!(verdict, Verdict::NotMet | Verdict::Blocked);
+            task.mode == TaskMode::AutonomousSilent || !is_doubted && result.trim_start().starts_with(NO_ACTION)
+        }
         _ => false,
     };
     if untold {

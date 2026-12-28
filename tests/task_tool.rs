@@ -602,7 +602,7 @@ async fn worker(f: &Fixture, chat: &Run, profile: &str) -> Run {
     let store = &f.store.store;
     let worker = store.workers_in(f.thread, false).await.unwrap().pop().unwrap().run.id;
     store.hand_over(chat.id).await.unwrap();
-    store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
     store.run(worker).await.unwrap()
 }
 
@@ -1033,7 +1033,7 @@ async fn the_answer_says_that_a_worker_of_the_task_goes_on() {
     assert_eq!(said, format!("Task {c} has been deleted already. {}", goes_on(2)));
 
     f.store.store.end_run(workers[0], RunStatus::Cancelled, None).await.unwrap();
-    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
     let said = one(&f, &chat, json!({"action": "delete", "task_id": a})).await;
     assert_eq!(said, format!("Deleted task {a}: a."));
 }

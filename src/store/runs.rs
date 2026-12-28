@@ -4,6 +4,7 @@ use sqlx::types::Json;
 use sqlx::{Sqlite, SqliteConnection, Transaction};
 use time::OffsetDateTime;
 
+use super::checks::keep_verdict_of_result;
 use super::messages::{self, insert};
 use super::threads::touch;
 use super::{
@@ -569,7 +570,8 @@ impl Store {
     }
 
     /// Closes the run, its unfinished steps and its open tool calls. False when the run had already ended. Only a held
-    /// run can be skipped, and it cannot be done; false for these too. Only a run that is done keeps its verdict.
+    /// run can be skipped, and it cannot be done; false for these too. Only a run that is done keeps its verdict, and
+    /// a worker only one on its result.
     pub async fn end_run(&self, run: i64, status: RunStatus, error: Option<&str>) -> Result<bool, Error> {
         self.end_open_run(self.write().await?, run, status, error).await
     }
@@ -618,6 +620,8 @@ impl Store {
         };
         if status != RunStatus::Done {
             sqlx::query!("UPDATE workers SET reason = NULL WHERE run_id = ?", run).execute(&mut *tx).await?;
+        } else if let Some(worker) = find(&mut tx, run).await?.filter(|run| run.kind == RunKind::Worker) {
+            keep_verdict_of_result(&mut tx, &worker).await?;
         }
         let mut running = sqlx::query_scalar!(
             r#"SELECT call_id AS "call_id!" FROM steps

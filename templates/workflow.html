@@ -23,6 +23,12 @@
       <p class="oc-notice oc-notice--danger">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
       {%- endif %}
       <dl class="oc-facts">
+        {%- if let Some(finding) = worker.finding %}
+        <dt>Objective</dt><dd>{{ finding }}</dd>
+        {%- endif %}
+        {%- if let Some(reason) = worker.reason %}
+        <dt>Reason</dt><dd>{{ reason }}</dd>
+        {%- endif %}
         {%- if !worker.needs.is_empty() %}
         <dt>Needs</dt><dd class="kg-needs">{% for (need, here) in worker.needs %}<a href="{% if *here %}#worker-{{ need }}{% else %}/runs/{{ need }}{% endif %}">Worker {{ need }}</a>{% endfor %}</dd>
         {%- endif %}

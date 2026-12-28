@@ -7,9 +7,9 @@ use time::OffsetDateTime;
 use crate::background::schedule::{LONGEST_INTERVAL, SHORTEST_INTERVAL, Schedule};
 use crate::background::when::{clock, moment};
 use crate::config::Settings;
-use crate::engine::prompt::{quoted, shown, zoned};
+use crate::engine::prompt::{WorkerTexts, quoted, shown, zoned};
 use crate::error::Error;
-use crate::store::{Added, AskedBy, NewTask, Task, TaskChange, TaskFilter, TaskMode, TaskStatus};
+use crate::store::{Added, AskedBy, Finding, NewTask, Task, TaskChange, TaskFilter, TaskMode, TaskStatus};
 use crate::tools::args::{coerce_args, wrong_args};
 use crate::tools::defs::{TASK, ToolDef};
 use crate::tools::path::{flat, without_marks};
@@ -401,7 +401,7 @@ impl Toolbox {
             Asked::Add(draft) => self.add_task(draft, thread, caller).await,
             Asked::List(filter) => {
                 let tasks = self.store.tasks_in(thread, filter).await?;
-                Ok(list(tasks, filter, &self.timezone))
+                Ok(list(tasks, filter, &self.timezone, &self.texts))
             }
             Asked::To(id, act) => self.act(id, act, thread, caller).await,
         }
@@ -660,7 +660,7 @@ pub(crate) fn standing(task: &Task, timezone: &str) -> String {
     text
 }
 
-pub(crate) fn list(mut tasks: Vec<Task>, filter: TaskFilter, timezone: &str) -> ToolOutput {
+pub(crate) fn list(mut tasks: Vec<Task>, filter: TaskFilter, timezone: &str, texts: &WorkerTexts) -> ToolOutput {
     if tasks.is_empty() {
         let status = match filter {
             TaskFilter::All => String::new(),
@@ -674,7 +674,7 @@ pub(crate) fn list(mut tasks: Vec<Task>, filter: TaskFilter, timezone: &str) -> 
     tasks.truncate(MOST_LISTED);
     let mut chars = TEXT_CHARS;
     let text = loop {
-        let mut lines: Vec<String> = tasks.iter().map(|task| listed(task, timezone, chars)).collect();
+        let mut lines: Vec<String> = tasks.iter().map(|task| listed(task, timezone, texts, chars)).collect();
         if more > 0 {
             lines.push(format!("… and {more} more."));
         }
@@ -692,7 +692,7 @@ pub(crate) fn list(mut tasks: Vec<Task>, filter: TaskFilter, timezone: &str) -> 
 }
 
 /// With so many characters of each of its texts.
-fn listed(task: &Task, timezone: &str, chars: usize) -> String {
+fn listed(task: &Task, timezone: &str, texts: &WorkerTexts, chars: usize) -> String {
     let text = |text: &str| {
         let text = flat(text);
         let cut = text.char_indices().nth(chars).map(|(end, _)| format!("{}…", &text[..end]));
@@ -715,7 +715,11 @@ fn listed(task: &Task, timezone: &str, chars: usize) -> String {
         lines.push(format!("Fired {} {times}, last on {}.", task.fired, local(last, timezone)));
     }
     if let Some(result) = &task.last_result {
-        let result = format!("Last result: {}", text(result));
+        // The mark around the whole list is that of the reason too.
+        let finding = task.finding.clone().map(|finding| Finding { outside: false, ..finding });
+        let heading = finding.and_then(|finding| texts.heading(&finding));
+        let heading = heading.map(|heading| format!("{heading} ")).unwrap_or_default();
+        let result = format!("Last result: {heading}{}", text(result));
         match lines.last_mut().filter(|_| task.fired > 0) {
             Some(line) => line.push_str(&format!(" {result}")),
             None => lines.push(result),

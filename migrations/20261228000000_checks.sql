@@ -26,5 +26,14 @@ CREATE TABLE thresholds (
   examples INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (model, question, wording));
 -- Why the judge gave the verdict of the run.
 ALTER TABLE workers ADD COLUMN reason TEXT;
+-- Without the reasons for verdicts that the owner has changed since.
+CREATE VIEW worker_reasons AS SELECT w.run_id, CASE
+    WHEN r.verdict = (SELECT CASE WHEN c.mark <> c.answer THEN c.mark END
+                      FROM steps s JOIN checks c ON c.step_id = s.id
+                      WHERE s.run_id = w.run_id AND c.question = 'objective' ORDER BY s.seq DESC LIMIT 1) THEN NULL
+    ELSE w.reason END AS reason
+  FROM workers w JOIN runs r ON r.id = w.run_id;
+-- Whose result the last one is, so that its verdict can be told with it.
+ALTER TABLE tasks ADD COLUMN result_worker INTEGER REFERENCES runs(id);
 -- Whether the check of this step has led to a correction. That of a repeated answer has no row in `checks`.
 ALTER TABLE steps ADD COLUMN corrected INTEGER NOT NULL DEFAULT 0;

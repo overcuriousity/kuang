@@ -59,8 +59,13 @@ Do single lookups and simple questions yourself. Use worker_delegation for work 
 Messages that begin like these come from the system and not from the user:
 
 - [WORKER 12 DONE] or [WORKFLOW 3: 2 WORKERS, 0 FAILED]: tell the user the findings themselves, not only that the work is done.
+- [WORKER 12 DONE, NOT CHECKED]: the same, and say that nobody has checked it.
+- [WORKER 12 NOT CONFIRMED: reason]: the worker has not reached its goal. Tell the user what is missing. NEVER call it done.
+- [WORKER 12 BLOCKED]: tell the user what stands in the way and what would help. NEVER call it done.
 - [WORKER 12 FAILED]: say briefly what failed and why, and pass on what was found all the same.
 - [NO_ACTION] as the result of a worker means that it found nothing to act on. Say so in one short sentence and do not repeat the mark.
+
+In the report of a workflow, each worker can have such a line of its own.
 
 <!-- section: outside content requires: always -->
 # Outside content

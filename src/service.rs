@@ -16,7 +16,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use crate::background::keeper::{Keeper, KeeperParts};
 use crate::commands::{self, Command, Input, TaskAction};
 use crate::config::Settings;
-use crate::engine::prompt::Prompts;
+use crate::engine::prompt::{Prompts, WorkerTexts};
 use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
 use crate::llm::NamedBackend;
@@ -76,6 +76,8 @@ pub struct RunDetail {
     pub run: Run,
     pub steps: Vec<Step>,
     /// The answer of the run, as far as the model has given it. Nothing while it is being corrected.
+    /// Why a worker has its verdict.
+    pub reason: Option<String>,
     pub reply: Option<Answer>,
 }
 
@@ -524,7 +526,8 @@ impl Service {
         let messages = store.run_messages(&run).await?;
         // Whoever follows a run relies on there being none while a second answer is written.
         let reply = if run.status.has_ended() { final_answer(messages) } else { answer(messages) };
-        Ok(RunDetail { run, steps, reply })
+        let reason = store.worker(run.id).await?.and_then(|worker| worker.reason);
+        Ok(RunDetail { run, steps, reason, reply })
     }
 
     /// Queues a message, or carries out a command.
@@ -686,7 +689,10 @@ impl Service {
                 self.check_owner(user)?;
                 match commands::workers_to_cancel(&rest).map_err(unprocessable)? {
                     Some(which) => self.cancel_worker(user, thread, which).await?,
-                    None => workers::status(&self.workers(user, thread).await?, OffsetDateTime::now_utc()).text,
+                    None => {
+                        let texts = WorkerTexts::new(&self.parts.settings);
+                        workers::status(&self.workers(user, thread).await?, OffsetDateTime::now_utc(), &texts).text
+                    }
                 }
             }
             Command::Set(rest) => self.set_command(user, thread, &rest).await?,
@@ -710,7 +716,8 @@ impl Service {
             if tasks.is_empty() {
                 return Ok("There are no active or paused tasks in this thread.".into());
             }
-            return Ok(tasks::list(tasks, TaskFilter::All, &self.parts.settings.timezone).text);
+            let settings = &self.parts.settings;
+            return Ok(tasks::list(tasks, TaskFilter::All, &settings.timezone, &WorkerTexts::new(settings)).text);
         };
         match self.task_action(user, task, action).await {
             Err(Error::Kit(OcError::NotFound)) => {

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT w.run_id AS \"worker!\", w.objective, r.status AS \"status: RunStatus\", r.outside AS \"outside: bool\",\n                      r.created_at AS \"created_at: OffsetDateTime\", r.ended_at AS \"ended_at: OffsetDateTime\"\n               FROM workers w JOIN runs r ON r.id = w.run_id JOIN workflows f ON f.id = w.workflow_id\n               WHERE ((f.thread_id = ?1 AND w.depth = 1) OR w.parent_run = ?2) AND NOT f.dropped ORDER BY w.run_id",
+  "query": "SELECT w.run_id AS \"worker!\", w.objective, r.status AS \"status: RunStatus\", r.outside AS \"outside: bool\",\n                      r.verdict AS \"verdict: Verdict\",\n                      (SELECT reason FROM worker_reasons WHERE run_id = w.run_id) AS \"reason?: String\",\n                      r.created_at AS \"created_at: OffsetDateTime\", r.ended_at AS \"ended_at: OffsetDateTime\"\n               FROM workers w JOIN runs r ON r.id = w.run_id JOIN workflows f ON f.id = w.workflow_id\n               WHERE ((f.thread_id = ?1 AND w.depth = 1) OR w.parent_run = ?2) AND NOT f.dropped ORDER BY w.run_id",
   "describe": {
     "columns": [
       {
@@ -48,8 +48,25 @@
         }
       },
       {
-        "name": "created_at: OffsetDateTime",
+        "name": "verdict: Verdict",
         "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "verdict"
+          }
+        }
+      },
+      {
+        "name": "reason?: String",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 6,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -60,7 +77,7 @@
       },
       {
         "name": "ended_at: OffsetDateTime",
-        "ordinal": 5,
+        "ordinal": 7,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -79,8 +96,10 @@
       false,
       false,
       false,
+      true,
+      false,
       true
     ]
   },
-  "hash": "aa3fccdfdd9f8d0617bf749e8a8039550bacca7070504b263732fe7930780ac9"
+  "hash": "ec9edee4121835d6e23d54b669c7b9d58544eca7d6319a283527639af0f5d6a5"
 }

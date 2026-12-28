@@ -218,7 +218,7 @@ enum Stopped {
 }
 
 async fn settle(f: &Fixture) -> Changes {
-    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap()
+    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap()
 }
 
 async fn spawn(f: &Fixture, parent: i64, objective: &str) -> i64 {

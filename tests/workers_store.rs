@@ -79,7 +79,7 @@ impl Fixture {
     }
 
     async fn settle_at(&self, at: OffsetDateTime) -> Changes {
-        self.t.store.settle(at, &WorkerTexts).await.unwrap()
+        self.t.store.settle(at, &WorkerTexts::default()).await.unwrap()
     }
 
     async fn run(&self, id: i64) -> Run {
@@ -363,7 +363,7 @@ async fn a_workflow_reports_once_however_often_it_is_settled() {
             tokio::spawn(async move {
                 let mut all = (Vec::new(), Vec::new());
                 for _ in 0..10 {
-                    let changes = store.settle(now(), &WorkerTexts).await.unwrap();
+                    let changes = store.settle(now(), &WorkerTexts::default()).await.unwrap();
                     all.0.extend(changes.queued.iter().map(|run| run.id));
                     all.1.extend(changes.wake);
                 }
@@ -643,14 +643,14 @@ async fn a_worker_that_started_workers_is_given_their_report_in_its_own_run() {
     f.write(two, "Fern.", true).await;
     f.end(two, RunStatus::Done, None).await;
     assert!(store.open_children(parent).await.unwrap());
-    assert!(!store.take_reports(parent).await.unwrap());
+    assert!(!store.take_reports(parent, &WorkerTexts::default()).await.unwrap());
 
     let changes = f.settle().await;
     assert_eq!((changes.wake, changes.queued.len()), (vec![f.thread_of(parent).await], 0));
     // Ended, but the parent has not heard of it yet.
     assert!(store.open_children(parent).await.unwrap());
-    assert!(store.take_reports(parent).await.unwrap());
-    assert!(!store.take_reports(parent).await.unwrap());
+    assert!(store.take_reports(parent, &WorkerTexts::default()).await.unwrap());
+    assert!(!store.take_reports(parent, &WorkerTexts::default()).await.unwrap());
     assert!(!store.open_children(parent).await.unwrap());
 
     let messages = store.run_messages(&f.run(parent).await).await.unwrap();
@@ -686,7 +686,7 @@ async fn workers_of_a_worker_that_has_ended_end_with_it() {
         f.end(running, RunStatus::Cancelled, None).await;
         let changes = f.settle().await;
         assert!(changes.wake.is_empty() && changes.stop.is_empty(), "{changes:?}");
-        assert!(!f.t.store.take_reports(parent).await.unwrap());
+        assert!(!f.t.store.take_reports(parent, &WorkerTexts::default()).await.unwrap());
         assert_eq!(f.reports().await.len(), usize::from(status != RunStatus::Cancelled), "{status:?}");
     }
 }
@@ -764,7 +764,7 @@ async fn what_was_settled_before_an_error_is_not_lost() {
     let changes = f.settle().await;
     assert_eq!(changes.queued.iter().map(|run| run.id).collect::<Vec<_>>(), [fine]);
     assert!(changes.unfinished);
-    assert!(f.t.store.settle(now(), &WorkerTexts).await.is_err());
+    assert!(f.t.store.settle(now(), &WorkerTexts::default()).await.is_err());
     assert_eq!(f.status(boom).await, RunStatus::Held);
 
     // Also when nobody has to be woken for what was done.
@@ -806,7 +806,7 @@ async fn a_report_after_an_outside_one_is_marked_too() {
     f.finish(own, "Moss.").await;
     f.settle().await;
 
-    assert!(f.t.store.take_reports(lead).await.unwrap());
+    assert!(f.t.store.take_reports(lead, &WorkerTexts::default()).await.unwrap());
 
     let messages = f.t.store.run_messages(&f.run(lead).await).await.unwrap();
     assert_eq!(messages.iter().map(|m| m.outside).collect::<Vec<_>>(), [false, true, true]);
@@ -919,7 +919,7 @@ async fn only_texts_that_are_used_are_read() {
     sqlx::query(spoil).bind(needed).execute(&f.t.pool).await.unwrap();
     f.settle().await;
     assert_eq!(f.status(later).await, RunStatus::Held);
-    assert!(f.t.store.settle(at, &WorkerTexts).await.is_err(), "now they are used");
+    assert!(f.t.store.settle(at, &WorkerTexts::default()).await.is_err(), "now they are used");
 }
 
 /// Reading what the run has written fails from now on.
@@ -966,7 +966,7 @@ async fn one_broken_workflow_does_not_keep_the_others_from_their_reports() {
 
     assert!(changes.unfinished);
     assert!(f.report().await.contains("Fern."));
-    assert!(f.t.store.settle(now(), &WorkerTexts).await.is_err());
+    assert!(f.t.store.settle(now(), &WorkerTexts::default()).await.is_err());
     assert_eq!(f.reports().await.len(), 1);
 }
 
@@ -997,7 +997,7 @@ async fn a_cancelled_worker_that_cannot_be_ended_is_not_started_instead() {
                    BEGIN SELECT RAISE(ABORT, 'boom'); END";
     sqlx::query(trigger).execute(&f.t.pool).await.unwrap();
 
-    assert!(f.t.store.settle(now(), &WorkerTexts).await.is_err());
+    assert!(f.t.store.settle(now(), &WorkerTexts::default()).await.is_err());
 
     assert_eq!(f.status(worker).await, RunStatus::Held);
 }
@@ -1029,10 +1029,10 @@ async fn runs_that_end_while_the_store_settles_lose_nothing() {
         let store = f.t.store.clone();
         let settling = tokio::spawn(async move {
             loop {
-                store.settle(now(), &WorkerTexts).await.unwrap();
+                store.settle(now(), &WorkerTexts::default()).await.unwrap();
                 let open = store.workers_in(1, true).await.unwrap();
                 if open.is_empty() {
-                    store.settle(now(), &WorkerTexts).await.unwrap();
+                    store.settle(now(), &WorkerTexts::default()).await.unwrap();
                     return;
                 }
             }

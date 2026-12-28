@@ -104,6 +104,10 @@ impl Engine {
         self.parts.path.tools()
     }
 
+    fn texts(&self) -> WorkerTexts {
+        WorkerTexts { checks: self.parts.checks.workers }
+    }
+
     fn frame<'a>(&self, scope: &'a Scope, tasks: Option<TaskList>, time: OffsetDateTime) -> Frame<'a> {
         Frame { scope, base: self.base(scope), tools: self.parts.path.shown(scope), tasks, time }
     }
@@ -265,7 +269,8 @@ impl Engine {
         }
         // No call is open here. A text that was cut off is finished first, or its two parts would no longer be one.
         if !is_cut_off(own())
-            && (scope.waits_for_workers() && store.take_reports(run.id).await? || self.extend(&run, &scope).await?)
+            && (scope.waits_for_workers() && store.take_reports(run.id, &self.texts()).await?
+                || self.extend(&run, &scope).await?)
         {
             return self.standing(run.id).await;
         }
@@ -312,6 +317,11 @@ impl Engine {
         Some(format!("Stopped after {limit} {unit}{plural}.{advice}"))
     }
 
+    /// Whether a worker can only go on if it is given more time.
+    pub(super) fn needs_extension(run: &Run, scope: &Scope) -> bool {
+        scope.worker.as_ref().is_some_and(|worker| extensions_needed(run, worker) > worker.extensions)
+    }
+
     /// One that has had more than the settings now allow keeps them.
     fn most_extensions(&self, worker: &Worker) -> u32 {
         self.parts.workers.extensions.max(worker.extensions)
@@ -327,7 +337,7 @@ impl Engine {
             return Ok(false);
         }
         let left = most - needed;
-        self.parts.store.extend(run.id, needed, WorkerTexts.extended(left)).await
+        self.parts.store.extend(run.id, needed, self.texts().extended(left)).await
     }
 
     /// For a worker that has answered while workers it started are still open or their report is still to be taken.
@@ -337,7 +347,7 @@ impl Engine {
         store.set_status(run.id, RunStatus::Waiting).await?;
         // The last of them may have ended before the run was set to wait, and then nobody would wake it again. In this
         // order, because their report can become due between the two.
-        if store.open_children(run.id).await? && !store.take_reports(run.id).await? {
+        if store.open_children(run.id).await? && !store.take_reports(run.id, &self.texts()).await? {
             return Ok(Advance::Waiting);
         }
         store.set_status(run.id, RunStatus::Running).await?;

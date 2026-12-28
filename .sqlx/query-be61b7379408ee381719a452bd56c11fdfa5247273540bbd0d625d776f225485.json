@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE tasks SET next_at = ?1, fired = fired + ?2,\n                              last_fired_at = CASE WHEN ?2 THEN ?3 ELSE last_fired_at END,\n                              last_result = COALESCE(?4, last_result),\n                              result_worker = CASE WHEN ?4 IS NULL THEN result_worker END,\n                              status = CASE WHEN ?5 IS NULL THEN status ELSE 'completed' END,\n                              reason = COALESCE(?5, reason),\n                              ended_at = CASE WHEN ?5 IS NULL THEN ended_at ELSE ?3 END\n             WHERE id = ?6",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "be61b7379408ee381719a452bd56c11fdfa5247273540bbd0d625d776f225485"
+}

@@ -649,7 +649,8 @@ async fn workers_cancelled_before_the_start_begin_no_other_step() {
         workers.push(add(&f.store.store, asked(lead, "Look")).await);
     }
     answer(&f, &chat).await;
-    let settle = || f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts);
+    let texts = WorkerTexts::default();
+    let settle = || f.store.store.settle(OffsetDateTime::now_utc(), &texts);
     settle().await.unwrap();
     for lead in leads {
         f.server.reply(Reply::Text("I wait for it.".into()));
@@ -678,7 +679,7 @@ async fn one_that_cannot_be_ended_before_the_start_does_not_let_the_other_cancel
     let names = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"];
     let (chat, workers) = chat_with(&f, names).await;
     answer(&f, &chat).await;
-    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
     f.store.store.cancel_workers(f.thread, Which::All).await.unwrap();
     let broken = workers[0];
     let trigger = format!(
@@ -812,7 +813,7 @@ async fn a_run_that_ended_just_before_the_server_stopped_does_not_keep_its_task_
     let store = f.store.store.clone();
     store.add_task(task, ago(150), "UTC").await.unwrap();
     store.fire_due(ago(90), &f.settings).await.unwrap();
-    let first = store.settle(ago(90), &WorkerTexts).await.unwrap().queued.remove(0);
+    let first = store.settle(ago(90), &WorkerTexts::default()).await.unwrap().queued.remove(0);
     f.server.reply(Reply::Text("The moss is dry.".into()));
     f.drive(&first).await;
     f.server.reply(Reply::Text("It is wet.".into()));

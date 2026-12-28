@@ -527,6 +527,8 @@ async fn no_question_about_checks_reads_through_the_table() {
         ("checks", "SELECT id FROM judged_checks"),
         ("check_counts", "COUNT(mark)"),
         ("take_verdict", "SELECT COALESCE(c.mark, c.answer)"),
+        ("is_result_judged", "FROM checks WHERE message_id = ? AND question"),
+        ("keep_verdict_of_result", "AS given_up"),
     ];
     let f = fixture().await;
     let mut found = Vec::new();
