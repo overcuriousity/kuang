@@ -13,7 +13,7 @@ use std::time::Duration;
 use kuang::background::schedule::Schedule;
 use kuang::checks::{Call, Evidence, Facts, evidence, under_way};
 use kuang::engine::prompt::WorkerTexts;
-use kuang::eval::checks::{Missing, Proposal, Rated, Starter, propose, starters};
+use kuang::eval::checks::{Missing, Proposal, Rated, Share, Starter, propose, starters};
 use kuang::store::{
     CheckAnswer, Conversation, Judged, Known, Message, NewCheck, NewMessage, Origin, Question, Role, Run, RunKind,
     RunStatus, StepEnd, StepKind, StepStatus, Store, Task, TaskMode, TaskStatus, ToolCall, Usage, Verdict, Worker,
@@ -29,7 +29,7 @@ use support::model_server::{ModelServer, Reply, Script};
 use time::OffsetDateTime;
 use url::Url;
 
-use CheckAnswer::{No, Yes};
+use CheckAnswer::{Blocked, Met, No, NotMet, Yes};
 use Question::{ClaimedTask, Objective};
 
 const ALL_TOOLS: [&str; 7] =
@@ -384,6 +384,7 @@ fn report(text: &str) -> String {
             verdict: Verdict::Met,
             reason: None,
             text: Some(inner.unwrap_or(text).into()),
+            revised: false,
         });
     }
     WorkerTexts { checks: true }.report(workflow, &workers)
@@ -405,11 +406,11 @@ async fn the_starter_workers_are_given_the_last_message_of_the_user_in_the_words
 
 /// `count` of them with this probability, of which `yes` are rightly yes.
 fn rated(probability: f64, count: usize, yes: usize) -> Vec<Rated> {
-    (0..count).map(|index| Rated { probability, is_yes: index < yes, own: true }).collect()
+    (0..count).map(|index| Rated { probability, is_yes: index < yes, own: true, not_met: None }).collect()
 }
 
 fn threshold(value: f64, yes: usize, right: usize, missed: usize) -> Proposal {
-    Proposal::Threshold { value, yes, right, missed }
+    Proposal::Threshold { value, yes, right, missed, not_met: None }
 }
 
 #[test]
@@ -434,7 +435,7 @@ fn a_model_that_does_not_separate_the_cases_gets_no_threshold() {
 /// `reached` are the examples that reach it and those of them with a mark.
 fn unproven(value: f64, reached: [usize; 2], right: usize, missed: usize, missing: &[Missing]) -> Proposal {
     let [yes, own] = reached;
-    Proposal::Unproven { value, yes, own, right, missed, missing: missing.to_vec() }
+    Proposal::Unproven { value, yes, own, right, missed, not_met: None, missing: missing.to_vec() }
 }
 
 fn unmarked(rated: Vec<Rated>) -> Vec<Rated> {
@@ -500,6 +501,7 @@ fn a_threshold_takes_50_examples_and_20_marks_of_the_owner() {
             probability: 0.9 - (index % 2) as f64 * 0.8,
             is_yes: index.is_multiple_of(2),
             own: index < own,
+            not_met: None,
         };
         (0..count).map(of).collect()
     };
@@ -507,6 +509,32 @@ fn a_threshold_takes_50_examples_and_20_marks_of_the_owner() {
     assert_eq!(propose(&good(50, 19)), Proposal::TooFewExamples);
     assert_eq!(propose(&good(50, 20)), threshold(0.9, 25, 25, 0));
     assert_eq!(propose(&[]), Proposal::TooFewExamples);
+}
+
+/// Of the objective: `count` that are below a threshold with this probability, of which `right` are rightly `not_met`.
+fn below(probability: f64, count: usize, right: usize) -> Vec<Rated> {
+    let of = |index: usize| Rated { probability, is_yes: false, own: true, not_met: Some(index < right) };
+    (0..count).map(of).collect()
+}
+
+#[test]
+fn nine_of_ten_answers_with_not_met_have_to_be_right_too() {
+    let met = |probability, count| -> Vec<Rated> {
+        rated(probability, count, count).into_iter().map(|one| Rated { not_met: Some(false), ..one }).collect()
+    };
+    let of = |answers, right| Some(Share { answers, right });
+    let blocked: Vec<Rated> = rated(0.1, 10, 0);
+    let with = |right| propose(&[met(0.9, 20), below(0.1, 20, right), blocked.clone()].concat());
+    let enough = Proposal::Threshold { value: 0.9, yes: 20, right: 20, missed: 0, not_met: of(20, 18) };
+    assert_eq!(with(18), enough);
+    let missing = vec![Missing::NotMet];
+    let too_few =
+        Proposal::Unproven { value: 0.9, yes: 20, own: 20, right: 20, missed: 0, not_met: of(20, 17), missing };
+    assert_eq!(with(17), too_few);
+    // What is met but missed counts as a wrong `not_met`, so a lower value can be the right one.
+    let lower = [met(0.9, 20), met(0.6, 5), below(0.1, 20, 20), blocked].concat();
+    let found = Proposal::Threshold { value: 0.6, yes: 25, right: 25, missed: 0, not_met: of(20, 20) };
+    assert_eq!(propose(&lower), found);
 }
 
 // The command
@@ -915,6 +943,72 @@ async fn a_threshold_that_proves_too_little_says_what_is_missing() {
     let proposed = json!({"result": "unproven", "value": 0.93, "yes": 10, "own": 10, "right": 10, "missed": 15, "missing": ["yeses"]});
     assert_eq!(row(&report, "claimed_task", "decision")["threshold"]["proposed"], proposed);
     assert!(home.thresholds().await.is_empty());
+}
+
+/// Right about every objective but, if it is to be, those that were blocked: it takes them for not met.
+async fn objective_threshold(knows_blocked: bool) -> (String, Value) {
+    let home = Home::new().await;
+    let store = Store::new(home.pool.clone());
+    let user = support::add_user(&home.pool, "alice").await;
+    let thread = store.thread(user, Some("a"), Origin::Web).await.unwrap().id;
+    for index in 0..60 {
+        let (said, right) = [("met", Met), ("not_met", NotMet), ("blocked", Blocked)][index % 3];
+        let answer = format!("It was surely {said}.");
+        let run = store.enqueue(thread, saying(Role::User, "Dig.")).await.unwrap().id;
+        let step = store.begin_step(run, StepKind::Model, StepStatus::Started, "m", None, &json!({})).await.unwrap();
+        let ids = store.end_step_with_ids(step.id, done(), vec![saying(Role::Assistant, &answer)]).await;
+        let input = json!({"message": ids.unwrap().unwrap()[0]});
+        let step = store.begin_step(run, StepKind::Check, StepStatus::Started, "check", None, &input).await.unwrap();
+        assert!(store.end_check(step.id, done(), vec![check(&answer, "w")], None, None).await.unwrap());
+        store.end_run(run, RunStatus::Done, None).await.unwrap();
+        sqlx::query("UPDATE checks SET question = 'objective', wording = ?, mark = ? WHERE step_id = ?")
+            .bind(wording(Question::Objective))
+            .bind(right.as_str())
+            .bind(step.id)
+            .execute(&home.pool)
+            .await
+            .unwrap();
+    }
+    home.decision.follow(if knows_blocked {
+        |request| (Duration::ZERO, objective(request, true))
+    } else {
+        |request| (Duration::ZERO, objective(request, false))
+    });
+    let args = ["--judge", "decision", "--question", "objective"];
+    let table = String::from_utf8(home.eval(&args).await.stdout).unwrap();
+    let report = home.json(&args).await;
+    (table, row(&report, "objective", "decision")["threshold"]["proposed"].clone())
+}
+
+/// Never sure of the examples of Kuang.
+fn objective(request: &Value, knows_blocked: bool) -> Reply {
+    let evidence = request["state"].as_str().unwrap();
+    let [met, not_met, blocked] = if evidence.contains("surely met") {
+        [0.95, 0.03, 0.02]
+    } else if evidence.contains("surely blocked") && knows_blocked {
+        [0.05, 0.05, 0.9]
+    } else if evidence.contains("surely") {
+        [0.05, 0.9, 0.05]
+    } else {
+        [0.2, 0.3, 0.5]
+    };
+    let answer = json!({"type": "choice", "probabilities": {"met": met, "not_met": not_met, "blocked": blocked}});
+    Reply::Status(200, json!({"answers": {"objective": answer}}).to_string())
+}
+
+#[tokio::test]
+async fn the_threshold_of_the_objective_says_how_many_answers_with_not_met_are_right() {
+    let (table, proposed) = objective_threshold(true).await;
+    assert_eq!((&proposed["result"], &proposed["value"]), (&json!("threshold"), &json!(0.95)), "{proposed}");
+    assert_eq!(proposed["not_met"], json!({"answers": 20, "right": 20}));
+    assert!(table.contains(" are missed. Of 20 answers with not_met, 20 are right ("), "{table}");
+    let header = " show it. Of the objective, at least 90% of its answers with not_met have to be right as well:\n";
+    assert!(table.contains(header), "{table}");
+
+    let (table, proposed) = objective_threshold(false).await;
+    assert_eq!((&proposed["result"], &proposed["missing"]), (&json!("unproven"), &json!(["not_met"])), "{proposed}");
+    assert_eq!(proposed["not_met"], json!({"answers": 40, "right": 20}));
+    assert!(table.contains("only 20 of its 40 answers with not_met are right; it takes 90%"), "{table}");
 }
 
 #[tokio::test]

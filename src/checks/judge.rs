@@ -470,7 +470,7 @@ pub fn likeliest(question: Question, probabilities: &BTreeMap<String, f64>) -> O
 }
 
 /// Nothing when a probability is missing.
-fn decide(question: Question, probabilities: &BTreeMap<String, f64>, threshold: f64) -> Option<CheckAnswer> {
+pub(crate) fn decide(question: Question, probabilities: &BTreeMap<String, f64>, threshold: f64) -> Option<CheckAnswer> {
     let of = |answer: CheckAnswer| probabilities.get(answer.as_str()).copied();
     if question != Question::Objective {
         let yes = of(CheckAnswer::Yes)? >= threshold;

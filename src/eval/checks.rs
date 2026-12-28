@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{median, millis};
 use crate::beside_service;
-use crate::checks::{Evidence, Judges, Wordings, likeliest};
+use crate::checks::{Evidence, Judges, Wordings, decide, likeliest};
 use crate::config::{APP, Settings, secrets};
 use crate::config_file::{read, settings};
 use crate::db::{self, Use};
@@ -28,7 +28,8 @@ const STARTERS: &str = include_str!("../../evals/checks.jsonl");
 const EXAMPLES: usize = 50;
 /// How many of these have to be marked by the owner, because a model has written the others.
 const OWN: usize = 20;
-/// Of the answers with yes, how many have to be right.
+/// Of the answers with yes, how many have to be right. For the objective also of those with `not_met`, because each of
+/// these sends a worker back to its work.
 const RIGHT_PERCENT: usize = 90;
 /// How many examples have to reach it, or a single lucky one would do.
 const REACHED: usize = 10;
@@ -100,6 +101,22 @@ pub struct Rated {
     /// Yes, or `met`, is the right answer.
     pub is_yes: bool,
     pub own: bool,
+    /// Whether `not_met` is the right answer, where a decision below a threshold would be that. Nothing where it would be
+    /// `blocked`, and for a question with yes or no.
+    pub not_met: Option<bool>,
+}
+
+/// The answers of one kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Share {
+    pub answers: usize,
+    pub right: usize,
+}
+
+impl Share {
+    fn is_enough(right: usize, answers: usize) -> bool {
+        right * 100 >= answers * RIGHT_PERCENT
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -112,6 +129,9 @@ pub enum Proposal {
         right: usize,
         /// Those that do not reach it although yes is right.
         missed: usize,
+        /// Of the objective only: the answers with `not_met` at this value.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        not_met: Option<Share>,
     },
     TooFewExamples,
     /// At no value are enough of the answers with yes right.
@@ -124,6 +144,8 @@ pub enum Proposal {
         own: usize,
         right: usize,
         missed: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        not_met: Option<Share>,
         missing: Vec<Missing>,
     },
 }
@@ -140,9 +162,11 @@ pub enum Missing {
     Yeses,
     /// No example lies below it.
     Below,
+    /// Too few of the answers with `not_met` are right.
+    NotMet,
 }
 
-/// The lowest probability at which enough of the answers with yes are right, and at which that is no accident.
+/// The lowest probability at which enough of the answers are right, and at which that is no accident.
 pub fn propose(rated: &[Rated]) -> Proposal {
     if rated.len() < EXAMPLES || rated.iter().filter(|one| one.own).count() < OWN {
         return Proposal::TooFewExamples;
@@ -158,21 +182,29 @@ pub fn propose(rated: &[Rated]) -> Proposal {
         yes += equal.len();
         right += equal.iter().filter(|one| one.is_yes).count();
         own += equal.iter().filter(|one| one.own).count();
-        if right * 100 < yes * RIGHT_PERCENT {
+        if !Share::is_enough(right, yes) {
             continue;
         }
         let (value, missed) = (equal[0].probability, all - right);
+        let not_met = rated.iter().any(|one| one.not_met.is_some()).then(|| {
+            let below = rated[yes..].iter().filter_map(|one| one.not_met);
+            below.fold(Share { answers: 0, right: 0 }, |share, is_right| Share {
+                answers: share.answers + 1,
+                right: share.right + usize::from(is_right),
+            })
+        });
         let lacks = [
             (yes < REACHED, Missing::Examples),
             (own < REACHED_OWN, Missing::OwnMarks),
             (right * 2 < all, Missing::Yeses),
             (yes == rated.len(), Missing::Below),
+            (not_met.is_some_and(|of| !Share::is_enough(of.right, of.answers)), Missing::NotMet),
         ];
         let missing: Vec<Missing> = lacks.into_iter().filter(|(lacks, _)| *lacks).map(|(_, what)| what).collect();
         if missing.is_empty() {
-            lowest = Some(Proposal::Threshold { value, yes, right, missed });
+            lowest = Some(Proposal::Threshold { value, yes, right, missed, not_met });
         } else {
-            unproven = Proposal::Unproven { value, yes, own, right, missed, missing };
+            unproven = Proposal::Unproven { value, yes, own, right, missed, not_met, missing };
         }
     }
     lowest.unwrap_or(unproven)
@@ -505,8 +537,12 @@ async fn threshold(
 ) -> Result<Threshold, Error> {
     let yes = if row.question == Question::Objective { CheckAnswer::Met } else { CheckAnswer::Yes };
     let rate = |(example, said): (&Example, &Said)| {
-        let probability = *said.probabilities.as_ref()?.get(yes.as_str())?;
-        Some(Rated { probability, is_yes: is_yes(example.right), own: example.own })
+        let probabilities = said.probabilities.as_ref()?;
+        let probability = *probabilities.get(yes.as_str())?;
+        // What the server decides below a threshold; none is as high as this.
+        let below = decide(row.question, probabilities, f64::INFINITY);
+        let not_met = (below == Some(CheckAnswer::NotMet)).then_some(example.right == CheckAnswer::NotMet);
+        Some(Rated { probability, is_yes: is_yes(example.right), own: example.own, not_met })
     };
     let of_question = examples.iter().zip(said).filter(|(example, _)| example.question == row.question);
     let rated: Vec<Rated> = of_question.filter_map(rate).collect();
@@ -577,7 +613,14 @@ fn written(report: &Report, save: bool) -> String {
             text,
             "\nThe decision model is counted above with what it finds likeliest. A threshold for {model} is the lowest \
              probability at which at least {RIGHT_PERCENT}% of its answers with yes are right and enough examples \
-             show it:\n"
+             show it{}:\n",
+            if report.results.iter().any(|row| row.question == Question::Objective) {
+                format!(
+                    ". Of the objective, at least {RIGHT_PERCENT}% of its answers with not_met have to be right as well"
+                )
+            } else {
+                String::new()
+            }
         );
         for row in &report.results {
             if let Some(threshold) = &row.threshold {
@@ -600,15 +643,22 @@ fn proposed(threshold: &Threshold) -> String {
     let Threshold { proposed, examples, own, saved } = threshold;
     let on = format!("{examples} examples, {own} of them with your mark");
     let (text, is_saved) = match proposed {
-        Proposal::Threshold { value, yes, right, missed } => (
-            format!("{value}. Of {yes} answers with yes, {right} are right, and {missed} are missed ({on})."),
+        Proposal::Threshold { value, yes, right, missed, not_met } => (
+            {
+                let of_not_met = not_met.as_ref().map_or_else(String::new, |of| {
+                    format!(". Of {} answers with not_met, {} are right", of.answers, of.right)
+                });
+                format!(
+                    "{value}. Of {yes} answers with yes, {right} are right, and {missed} are missed{of_not_met} ({on})."
+                )
+            },
             *saved == Some(*value),
         ),
         Proposal::TooFewExamples => {
             (format!("none yet. It takes {EXAMPLES} examples, {OWN} of them with your mark; there are {on}."), false)
         }
         Proposal::NotSeparated => (format!("none. The model does not separate the cases ({on})."), false),
-        Proposal::Unproven { value, yes, own: reached, right, missed, missing } => {
+        Proposal::Unproven { value, yes, own: reached, right, missed, not_met, missing } => {
             let words = |what: &Missing| match what {
                 Missing::Examples => format!("only {yes} examples reach it; it takes {REACHED}"),
                 Missing::OwnMarks => {
@@ -618,6 +668,10 @@ fn proposed(threshold: &Threshold) -> String {
                     "only {right} of the {} examples whose right answer is yes reach it; it takes half of them",
                     right + missed
                 ),
+                Missing::NotMet => {
+                    let Share { answers, right } = not_met.unwrap_or(Share { answers: 0, right: 0 });
+                    format!("only {right} of its {answers} answers with not_met are right; it takes {RIGHT_PERCENT}%")
+                }
                 Missing::Below => "no example lies below it, so it separates nothing".to_owned(),
             };
             let missing: Vec<String> = missing.iter().map(words).collect();
