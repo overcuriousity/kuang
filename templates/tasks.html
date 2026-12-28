@@ -70,6 +70,9 @@
           {%- if let Some(mode) = task.mode %}
           <span>{{ mode }}, with {{ task.profile }}</span>
           {%- endif %}
+          {%- if task.outside %}
+          <span>From outside text</span>
+          {%- endif %}
           {%- if let Some(worker) = task.worker %}
           <a class="oc-link--data" href="/runs/{{ worker }}">Worker {{ worker }} is at it</a>
           {%- endif %}

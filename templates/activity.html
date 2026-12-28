@@ -1,6 +1,9 @@
 {% if self.waits() -%}
 <div class="kg-approval" id="step-{{ id }}" role="group" aria-labelledby="ask-{{ id }}">
   <p class="oc-status--warning kg-ask" id="ask-{{ id }}">{{ Icon::Warning }}<span>{% if let Some(worker) = worker %}<a class="oc-link--data" href="/runs/{{ worker }}">Worker {{ worker }}</a>{% else %}Kuang{% endif %} asks to use <code class="oc-mono">{{ tool }}</code></span></p>
+  {%- if let Some(why) = why %}
+  <p class="kg-text">{{ why }}</p>
+  {%- endif %}
   <dl class="kg-input">
   {%- for (name, value) in input %}
     <dt class="oc-muted">{{ name }}</dt>

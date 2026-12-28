@@ -22,7 +22,9 @@ CREATE TABLE new_steps (
   tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
   outside INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL, ended_at TEXT,
   -- Whether it has ended without having been started.
-  refused INTEGER NOT NULL DEFAULT 0, UNIQUE (run_id, seq));
+  refused INTEGER NOT NULL DEFAULT 0,
+  -- Why the owner was asked about the call although the settings allow it.
+  why TEXT, UNIQUE (run_id, seq));
 CREATE TABLE new_messages (
   id INTEGER PRIMARY KEY, thread_id INTEGER NOT NULL REFERENCES new_threads(id),
   run_id INTEGER NOT NULL REFERENCES new_runs(id),

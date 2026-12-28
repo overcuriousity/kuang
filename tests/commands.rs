@@ -239,6 +239,11 @@ async fn tasks_are_listed_and_changed_by_their_number() {
     assert_eq!(say(&f, &format!("/tasks pause {water}")).await, format!("Task {water} is paused already."));
     assert!(say(&f, "/tasks").await.contains(&format!("Task {water}, paused, daily at 09:00: Water the moss")));
 
+    sqlx::query("UPDATE tasks SET outside = 1 WHERE id = ?").bind(feed).execute(&f.store.pool).await.unwrap();
+    let list = say(&f, "/tasks").await;
+    assert!(list.contains(&format!("Task {feed}, active, from outside text, daily at 09:00, next on ")), "{list}");
+    assert_eq!(list.matches("outside").count(), 1, "{list}");
+
     let said = say(&f, &format!("/tasks resume {water}")).await;
     assert!(said.starts_with(&format!("Resumed task {water}: Water the moss, daily at 09:00, next on ")), "{said}");
     assert_eq!(status(water).await, TaskStatus::Active);

@@ -164,6 +164,8 @@ pub(super) enum EventKind {
     ApprovalNeeded {
         step: i64,
         line: String,
+        /// Why you are asked whatever the settings say.
+        why: Option<String>,
     },
     /// A saved message of the model, which takes the place of the text before it.
     Reply {
@@ -203,7 +205,7 @@ impl EventKind {
             Event::DraftDropped => Self::DraftDropped,
             Event::ToolStarted { step, line } => Self::ToolStarted { step, line },
             Event::ToolEnded { step, ok } => Self::ToolEnded { step, ok },
-            Event::ApprovalNeeded { step, line } => Self::ApprovalNeeded { step, line },
+            Event::ApprovalNeeded { step, line, why } => Self::ApprovalNeeded { step, line, why },
             Event::Reply { message, markdown } => Self::Reply { message, markdown },
             Event::Ended { status, error } => Self::Ended { status, error },
             Event::Background => Self::Background,
@@ -248,6 +250,8 @@ pub(super) struct StepView {
     pub(super) call_id: Option<String>,
     /// In full, so that you see what you approve.
     pub(super) input: Value,
+    /// Why you are, or were, asked about the call whatever the settings say.
+    pub(super) why: Option<String>,
     pub(super) output: Option<String>,
     pub(super) backend: Option<String>,
     pub(super) tokens_in: u32,
@@ -271,6 +275,7 @@ impl From<Step> for StepView {
             name: s.name,
             call_id: s.call_id,
             input: s.input,
+            why: s.why,
             output: s.output,
             backend: s.backend,
             tokens_in: s.usage.input,
@@ -516,6 +521,8 @@ pub(super) struct ApprovalView {
     pub(super) line: String,
     /// In full, so that you see what you approve.
     pub(super) input: Value,
+    /// Why you are asked whatever the settings say.
+    pub(super) why: Option<String>,
 }
 
 impl From<WorkerDetail> for WorkerView {
@@ -541,6 +548,7 @@ impl From<WorkerDetail> for WorkerView {
                 line: line(&step.name, &step.input),
                 name: step.name,
                 input: step.input,
+                why: step.why,
             }),
         }
     }

@@ -101,6 +101,11 @@ impl Garden {
         }
     }
 
+    async fn mark(&self, table: &str, id: i64) {
+        let query = sqlx::AssertSqlSafe(format!("UPDATE {table} SET outside = 1 WHERE id = {id}"));
+        sqlx::query(query).execute(&self.a.st.pool).await.unwrap();
+    }
+
     async fn status(&self, task: i64) -> TaskStatus {
         self.store.task(task).await.unwrap().unwrap().status
     }
@@ -219,6 +224,8 @@ async fn the_task_page_shows_every_task_under_its_state() {
         .await
         .unwrap();
 
+    g.mark("tasks", paused).await;
+
     let html = g.page("/tasks").await;
 
     let next = g.store.task(active).await.unwrap().unwrap().next_at.unwrap().date();
@@ -237,9 +244,10 @@ async fn the_task_page_shows_every_task_under_its_state() {
         assert!(group.contains(shown), "no {shown} in {group}");
     }
     assert!(!group.contains("/resume\"") && !group.contains("Cut the hedge"), "{group}");
+    assert!(!group.contains("From outside text"), "{group}");
     let group = between(&html, "id=\"paused\"", "</section>");
     assert!(group.contains("Cut the hedge") && group.contains("/resume\"") && !group.contains("/pause\""), "{group}");
-    assert!(!group.contains("Next"), "{group}");
+    assert!(!group.contains("Next") && group.contains("From outside text"), "{group}");
     let group = between(&html, "id=\"completed\"", "</section>");
     assert!(group.contains("Buy seeds") && group.contains("They are here.") && !group.contains("/resume\""), "{group}");
     let group = between(&html, "id=\"deleted\"", "</section>");
@@ -1068,4 +1076,34 @@ async fn a_worker_that_the_model_starts_appears_and_goes() {
     shown(true).await;
     may_end.cancel();
     shown(false).await;
+}
+
+#[tokio::test]
+async fn a_question_that_the_settings_do_not_ask_says_why() {
+    let g = garden().await;
+    let parent = g.parent().await;
+    let worker = g.worker(parent, "Plan", &[]).await;
+    let (mut stream, _) = g.live().await;
+    let why = "It changes task 1, which is: <b>Mail</b>\u{202e}.";
+    let mut asked = Vec::new();
+    for run in [parent, worker] {
+        g.set(run, "status = 'waiting'").await;
+        let input = json!({"action": "resume", "task_id": 1});
+        asked.push(g.store.begin_question(run, "task", "c", &input, Some(why)).await.unwrap().id);
+    }
+    let task = g.task("Rest", TaskMode::Reminder).await;
+    g.press(&format!("/tasks/{task}/pause"), "").await;
+    while next(&mut stream).await.0 != "workers" {}
+    let (name, said) = next(&mut stream).await;
+    assert_eq!(name, "say");
+    assert!(said.starts_with(&format!("Worker {worker} asks for approval. task")) && said.ends_with(why), "{said}");
+
+    let chat = g.chat().await;
+    let shown = "It changes task 1, which is: &lt;b&gt;Mail&lt;/b&gt;<mark class=\"kg-unseen\">U+202E</mark>.";
+    for step in asked {
+        let question = between(&chat, &format!("id=\"step-{step}\""), "Decline</button>");
+        assert!(question.contains(shown), "{question}");
+    }
+    let page = g.page(&format!("/runs/{worker}")).await;
+    assert!(page.contains("Asked because") && page.contains(shown), "{page}");
 }

@@ -13,6 +13,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `kuang tasks` lists the tasks of all threads.
 - Commands in a conversation: `/tasks`, `/workers`, `/set` and `/restart`. `/restart` needs the systemd service and systemd 248 or later.
 - Settings for each thread: model server, language, without workers, rounds of tool calls in an answer, and calls in plain words.
+- Kuang asks you before a worker, or an answer that no message of yours led to or that may follow text from elsewhere, adds, changes or resumes a task that a worker does by itself. No setting turns this off, and the question gives its reason.
+- Tasks written after reading text from elsewhere are marked on the Tasks page, in `/tasks` and in `kuang tasks`.
 - `[app.plain_calls]` lets small models describe tasks and workers in plain words. `app.roles.translation` names the model that turns them into calls.
 - The API has routes for tasks, workers, workflows, the runs and the settings of a thread.
 

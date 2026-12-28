@@ -51,6 +51,7 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 - The times are those of `app.timezone`, which is UTC until you set it.
 - If the server was off, a reminder comes late and says when it was due. Work that is more than a day late is left out.
 - A task whose worker fails five times in a row is paused, and Kuang tells you.
+- Kuang asks for your yes when a worker, a report or a text from elsewhere may be behind a task that a worker is to do. A task written after such a text is marked as from outside text.
 - A deleted task can be brought back on the Tasks page for 30 days.
 
 `/tasks` lists the tasks of a chat, and `/tasks pause 2` pauses one; `resume`, `complete` and `delete` work the same way.

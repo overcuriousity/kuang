@@ -74,9 +74,15 @@ pub(super) async fn strip(st: &AppState, user: &User, thread: i64) -> Result<Str
         approvals: steps.iter().map(|(worker, step)| asks(step, true, Some(*worker))).collect(),
     };
     let asked = |(worker, step): &(i64, &Step)| {
-        (step.id, format!("Worker {worker} asks for approval. {}", line(&step.name, &step.input)))
+        (step.id, asking(&format!("Worker {worker}"), &line(&step.name, &step.input), step.why.as_deref()))
     };
     Ok(Strip { html: Html::render(&view), asked: steps.iter().map(asked).collect(), is_empty: workers.is_empty() })
+}
+
+/// A question of the owner as a screen reader gives it.
+pub(super) fn asking(who: &str, line: &str, why: Option<&str>) -> String {
+    let why = why.map(|why| format!(" {why}")).unwrap_or_default();
+    format!("{who} asks for approval. {line}{why}")
 }
 
 /// The state of a worker as a symbol and words. `others` are those that it may still wait for.

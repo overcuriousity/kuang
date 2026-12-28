@@ -55,6 +55,8 @@ pub enum Event {
     ApprovalNeeded {
         step: i64,
         line: String,
+        /// Why the owner is asked whatever the settings say.
+        why: Option<String>,
     },
     Reply {
         message: i64,
@@ -268,6 +270,22 @@ impl ToolPath {
         };
         let line = line(&def.name, &input);
 
+        // What the owner has approved is not asked again.
+        let why = if def.name == TASK && approved.is_none() {
+            // Read now, because an earlier call of the same answer may have brought outside content in.
+            let now = self.store.run(run.id).await?;
+            match self.tools.needs_consent(&args, &now, scope).await {
+                Ok(why) => why,
+                Err(sentence) => {
+                    let sentence = self.redactor.clean(&sentence);
+                    self.store.reject_call(run.id, &name, &id, &input, &sentence).await?;
+                    return Ok(Outcome::Done);
+                }
+            }
+        } else {
+            None
+        };
+
         let step = match approved {
             Some(step) => {
                 if !self.store.start_step(step).await? {
@@ -275,14 +293,14 @@ impl ToolPath {
                 }
                 step
             }
-            None if self.permission(&def.name) == Permission::Ask => {
+            None if why.is_some() || self.permission(&def.name) == Permission::Ask => {
                 // Nobody could answer, and the run would wait for ever.
                 if !scope.owner {
                     self.store.reject_call(run.id, &name, &id, &input, NO_OWNER).await?;
                     return Ok(Outcome::Done);
                 }
-                let step = self.begin(run, StepStatus::Waiting, &name, &id, &input).await?;
-                self.send(run, Event::ApprovalNeeded { step, line });
+                let step = self.store.begin_question(run.id, &name, &id, &input, why.as_deref()).await?.id;
+                self.send(run, Event::ApprovalNeeded { step, line, why });
                 return Ok(Outcome::NeedsApproval);
             }
             None => self.begin(run, StepStatus::Started, &name, &id, &input).await?,

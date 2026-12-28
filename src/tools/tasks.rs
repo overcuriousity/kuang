@@ -48,7 +48,7 @@ const NO_SCHEDULE_TYPE: &str = "Give schedule_type as one of once, daily, weekly
 const JUST_CHANGED: &str = "The task was changed at the same moment; look at it again before you repeat this.";
 const SWITCHED_OFF: &str =
     "The tool task is switched off in app.tools, so no task can be added or changed; allow it there first.";
-const NOT_POSSIBLE: &str = "The tasks cannot be reached because of an internal error; try again later.";
+pub(super) const NOT_POSSIBLE: &str = "The tasks cannot be reached because of an internal error; try again later.";
 
 /// What the arguments of a call ask for. They have passed `check_args`.
 #[derive(Debug, Clone, PartialEq)]
@@ -490,7 +490,7 @@ impl Toolbox {
     }
 
     /// For the worker that a task will start.
-    fn usable_profile(&self, profile: Option<&str>) -> Result<(), Refusal> {
+    pub(super) fn usable_profile(&self, profile: Option<&str>) -> Result<(), Refusal> {
         let profile = profile.unwrap_or(DEFAULT_PROFILE);
         let offered = self.offered_profiles(0, TASK);
         if offered.contains(&profile) {
@@ -512,11 +512,27 @@ impl Toolbox {
         caller: Caller<'_>,
         now: OffsetDateTime,
     ) -> Result<ToolOutput, Refusal> {
-        let task = self.store.task(id).await?.filter(|task| task.thread_id == thread);
-        let Some(task) = task.filter(|task| task.status != TaskStatus::Deleted || act == Act::Delete) else {
-            return Err(self.unknown(id, thread).await?);
-        };
+        let task = self.task_in(thread, id, act == Act::Delete).await?;
         self.apply(&task, act, caller.outside, now).await
+    }
+
+    /// The task of this number, if it belongs to the chat thread.
+    pub(super) async fn task_in(&self, thread: i64, id: i64, deleted_too: bool) -> Result<Task, Refusal> {
+        let task = self.store.task(id).await?.filter(|task| task.thread_id == thread);
+        match task.filter(|task| task.status != TaskStatus::Deleted || deleted_too) {
+            Some(task) => Ok(task),
+            None => Err(self.unknown(id, thread).await?),
+        }
+    }
+
+    /// What the edit does to the task. Its worker will have a tool to work with.
+    pub(super) fn usable_change(&self, edit: Edit, task: &Task, now: OffsetDateTime) -> Result<TaskChange, Refusal> {
+        let names_worker = edit.mode.is_some() || edit.profile.is_some();
+        let change = edit.change(task, now, &self.timezone)?;
+        if names_worker && change.mode.unwrap_or(task.mode) != TaskMode::Reminder {
+            self.usable_profile(change.profile.as_ref().unwrap_or(&task.profile).as_deref())?;
+        }
+        Ok(change)
     }
 
     /// Does this to a task that the one who asks may change. `outside`: what is asked for may have come from outside.
@@ -549,13 +565,7 @@ impl Toolbox {
             (Act::Resume, TaskStatus::Active) => return already("is active"),
             (Act::Resume, TaskStatus::Paused) => ("Resumed", store.resume_task(id, now, timezone).await?),
             (Act::Update(edit), _) => {
-                let names_worker = edit.mode.is_some() || edit.profile.is_some();
-                let mut change = edit.change(task, now, timezone)?;
-                if names_worker && change.mode.unwrap_or(task.mode) != TaskMode::Reminder {
-                    let profile = change.profile.as_ref().unwrap_or(&task.profile);
-                    self.usable_profile(profile.as_deref())?;
-                }
-                change.outside = outside;
+                let change = TaskChange { outside, ..self.usable_change(edit, task, now)? };
                 effect = effects(&change, task);
                 ("Changed", store.change_task(id, change, now, timezone).await?)
             }
@@ -690,7 +700,9 @@ fn listed(task: &Task, timezone: &str, chars: usize) -> String {
         TaskStatus::Active => standing(task, timezone),
         _ => task.schedule.as_ref().map_or(String::new(), |schedule| format!(", {}", schedule.describe(timezone))),
     };
-    let mut lines = vec![format!("Task {}, {}{timing}: {}", task.id, status_name(task.status), text(&task.content))];
+    let status = status_name(task.status);
+    let mark = if task.outside { ", from outside text" } else { "" };
+    let mut lines = vec![format!("Task {}, {status}{mark}{timing}: {}", task.id, text(&task.content))];
     if task.mode != TaskMode::Reminder {
         let profile = task.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
         let prompt = text(task.prompt.as_deref().unwrap_or(&task.content));
@@ -724,7 +736,7 @@ fn status_name(status: TaskStatus) -> &'static str {
     }
 }
 
-fn mode_name(mode: TaskMode) -> &'static str {
+pub(super) fn mode_name(mode: TaskMode) -> &'static str {
     match mode {
         TaskMode::Reminder => "reminder",
         TaskMode::AutonomousNotify => "autonomous_notify",

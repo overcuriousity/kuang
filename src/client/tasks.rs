@@ -14,6 +14,7 @@ struct Task {
     id: i64,
     status: String,
     content: String,
+    outside: bool,
     #[serde(with = "time::serde::rfc3339::option")]
     next_at: Option<OffsetDateTime>,
     /// Of the server.
@@ -41,7 +42,8 @@ fn table(tasks: &[Task]) -> String {
     let mut rows = vec![["NUMBER", "STATE", "NEXT", "TEXT"].map(str::to_owned)];
     rows.extend(tasks.iter().map(|task| {
         let next = task.next_at.map_or_else(|| "-".to_owned(), |next| local(next, &task.timezone));
-        [task.id.to_string(), one_line(&task.status), one_line(&next), one_line(&task.content)]
+        let mark = if task.outside { ", from outside text" } else { "" };
+        [task.id.to_string(), format!("{}{mark}", one_line(&task.status)), one_line(&next), one_line(&task.content)]
     }));
     let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or_default();
     let (number, state, next) = (width(0), width(1), width(2));

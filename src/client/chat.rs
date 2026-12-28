@@ -157,7 +157,7 @@ impl Chat<'_> {
             }
             News::Question { question, is_new } => {
                 terminal::prompt("\n");
-                let input = is_new.then_some(&question.input);
+                let input = is_new.then_some((&question.input, question.why.as_deref()));
                 screen.ask_for_number(&question.who(), question.step, &question.line, input, true);
             }
             News::Settled(question) => {

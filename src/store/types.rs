@@ -156,6 +156,8 @@ pub struct Step {
     pub name: String,
     pub call_id: Option<String>,
     pub input: Value,
+    /// Why the owner is asked about the call whatever the settings say.
+    pub why: Option<String>,
     pub output: Option<String>,
     pub backend: Option<String>,
     pub usage: Usage,

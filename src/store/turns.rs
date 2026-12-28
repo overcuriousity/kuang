@@ -53,7 +53,7 @@ impl Store {
         let steps = sqlx::query_as!(
             StepRow,
             r#"SELECT id AS "id!", run_id, seq, kind AS "kind: StepKind", status AS "status: StepStatus", name,
-                      call_id, input AS "input: Json<serde_json::Value>", NULL AS "output: String", backend,
+                      call_id, input AS "input: Json<serde_json::Value>", why, NULL AS "output: String", backend,
                       tokens_in AS "tokens_in: u32", tokens_out AS "tokens_out: u32", outside AS "outside: bool",
                       started_at AS "started_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM steps WHERE run_id BETWEEN ? AND ? AND run_id IN (SELECT id FROM runs WHERE thread_id = ?)

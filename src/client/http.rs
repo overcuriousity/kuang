@@ -97,6 +97,8 @@ pub(super) struct Approval {
     pub(super) step: i64,
     pub(super) line: String,
     pub(super) input: Value,
+    /// Why the owner is asked whatever the settings say.
+    pub(super) why: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +116,7 @@ pub(super) struct Step {
     pub(super) status: String,
     pub(super) name: String,
     pub(super) input: Value,
+    pub(super) why: Option<String>,
 }
 
 #[derive(Deserialize)]

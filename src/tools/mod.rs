@@ -1,4 +1,5 @@
 pub mod args;
+mod consent;
 pub mod defs;
 mod files;
 mod html;

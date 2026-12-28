@@ -284,6 +284,33 @@ impl Store {
         call_id: Option<&str>,
         input: &Value,
     ) -> Result<Step, Error> {
+        self.open_step(run, kind, status, name, call_id, input, None).await
+    }
+
+    /// As [`Store::begin_step`], for a call that waits for the owner. `why` says why he is asked whatever the settings
+    /// say.
+    pub async fn begin_question(
+        &self,
+        run: i64,
+        name: &str,
+        call_id: &str,
+        input: &Value,
+        why: Option<&str>,
+    ) -> Result<Step, Error> {
+        self.open_step(run, StepKind::Tool, StepStatus::Waiting, name, Some(call_id), input, why).await
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "they are the columns of a step")]
+    async fn open_step(
+        &self,
+        run: i64,
+        kind: StepKind,
+        status: StepStatus,
+        name: &str,
+        call_id: Option<&str>,
+        input: &Value,
+        why: Option<&str>,
+    ) -> Result<Step, Error> {
         if !matches!(status, StepStatus::Waiting | StepStatus::Started) {
             return Err(Error::Impossible);
         }
@@ -301,8 +328,8 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         let row = sqlx::query!(
-            r#"INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, started_at)
-               SELECT id, (SELECT COALESCE(MAX(seq), 0) + 1 FROM steps WHERE run_id = runs.id), ?, ?, ?, ?, ?, ?
+            r#"INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, why, started_at)
+               SELECT id, (SELECT COALESCE(MAX(seq), 0) + 1 FROM steps WHERE run_id = runs.id), ?, ?, ?, ?, ?, ?, ?
                FROM runs WHERE id = ? AND status IN ('queued','running','waiting')
                RETURNING id AS "id!", seq"#,
             kind,
@@ -310,6 +337,7 @@ impl Store {
             name,
             call_id,
             text,
+            why,
             now,
             run
         )
@@ -330,6 +358,7 @@ impl Store {
             name: name.to_owned(),
             call_id: call_id.map(str::to_owned),
             input: input.clone(),
+            why: why.map(str::to_owned),
             output: None,
             backend: None,
             usage: Usage::default(),
@@ -404,7 +433,7 @@ impl Store {
         let rows = sqlx::query_as!(
             StepRow,
             r#"SELECT id AS "id!", run_id, seq, kind AS "kind: StepKind", status AS "status: StepStatus", name,
-                      call_id, input AS "input: Json<Value>", output, backend, tokens_in AS "tokens_in: u32",
+                      call_id, input AS "input: Json<Value>", why, output, backend, tokens_in AS "tokens_in: u32",
                       tokens_out AS "tokens_out: u32", outside AS "outside: bool",
                       started_at AS "started_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM steps WHERE run_id = ?1 AND (NOT ?2 OR status IN ('waiting','approved','started')) ORDER BY seq"#,
@@ -560,6 +589,7 @@ pub(super) struct StepRow {
     pub(super) name: String,
     pub(super) call_id: Option<String>,
     pub(super) input: Json<Value>,
+    pub(super) why: Option<String>,
     pub(super) output: Option<String>,
     pub(super) backend: Option<String>,
     pub(super) tokens_in: u32,
@@ -580,6 +610,7 @@ impl From<StepRow> for Step {
             name: r.name,
             call_id: r.call_id,
             input: r.input.0,
+            why: r.why,
             output: r.output,
             backend: r.backend,
             usage: Usage { input: r.tokens_in, output: r.tokens_out },

@@ -46,6 +46,8 @@ struct Activity {
     tool: String,
     /// The names and values of what the tool is called with.
     input: Vec<(Html, Html)>,
+    /// Why the owner is asked whatever the settings say.
+    why: Option<Html>,
     owner: bool,
     /// The one that asks, if it is not the chat itself.
     worker: Option<i64>,
@@ -146,6 +148,7 @@ pub(super) fn asks(step: &Step, owner: bool, worker: Option<i64>) -> Html {
         status: step.status,
         tool: step.name.clone(),
         input: if step.status == StepStatus::Waiting { input(&step.input) } else { Vec::new() },
+        why: step.why.as_deref().map(visible),
         owner,
         worker,
     })

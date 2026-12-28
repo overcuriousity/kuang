@@ -830,22 +830,23 @@ async fn tasks_are_listed_as_a_table_and_as_json() {
     }
     store.pause_task(2).await.unwrap();
     store.complete_task(4, "It is.", false).await.unwrap();
+    sqlx::query("UPDATE tasks SET outside = 1 WHERE id = 2").execute(&s.app.st.pool).await.unwrap();
 
     let out = s.run(&["tasks"], None).await;
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let mut lines: Vec<&str> = stdout(&out).lines().collect();
-    assert_eq!(lines.remove(0), "NUMBER  STATE   NEXT                           TEXT");
+    assert_eq!(lines.remove(0), "NUMBER  STATE                      NEXT                           TEXT");
     lines.sort_unstable();
     assert_eq!(
         lines,
         [
-            "1       active  2030-01-02 09:00 Asia/Kolkata  Water the beans[2J now",
-            "2       paused  -                              Call Eva",
-            "3       active  -                              Eat less sugar",
+            "1       active                     2030-01-02 09:00 Asia/Kolkata  Water the beans[2J now",
+            "2       paused, from outside text  -                              Call Eva",
+            "3       active                     -                              Eat less sugar",
         ]
     );
     let out = s.run(&["tasks", "--all"], None).await;
-    assert!(stdout(&out).contains("\n4       completed  -"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("\n4       completed                  -"), "{}", stdout(&out));
     for (args, uri) in
         [(&["tasks", "--json"][..], "/api/v1/tasks"), (&["tasks", "--all", "--json"], "/api/v1/tasks?status=all")]
     {
@@ -1408,4 +1409,39 @@ async fn a_stream_that_is_of_no_more_use_is_closed() {
     terminal.type_in("\x04");
     let (code, shown) = terminal.end().await;
     assert_eq!((code, count(&shown, "ripe")), (0, 0), "{shown}");
+}
+
+#[tokio::test]
+async fn the_terminal_says_why_it_asks_what_the_settings_do_not_ask() {
+    let s = setup().await;
+    let task = json!({"action": "add", "content": "Mail", "execution_mode": "autonomous_silent",
+                      "ai_prompt": "Sum up the new mail.", "schedule_type": "daily", "at": "09:00"});
+    let mut terminal = Terminal::open(&s, "chat");
+    terminal.wait_for("> ").await;
+    s.model.reply(calls(&[("worker_delegation", json!({"objective": "Plan", "profile": "orchestrator"}))]));
+    s.model.reply(text("I have asked for it."));
+    terminal.type_in("go\n");
+    terminal.wait_for("I have asked for it.\n> ").await;
+    s.model.reply(calls(&[("task", task.clone())]));
+    s.app.st.service.resume().await.unwrap();
+    let step = number_of_question(&terminal, 1).await;
+    let why = "}\nA worker asks for this and not you. It adds a task that a worker does by itself.\nWorker ";
+    assert!(terminal.shown().contains(why), "{}", terminal.shown());
+
+    s.model.reply(text("It is planned."));
+    s.model.reply(text("The plan is there."));
+    terminal.type_in(&format!("n {step}\n"));
+    terminal.wait_for("The plan is there.\n> ").await;
+    terminal.type_in("\x04");
+    assert_eq!(terminal.end().await.0, 0);
+
+    sqlx::query("UPDATE messages SET outside = 1").execute(&s.app.st.pool).await.unwrap();
+    s.model.reply(calls(&[("task", task)]));
+    s.model.reply(text("Then not."));
+    let mut terminal = Terminal::open(&s, "chat 'go on'");
+    terminal.wait_for("[y/N] ").await;
+    let why = "}\nKuang has read text from elsewhere in this conversation, which may have led to this. It adds a task";
+    assert!(terminal.shown().contains(why), "{}", terminal.shown());
+    terminal.type_in("\n");
+    assert_eq!(terminal.end().await.0, 0);
 }

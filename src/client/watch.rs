@@ -37,6 +37,7 @@ pub(super) struct Question {
     pub(super) worker: Option<i64>,
     pub(super) line: String,
     pub(super) input: Value,
+    pub(super) why: Option<String>,
 }
 
 impl Question {
@@ -207,7 +208,7 @@ impl Watch {
             question = question.or_else(|| {
                 let step = run.steps.into_iter().find(|step| step.kind == "tool" && step.status == "waiting")?;
                 let line = path::line(&step.name, &step.input);
-                Some(Question { step: step.id, worker: None, line, input: step.input })
+                Some(Question { step: step.id, worker: None, line, input: step.input, why: step.why })
             });
         }
         self.own_question = question;
@@ -227,8 +228,8 @@ impl Watch {
             .into_iter()
             .filter_map(|worker| {
                 let approval = worker.approval?;
-                let (line, input) = (approval.line, approval.input);
-                Some(Question { step: approval.step, worker: Some(worker.run), line, input })
+                let (line, input, why) = (approval.line, approval.input, approval.why);
+                Some(Question { step: approval.step, worker: Some(worker.run), line, input, why })
             })
             .collect();
         self.workers_due = None;

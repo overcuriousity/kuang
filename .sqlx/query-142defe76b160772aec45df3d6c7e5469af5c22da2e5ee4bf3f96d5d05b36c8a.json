@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", run_id, seq, kind AS \"kind: StepKind\", status AS \"status: StepStatus\", name,\n                      call_id, input AS \"input: Json<Value>\", output, backend, tokens_in AS \"tokens_in: u32\",\n                      tokens_out AS \"tokens_out: u32\", outside AS \"outside: bool\",\n                      started_at AS \"started_at: OffsetDateTime\", ended_at AS \"ended_at: OffsetDateTime\"\n               FROM steps WHERE run_id = ?1 AND (NOT ?2 OR status IN ('waiting','approved','started')) ORDER BY seq",
+  "query": "SELECT id AS \"id!\", run_id, seq, kind AS \"kind: StepKind\", status AS \"status: StepStatus\", name,\n                      call_id, input AS \"input: Json<Value>\", why, output, backend, tokens_in AS \"tokens_in: u32\",\n                      tokens_out AS \"tokens_out: u32\", outside AS \"outside: bool\",\n                      started_at AS \"started_at: OffsetDateTime\", ended_at AS \"ended_at: OffsetDateTime\"\n               FROM steps WHERE run_id = ?1 AND (NOT ?2 OR status IN ('waiting','approved','started')) ORDER BY seq",
   "describe": {
     "columns": [
       {
@@ -92,8 +92,19 @@
         }
       },
       {
-        "name": "output",
+        "name": "why",
         "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "why"
+          }
+        }
+      },
+      {
+        "name": "output",
+        "ordinal": 9,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -104,7 +115,7 @@
       },
       {
         "name": "backend",
-        "ordinal": 9,
+        "ordinal": 10,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -115,7 +126,7 @@
       },
       {
         "name": "tokens_in: u32",
-        "ordinal": 10,
+        "ordinal": 11,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -126,7 +137,7 @@
       },
       {
         "name": "tokens_out: u32",
-        "ordinal": 11,
+        "ordinal": 12,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -137,7 +148,7 @@
       },
       {
         "name": "outside: bool",
-        "ordinal": 12,
+        "ordinal": 13,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -148,7 +159,7 @@
       },
       {
         "name": "started_at: OffsetDateTime",
-        "ordinal": 13,
+        "ordinal": 14,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -159,7 +170,7 @@
       },
       {
         "name": "ended_at: OffsetDateTime",
-        "ordinal": 14,
+        "ordinal": 15,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -183,6 +194,7 @@
       false,
       true,
       true,
+      true,
       false,
       false,
       false,
@@ -190,5 +202,5 @@
       true
     ]
   },
-  "hash": "a14e7cb64cd5d33f22e9b45fbd299a82915670578da66573272e33ace60cd2ae"
+  "hash": "142defe76b160772aec45df3d6c7e5469af5c22da2e5ee4bf3f96d5d05b36c8a"
 }

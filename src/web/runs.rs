@@ -44,6 +44,8 @@ struct StepView {
     backend: Option<String>,
     duration: Option<String>,
     input: Vec<(Html, Html)>,
+    /// Why the owner was asked whatever the settings say.
+    why: Option<Html>,
     output: Option<(Html, CopyButton)>,
 }
 
@@ -57,6 +59,7 @@ impl From<Step> for StepView {
             backend: step.backend,
             duration: step.ended_at.map(|ended| duration(ended - step.started_at)),
             input: input(&step.input),
+            why: step.why.as_deref().map(visible),
             output: step
                 .output
                 .filter(|output| !output.is_empty())

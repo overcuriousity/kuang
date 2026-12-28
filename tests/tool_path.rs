@@ -77,7 +77,7 @@ async fn a_tool_set_to_ask_waits_and_runs_once_after_approval() {
     assert!(f.results().await.is_empty());
     let asked = f.events();
     let step = match asked.as_slice() {
-        [Event::ApprovalNeeded { step, line }] => {
+        [Event::ApprovalNeeded { step, line, why: None }] => {
             assert_eq!(line, "execute_shell: echo once >> log.txt");
             *step
         }

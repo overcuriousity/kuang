@@ -303,7 +303,8 @@ impl<'a> Follower<'a> {
             (Some((_, step)), Some(_)) => {
                 if self.question != asked {
                     let takes_messages = self.later.is_some();
-                    self.screen.ask_for_number(ASKER, step.id, &line(&step), Some(&step.input), takes_messages);
+                    let input = Some((&step.input, step.why.as_deref()));
+                    self.screen.ask_for_number(ASKER, step.id, &line(&step), input, takes_messages);
                     self.question = asked;
                     if let Some(watch) = &mut self.watch {
                         watch.has_shown(step.id);
@@ -546,7 +547,7 @@ impl<'a> Follower<'a> {
         let step = run.steps.iter().find(|s| s.id == step)?;
         self.reach(step.id, Stage::Waiting, true, line(step));
         if self.screen.asks {
-            self.screen.ask(&line(step), &step.input);
+            self.screen.ask(&line(step), &step.input, step.why.as_deref());
             self.question = Some(Asked { run: self.run, step: step.id });
             return None;
         }

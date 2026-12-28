@@ -22,7 +22,7 @@ use tokio::time::Instant;
 
 use super::chat::{Drafts, context, everything, stop};
 use super::turn::turn;
-use super::workflows::{Strip, strip};
+use super::workflows::{Strip, asking, strip};
 use super::{Ctx, Id};
 use crate::error::Error;
 use crate::state::AppState;
@@ -189,7 +189,7 @@ impl Live {
                 self.drafts.remove(&run);
                 error.or_else(|| (status == RunStatus::Cancelled).then(|| "The answer was stopped.".into()))
             }
-            Event::ApprovalNeeded { line, .. } => Some(format!("Kuang asks for approval. {line}")),
+            Event::ApprovalNeeded { line, why, .. } => Some(asking("Kuang", &line, why.as_deref())),
             Event::Background
             | Event::Queued
             | Event::Started
