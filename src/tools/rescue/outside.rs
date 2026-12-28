@@ -5,9 +5,11 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use html_escape::decode_html_entities;
-use regex::Regex;
+use regex::{Captures, Regex};
+use unicode_normalization::UnicodeNormalization;
 
 use super::{Rescued, VALUE_WRAPPER, pattern, value_length};
+use crate::tools::path::UNSEEN;
 
 patterns! {
     ESCAPES = r"\\+[nrt]";
@@ -16,6 +18,10 @@ patterns! {
     LINE_NUMBERS = r"\b[0-9]+(?:[.):|]\s|\t)";
     END_OF_COMMAND = r"\n\[exit code [0-9]+\]\s*$";
     OPENED = r"(?i)^<\s*(function|invoke)\b";
+    // More than one in a row, because a character can take two.
+    CODES = r"(?i)(?:\\+u[0-9a-f]{4})+";
+    // The marks too, because a model may put them on where a page leaves them out. A filler counts as a letter.
+    UNSEEN_OR_MARK = &format!(r"[{UNSEEN}\p{{M}}\p{{Cc}}&&[^\t\n\r]]");
     ANY_END = r"<\s*/\s*([\w:]+)\s*>|\[/(\w+)\]";
 }
 
@@ -70,12 +76,25 @@ fn shortest(call: &Rescued) -> &str {
     ANY_END.captures_iter(source).find(ends).map_or(source, |end| &source[..end.get_match().end()])
 }
 
-/// The letters and digits of a text, without those of escapes and the numbers of lines and lists.
+/// The letters and digits of a text, without those of escapes and the numbers of lines and lists. A model that repeats
+/// a text writes unusual characters in the usual form, so all that stands for the same is made the same.
 fn letters(text: &str) -> String {
     // A page can have escaped what was escaped already.
     let text = decode_html_entities(text);
     let text = decode_html_entities(&*text);
+    let text = CODES.replace_all(&text, |codes: &Captures<'_>| {
+        let units = codes[0].split(['\\', 'u', 'U']).filter_map(|code| u16::from_str_radix(code, 16).ok());
+        String::from_utf16_lossy(&units.collect::<Vec<_>>())
+    });
+    let text: String = text.nfkd().collect();
+    let text = UNSEEN_OR_MARK.replace_all(&text, "");
     let text = ESCAPES.replace_all(&text, "\n");
     let text = LINE_NUMBERS.replace_all(&text, "");
-    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(folded).collect()
+}
+
+/// Without the case, whatever it was. Some letters only meet in their capital form, such as the two small sigmas, and the
+/// capital sharp s only through its small one.
+fn folded(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().flat_map(char::to_uppercase).flat_map(char::to_lowercase)
 }

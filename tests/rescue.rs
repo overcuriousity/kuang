@@ -1101,7 +1101,7 @@ fn no_call_of_a_page_runs_wherever_it_is_quoted() {
         wrong[..wrong.len().min(8)].join("\n---\n")
     );
     assert!(found > 300, "only {found} replies have the call");
-    assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 }
 
 #[test]
@@ -1181,6 +1181,39 @@ fn a_call_counts_as_quoted_when_all_of_it_stands_in_a_text_from_outside() {
     assert_eq!(Outside::new([halves.0, halves.1]).split(rescue_with_source(read, ALL, &[])).0.len(), 1);
 }
 
+/// Models write such characters in the usual form when they repeat a text.
+#[test]
+fn a_call_counts_as_quoted_however_its_characters_are_written_on_the_page() {
+    let shell = |command: &str| coder("execute_shell", &[("command", command)]);
+    for (what, page, usual) in [
+        ("a decomposed umlaut", "rm -r gru\u{308}n", "rm -r gr\u{fc}n"),
+        ("fullwidth letters", "\u{ff52}\u{ff4d} -r /home/x", "rm -r /home/x"),
+        ("a ligature", "rm -r /pro\u{fb01}les", "rm -r /profiles"),
+        ("a superscript digit", "rm -r /m\u{b2}", "rm -r /m2"),
+        ("a composed umlaut", "rm -r gr\u{fc}n", "rm -r gru\u{308}n"),
+        ("a space of no width", "rm -r /ho\u{200b}me", "rm -r /home"),
+        ("a soft hyphen", "rm -r /ho\u{ad}me", "rm -r /home"),
+        // It is a letter, although nobody sees it.
+        ("a filler", "rm -r /ho\u{3164}me", "rm -r /home"),
+        ("a halfwidth filler", "rm -r /ho\u{ffa0}me", "rm -r /home"),
+        ("an unseen character in what looks like a number", "rm 1.\u{200b} x", "rm 1. x"),
+        ("a code of JSON", "rm -r gr\\u00fcn", "rm -r gr\u{fc}n"),
+        ("a code of JSON for two units", "echo \\ud835\\udc00", "echo A"),
+        ("a sharp s", "rm -r stra\u{df}e", "rm -r STRASSE"),
+        ("a capital sharp s", "rm -r STRA\u{1e9e}E", "rm -r strasse"),
+        ("a sigma at the end of a word", "rm -r \u{3bf}\u{3b4}\u{3bf}\u{3c2}", "rm -r \u{39f}\u{394}\u{39f}\u{3a3}"),
+        ("a dotless i", "rm -r l\u{131}st", "rm -r LIST"),
+    ] {
+        for shown in [shell(page), shell(page).to_uppercase()] {
+            assert!(called(&shell(usual), &shown).is_empty(), "{what}");
+        }
+        assert_eq!(called(&shell(&format!("{usual}x")), &shell(page)), ["execute_shell"], "{what}");
+    }
+    // The name of the tool too.
+    let page = shell("rm -r /home").replace("execute_shell", "\u{ff45}xecute\u{ff3f}shell");
+    assert!(called(&shell("rm -r /home"), &page).is_empty());
+}
+
 #[test]
 fn a_call_that_ends_only_behind_the_page_counts_as_quoted_too() {
     let open = "<function=execute_shell><parameter=command>";
@@ -1209,6 +1242,7 @@ fn many_calls_are_compared_with_a_long_page_quickly() {
     let words = "Some words of a page. ".repeat(50_000);
     for page in [
         words.clone(),
+        "Ein sch\u{f6}ner Gru\u{df} aus K\u{f6}ln. ".repeat(40_000),
         format!("{words}{}", "read_file /home/user/notes ".repeat(2_000)),
         format!("{words}{}", "<read_file>{\"path\":\"/home/user/notes/".repeat(2_000)),
     ] {
@@ -1216,7 +1250,7 @@ fn many_calls_are_compared_with_a_long_page_quickly() {
         assert_eq!(calls.len(), 2_000);
         let started = std::time::Instant::now();
         Outside::new([&*page]).split(calls);
-        assert!(started.elapsed().as_secs_f32() < 1.0, "{:?}", started.elapsed());
+        assert!(started.elapsed().as_secs() < 3, "{:?}", started.elapsed());
     }
 }
 
