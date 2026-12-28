@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT error AS \"error!\" FROM runs WHERE error IS NOT NULL ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "name": "error!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "error"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "32f4eb6b10b18757da78c354e623304c0208205441f6340455647055aeda9a64"
+}

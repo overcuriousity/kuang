@@ -3,6 +3,7 @@
 mod checks;
 mod clean_files;
 mod firing;
+mod measure;
 mod messages;
 mod runs;
 mod settings;
@@ -17,6 +18,7 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 
 pub use checks::*;
 pub use firing::*;
+pub use measure::*;
 pub(crate) use messages::{answer, final_answer};
 pub(crate) use runs::STOPPED_WHILE_RUNNING;
 pub use settings::*;

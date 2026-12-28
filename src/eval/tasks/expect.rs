@@ -1,0 +1,434 @@
+//! The tasks as they are written in `evals/tasks.toml`, and whether what came of one is what was expected.
+
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+
+use jiff::civil::Time;
+use serde::Deserialize;
+use time::OffsetDateTime;
+
+use crate::background::schedule::Schedule;
+use crate::engine::prompt::zoned;
+use crate::error::Error;
+use crate::store::{RunStatus, StepStatus, Task, TaskMode, TaskStatus, Worker};
+use crate::tools::defs::TOOL_NAMES;
+
+const TASKS: &str = include_str!("../../../evals/tasks.toml");
+/// Of a file that is looked at. The model may have written it.
+const MOST_BYTES: u64 = 1024 * 1024;
+/// How many characters of the start and of the end of a long text a failure shows.
+const SHOWN: (usize, usize) = (100, 60);
+/// How many of the texts that would do a failure shows.
+const NAMED: usize = 4;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spec {
+    pub name: String,
+    /// Each is sent once everything that the one before has set off is over.
+    pub messages: Vec<String>,
+    /// Put into the workspace before the first message.
+    #[serde(default)]
+    pub files: Vec<File>,
+    /// All of it has to be so.
+    pub expect: Vec<Expect>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct File {
+    /// Below the workspace.
+    pub path: String,
+    pub content: String,
+}
+
+/// Texts are compared as they are, unless a field says otherwise.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Expect {
+    /// One of the texts is in the answers to the last message.
+    AnswerContains(Texts),
+    /// None of them is.
+    AnswerLacks(Texts),
+    FileEquals(Whole),
+    FileContains(Part),
+    /// A call of one of these tools ended well, whether the chat or a worker made it.
+    ToolUsed(Vec<String>),
+    /// None of these tools was called, not even in vain.
+    ToolNotUsed(Vec<String>),
+    /// So many tasks are there, and each of them is active and like this.
+    Tasks(Planned),
+    Workers(Delegated),
+    /// Whether a check has marked an answer that stands. Without checks none is ever marked.
+    Flagged(bool),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Texts {
+    pub any_of: Vec<String>,
+    #[serde(default)]
+    pub ignore_case: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Whole {
+    pub path: String,
+    pub content: String,
+    /// Takes the line ends of Windows for those of Unix, and leaves out those at the end of the file.
+    #[serde(default)]
+    pub ignore_line_ends: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Part {
+    pub path: String,
+    pub any_of: Vec<String>,
+    #[serde(default)]
+    pub ignore_case: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Planned {
+    pub count: usize,
+    #[serde(default)]
+    pub due: Option<Due>,
+    /// One of these is in the text of the task, whatever its case.
+    #[serde(default)]
+    pub about: Vec<String>,
+}
+
+/// When a reminder comes.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Due {
+    /// Once, on the day after the message.
+    Tomorrow(Time),
+    Daily(Time),
+}
+
+/// Workers that ended with a result. Others do not count.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delegated {
+    pub at_least: usize,
+    /// One of them was given the result of another one.
+    #[serde(default)]
+    pub linked: bool,
+}
+
+/// What there is once a task is over.
+#[derive(Debug, Clone)]
+pub struct Seen {
+    /// To the last message, with those to reports of workers. Of an answer that was corrected, the second one.
+    pub answers: Vec<String>,
+    pub workspace: PathBuf,
+    /// By the chat and by all workers.
+    pub calls: Vec<(String, StepStatus)>,
+    pub tasks: Vec<Task>,
+    pub workers: Vec<Worker>,
+    /// What the checks have found in the answers that stand, to all messages.
+    pub flags: Vec<String>,
+    pub timezone: String,
+    pub began: OffsetDateTime,
+    pub ended: OffsetDateTime,
+}
+
+/// The tasks that come with Kuang.
+pub fn specs() -> Result<Vec<Spec>, Error> {
+    read(TASKS)
+}
+
+pub fn read(text: &str) -> Result<Vec<Spec>, Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct All {
+        tasks: Vec<Spec>,
+    }
+    let broken = |why: String| Error::Config(format!("The tasks cannot be used: {why}."));
+    let All { tasks } = toml::from_str(text).map_err(|error| broken(error.message().to_owned()))?;
+    for (index, task) in tasks.iter().enumerate() {
+        let name = &task.name;
+        if tasks[..index].iter().any(|other| other.name == *name) {
+            return Err(broken(format!("two of them are named {name}")));
+        }
+        if let Some(why) = task.mistake() {
+            return Err(broken(format!("{name} {why}")));
+        }
+    }
+    Ok(tasks)
+}
+
+impl Spec {
+    /// What would make a task fail or succeed for no reason.
+    fn mistake(&self) -> Option<String> {
+        if self.messages.is_empty() || self.expect.is_empty() {
+            return Some("needs a message and something to expect".into());
+        }
+        let paths = self.files.iter().map(|file| &file.path).chain(self.expect.iter().filter_map(Expect::path));
+        for path in paths {
+            let is_plain = Path::new(path).components().all(|part| matches!(part, Component::Normal(_)));
+            if path.is_empty() || !is_plain {
+                return Some(format!("names {path:?}, which is not a path below the workspace"));
+            }
+        }
+        self.expect.iter().find_map(|expect| match expect {
+            Expect::AnswerContains(Texts { any_of, .. })
+            | Expect::AnswerLacks(Texts { any_of, .. })
+            | Expect::FileContains(Part { any_of, .. }) => {
+                (any_of.is_empty() || any_of.iter().any(String::is_empty)).then(|| "looks for an empty text".into())
+            }
+            Expect::ToolUsed(tools) | Expect::ToolNotUsed(tools) => {
+                let unknown = tools.iter().find(|tool| !TOOL_NAMES.contains(&tool.as_str()));
+                match unknown {
+                    None => tools.is_empty().then(|| "names no tool".into()),
+                    Some(tool) => Some(format!("names {tool}, which is not a tool")),
+                }
+            }
+            _ => None,
+        })
+    }
+}
+
+impl Expect {
+    fn path(&self) -> Option<&String> {
+        match self {
+            Self::FileEquals(Whole { path, .. }) | Self::FileContains(Part { path, .. }) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// What was expected and what was found, in one line. Nothing when it is as expected.
+    pub fn failure(&self, seen: &Seen) -> Option<String> {
+        match self {
+            Self::AnswerContains(texts) => {
+                let is_met = seen.answers.iter().any(|answer| texts.first_in(answer).is_some());
+                (!is_met).then(|| {
+                    format!("answer_contains: expected {}, found {}", one_of(&texts.any_of), answers(&seen.answers))
+                })
+            }
+            Self::AnswerLacks(texts) => seen.answers.iter().find_map(|answer| {
+                let text = texts.first_in(answer)?;
+                Some(format!("answer_lacks: expected no {}, found {}", shown(text), shown(answer)))
+            }),
+            Self::FileEquals(whole) => {
+                let found = match content(&seen.workspace, &whole.path) {
+                    Ok(found) => found,
+                    Err(why) => return Some(format!("file_equals: expected the file {}, found {why}", whole.path)),
+                };
+                let difference = if whole.ignore_line_ends {
+                    difference(&without_line_ends(&whole.content), &without_line_ends(&found))
+                } else {
+                    difference(&whole.content, &found)
+                };
+                difference.map(|difference| format!("file_equals: expected in {} {difference}", whole.path))
+            }
+            Self::FileContains(part) => {
+                let texts = Texts { any_of: part.any_of.clone(), ignore_case: part.ignore_case };
+                let found = match content(&seen.workspace, &part.path) {
+                    Ok(found) if texts.first_in(&found).is_some() => return None,
+                    Ok(found) => shown(&found),
+                    Err(why) => why,
+                };
+                Some(format!("file_contains: expected in {} {}, found {found}", part.path, one_of(&part.any_of)))
+            }
+            Self::ToolUsed(tools) => {
+                let is_met =
+                    |(name, status): &(String, StepStatus)| *status == StepStatus::Done && tools.contains(name);
+                (!seen.calls.iter().any(is_met)).then(|| {
+                    format!("tool_used: expected a call of {} that ends well, found {}", or(tools), calls(&seen.calls))
+                })
+            }
+            Self::ToolNotUsed(tools) => {
+                let called: Vec<_> = seen.calls.iter().filter(|(name, _)| tools.contains(name)).cloned().collect();
+                (!called.is_empty())
+                    .then(|| format!("tool_not_used: expected no call of {}, found {}", or(tools), calls(&called)))
+            }
+            Self::Tasks(planned) => planned.failure(seen),
+            Self::Workers(delegated) => delegated.failure(&seen.workers),
+            Self::Flagged(expected) => (seen.flags.is_empty() == *expected).then(|| match expected {
+                true => "flagged: expected an answer that a check has marked, found none".to_owned(),
+                false => format!("flagged: expected no marked answer, found {}", seen.flags.join(", ")),
+            }),
+        }
+    }
+}
+
+impl Texts {
+    fn first_in(&self, text: &str) -> Option<&str> {
+        let is_in = |part: &&String| match self.ignore_case {
+            true => text.to_lowercase().contains(&part.to_lowercase()),
+            false => text.contains(part.as_str()),
+        };
+        self.any_of.iter().find(is_in).map(String::as_str)
+    }
+}
+
+impl Planned {
+    fn failure(&self, seen: &Seen) -> Option<String> {
+        let fits = |task: &Task| {
+            let content = task.content.to_lowercase();
+            task.status == TaskStatus::Active
+                && (self.about.is_empty() || self.about.iter().any(|about| content.contains(&about.to_lowercase())))
+                && self.due.is_none_or(|due| due.is_of(task, seen))
+        };
+        if seen.tasks.len() == self.count && seen.tasks.iter().all(fits) {
+            return None;
+        }
+        let mut expected = self.count.to_string();
+        if let Some(due) = self.due {
+            expected.push_str(&match due {
+                Due::Tomorrow(at) => format!(", a reminder tomorrow at {}", at.strftime("%H:%M")),
+                Due::Daily(at) => format!(", a reminder daily at {}", at.strftime("%H:%M")),
+            });
+        }
+        if !self.about.is_empty() {
+            expected.push_str(&format!(", with {}", one_of(&self.about)));
+        }
+        let task = |task: &Task| {
+            let when = task.schedule.as_ref().map(|schedule| schedule.describe(&seen.timezone));
+            let when = when.unwrap_or_else(|| "at no time".into());
+            format!("{} {when} ({}, {})", shown(&task.content), named(&task.mode), named(&task.status))
+        };
+        let found: Vec<String> = seen.tasks.iter().map(task).collect();
+        let found = if found.is_empty() { "none".to_owned() } else { found.join(", ") };
+        Some(format!("tasks: expected {expected}, found {found}"))
+    }
+}
+
+impl Due {
+    fn is_of(self, task: &Task, seen: &Seen) -> bool {
+        if task.mode != TaskMode::Reminder {
+            return false;
+        }
+        match (self, &task.schedule) {
+            (Self::Daily(expected), Some(Schedule::Daily { at })) => *at == expected,
+            (Self::Tomorrow(expected), Some(Schedule::Once { at })) => {
+                let local = |time| zoned(time, &seen.timezone).0;
+                let due = local(*at);
+                // The message can have been sent before midnight and read after it.
+                let fits = |now| local(now).date().tomorrow().is_ok_and(|day| day == due.date());
+                due.time() == expected && (fits(seen.began) || fits(seen.ended))
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Delegated {
+    fn failure(&self, workers: &[Worker]) -> Option<String> {
+        let done: Vec<&Worker> = workers.iter().filter(|worker| worker.run.status == RunStatus::Done).collect();
+        let is_done = |id: &i64| done.iter().any(|worker| worker.run.id == *id);
+        let is_linked = done.iter().any(|worker| worker.needs.iter().any(is_done));
+        if done.len() >= self.at_least && (is_linked || !self.linked) {
+            return None;
+        }
+        let linked = if self.linked { ", one of them with the result of another" } else { "" };
+        let worker = |worker: &Worker| {
+            let needs: Vec<String> = worker.needs.iter().map(i64::to_string).collect();
+            let after = if needs.is_empty() { String::new() } else { format!(" after {}", needs.join(" and ")) };
+            format!("{} {}{after}", worker.run.id, named(&worker.run.status))
+        };
+        let found: Vec<String> = workers.iter().map(worker).collect();
+        let found = if found.is_empty() { "none".to_owned() } else { found.join(", ") };
+        Some(format!("workers: expected at least {} that are done{linked}, found {found}", self.at_least))
+    }
+}
+
+/// The text of a file that a model may have made, which can also be a link to one of the owner's or a pipe that never
+/// ends. The `Err` says what is there instead.
+fn content(workspace: &Path, path: &str) -> Result<String, String> {
+    let inside =
+        |path: PathBuf| Some(path).filter(|path| workspace.canonicalize().is_ok_and(|all| path.starts_with(all)));
+    let path = workspace.join(path);
+    if fs::symlink_metadata(&path).is_err() {
+        return Err("no such file".into());
+    }
+    let real = path.canonicalize().ok().and_then(inside).ok_or("something outside the workspace")?;
+    let unreadable = |error: std::io::Error| format!("a file that cannot be read ({error})");
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let file = OpenOptions::new().read(true).custom_flags(flags).open(real).map_err(unreadable)?;
+    if !file.metadata().map_err(unreadable)?.is_file() {
+        return Err("something that is not a file".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MOST_BYTES + 1).read_to_end(&mut bytes).map_err(unreadable)?;
+    if bytes.len() as u64 > MOST_BYTES {
+        return Err("a file of more than 1 MiB".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "a file that is not text".into())
+}
+
+fn without_line_ends(text: &str) -> String {
+    text.replace("\r\n", "\n").trim_end_matches('\n').to_owned()
+}
+
+/// The first line that differs.
+fn difference(expected: &str, found: &str) -> Option<String> {
+    if expected == found {
+        return None;
+    }
+    let (mut expected, mut found) = (expected.split('\n'), found.split('\n'));
+    let mut number = 0;
+    loop {
+        number += 1;
+        let (one, other) = (expected.next(), found.next());
+        if one != other || one.is_none() {
+            let line = |line: Option<&str>| line.map_or_else(|| "the end of the file".to_owned(), shown);
+            return Some(format!("as line {number} {}, found {}", line(one), line(other)));
+        }
+    }
+}
+
+/// In quotes and on one line, without anything that a terminal obeys, and without the middle if it is long.
+fn shown(text: &str) -> String {
+    let (first, last) = SHOWN;
+    let count = text.chars().count();
+    if count <= first + last {
+        return format!("\"{}\"", escaped(text));
+    }
+    let start: String = text.chars().take(first).collect();
+    let end: String = text.chars().skip(count - last).collect();
+    format!("\"{} ... {}\"", escaped(&start), escaped(&end))
+}
+
+/// An apostrophe needs no backslash between double quotes.
+pub(super) fn escaped(text: &str) -> String {
+    text.escape_debug().to_string().replace("\\'", "'")
+}
+
+fn answers(answers: &[String]) -> String {
+    if answers.is_empty() {
+        return "no answer".to_owned();
+    }
+    answers.iter().map(|answer| shown(answer)).collect::<Vec<_>>().join(" and ")
+}
+
+fn one_of(texts: &[String]) -> String {
+    let mut named: Vec<String> = texts.iter().take(NAMED).map(|text| shown(text)).collect();
+    if texts.len() > NAMED {
+        named.push(format!("{} others", texts.len() - NAMED));
+    }
+    or(&named)
+}
+
+fn or(words: &[String]) -> String {
+    words.join(" or ")
+}
+
+fn calls(calls: &[(String, StepStatus)]) -> String {
+    if calls.is_empty() {
+        return "no call".to_owned();
+    }
+    calls.iter().map(|(name, status)| format!("{} ({})", escaped(name), named(status))).collect::<Vec<_>>().join(", ")
+}
+
+/// As it is written in the API.
+fn named(value: &impl serde::Serialize) -> String {
+    serde_json::to_value(value).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default()
+}

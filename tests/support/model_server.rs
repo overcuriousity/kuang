@@ -146,6 +146,11 @@ impl ModelServer {
 }
 
 async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response<Body> {
+    if body.is_empty() {
+        // Whether the server is there, which takes none of the replies.
+        inner.lock().unwrap().seen.push((uri.path().to_owned(), headers));
+        return respond(200, "application/json", br#"{"data":[]}"#.to_vec());
+    }
     let open = Open::new(&inner);
     let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let usage = request["stream_options"]["include_usage"] == json!(true);

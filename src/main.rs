@@ -11,6 +11,7 @@ use kuang::config::{APP, Settings};
 use kuang::config_file::{deployment, read, settings};
 use kuang::sandbox::{self, Sandbox, policy};
 use kuang::service::Service;
+use kuang::signals::stop_on_signal;
 use kuang::{Error, app, beside_service, client, db, eval};
 use oc_kit::OcError;
 use oc_kit::config::OcConfig;
@@ -18,7 +19,6 @@ use oc_kit::identity::{password, users};
 use sqlx::SqlitePool;
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
-use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -277,20 +277,4 @@ fn spawn_watchdog() {
             let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
         }
     });
-}
-
-/// Cancelled once the process is asked to stop. The signals are caught from here on.
-fn stop_on_signal() -> Result<CancellationToken, Error> {
-    let mut terminate = signal(SignalKind::terminate()).map_err(OcError::internal)?;
-    let mut interrupt = signal(SignalKind::interrupt()).map_err(OcError::internal)?;
-    let stopping = CancellationToken::new();
-    let stop = stopping.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = terminate.recv() => {},
-            _ = interrupt.recv() => {},
-        }
-        stop.cancel();
-    });
-    Ok(stopping)
 }

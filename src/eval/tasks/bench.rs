@@ -1,0 +1,364 @@
+//! Lets the model do one task in a server of its own: a fresh data directory, no port, and nobody but this to talk to.
+
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use oc_kit::OcError;
+use oc_kit::config::OcConfig;
+use oc_kit::identity::users::{self, User};
+use time::OffsetDateTime;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::Switch;
+use super::expect::{Seen, Spec, escaped};
+use crate::config::{APP, Permission, Settings, secrets};
+use crate::error::Error;
+use crate::llm::{LlmError, NamedBackend, Pool, PoolError};
+use crate::sandbox::{Sandbox, policy};
+use crate::service::{Sent, Service};
+use crate::store::{Cost, Origin, RunKind, RunStatus, StepStatus, Store, TaskFilter};
+use crate::tools::redact::Redactor;
+use crate::{app, db};
+
+/// Not `/tmp`, where commands may do as they like, so that no data can be there.
+const PLACE: &str = "/var/tmp";
+const WEB_TOOLS: [&str; 2] = ["search_web", "fetch_url"];
+/// How often is looked whether a task is over.
+const LOOK: Duration = Duration::from_millis(50);
+/// How long is waited for what was cancelled.
+const LET_GO: Duration = Duration::from_secs(5);
+
+/// What all runs have in common.
+pub struct Bench {
+    cfg: OcConfig,
+    settings: Settings,
+    /// Commands must reach none of these, besides the fresh data directory.
+    protected: Vec<PathBuf>,
+    exe: PathBuf,
+    redactor: Redactor,
+    /// What a run says that has failed because no model will answer the others either.
+    hopeless: Vec<String>,
+    /// How long a task may take.
+    pub limit: Duration,
+    /// Leave the directories where they are.
+    pub keep: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Measured {
+    pub took: Duration,
+    pub cost: Cost,
+    /// How many calls the owner would have been asked about. They were declined.
+    pub declined: u32,
+    /// Nothing if the task was done as expected.
+    pub failures: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    Measured(Measured),
+    /// No model answers. This is why.
+    Hopeless(String),
+    Stopped,
+}
+
+impl Bench {
+    /// `exe` is the program of Kuang, which confines the commands. Nothing in the configured data directory is opened.
+    pub fn new(cfg: OcConfig, settings: Settings, config: Option<&Path>, exe: PathBuf) -> Result<Self, Error> {
+        let mut settings = settings;
+        for tool in WEB_TOOLS {
+            settings.tools.insert(tool.to_owned(), Permission::Deny);
+        }
+        // Commands that could reach the web would be another way there.
+        settings.sandbox.network = false;
+        // Those are folders of the owner, and no task needs them.
+        settings.sandbox.write_paths.clear();
+        // Its thresholds are in the configured database, and without one it changes nothing.
+        settings.decision = None;
+        let mut protected = policy::protected(&cfg.data_dir(APP), config);
+        protected.extend(policy::secret_files(config)?);
+        let redactor = Redactor::new(secrets(&cfg, &settings));
+        let hopeless = pool(&settings, &settings.roles.base)?
+            .hosts()
+            .flat_map(|(name, host)| {
+                [LlmError::Unreachable, LlmError::Unauthorized]
+                    .map(|error| PoolError { error, backend: name.to_owned(), host: host.clone() }.to_string())
+            })
+            .collect();
+        let limit = Duration::from_secs(super::SECONDS.into());
+        Ok(Self { cfg, settings, protected, exe, redactor, hopeless, limit, keep: false })
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// An error if no backend of the role answers, or if commands cannot be run here.
+    pub async fn check(&self, roles: &[&[String]]) -> Result<(), Error> {
+        let place = Path::new(PLACE).join(APP);
+        let sandbox = Sandbox::new(self.exe.clone(), self.policy(&place)?, place.clone());
+        sandbox.shell_available().map_err(|reason| Error::Config(reason.to_string()))?;
+        for role in roles {
+            let mut failure = None;
+            let mut is_there = false;
+            for named in backends(&self.settings, role)? {
+                is_there |= named.backend.reachable().await;
+                if is_there {
+                    break;
+                }
+                let name = named.config.name.clone();
+                let host = Pool::new(vec![named]).hosts().map(|(_, host)| host).collect();
+                failure = Some(PoolError { error: LlmError::Unreachable, backend: name, host });
+            }
+            if let Some(failure) = failure.filter(|_| !is_there) {
+                return Err(Error::Config(failure.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The rules of the server, with this data directory.
+    fn policy(&self, data: &Path) -> Result<policy::Policy, Error> {
+        let mut protected = self.protected.clone();
+        protected.push(data.to_owned());
+        policy::build(&self.settings.sandbox, &data.join("workspace"), &protected)
+    }
+
+    pub async fn measure(
+        &self,
+        spec: &Spec,
+        switches: &[(&Switch, bool)],
+        stopping: &CancellationToken,
+    ) -> Result<Outcome, Error> {
+        let mut settings = self.settings.clone();
+        for (switch, on) in switches {
+            (switch.set)(&mut settings, *on);
+        }
+        let place = Place::new(self.keep)?;
+        let workspace = place.path.join("workspace");
+        put_files(spec, &workspace).map_err(|error| {
+            Error::Config(format!("The files of the task {} cannot be written: {error}.", spec.name))
+        })?;
+        let db = db::open(&place.path).await?;
+        let owner = settings.owner.trim();
+        let user = users::create(&db, owner, owner, true, None, OffsetDateTime::now_utc()).await?;
+        let sandbox = Sandbox::new(self.exe.clone(), self.policy(&place.path)?, workspace.clone());
+        let timezone = settings.timezone.clone();
+        let service = app::service(&self.cfg, Arc::new(settings), &place.path, db.clone(), sandbox)?;
+        service.resume().await?;
+        let mut server = Server { service, store: Store::new(db.clone()), user, thread: 0, declined: 0 };
+        let done = self.work(&mut server, spec, workspace, timezone, stopping).await;
+        // Also after an error, so that nothing of it still runs beside the next one.
+        server.end().await;
+        db.close().await;
+        done
+    }
+
+    async fn work(
+        &self,
+        server: &mut Server,
+        spec: &Spec,
+        workspace: PathBuf,
+        timezone: String,
+        stopping: &CancellationToken,
+    ) -> Result<Outcome, Error> {
+        server.thread = server.service.open_thread(&server.user, None, Origin::Terminal).await?.id;
+        let (began, start) = (OffsetDateTime::now_utc(), Instant::now());
+        let deadline = start + self.limit;
+        let mut last = 0;
+        let mut in_time = true;
+        for message in &spec.messages {
+            match server.service.send(&server.user, server.thread, message, None).await? {
+                Sent::Run(run) => last = run,
+                Sent::Reply(reply) => {
+                    return Err(Error::Config(format!("The task {} sends a command: {reply}", spec.name)));
+                }
+            }
+            tokio::select! {
+                biased;
+                () = stopping.cancelled() => return Ok(Outcome::Stopped),
+                over = tokio::time::timeout_at(deadline, server.until_over()) => match over {
+                    Ok(over) => over?,
+                    Err(_) => in_time = false,
+                },
+            }
+            if !in_time {
+                break;
+            }
+        }
+        let (took, ended) = (start.elapsed(), OffsetDateTime::now_utc());
+        // Before anything is read: a command that still runs could change it.
+        server.stop_all().await?;
+        let errors = server.store.run_errors().await?;
+        if let Some(error) = errors.iter().find(|error| self.hopeless.contains(error)) {
+            return Ok(Outcome::Hopeless(error.clone()));
+        }
+        let mut failures = Vec::new();
+        if in_time {
+            let (seen, failed) = server.seen(last, workspace, timezone, began, ended).await?;
+            failures.extend(failed);
+            failures.extend(spec.expect.iter().filter_map(|expect| expect.failure(&seen)));
+        } else {
+            failures.push(format!("expected an end within {} s, found it still at work", self.limit.as_secs_f64()));
+        }
+        // A server can repeat its key in an answer.
+        let failures = failures.iter().map(|failure| self.redactor.clean(failure)).collect();
+        let cost = server.store.cost().await?;
+        Ok(Outcome::Measured(Measured { took, cost, declined: server.declined, failures }))
+    }
+}
+
+struct Server {
+    service: Service,
+    /// For reading only, because the server does not notice what another one than its own changes.
+    store: Store,
+    user: User,
+    thread: i64,
+    declined: u32,
+}
+
+impl Server {
+    async fn until_over(&mut self) -> Result<(), Error> {
+        while self.store.is_busy(OffsetDateTime::now_utc()).await? {
+            self.decline().await?;
+            tokio::time::sleep(LOOK).await;
+        }
+        Ok(())
+    }
+
+    /// Says no to every call that waits for the owner.
+    async fn decline(&mut self) -> Result<(), Error> {
+        let mut waiting = Vec::new();
+        for run in self.service.runs(&self.user, self.thread, None).await? {
+            if run.status == RunStatus::Waiting {
+                waiting.extend(self.store.open_steps(run.id).await?);
+            }
+        }
+        let workers = self.service.open_workers(&self.user, self.thread).await?;
+        waiting.extend(workers.into_iter().filter_map(|worker| worker.approval));
+        for step in waiting.into_iter().filter(|step| step.status == StepStatus::Waiting) {
+            match self.service.decide(&self.user, step.id, false).await {
+                Ok(()) => self.declined += 1,
+                Err(Error::RunEnded | Error::Kit(OcError::Conflict(_))) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Cancels what is under way, and waits for a while until it is.
+    async fn stop_all(&self) -> Result<(), Error> {
+        let start = Instant::now();
+        while self.store.is_busy(OffsetDateTime::now_utc()).await? && start.elapsed() < LET_GO {
+            for worker in self.service.open_workers(&self.user, self.thread).await? {
+                self.service.cancel(&self.user, worker.worker.run.id).await?;
+            }
+            if let Some(run) = self.service.open_run(&self.user, self.thread).await? {
+                self.service.cancel(&self.user, run).await?;
+            }
+            tokio::time::sleep(LOOK).await;
+        }
+        Ok(())
+    }
+
+    async fn end(&self) {
+        if let Err(error) = self.stop_all().await {
+            tracing::warn!(%error, "not everything could be cancelled");
+        }
+        self.service.shutdown().await;
+    }
+
+    /// What there is, and why runs of the chat have failed.
+    async fn seen(
+        &self,
+        last: i64,
+        workspace: PathBuf,
+        timezone: String,
+        began: OffsetDateTime,
+        ended: OffsetDateTime,
+    ) -> Result<(Seen, Vec<String>), Error> {
+        let (mut answers, mut flags, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+        for run in self.service.runs(&self.user, self.thread, Some(0)).await? {
+            if run.kind != RunKind::Chat {
+                continue;
+            }
+            let detail = self.service.run(&self.user, run.id).await?;
+            flags.extend(detail.flags.iter().map(|flag| flag.question.as_str().to_owned()));
+            answers.extend(detail.reply.filter(|_| run.id >= last).map(|reply| reply.text));
+            if run.status == RunStatus::Failed {
+                let why = run.error.unwrap_or_default();
+                failed.push(format!("expected an answer, found a run that failed: {}", escaped(&why)));
+            }
+        }
+        let seen = Seen {
+            answers,
+            workspace,
+            calls: self.store.all_calls().await?,
+            tasks: self.store.tasks_in(self.thread, TaskFilter::All).await?,
+            workers: self.store.workers_in(self.thread, false).await?,
+            flags,
+            timezone,
+            began,
+            ended,
+        };
+        Ok((seen, failed))
+    }
+}
+
+/// A new data directory, which is removed when this is dropped.
+struct Place {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Place {
+    fn new(keep: bool) -> Result<Self, Error> {
+        let path = Path::new(PLACE).join(format!("{APP}-eval-{}", Uuid::new_v4().simple()));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|error| Error::Config(format!("The directory {} cannot be created: {error}.", path.display())))?;
+        if keep {
+            eprintln!("The next run is in {}.", path.display());
+        }
+        Ok(Self { path, keep })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        if let Err(error) = fs::remove_dir_all(&self.path) {
+            eprintln!("The directory {} cannot be removed: {error}. Remove it yourself.", self.path.display());
+        }
+    }
+}
+
+fn put_files(spec: &Spec, workspace: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(workspace)?;
+    for file in &spec.files {
+        let path = workspace.join(&file.path);
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        fs::write(path, &file.content)?;
+    }
+    Ok(())
+}
+
+fn backends(settings: &Settings, role: &[String]) -> Result<Vec<Arc<NamedBackend>>, Error> {
+    let configs = role.iter().filter_map(|name| settings.backends.iter().find(|config| config.name == *name));
+    configs.map(|config| NamedBackend::new(config).map(Arc::new)).collect()
+}
+
+/// To say whom a role asks.
+pub(super) fn pool(settings: &Settings, role: &[String]) -> Result<Pool, Error> {
+    Ok(Pool::new(backends(settings, role)?))
+}

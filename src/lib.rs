@@ -16,6 +16,7 @@ pub mod llm;
 pub mod matrix;
 pub mod sandbox;
 pub mod service;
+pub mod signals;
 pub mod state;
 pub mod store;
 pub mod streams;
