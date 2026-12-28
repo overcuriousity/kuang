@@ -1,0 +1,27 @@
+<section class="kg-workers" id="kg-workers" aria-label="Workers" tabindex="0" data-keyed>
+{%- if !workers.is_empty() %}
+{%- if !approvals.is_empty() %}
+<p class="kg-count" id="kg-worker-count">{{ count() }}, {{ approvals.len() }} waiting for approval</p>
+{%- endif %}
+<div class="kg-approvals" id="kg-approvals" data-keyed>
+{%- for approval in approvals %}
+{{ approval }}
+{%- endfor %}
+</div>
+<details id="kg-worker-list" open data-keyed>
+<summary id="kg-worker-summary">{% if approvals.is_empty() %}{{ count() }}{% else %}All workers{% endif %}</summary>
+<ul role="list" id="kg-worker-rows" data-keyed>
+{%- for worker in workers %}
+<li id="worker-{{ worker.id }}">
+  <span class="kg-worker__about"><a class="oc-link--data" id="run-of-{{ worker.id }}" href="/runs/{{ worker.id }}">Worker {{ worker.id }}</a>
+  {{ worker.state }}
+  <span class="oc-muted"><span class="oc-sr-only">Age: </span>{{ worker.age }}</span></span>
+  <span class="kg-worker__for"><span class="kg-worker__objective">{{ worker.objective }}</span>
+  <a class="oc-link--data" id="workflow-of-{{ worker.id }}" href="/workflows/{{ worker.workflow }}">Workflow {{ worker.workflow }}</a></span>
+  <form method="post" action="/runs/{{ worker.id }}/cancel"><button type="submit" class="oc-btn" id="cancel-{{ worker.id }}" hx-post="/runs/{{ worker.id }}/cancel" hx-swap="none" hx-sync="this:drop">Cancel<span class="oc-sr-only"> worker {{ worker.id }}</span></button></form>
+</li>
+{%- endfor %}
+</ul>
+</details>
+{%- endif %}
+</section>

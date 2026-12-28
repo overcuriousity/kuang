@@ -1,0 +1,156 @@
+//! What an update makes of a database that is in use.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::collections::BTreeSet;
+
+use sqlx::{AssertSqlSafe, SqlitePool};
+use support::add_user;
+
+const STAGE_ONE: [&str; 6] = ["threads", "runs", "steps", "messages", "summaries", "clean_files"];
+const FIRST_OF_STAGE_TWO: i64 = 20_261_227_000_000;
+
+/// The database as the server of stage one left it.
+async fn stage_one(dir: &std::path::Path) -> SqlitePool {
+    let pool = oc_kit::db::connect(dir, "kuang.sqlite").await.unwrap();
+    oc_kit::db::migrate_kit(&pool).await.unwrap();
+    let mut old = sqlx::migrate!("./migrations");
+    old.migrations.to_mut().retain(|migration| migration.version < FIRST_OF_STAGE_TWO);
+    assert_eq!(old.migrations.len(), 2);
+    old.set_ignore_missing(true);
+    old.run(&pool).await.unwrap();
+    pool
+}
+
+async fn fill(pool: &SqlitePool) {
+    let alice = add_user(pool, "alice").await;
+    let eve = add_user(pool, "eve").await;
+    let statements = format!(
+        r#"
+        INSERT INTO threads VALUES
+          (3, {alice}, 'garden', 'web', '2026-12-26T10:00:00Z', '2026-12-26T10:05:00.5Z'),
+          (4, {alice}, 'empty', 'terminal', '2026-12-26T11:00:00Z', '2026-12-26T11:00:00Z'),
+          (9, {eve}, 'garden', 'web', '2026-12-26T12:00:00Z', '2026-12-26T12:00:00Z');
+        INSERT INTO runs VALUES
+          (5, 3, 'chat', 'done', 'met', NULL, 1, 4, 900, 1200, '2026-12-26T10:00:00Z', '2026-12-26T10:01:00Z'),
+          (6, 3, 'chat', 'waiting', 'unknown', NULL, 1, 1, 80, 30, '2026-12-26T10:02:00Z', NULL),
+          (8, 9, 'chat', 'failed', 'not_met', 'It broke.', 0, 0, 0, 0, '2026-12-26T12:00:00Z', '2026-12-26T12:00:01Z');
+        INSERT INTO steps VALUES
+          (11, 5, 1, 'model', 'done', 'model', NULL, '{{}}', 'ok', 'local', 700, 200, 0, '2026-12-26T10:00:00Z',
+           '2026-12-26T10:00:10Z'),
+          (12, 5, 2, 'tool', 'unknown', 'fetch_url', 'c1', '{{"url":"x"}}', NULL, NULL, 0, 0, 1,
+           '2026-12-26T10:00:11Z', '2026-12-26T10:00:12Z'),
+          (13, 6, 1, 'tool', 'waiting', 'execute_shell', 'c2', '{{"command":"ls"}}', NULL, NULL, 0, 0, 0,
+           '2026-12-26T10:02:01Z', NULL);
+        INSERT INTO messages VALUES
+          (21, 3, 5, 'user', 'What grows?', NULL, NULL, 0, 0, '2026-12-26T10:03:00Z', '2026-12-26T10:00:00Z'),
+          (22, 3, 5, 'assistant', '', '[{{"id":"c1","name":"fetch_url","arguments":"{{}}"}}]', NULL, 0, 0, NULL,
+           '2026-12-26T10:00:10Z'),
+          (23, 3, 5, 'tool', 'Moss.', NULL, 'c1', 0, 1, NULL, '2026-12-26T10:00:12Z'),
+          (25, 3, 6, 'user', 'Look.', NULL, NULL, 1, 0, NULL, '2026-12-26T10:02:00Z'),
+          (24, 9, 8, 'user', 'Hello', NULL, NULL, 0, 0, NULL, '2026-12-26T12:00:00Z');
+        INSERT INTO summaries VALUES (31, 3, 'Moss grows.', 1, 1, '2026-12-26T10:03:00Z');
+        INSERT INTO clean_files VALUES ('/work/a.txt', 'abc');
+        "#
+    );
+    sqlx::raw_sql(AssertSqlSafe(statements)).execute(pool).await.unwrap();
+}
+
+async fn columns(pool: &SqlitePool, table: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT name FROM pragma_table_info(?)").bind(table).fetch_all(pool).await.unwrap()
+}
+
+/// Each row as text that also tells the types of its values apart.
+async fn rows(pool: &SqlitePool, table: &str, columns: &[String]) -> Vec<String> {
+    let values: Vec<String> = columns.iter().map(|column| format!("'{column}=' || quote({column})")).collect();
+    let query = format!("SELECT {} FROM {table} ORDER BY rowid", values.join(" || ' ' || "));
+    sqlx::query_scalar(AssertSqlSafe(query)).fetch_all(pool).await.unwrap()
+}
+
+/// Without those that SQLite makes for a constraint, which are named by their number.
+async fn indexes(pool: &SqlitePool) -> BTreeSet<String> {
+    let query = "SELECT name FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL";
+    sqlx::query_scalar(query).fetch_all(pool).await.unwrap().into_iter().collect()
+}
+
+#[tokio::test]
+async fn a_stage_one_database_keeps_everything() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = stage_one(dir.path()).await;
+    fill(&pool).await;
+    let old_indexes = indexes(&pool).await;
+    assert!(old_indexes.contains("runs_open"), "{old_indexes:?}");
+    let mut before = Vec::new();
+    for table in STAGE_ONE {
+        let columns = columns(&pool, table).await;
+        let rows = rows(&pool, table, &columns).await;
+        assert!(!rows.is_empty(), "{table}");
+        before.push((table, columns, rows));
+    }
+    pool.close().await;
+
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+
+    for (table, columns, old) in before {
+        assert_eq!(rows(&pool, table, &columns).await, old, "{table}");
+    }
+    let new_indexes = indexes(&pool).await;
+    assert!(old_indexes.is_subset(&new_indexes), "{old_indexes:?} {new_indexes:?}");
+    let seen: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT id, seen_message FROM threads ORDER BY id").fetch_all(&pool).await.unwrap();
+    assert_eq!(seen, [(3, 25), (4, 0), (9, 24)]);
+    let hops: Vec<i64> = sqlx::query_scalar("SELECT hops FROM runs").fetch_all(&pool).await.unwrap();
+    assert_eq!(hops, [0, 0, 0]);
+
+    let broken = sqlx::query("PRAGMA foreign_key_check").fetch_all(&pool).await.unwrap();
+    assert!(broken.is_empty());
+    let wrong = "INSERT INTO runs (thread_id, kind, status, created_at) VALUES (999, 'chat', 'done', '')";
+    let refused = sqlx::query(wrong).execute(&pool).await.unwrap_err();
+    assert!(refused.as_database_error().unwrap().is_foreign_key_violation(), "{refused}");
+}
+
+#[tokio::test]
+async fn every_reference_names_a_table_that_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+
+    let found: Vec<(String, String, String)> = sqlx::query_as(
+        r#"SELECT t.name, f."from", f."table" FROM sqlite_schema t, pragma_foreign_key_list(t.name) f
+           WHERE t.type = 'table' AND t.name NOT LIKE 'oc!_%' ESCAPE '!'"#,
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+
+    let found: BTreeSet<_> = found.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())).collect();
+    let expected = [
+        ("messages", "run_id", "runs"),
+        ("messages", "thread_id", "threads"),
+        ("runs", "thread_id", "threads"),
+        ("steps", "run_id", "runs"),
+        ("summaries", "thread_id", "threads"),
+        ("tasks", "asked_run", "runs"),
+        ("tasks", "thread_id", "threads"),
+        ("thread_settings", "thread_id", "threads"),
+        ("threads", "user_id", "oc_users"),
+        ("worker_needs", "needs", "workers"),
+        ("worker_needs", "run_id", "workers"),
+        ("workers", "parent_run", "runs"),
+        ("workers", "run_id", "runs"),
+        ("workers", "workflow_id", "workflows"),
+        ("workflows", "parent_run", "runs"),
+        ("workflows", "report_run", "runs"),
+        ("workflows", "task_id", "tasks"),
+        ("workflows", "thread_id", "threads"),
+    ];
+    assert_eq!(found, BTreeSet::from(expected));
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_schema WHERE name LIKE 'new!_%' ESCAPE '!' OR sql LIKE '%new!_%' ESCAPE '!'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}

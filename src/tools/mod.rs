@@ -1,4 +1,5 @@
 pub mod args;
+mod consent;
 pub mod defs;
 mod files;
 mod html;
@@ -6,18 +7,26 @@ pub mod path;
 pub mod redact;
 pub mod rescue;
 mod shell;
+pub mod tasks;
+pub mod translate;
 mod web;
+pub mod workers;
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
+use oc_kit::OcError;
 use regex::Regex;
 use serde_json::{Map, Value};
+use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Permission, Settings};
+use crate::engine::scope::Scope;
+use crate::error::Error;
 use crate::sandbox::Sandbox;
-use crate::store::Store;
-use crate::tools::defs::ToolDef;
+use crate::store::{Made, Store};
+use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::web::Web;
 
@@ -41,15 +50,26 @@ pub struct Toolbox {
     defs: Vec<ToolDef>,
     /// Applied before a text is shortened, because a secret cut in two is no longer recognised.
     redactor: Redactor,
+    /// The definition of `worker_delegation` for workers, who have fewer profiles to choose from.
+    delegation_of_workers: Option<ToolDef>,
+    timezone: String,
+    /// The time of a worker that is given none.
+    worker_seconds: u32,
 }
 
-/// What a tool has to know about the run that calls it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Caller {
-    /// The run belongs to the owner and not to a guest.
-    pub owner: bool,
+/// What a tool has to know about the call and the run that makes it.
+#[derive(Debug, Clone, Copy)]
+pub struct Caller<'a> {
+    pub scope: &'a Scope,
     /// The run has seen outside content, which then may be in what it writes.
     pub outside: bool,
+    /// When the call was made or, if the owner was asked, what he was shown. Its times count from here.
+    pub said_at: OffsetDateTime,
+    pub run: i64,
+    /// The one of the assistant that holds the call.
+    pub message: i64,
+    /// The id of the call as it is saved.
+    pub call: &'a str,
 }
 
 impl Toolbox {
@@ -74,21 +94,31 @@ impl Toolbox {
             };
             usable && settings.tools.get(&def.name) != Some(&Permission::Deny)
         });
-        Self { store, sandbox, web, defs, redactor }
+        let delegation_of_workers = workers::name_profiles(&mut defs, settings);
+        // After it, because it can take a tool away.
+        tasks::name_profiles(&mut defs, settings);
+        let (timezone, worker_seconds) = (settings.timezone.clone(), settings.workers.seconds);
+        Self { store, sandbox, web, defs, redactor, delegation_of_workers, timezone, worker_seconds }
     }
 
     pub fn defs(&self) -> &[ToolDef] {
         &self.defs
     }
 
+    /// As they are for a run with this many levels of workers above it.
+    pub(crate) fn defs_at(&self, depth: u8) -> impl Iterator<Item = &ToolDef> {
+        let of_workers = self.delegation_of_workers.as_ref().filter(|_| depth > 0);
+        self.defs.iter().map(move |def| of_workers.filter(|other| other.name == def.name).unwrap_or(def))
+    }
+
     pub async fn run(
         &self,
         name: &str,
         args: &Map<String, Value>,
-        caller: Caller,
+        caller: Caller<'_>,
         cancel: &CancellationToken,
     ) -> ToolOutput {
-        let Some(def) = self.defs.iter().find(|def| def.name == name) else {
+        let Some(def) = self.defs_at(caller.scope.depth).find(|def| def.name == name) else {
             let names: Vec<&str> = self.defs.iter().map(|def| def.name.as_str()).collect();
             return ToolOutput::failed(format!("There is no tool named {name}; use one of {}.", names.join(", ")));
         };
@@ -100,14 +130,101 @@ impl Toolbox {
             ("execute_shell", _) => self.execute_shell(&args, cancel).await,
             ("read_file", _) => self.read_file(&args, cancel).await,
             ("write_file", _) => self.write_file(&args, caller.outside, cancel).await,
-            ("search_web", Some(web)) => web.search_web(&args, caller.owner, cancel).await,
-            ("fetch_url", Some(web)) => web.fetch_url(&args, caller.owner, cancel).await,
+            ("search_web", Some(web)) => web.search_web(&args, caller.scope.owner, cancel).await,
+            ("fetch_url", Some(web)) => web.fetch_url(&args, caller.scope.owner, cancel).await,
+            (WORKER_DELEGATION, _) => self.worker_delegation(&args, caller).await,
+            (TASK, _) => self.task(&args, caller).await,
             _ => ToolOutput::failed(format!("The tool {name} cannot be used; choose another one.")),
+        }
+    }
+
+    /// The answer to a call that has made this before.
+    async fn answer_for(&self, made: Made) -> Result<ToolOutput, Error> {
+        match made {
+            Made::Worker(worker) => Ok(ToolOutput::done(workers::started(worker))),
+            Made::Task(task) => self.added(task).await,
+        }
+    }
+
+    /// Where the workers and tasks of the caller belong.
+    async fn chat_thread(&self, caller: Caller<'_>) -> Result<i64, Error> {
+        match &caller.scope.worker {
+            Some(worker) => Ok(worker.thread),
+            None => Ok(self.store.run(caller.run).await?.thread_id),
         }
     }
 }
 
+/// Why a call about workers or tasks did nothing.
+pub(crate) enum Refusal {
+    Told(Cow<'static, str>),
+    /// It could be done if the task were in another state.
+    State(String),
+    Failed(Error),
+}
+
+impl Refusal {
+    /// `not_possible` is what the model is told of an error that is not its own.
+    fn told(self, run: i64, not_possible: &'static str) -> ToolOutput {
+        match self {
+            Self::Told(sentence) => ToolOutput::failed(sentence),
+            Self::State(sentence) => ToolOutput::failed(sentence),
+            Self::Failed(error) => {
+                if !matches!(error, Error::RunEnded) {
+                    tracing::error!(run, %error, "a call about workers or tasks failed");
+                }
+                ToolOutput::failed(not_possible)
+            }
+        }
+    }
+}
+
+/// For a person who has asked for it.
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Told(sentence) => OcError::Unprocessable(sentence.into_owned()).into(),
+            Refusal::State(sentence) => Self::TaskState(sentence),
+            Refusal::Failed(error) => error,
+        }
+    }
+}
+
+impl From<&'static str> for Refusal {
+    fn from(sentence: &'static str) -> Self {
+        Self::Told(sentence.into())
+    }
+}
+
+impl From<String> for Refusal {
+    fn from(sentence: String) -> Self {
+        Self::Told(sentence.into())
+    }
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Kit(OcError::Unprocessable(sentence)) => Self::Told(sentence.into()),
+            error => Self::Failed(error),
+        }
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`
+fn and<T: AsRef<str>>(words: &[T]) -> String {
+    let words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
+    match &words[..] {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        words => words.concat(),
+    }
+}
+
 impl ToolOutput {
+    fn done(text: impl Into<String>) -> Self {
+        Self { text: text.into(), ok: true, outside: false }
+    }
+
     fn failed(sentence: impl Into<String>) -> Self {
         Self { text: sentence.into(), ok: false, outside: false }
     }
@@ -134,17 +251,21 @@ pub fn shorten(text: &str, max_chars: usize) -> String {
     let tail = max_chars / 3;
     let (mut start, mut end) = (at(max_chars - tail), at(count - tail));
     // A notice from an earlier cut goes whole or not at all, and what it counted is still left out.
-    let (mut counted, mut notices) = (0_usize, 0);
-    for found in NOTICE.captures_iter(text) {
-        let Some((notice, number)) = found.get(0).zip(found.get(1)) else { continue };
+    for notice in NOTICE.find_iter(text) {
         if notice.start() < end && notice.end() > start {
             (start, end) = (start.min(notice.start()), end.max(notice.end()));
-            counted = counted.saturating_add(number.as_str().parse().unwrap_or(0));
-            notices += notice.as_str().chars().count();
         }
     }
-    let left_out = (text[start..end].chars().count() - notices).saturating_add(counted);
+    let left_out = original_length(&text[start..end]);
     format!("{}\n[… {left_out} characters left out …]\n{}", &text[..start], &text[end..])
+}
+
+/// In characters, with what an earlier cut has left out in the place of its notice.
+pub(crate) fn original_length(text: &str) -> usize {
+    NOTICE.captures_iter(text).fold(text.chars().count(), |length, found| {
+        let left_out = found.get(1).and_then(|number| number.as_str().parse().ok()).unwrap_or(0_usize);
+        length.saturating_sub(found.get_match().as_str().chars().count()).saturating_add(left_out)
+    })
 }
 
 #[expect(clippy::expect_used, reason = "the pattern is a constant that the tests of `shorten` use")]

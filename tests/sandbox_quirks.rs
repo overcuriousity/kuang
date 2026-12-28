@@ -433,7 +433,8 @@ async fn a_cancelled_command_stops() {
     assert_eq!(running(&sleep), 0);
 }
 
-/// systemd does this to every service with a dynamic user, because its filter cannot look into the arguments of the call.
+/// systemd does this to every service with a dynamic user, because its filter cannot look into the arguments of the
+/// call.
 #[test]
 fn a_command_runs_where_openat2_is_missing() {
     let p = place();

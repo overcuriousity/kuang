@@ -6,9 +6,10 @@ use serde_json::json;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::advance::{Advance, CANCELLED, Engine};
+use crate::engine::advance::{Advance, CANCELLED, Engine, Frame};
 use crate::engine::context::{cut, history};
 use crate::engine::recover::INTERRUPTED;
+use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::llm::{Finish, LlmError, PoolError, Request, estimate, estimate_message};
 use crate::store::{Conversation, Message, Role, Run, StepEnd, StepKind, StepStatus, Summary, Usage};
@@ -40,10 +41,11 @@ impl Engine {
         let Some(last) = count.checked_sub(1).and_then(|last| before.messages.get(last)) else {
             return Ok(Compacted::NothingToCut);
         };
-        let Some(longest) = self.longest_summary(&before) else {
+        let scope = self.chat_scope(thread, &before).await?;
+        let Some(longest) = self.longest_summary(&self.chat_frame(&scope, thread).await?) else {
             return Ok(Compacted::Failed(NO_ROOM.to_owned()));
         };
-        let made = self.summarise(&before, count, longest).await;
+        let made = self.summarise(&scope, &before, count, longest).await;
         tracing::info!(
             thread,
             backend = made.backend,
@@ -59,7 +61,8 @@ impl Engine {
             return Ok(Compacted::Failed(CHANGED.to_owned()));
         }
         let after = store.thread_context(thread).await?;
-        Ok(Compacted::Done { from: self.context_used(&before), to: self.context_used(&after) })
+        let (from, to) = (self.context_used(thread, &before).await?, self.context_used(thread, &after).await?);
+        Ok(Compacted::Done { from, to })
     }
 
     /// How many messages to summarise before the model is asked, and in how many tokens, if it is needed and possible.
@@ -68,27 +71,29 @@ impl Engine {
     pub(super) async fn to_summarise(
         &self,
         run: &Run,
+        frame: &Frame<'_>,
         conversation: &Conversation,
     ) -> Result<Option<(usize, u32)>, Error> {
         // The summary takes a round, and the last one is for the answer.
-        if run.rounds.saturating_add(1) >= self.parts.limits.rounds {
+        if run.rounds.saturating_add(1) >= frame.rounds() {
             return Ok(None);
         }
-        let model = self.parts.base.primary();
-        if self.context_used(conversation) <= model.context_size.saturating_sub(model.max_tokens) {
+        let model = frame.base.primary();
+        if self.used(frame, conversation) <= model.context_size.saturating_sub(model.max_tokens) {
             return Ok(None);
         }
         let count = cut(&conversation.messages, self.parts.context.keep_recent, Some(run.id));
         if count == 0 || self.parts.store.has_compacted(run.id, INTERRUPTED).await? {
             return Ok(None);
         }
-        Ok(self.longest_summary(conversation).map(|longest| (count, longest)))
+        Ok(self.longest_summary(frame).map(|longest| (count, longest)))
     }
 
     /// The step that puts a summary in the place of the first `count` messages. The run goes on also when it fails.
     pub(super) async fn shorten(
         &self,
         run: &Run,
+        scope: &Scope,
         conversation: &Conversation,
         (count, longest): (usize, u32),
         cancel: &CancellationToken,
@@ -102,7 +107,7 @@ impl Engine {
         let made = tokio::select! {
             biased;
             () = cancel.cancelled() => None,
-            made = self.summarise(conversation, count, longest) => Some(made),
+            made = self.summarise(scope, conversation, count, longest) => Some(made),
         };
         let mut end = StepEnd {
             status: StepStatus::Failed,
@@ -133,19 +138,20 @@ impl Engine {
 
     /// A third of what the model that answers has room for, because `fit` cannot shorten what is in the system prompt.
     /// `None` when that is too little for a summary.
-    fn longest_summary(&self, conversation: &Conversation) -> Option<u32> {
-        let model = self.parts.base.primary();
-        let fixed =
-            self.context_used(&Conversation { user: conversation.user.clone(), summary: None, messages: Vec::new() });
+    fn longest_summary(&self, frame: &Frame<'_>) -> Option<u32> {
+        let model = frame.base.primary();
+        let empty = Conversation { user: String::new(), summary: None, messages: Vec::new() };
+        let fixed = self.used(frame, &empty);
         let longest = model.context_size.saturating_sub(model.max_tokens).saturating_sub(fixed) / 3;
-        let asked = self.parts.compaction.primary().max_tokens.min(longest);
+        let asked = self.role(&self.parts.compaction, frame.scope).primary().max_tokens.min(longest);
         (asked >= SHORTEST).then_some(longest)
     }
 
-    async fn summarise(&self, conversation: &Conversation, count: usize, longest: u32) -> Summarised {
+    async fn summarise(&self, scope: &Scope, conversation: &Conversation, count: usize, longest: u32) -> Summarised {
         let Conversation { summary: prior, messages, .. } = conversation;
         let messages = messages.get(..count).unwrap_or(messages);
-        let model = self.parts.compaction.primary();
+        let backends = self.role(&self.parts.compaction, scope);
+        let model = backends.primary();
         // Half as many words as tokens leaves room for long words and for lists.
         let words = model.max_tokens.min(longest) / 2;
         // Last, where a small model heeds it most.
@@ -159,7 +165,7 @@ impl Engine {
         let answered = loop {
             let history = history(prior.as_ref(), messages, room);
             let request = Request { system: "", messages: &[question(prompt(&history))], tools: &[], max_tokens };
-            match self.parts.compaction.call(&request, &mut |_| {}).await {
+            match backends.call(&request, &mut |_| {}).await {
                 Err(PoolError { error: LlmError::ContextTooLarge, .. }) if !retried => {
                     retried = true;
                     room = room.min(estimate(&history)) / 2;
@@ -201,7 +207,7 @@ struct Summarised {
 }
 
 /// A message of a request that belongs to no thread.
-fn question(content: String) -> Message {
+pub(super) fn question(content: String) -> Message {
     Message {
         id: 0,
         thread_id: 0,

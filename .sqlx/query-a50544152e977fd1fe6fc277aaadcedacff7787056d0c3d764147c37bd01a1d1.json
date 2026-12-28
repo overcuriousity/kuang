@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT w.run_id AS \"run_id!\" FROM workflows f JOIN workers w ON w.workflow_id = f.id\n               WHERE f.thread_id = ? AND f.task_id = ? AND f.status = 'open' LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a50544152e977fd1fe6fc277aaadcedacff7787056d0c3d764147c37bd01a1d1"
+}

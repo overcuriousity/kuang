@@ -93,7 +93,7 @@ async fn a_cancelled_read_is_saved_as_failed() {
     let call = call("c1", "fetch_url", json!({"url": site.url("/")}));
     let cancel = CancellationToken::new();
 
-    let (outcome, ()) = tokio::join!(f.path.execute(&f.run, &call, &cancel), async {
+    let (outcome, ()) = tokio::join!(f.path.execute(&f.run, &f.scope, 1, &call, &cancel), async {
         until_started(&f).await;
         cancel.cancel();
     });
@@ -110,7 +110,7 @@ async fn a_cancelled_command_is_saved_as_unknown() {
     let call = call("c1", "execute_shell", json!({"command": sleep}));
     let cancel = CancellationToken::new();
 
-    let (outcome, ()) = tokio::join!(f.path.execute(&f.run, &call, &cancel), async {
+    let (outcome, ()) = tokio::join!(f.path.execute(&f.run, &f.scope, 1, &call, &cancel), async {
         until_running(&sleep, 1).await;
         cancel.cancel();
     });
@@ -127,7 +127,7 @@ async fn nothing_starts_once_cancelled() {
     cancel.cancel();
     let call = call("c1", "write_file", json!({"path": "a.txt", "content": "x"}));
 
-    assert_eq!(f.path.execute(&f.run, &call, &cancel).await.unwrap(), Outcome::Cancelled);
+    assert_eq!(f.path.execute(&f.run, &f.scope, 1, &call, &cancel).await.unwrap(), Outcome::Cancelled);
     assert!(f.statuses().await.is_empty());
 }
 
@@ -267,7 +267,7 @@ async fn a_cancelled_command_that_could_not_be_stopped_says_so() {
     };
     let mut supervisor = 0;
 
-    let (outcome, ()) = tokio::join!(f.path.execute(&f.run, &call, &cancel), async {
+    let (outcome, ()) = tokio::join!(f.path.execute(&f.run, &f.scope, 1, &call, &cancel), async {
         until_running(&sleep, 1).await;
         supervisor = pids(&sleep)[0];
         while !std::fs::read(format!("/proc/{supervisor}/cmdline")).unwrap().ends_with(b"\0sandbox-run\0") {
@@ -292,7 +292,7 @@ async fn a_rejected_call_is_saved_whole_or_not_at_all() {
         .await
         .unwrap();
 
-    let done = f.path.execute(&f.run, &call("c1", "nothing", json!({})), &CancellationToken::new()).await;
+    let done = f.path.execute(&f.run, &f.scope, 1, &call("c1", "nothing", json!({})), &CancellationToken::new()).await;
 
     assert!(done.is_err());
     assert!(f.statuses().await.is_empty());

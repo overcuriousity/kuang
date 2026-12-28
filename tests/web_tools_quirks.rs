@@ -12,7 +12,7 @@ use axum::response::Redirect;
 use axum::routing::get;
 use kuang::tools::{ToolOutput, is_public};
 use serde_json::json;
-use support::tools::{OWNER, Site, Tools, allowing, tools, tools_with};
+use support::tools::{Site, Tools, allowing, tools, tools_with};
 use tokio_util::sync::CancellationToken;
 
 /// A site that gives the same answer everywhere.
@@ -246,7 +246,7 @@ async fn a_server_that_never_answers_or_a_cancelled_call_ends() {
     let t = local().await;
     let silent = Site::start(Router::new().fallback(std::future::pending::<&str>)).await;
     let (url, cancel) = (json!({"url": silent.url("/")}), CancellationToken::new());
-    let (done, ()) = tokio::join!(t.toolbox.run("fetch_url", url.as_object().unwrap(), OWNER, &cancel), async {
+    let (done, ()) = tokio::join!(t.toolbox.run("fetch_url", url.as_object().unwrap(), t.owner(), &cancel), async {
         support::llm::until(|| silent.hits() == 1).await;
         cancel.cancel();
     });

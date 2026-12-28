@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR REPLACE INTO thread_settings (thread_id, backend, language, lite, inline_rounds, plain_calls)\n             VALUES (?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "e18607e3deae722b5fbf7bf6c5d9f5c4348d2a610659e71667a777aabdee93b0"
+}

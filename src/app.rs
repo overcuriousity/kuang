@@ -35,8 +35,8 @@ use crate::web::SentKeys;
 #[exclude = "*.test.mjs"]
 struct Files;
 
-/// For the routes under a thread. A `/compact` is answered only once the model has, and a model server is given up after
-/// five minutes.
+/// For the routes under a thread. A `/compact` is answered only once the model has, and a model server is given up
+/// after five minutes.
 const THREADS_TIMEOUT: Duration = Duration::from_secs(330);
 
 /// How many events a page or a client may fall behind.
@@ -69,16 +69,22 @@ pub fn service(
         store: store.clone(),
         base: pool(&settings.roles.base),
         compaction: pool(&settings.roles.compaction),
+        translation: pool(&settings.roles.translation),
+        backends: backends.clone(),
+        plain_calls: settings.plain_calls.enabled,
         path: ToolPath::new(store.clone(), tools, settings.clone(), redactor.clone(), events.clone()),
         prompts: prompts.clone(),
         limits: settings.limits.clone(),
+        workers: settings.workers.clone(),
         context: settings.context.clone(),
         events,
         redactor,
         timezone: settings.timezone.clone(),
     }));
     let runner = Runner::start(engine.clone(), Vec::new());
-    Ok(Service::new(ServiceParts { store, engine, runner, settings, prompts, backends, shell }))
+    // It is inherited like INVOCATION_ID, but tells a service from a server that was started by hand within one.
+    let supervised = std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == std::process::id().to_string());
+    Ok(Service::new(ServiceParts { store, engine, runner, settings, prompts, backends, shell, supervised }))
 }
 
 pub async fn build(

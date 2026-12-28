@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT w.not_before AS \"not_before!: OffsetDateTime\"\n               FROM runs r INDEXED BY runs_held CROSS JOIN workers w ON w.run_id = r.id\n               WHERE r.status = 'held' AND w.ready AND w.not_before IS NOT NULL\n               AND NOT EXISTS (SELECT 1 FROM worker_needs n JOIN runs o ON o.id = n.needs\n                               WHERE n.run_id = w.run_id AND o.status IN ('held','queued','running','waiting'))",
+  "describe": {
+    "columns": [
+      {
+        "name": "not_before!: OffsetDateTime",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "not_before"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "b9741f8564a074ce546bdda2195dfd606bee74c8e901934ecd0e45fd80ccf382"
+}

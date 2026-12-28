@@ -2,28 +2,44 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use oc_kit::OcError;
 use oc_kit::identity::users::User;
+use oc_kit::trash::TRASH_RETENTION;
+use serde_json::{Map, Value};
+use time::OffsetDateTime;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use crate::commands::{self, Command, Input};
+use crate::background::keeper::{Keeper, KeeperParts};
+use crate::commands::{self, Command, Input, TaskAction};
 use crate::config::Settings;
 use crate::engine::prompt::Prompts;
-use crate::engine::{Compacted, Engine, Runner, TEXT_CUT_OFF, recover, to_the_end};
+use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
 use crate::llm::NamedBackend;
-use crate::store::{Message, NewMessage, Origin, Role, Run, RunStatus, Step, Store, Thread, Turn, Verdict};
+use crate::store::{
+    Answer, Asker, Known, Message, NewMessage, Origin, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus,
+    Store, Task, TaskFilter, TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer,
+};
 use crate::tools::path::{Envelope, marked};
+use crate::tools::tasks::{self, Act};
+use crate::tools::workers;
 
 const ATTACHMENT_CHARS: usize = 200_000;
 const NAME_CHARS: usize = 100;
-/// How many messages one request for a thread gives.
+/// How many messages or runs one request for a thread gives.
 pub const MESSAGE_PAGE: u32 = 200;
 const TURN_PAGE: u32 = 50;
+/// Of the workers in a list.
+const LAST_ENDED: u32 = 20;
+const OWNER_ONLY: &str = "This command is for the owner only.";
+const RESTARTS: &str = "Kuang restarts now and is back in a moment.";
+const NO_SYSTEMD: &str = "Kuang does not run under systemd here, so restart it yourself.";
+/// Kept as the reason of a task that a person has completed.
+const COMPLETED: &str = "The user has completed it.";
 const STILL_STOPPING: &str = "The last answer is still being stopped; send /new again in a moment.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,13 +78,11 @@ pub struct RunDetail {
     pub reply: Option<Answer>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Answer {
-    /// The last of the messages that the text is made of.
-    pub message: i64,
-    pub text: String,
-    /// The text was cut off, and the next message goes on in the middle of it.
-    pub continues: bool,
+#[derive(Debug, Clone)]
+pub struct WorkerDetail {
+    pub worker: Worker,
+    /// The step that waits for the owner. There is one at most.
+    pub approval: Option<Step>,
 }
 
 pub struct ServiceParts {
@@ -80,22 +94,33 @@ pub struct ServiceParts {
     /// Every configured one, whether a role uses it or not.
     pub backends: Vec<Arc<NamedBackend>>,
     pub shell: Result<(), String>,
+    /// Something starts the server again when it ends with a failure.
+    pub supervised: bool,
 }
 
 #[derive(Clone)]
 pub struct Service {
     parts: Arc<ServiceParts>,
+    /// Empty until `resume`.
+    keeper: Arc<OnceLock<Keeper>>,
     /// Cancelled once nothing more will happen.
     closing: CancellationToken,
+    /// Cancelled once somebody has asked for a restart.
+    restarting: CancellationToken,
 }
 
 impl Service {
     pub fn new(parts: ServiceParts) -> Self {
-        Self { parts: Arc::new(parts), closing: CancellationToken::new() }
+        let (closing, restarting) = (CancellationToken::new(), CancellationToken::new());
+        Self { parts: Arc::new(parts), keeper: Arc::default(), closing, restarting }
     }
 
     pub fn is_owner(&self, user: &User) -> bool {
         self.parts.settings.is_owner(&user.username)
+    }
+
+    fn check_owner(&self, user: &User) -> Result<(), Error> {
+        if self.is_owner(user) { Ok(()) } else { Err(OcError::Forbidden.into()) }
     }
 
     /// The one used last comes first.
@@ -120,6 +145,17 @@ impl Service {
 
     pub async fn thread(&self, user: &User, id: i64) -> Result<Thread, Error> {
         self.parts.store.owned_thread(user.id, id).await
+    }
+
+    /// Those with something that the user has not seen.
+    pub async fn unread_threads(&self, user: &User) -> Result<Vec<i64>, Error> {
+        self.parts.store.unread_threads(user.id).await
+    }
+
+    /// The user has seen the thread up to this message.
+    pub async fn see(&self, user: &User, thread: i64, message: i64) -> Result<(), Error> {
+        self.parts.store.owned_thread(user.id, thread).await?;
+        self.parts.store.see(thread, message).await
     }
 
     /// At most [`MESSAGE_PAGE`] of the messages after the message `after`, the oldest first.
@@ -171,18 +207,312 @@ impl Service {
     /// How much of the context the thread fills, in percent. Unlike [`Service::status`], it asks no model server.
     pub async fn context_percent(&self, user: &User, thread: i64) -> Result<u64, Error> {
         self.parts.store.owned_thread(user.id, thread).await?;
-        let used = self.parts.engine.context_used(&self.parts.store.thread_context(thread).await?);
-        Ok(u64::from(used) * 100 / u64::from(self.parts.engine.context_size().max(1)))
+        let used = self.parts.engine.context_used(thread, &self.parts.store.thread_context(thread).await?).await?;
+        let size = self.parts.engine.primary_in(thread, self.is_owner(user)).await?.context_size;
+        Ok(u64::from(used) * 100 / u64::from(size.max(1)))
     }
 
-    /// The model that is asked first.
-    pub fn model(&self) -> &str {
-        self.parts.engine.model()
+    /// The model that is asked first in this thread.
+    pub async fn model(&self, user: &User, thread: i64) -> Result<String, Error> {
+        self.parts.store.owned_thread(user.id, thread).await?;
+        Ok(self.parts.engine.primary_in(thread, self.is_owner(user)).await?.model)
+    }
+
+    /// Those that the user can change.
+    pub async fn settings(&self, user: &User, thread: i64) -> Result<Vec<Setting>, Error> {
+        self.parts.store.owned_thread(user.id, thread).await?;
+        let own = self.parts.store.settings(thread).await?;
+        let names = self.setting_names(user).into_iter();
+        Ok(names.map(|name| own.setting(name, &self.parts.settings)).collect())
+    }
+
+    /// Changes a setting of the thread, or without a value or with `default` takes it back. It counts from the next
+    /// step of a run on.
+    pub async fn set(&self, user: &User, thread: i64, name: &str, value: Option<&str>) -> Result<Setting, Error> {
+        let ServiceParts { store, settings, .. } = &*self.parts;
+        store.owned_thread(user.id, thread).await?;
+        let change = self.possible_setting(user, name, value)?;
+        let name = change.0;
+        self.save_settings(thread, vec![change]).await?;
+        Ok(store.settings(thread).await?.setting(name, settings))
+    }
+
+    /// As [`Service::set`], for several at once. Nothing is changed when one of them is not possible.
+    pub async fn set_all(
+        &self,
+        user: &User,
+        thread: i64,
+        changes: &[(String, Option<String>)],
+    ) -> Result<Vec<Setting>, Error> {
+        self.parts.store.owned_thread(user.id, thread).await?;
+        let changes = changes.iter().map(|(name, value)| self.possible_setting(user, name, value.as_deref()));
+        self.save_settings(thread, changes.collect::<Result<_, _>>()?).await?;
+        self.settings(user, thread).await
+    }
+
+    async fn save_settings(&self, thread: i64, changes: Vec<(SettingName, Option<&str>)>) -> Result<(), Error> {
+        let change = |settings: &mut ThreadSettings| {
+            for (name, value) in changes {
+                settings.put(name, value);
+            }
+        };
+        self.parts.store.change_settings(thread, change).await
+    }
+
+    /// The setting and its value, if the user may give it that. No value takes it back.
+    fn possible_setting<'a>(
+        &self,
+        user: &User,
+        name: &str,
+        value: Option<&'a str>,
+    ) -> Result<(SettingName, Option<&'a str>), Error> {
+        let value = value.filter(|value| !value.eq_ignore_ascii_case("default"));
+        let Some(setting) = SettingName::ALL.into_iter().find(|known| known.as_str() == name.to_lowercase()) else {
+            let names: Vec<&str> = self.setting_names(user).into_iter().map(SettingName::as_str).collect();
+            return Err(unprocessable(format!("There is no setting {name}; use {}.", one_of(&names))));
+        };
+        if !setting.for_guests() {
+            self.check_owner(user)?;
+        }
+        let names = self.setting_values(setting);
+        let known = |value: &str| match setting {
+            SettingName::Backend => names.contains(&value),
+            SettingName::Language => names.contains(&value.to_lowercase().as_str()),
+            SettingName::Lite | SettingName::InlineRounds | SettingName::PlainCalls => true,
+        };
+        if value.is_none_or(known) && ThreadSettings::default().put(setting, value) {
+            return Ok((setting, value));
+        }
+        let possible = if setting == SettingName::InlineRounds {
+            "a number of rounds such as 5, 0 for no limit, or default".to_owned()
+        } else {
+            one_of(&[&names[..], &["default"]].concat())
+        };
+        let name = setting.as_str();
+        Err(unprocessable(match value.unwrap_or_default() {
+            "" => format!("Give a value for {name}; use {possible}."),
+            value => format!("{name} cannot be {value}; use {possible}."),
+        }))
+    }
+
+    /// All that a setting can be, besides the default. Nothing where any number will do.
+    pub fn setting_values(&self, setting: SettingName) -> Vec<&str> {
+        let ServiceParts { settings, prompts, .. } = &*self.parts;
+        match setting {
+            SettingName::Backend => settings.backends.iter().map(|backend| backend.name.as_str()).collect(),
+            SettingName::Language => prompts.languages(),
+            SettingName::Lite | SettingName::PlainCalls => vec!["on", "off"],
+            SettingName::InlineRounds => Vec::new(),
+        }
+    }
+
+    /// What a setting is where the thread has none of its own.
+    pub fn default_setting(&self, setting: SettingName) -> String {
+        ThreadSettings::default().setting(setting, &self.parts.settings).value
+    }
+
+    fn setting_names(&self, user: &User) -> Vec<SettingName> {
+        let owner = self.is_owner(user);
+        SettingName::ALL.into_iter().filter(|name| owner || name.for_guests()).collect()
+    }
+
+    /// Of this thread, or of all threads of the user.
+    pub async fn tasks(&self, user: &User, thread: Option<i64>, filter: TaskFilter) -> Result<Vec<Task>, Error> {
+        self.check_owner(user)?;
+        let Some(thread) = thread else { return self.parts.store.tasks_of(user.id, filter).await };
+        self.parts.store.owned_thread(user.id, thread).await?;
+        self.parts.store.tasks_in(thread, filter).await
+    }
+
+    /// The arguments are those of the tool `task`, and are checked and refused in the same way.
+    pub async fn add_task(&self, user: &User, thread: i64, args: Map<String, Value>) -> Result<Task, Error> {
+        self.check_owner(user)?;
+        self.parts.store.owned_thread(user.id, thread).await?;
+        let task = self.parts.engine.toolbox().add_for_user(thread, args).await?;
+        self.parts.engine.send_background(thread);
+        self.parts.store.owned_task(user.id, task).await
+    }
+
+    /// As [`Service::add_task`], for an update.
+    pub async fn change_task(&self, user: &User, task: i64, args: Map<String, Value>) -> Result<Task, Error> {
+        let task = self.task(user, task).await?;
+        self.parts.engine.toolbox().change_for_user(&task, args).await?;
+        self.parts.engine.send_background(task.thread_id);
+        self.task(user, task.id).await
+    }
+
+    pub async fn task(&self, user: &User, task: i64) -> Result<Task, Error> {
+        self.check_owner(user)?;
+        self.parts.store.owned_task(user.id, task).await
+    }
+
+    /// The task if it is deleted, and can be brought back.
+    pub async fn deleted_task(&self, user: &User, task: i64) -> Result<Task, Error> {
+        self.check_owner(user)?;
+        let task = self.parts.store.owned_or_deleted_task(user.id, task).await?;
+        if task.status == TaskStatus::Deleted { Ok(task) } else { Err(OcError::NotFound.into()) }
+    }
+
+    /// As [`Service::completed_tasks`], for those that were deleted in the last 30 days.
+    pub async fn deleted_tasks(&self, user: &User, skip: u32, most: u32) -> Result<(Vec<Task>, u32), Error> {
+        self.check_owner(user)?;
+        self.parts.store.deleted_tasks(user.id, OffsetDateTime::now_utc() - TRASH_RETENTION, skip, most).await
+    }
+
+    /// Changes nothing when it is not deleted.
+    pub async fn restore_task(&self, user: &User, task: i64) -> Result<Task, Error> {
+        self.check_owner(user)?;
+        let task = self.parts.store.owned_or_deleted_task(user.id, task).await?;
+        if self.parts.store.restore_task(task.id).await? {
+            self.parts.engine.send_background(task.thread_id);
+        }
+        self.task(user, task.id).await
+    }
+
+    /// The one that ended last first, and how many there are in all.
+    pub async fn completed_tasks(&self, user: &User, skip: u32, most: u32) -> Result<(Vec<Task>, u32), Error> {
+        self.check_owner(user)?;
+        self.parts.store.completed_tasks(user.id, skip, most).await
+    }
+
+    /// How many of [`Service::completed_tasks`] stand before this one.
+    pub async fn completed_before(&self, user: &User, task: i64) -> Result<u32, Error> {
+        self.check_owner(user)?;
+        self.parts.store.completed_before(user.id, task).await
+    }
+
+    /// The time zone of every schedule.
+    pub fn timezone(&self) -> &str {
+        &self.parts.settings.timezone
+    }
+
+    /// The open workers that tasks of the user have started, each after its task.
+    pub async fn open_workers_of_tasks(&self, user: &User) -> Result<Vec<(i64, i64)>, Error> {
+        self.check_owner(user)?;
+        self.parts.store.open_workers_of_tasks(user.id).await
+    }
+
+    /// Says what was done, which may be nothing when the task was in that state already.
+    pub async fn task_action(&self, user: &User, task: i64, action: TaskAction) -> Result<String, Error> {
+        let task = self.task(user, task).await?;
+        let engine = &self.parts.engine;
+        let act = match action {
+            TaskAction::Pause => Act::Pause,
+            TaskAction::Resume => Act::Resume,
+            TaskAction::Complete => Act::Complete(COMPLETED.to_owned()),
+            TaskAction::Delete => Act::Delete,
+        };
+        let done = engine.toolbox().apply(&task, act, false, OffsetDateTime::now_utc()).await?;
+        engine.send_background(task.thread_id);
+        Ok(done.text)
+    }
+
+    /// Those of the conversation and those of its tasks, without the ones that workers have started.
+    pub async fn workers(&self, user: &User, thread: i64) -> Result<Vec<Known>, Error> {
+        self.check_owner(user)?;
+        self.parts.store.owned_thread(user.id, thread).await?;
+        self.parts.store.known_workers(Asker::Chat(thread)).await
+    }
+
+    /// Asks for their end, which comes a moment later, and says so.
+    pub async fn cancel_worker(&self, user: &User, thread: i64, which: Which) -> Result<String, Error> {
+        let known = self.workers(user, thread).await?;
+        Ok(self.parts.engine.toolbox().cancel(which, thread, &known).await?.text)
+    }
+
+    /// Those of every level that are under way and the last that have ended, each with the call that waits for the
+    /// owner.
+    pub async fn recent_workers(&self, user: &User, thread: i64) -> Result<Vec<WorkerDetail>, Error> {
+        self.check_owner(user)?;
+        self.parts.store.owned_thread(user.id, thread).await?;
+        self.with_approvals(self.parts.store.recent_workers(thread, LAST_ENDED).await?).await
+    }
+
+    /// As [`Service::recent_workers`], without those that have ended.
+    pub async fn open_workers(&self, user: &User, thread: i64) -> Result<Vec<WorkerDetail>, Error> {
+        self.check_owner(user)?;
+        self.parts.store.owned_thread(user.id, thread).await?;
+        self.with_approvals(self.parts.store.recent_workers(thread, 0).await?).await
+    }
+
+    /// Nothing when the run is not one of a worker.
+    pub async fn worker(&self, user: &User, run: i64) -> Result<Option<Worker>, Error> {
+        self.parts.store.owned_run(user.id, run).await?;
+        self.parts.store.worker(run).await
+    }
+
+    /// What a worker that has ended has answered, or written last.
+    pub async fn worker_text(&self, user: &User, run: i64) -> Result<Option<String>, Error> {
+        self.parts.store.owned_run(user.id, run).await?;
+        self.parts.store.worker_text(run).await
+    }
+
+    /// The run of a step.
+    pub async fn run_of_step(&self, user: &User, step: i64) -> Result<Run, Error> {
+        self.parts.store.run_of_step(user.id, step).await
+    }
+
+    pub async fn workflow(&self, user: &User, id: i64) -> Result<(Workflow, Vec<WorkerDetail>), Error> {
+        self.check_owner(user)?;
+        let mut workflow = self.parts.store.owned_workflow(user.id, id).await?;
+        let workers = self.with_approvals(std::mem::take(&mut workflow.workers)).await?;
+        Ok((workflow, workers))
+    }
+
+    async fn with_approvals(&self, workers: Vec<Worker>) -> Result<Vec<WorkerDetail>, Error> {
+        let mut details = Vec::with_capacity(workers.len());
+        for worker in workers {
+            let mut steps = match worker.run.status {
+                RunStatus::Running | RunStatus::Waiting => self.parts.store.open_steps(worker.run.id).await?,
+                _ => Vec::new(),
+            };
+            steps.retain(|step| step.status == StepStatus::Waiting);
+            details.push(WorkerDetail { worker, approval: steps.pop() });
+        }
+        Ok(details)
+    }
+
+    /// As [`Service::cancel_worker`], for a worker of any level.
+    pub async fn cancel_worker_run(&self, user: &User, run: i64) -> Result<(), Error> {
+        self.check_owner(user)?;
+        let store = &self.parts.store;
+        let worker = store.worker(run).await?.ok_or(Error::Kit(OcError::NotFound))?;
+        store.owned_thread(user.id, worker.thread).await?;
+        if store.cancel_workers(worker.thread, Which::One(run)).await?.is_empty() {
+            Err(Error::RunEnded)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Asks for a restart and gives what to tell the user. Requests that are under way are still answered.
+    pub fn restart(&self, user: &User) -> Result<String, Error> {
+        self.check_owner(user)?;
+        if !self.parts.supervised {
+            return Err(unprocessable(NO_SYSTEMD.to_owned()));
+        }
+        self.restarting.cancel();
+        Ok(RESTARTS.to_owned())
+    }
+
+    /// Resolves when somebody has asked for a restart.
+    pub fn restarting(&self) -> WaitForCancellationFutureOwned {
+        self.restarting.clone().cancelled_owned()
     }
 
     /// Resolves when the server stops. A stream that ends then may lack the last events of a run.
     pub fn closed(&self) -> WaitForCancellationFutureOwned {
         self.closing.clone().cancelled_owned()
+    }
+
+    /// At most [`MESSAGE_PAGE`] of the runs after the run `after`, the oldest first. Without it, those that have not
+    /// ended and the newest.
+    pub async fn runs(&self, user: &User, thread: i64, after: Option<i64>) -> Result<Vec<Run>, Error> {
+        self.parts.store.owned_thread(user.id, thread).await?;
+        match after {
+            Some(after) => self.parts.store.runs_after(thread, after, MESSAGE_PAGE).await,
+            None => self.parts.store.latest_runs(thread).await,
+        }
     }
 
     pub async fn run(&self, user: &User, run: i64) -> Result<RunDetail, Error> {
@@ -204,7 +534,15 @@ impl Service {
             Input::Command(_) if attachment.is_some() => {
                 return Ok(Sent::Reply("A command takes no attachment, so send the two one after the other.".into()));
             }
-            Input::Command(command) => return self.command(user, thread, command).await,
+            Input::Command(command) => {
+                return match self.command(user, thread, command).await {
+                    Err(Error::Kit(OcError::Forbidden)) => Ok(Sent::Reply(OWNER_ONLY.to_owned())),
+                    Err(Error::Kit(OcError::Unprocessable(sentence)) | Error::TaskState(sentence)) => {
+                        Ok(Sent::Reply(sentence))
+                    }
+                    done => done,
+                };
+            }
             Input::Message => {}
         }
         let mut content = text.trim().to_owned();
@@ -233,19 +571,22 @@ impl Service {
         .await
     }
 
-    /// Changes nothing when the run has already ended.
+    /// Changes nothing when the run has already ended. A worker ends a moment later, with those it has started.
     pub async fn cancel(&self, user: &User, run: i64) -> Result<(), Error> {
-        self.parts.store.owned_run(user.id, run).await?;
-        self.parts.runner.cancel(run).await
+        if self.worker(user, run).await?.is_none() {
+            return self.parts.runner.cancel(run).await;
+        }
+        match self.cancel_worker_run(user, run).await {
+            Err(Error::RunEnded) => Ok(()),
+            asked => asked,
+        }
     }
 
     /// Answers a call that waits for the owner.
     pub async fn decide(&self, user: &User, step: i64, allow: bool) -> Result<(), Error> {
         let parts = &self.parts;
         let run = parts.store.run_of_step(user.id, step).await?;
-        if !parts.settings.is_owner(&user.username) {
-            return Err(OcError::Forbidden.into());
-        }
+        self.check_owner(user)?;
         let parts = parts.clone();
         to_the_end(async move {
             let decided = parts.engine.decide(step, allow).await?;
@@ -254,22 +595,23 @@ impl Service {
             if decided {
                 return Ok(());
             }
-            Err(match parts.store.run(run.id).await?.status {
-                RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled => Error::RunEnded,
-                _ => OcError::Conflict("This call has already been decided.".into()).into(),
-            })
+            if parts.store.run(run.id).await?.status.has_ended() {
+                return Err(Error::RunEnded);
+            }
+            Err(OcError::Conflict("This call has already been decided.".into()).into())
         })
         .await
     }
 
     pub async fn status(&self, user: &User, thread: Option<i64>) -> Result<Status, Error> {
         let parts = &self.parts;
-        let context_used = match thread {
+        let (context_used, context_size) = match thread {
             Some(thread) => {
                 parts.store.owned_thread(user.id, thread).await?;
-                parts.engine.context_used(&parts.store.thread_context(thread).await?)
+                let used = parts.engine.context_used(thread, &parts.store.thread_context(thread).await?).await?;
+                (used, parts.engine.primary_in(thread, self.is_owner(user)).await?.context_size)
             }
-            None => 0,
+            None => (0, parts.engine.context_size()),
         };
         let probes: Vec<(&NamedBackend, JoinHandle<bool>)> = parts
             .backends
@@ -290,13 +632,13 @@ impl Service {
         Ok(Status {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             backends,
-            shell: if parts.settings.is_owner(&user.username) {
+            shell: if self.is_owner(user) {
                 parts.shell.clone()
             } else {
                 Err("Commands are for the owner only.".into())
             },
             context_used,
-            context_size: parts.engine.context_size(),
+            context_size,
             open_runs: parts.store.open_run_count(user.id).await?,
         })
     }
@@ -304,14 +646,20 @@ impl Service {
     /// Goes on with what the last stop of the server left. To be called once, before anything else, and only while no
     /// other server uses the same data.
     pub async fn resume(&self) -> Result<(), Error> {
-        for thread in recover(&self.parts.store, self.parts.engine.tools()).await? {
-            self.parts.runner.wake(thread);
-        }
+        let ServiceParts { store, engine, runner, settings, .. } = &*self.parts;
+        let open_threads = recover(store, engine.tools()).await?;
+        let (store, engine, runner) = (store.clone(), engine.clone(), runner.clone());
+        let settings = settings.clone();
+        self.keeper.get_or_init(|| Keeper::start(KeeperParts { store, engine, settings, runner, open_threads }));
         Ok(())
     }
 
     /// To be called before the process ends.
     pub async fn shutdown(&self) {
+        // First, so that it starts nothing new.
+        if let Some(keeper) = self.keeper.get() {
+            keeper.shutdown().await;
+        }
         self.parts.runner.shutdown().await;
         self.closing.cancel();
     }
@@ -330,9 +678,54 @@ impl Service {
             Command::Status => self.status(user, Some(thread)).await?.to_string(),
             Command::Good => self.rate(thread, Verdict::Met).await?.to_owned(),
             Command::Bad => self.rate(thread, Verdict::NotMet).await?.to_owned(),
-            Command::Commands => commands::LIST.to_owned(),
+            Command::Tasks(rest) => self.tasks_command(user, thread, &rest).await?,
+            Command::Workers(rest) => {
+                self.check_owner(user)?;
+                match commands::workers_to_cancel(&rest).map_err(unprocessable)? {
+                    Some(which) => self.cancel_worker(user, thread, which).await?,
+                    None => workers::status(&self.workers(user, thread).await?, OffsetDateTime::now_utc()).text,
+                }
+            }
+            Command::Set(rest) => self.set_command(user, thread, &rest).await?,
+            Command::Restart(rest) => {
+                self.check_owner(user)?;
+                if !rest.is_empty() {
+                    return Err(unprocessable(commands::alone("restart")));
+                }
+                self.restart(user)?
+            }
+            Command::Commands => commands::list(self.is_owner(user)),
         };
         Ok(Sent::Reply(reply))
+    }
+
+    async fn tasks_command(&self, user: &User, thread: i64, rest: &str) -> Result<String, Error> {
+        self.check_owner(user)?;
+        let Some((action, task)) = commands::task_action(rest).map_err(unprocessable)? else {
+            let mut tasks = self.tasks(user, Some(thread), TaskFilter::All).await?;
+            tasks.retain(|task| matches!(task.status, TaskStatus::Active | TaskStatus::Paused));
+            if tasks.is_empty() {
+                return Ok("There are no active or paused tasks in this thread.".into());
+            }
+            return Ok(tasks::list(tasks, TaskFilter::All, &self.parts.settings.timezone).text);
+        };
+        match self.task_action(user, task, action).await {
+            Err(Error::Kit(OcError::NotFound)) => {
+                Ok(format!("You have no task {task}; /tasks lists those of this thread."))
+            }
+            done => done,
+        }
+    }
+
+    async fn set_command(&self, user: &User, thread: i64, rest: &str) -> Result<String, Error> {
+        if rest.is_empty() {
+            let settings = self.settings(user, thread).await?;
+            return Ok(settings.iter().map(Setting::to_string).collect::<Vec<_>>().join("\n"));
+        }
+        let (name, value) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let Setting { name, value, source } = self.set(user, thread, name, Some(value.trim())).await?;
+        let effect = if name == SettingName::Language { " /new greets in it." } else { "" };
+        Ok(format!("{} is now {value} ({source}).{effect}", name.as_str()))
     }
 
     async fn start_over(&self, thread: i64) -> Result<Sent, Error> {
@@ -343,7 +736,8 @@ impl Service {
                 return Err(OcError::Conflict(STILL_STOPPING.into()).into());
             }
         }
-        let seed = message(parts.prompts.seed(&parts.settings.language).to_owned(), true, false);
+        let language = parts.store.settings(thread).await?.language.unwrap_or_else(|| parts.settings.language.clone());
+        let seed = message(parts.prompts.seed(&language).to_owned(), true, false);
         let Some(run) = parts.store.start_over(thread, seed).await? else {
             return Err(OcError::Conflict("Another message came in just now; send /new again.".into()).into());
         };
@@ -390,36 +784,17 @@ impl fmt::Display for Status {
     }
 }
 
-/// What the model has said since it last had a tool result or a message of the user. An answer that was cut off and
-/// continued is several messages, with hidden requests to go on between them.
-fn answer(messages: Vec<Message>) -> Option<Answer> {
-    let start = messages.iter().rposition(|message| match message.role {
-        Role::Assistant => !message.tool_calls.is_empty(),
-        Role::User => !message.hidden,
-        Role::Tool => true,
-    });
-    let mut answer: Option<Answer> = None;
-    let mut continued = false;
-    for part in messages.into_iter().skip(start.map_or(0, |at| at + 1)) {
-        if part.role == Role::User {
-            continued |= part.content == TEXT_CUT_OFF;
-            continue;
-        }
-        let answer = answer.get_or_insert_default();
-        if !answer.text.is_empty() && !std::mem::take(&mut continued) {
-            answer.text.push_str("\n\n");
-        }
-        answer.message = part.id;
-        answer.text.push_str(&part.content);
-    }
-    if let Some(answer) = &mut answer {
-        answer.continues = continued;
-    }
-    answer
-}
-
 fn message(content: String, hidden: bool, outside: bool) -> NewMessage {
     NewMessage { role: Role::User, content, tool_calls: Vec::new(), call_id: None, hidden, outside }
+}
+
+/// `a`, `one of a or b`, `one of a, b or c`
+fn one_of(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [first @ .., last] => format!("one of {} or {last}", first.join(", ")),
+    }
 }
 
 fn unprocessable(sentence: String) -> Error {

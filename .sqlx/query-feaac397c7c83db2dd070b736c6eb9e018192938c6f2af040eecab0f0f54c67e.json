@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT run_id AS \"run_id!\" FROM workers WHERE parent_run = ?1 AND asked_message = ?2\n               AND (?3 IS NULL OR asked_call IN (SELECT value FROM json_each(?3))) ORDER BY run_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "feaac397c7c83db2dd070b736c6eb9e018192938c6f2af040eecab0f0f54c67e"
+}

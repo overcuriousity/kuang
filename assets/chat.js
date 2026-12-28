@@ -49,19 +49,85 @@ function refocus(gone) {
   next?.focus({ preventScroll: true });
 }
 
+// Only answers to requests bring these.
+const OF_ANSWERS = ["kg-key", "kg-settings-note", "kg-settings-fields"];
+
+function replace(old, element) {
+  const focused = old.contains(document.activeElement) && document.activeElement;
+  old.replaceWith(element);
+  globalThis.htmx.process(element);
+  // For menu.js, which gives a list its own look after a swap by htmx.
+  element.dispatchEvent(new CustomEvent("htmx:afterSwap", { bubbles: true }));
+  if (focused?.id) refocus(focused);
+}
+
+// Changes only the children that are not as they were, and leaves the element itself. So whoever reads or presses one of
+// them is not disturbed by the others, and what is open or scrolled stays as it is.
+export function sync(old, element) {
+  // A field of the settings. What the user has done with it since, and menu.js, does not make it another one.
+  if (element.dataset.was !== undefined && element.dataset.was === old.dataset.was) return;
+  if (!old.hasAttribute("data-keyed")) {
+    if (!old.isEqualNode(element)) replace(old, element);
+    return;
+  }
+  const news = [...element.children];
+  for (const child of [...old.children]) {
+    if (news.some((other) => other.id === child.id)) continue;
+    const focused = child.contains(document.activeElement) && document.activeElement;
+    child.remove();
+    if (focused?.id) refocus(focused);
+  }
+  news.forEach((child, at) => {
+    const there = [...old.children].find((other) => other.id === child.id);
+    if (there) return sync(there, child);
+    const next = old.children[at];
+    if (next) next.before(child);
+    else old.append(child);
+    globalThis.htmx.process(child);
+  });
+}
+
 // Puts each element where the one with its id is. An answer to a request may be older than what the stream has brought
-// since, so with `onlyNew` it changes nothing that is there but the key, which only such an answer brings.
+// since, so with `onlyNew` it changes nothing that is there but what only such an answer brings.
 export function place(elements, onlyNew) {
   for (const element of elements) {
     const old = document.getElementById(element.id);
-    if (old?.isEqualNode(element) || (old && onlyNew && element.id !== "kg-key")) continue;
-    const focused = old?.contains(document.activeElement) && document.activeElement;
-    if (old) old.replaceWith(element);
-    else if (element.id === "kg-note") document.getElementById("kg-notes").append(element);
+    if (old && onlyNew && !OF_ANSWERS.includes(element.id)) continue;
+    if (old) {
+      sync(old, element);
+      continue;
+    }
+    if (element.id === "kg-note") document.getElementById("kg-notes").append(element);
     else insert(element);
     globalThis.htmx.process(element);
-    if (focused?.id) refocus(focused);
   }
+}
+
+// The last message that the page has.
+export function newest(turns) {
+  return Math.max(0, ...[...turns.children].map((turn) => Number(turn.dataset.last ?? 0)));
+}
+
+// Gives a function to call whenever the page may have got something new. `report` tells the server the last message, and
+// gives whether that went well. If not, it is told with the next change.
+export function teller(last, report, wait) {
+  // What the page was loaded with is known to be seen.
+  let told = last();
+  let telling = false;
+  const tell = () => {
+    if (telling || last() <= told) return;
+    telling = true;
+    setTimeout(async () => {
+      const message = last();
+      const done = await report(message);
+      telling = false;
+      if (!done) return;
+      told = message;
+      // More can have come in the meantime.
+      tell();
+    }, wait);
+  };
+  return tell;
 }
 
 // The number of the run stands before the text.
@@ -86,13 +152,26 @@ function start() {
 
   scroller.scrollTop = scroller.scrollHeight;
 
+  const report = async (message) => {
+    try {
+      return (await fetch(scroller.dataset.seen, { method: "POST", body: new URLSearchParams({ message }) })).ok;
+    } catch {
+      // The stream is about to end too, and tells when the server is back.
+      return false;
+    }
+  };
+  const tell = teller(() => newest(document.getElementById("kg-turns")), report, 500);
+
   document.addEventListener("htmx:sseBeforeMessage", (event) => {
     event.preventDefault();
     const { type, data } = event.detail;
     if (type === "say") document.getElementById("oc-live").textContent = data;
     else if (type === "delta") {
       follow(scroller, () => addDelta(data));
-    } else follow(scroller, () => place(parsed(data), false));
+    } else {
+      follow(scroller, () => place(parsed(data), false));
+      tell();
+    }
   });
 
   text.addEventListener("keydown", (event) => {
@@ -122,11 +201,16 @@ function start() {
   document.addEventListener("htmx:beforeSwap", (event) => {
     const { xhr, requestConfig } = event.detail;
     event.detail.shouldSwap = false;
-    if (xhr.status >= 400) {
+    // One in HTML has a place of its own.
+    const placed = xhr.status === 422 && xhr.getResponseHeader("content-type")?.startsWith("text/html");
+    if (xhr.status >= 400 && !placed) {
       refused(xhr);
       return;
     }
     place(parsed(xhr.responseText), true);
+    if (requestConfig.elt.id === "kg-save-settings") {
+      document.getElementById("oc-live").textContent = document.getElementById("kg-settings-note").textContent;
+    }
     if (requestConfig.elt !== send) return;
     text.value = "";
     scroller.scrollTop = scroller.scrollHeight;

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, why, started_at)\n               SELECT id, (SELECT COALESCE(MAX(seq), 0) + 1 FROM steps WHERE run_id = runs.id), ?, ?, ?, ?, ?, ?, ?\n               FROM runs WHERE id = ? AND status IN ('queued','running','waiting')\n               RETURNING id AS \"id!\", seq",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "seq",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "seq"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 8
+    },
+    "nullable": [
+      null,
+      false
+    ]
+  },
+  "hash": "0390796f9637937a291371e40ae6ab3d18f83df991c633ebd20b2ccf79889434"
+}

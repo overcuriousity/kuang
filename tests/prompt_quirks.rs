@@ -1,12 +1,19 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
 
 use kuang::engine::context::{estimate, fit};
 use kuang::engine::prompt::Prompts;
 use kuang::store::{Message, Role, ToolCall};
 use kuang::tools::path::marked;
 use kuang::tools::shorten;
+use support::llm::Waits;
 use time::OffsetDateTime;
 
+/// As the engine writes it.
+const CUT_OFF: &str = "Your previous response was cut off (output token limit reached). Continue where it stopped. \
+If it was a tool call, make the whole call again and split very large content into smaller parts using multiple \
+sequential tool calls.";
 const LEFT_OUT: &str = "[tool output left out to save space]";
 
 fn message(role: Role, content: impl Into<String>) -> Message {
@@ -170,10 +177,29 @@ fn the_outside_content_section_cannot_be_left_out() {
         let data = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(data.path().join("prompts")).unwrap();
         std::fs::write(data.path().join("prompts/base.txt"), base).unwrap();
-        let text = Prompts::load(data.path()).unwrap().system(&[], OffsetDateTime::UNIX_EPOCH, "UTC", None);
+        let text = Prompts::load(data.path()).unwrap().system(&[], OffsetDateTime::UNIX_EPOCH, "UTC", None, None);
         assert_eq!(text.matches(sentence).count(), usize::from(!own), "{text}");
         assert_eq!(text.contains("My own warning."), own, "{text}");
     }
+}
+
+#[test]
+fn an_override_from_before_workers_and_tasks_is_used_with_a_warning_that_names_what_it_lacks() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("prompts/base.txt");
+    let warned = || {
+        let log = Waits::record();
+        Prompts::load(data.path()).unwrap();
+        log.text()
+    };
+    assert_eq!(warned(), "");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "My own base.\n<!-- section: tasks requires: task -->\nMy tasks.").unwrap();
+    let log = warned();
+    assert!(log.contains(" WARN ") && log.contains(&*path.to_string_lossy()), "{log}");
+    assert!(log.contains("lacks the sections delegation, system events;") && log.lines().count() == 1, "{log}");
+    std::fs::write(&path, include_str!("../prompts/base.txt")).unwrap();
+    assert_eq!(warned(), "");
 }
 
 #[test]
@@ -217,9 +243,13 @@ fn every_language_has_a_greeting_and_others_get_english() {
 fn an_unusable_prompt_file_is_an_error_that_names_it() {
     for (name, bytes) in [
         ("base.txt", b"".as_slice()),
+        ("worker.txt", b""),
         ("compaction.txt", b" \n"),
         ("seed/ja.txt", b"\xff\xfe"),
         ("compaction.txt", b"No place for it."),
+        ("translate_task.txt", b""),
+        ("translate_task.txt", b"{arguments} {numbers} {description}"),
+        ("translate_worker_delegation.txt", b"{arguments} {now} {numbers}"),
         ("base.txt", b"<!-- section: core requires: always -->\n"),
     ] {
         let data = tempfile::tempdir().unwrap();
@@ -231,7 +261,7 @@ fn an_unusable_prompt_file_is_an_error_that_names_it() {
 }
 
 fn notice() -> Message {
-    Message { hidden: true, ..message(Role::User, "Your previous response was cut off.") }
+    Message { hidden: true, ..message(Role::User, CUT_OFF) }
 }
 
 #[test]
@@ -288,4 +318,77 @@ fn a_mark_that_the_user_wrote_does_not_hide_the_real_one() {
     assert!(estimate(content) <= 200 && content.starts_with(typed), "{content}");
     let (before, _) = content.split_once(r#"<outside source="attachment">"#).unwrap();
     assert!(!before.contains('x') && content.ends_with("x</outside>"), "{content}");
+}
+
+/// Checks that every mark is closed and that no `x`, which only stands in outside content, is without marks.
+fn assert_marked(content: &str) {
+    let mut rest = content;
+    while let Some((before, marked)) = rest.split_once("<outside source=\"") {
+        assert!(!before.contains('x') && !before.contains("</outside>"), "{content}");
+        let (inner, after) = marked.split_once("\">").unwrap().1.split_once("</outside>").expect("a closed mark");
+        assert!(!inner.contains("<outside") && !inner.contains('q'), "{content}");
+        rest = after;
+    }
+    assert!(!rest.contains('x') && !rest.contains("outside"), "{content}");
+}
+
+#[test]
+fn every_outside_part_of_a_message_stays_marked_when_it_is_shortened() {
+    let result = |number: usize, length: usize| {
+        let text = marked(&format!("worker {number}"), &"x".repeat(length));
+        format!("\n\nWorker {number} (qqq): done.\n{text}")
+    };
+    for (count, length) in [(1, 4000), (2, 3000), (3, 900), (12, 600), (150, 60), (150, 3)] {
+        let results: String = (0..count).map(|number| result(number, length)).collect();
+        for whole in [format!("[WORKFLOW 1]{results}"), format!("{} {results}\n\nqqqq", "q".repeat(2000))] {
+            let report = Message { hidden: true, outside: true, ..message(Role::User, whole.clone()) };
+            let opening = Message { hidden: false, ..report.clone() };
+            for message in [report, opening] {
+                for budget in (0..estimate(&whole)).step_by(29) {
+                    let fitted = fit(vec![message.clone()], budget);
+                    let content = &fitted[0].content;
+                    assert_marked(content);
+                    assert!(estimate(content) <= budget.max(100), "{budget}: {} {content}", estimate(content));
+                    let start: String = whole.chars().take(3).collect();
+                    assert!(content.starts_with(&start) || budget < 200, "{budget}: {content}");
+                }
+                assert_eq!(fit(vec![message], estimate(&whole))[0].content, whole);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_notice_counts_whole_parts_that_are_left_out() {
+    let parts: String = (0..100).map(|_| format!("\n\nWorker: done.\n{}", marked("worker 1", "yyyy"))).collect();
+    let whole = format!("Report{parts}");
+    let content = fit(vec![message(Role::User, whole.clone())], 400).remove(0).content;
+    let (before, rest) = content.split_once("\n[… ").unwrap();
+    let (count, after) = rest.split_once(" characters left out …]\n").unwrap();
+    let kept = before.chars().count() + after.chars().count();
+    assert_eq!(kept + count.parse::<usize>().unwrap(), whole.chars().count(), "{content}");
+    assert!(whole.starts_with(before) && whole.ends_with(after) && estimate(&content) > 300, "{content}");
+}
+
+#[test]
+fn an_answer_with_a_report_after_it_counts_as_the_answer_to_a_result() {
+    let mut result = message(Role::Tool, "x".repeat(30_000));
+    result.call_id = Some("a".into());
+    let report = Message { hidden: true, ..message(Role::User, "[WORKER 2 DONE]\n\nWorker 2 (Look): done.\nMoss.") };
+    let answer = message(Role::Assistant, "It says x.");
+    let fitted = fit(vec![message(Role::User, "read it"), call("{}"), result, answer, report], 2000);
+    assert_eq!(fitted[2].content, LEFT_OUT);
+}
+
+#[test]
+fn a_part_left_out_whole_counts_what_was_left_out_of_it_before() {
+    let result =
+        |length: usize| format!("\n\nWorker: done.\n{}", marked("worker 1", &shorten(&"x".repeat(length), 90)));
+    let whole = format!("Report{}", result(5000).repeat(60));
+    let content = fit(vec![message(Role::User, whole)], 400).remove(0).content;
+    assert_marked(&content);
+    // Of each, 5000 less the 90 that were kept are said to be left out, and marks and headings count as well.
+    let least = accounted_for(&content);
+    let around = result(0).chars().count() * 60;
+    assert!(least >= 5000 * 60 && least <= 5000 * 60 + around, "{least}: {content}");
 }

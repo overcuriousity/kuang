@@ -15,7 +15,7 @@ use serde_json::json;
 use support::api::Stream;
 use support::engine::{calls, until};
 use support::model_server::{ModelServer, Reply};
-use support::{App, app_with, body};
+use support::{App, app_with, body, worker_run};
 
 /// A signed-in owner with an empty thread, whose model is a stand-in server.
 async fn chat() -> (App, ModelServer, i64) {
@@ -36,8 +36,12 @@ async fn chat_with(change: impl FnOnce(&mut Settings)) -> (App, ModelServer, i64
     (a, server, thread)
 }
 
+async fn a_user(a: &App, name: &str) -> users::User {
+    users::by_username(&a.st.pool, name).await.unwrap().unwrap()
+}
+
 async fn thread(a: &App, user: &str) -> i64 {
-    let user = users::by_username(&a.st.pool, user).await.unwrap().unwrap();
+    let user = a_user(a, user).await;
     a.st.service.open_thread(&user, Some("garden"), Origin::Web).await.unwrap().id
 }
 
@@ -72,7 +76,7 @@ async fn page(a: &App, thread: i64) -> String {
 }
 
 async fn ended(a: &App, run: i64) -> RunStatus {
-    reached(a, run, |status| !matches!(status, RunStatus::Queued | RunStatus::Running | RunStatus::Waiting)).await
+    reached(a, run, RunStatus::has_ended).await
 }
 
 async fn reached(a: &App, run: i64, wanted: impl Fn(RunStatus) -> bool) -> RunStatus {
@@ -586,7 +590,7 @@ async fn a_line_marks_where_a_new_conversation_starts() {
 
     assert!(html.contains("<p>One.</p>"));
     assert_eq!(html.matches("kg-divider").count(), 1);
-    let turn = between(&html, &format!("id=\"run-{run}\">"), "</section>");
+    let turn = between(&html, &format!("id=\"run-{run}\""), "</section>");
     assert!(turn.contains("New conversation") && turn.contains("<p>Welcome.</p>"), "{turn}");
     // What the model was asked is not from the user.
     assert!(!turn.contains(">You<"), "{turn}");
@@ -683,4 +687,30 @@ async fn a_message_with_an_endless_key_is_refused() {
     server.reply(Reply::Text("Hi.".into()));
     let sent = a.post(&uri, &format!("text=hello&key={}", "k".repeat(64))).await;
     assert_eq!(sent.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_page_of_a_worker_run_does_not_lead_to_its_hidden_thread() {
+    let (mut a, _, _) = chat().await;
+    let alice = a_user(&a, "alice").await.id;
+    let run = worker_run(&a.st.pool, alice, "dig", "held").await;
+    let hidden = a.st.service.run(&a_user(&a, "alice").await, run).await.unwrap().run.thread_id;
+    let uri = format!("/runs/{run}");
+
+    let html = body(a.get(&uri).await).await;
+    assert!(html.contains("Not released yet") && !html.contains("/threads/"), "{html}");
+    let place = format!("/threads/{hidden}");
+    assert_eq!(a.get(&place).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(a.get(&format!("{place}/live")).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(a.post(&format!("{place}/messages"), "text=hello").await.status(), StatusCode::NOT_FOUND);
+
+    // Without JavaScript.
+    let press = a.req("POST", &format!("{uri}/cancel")).header(header::ACCEPT, "text/html").body("".into()).unwrap();
+    let stopped = a.send(press).await;
+    assert_eq!(stopped.headers()[header::LOCATION], uri);
+    assert!(body(a.get(&uri).await).await.contains("Stopped"));
+
+    add_user(&a, "eve").await;
+    a.sign_in("eve").await;
+    assert_eq!(a.get(&uri).await.status(), StatusCode::NOT_FOUND);
 }

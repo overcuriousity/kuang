@@ -5,24 +5,50 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
     Web,
     Terminal,
+    /// Hidden: only the page of its run shows what is in it.
+    Worker,
+    Matrix,
+    Signal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub enum RunKind {
+    Chat,
+    Worker,
+    Notice,
+    Nightly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
+    /// Not released yet, so nothing may start it.
+    Held,
     Queued,
     Running,
     Waiting,
     Done,
     Failed,
     Cancelled,
+    /// Never started, and never will.
+    Skipped,
+}
+
+impl RunStatus {
+    pub fn has_ended(self) -> bool {
+        match self {
+            Self::Held | Self::Queued | Self::Running | Self::Waiting => false,
+            Self::Done | Self::Failed | Self::Cancelled | Self::Skipped => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
@@ -43,6 +69,7 @@ pub enum StepKind {
     Tool,
     Check,
     Compaction,
+    Translation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
@@ -93,16 +120,30 @@ pub struct Thread {
 pub struct Run {
     pub id: i64,
     pub thread_id: i64,
+    pub kind: RunKind,
     pub status: RunStatus,
     pub verdict: Verdict,
     pub error: Option<String>,
     /// The run has seen content that did not come from its user.
     pub outside: bool,
+    /// How many times in a row a report of workers, and not a user, has led to a run.
+    pub hops: u32,
     pub rounds: u32,
     pub tokens: u64,
     pub active_ms: u64,
     pub created_at: OffsetDateTime,
     pub ended_at: Option<OffsetDateTime>,
+}
+
+impl Run {
+    /// Something has come up in the chat that no message of its user has asked for.
+    pub fn is_unasked(&self) -> bool {
+        match self.kind {
+            RunKind::Chat => self.hops > 0,
+            RunKind::Worker => false,
+            RunKind::Notice | RunKind::Nightly => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +156,8 @@ pub struct Step {
     pub name: String,
     pub call_id: Option<String>,
     pub input: Value,
+    /// Why the owner is asked about the call whatever the settings say.
+    pub why: Option<String>,
     pub output: Option<String>,
     pub backend: Option<String>,
     pub usage: Usage,
@@ -135,6 +178,15 @@ pub struct Message {
     pub hidden: bool,
     pub outside: bool,
     pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answer {
+    /// The last of the messages that the text is made of.
+    pub message: i64,
+    pub text: String,
+    /// The text was cut off, and the next message goes on in the middle of it.
+    pub continues: bool,
 }
 
 /// A run with what a reader of the thread is shown of it.

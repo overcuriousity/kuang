@@ -1,0 +1,117 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT f.id AS \"id!\", f.thread_id, f.parent_run, f.task_id, f.status = 'ended' AS \"ended!: bool\",\n                      f.report_run, f.dropped AS \"dropped: bool\", f.created_at AS \"created_at: OffsetDateTime\",\n                      f.ended_at AS \"ended_at: OffsetDateTime\"\n               FROM workflows f JOIN threads h ON h.id = f.thread_id WHERE f.id = ? AND h.user_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "thread_id",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "parent_run",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "parent_run"
+          }
+        }
+      },
+      {
+        "name": "task_id",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "name": "ended!: bool",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "report_run",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "report_run"
+          }
+        }
+      },
+      {
+        "name": "dropped: bool",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "dropped"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "ended_at: OffsetDateTime",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "ended_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "56179ca664c26dfc5f99d7edd90c11ce4fd52ac71e203029f390e6bf4a452935"
+}

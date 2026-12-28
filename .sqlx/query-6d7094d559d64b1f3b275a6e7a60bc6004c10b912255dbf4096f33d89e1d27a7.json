@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO threads (user_id, name, origin, created_at, updated_at)\n         SELECT user_id, 'Worker', 'worker', ?1, ?1 FROM threads WHERE id = ?2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "6d7094d559d64b1f3b275a6e7a60bc6004c10b912255dbf4096f33d89e1d27a7"
+}

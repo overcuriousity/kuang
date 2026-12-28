@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE tasks SET status = 'paused', reason = ? WHERE id = ? AND status = 'active' AND failures >= ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "063c384b41c6f22cc7ee1f0b1d20f698501a327f0a33f81b3996a0365d249ab4"
+}

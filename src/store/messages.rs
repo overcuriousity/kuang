@@ -3,7 +3,9 @@ use sqlx::types::Json;
 use time::OffsetDateTime;
 
 use super::threads::touch;
-use super::{Conversation, Message, NewMessage, Role, Run, StepEnd, Store, Summary, ToolCall, runs};
+use super::workers::drop_in;
+use super::{Answer, Conversation, Message, NewMessage, Role, Run, StepEnd, Store, Summary, ToolCall, runs};
+use crate::engine::{TEXT_CUT_OFF, asks_to_go_on};
 use crate::error::Error;
 
 impl Store {
@@ -35,20 +37,30 @@ impl Store {
         Ok(rows.into_iter().map(Message::from).collect())
     }
 
-    /// Every message of the run, in order, also those that are archived.
-    pub async fn run_messages(&self, run: &Run) -> Result<Vec<Message>, Error> {
-        let rows = sqlx::query_as!(
+    /// The last visible message of the user up to this run of the thread. One queued behind it is left out,
+    /// and so is what was said before the conversation was started over.
+    pub async fn last_said(&self, thread: i64, run: i64) -> Result<Option<Message>, Error> {
+        let row = sqlx::query_as!(
             MessageRow,
             r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
                       tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
                       outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
-               FROM messages WHERE thread_id = ? AND run_id = ? ORDER BY id"#,
-            run.thread_id,
-            run.id
+               FROM messages WHERE thread_id = ?1 AND run_id <= ?2 AND role = 'user' AND NOT hidden
+               -- A new conversation begins with a hidden message too, but is not about a report.
+               AND run_id >= COALESCE((SELECT MAX(id) FROM runs WHERE thread_id = ?1 AND id <= ?2 AND kind = 'chat'
+                 AND hops = 0 AND (SELECT hidden FROM messages m WHERE m.run_id = runs.id ORDER BY m.id LIMIT 1)), 0)
+               ORDER BY run_id DESC, id DESC LIMIT 1"#,
+            thread,
+            run
         )
-        .fetch_all(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(Message::from).collect())
+        Ok(row.map(Message::from))
+    }
+
+    /// Every message of the run, in order, also those that are archived.
+    pub async fn run_messages(&self, run: &Run) -> Result<Vec<Message>, Error> {
+        of_run(&mut *self.pool.acquire().await?, run).await
     }
 
     /// Reads both parts at one moment, or a summary made in between would be missed or its messages seen twice.
@@ -129,8 +141,37 @@ impl Store {
         Ok(true)
     }
 
-    /// Archives the conversation and queues the first run of a new one. Nothing is changed, and nothing returned,
-    /// while a run of the thread has not ended.
+    /// Ends the translation of a call and puts what was made of it in the place of the call. False, with nothing
+    /// changed, when the step has ended.
+    pub async fn replace_call(
+        &self,
+        step: i64,
+        end: StepEnd,
+        message: i64,
+        call: &ToolCall,
+        calls: &[ToolCall],
+    ) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        if runs::close_step(&mut tx, step, end, Vec::new(), None).await?.is_none() {
+            return Ok(false);
+        }
+        let saved = sqlx::query_scalar!(
+            r#"SELECT tool_calls AS "tool_calls: Json<Vec<ToolCall>>" FROM messages WHERE id = ?"#,
+            message
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut saved = saved.map(|calls| calls.0).unwrap_or_default();
+        let at = saved.iter().position(|saved| saved == call).ok_or(Error::Impossible)?;
+        saved.splice(at..=at, calls.iter().cloned());
+        let saved = Json(saved);
+        sqlx::query!("UPDATE messages SET tool_calls = ? WHERE id = ?", saved, message).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Archives the conversation, drops its workers and queues the first run of a new one. Nothing is changed, and
+    /// nothing returned, while a run of the thread has not ended.
     pub async fn start_over(&self, thread: i64, first: NewMessage) -> Result<Option<Run>, Error> {
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
@@ -147,9 +188,11 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         drop_summary(&mut tx, thread).await?;
-        let run = runs::queue(&mut tx, thread, &first, now).await?;
+        drop_in(&mut tx, thread).await?;
+        let run = runs::queue(&mut tx, thread, &first, 0, now).await?;
         touch(&mut tx, thread, now).await?;
         tx.commit().await?;
+        self.nudge();
         Ok(Some(run))
     }
 }
@@ -182,6 +225,50 @@ impl From<MessageRow> for Message {
             created_at: r.created_at,
         }
     }
+}
+
+/// Every message of the run, in order, also those that are archived.
+pub(super) async fn of_run(db: &mut SqliteConnection, run: &Run) -> Result<Vec<Message>, Error> {
+    let rows = sqlx::query_as!(
+        MessageRow,
+        r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
+                  tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
+                  outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
+           FROM messages WHERE thread_id = ? AND run_id = ? ORDER BY id"#,
+        run.thread_id,
+        run.id
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(Message::from).collect())
+}
+
+/// What the model has said since it last had a tool result, a message of the user or a report of its workers. An answer
+/// that was cut off and continued is several messages, with hidden requests to go on between them.
+pub(crate) fn answer(messages: Vec<Message>) -> Option<Answer> {
+    let start = messages.iter().rposition(|message| match message.role {
+        Role::Assistant => !message.tool_calls.is_empty(),
+        Role::User => !(message.hidden && asks_to_go_on(&message.content)),
+        Role::Tool => true,
+    });
+    let mut answer: Option<Answer> = None;
+    let mut continued = false;
+    for part in messages.into_iter().skip(start.map_or(0, |at| at + 1)) {
+        if part.role == Role::User {
+            continued |= part.content == TEXT_CUT_OFF;
+            continue;
+        }
+        let answer = answer.get_or_insert_default();
+        if !answer.text.is_empty() && !std::mem::take(&mut continued) {
+            answer.text.push_str("\n\n");
+        }
+        answer.message = part.id;
+        answer.text.push_str(&part.content);
+    }
+    if let Some(answer) = &mut answer {
+        answer.continues = continued;
+    }
+    answer
 }
 
 /// It stays in the table, like the messages.

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, output, started_at, ended_at,\n                                refused)\n             VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM steps WHERE run_id = ?1), 'tool', 'failed',\n                     ?2, ?3, ?4, ?5, ?6, ?6, 1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "9ec2a94634fee1d6c0a100f867a9f841c2ddbd4518a9a712ff6143d3d7504826"
+}

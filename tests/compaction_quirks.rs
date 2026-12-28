@@ -8,7 +8,7 @@ use kuang::config::BackendConfig;
 use kuang::engine::Compacted;
 use kuang::store::{NewMessage, RunStatus, StepEnd, StepKind, StepStatus, Summary, Usage};
 use serde_json::json;
-use support::compaction::{all, conversation, engine, long, sent_for, turn};
+use support::compaction::{all, conversation, engine, long, prompt, sent_for, turn};
 use support::engine::{calls, run_id, until};
 use support::model_server::{ModelServer, Reply};
 
@@ -309,4 +309,37 @@ async fn nothing_is_asked_of_a_model_that_may_not_write_enough_for_a_summary() {
     f.restart(|s| s.backends[1].max_tokens = 64);
     other.reply(Reply::Text("- Cat: Tom".into()));
     assert!(matches!(f.engine.compact(f.thread).await.unwrap(), Compacted::Done { .. }));
+}
+
+#[tokio::test]
+async fn the_reports_of_workers_are_summarised_and_other_hidden_messages_are_not() {
+    for (tokens, whole) in [(50, true), (3000, false)] {
+        let mut f = engine(4000).await;
+        f.restart(|s| {
+            let small =
+                BackendConfig { name: "small".into(), context_size: 2500, max_tokens: 300, ..s.backends[0].clone() };
+            s.backends.push(small);
+            s.roles.compaction = vec!["small".into()];
+        });
+        let text = long("The moss is green.", tokens);
+        let report =
+            format!("[WORKER 7 DONE]\n<outside source=\"worker 7\">{text}It is ripe.</outside>\nTell the user.");
+        for (hidden, answer) in [(report.as_str(), "It is done."), ("[SYSTEM EVENT] Greet the user.", "Hello.")] {
+            let message = NewMessage { hidden: true, outside: true, ..f.first(hidden) };
+            let run = f.store.store.enqueue(f.thread, message).await.unwrap();
+            f.server.reply(Reply::Text(answer.into()));
+            f.drive(&run).await;
+        }
+        turn(&f, "Thanks.", "Gladly.").await;
+        f.server.reply(Reply::Text("- The moss is ripe".into()));
+
+        assert!(matches!(f.engine.compact(f.thread).await.unwrap(), Compacted::Done { .. }));
+
+        let request = f.server.requests().pop().unwrap();
+        let told = prompt(&request);
+        assert!(told.contains("\nREPORT: [WORKER 7 DONE]\n<outside source=\"worker 7\">The moss is green."), "{told}");
+        assert!(told.contains("It is ripe.</outside>\nTell the user.\nASSISTANT: It is done."), "{told}");
+        assert_eq!((told.contains(&text), told.contains("characters left out")), (whole, !whole), "{told}");
+        assert!(!told.contains("SYSTEM EVENT") && told.contains("ASSISTANT: Hello."), "{told}");
+    }
 }

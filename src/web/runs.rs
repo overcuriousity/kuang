@@ -9,14 +9,14 @@ use axum::routing::{get, post};
 use oc_kit::OcError;
 use oc_kit::ui::{CopyButton, Fact, Facts, Html, Icon, Page};
 use serde::Deserialize;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 use super::turn::{input, step_state, visible, waits};
 use super::{Ctx, Fields, Hx, Id, workbench};
 use crate::engine::prompt::zoned;
 use crate::service::RunDetail;
 use crate::state::AppState;
-use crate::store::{RunStatus, Step};
+use crate::store::{Run, RunKind, RunStatus, Step};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -31,6 +31,8 @@ struct RunPage {
     id: i64,
     facts: Facts,
     error: Option<String>,
+    /// Of a worker.
+    objective: Option<String>,
     steps: Vec<StepView>,
 }
 
@@ -42,6 +44,8 @@ struct StepView {
     backend: Option<String>,
     duration: Option<String>,
     input: Vec<(Html, Html)>,
+    /// Why the owner was asked whatever the settings say.
+    why: Option<Html>,
     output: Option<(Html, CopyButton)>,
 }
 
@@ -53,8 +57,9 @@ impl From<Step> for StepView {
             name: step.name,
             state: step_state(step.status, false),
             backend: step.backend,
-            duration: step.ended_at.map(|ended| duration(step.started_at, ended)),
+            duration: step.ended_at.map(|ended| duration(ended - step.started_at)),
             input: input(&step.input),
+            why: step.why.as_deref().map(visible),
             output: step
                 .output
                 .filter(|output| !output.is_empty())
@@ -65,29 +70,56 @@ impl From<Step> for StepView {
 
 async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, OcError> {
     let RunDetail { run, steps, .. } = st.service.run(&ctx.user, id).await?;
-    let thread = st.service.thread(&ctx.user, run.thread_id).await?;
-    let place = format!("/threads/{}", thread.id);
+    let worker = st.service.worker(&ctx.user, id).await?;
+    // The thread of a worker itself is hidden.
+    let chat = worker.as_ref().map(|worker| worker.thread).or((run.kind != RunKind::Worker).then_some(run.thread_id));
+    let thread = match chat {
+        Some(chat) => Some(st.service.thread(&ctx.user, chat).await?),
+        None => None,
+    };
     let status = match run.status {
+        RunStatus::Held => "Not released yet",
         RunStatus::Queued => "Waiting to start",
         RunStatus::Running if !waits(&steps) => "Under way",
+        RunStatus::Running | RunStatus::Waiting if thread.is_none() => "Waits for approval",
+        RunStatus::Waiting if !waits(&steps) => "Waits for its own workers",
         RunStatus::Running | RunStatus::Waiting => "Waits for approval in the thread",
+        RunStatus::Done if worker.is_some() => "Done",
         RunStatus::Done => "Answered",
         RunStatus::Failed => "Failed",
         RunStatus::Cancelled => "Stopped",
+        RunStatus::Skipped => "Skipped",
     };
-    let mut rows = vec![
-        Fact::new("Status", status),
-        Fact::new("Thread", thread.name.clone()).href(format!("{place}#run-{id}")),
-        Fact::new("Started", started(run.created_at, &st.settings.timezone)),
-        Fact::new("Tokens", run.tokens.to_string()),
-    ];
-    if let Some(ended) = run.ended_at {
-        rows.insert(3, Fact::new("Duration", duration(run.created_at, ended)));
-    }
-    let steps = steps.into_iter().map(StepView::from).collect();
-    let body = Html::render(&RunPage { id, facts: Facts { rows }, error: run.error, steps });
     let title = format!("Run {id}");
-    let trail = [(place, thread.name), (format!("/runs/{id}"), title.clone())];
+    let mut trail = vec![(format!("/runs/{id}"), title.clone())];
+    let mut rows = vec![Fact::new("Status", status)];
+    if let Some(thread) = thread {
+        let place = format!("/threads/{}", thread.id);
+        let (label, at) = match &worker {
+            Some(_) => ("Chat", place.clone()),
+            None => ("Thread", format!("{place}#run-{id}")),
+        };
+        rows.push(Fact::new(label, thread.name.clone()).href(at));
+        trail.insert(0, (place, thread.name));
+    }
+    if let Some(worker) = &worker {
+        let workflow = worker.workflow;
+        rows.push(Fact::new("Workflow", format!("Workflow {workflow}")).href(format!("/workflows/{workflow}")));
+        rows.push(Fact::new("Profile", worker.profile.clone()));
+    }
+    rows.push(Fact::new("Started", started(run.created_at, &st.settings.timezone)));
+    if let Some(ended) = run.ended_at {
+        rows.push(Fact::new("Duration", duration(ended - run.created_at)));
+    }
+    rows.push(Fact::new("Tokens", run.tokens.to_string()));
+    let steps = steps.into_iter().map(StepView::from).collect();
+    let body = Html::render(&RunPage {
+        id,
+        facts: Facts { rows },
+        error: run.error,
+        objective: worker.map(|worker| worker.objective),
+        steps,
+    });
     Ok(workbench(&st, &ctx, &trail, &title, body))
 }
 
@@ -96,9 +128,9 @@ fn started(at: OffsetDateTime, timezone: &str) -> String {
     format!("{} ({name})", time.strftime("%Y-%m-%d %H:%M:%S"))
 }
 
-fn duration(from: OffsetDateTime, to: OffsetDateTime) -> String {
-    // The clock may have been set back in between.
-    let ms = (to - from).whole_milliseconds().max(0);
+/// Of a time that is less than nothing, because the clock was set back, nothing.
+pub(super) fn duration(time: Duration) -> String {
+    let ms = time.whole_milliseconds().max(0);
     match ms {
         0..1000 => format!("{ms} ms"),
         1000..60_000 => format!("{}.{} s", ms / 1000, ms % 1000 / 100),
@@ -106,11 +138,9 @@ fn duration(from: OffsetDateTime, to: OffsetDateTime) -> String {
     }
 }
 
-/// Where to go back to without JavaScript.
 #[derive(Deserialize)]
 struct Decision {
     allow: bool,
-    thread: i64,
 }
 
 async fn decide(
@@ -121,18 +151,29 @@ async fn decide(
     Fields(decision): Fields<Decision>,
 ) -> Result<Response, OcError> {
     st.service.decide(&ctx.user, id, decision.allow).await?;
-    Ok(done(hx, decision.thread))
+    let run = st.service.run_of_step(&ctx.user, id).await?;
+    Ok(done(hx, &place_of(&st, &ctx, &run).await?))
 }
 
 async fn cancel(State(st): State<AppState>, ctx: Ctx, Hx(hx): Hx, Id(id): Id) -> Result<Response, OcError> {
     st.service.cancel(&ctx.user, id).await?;
-    Ok(done(hx, st.service.turn(&ctx.user, id).await?.run.thread_id))
+    let run = st.service.run(&ctx.user, id).await?.run;
+    Ok(done(hx, &place_of(&st, &ctx, &run).await?))
+}
+
+/// The chat that the run belongs to, because the thread of a worker itself is hidden.
+async fn place_of(st: &AppState, ctx: &Ctx, run: &Run) -> Result<String, OcError> {
+    Ok(match st.service.worker(&ctx.user, run.id).await? {
+        Some(worker) => format!("/threads/{}", worker.thread),
+        None if run.kind == RunKind::Worker => format!("/runs/{}", run.id),
+        None => format!("/threads/{}", run.thread_id),
+    })
 }
 
 /// The page hears of the change through its stream.
-fn done(hx: bool, thread: i64) -> Response {
+fn done(hx: bool, place: &str) -> Response {
     if hx {
         return StatusCode::NO_CONTENT.into_response();
     }
-    Redirect::to(&format!("/threads/{thread}")).into_response()
+    Redirect::to(place).into_response()
 }

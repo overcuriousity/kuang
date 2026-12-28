@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT backend, language, lite AS \"lite: bool\", inline_rounds AS \"inline_rounds: u32\",\n                  plain_calls AS \"plain_calls: bool\"\n           FROM thread_settings WHERE thread_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "backend",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "thread_settings",
+            "name": "backend"
+          }
+        }
+      },
+      {
+        "name": "language",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "thread_settings",
+            "name": "language"
+          }
+        }
+      },
+      {
+        "name": "lite: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "thread_settings",
+            "name": "lite"
+          }
+        }
+      },
+      {
+        "name": "inline_rounds: u32",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "thread_settings",
+            "name": "inline_rounds"
+          }
+        }
+      },
+      {
+        "name": "plain_calls: bool",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "thread_settings",
+            "name": "plain_calls"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "99de30a18f953fbcae4c0a4f9a7adc9a09b607202f0555f63d2a4d089a1a7aeb"
+}

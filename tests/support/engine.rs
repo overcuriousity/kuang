@@ -32,6 +32,8 @@ pub struct Fixture {
     pub place: Place,
     pub settings: Settings,
     pub thread: i64,
+    /// Whether the services take themselves for started by systemd.
+    pub supervised: bool,
     sender: Events,
     events: Receiver<Envelope>,
 }
@@ -50,7 +52,7 @@ pub async fn engine_with(change: impl FnOnce(&mut Settings)) -> Fixture {
     let events = sender.subscribe();
     let thread = store.store.thread(store.user, Some("a"), Origin::Web).await.unwrap().id;
     let engine = Arc::new(build(&store, &place, &settings, &sender));
-    Fixture { engine, server, store, place, settings, thread, sender, events }
+    Fixture { engine, server, store, place, settings, thread, supervised: false, sender, events }
 }
 
 fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events) -> Engine {
@@ -58,17 +60,22 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
     let redactor = Redactor::new([KEY.to_owned()]);
     let tools = Toolbox::new(store.clone(), place.sandbox.clone(), settings, redactor.clone());
     let path = ToolPath::new(store.clone(), tools, settings.clone().into(), redactor.clone(), events.clone());
+    let backends: Vec<_> = settings.backends.iter().map(|b| Arc::new(NamedBackend::new(b).unwrap())).collect();
     let pool = |names: &[String]| {
-        let named = |name: &String| settings.backends.iter().find(|b| b.name == *name).unwrap();
-        Pool::new(names.iter().map(|name| Arc::new(NamedBackend::new(named(name)).unwrap())).collect())
+        let named = |name: &String| backends.iter().find(|b| b.config.name == *name).unwrap().clone();
+        Pool::new(names.iter().map(named).collect())
     };
     Engine::new(EngineParts {
         store,
         base: pool(&settings.roles.base),
         compaction: pool(&settings.roles.compaction),
+        translation: pool(&settings.roles.translation),
+        backends: backends.clone(),
+        plain_calls: settings.plain_calls.enabled,
         path,
         prompts: Prompts::load(place.workspace.parent().unwrap()).unwrap(),
         limits: settings.limits.clone(),
+        workers: settings.workers.clone(),
         context: settings.context.clone(),
         events: events.clone(),
         redactor,
@@ -98,6 +105,7 @@ impl Fixture {
             prompts: Prompts::load(self.place.workspace.parent().unwrap()).unwrap(),
             backends,
             shell: self.place.sandbox.shell_available().map_err(|reason| reason.to_string()),
+            supervised: self.supervised,
         })
     }
 
@@ -116,7 +124,7 @@ impl Fixture {
 
     /// The run once a runner has ended it.
     pub async fn ended(&self, run: i64) -> Run {
-        self.once(run, |status| matches!(status, RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled)).await
+        self.once(run, RunStatus::has_ended).await
     }
 
     pub async fn once(&self, run: i64, reached: impl Fn(RunStatus) -> bool) -> Run {
@@ -142,6 +150,37 @@ impl Fixture {
         self.store.reopen().await;
         self.restart(|_| {});
         recover(&self.store.store, &defs()).await.unwrap()
+    }
+
+    /// The server stops and starts again, up to where it goes on by itself.
+    pub async fn restarted(&mut self) -> Service {
+        self.store.reopen().await;
+        self.restart(|_| {});
+        let service = self.service();
+        service.resume().await.unwrap();
+        service
+    }
+
+    /// The hidden messages of the chat, which are the reports it was given.
+    pub async fn reports(&self) -> Vec<String> {
+        let query = "SELECT content FROM messages WHERE thread_id = ? AND hidden ORDER BY id";
+        sqlx::query_scalar(query).bind(self.thread).fetch_all(&self.store.pool).await.unwrap()
+    }
+
+    /// The run that was given the first report of the chat, once it has ended.
+    pub async fn reported(&self) -> Run {
+        let query =
+            "SELECT r.id FROM workflows w JOIN runs r ON r.id = w.report_run WHERE r.thread_id = ? ORDER BY r.id";
+        let start = Instant::now();
+        loop {
+            let found: Option<i64> =
+                sqlx::query_scalar(query).bind(self.thread).fetch_optional(&self.store.pool).await.unwrap();
+            if let Some(run) = found {
+                return self.ended(run).await;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "there is no report");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Advances until `reached`, then drops the call, as if the server had stopped at that moment.

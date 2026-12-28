@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT w.run_id AS \"run_id!\" FROM runs r INDEXED BY runs_open CROSS JOIN workers w ON w.run_id = r.id\n               LEFT JOIN runs p ON p.id = w.parent_run\n               WHERE r.status IN ('queued','running','waiting')\n               AND (w.cancel OR (p.kind = 'worker' AND p.status IN ('done','failed','cancelled','skipped')))\n               ORDER BY w.run_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "35263c293482c1c045223e87599f5fbf2d18ce5a634219efd1899588422748cf"
+}

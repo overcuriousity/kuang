@@ -11,6 +11,7 @@ ExecStart=/usr/local/bin/kuang --config /etc/kuang/config.toml serve
 # Secrets stay root-only on disk and reach the service as credentials, e.g. for OIDC:
 # LoadCredential=oidc-secret:/etc/kuang/oidc-secret
 # with client_secret = "file:///run/credentials/kuang.service/oidc-secret" in config.toml
+# Also after /restart, which ends the server with 75, so that has to count as a failure.
 Restart=on-failure
 # Only the server is asked to stop; it lets the current step end and stops its commands itself.
 KillMode=mixed

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT w.run_id AS \"run_id!\" FROM workers w JOIN workflows f ON f.id = w.workflow_id\n               JOIN runs r ON r.id = w.run_id\n               WHERE f.thread_id = ?1 AND (NOT ?2 OR r.status IN ('held','queued','running','waiting'))\n               ORDER BY w.run_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6b91ff7e313af5751b295a58f4e90131f163da9cdd9b59a7a61796b7f9c16371"
+}

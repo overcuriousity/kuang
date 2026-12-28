@@ -6,20 +6,25 @@ use std::time::{Duration, Instant};
 
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
+use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Permission, Settings};
+use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::sandbox::LEFT_RUNNING;
 use crate::store::{
-    NewMessage, Role, Run, RunStatus, STOPPED_WHILE_RUNNING, StepEnd, StepKind, StepStatus, Store, ToolCall, Usage,
+    NewMessage, Role, Run, RunKind, RunStatus, STOPPED_WHILE_RUNNING, StepEnd, StepKind, StepStatus, Store, ToolCall,
+    Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
-use crate::tools::defs::ToolDef;
+use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
-use crate::tools::{CANCELLED, Caller, Toolbox};
+use crate::tools::workers::{MOST_HOPS, MOST_OPEN};
+use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox, translate};
 
 const DECLINED: &str = "The owner declined this call.";
+const ASKED_ANEW: &str = "The task has changed since you were asked, so you are asked again.";
 const NO_OWNER: &str =
     "This call needs the approval of the owner, who is not part of this conversation; go on without it.";
 /// The others would open the workspace of the owner.
@@ -41,11 +46,31 @@ pub enum Event {
     Started,
     Delta(String),
     DraftDropped,
-    ToolStarted { step: i64, line: String },
-    ToolEnded { step: i64, ok: bool },
-    ApprovalNeeded { step: i64, line: String },
-    Reply { message: i64, markdown: String },
-    Ended { status: RunStatus, error: Option<String> },
+    ToolStarted {
+        step: i64,
+        line: String,
+    },
+    ToolEnded {
+        step: i64,
+        ok: bool,
+    },
+    ApprovalNeeded {
+        step: i64,
+        line: String,
+        /// Why the owner is asked whatever the settings say.
+        why: Option<String>,
+    },
+    Reply {
+        message: i64,
+        markdown: String,
+    },
+    Ended {
+        status: RunStatus,
+        error: Option<String>,
+    },
+    /// The workers of the thread have changed, or an approval that one of them waits for. It belongs to no run, so its
+    /// envelope names 0.
+    Background,
 }
 
 #[derive(Debug, Clone)]
@@ -70,22 +95,86 @@ impl ToolPath {
         Self { store, tools, settings, redactor, events }
     }
 
-    /// The tools the model may be told about in a thread of the owner, or of someone else.
-    pub fn defs(&self, owner: bool) -> impl Iterator<Item = &ToolDef> {
-        let allowed = move |def: &&ToolDef| owner || GUEST_TOOLS.contains(&def.name.as_str());
-        self.tools.defs().iter().filter(allowed).filter(|def| self.permission(&def.name) != Permission::Deny)
+    pub(crate) fn toolbox(&self) -> &Toolbox {
+        &self.tools
+    }
+
+    /// Every tool that some run can have used.
+    pub fn tools(&self) -> &[ToolDef] {
+        self.tools.defs()
+    }
+
+    /// The tools as the model is told of them in a run.
+    pub(crate) fn shown(&self, scope: &Scope) -> Vec<ToolDef> {
+        let plain = |def: &ToolDef| scope.plain_calls.then(|| translate::plain(def)).flatten();
+        self.defs(scope).map(|def| plain(def).unwrap_or_else(|| def.clone())).collect()
+    }
+
+    /// The tool and what is to be done with it, for a call that has to be translated before it can be made.
+    pub(crate) fn described(&self, scope: &Scope, call: &ToolCall) -> Option<(&ToolDef, String)> {
+        let description = translate::description(call).filter(|_| scope.plain_calls)?;
+        Some((self.defs(scope).find(|def| def.name == call.name)?, description))
+    }
+
+    /// The tools that can be called in a run, with all their arguments.
+    pub fn defs(&self, scope: &Scope) -> impl Iterator<Item = &ToolDef> {
+        self.tools.defs_at(scope.depth).filter(|def| self.may_use(scope, &def.name))
+    }
+
+    /// Whether the run may call the tool, if there is one of this name.
+    pub fn may_use(&self, scope: &Scope, tool: &str) -> bool {
+        let of_profile = |name: &String| {
+            self.settings.profile(name).is_some_and(|profile| profile.tools.iter().any(|allowed| allowed == tool))
+        };
+        (scope.owner || GUEST_TOOLS.contains(&tool))
+            && scope.profile.as_ref().is_none_or(of_profile)
+            && (tool != WORKER_DELEGATION || scope.can_start_workers())
+            && self.permission(tool) != Permission::Deny
+    }
+
+    /// Why the run has to leave this call to workers. Never for one that could not start any now.
+    async fn limited(&self, run: &Run, scope: &Scope, tool: &str) -> Result<Option<String>, Error> {
+        let limit = scope.inline_rounds;
+        let counts = limit > 0
+            && ![WORKER_DELEGATION, TASK].contains(&tool)
+            && scope.kind != RunKind::Worker
+            && scope.hops < MOST_HOPS
+            && self.defs(scope).any(|def| def.name == WORKER_DELEGATION);
+        if !counts
+            || self.store.rounds_of_calls(run.id, [WORKER_DELEGATION, TASK]).await? < limit
+            || self.store.open_worker_count(run.thread_id).await? >= MOST_OPEN
+        {
+            return Ok(None);
+        }
+        let rounds = if limit == 1 { "round" } else { "rounds" };
+        Ok(Some(format!(
+            "This answer has made {limit} {rounds} of calls; give the rest to worker_delegation in one piece and end \
+             your answer."
+        )))
+    }
+
+    pub(crate) fn has_profile(&self, name: &str) -> bool {
+        self.settings.profile(name).is_some()
     }
 
     pub fn is_owner(&self, username: &str) -> bool {
         self.settings.is_owner(username)
     }
 
-    /// Nothing guards against a second caller for the same run; there must be only one at a time.
-    pub async fn execute(&self, run: &Run, call: &ToolCall, cancel: &CancellationToken) -> Result<Outcome, Error> {
+    /// `message` is the one that holds the call. Nothing guards against a second caller for the same run; there must be
+    /// only one at a time.
+    pub async fn execute(
+        &self,
+        run: &Run,
+        scope: &Scope,
+        message: i64,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, Error> {
         if cancel.is_cancelled() {
             return Ok(Outcome::Cancelled);
         }
-        match self.carry_out(run, call, cancel).await {
+        match self.carry_out(run, scope, message, call, cancel).await {
             Err(Error::RunEnded) => Ok(Outcome::Cancelled),
             done => done,
         }
@@ -101,7 +190,14 @@ impl ToolPath {
         Ok(true)
     }
 
-    async fn carry_out(&self, run: &Run, call: &ToolCall, cancel: &CancellationToken) -> Result<Outcome, Error> {
+    async fn carry_out(
+        &self,
+        run: &Run,
+        scope: &Scope,
+        message: i64,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, Error> {
         // Cleaned here and wherever the call is saved, so that the two still match.
         let id = self.redactor.clean(&call.id);
         // Only an open step can be this call's: some servers give the same id again in a later answer.
@@ -117,9 +213,36 @@ impl ToolPath {
 
         let name = self.redactor.clean(&call.name);
         let parsed = parse_args(&call.arguments);
-        let owner = self.is_owner(&self.store.username(run).await?);
-        let checked = self.usable(&call.name, owner).and_then(|def| {
+        // Before anything is asked or checked, because the settings can have changed since it was made, and a refusal
+        // would be untrue.
+        if let Some(made) = self.store.made_by(run.id, Some(message), &id).await? {
+            let input = parsed.map_or_else(|_| Value::String(call.arguments.clone()), Value::Object);
+            let input = self.redacted(&input);
+            let step = match approved {
+                Some(step) => step,
+                None => self.begin(run, StepStatus::Started, &name, &id, &input).await?,
+            };
+            self.send(run, Event::ToolStarted { step, line: line(&name, &input) });
+            let ToolOutput { text, outside, .. } = self.tools.answer_for(made).await?;
+            let text = self.redactor.clean(&text);
+            let content = if outside { marked(&name, &text) } else { text.clone() };
+            let end = ended(StepStatus::Done, text, outside, Duration::ZERO);
+            if !self.store.end_step(step, end, vec![answer(&id, content, outside)]).await? {
+                return Ok(Outcome::Cancelled);
+            }
+            self.send(run, Event::ToolEnded { step, ok: true });
+            return Ok(Outcome::Done);
+        }
+        // What the owner has approved is not taken back.
+        let limited = if approved.is_none() { self.limited(run, scope, &call.name).await? } else { None };
+        let checked = self.usable(&call.name, scope).and_then(|def| {
+            if let Some(sentence) = limited {
+                return Err(sentence);
+            }
             let args = parsed.as_ref().map_err(Clone::clone)?;
+            if scope.plain_calls && translate::describes(&def.name, args) {
+                return Err(translate::NOT_ALONE.into());
+            }
             check_args(def, args)?;
             Ok((def, coerce_args(def, args)))
         });
@@ -149,6 +272,37 @@ impl ToolPath {
         };
         let line = line(&def.name, &input);
 
+        let shown = earlier.filter(|_| approved.is_some());
+        // A time such as `09:00` means what it meant when the owner was asked.
+        let mut said_at = shown.map_or_else(OffsetDateTime::now_utc, |step| step.started_at);
+        // The tool refuses an approved call with the same sentence.
+        let mut why = match self.needs_consent(run, scope, def, &args, said_at).await? {
+            Err(_) if approved.is_some() => Ok(None),
+            why => why,
+        };
+        // The task can have changed since the owner was asked, and the yes was not for that. A kill before the new
+        // question leaves a call without a step, which is asked about as any other.
+        let outdated = shown.filter(|step| why.as_ref().is_ok_and(|why| why.is_some() && *why != step.why));
+        if let Some(step) = outdated {
+            // The new question is about the times as they are now, and the next yes is for those.
+            said_at = OffsetDateTime::now_utc();
+            why = self.needs_consent(run, scope, def, &args, said_at).await?;
+            let end = ended(StepStatus::Failed, ASKED_ANEW.to_owned(), false, Duration::ZERO);
+            if !self.store.end_step(step.id, end, Vec::new()).await? {
+                return Ok(Outcome::Cancelled);
+            }
+            self.send(run, Event::ToolEnded { step: step.id, ok: false });
+        }
+        let why = match why {
+            Ok(why) => why,
+            Err(sentence) => {
+                let sentence = self.redactor.clean(&sentence);
+                self.store.reject_call(run.id, &name, &id, &input, &sentence).await?;
+                return Ok(Outcome::Done);
+            }
+        };
+        let approved = approved.filter(|_| outdated.is_none());
+
         let step = match approved {
             Some(step) => {
                 if !self.store.start_step(step).await? {
@@ -156,14 +310,14 @@ impl ToolPath {
                 }
                 step
             }
-            None if self.permission(&def.name) == Permission::Ask => {
+            None if why.is_some() || self.permission(&def.name) == Permission::Ask => {
                 // Nobody could answer, and the run would wait for ever.
-                if !owner {
+                if !scope.owner {
                     self.store.reject_call(run.id, &name, &id, &input, NO_OWNER).await?;
                     return Ok(Outcome::Done);
                 }
-                let step = self.begin(run, StepStatus::Waiting, &name, &id, &input).await?;
-                self.send(run, Event::ApprovalNeeded { step, line });
+                let step = self.store.begin_question(run.id, &name, &id, &input, why.as_deref(), said_at).await?.id;
+                self.send(run, Event::ApprovalNeeded { step, line, why });
                 return Ok(Outcome::NeedsApproval);
             }
             None => self.begin(run, StepStatus::Started, &name, &id, &input).await?,
@@ -171,7 +325,10 @@ impl ToolPath {
         self.send(run, Event::ToolStarted { step, line });
 
         // Read now, because an earlier call of the same answer may have brought outside content in.
-        let caller = Caller { owner, outside: self.store.run(run.id).await?.outside };
+        let caller = {
+            let outside = self.store.run(run.id).await?.outside;
+            Caller { scope, outside, said_at, run: run.id, message, call: &id }
+        };
         let began = Instant::now();
         let output = self.tools.run(&def.name, &args, caller, cancel).await;
         let elapsed = began.elapsed();
@@ -198,13 +355,30 @@ impl ToolPath {
         Ok(if interrupted { Outcome::Cancelled } else { Outcome::Done })
     }
 
+    /// As [`Toolbox::needs_consent`], for a call of any tool.
+    async fn needs_consent(
+        &self,
+        run: &Run,
+        scope: &Scope,
+        def: &ToolDef,
+        args: &Map<String, Value>,
+        said_at: OffsetDateTime,
+    ) -> Result<Result<Option<String>, String>, Error> {
+        if def.name != TASK {
+            return Ok(Ok(None));
+        }
+        // Read now, because an earlier call of the same answer may have brought outside content in.
+        let now = self.store.run(run.id).await?;
+        Ok(self.tools.needs_consent(args, &now, scope, said_at).await)
+    }
+
     fn permission(&self, name: &str) -> Permission {
         self.settings.tools.get(name).copied().unwrap_or_default()
     }
 
-    fn usable(&self, name: &str, owner: bool) -> Result<&ToolDef, String> {
-        self.defs(owner).find(|def| def.name == name).ok_or_else(|| {
-            let names: Vec<&str> = self.defs(owner).map(|def| def.name.as_str()).collect();
+    fn usable(&self, name: &str, scope: &Scope) -> Result<&ToolDef, String> {
+        self.defs(scope).find(|def| def.name == name).ok_or_else(|| {
+            let names: Vec<&str> = self.defs(scope).map(|def| def.name.as_str()).collect();
             if names.is_empty() {
                 format!("The tool {name} is not available; answer without tools.")
             } else {
@@ -256,6 +430,12 @@ pub fn marked(source: &str, text: &str) -> String {
     format!("<outside source=\"{source}\">{text}</outside>")
 }
 
+/// The text with nothing left in it that begins or ends the wrapping of [`marked`].
+pub(crate) fn without_marks(text: &str) -> String {
+    static MARKS: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r"(?i)<([\s{UNSEEN}/]*outside)")));
+    MARKS.replace_all(text, "&lt;$1").into_owned()
+}
+
 /// Characters that take no room or change the order of those around them.
 pub(crate) const UNSEEN: &str = r"\p{Cf}\p{Default_Ignorable_Code_Point}";
 
@@ -276,12 +456,44 @@ fn pattern(pattern: &str) -> Regex {
 
 /// One short line that shows every character, so that nobody approves something else than what is run.
 pub(crate) fn line(name: &str, args: &Value) -> String {
-    let main = ["command", "path", "url", "query"].iter().find_map(|key| args[key].as_str());
-    let text = main.map_or_else(|| name.to_owned(), |main| format!("{name}: {main}"));
+    if name == TASK {
+        return one_line(&task_line(args));
+    }
+    let main = ["command", "path", "url", "query", "objective", "action"].iter().find_map(|key| args[key].as_str());
+    let mut text = main.map_or_else(|| name.to_owned(), |main| format!("{name}: {main}"));
+    match &args["target"] {
+        Value::String(target) => text = format!("{text} {target}"),
+        Value::Number(target) => text = format!("{text} {target}"),
+        _ => {}
+    }
+    one_line(&text)
+}
+
+fn task_line(args: &Value) -> String {
+    let mut text = format!("{TASK}: {}", args["action"].as_str().unwrap_or_default());
+    match &args["task_id"] {
+        Value::Null => {}
+        id => text.push_str(&format!(" {id}")),
+    }
+    if let Some(content) = args["content"].as_str() {
+        text.push_str(&format!(" {content}"));
+    }
+    if let Some(prompt) = args["ai_prompt"].as_str() {
+        text.push_str(&format!("; ai_prompt: {prompt}"));
+    }
+    text
+}
+
+/// A text without line breaks, with every hidden character shown.
+pub(crate) fn flat(text: &str) -> String {
     let words: Vec<&str> =
         text.split(|c: char| c.is_ascii_whitespace() || c.is_control()).filter(|word| !word.is_empty()).collect();
-    let line = words.join(" ");
-    let mut line = escaped(&line);
+    escaped(&words.join(" "))
+}
+
+/// The start of what [`flat`] gives.
+pub(crate) fn one_line(text: &str) -> String {
+    let mut line = flat(text);
     if line.chars().count() > LINE_CHARS {
         line = line.chars().take(LINE_CHARS - 1).collect();
         line.push('…');

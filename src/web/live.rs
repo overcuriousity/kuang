@@ -1,5 +1,6 @@
 //! What happens in a thread, as the pieces of its page that change.
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -17,9 +18,11 @@ use oc_kit::identity::User;
 use oc_kit::ui::Html;
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::time::Instant;
 
 use super::chat::{Drafts, context, everything, stop};
 use super::turn::turn;
+use super::workflows::{Strip, asking, strip};
 use super::{Ctx, Id};
 use crate::error::Error;
 use crate::state::AppState;
@@ -28,20 +31,26 @@ use crate::streams;
 use crate::tools::path::{Envelope, Event};
 
 const SPOKEN_CHARS: usize = 300;
+/// Workers can change many times in a second, and each look at them asks the database.
+const BETWEEN_LOOKS: Duration = Duration::from_secs(1);
+/// How long the ages of the workers may stand still.
+const AGES: Duration = Duration::from_secs(60);
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/threads/{id}/live", get(live))
 }
 
 /// The events are `thread`, the whole body, first and whenever some were lost; `turn`, one run as it is now; `delta`,
-/// the number of a run and more text of its draft; and `say`, for screen readers. All but the last are HTML.
+/// the number of a run and more text of its draft; `workers`, those that are open; and `say`, for screen readers. All
+/// but the last are HTML.
 async fn live(State(st): State<AppState>, ctx: Ctx, Id(id): Id, parts: Parts) -> Result<Response, OcError> {
     let (events, drafts) = st.service.follow(&ctx.user, id).await?;
     let Some(place) = st.streams.claim(ctx.user.id) else {
         let retry = [(header::RETRY_AFTER, streams::RETRY_AFTER)];
         return Ok((StatusCode::TOO_MANY_REQUESTS, retry, streams::refusal()).into_response());
     };
-    let live = Live { st: st.clone(), user: ctx.user, thread: id, events, drafts, begun: false };
+    let live =
+        Live { st: st.clone(), user: ctx.user, thread: id, events, drafts, begun: false, workers: Workers::default() };
     let pieces = stream::unfold(live, |mut live| async {
         match live.next().await {
             Ok(pieces) => pieces.map(|pieces| (stream::iter(pieces.into_iter().map(Ok::<_, Infallible>)), live)),
@@ -66,6 +75,44 @@ struct Live {
     /// What the page has of the answers that are being written.
     drafts: Drafts,
     begun: bool,
+    workers: Workers,
+}
+
+/// What the page has of the workers, and when to look at them again.
+#[derive(Default)]
+struct Workers {
+    shown: String,
+    /// The steps whose approval the page has been asked for.
+    asked: HashSet<i64>,
+    looked: Option<Instant>,
+    next: Option<Instant>,
+}
+
+impl Workers {
+    fn changed(&mut self) {
+        let now = Instant::now();
+        let soon = self.looked.map_or(now, |looked| now.max(looked + BETWEEN_LOOKS));
+        self.next = Some(self.next.map_or(soon, |next| next.min(soon)));
+    }
+
+    /// Gives what there is to say of those that ask for approval since the last look.
+    fn take(&mut self, strip: &Strip) -> Vec<String> {
+        let now = Instant::now();
+        self.looked = Some(now);
+        self.next = (!strip.is_empty).then(|| now + AGES);
+        strip.html.as_str().clone_into(&mut self.shown);
+        let new = strip.asked.iter().filter(|(step, _)| !self.asked.contains(step));
+        let new = new.map(|(_, text)| text.clone()).collect();
+        self.asked = strip.asked.iter().map(|(step, _)| *step).collect();
+        new
+    }
+
+    async fn due(&self) {
+        match self.next {
+            Some(next) => tokio::time::sleep_until(next).await,
+            None => std::future::pending().await,
+        }
+    }
 }
 
 impl Live {
@@ -75,8 +122,24 @@ impl Live {
             return Ok(Some(vec![self.everything().await?]));
         }
         loop {
-            match self.events.recv().await {
-                Ok(envelope) if envelope.thread == self.thread => return self.pieces(envelope).await.map(Some),
+            let received = tokio::select! {
+                () = self.workers.due() => {
+                    let pieces = self.workers().await?;
+                    if pieces.is_empty() {
+                        continue;
+                    }
+                    return Ok(Some(pieces));
+                }
+                received = self.events.recv() => received,
+            };
+            match received {
+                Ok(envelope) if envelope.thread == self.thread => {
+                    if matches!(envelope.event, Event::Background) {
+                        self.workers.changed();
+                        continue;
+                    }
+                    return self.pieces(envelope).await.map(Some);
+                }
                 Ok(_) => {}
                 Err(RecvError::Lagged(_)) => {
                     (self.events, self.drafts) = self.st.service.follow(&self.user, self.thread).await?;
@@ -87,8 +150,24 @@ impl Live {
         }
     }
 
-    async fn everything(&self) -> Result<Piece, Error> {
-        Ok(piece("thread", &everything(&self.st, &self.user, self.thread, &self.drafts).await?))
+    async fn everything(&mut self) -> Result<Piece, Error> {
+        let everything = everything(&self.st, &self.user, self.thread, &self.drafts).await?;
+        let strip = strip(&self.st, &self.user, self.thread).await?;
+        self.workers.take(&strip);
+        Ok(piece("thread", &Html::join([everything, strip.html])))
+    }
+
+    /// The open workers, if the page does not have them as they are.
+    async fn workers(&mut self) -> Result<Vec<Piece>, Error> {
+        let strip = strip(&self.st, &self.user, self.thread).await?;
+        let changed = strip.html.as_str() != self.workers.shown;
+        let said = self.workers.take(&strip);
+        let mut pieces = Vec::new();
+        if changed {
+            pieces.push(piece("workers", &strip.html));
+        }
+        pieces.extend(said.iter().map(|text| Piece::default().event("say").data(spoken(text))));
+        Ok(pieces)
     }
 
     async fn pieces(&mut self, Envelope { run, event, .. }: Envelope) -> Result<Vec<Piece>, Error> {
@@ -110,8 +189,12 @@ impl Live {
                 self.drafts.remove(&run);
                 error.or_else(|| (status == RunStatus::Cancelled).then(|| "The answer was stopped.".into()))
             }
-            Event::ApprovalNeeded { line, .. } => Some(format!("Kuang asks for approval. {line}")),
-            Event::Queued | Event::Started | Event::ToolStarted { .. } | Event::ToolEnded { .. } => None,
+            Event::ApprovalNeeded { line, why, .. } => Some(asking("Kuang", &line, why.as_deref())),
+            Event::Background
+            | Event::Queued
+            | Event::Started
+            | Event::ToolStarted { .. }
+            | Event::ToolEnded { .. } => None,
         };
         let (st, user) = (&self.st, &self.user);
         let draft = self.drafts.get(&run).map_or("", String::as_str);

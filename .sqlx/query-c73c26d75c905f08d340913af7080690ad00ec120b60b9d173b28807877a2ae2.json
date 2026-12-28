@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE workflows SET status = 'ended', ended_at = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "c73c26d75c905f08d340913af7080690ad00ec120b60b9d173b28807877a2ae2"
+}

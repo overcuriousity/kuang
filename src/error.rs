@@ -10,6 +10,9 @@ pub enum Error {
     RunEnded,
     #[error("A run or step cannot be changed that way.")]
     Impossible,
+    /// The state of a task does not allow what was asked for.
+    #[error("{0}")]
+    TaskState(String),
     #[error("{0}")]
     Sandbox(String),
     #[error("{0}")]
@@ -29,6 +32,7 @@ impl From<Error> for OcError {
             Error::Config(m) => OcError::Config(m),
             Error::Database(e) => e.into(),
             e @ Error::RunEnded => OcError::Conflict(e.to_string()),
+            Error::TaskState(m) => OcError::Conflict(m),
             e @ (Error::Impossible | Error::Sandbox(_)) => OcError::internal(e),
             Error::Kit(e) => e,
         }

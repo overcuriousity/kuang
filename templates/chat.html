@@ -1,18 +1,35 @@
-<div class="kg-chat"{% if live %} hx-ext="sse" sse-connect="/threads/{{ thread.id }}/live" sse-swap="thread,turn,delta,say"{% endif %}>
+<div class="kg-chat"{% if live %} hx-ext="sse" sse-connect="/threads/{{ thread.id }}/live" sse-swap="thread,turn,delta,workers,say"{% endif %}>
   <nav class="kg-threads" id="kg-threads" aria-label="Threads" popover>
     <form method="post" action="/threads"><button type="submit" class="oc-btn">{{ Icon::New }}<span>New thread</span></button></form>
+    {%- if owner %}
+    <a href="/tasks">Tasks</a>
+    {%- endif %}
     <ul role="list">
-    {%- for t in threads %}
-      <li><a href="/threads/{{ t.id }}"{% if t.id == thread.id %} aria-current="page"{% endif %}>{{ t.name }}</a></li>
+    {%- for (t, unread) in threads %}
+      <li><a href="/threads/{{ t.id }}"{% if t.id == thread.id %} aria-current="page"{% endif %}>{{ t.name }}{% if *unread %}<span class="kg-unread"><span class="oc-sr-only">, new messages</span></span>{% endif %}</a></li>
     {%- endfor %}
     </ul>
   </nav>
   <div class="kg-talk">
     <h1 class="oc-sr-only">{{ thread.name }}</h1>
-    <div class="oc-toolbar kg-narrow">
-      <button type="button" class="oc-btn" popovertarget="kg-threads">{{ Icon::Timeline }}<span>Threads</span></button>
+    <div class="kg-head">
+      <button type="button" class="oc-btn kg-narrow" popovertarget="kg-threads">{{ Icon::Timeline }}<span>Threads</span>{% if unread %}<span class="kg-unread"><span class="oc-sr-only">, new messages</span></span>{% endif %}</button>
+      {%- if live %}
+      <details class="kg-settings" id="kg-settings"{% if settings.refused.is_some() %} open{% endif %}>
+        <summary>Settings of this thread</summary>
+        <form method="post" action="/threads/{{ thread.id }}/settings">
+          {{ settings.fields }}
+          {%- if settings.refused.is_some() %}
+          {{ settings.note() }}
+          {%- else %}
+          <p id="kg-settings-note" hidden></p>
+          {%- endif %}
+          <button type="submit" class="oc-btn" id="kg-save-settings" hx-post="/threads/{{ thread.id }}/settings" hx-swap="none" hx-sync="this:drop">Save settings</button>
+        </form>
+      </details>
+      {%- endif %}
     </div>
-    <div class="kg-scroll" id="kg-scroll" tabindex="0" role="region" aria-label="Conversation">
+    <div class="kg-scroll" id="kg-scroll" data-seen="/threads/{{ thread.id }}/seen" tabindex="0" role="region" aria-label="Conversation">
       <div class="kg-column">
         {{ turns }}
         <p class="oc-empty kg-empty">No messages yet. Write the first one below.</p>
@@ -20,6 +37,7 @@
     </div>
     {%- if live %}
     <div class="kg-column kg-foot">
+      {{ workers }}
       <div id="kg-notes" aria-live="polite">{{ note }}</div>
       <div class="oc-notice oc-notice--danger" id="kg-error" role="alert"{% if error.is_none() %} hidden{% endif %}>{{ Icon::Danger }}<span class="oc-notice__text">{{ error.as_deref().unwrap_or_default() }}</span><a id="kg-sign-in" href="/auth/sign-in?next=/threads/{{ thread.id }}" target="_blank" rel="noopener" hidden>Sign in in a new tab</a></div>
       <div class="kg-composer">

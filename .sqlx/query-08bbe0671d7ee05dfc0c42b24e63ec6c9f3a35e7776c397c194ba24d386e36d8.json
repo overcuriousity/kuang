@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT DISTINCT thread_id FROM runs INDEXED BY runs_open WHERE status IN ('queued','running','waiting')\n             ORDER BY thread_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "thread_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "thread_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "08bbe0671d7ee05dfc0c42b24e63ec6c9f3a35e7776c397c194ba24d386e36d8"
+}

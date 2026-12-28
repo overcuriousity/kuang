@@ -1,6 +1,7 @@
 //! What is shown and what is typed. Everything the server says passes through `clean` or `visible` on its way out.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,9 +44,10 @@ fn call(line: &str) -> String {
     one_line(&line.replacen(": ", " ", 1))
 }
 
-/// The whole input of a call, with nothing hidden, for whoever has to allow it.
-fn visible(input: &Value) -> String {
-    escaped(&format!("{input:#}"))
+/// The whole input of a call and why it is asked about, with nothing hidden, for whoever has to allow it.
+fn visible(input: &Value, why: Option<&str>) -> String {
+    let why = why.map(|why| format!("{}\n", one_line(&escaped(why)))).unwrap_or_default();
+    format!("{}\n{why}", escaped(&format!("{input:#}")))
 }
 
 /// Still JSON, because the characters in question only occur inside its strings.
@@ -170,12 +172,29 @@ impl Screen {
         self.cursor = Cursor::LineStart;
     }
 
-    pub(super) fn ask(&mut self, line: &str, input: &Value) {
+    pub(super) fn ask(&mut self, line: &str, input: &Value, why: Option<&str>) {
         self.end_line();
         // Typed before the question was there, so not an answer to it.
         let _ = termios::tcflush(io::stdin(), QueueSelector::IFlush);
-        self.tell(&format!("{}\nAllow {}? [y/N] ", visible(input), call(line)));
+        self.tell(&format!("{}Allow {}? [y/N] ", visible(input, why), call(line)));
         self.cursor = Cursor::InNotice;
+    }
+
+    /// As [`Screen::ask`], where what is typed already can be a message and is kept. Without `input`, which
+    /// comes with the reason for the question, it was asked before.
+    pub(super) fn ask_for_number(
+        &mut self,
+        who: &str,
+        step: i64,
+        line: &str,
+        input: Option<(&Value, Option<&str>)>,
+        takes_messages: bool,
+    ) {
+        self.end_line();
+        let input = input.map(|(input, why)| visible(input, why)).unwrap_or_default();
+        let others = if takes_messages { "; any other line is a message" } else { "" };
+        let how = format!("Answer y {step} or n {step}{others}.");
+        self.tell(&format!("{input}{who} wants to run: {}\n{how}\n", call(line)));
     }
 
     /// To be called after a typed line, whose Enter has moved the cursor.
@@ -198,6 +217,27 @@ impl Screen {
         };
         format!("\x1b[{code}m{text}\x1b[0m")
     }
+}
+
+/// Whether a line allows a call or declines it, if it says one of the two and nothing else.
+pub(super) fn yes_or_no(line: &str) -> Option<bool> {
+    match line.trim() {
+        "y" | "Y" | "yes" | "Yes" | "YES" => Some(true),
+        "n" | "N" | "no" | "No" | "NO" => Some(false),
+        _ => None,
+    }
+}
+
+/// As [`yes_or_no`], for the call with the number that has to follow, as in `y 345`.
+pub(super) fn numbered_answer(line: &str) -> Option<(i64, bool)> {
+    let (answer, number) = line.trim().split_once(char::is_whitespace)?;
+    Some((number.trim().parse().ok()?, yes_or_no(answer)?))
+}
+
+/// Why an answer in the right form is taken neither as one nor as a message.
+pub(super) fn no_such_question(number: i64, open: &BTreeSet<i64>) -> String {
+    let open: Vec<String> = open.iter().map(i64::to_string).collect();
+    format!("No open question has the number {number}; answer y or n with {}.", open.join(" or "))
 }
 
 /// The next line typed at the terminal, or nothing at the end of the input. Takes nothing when it is dropped.
@@ -319,8 +359,8 @@ mod tests {
 
     #[test]
     fn the_input_of_a_call_shows_every_character() {
-        let shown = visible(&json!({"command": HOSTILE}));
-        let expected = "{\n  \"command\": \"ls\\u{202e}\\u{200b}\\u{9b}2J\\u001b[2J\\nrm \\\\u{200b}\\u{a0}a\\u{2003}b\\u{3000}c\\u{2800}\\u{200d}\\u{fe0f} d\"\n}";
+        let shown = visible(&json!({"command": HOSTILE}), None);
+        let expected = "{\n  \"command\": \"ls\\u{202e}\\u{200b}\\u{9b}2J\\u001b[2J\\nrm \\\\u{200b}\\u{a0}a\\u{2003}b\\u{3000}c\\u{2800}\\u{200d}\\u{fe0f} d\"\n}\n";
         assert_eq!(shown, expected);
     }
 
@@ -330,6 +370,14 @@ mod tests {
         let text = safe_json(&value);
         assert_eq!(clean(&text), text);
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
+    }
+
+    #[test]
+    fn only_a_line_that_says_nothing_else_is_a_decision() {
+        let lines = ["y", " Yes ", "n", "NO", "", "yes please", "no, wait", "y n", "ja"];
+        let decisions = lines.map(yes_or_no);
+        let (allow, decline) = (Some(true), Some(false));
+        assert_eq!(decisions, [allow, allow, decline, decline, None, None, None, None, None]);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 use serde_json::json;
 use support::llm::Waits;
 use support::sandbox::{running, unique_sleep, until_running};
-use support::tools::{OWNER, allowing, tools, tools_with};
+use support::tools::{allowing, tools, tools_with};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
@@ -114,7 +114,7 @@ async fn a_cancelled_write_changes_nothing() {
     let cancel = CancellationToken::new();
     cancel.cancel();
     let args = json!({"path": "a.txt", "content": "x"});
-    let done = t.toolbox.run("write_file", args.as_object().unwrap(), OWNER, &cancel).await;
+    let done = t.toolbox.run("write_file", args.as_object().unwrap(), t.owner(), &cancel).await;
     assert_eq!((done.text.as_str(), done.ok), ("This call was cancelled.", false));
     assert!(!t.place.workspace.join("a.txt").exists());
 }
@@ -166,10 +166,11 @@ async fn a_cancelled_command_is_stopped() {
     let (cancel, sleep) = (CancellationToken::new(), unique_sleep());
     let args = json!({"command": sleep});
     let started = Instant::now();
-    let (done, ()) = tokio::join!(t.toolbox.run("execute_shell", args.as_object().unwrap(), OWNER, &cancel), async {
-        until_running(&sleep, 1).await;
-        cancel.cancel();
-    });
+    let (done, ()) =
+        tokio::join!(t.toolbox.run("execute_shell", args.as_object().unwrap(), t.owner(), &cancel), async {
+            until_running(&sleep, 1).await;
+            cancel.cancel();
+        });
     assert_eq!((done.text.as_str(), done.ok), ("[This call was cancelled.]", false));
     assert_eq!(running(&sleep), 0);
     assert!(started.elapsed() < Duration::from_secs(20));
@@ -192,9 +193,10 @@ async fn a_denied_tool_is_neither_offered_nor_run() {
     settings.tools.insert("write_file".into(), Permission::Deny);
     settings.tools.insert("read_file".into(), Permission::Ask);
     let t = tools_with(&settings).await;
-    assert_eq!(t.names(), ["execute_shell", "read_file", "fetch_url"]);
+    assert_eq!(t.names(), ["execute_shell", "read_file", "fetch_url", "worker_delegation", "task"]);
     let done = t.run("write_file", json!({"path": "a", "content": "x"})).await;
-    let expected = "There is no tool named write_file; use one of execute_shell, read_file, fetch_url.";
+    let expected =
+        "There is no tool named write_file; use one of execute_shell, read_file, fetch_url, worker_delegation, task.";
     assert_eq!((done.text.as_str(), done.ok), (expected, false));
     assert!(!t.place.workspace.join("a").exists());
 }
@@ -235,7 +237,7 @@ fn only_the_web_tools_are_offered_where_nothing_can_be_confined() {
         let t = tools_with(&allowing(&[])).await;
         (t.names().iter().map(|n| (*n).to_owned()).collect::<Vec<_>>(), waits.text())
     });
-    assert_eq!(names, ["fetch_url"]);
+    assert_eq!(names, ["fetch_url", "worker_delegation", "task"]);
     assert_eq!(log.matches("WARN").count(), 1, "{log}");
     assert!(log.contains("Commands and file tools are off because this kernel has no Landlock"), "{log}");
 }

@@ -6,10 +6,11 @@ use crate::error::Error;
 use crate::store::{NewMessage, Role, Step, StepEnd, StepKind, StepStatus, Store, Usage};
 use crate::tools::defs::ToolDef;
 
-pub(super) const INTERRUPTED: &str = "interrupted";
+pub(crate) const INTERRUPTED: &str = "interrupted";
 const UNKNOWN: &str =
     "The server stopped during this call. It may or may not have happened. Check before repeating it.";
-/// Tool steps count towards no limit, so without this a call that takes the server down would be made for ever.
+/// Tool steps count towards no limit, so without this a call that takes the server down would be made for ever. A
+/// translation counts, but would use up all the rounds.
 const ATTEMPTS: u32 = 3;
 const GIVEN_UP: &str = "The server stopped three times during this call, so do not repeat it and try another way.";
 
@@ -31,12 +32,16 @@ pub async fn recover(store: &Store, tools: &[ToolDef]) -> Result<Vec<i64>, Error
 }
 
 async fn close(store: &Store, tools: &[ToolDef], step: &Step) -> Result<(), Error> {
-    let call = step.call_id.as_deref().filter(|_| step.kind == StepKind::Tool);
+    let call = step.call_id.as_deref().filter(|_| matches!(step.kind, StepKind::Tool | StepKind::Translation));
+    let repeatable = |tool: &ToolDef| tool.name == step.name && tool.repeatable;
     let (status, output, answer) = match call {
         None => (StepStatus::Failed, INTERRUPTED, None),
-        // Without an answer the call stays open, and so it is made again.
-        Some(call) if tools.iter().any(|tool| tool.name == step.name && tool.read_only) => {
-            if store.interrupted_attempts(step.run_id, call, INTERRUPTED).await? + 1 < ATTEMPTS {
+        // Without an answer the call stays open, and so it is made again. This one then only says what it has made.
+        Some(call) if store.made_by(step.run_id, None, call).await?.is_some() => {
+            (StepStatus::Failed, INTERRUPTED, None)
+        }
+        Some(call) if step.kind == StepKind::Translation || tools.iter().any(repeatable) => {
+            if store.interrupted_attempts(step.run_id, step.kind, call, INTERRUPTED).await? + 1 < ATTEMPTS {
                 (StepStatus::Failed, INTERRUPTED, None)
             } else {
                 (StepStatus::Failed, GIVEN_UP, Some(call))

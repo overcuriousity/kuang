@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE tasks SET status = ?1, deleted_from = NULL, deleted_at = NULL,\n                    reason = CASE WHEN ?3 THEN ?4 ELSE reason END,\n                    ended_at = CASE WHEN ?3 THEN (SELECT MAX(ended_at) FROM workflows WHERE task_id = ?2)\n                                    WHEN ?1 = 'completed' THEN ended_at END\n             WHERE id = ?2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "03438a86a8f90f61216c51babb675ce4d3264af7642a433774841b4d383fcddf"
+}

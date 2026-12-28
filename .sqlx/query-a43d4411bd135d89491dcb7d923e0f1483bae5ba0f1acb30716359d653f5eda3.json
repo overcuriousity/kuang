@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT (SELECT json_group_array(json_extract(value, '$.id')) FROM json_each(steps.output)) AS \"ids!: String\"\n               FROM steps WHERE run_id = ?1 AND kind = 'translation' AND status = 'done'\n               AND seq > (SELECT COALESCE(MAX(seq), 0) FROM steps WHERE run_id = ?1 AND kind = 'model')\n               -- The output of any other step need not be JSON, and the conditions are checked in any order.\n               AND EXISTS (SELECT 1 FROM json_each(CASE WHEN kind = 'translation' AND status = 'done' THEN output END)\n                           WHERE json_extract(value, '$.id') = ?2) LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "ids!: String",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a43d4411bd135d89491dcb7d923e0f1483bae5ba0f1acb30716359d653f5eda3"
+}

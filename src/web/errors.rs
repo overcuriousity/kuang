@@ -30,7 +30,8 @@ pub async fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "Page not found.").into_response()
 }
 
-/// Turns plain-text errors into the shared error page for browser navigations; htmx and API clients keep the one-line text.
+/// Turns plain-text errors into the shared error page for browser navigations; htmx and API clients keep the one-line
+/// text.
 pub async fn html_errors(State(st): State<AppState>, req: Request, next: Next) -> Response {
     let wants_html =
         req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("text/html"))

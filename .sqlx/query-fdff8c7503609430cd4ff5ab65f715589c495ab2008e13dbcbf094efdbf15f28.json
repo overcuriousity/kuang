@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET status = 'queued', outside = outside OR ? WHERE id = ? AND status = 'held'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "fdff8c7503609430cd4ff5ab65f715589c495ab2008e13dbcbf094efdbf15f28"
+}

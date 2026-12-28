@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM tasks WHERE status = 'active' AND next_at IS NOT NULL\n               AND COALESCE(julianday(next_at) <= julianday(?), 1) ORDER BY julianday(next_at), id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4cfac08e7ec195f752affe9bef6cf7bcde6a0bcbb3fe993140410e0951124278"
+}

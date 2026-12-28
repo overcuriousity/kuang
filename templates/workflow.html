@@ -1,0 +1,44 @@
+<div class="kg-page oc-stack">
+  <div class="oc-page-head"><h1 class="oc-text-page">Workflow {{ id }}</h1></div>
+  <dl class="oc-facts">
+    <dt>Status</dt><dd>{{ status }}</dd>
+    <dt>Chat</dt><dd><a class="oc-value" href="/threads/{{ chat.0 }}">{{ chat.1 }}</a></dd>
+    {%- if let Some(run) = parent %}
+    <dt>Asked for by</dt><dd><a href="/runs/{{ run }}">Run {{ run }}</a></dd>
+    {%- endif %}
+    {%- if let Some(task) = task %}
+    <dt>Asked for by</dt><dd><a href="/tasks#task-{{ task }}">Task {{ task }}</a></dd>
+    {%- endif %}
+    {%- if let Some(run) = report %}
+    <dt>Reported to</dt><dd><a href="/runs/{{ run }}">Run {{ run }}</a></dd>
+    {%- endif %}
+    <dt>Started</dt><dd>{{ created }}</dd>
+  </dl>
+  <ol class="kg-run" role="list">
+  {%- for worker in workers %}
+    <li id="worker-{{ worker.id }}">
+      <h2 class="kg-step"><a class="oc-link--data kg-step__name" href="/runs/{{ worker.id }}">Worker {{ worker.id }}</a>{{ worker.state }}</h2>
+      <p class="kg-text">{{ worker.objective }}</p>
+      {%- if let Some(text) = worker.error %}
+      <p class="oc-notice oc-notice--danger">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
+      {%- endif %}
+      <dl class="oc-facts">
+        {%- if !worker.needs.is_empty() %}
+        <dt>Needs</dt><dd class="kg-needs">{% for (need, here) in worker.needs %}<a href="{% if *here %}#worker-{{ need }}{% else %}/runs/{{ need }}{% endif %}">Worker {{ need }}</a>{% endfor %}</dd>
+        {%- endif %}
+        {%- if let Some(time) = worker.not_before %}
+        <dt>Starts after</dt><dd>{{ time }}</dd>
+        {%- endif %}
+        <dt>Profile</dt><dd>{{ worker.profile }}</dd>
+        <dt>Time at work</dt><dd>{{ worker.time }} of {{ worker.allowed }}</dd>
+        <dt>Extensions</dt><dd>{{ worker.extensions }}</dd>
+        <dt>Tokens</dt><dd>{{ worker.tokens }}</dd>
+      </dl>
+      {%- if let Some(text) = worker.text %}
+      <h3 class="oc-label">{% if worker.is_done %}Result{% else %}Written last{% endif %}</h3>
+      <div class="oc-prose kg-reply">{{ text }}</div>
+      {%- endif %}
+    </li>
+  {%- endfor %}
+  </ol>
+</div>

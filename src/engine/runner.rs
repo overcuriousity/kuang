@@ -6,18 +6,21 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use oc_kit::OcError;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::{Advance, Engine};
 use crate::error::Error;
-use crate::store::{Run, RunStatus};
+use crate::store::{Run, RunKind, RunStatus};
 
 /// A cancelled command has five seconds to end before it is given up.
 const LET_GO: Duration = Duration::from_secs(10);
 /// How long a stop of the server waits for the steps under way.
 const GRACE: Duration = Duration::from_secs(10);
 const STOPPED: &str = "An error in Kuang stopped this answer; send the message again.";
+/// Read by whoever started it, who may be a model.
+const WORKER_STOPPED: &str = "An error in Kuang stopped this worker; start another one if its result is still needed.";
 
 /// The only caller of `Engine::advance`. Clones share the same tasks.
 #[derive(Clone)]
@@ -28,6 +31,8 @@ pub struct Runner {
 struct Inner {
     engine: Arc<Engine>,
     state: Mutex<State>,
+    /// For the workers that run at the same time.
+    places: Semaphore,
     stopping: CancellationToken,
 }
 
@@ -55,7 +60,8 @@ struct Current {
 impl Runner {
     /// Must come after `recover`, which gives the threads.
     pub fn start(engine: Arc<Engine>, open_threads: Vec<i64>) -> Self {
-        let inner = Inner { engine, state: Mutex::default(), stopping: CancellationToken::new() };
+        let places = Semaphore::new(engine.parts.workers.parallel as usize);
+        let inner = Inner { engine, state: Mutex::default(), places, stopping: CancellationToken::new() };
         let runner = Self { inner: Arc::new(inner) };
         for thread in open_threads {
             runner.wake(thread);
@@ -150,7 +156,12 @@ impl Inner {
             if let Some(busy) = self.state().busy.get_mut(&thread) {
                 busy.current = Some(Current { run: run.id, cancel: cancel.clone(), let_go: let_go.clone() });
             }
-            let ended = self.drive(&run, &cancel).await;
+            let ended = tokio::select! {
+                biased;
+                () = cancel.cancelled() => false,
+                // Given back when the run ends or waits, so that a worker does not keep out those it waits for.
+                _place = self.place(&run) => self.drive(&run, &cancel).await,
+            };
             let cancelled = {
                 let mut state = self.state();
                 if let Some(busy) = state.busy.get_mut(&thread) {
@@ -166,6 +177,18 @@ impl Inner {
                 return;
             }
         }
+    }
+
+    /// Nothing for a run that needs none.
+    async fn place(&self, run: &Run) -> Option<SemaphorePermit<'_>> {
+        if run.kind != RunKind::Worker {
+            return None;
+        }
+        // Somebody may have ended it before `current` named it, whose cancellation has not come here then.
+        if self.engine.store().run(run.id).await.is_ok_and(|run| run.status.has_ended()) {
+            return None;
+        }
+        self.places.acquire().await.ok()
     }
 
     /// True when the run has ended.
@@ -196,7 +219,11 @@ impl Inner {
 
     async fn fail(&self, run: &Run, error: &Error) -> bool {
         tracing::error!(run = run.id, ?error, "a run was stopped by an error");
-        let sentence = if matches!(error, Error::Database(_)) { &error.to_string() } else { STOPPED };
+        let sentence = match (error, run.kind) {
+            (Error::Database(_), _) => &error.to_string(),
+            (_, RunKind::Worker) => WORKER_STOPPED,
+            (_, RunKind::Chat | RunKind::Notice | RunKind::Nightly) => STOPPED,
+        };
         let ended = self.engine.end_run(run, RunStatus::Failed, Some(sentence)).await;
         if let Err(error) = &ended {
             tracing::error!(run = run.id, %error, "the run cannot be ended; its thread rests until it is woken");

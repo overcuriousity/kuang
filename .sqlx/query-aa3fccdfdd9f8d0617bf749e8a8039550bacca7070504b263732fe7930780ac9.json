@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT w.run_id AS \"worker!\", w.objective, r.status AS \"status: RunStatus\", r.outside AS \"outside: bool\",\n                      r.created_at AS \"created_at: OffsetDateTime\", r.ended_at AS \"ended_at: OffsetDateTime\"\n               FROM workers w JOIN runs r ON r.id = w.run_id JOIN workflows f ON f.id = w.workflow_id\n               WHERE ((f.thread_id = ?1 AND w.depth = 1) OR w.parent_run = ?2) AND NOT f.dropped ORDER BY w.run_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "worker!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "objective",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "objective"
+          }
+        }
+      },
+      {
+        "name": "status: RunStatus",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "ended_at: OffsetDateTime",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "ended_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "aa3fccdfdd9f8d0617bf749e8a8039550bacca7070504b263732fe7930780ac9"
+}

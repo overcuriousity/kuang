@@ -15,7 +15,8 @@ pub async fn engine(room: u32) -> Fixture {
         s.backends[0].max_tokens = MAX_TOKENS;
     })
     .await;
-    let empty = f.engine.context_used(&Conversation { user: "alice".into(), summary: None, messages: Vec::new() });
+    let empty = Conversation { user: "alice".into(), summary: None, messages: Vec::new() };
+    let empty = f.engine.context_used(f.thread, &empty).await.unwrap();
     f.restart(|s| s.backends[0].context_size = empty + MAX_TOKENS + room);
     f
 }

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM (SELECT id FROM runs WHERE thread_id = ?1 ORDER BY id DESC LIMIT 1)\n               UNION SELECT id FROM runs WHERE thread_id = ?1 AND status IN ('queued','running','waiting') ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4eedb1adf640429000ee9df342013031acc5dbdfeb79b736f6c01a9c43558698"
+}

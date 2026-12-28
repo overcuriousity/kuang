@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM threads t WHERE user_id = ? AND origin <> 'worker'\n               AND EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.id > t.seen_message\n                           AND m.role = 'assistant' AND NOT m.hidden AND m.content <> '')",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "threads",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "70d173dc39b6c1e0d3be9a775b729016678f1a8cb9429d7b3565993898df6181"
+}

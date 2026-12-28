@@ -1,6 +1,6 @@
 //! The page of a thread and the ways to change one.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use askama::Template;
@@ -12,18 +12,20 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use oc_kit::OcError;
 use oc_kit::identity::User;
-use oc_kit::ui::{Html, Icon, StatusBar};
+use oc_kit::ui::{Html, HxAttrs, Icon, Select, StatusBar};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::errors::signed_out;
 use super::turn::turn;
+use super::workflows::strip;
 use super::{Ctx, Fields, Hx, Id, workbench};
+use crate::commands::{self, Command, Input};
 use crate::engine::to_the_end;
 use crate::error::Error;
 use crate::service::Sent;
 use crate::state::AppState;
-use crate::store::{Origin, Thread};
+use crate::store::{Origin, SettingName, Source, Thread};
 
 /// What the model has written so far of answers that are not saved yet, by run.
 pub(super) type Drafts = HashMap<i64, String>;
@@ -40,14 +42,21 @@ pub fn routes() -> Router<AppState> {
         .route("/threads", post(new_thread))
         .route("/threads/{id}", get(thread))
         .route("/threads/{id}/messages", post(send))
+        .route("/threads/{id}/settings", post(change_settings))
+        .route("/threads/{id}/seen", post(seen))
 }
 
 #[derive(Template)]
 #[template(path = "chat.html")]
 struct Chat {
     thread: Thread,
-    threads: Vec<Thread>,
+    threads: Vec<(Thread, bool)>,
+    /// Another thread has something new.
+    unread: bool,
+    owner: bool,
+    settings: SettingsForm,
     turns: Html,
+    workers: Html,
     stop: Html,
     key: Html,
     note: Html,
@@ -63,6 +72,39 @@ struct Outcome {
     note: Html,
     error: Option<String>,
     text: String,
+    /// The settings that were refused, and why.
+    settings: Option<(BTreeMap<String, String>, String)>,
+}
+
+struct SettingsForm {
+    fields: Html,
+    refused: Option<String>,
+}
+
+impl SettingsForm {
+    fn note(&self) -> Html {
+        settings_note(self.refused.as_deref())
+    }
+}
+
+#[derive(Template)]
+#[template(path = "settings.html")]
+struct SettingFields {
+    fields: Vec<SettingField>,
+}
+
+struct SettingField {
+    name: &'static str,
+    /// What is saved, as the form sends it back, so that saving changes only what the user has changed.
+    was: String,
+    control: Control,
+    /// The value that was chosen, if there is no such one any more.
+    lost: Option<String>,
+}
+
+enum Control {
+    Choice(Select),
+    Number { label: &'static str, hint: String, value: String },
 }
 
 /// The messages that were sent from a page, so that a second press of the button does not send one twice.
@@ -79,7 +121,7 @@ struct SentKey {
 }
 
 /// Forgotten again when it is dropped, unless the message was sent.
-struct Claim {
+pub(super) struct Claim {
     keys: SentKeys,
     sent: SentKey,
     kept: bool,
@@ -87,7 +129,7 @@ struct Claim {
 
 impl SentKeys {
     /// Nothing when the user has sent this very message before.
-    fn claim(&self, user: i64, key: &str, thread: i64, text: &str) -> Option<Claim> {
+    pub(super) fn claim(&self, user: i64, key: &str, thread: i64, text: &str) -> Option<Claim> {
         let digest = Sha256::new().chain_update(thread.to_be_bytes()).chain_update(text).finalize().into();
         let new = SentKey { user, key: key.to_owned(), digest };
         // Without a key, nothing tells a repeat from a message that is meant.
@@ -111,7 +153,7 @@ impl SentKeys {
 }
 
 impl Claim {
-    fn keep(mut self) {
+    pub(super) fn keep(mut self) {
         self.kept = true;
     }
 }
@@ -159,10 +201,25 @@ async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: O
     let trail = [(format!("/threads/{id}"), thread.name.clone())];
     let title = thread.name.clone();
     // The stream brings the draft. Without JavaScript nothing would put the answer in its place.
-    let turns = turns(st, user, id, before, &HashMap::new()).await?;
+    let (turns, last) = turns(st, user, id, before, &HashMap::new()).await?;
+    if before.is_none() {
+        st.service.see(user, id, last).await?;
+    }
+    let mut unread = st.service.unread_threads(user).await?;
+    // Something can have come since, and the page is about to bring it.
+    unread.retain(|thread| *thread != id);
+    let (typed, refused) = outcome.settings.map_or_else(Default::default, |(typed, sentence)| (typed, Some(sentence)));
+    let threads = st.service.threads(user).await?.into_iter().map(|thread| {
+        let is_unread = unread.contains(&thread.id);
+        (thread, is_unread)
+    });
     let body = Html::render(&Chat {
-        threads: st.service.threads(user).await?,
+        threads: threads.collect(),
+        unread: !unread.is_empty(),
+        owner: st.service.is_owner(user),
+        settings: SettingsForm { fields: setting_fields(st, user, id, &typed).await?, refused },
         turns,
+        workers: strip(st, user, id).await?.html,
         stop: stop(st, user, id).await?,
         key: key(),
         note: outcome.note,
@@ -184,13 +241,20 @@ async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: O
 /// The whole body of the thread, as the stream sends it after every connect.
 pub(super) async fn everything(st: &AppState, user: &User, thread: i64, drafts: &Drafts) -> Result<Html, Error> {
     Ok(Html::join([
-        turns(st, user, thread, None, drafts).await?,
+        turns(st, user, thread, None, drafts).await?.0,
         stop(st, user, thread).await?,
         context(st, user, thread).await?,
     ]))
 }
 
-async fn turns(st: &AppState, user: &User, thread: i64, before: Option<i64>, drafts: &Drafts) -> Result<Html, Error> {
+/// Also gives the last message that is among them.
+async fn turns(
+    st: &AppState,
+    user: &User,
+    thread: i64,
+    before: Option<i64>,
+    drafts: &Drafts,
+) -> Result<(Html, i64), Error> {
     let (turns, earlier) = st.service.turns(user, thread, before.unwrap_or(i64::MAX)).await?;
     let owner = st.service.is_owner(user);
     let mut html = String::from("<div class=\"kg-turns\" id=\"kg-turns\">\n");
@@ -202,7 +266,125 @@ async fn turns(st: &AppState, user: &User, thread: i64, before: Option<i64>, dra
         html.push_str(turn(one, owner, drafts.get(&one.run.id).map_or("", String::as_str)).as_str());
     }
     html.push_str("</div>\n");
-    Ok(Html::raw(html))
+    let last = turns.iter().flat_map(|turn| &turn.messages).map(|message| message.id).max();
+    Ok((Html::raw(html), last.unwrap_or_default()))
+}
+
+/// `typed` are the values that have been changed in the form but could not be saved.
+async fn setting_fields(
+    st: &AppState,
+    user: &User,
+    thread: i64,
+    typed: &BTreeMap<String, String>,
+) -> Result<Html, Error> {
+    let mut fields = Vec::new();
+    for setting in st.service.settings(user, thread).await? {
+        let lost = if let Source::AppForLost(_, lost) = &setting.source { Some(lost.clone()) } else { None };
+        let name = setting.name.as_str();
+        let label = match setting.name {
+            SettingName::Backend => "Backend",
+            SettingName::Language => "Language of the greeting",
+            SettingName::Lite => "Lite, without workers",
+            SettingName::InlineRounds => "Rounds of tool calls in an answer",
+            SettingName::PlainCalls => "Calls in plain words",
+        };
+        let usual = st.service.default_setting(setting.name);
+        let is_number = setting.name == SettingName::InlineRounds;
+        let was = match setting.source {
+            Source::Thread => setting.value,
+            // Still chosen, so that leaving it alone and choosing the default are two things.
+            Source::AppForLost(_, lost) => lost,
+            _ if is_number => String::new(),
+            _ => "default".to_owned(),
+        };
+        let value = typed.get(name).unwrap_or(&was).clone();
+        let control = if is_number {
+            Control::Number { label, hint: format!("0 is no limit. Empty is the default, {usual}."), value }
+        } else {
+            let values = st.service.setting_values(setting.name).into_iter();
+            let mut options = vec![("default".to_owned(), format!("Default ({usual})"))];
+            options.extend(values.map(|value| (value.into(), value.into())));
+            options.extend(lost.iter().map(|lost| (lost.clone(), format!("{lost} (no longer configured)"))));
+            Control::Choice(Select {
+                name: name.into(),
+                label: label.into(),
+                options,
+                selected: value,
+                attrs: HxAttrs::new(),
+            })
+        };
+        fields.push(SettingField { name, was, control, lost });
+    }
+    Ok(Html::render(&SettingFields { fields }))
+}
+
+/// The fields that are not as they were when the page was made. The others may have been changed elsewhere since.
+fn changed_in(mut form: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let names: Vec<String> = form.keys().filter_map(|name| Some(name.strip_prefix("was_")?.to_owned())).collect();
+    for name in names {
+        let was = form.remove(&format!("was_{name}"));
+        if form.get(&name).map(|value| value.trim()) == was.as_deref() {
+            form.remove(&name);
+        }
+    }
+    form
+}
+
+async fn change_settings(
+    State(st): State<AppState>,
+    ctx: Ctx,
+    Hx(hx): Hx,
+    Id(id): Id,
+    Fields(form): Fields<BTreeMap<String, String>>,
+) -> Result<Response, OcError> {
+    let typed = changed_in(form);
+    let value = |text: &String| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
+    let changes: Vec<_> = typed.iter().map(|(name, text)| (name.clone(), value(text))).collect();
+    match st.service.set_all(&ctx.user, id, &changes).await.map_err(OcError::from) {
+        Ok(_) if hx => {
+            let fields = setting_fields(&st, &ctx.user, id, &BTreeMap::new()).await?;
+            Ok(Html::join([fields, settings_note(None)]).into_response())
+        }
+        Ok(_) => Ok(Redirect::to(&format!("/threads/{id}")).into_response()),
+        Err(OcError::Unprocessable(sentence)) => {
+            let refused = if hx {
+                settings_note(Some(&sentence)).into_response()
+            } else {
+                let outcome = Outcome { settings: Some((typed, sentence)), ..Outcome::default() };
+                page(&st, &ctx, id, None, outcome).await?
+            };
+            Ok((StatusCode::UNPROCESSABLE_ENTITY, refused).into_response())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// What came of the last change, for the form of the settings.
+fn settings_note(refused: Option<&str>) -> Html {
+    let (kind, icon, text) = match refused {
+        Some(sentence) => ("danger", Icon::Danger, sentence),
+        None => ("success", Icon::Success, "Saved."),
+    };
+    Html::raw(format!(
+        "<p class=\"oc-notice oc-notice--{kind}\" id=\"kg-settings-note\">{icon}<span class=\"oc-notice__text\">{}</span></p>\n",
+        html_escape::encode_text(text)
+    ))
+}
+
+#[derive(Deserialize)]
+struct Seen {
+    message: i64,
+}
+
+/// An open page tells that it has got the messages up to this one. That they were sent to it does not say so.
+async fn seen(
+    State(st): State<AppState>,
+    ctx: Ctx,
+    Id(id): Id,
+    Fields(Seen { message }): Fields<Seen>,
+) -> Result<StatusCode, OcError> {
+    st.service.see(&ctx.user, id, message).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The button that stops the run under way, in an element that is there without one too.
@@ -222,12 +404,12 @@ pub(super) async fn context(st: &AppState, user: &User, thread: i64) -> Result<H
         source = "<span class=\"kg-context\" id=\"kg-context\">{{ percent }}% of context · {{ model }}</span>\n",
         ext = "html"
     )]
-    struct Context<'a> {
+    struct Context {
         percent: u64,
-        model: &'a str,
+        model: String,
     }
     let percent = st.service.context_percent(user, thread).await?;
-    Ok(Html::render(&Context { percent, model: st.service.model() }))
+    Ok(Html::render(&Context { percent, model: st.service.model(user, thread).await? }))
 }
 
 fn key() -> Html {
@@ -302,7 +484,13 @@ async fn send(
             Ok(Html::join([turn, key()]).into_response())
         }
         Ok(Sent::Run(run)) => Ok(Redirect::to(&format!("/threads/{id}#run-{run}")).into_response()),
-        Ok(Sent::Reply(reply)) if hx => Ok(Html::join([note(&reply), key()]).into_response()),
+        Ok(Sent::Reply(reply)) if hx => {
+            let mut pieces = vec![note(&reply), key()];
+            if matches!(commands::parse(&text), Input::Command(Command::Set(_))) {
+                pieces.push(setting_fields(&st, user, id, &BTreeMap::new()).await?);
+            }
+            Ok(Html::join(pieces).into_response())
+        }
         Ok(Sent::Reply(reply)) => page(&st, &ctx, id, None, Outcome { note: note(&reply), ..Outcome::default() }).await,
         Err(error) => {
             let error = OcError::from(error);

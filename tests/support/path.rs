@@ -1,6 +1,7 @@
 //! A tool path with one run to make calls in.
 
 use kuang::config::Permission;
+use kuang::engine::scope::Scope;
 use kuang::store::{NewMessage, Origin, Role, Run, StepStatus, ToolCall};
 use kuang::tools::Toolbox;
 use kuang::tools::path::{Envelope, Event, Events, Outcome, ToolPath};
@@ -20,6 +21,8 @@ pub struct Fixture {
     pub store: TestStore,
     pub place: Place,
     pub run: Run,
+    /// Of the owner's chat.
+    pub scope: Scope,
     events: Receiver<Envelope>,
 }
 
@@ -30,6 +33,7 @@ pub async fn fixture(permissions: &[(&str, Permission)]) -> Fixture {
     let toolbox = Toolbox::new(store.store.clone(), place.sandbox.clone(), &settings, redactor.clone());
     // After the toolbox, so that a call of a denied tool gets this far.
     settings.tools = permissions.iter().map(|(name, permission)| ((*name).to_owned(), *permission)).collect();
+    let scope = Scope::chat(true, settings.limits.clone());
     let events = Events::new(64);
     let receiver = events.subscribe();
     let path = ToolPath::new(store.store.clone(), toolbox, settings.into(), redactor, events);
@@ -43,7 +47,7 @@ pub async fn fixture(permissions: &[(&str, Permission)]) -> Fixture {
         outside: false,
     };
     let run = store.store.enqueue(thread.id, first).await.unwrap();
-    Fixture { path, store, place, run, events: receiver }
+    Fixture { path, store, place, run, scope, events: receiver }
 }
 
 pub fn call(id: &str, name: &str, args: Value) -> ToolCall {
@@ -52,7 +56,7 @@ pub fn call(id: &str, name: &str, args: Value) -> ToolCall {
 
 impl Fixture {
     pub async fn execute(&self, call: &ToolCall) -> Outcome {
-        self.path.execute(&self.run, call, &CancellationToken::new()).await.unwrap()
+        self.path.execute(&self.run, &self.scope, 1, call, &CancellationToken::new()).await.unwrap()
     }
 
     pub async fn statuses(&self) -> Vec<String> {

@@ -6,13 +6,37 @@ use std::path::Path;
 use time::OffsetDateTime;
 
 use crate::error::Error;
-use crate::store::Summary;
-use crate::tools::defs::{TOOL_NAMES, ToolDef};
-use crate::tools::path::marked;
+use crate::store::{RunStatus, Summary, Task, WorkerState};
+use crate::tools::defs::{TASK, TOOL_NAMES, ToolDef, WORKER_DELEGATION};
+use crate::tools::path::{marked, one_line, without_marks};
+use crate::tools::tasks::standing;
+use crate::tools::{shorten, translate};
+
+/// Of the text that a worker is given from each one it needs.
+const RESULT_CHARS: usize = 8_000;
+const REPORT_CHARS: usize = 30_000;
+const REASON_CHARS: usize = 500;
+
+/// In the system prompt.
+const MOST_TASKS: usize = 20;
 
 const HISTORY: &str = "{history}";
+const ARGUMENTS: &str = "{arguments}";
+const NOW: &str = "{now}";
+const NUMBERS: &str = "{numbers}";
+const DESCRIPTION: &str = "{description}";
 const OUTSIDE_SECTION: &str = "outside content";
+/// Without these a model is offered tools and sent reports that nothing has told it about.
+const BACKGROUND_SECTIONS: [&str; 3] = ["tasks", "delegation", "system events"];
+/// What a section requires that is only for calls described in plain words, or only for the others.
+const PLAIN: &str = "plain_calls";
+const STRUCTURED: &str = "structured_calls";
 const BASE: &str = include_str!("../../prompts/base.txt");
+const WORKER: &str = include_str!("../../prompts/worker.txt");
+const TRANSLATIONS: [(&str, &str); 2] = [
+    (TASK, include_str!("../../prompts/translate_task.txt")),
+    (WORKER_DELEGATION, include_str!("../../prompts/translate_worker_delegation.txt")),
+];
 const FALLBACK_LANGUAGE: &str = "en";
 const SEEDS: [(&str, &str); 7] = [
     ("de", include_str!("../../prompts/seed/de.txt")),
@@ -27,11 +51,14 @@ const SEEDS: [(&str, &str); 7] = [
 #[derive(Debug, Clone)]
 pub struct Prompts {
     base: Vec<Section>,
+    worker: Vec<Section>,
     compaction: String,
+    /// By the tool whose calls they are for.
+    translations: Vec<(&'static str, String)>,
     seeds: Vec<(&'static str, String)>,
 }
 
-/// A part of the base prompt that is left out unless the tools it speaks of are there.
+/// A part of a system prompt that is left out unless the tools it speaks of are there.
 #[derive(Debug, Clone)]
 struct Section {
     name: String,
@@ -45,27 +72,35 @@ impl Prompts {
         let dir = data_dir.join("prompts");
 
         let path = dir.join("base.txt");
-        let mut base = sections(&read(&path, BASE)?);
-        if base.is_empty() {
-            return Err(unusable(&path, "has no text in it; add some or remove the file"));
+        let base = system_prompt(&path, BASE)?;
+        let lacks = |name: &&str| !base.iter().any(|section| section.name == *name);
+        let missing: Vec<&str> = BACKGROUND_SECTIONS.into_iter().filter(lacks).collect();
+        if !missing.is_empty() {
+            tracing::warn!(
+                "{} lacks the sections {}; take them over from the prompts/base.txt of this version, or the model does not \
+                 know how to use tasks and workers.",
+                path.display(),
+                missing.join(", ")
+            );
         }
-        let known =
-            |word: &&String| ["always", "tools"].contains(&word.as_str()) || TOOL_NAMES.contains(&word.as_str());
-        if let Some(word) = base.iter().flat_map(|s| &s.requires).find(|word| !known(word)) {
-            let what = format!("requires {word}, which is not known; use always, tools or a tool name");
-            return Err(unusable(&path, &what));
-        }
-        // It guards against what tools bring in, so a file of the user's own cannot drop it.
-        let guards = |s: &Section| s.name == OUTSIDE_SECTION && s.requires.iter().all(|word| word == "always");
-        if !base.iter().any(guards) {
-            base.extend(sections(BASE).into_iter().filter(guards));
-        }
+        let worker = system_prompt(&dir.join("worker.txt"), WORKER)?;
 
         let path = dir.join("compaction.txt");
-        let compaction = read(&path, include_str!("../../prompts/compaction.txt"))?;
-        if !compaction.contains(HISTORY) {
-            return Err(unusable(&path, "lacks {history}; add it where the conversation belongs"));
-        }
+        let compaction =
+            template(&path, include_str!("../../prompts/compaction.txt"), &[(HISTORY, "the conversation belongs")])?;
+
+        let places = [
+            (ARGUMENTS, "the arguments of the tool belong"),
+            (NOW, "the current time belongs"),
+            (NUMBERS, "the numbers of tasks or workers belong"),
+            (DESCRIPTION, "the description belongs"),
+        ];
+        let translations = TRANSLATIONS
+            .iter()
+            .map(|(tool, built_in)| {
+                Ok((*tool, template(&dir.join(format!("translate_{tool}.txt")), built_in, &places)?))
+            })
+            .collect::<Result<_, Error>>()?;
 
         let seeds = SEEDS
             .iter()
@@ -74,23 +109,23 @@ impl Prompts {
                 Ok((*language, text))
             })
             .collect::<Result<_, Error>>()?;
-        Ok(Self { base, compaction, seeds })
+        Ok(Self { base, worker, compaction, translations, seeds })
     }
 
-    pub fn system(&self, tools: &[ToolDef], now: OffsetDateTime, timezone: &str, summary: Option<&Summary>) -> String {
-        let has = |name: &String| match name.as_str() {
-            "always" => true,
-            "tools" => !tools.is_empty(),
-            name => tools.iter().any(|tool| tool.name == name),
-        };
-        let mut parts: Vec<String> =
-            self.base.iter().filter(|s| s.requires.iter().all(has)).map(|s| s.text.clone()).collect();
-        if let Some(summary) = summary {
-            parts.push(format!("# Summary of the earlier conversation\n\n{}", summary_text(summary)));
-        }
-        // Last, so that a model server can reuse what it has cached of the text before.
-        parts.push(format!("Current date and time: {}", local(now, timezone)));
-        parts.join("\n\n")
+    pub fn system(
+        &self,
+        tools: &[ToolDef],
+        now: OffsetDateTime,
+        timezone: &str,
+        summary: Option<&Summary>,
+        tasks: Option<&TaskList>,
+    ) -> String {
+        assembled(&self.base, tools, now, timezone, summary, tasks)
+    }
+
+    /// As [`Prompts::system`], for a worker.
+    pub fn worker(&self, tools: &[ToolDef], now: OffsetDateTime, timezone: &str, summary: Option<&Summary>) -> String {
+        assembled(&self.worker, tools, now, timezone, summary, None)
     }
 
     pub fn seed(&self, language: &str) -> &str {
@@ -98,8 +133,120 @@ impl Prompts {
         find(language).or_else(|| find(FALLBACK_LANGUAGE)).map_or("", |(_, text)| text)
     }
 
+    /// Those that a new conversation can begin in.
+    pub fn languages(&self) -> Vec<&'static str> {
+        self.seeds.iter().map(|(language, _)| *language).collect()
+    }
+
     pub fn compaction(&self, history: &str) -> String {
         self.compaction.replace(HISTORY, history)
+    }
+
+    /// For the model that turns a description into calls of this tool. `numbers` is a sentence with those of the tasks
+    /// or workers that the call may name. Nothing for a tool that is not described.
+    pub fn translation(
+        &self,
+        tool: &ToolDef,
+        numbers: &str,
+        now: OffsetDateTime,
+        timezone: &str,
+        description: &str,
+    ) -> Option<String> {
+        let (_, text) = self.translations.iter().find(|(name, _)| *name == tool.name)?;
+        // The description last, because it can have any text in it.
+        Some(
+            text.replace(ARGUMENTS, &translate::arguments(tool))
+                .replace(NOW, &local(now, timezone))
+                .replace(NUMBERS, numbers)
+                .replace(DESCRIPTION, description),
+        )
+    }
+}
+
+/// A prompt with places in it that are filled in later, each with what belongs there.
+fn template(path: &Path, built_in: &str, places: &[(&str, &str)]) -> Result<String, Error> {
+    let text = read(path, built_in)?;
+    match places.iter().find(|(place, _)| !text.contains(place)) {
+        Some((place, what)) => Err(unusable(path, &format!("lacks {place}; add it where {what}"))),
+        None => Ok(text),
+    }
+}
+
+fn system_prompt(path: &Path, built_in: &str) -> Result<Vec<Section>, Error> {
+    let mut prompt = sections(&read(path, built_in)?);
+    if prompt.is_empty() {
+        return Err(unusable(path, "has no text in it; add some or remove the file"));
+    }
+    let known = |word: &&str| ["always", "tools", PLAIN, STRUCTURED].contains(word) || TOOL_NAMES.contains(word);
+    if let Some(word) = prompt.iter().flat_map(|s| &s.requires).flat_map(|r| r.split('|')).find(|word| !known(word)) {
+        let what =
+            format!("requires {word}, which is not known; use always, tools, {PLAIN}, {STRUCTURED} or a tool name");
+        return Err(unusable(path, &what));
+    }
+    // It guards against what tools bring in, so a file of the user's own cannot drop it.
+    let guards = |s: &Section| s.name == OUTSIDE_SECTION && s.requires.iter().all(|word| word == "always");
+    if !prompt.iter().any(guards) {
+        prompt.extend(sections(built_in).into_iter().filter(guards));
+    }
+    Ok(prompt)
+}
+
+fn assembled(
+    prompt: &[Section],
+    tools: &[ToolDef],
+    now: OffsetDateTime,
+    timezone: &str,
+    summary: Option<&Summary>,
+    tasks: Option<&TaskList>,
+) -> String {
+    let plain = tools.iter().any(translate::is_plain);
+    let has_one = |name: &str| match name {
+        "always" => true,
+        "tools" => !tools.is_empty(),
+        PLAIN => plain,
+        STRUCTURED => !plain,
+        name => tools.iter().any(|tool| tool.name == name),
+    };
+    let has = |names: &String| names.split('|').any(has_one);
+    let mut parts: Vec<String> = prompt.iter().filter(|s| s.requires.iter().all(has)).map(|s| s.text.clone()).collect();
+    if let Some(summary) = summary {
+        parts.push(format!("# Summary of the earlier conversation\n\n{}", summary_text(summary)));
+    }
+    parts.extend(tasks.map(|tasks| tasks.text.clone()));
+    // Last, so that a model server can reuse what it has cached of the text before.
+    parts.push(format!("Current date and time: {}", local(now, timezone)));
+    parts.join("\n\n")
+}
+
+/// The section of the system prompt with the active tasks of a chat.
+#[derive(Debug, Clone)]
+pub struct TaskList {
+    pub text: String,
+    /// One of the tasks may have been written with outside content in view.
+    pub outside: bool,
+}
+
+impl TaskList {
+    /// `tasks` are active and in the order in which they are due. Nothing when there are none.
+    pub fn new(tasks: &[Task], timezone: &str) -> Option<Self> {
+        if tasks.is_empty() {
+            return None;
+        }
+        let mut text =
+            "# Active tasks\n\nThe next one due comes first. What is due is done by itself, so act on a task \
+                        only when the user asks for it.\n"
+                .to_owned();
+        let shown = &tasks[..tasks.len().min(MOST_TASKS)];
+        for task in shown {
+            // On one line, so that it cannot pass for a part of this prompt.
+            let content = quoted(&task.content);
+            let content = if task.outside { marked(&format!("task {}", task.id), &content) } else { content };
+            text.push_str(&format!("\n- Task {}{}: {content}", task.id, standing(task, timezone)));
+        }
+        if tasks.len() > shown.len() {
+            text.push_str(&format!("\n… and {} more; use task with action list.", tasks.len() - shown.len()));
+        }
+        Some(Self { text, outside: shown.iter().any(|task| task.outside) })
     }
 }
 
@@ -125,7 +272,8 @@ fn unusable(path: &Path, what: &str) -> Error {
     Error::Config(format!("The prompt file {} {what}.", path.display()))
 }
 
-/// A line `<!-- section: name requires: a,b -->` starts a section; text before the first one is always used.
+/// A line `<!-- section: name requires: a,b -->` starts a section; text before the first one is always used. `a|b`
+/// stands for one of the two.
 fn sections(text: &str) -> Vec<Section> {
     let mut sections = vec![Section { name: String::new(), requires: Vec::new(), text: String::new() }];
     for line in text.lines() {
@@ -158,4 +306,154 @@ pub(crate) fn zoned(time: OffsetDateTime, timezone: &str) -> (jiff::ZonedDateTim
         Err(_) => (jiff::tz::TimeZone::UTC, "UTC"),
     };
     (jiff::Timestamp::from_second(time.unix_timestamp()).unwrap_or_default().to_zoned_datetime(zone), name)
+}
+
+/// The time in this form, and with its offset if the clocks show it twice on that day.
+pub(crate) fn shown(time: OffsetDateTime, timezone: &str, form: &str) -> String {
+    let (local, _) = zoned(time, timezone);
+    // A time that the clocks skip is never the local form of one.
+    let twice = local.time_zone().to_ambiguous_timestamp(local.datetime()).is_ambiguous();
+    let offset = if twice { local.strftime(" %:z").to_string() } else { String::new() };
+    format!("{}{offset}", local.strftime(form))
+}
+
+/// What the store tells workers and those who asked for them.
+#[derive(Debug, Clone, Default)]
+pub struct WorkerTexts;
+
+/// What a worker is given to begin with.
+#[derive(Debug)]
+pub struct Opening<'a> {
+    pub worker: i64,
+    pub objective: &'a str,
+    pub context: Option<&'a str>,
+    /// All of them have ended.
+    pub needs: &'a [WorkerState],
+    /// Of the same workflow.
+    pub others: &'a [WorkerState],
+}
+
+impl WorkerTexts {
+    pub fn opening(&self, opening: &Opening<'_>) -> String {
+        let mut parts = vec![opening.objective.to_owned()];
+        parts.extend(opening.context.map(str::to_owned));
+        parts.extend(opening.needs.iter().map(|need| match need.result() {
+            Some(text) => {
+                let text = passed_on(need, shorten(text, RESULT_CHARS));
+                format!("Result of worker {} ({}):\n{text}", need.worker, quoted(&need.objective))
+            }
+            None => format!("Worker {} ended without a result: {}.", need.worker, reason(need)),
+        }));
+        if !opening.others.is_empty() {
+            let mut list = "The other workers of this workflow, with the files for their notes:".to_owned();
+            for other in opening.others {
+                let (number, objective) = (other.worker, quoted(&other.objective));
+                list.push_str(&format!("\n- Worker {number}, {}: {objective}", notes(number)));
+            }
+            list.push_str(&format!("\nWrite notes that others may need to {}.", notes(opening.worker)));
+            parts.push(list);
+        }
+        parts.join("\n\n")
+    }
+
+    /// Of a workflow whose workers have all ended.
+    pub fn report(&self, workflow: i64, workers: &[WorkerState]) -> String {
+        let failed = |worker: &&WorkerState| matches!(worker.status, RunStatus::Failed | RunStatus::Skipped);
+        let failures = workers.iter().filter(failed).count();
+        let mut report = if let [worker] = workers {
+            format!("[WORKER {} {}]", worker.worker, if failures == 0 { "DONE" } else { "FAILED" })
+        } else {
+            let cancelled = match workers.iter().filter(|worker| worker.status == RunStatus::Cancelled).count() {
+                0 => String::new(),
+                count => format!(", {count} CANCELLED"),
+            };
+            format!("[WORKFLOW {workflow}: {} WORKERS, {failures} FAILED{cancelled}]", workers.len())
+        };
+        let share = REPORT_CHARS / workers.len().max(1);
+        let mut length = report.chars().count();
+        for (index, worker) in workers.iter().enumerate() {
+            // The first part shares its room with the line above, and each has a blank line before it.
+            let taken = 2 + if index == 0 { length } else { 0 };
+            let part = part(worker, share.saturating_sub(taken));
+            length += part.chars().count() + 2;
+            let left = workers.len() - index;
+            let rest = format!("\n\n… and {left} more.");
+            let reserved = if left > 1 { rest.chars().count() } else { 0 };
+            if length + reserved > REPORT_CHARS {
+                report.push_str(&rest);
+                break;
+            }
+            report.push_str("\n\n");
+            report.push_str(&part);
+        }
+        report
+    }
+
+    /// What a worker is told when its time was up, with the number of extensions it can still get.
+    pub fn extended(&self, left: u32) -> String {
+        let left = match left {
+            0 => "no more extensions are left".to_owned(),
+            1 => "1 more extension is left".to_owned(),
+            left => format!("{left} more extensions are left"),
+        };
+        format!("Your time was up and has been extended; {left}. Do what is still missing and give your result.")
+    }
+
+    /// The error of a worker that is skipped because of another.
+    pub fn skipped(&self, because: i64) -> String {
+        format!("Not started, because worker {because} ended without a result.")
+    }
+}
+
+/// Whether a hidden message is what [`WorkerTexts::report`] gives.
+pub(super) fn is_report(text: &str) -> bool {
+    text.starts_with("[WORKER ") || text.starts_with("[WORKFLOW ")
+}
+
+/// The start of an objective, which may have been written with outside content in view.
+pub(crate) fn quoted(objective: &str) -> String {
+    without_marks(&one_line(objective))
+}
+
+fn notes(worker: i64) -> String {
+    format!("scratch/worker-{worker}.md")
+}
+
+fn reason(worker: &WorkerState) -> String {
+    match (&worker.error, worker.status) {
+        (Some(error), _) => shorten(error.trim_end_matches('.'), REASON_CHARS),
+        (None, RunStatus::Cancelled) => "it was cancelled".into(),
+        (None, RunStatus::Done) => "it wrote nothing".into(),
+        (None, _) => "the reason is not known".into(),
+    }
+}
+
+/// The text of a worker as another model is given it.
+fn passed_on(worker: &WorkerState, text: String) -> String {
+    if worker.outside { marked(&format!("worker {}", worker.worker), &text) } else { text }
+}
+
+/// How a worker ended and what it wrote, in at most `room` characters unless the first of these alone takes more.
+fn part(worker: &WorkerState, room: usize) -> String {
+    let how = match worker.status {
+        RunStatus::Done if worker.text.is_none() => "done, but it wrote nothing.".into(),
+        RunStatus::Done => "done.".into(),
+        RunStatus::Cancelled => "cancelled.".into(),
+        RunStatus::Skipped => format!("{}.", reason(worker)),
+        _ => format!("failed: {}.", reason(worker)),
+    };
+    let head = format!("Worker {} ({}): {how}", worker.worker, quoted(&worker.objective));
+    let Some(text) = &worker.text else { return head };
+    let head = format!("{head}\n{}", if worker.status == RunStatus::Done { "" } else { "It had written: " });
+    let room = room.saturating_sub(head.chars().count());
+    let mut chars = room;
+    loop {
+        let text = passed_on(worker, shorten(text, chars));
+        // The notice of what is left out and the marks around outside content take room too.
+        let over = text.chars().count().saturating_sub(room);
+        if over == 0 || chars == 0 {
+            return format!("{head}{text}");
+        }
+        chars = chars.saturating_sub(over);
+    }
 }

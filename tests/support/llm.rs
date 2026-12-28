@@ -113,6 +113,7 @@ pub fn tool(name: &str) -> ToolDef {
         description: "A tool.".into(),
         parameters: json!({"type": "object"}),
         read_only: true,
+        repeatable: true,
         outside: false,
     }
 }

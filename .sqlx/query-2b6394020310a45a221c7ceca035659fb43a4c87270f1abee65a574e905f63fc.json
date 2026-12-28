@@ -1,0 +1,57 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT f.thread_id AS \"thread!\", w.run_id AS \"worker!\", r.status AS \"status: RunStatus\",\n                      (SELECT MIN(id) FROM steps WHERE run_id = w.run_id AND status = 'waiting') AS \"approval: i64\"\n               FROM workflows f JOIN workers w ON w.workflow_id = f.id JOIN runs r ON r.id = w.run_id\n               WHERE f.status = 'open'",
+  "describe": {
+    "columns": [
+      {
+        "name": "thread!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "worker!",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "status: RunStatus",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "approval: i64",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "2b6394020310a45a221c7ceca035659fb43a4c87270f1abee65a574e905f63fc"
+}

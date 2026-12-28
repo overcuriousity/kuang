@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT next_at AS \"next_at!: OffsetDateTime\" FROM tasks\n               WHERE status = 'active' AND next_at IS NOT NULL AND julianday(next_at) IS NOT NULL\n               ORDER BY julianday(next_at) LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "next_at!: OffsetDateTime",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "next_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "bb804f80097d1cad21ed9f33352e06b57df17542b4bb5815d882d65c16033621"
+}

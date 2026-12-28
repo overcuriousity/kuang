@@ -1,0 +1,555 @@
+//! Tasks, as they are added, changed and listed.
+
+use oc_kit::OcError;
+use serde::Serialize;
+use sqlx::SqliteConnection;
+use time::{OffsetDateTime, UtcOffset};
+use utoipa::ToSchema;
+
+use super::{FIRED, Store};
+use crate::background::schedule::Schedule;
+use crate::error::Error;
+
+const PASSED: &str = "The time of this task has passed; give it a later one.";
+const UNREADABLE: &str = "The schedule of this task cannot be read; give it a new one.";
+/// In one chat thread.
+const MOST_ACTIVE: u32 = 100;
+const TOO_MANY: &str = "There are already 100 active tasks; complete or delete some first.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
+#[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Active,
+    Paused,
+    Completed,
+    Deleted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
+#[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum TaskMode {
+    Reminder,
+    /// A worker does it, and the chat is told of the result.
+    AutonomousNotify,
+    /// A worker does it, and the chat is told only of a failure.
+    AutonomousSilent,
+}
+
+#[derive(Debug, Clone)]
+pub struct Task {
+    pub id: i64,
+    pub thread_id: i64,
+    pub content: String,
+    pub status: TaskStatus,
+    /// Nothing for a goal without a time, and for a schedule that cannot be read, with which the task is soon paused.
+    pub schedule: Option<Schedule>,
+    pub mode: TaskMode,
+    pub prompt: Option<String>,
+    pub profile: Option<String>,
+    /// What it says may have come from outside.
+    pub outside: bool,
+    /// What came of it, or why it was completed, may have come from outside.
+    pub result_outside: bool,
+    /// Of a task that is not active, when it would have been due.
+    pub next_at: Option<OffsetDateTime>,
+    /// Without the times that were left out.
+    pub fired: u32,
+    /// How many of its workers have failed since one succeeded.
+    pub failures: u32,
+    pub last_fired_at: Option<OffsetDateTime>,
+    pub last_result: Option<String>,
+    /// Why it was completed, or why it was paused if nobody asked for that.
+    pub reason: Option<String>,
+    pub asked_run: Option<i64>,
+    pub asked_message: Option<i64>,
+    pub asked_call: Option<String>,
+    /// An interval counts from here, whatever happens to the task.
+    pub created_at: OffsetDateTime,
+    pub ended_at: Option<OffsetDateTime>,
+    pub deleted_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewTask {
+    /// The chat thread that is told of it.
+    pub thread: i64,
+    pub content: String,
+    pub schedule: Option<Schedule>,
+    pub mode: TaskMode,
+    /// What a worker is to do; without one, the content.
+    pub prompt: Option<String>,
+    pub profile: Option<String>,
+    pub outside: bool,
+    /// Nothing when a person has added it.
+    pub asked: Option<AskedBy>,
+}
+
+/// The three together tell a repeated call from a new one.
+#[derive(Debug, Clone)]
+pub struct AskedBy {
+    pub run: i64,
+    pub message: i64,
+    pub call: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Added {
+    New(i64),
+    /// This call has added the task before.
+    Already(i64),
+}
+
+/// Only what is given is changed. `Some(None)` takes a value away.
+#[derive(Debug, Clone, Default)]
+pub struct TaskChange {
+    pub content: Option<String>,
+    pub schedule: Option<Option<Schedule>>,
+    pub mode: Option<TaskMode>,
+    pub prompt: Option<Option<String>>,
+    pub profile: Option<Option<String>>,
+    /// The change may have come from outside. This never takes the mark away.
+    pub outside: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskFilter {
+    /// All but the deleted ones.
+    All,
+    Only(TaskStatus),
+}
+
+impl Store {
+    /// The task is first due after `now`. Refused when it never is.
+    pub async fn add_task(&self, task: NewTask, now: OffsetDateTime, timezone: &str) -> Result<Added, Error> {
+        let now = now.to_offset(UtcOffset::UTC);
+        let mut tx = self.write().await?;
+        let (run, message, call) = match task.asked {
+            Some(AskedBy { run, message, call }) => (Some(run), Some(message), Some(call)),
+            None => (None, None, None),
+        };
+        if let (Some(run), Some(message), Some(call)) = (run, message, &call)
+            && let Some(before) = added_by(&mut tx, run, message, call).await?
+        {
+            return Ok(Added::Already(before));
+        }
+        check_room(&mut tx, task.thread).await?;
+        let next = task.schedule.as_ref().map(|schedule| next_time(schedule, now, now, timezone)).transpose()?;
+        let schedule = task.schedule.as_ref().map(saved_form).transpose()?;
+        let id = sqlx::query!(
+            "INSERT INTO tasks (thread_id, content, schedule, mode, prompt, profile, outside, next_at, asked_run,
+                                asked_message, asked_call, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            task.thread,
+            task.content,
+            schedule,
+            task.mode,
+            task.prompt,
+            task.profile,
+            task.outside,
+            next,
+            run,
+            message,
+            call,
+            now
+        )
+        .execute(&mut *tx)
+        .await?
+        .last_insert_rowid();
+        tx.commit().await?;
+        self.nudge();
+        Ok(Added::New(id))
+    }
+
+    /// False when the task has ended. A new schedule is first due after `now`, and refused when it never is.
+    pub async fn change_task(
+        &self,
+        id: i64,
+        change: TaskChange,
+        now: OffsetDateTime,
+        timezone: &str,
+    ) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        let open = |task: &TaskRow| matches!(task.status, TaskStatus::Active | TaskStatus::Paused);
+        let Some(mut task) = find(&mut tx, id).await?.filter(open) else { return Ok(false) };
+        if let Some(schedule) = change.schedule {
+            let next = schedule.as_ref().map(|schedule| next_time(schedule, now, task.created_at, timezone));
+            task.next_at = next.transpose()?;
+            task.schedule = schedule.as_ref().map(saved_form).transpose()?;
+        }
+        let content = change.content.unwrap_or(task.content);
+        let mode = change.mode.unwrap_or(task.mode);
+        let prompt = change.prompt.unwrap_or(task.prompt);
+        let profile = change.profile.unwrap_or(task.profile);
+        sqlx::query!(
+            "UPDATE tasks SET content = ?, schedule = ?, next_at = ?, mode = ?, prompt = ?, profile = ?,
+                              outside = outside OR ?
+             WHERE id = ?",
+            content,
+            task.schedule,
+            task.next_at,
+            mode,
+            prompt,
+            profile,
+            change.outside,
+            id
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(self.changed(true))
+    }
+
+    /// False when the task has ended. `outside` says that the reason may have come from outside.
+    pub async fn complete_task(&self, id: i64, reason: &str, outside: bool) -> Result<bool, Error> {
+        let now = OffsetDateTime::now_utc();
+        let done = sqlx::query!(
+            "UPDATE tasks SET status = 'completed', reason = ?, result_outside = result_outside OR ?, ended_at = ?
+             WHERE id = ? AND status IN ('active','paused')",
+            reason,
+            outside,
+            now,
+            id
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(self.changed(done.rows_affected() == 1))
+    }
+
+    /// False when the task is not active.
+    pub async fn pause_task(&self, id: i64) -> Result<bool, Error> {
+        let done = sqlx::query!("UPDATE tasks SET status = 'paused' WHERE id = ? AND status = 'active'", id)
+            .execute(&self.pool)
+            .await?;
+        Ok(self.changed(done.rows_affected() == 1))
+    }
+
+    /// The task is next due after `now`, whatever it has missed. Refused when it never is; false when it is not paused.
+    pub async fn resume_task(&self, id: i64, now: OffsetDateTime, timezone: &str) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        let paused = |task: &TaskRow| task.status == TaskStatus::Paused;
+        let Some(task) = find(&mut tx, id).await?.filter(paused) else { return Ok(false) };
+        check_room(&mut tx, task.thread_id).await?;
+        let next = match &task.schedule {
+            None => None,
+            Some(schedule) => {
+                let schedule = read(schedule).ok_or_else(|| refused(UNREADABLE))?;
+                Some(next_time(&schedule, now, task.created_at, timezone)?)
+            }
+        };
+        sqlx::query!(
+            "UPDATE tasks SET status = 'active', reason = NULL, failures = 0, next_at = ? WHERE id = ?",
+            next,
+            id
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(self.changed(true))
+    }
+
+    /// False when it is deleted already. A worker that it has started goes on.
+    pub async fn delete_task(&self, id: i64) -> Result<bool, Error> {
+        let now = OffsetDateTime::now_utc();
+        let done = sqlx::query!(
+            "UPDATE tasks SET status = 'deleted', deleted_from = status, deleted_at = ?1,
+                    ended_at = COALESCE(ended_at, ?1)
+             WHERE id = ?2 AND status <> 'deleted'",
+            now,
+            id
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(self.changed(done.rows_affected() == 1))
+    }
+
+    /// Brings a deleted task back: paused if it has times, some of which may have passed, and otherwise as it was. One
+    /// that has run for the last time in the meantime is completed. False when it is not deleted.
+    pub async fn restore_task(&self, id: i64) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        let deleted = sqlx::query!(
+            r#"SELECT thread_id, schedule IS NOT NULL AS "timed!: bool", deleted_from AS "was: TaskStatus",
+                      (schedule IS NOT NULL AND next_at IS NULL AND reason IS NULL AND fired > 0 AND NOT EXISTS (
+                         SELECT 1 FROM workflows
+                         WHERE thread_id = tasks.thread_id AND status = 'open' AND task_id = tasks.id
+                       )) AS "over!: bool"
+               FROM tasks WHERE id = ? AND status = 'deleted'"#,
+            id
+        );
+        let Some(task) = deleted.fetch_optional(&mut *tx).await? else { return Ok(false) };
+        let status = match task.was {
+            Some(TaskStatus::Completed) => TaskStatus::Completed,
+            // As it would have been had it not been deleted while its worker was at it.
+            _ if task.over => TaskStatus::Completed,
+            Some(TaskStatus::Active) if !task.timed => TaskStatus::Active,
+            _ => TaskStatus::Paused,
+        };
+        if status == TaskStatus::Active {
+            check_room(&mut tx, task.thread_id).await?;
+        }
+        sqlx::query!(
+            "UPDATE tasks SET status = ?1, deleted_from = NULL, deleted_at = NULL,
+                    reason = CASE WHEN ?3 THEN ?4 ELSE reason END,
+                    ended_at = CASE WHEN ?3 THEN (SELECT MAX(ended_at) FROM workflows WHERE task_id = ?2)
+                                    WHEN ?1 = 'completed' THEN ended_at END
+             WHERE id = ?2",
+            status,
+            id,
+            task.over,
+            FIRED
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(self.changed(true))
+    }
+
+    /// The completed tasks of the user, the one that ended last first, and how many there are in all.
+    pub async fn completed_tasks(&self, user: i64, skip: u32, most: u32) -> Result<(Vec<Task>, u32), Error> {
+        let mut tx = self.pool.begin().await?;
+        let ids = sqlx::query_scalar!(
+            r#"SELECT t.id AS "id!" FROM tasks t JOIN threads h ON h.id = t.thread_id
+               WHERE h.user_id = ? AND t.status = 'completed'
+               ORDER BY julianday(t.ended_at) DESC, t.id DESC LIMIT ? OFFSET ?"#,
+            user,
+            most,
+            skip
+        );
+        let mut tasks = Vec::new();
+        for id in ids.fetch_all(&mut *tx).await? {
+            tasks.extend(find(&mut tx, id).await?.map(Task::from));
+        }
+        let all = sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "all: u32" FROM tasks t JOIN threads h ON h.id = t.thread_id
+               WHERE h.user_id = ? AND t.status = 'completed'"#,
+            user
+        );
+        Ok((tasks, all.fetch_one(&mut *tx).await?))
+    }
+
+    /// How many completed tasks of the user stand before this one in the order of [`Store::completed_tasks`].
+    pub async fn completed_before(&self, user: i64, id: i64) -> Result<u32, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "before: u32" FROM tasks t JOIN threads h ON h.id = t.thread_id, tasks own
+               WHERE own.id = ?2 AND h.user_id = ?1 AND t.status = 'completed'
+               AND (julianday(t.ended_at), t.id) > (julianday(own.ended_at), own.id)"#,
+            user,
+            id
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// The tasks of the user that were deleted at this time or later, the last one first, and how many there are.
+    pub async fn deleted_tasks(
+        &self,
+        user: i64,
+        since: OffsetDateTime,
+        skip: u32,
+        most: u32,
+    ) -> Result<(Vec<Task>, u32), Error> {
+        let mut tx = self.pool.begin().await?;
+        let ids = sqlx::query_scalar!(
+            r#"SELECT t.id AS "id!" FROM tasks t JOIN threads h ON h.id = t.thread_id
+               WHERE h.user_id = ? AND t.status = 'deleted' AND julianday(t.deleted_at) >= julianday(?)
+               ORDER BY julianday(t.deleted_at) DESC, t.id DESC LIMIT ? OFFSET ?"#,
+            user,
+            since,
+            most,
+            skip
+        );
+        let mut tasks = Vec::new();
+        for id in ids.fetch_all(&mut *tx).await? {
+            tasks.extend(find(&mut tx, id).await?.map(Task::from));
+        }
+        let all = sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "all: u32" FROM tasks t JOIN threads h ON h.id = t.thread_id
+               WHERE h.user_id = ? AND t.status = 'deleted' AND julianday(t.deleted_at) >= julianday(?)"#,
+            user,
+            since
+        );
+        Ok((tasks, all.fetch_one(&mut *tx).await?))
+    }
+
+    /// The next one due first, those without a time last.
+    pub async fn tasks_in(&self, thread: i64, filter: TaskFilter) -> Result<Vec<Task>, Error> {
+        self.tasks(Some(thread), None, filter).await
+    }
+
+    /// As [`Store::tasks_in`], from all threads of the user.
+    pub async fn tasks_of(&self, user: i64, filter: TaskFilter) -> Result<Vec<Task>, Error> {
+        self.tasks(None, Some(user), filter).await
+    }
+
+    async fn tasks(&self, thread: Option<i64>, user: Option<i64>, filter: TaskFilter) -> Result<Vec<Task>, Error> {
+        let status = match filter {
+            TaskFilter::All => None,
+            TaskFilter::Only(status) => Some(status),
+        };
+        let rows = sqlx::query_as!(
+            TaskRow,
+            r#"SELECT id AS "id!", thread_id, content, status AS "status: TaskStatus", schedule,
+                      mode AS "mode: TaskMode", prompt, profile, outside AS "outside: bool",
+                      result_outside AS "result_outside: bool",
+                      next_at AS "next_at: OffsetDateTime", fired AS "fired: u32", failures AS "failures: u32",
+                      last_fired_at AS "last_fired_at: OffsetDateTime", last_result, reason, asked_run, asked_message,
+                      asked_call, created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime",
+                      deleted_at AS "deleted_at: OffsetDateTime"
+               FROM tasks
+               WHERE (?1 IS NULL OR thread_id = ?1)
+               AND (?2 IS NULL OR thread_id IN (SELECT id FROM threads WHERE user_id = ?2))
+               AND CASE WHEN ?3 IS NULL THEN status <> 'deleted' ELSE status = ?3 END
+               ORDER BY next_at IS NULL, julianday(next_at), id"#,
+            thread,
+            user,
+            status
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(Task::from).collect())
+    }
+
+    /// Also one that is deleted.
+    pub async fn task(&self, id: i64) -> Result<Option<Task>, Error> {
+        Ok(find(&mut *self.pool.acquire().await?, id).await?.map(Task::from))
+    }
+
+    /// Not found when it is deleted.
+    pub async fn owned_task(&self, user: i64, id: i64) -> Result<Task, Error> {
+        let task = self.owned_or_deleted_task(user, id).await?;
+        if task.status == TaskStatus::Deleted { Err(OcError::NotFound.into()) } else { Ok(task) }
+    }
+
+    pub async fn owned_or_deleted_task(&self, user: i64, id: i64) -> Result<Task, Error> {
+        let mut tx = self.pool.begin().await?;
+        let owned = sqlx::query!(
+            r#"SELECT t.id AS "id!" FROM tasks t JOIN threads h ON h.id = t.thread_id
+               WHERE t.id = ? AND h.user_id = ?"#,
+            id,
+            user
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let task = if owned.is_some() { find(&mut tx, id).await? } else { None };
+        task.map(Task::from).ok_or(Error::Kit(OcError::NotFound))
+    }
+}
+
+async fn check_room(db: &mut SqliteConnection, thread: i64) -> Result<(), Error> {
+    let active = sqlx::query_scalar!(
+        r#"SELECT COUNT(*) AS "count: u32" FROM tasks WHERE thread_id = ? AND status = 'active'"#,
+        thread
+    )
+    .fetch_one(db)
+    .await?;
+    if active >= MOST_ACTIVE { Err(refused(TOO_MANY)) } else { Ok(()) }
+}
+
+fn next_time(
+    schedule: &Schedule,
+    now: OffsetDateTime,
+    start: OffsetDateTime,
+    timezone: &str,
+) -> Result<OffsetDateTime, Error> {
+    let next = schedule.next(now, start, timezone).ok_or_else(|| refused(PASSED))?;
+    Ok(next.to_offset(UtcOffset::UTC))
+}
+
+fn refused(sentence: &str) -> Error {
+    OcError::Unprocessable(sentence.to_owned()).into()
+}
+
+fn saved_form(schedule: &Schedule) -> Result<String, Error> {
+    serde_json::to_string(schedule).map_err(|error| OcError::internal(error).into())
+}
+
+pub(super) fn read(schedule: &str) -> Option<Schedule> {
+    serde_json::from_str(schedule).ok()
+}
+
+pub(super) struct TaskRow {
+    pub(super) id: i64,
+    pub(super) thread_id: i64,
+    pub(super) content: String,
+    pub(super) status: TaskStatus,
+    pub(super) schedule: Option<String>,
+    pub(super) mode: TaskMode,
+    pub(super) prompt: Option<String>,
+    pub(super) profile: Option<String>,
+    pub(super) outside: bool,
+    pub(super) result_outside: bool,
+    pub(super) next_at: Option<OffsetDateTime>,
+    pub(super) fired: u32,
+    pub(super) failures: u32,
+    pub(super) last_fired_at: Option<OffsetDateTime>,
+    pub(super) last_result: Option<String>,
+    pub(super) reason: Option<String>,
+    pub(super) asked_run: Option<i64>,
+    pub(super) asked_message: Option<i64>,
+    pub(super) asked_call: Option<String>,
+    pub(super) created_at: OffsetDateTime,
+    pub(super) ended_at: Option<OffsetDateTime>,
+    pub(super) deleted_at: Option<OffsetDateTime>,
+}
+
+impl From<TaskRow> for Task {
+    fn from(r: TaskRow) -> Self {
+        Self {
+            id: r.id,
+            thread_id: r.thread_id,
+            content: r.content,
+            status: r.status,
+            schedule: r.schedule.as_deref().and_then(read),
+            mode: r.mode,
+            prompt: r.prompt,
+            profile: r.profile,
+            outside: r.outside,
+            result_outside: r.result_outside,
+            next_at: r.next_at,
+            fired: r.fired,
+            failures: r.failures,
+            last_fired_at: r.last_fired_at,
+            last_result: r.last_result,
+            reason: r.reason,
+            asked_run: r.asked_run,
+            asked_message: r.asked_message,
+            asked_call: r.asked_call,
+            created_at: r.created_at,
+            ended_at: r.ended_at,
+            deleted_at: r.deleted_at,
+        }
+    }
+}
+
+pub(super) async fn added_by(
+    db: &mut SqliteConnection,
+    run: i64,
+    message: i64,
+    call: &str,
+) -> Result<Option<i64>, Error> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT id AS "id!" FROM tasks WHERE asked_run = ? AND asked_message = ? AND asked_call = ?"#,
+        run,
+        message,
+        call
+    )
+    .fetch_optional(db)
+    .await?)
+}
+
+pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<TaskRow>, Error> {
+    Ok(sqlx::query_as!(
+        TaskRow,
+        r#"SELECT id AS "id!", thread_id, content, status AS "status: TaskStatus", schedule, mode AS "mode: TaskMode",
+                  prompt, profile, outside AS "outside: bool", result_outside AS "result_outside: bool", next_at AS "next_at: OffsetDateTime",
+                  fired AS "fired: u32", failures AS "failures: u32",
+                  last_fired_at AS "last_fired_at: OffsetDateTime", last_result, reason, asked_run,
+                  asked_message, asked_call, created_at AS "created_at: OffsetDateTime",
+                  ended_at AS "ended_at: OffsetDateTime", deleted_at AS "deleted_at: OffsetDateTime"
+           FROM tasks WHERE id = ?"#,
+        id
+    )
+    .fetch_optional(db)
+    .await?)
+}

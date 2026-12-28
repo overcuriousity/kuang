@@ -1,0 +1,81 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT w.workflow_id, w.parent_run, w.depth, f.thread_id, f.task_id, f.status = 'open' AS \"open!: bool\"\n               FROM workers w JOIN workflows f ON f.id = w.workflow_id WHERE w.run_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "workflow_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "workflow_id"
+          }
+        }
+      },
+      {
+        "name": "parent_run",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "parent_run"
+          }
+        }
+      },
+      {
+        "name": "depth",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "depth"
+          }
+        }
+      },
+      {
+        "name": "thread_id",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "task_id",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "name": "open!: bool",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "401bcd3dd6d2df9cc28658cffbcdec30665d82c7f63ca4617f8d25e84fb9dc50"
+}

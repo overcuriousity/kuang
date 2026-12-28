@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET status = ?, error = ?, ended_at = ? WHERE id = ? AND status = 'held'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "fd660f0cbf5e19fdb751180c8353a8e66ee66b72cafc9f0e23fd829f18cc1786"
+}

@@ -1,13 +1,19 @@
 //! What goes over the wire. The names of the fields are what clients go by.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
-use utoipa::{IntoParams, ToSchema};
+use utoipa::openapi::{RefOr, Schema};
+use utoipa::{IntoParams, PartialSchema, ToSchema};
 
-use crate::service::{self, RunDetail};
-use crate::store::{Message, Origin, Role, RunStatus, Step, StepKind, StepStatus, Thread, ToolCall, Verdict};
-use crate::tools::path::Event;
+use crate::service::{self, RunDetail, WorkerDetail};
+use crate::store::{
+    Message, Origin, Role, Run, RunStatus, Setting, Step, StepKind, StepStatus, Task, TaskFilter, TaskMode, TaskStatus,
+    Thread, ToolCall, Verdict, Workflow,
+};
+use crate::tools::defs::{TASK, defs};
+use crate::tools::path::{Event, line};
+use crate::tools::tasks::given;
 
 #[derive(Serialize, ToSchema)]
 pub(super) struct ErrorBody {
@@ -38,18 +44,35 @@ impl From<Thread> for ThreadView {
     }
 }
 
+/// Where a client of this API can be. The other origins are the server's own.
+#[derive(Clone, Copy, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ClientOrigin {
+    Web,
+    Terminal,
+}
+
+impl From<ClientOrigin> for Origin {
+    fn from(origin: ClientOrigin) -> Self {
+        match origin {
+            ClientOrigin::Web => Self::Web,
+            ClientOrigin::Terminal => Self::Terminal,
+        }
+    }
+}
+
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OpenThread {
     /// Without one, the thread is new and gets a name.
     pub(super) name: Option<String>,
-    pub(super) origin: Origin,
+    pub(super) origin: ClientOrigin,
 }
 
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub(super) struct Latest {
-    pub(super) origin: Origin,
+    pub(super) origin: ClientOrigin,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -110,7 +133,9 @@ pub(super) struct CommandReply {
 #[derive(Serialize, ToSchema)]
 pub(super) struct EventData {
     pub(super) thread: i64,
-    pub(super) run: i64,
+    /// Every event but `background` has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) run: Option<i64>,
     #[serde(flatten)]
     pub(super) event: EventKind,
 }
@@ -139,6 +164,8 @@ pub(super) enum EventKind {
     ApprovalNeeded {
         step: i64,
         line: String,
+        /// Why you are asked whatever the settings say.
+        why: Option<String>,
     },
     /// A saved message of the model, which takes the place of the text before it.
     Reply {
@@ -149,6 +176,9 @@ pub(super) enum EventKind {
         status: RunStatus,
         error: Option<String>,
     },
+    /// The workers or the tasks of the thread have changed, or a call of a worker waits for you. Ask for the list. A
+    /// change of a task that the model has made is told by the `tool_ended` of its call only.
+    Background,
 }
 
 impl EventKind {
@@ -163,12 +193,11 @@ impl EventKind {
             Self::ApprovalNeeded { .. } => "approval_needed",
             Self::Reply { .. } => "reply",
             Self::Ended { .. } => "ended",
+            Self::Background => "background",
         }
     }
-}
 
-impl From<Event> for EventKind {
-    fn from(event: Event) -> Self {
+    pub(super) fn of(event: Event) -> Self {
         match event {
             Event::Queued => Self::Queued,
             Event::Started => Self::Started,
@@ -176,9 +205,10 @@ impl From<Event> for EventKind {
             Event::DraftDropped => Self::DraftDropped,
             Event::ToolStarted { step, line } => Self::ToolStarted { step, line },
             Event::ToolEnded { step, ok } => Self::ToolEnded { step, ok },
-            Event::ApprovalNeeded { step, line } => Self::ApprovalNeeded { step, line },
+            Event::ApprovalNeeded { step, line, why } => Self::ApprovalNeeded { step, line, why },
             Event::Reply { message, markdown } => Self::Reply { message, markdown },
             Event::Ended { status, error } => Self::Ended { status, error },
+            Event::Background => Self::Background,
         }
     }
 }
@@ -189,6 +219,8 @@ pub(super) struct RunView {
     pub(super) thread: i64,
     pub(super) status: RunStatus,
     pub(super) verdict: Verdict,
+    /// No message of yours has led to it: it is a notice, or it answers a report of workers.
+    pub(super) unasked: bool,
     /// Why the run failed.
     pub(super) error: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
@@ -218,6 +250,8 @@ pub(super) struct StepView {
     pub(super) call_id: Option<String>,
     /// In full, so that you see what you approve.
     pub(super) input: Value,
+    /// Why you are, or were, asked about the call whatever the settings say.
+    pub(super) why: Option<String>,
     pub(super) output: Option<String>,
     pub(super) backend: Option<String>,
     pub(super) tokens_in: u32,
@@ -241,6 +275,7 @@ impl From<Step> for StepView {
             name: s.name,
             call_id: s.call_id,
             input: s.input,
+            why: s.why,
             output: s.output,
             backend: s.backend,
             tokens_in: s.usage.input,
@@ -260,6 +295,7 @@ impl From<RunDetail> for RunView {
             thread: run.thread_id,
             status: run.status,
             verdict: run.verdict,
+            unasked: run.is_unasked(),
             error: run.error,
             created_at: run.created_at,
             ended_at: run.ended_at,
@@ -270,6 +306,330 @@ impl From<RunDetail> for RunView {
                 continues: answer.continues,
             }),
         }
+    }
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(super) struct AfterRun {
+    /// The id of the last run you know of. Without one, you get the runs that have not ended and the newest one.
+    pub(super) after: Option<i64>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct RunLine {
+    pub(super) id: i64,
+    pub(super) status: RunStatus,
+    /// No message of yours has led to it: it is a notice, or it answers a report of workers.
+    pub(super) unasked: bool,
+}
+
+impl From<Run> for RunLine {
+    fn from(run: Run) -> Self {
+        Self { id: run.id, status: run.status, unasked: run.is_unasked() }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StatusOfTasks {
+    Active,
+    Paused,
+    Completed,
+    All,
+}
+
+impl From<StatusOfTasks> for TaskFilter {
+    fn from(status: StatusOfTasks) -> Self {
+        match status {
+            StatusOfTasks::Active => Self::Only(TaskStatus::Active),
+            StatusOfTasks::Paused => Self::Only(TaskStatus::Paused),
+            StatusOfTasks::Completed => Self::Only(TaskStatus::Completed),
+            StatusOfTasks::All => Self::All,
+        }
+    }
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(super) struct TaskQuery {
+    /// Without one, you get the active and the paused tasks.
+    pub(super) status: Option<StatusOfTasks>,
+}
+
+/// The arguments of the tool `task` that say what a task is.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(super) struct TaskArguments(pub(super) Map<String, Value>);
+
+const TASK_FIELDS: [(&str, &str); 11] = [
+    ("content", "What the task is. A new task needs it. A reminder gives it to you word for word."),
+    (
+        "schedule_type",
+        "Leave it out for a goal without a time. A change that has it replaces the whole schedule; one without it \
+         changes only the parts of the schedule that it gives.",
+    ),
+    (
+        "at",
+        "Needed for once, daily, weekly and monthly. For once such as `2026-12-28T09:00`, `tomorrow 09:00` or \
+         `in 10 minutes`, otherwise HH:MM, in the time zone of the server.",
+    ),
+    ("day_of_week", "Needed for weekly."),
+    ("day_of_month", "Needed for monthly. A shorter month has it on its last day."),
+    ("interval_seconds", "Needed for interval."),
+    ("window_start", "For interval: the earliest time of day, HH:MM. Only with window_end."),
+    ("window_end", "For interval: the latest time of day, HH:MM. Only with window_start."),
+    (
+        "execution_mode",
+        "reminder gives you the content, and is what a new task has without this. autonomous_notify has a worker do \
+         ai_prompt and tells you the result. autonomous_silent does the same and tells you only of a failure.",
+    ),
+    (
+        "ai_prompt",
+        "Needed for the autonomous modes and only for them: what the worker is to do each time. It does not see the \
+         conversation.",
+    ),
+    (
+        "profile",
+        "Only for the autonomous modes: which tools the worker has. One of `researcher`, `file_worker`, `full_worker` \
+         and `orchestrator`, or of those that `app.profiles` adds. Without one, it is `full_worker`.",
+    ),
+];
+
+impl ToSchema for TaskArguments {}
+
+impl PartialSchema for TaskArguments {
+    /// Types and values are those of the tool.
+    fn schema() -> RefOr<Schema> {
+        let tool = defs().into_iter().find(|def| def.name == TASK);
+        let of_tool = |name: &str| tool.as_ref().map_or(Value::Null, |def| def.parameters["properties"][name].clone());
+        let fields = TASK_FIELDS.into_iter().map(|(name, description)| {
+            let mut field = of_tool(name);
+            field["description"] = description.into();
+            (name.to_owned(), field)
+        });
+        let schema = json!({
+            "type": "object",
+            "description": "What a task is.",
+            "properties": fields.collect::<Map<_, _>>(),
+            "additionalProperties": false,
+            "example": {"content": "Water the beans", "schedule_type": "daily", "at": "09:00"},
+        });
+        serde_json::from_value(schema)
+            .inspect_err(|error| tracing::error!(%error, "the fields of a task cannot be described"))
+            .unwrap_or_else(|_| RefOr::T(Schema::default()))
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct TaskView {
+    pub(super) id: i64,
+    pub(super) thread: i64,
+    pub(super) content: String,
+    pub(super) status: TaskStatus,
+    /// The arguments that give this schedule. Nothing for a goal without a time.
+    pub(super) schedule: Option<Map<String, Value>>,
+    /// The same in words, such as `daily at 09:00`.
+    pub(super) when: Option<String>,
+    /// The time zone of the schedule.
+    pub(super) timezone: String,
+    /// Only of an active task.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub(super) next_at: Option<OffsetDateTime>,
+    pub(super) execution_mode: TaskMode,
+    pub(super) ai_prompt: Option<String>,
+    pub(super) profile: Option<String>,
+    /// What it says may have come from elsewhere than you.
+    pub(super) outside: bool,
+    /// What came of it, or why it was completed, may have come from elsewhere than you.
+    pub(super) result_outside: bool,
+    pub(super) fired: u32,
+    /// How many of its workers have failed since one succeeded.
+    pub(super) failures: u32,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub(super) last_fired_at: Option<OffsetDateTime>,
+    pub(super) last_result: Option<String>,
+    /// Why it was completed, or why Kuang has paused it.
+    pub(super) reason: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub(super) created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub(super) ended_at: Option<OffsetDateTime>,
+}
+
+impl TaskView {
+    pub(super) fn new(task: Task, timezone: &str) -> Self {
+        Self {
+            id: task.id,
+            thread: task.thread_id,
+            content: task.content,
+            status: task.status,
+            schedule: task.schedule.as_ref().map(|schedule| given(schedule, timezone)),
+            when: task.schedule.as_ref().map(|schedule| schedule.describe(timezone)),
+            timezone: timezone.to_owned(),
+            next_at: task.next_at.filter(|_| task.status == TaskStatus::Active),
+            execution_mode: task.mode,
+            ai_prompt: task.prompt,
+            profile: task.profile,
+            outside: task.outside,
+            result_outside: task.result_outside,
+            fired: task.fired,
+            failures: task.failures,
+            last_fired_at: task.last_fired_at,
+            last_result: task.last_result,
+            reason: task.reason,
+            created_at: task.created_at,
+            ended_at: task.ended_at,
+        }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct WorkerView {
+    /// What the worker does, and what it answered, is in this run.
+    pub(super) run: i64,
+    pub(super) workflow: i64,
+    /// The task that has started it.
+    pub(super) task: Option<i64>,
+    /// The run that has started it.
+    pub(super) parent_run: Option<i64>,
+    /// 2 for a worker that another worker has started.
+    pub(super) depth: u8,
+    pub(super) objective: String,
+    pub(super) profile: String,
+    pub(super) status: RunStatus,
+    /// Why it failed.
+    pub(super) error: Option<String>,
+    /// The workers that it waits for before it starts.
+    pub(super) needs: Vec<i64>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub(super) not_before: Option<OffsetDateTime>,
+    /// It may have been started because of, or have seen, what came from elsewhere than you.
+    pub(super) outside: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub(super) created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub(super) ended_at: Option<OffsetDateTime>,
+    /// The call that waits for you.
+    pub(super) approval: Option<ApprovalView>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct ApprovalView {
+    /// For `/steps/{id}/decision`.
+    pub(super) step: i64,
+    /// The tool.
+    pub(super) name: String,
+    /// The call in short.
+    pub(super) line: String,
+    /// In full, so that you see what you approve.
+    pub(super) input: Value,
+    /// Why you are asked whatever the settings say.
+    pub(super) why: Option<String>,
+}
+
+impl From<WorkerDetail> for WorkerView {
+    fn from(WorkerDetail { worker, approval }: WorkerDetail) -> Self {
+        let run = worker.run;
+        Self {
+            run: run.id,
+            workflow: worker.workflow,
+            task: worker.task,
+            parent_run: worker.parent_run,
+            depth: worker.depth,
+            objective: worker.objective,
+            profile: worker.profile,
+            status: run.status,
+            error: run.error,
+            needs: worker.needs,
+            not_before: worker.not_before,
+            outside: run.outside,
+            created_at: run.created_at,
+            ended_at: run.ended_at,
+            approval: approval.map(|step| ApprovalView {
+                step: step.id,
+                line: line(&step.name, &step.input),
+                name: step.name,
+                input: step.input,
+                why: step.why,
+            }),
+        }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum WorkflowStatus {
+    Open,
+    Ended,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct WorkflowView {
+    pub(super) id: i64,
+    pub(super) thread: i64,
+    /// The run whose workers these are. Nothing when a task has started them.
+    pub(super) parent_run: Option<i64>,
+    pub(super) task: Option<i64>,
+    pub(super) status: WorkflowStatus,
+    /// The run that was given the report.
+    pub(super) report_run: Option<i64>,
+    /// Its conversation was started over, so there is no report.
+    pub(super) dropped: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub(super) created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub(super) ended_at: Option<OffsetDateTime>,
+    pub(super) workers: Vec<WorkerView>,
+}
+
+impl From<(Workflow, Vec<WorkerDetail>)> for WorkflowView {
+    fn from((workflow, workers): (Workflow, Vec<WorkerDetail>)) -> Self {
+        Self {
+            id: workflow.id,
+            thread: workflow.thread,
+            parent_run: workflow.parent_run,
+            task: workflow.task,
+            status: if workflow.ended { WorkflowStatus::Ended } else { WorkflowStatus::Open },
+            report_run: workflow.report_run,
+            dropped: workflow.dropped,
+            created_at: workflow.created_at,
+            ended_at: workflow.ended_at,
+            workers: workers.into_iter().map(WorkerView::from).collect(),
+        }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct SettingView {
+    pub(super) name: String,
+    /// In the form in which it is given.
+    pub(super) value: String,
+    /// `set for this thread`, or where the value comes from otherwise.
+    pub(super) source: String,
+}
+
+impl From<Setting> for SettingView {
+    fn from(setting: Setting) -> Self {
+        Self { name: setting.name.as_str().into(), value: setting.value, source: setting.source.to_string() }
+    }
+}
+
+/// Settings by name. `null` or `"default"` takes one back; true and false stand for `on` and `off`.
+#[derive(Deserialize, ToSchema)]
+#[serde(transparent)]
+#[schema(value_type = Object, example = json!({"lite": true, "inline_rounds": 5, "backend": null}))]
+pub(super) struct SettingChanges(Map<String, Value>);
+
+impl SettingChanges {
+    pub(super) fn into_text(self) -> Vec<(String, Option<String>)> {
+        let text = |value: Value| match value {
+            Value::Null => None,
+            Value::Bool(on) => Some(if on { "on" } else { "off" }.to_owned()),
+            Value::String(text) => Some(text),
+            other => Some(other.to_string()),
+        };
+        self.0.into_iter().map(|(name, value)| (name, text(value))).collect()
     }
 }
 

@@ -1,0 +1,98 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT w.run_id AS \"run_id!\", w.workflow_id, w.objective, w.context,\n                  w.not_before AS \"not_before: OffsetDateTime\", w.run_if_failed AS \"run_if_failed: bool\",\n                  f.thread_id\n           FROM runs r INDEXED BY runs_held CROSS JOIN workers w ON w.run_id = r.id\n           JOIN workflows f ON f.id = w.workflow_id\n           WHERE r.status = 'held' AND w.ready ORDER BY r.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "workflow_id",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "workflow_id"
+          }
+        }
+      },
+      {
+        "name": "objective",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "objective"
+          }
+        }
+      },
+      {
+        "name": "context",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "context"
+          }
+        }
+      },
+      {
+        "name": "not_before: OffsetDateTime",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "not_before"
+          }
+        }
+      },
+      {
+        "name": "run_if_failed: bool",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "run_if_failed"
+          }
+        }
+      },
+      {
+        "name": "thread_id",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "thread_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "f1f84168b2455a6579a145b0364300d63c82d3f76055745fd596acfeb6a9c4ca"
+}

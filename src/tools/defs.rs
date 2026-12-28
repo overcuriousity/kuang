@@ -1,6 +1,11 @@
 use serde_json::{Value, json};
 
-pub const TOOL_NAMES: [&str; 5] = ["execute_shell", "read_file", "write_file", "search_web", "fetch_url"];
+use crate::background::schedule::{LONGEST_INTERVAL, SHORTEST_INTERVAL};
+
+pub const TOOL_NAMES: [&str; 7] =
+    ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", WORKER_DELEGATION, TASK];
+pub(crate) const WORKER_DELEGATION: &str = "worker_delegation";
+pub(crate) const TASK: &str = "task";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDef {
@@ -9,6 +14,9 @@ pub struct ToolDef {
     /// JSON Schema of the arguments.
     pub parameters: Value,
     pub read_only: bool,
+    /// A call that was interrupted can be made again and does no harm, because it changes nothing or because it knows
+    /// that it was made before.
+    pub repeatable: bool,
     /// The result can hold content that did not come from the user; `ToolOutput` says whether it does.
     pub outside: bool,
 }
@@ -31,6 +39,7 @@ pub fn defs() -> Vec<ToolDef> {
                 "required": ["command"],
             }),
             read_only: false,
+            repeatable: false,
             outside: true,
         },
         ToolDef {
@@ -38,6 +47,7 @@ pub fn defs() -> Vec<ToolDef> {
             description: "Read a text file and return its contents.".into(),
             parameters: json!({"type": "object", "properties": {"path": path}, "required": ["path"]}),
             read_only: true,
+            repeatable: true,
             outside: true,
         },
         ToolDef {
@@ -50,6 +60,7 @@ pub fn defs() -> Vec<ToolDef> {
                 "required": ["path", "content"],
             }),
             read_only: false,
+            repeatable: false,
             outside: false,
         },
         ToolDef {
@@ -64,6 +75,7 @@ pub fn defs() -> Vec<ToolDef> {
                 "required": ["query"],
             }),
             read_only: true,
+            repeatable: true,
             outside: true,
         },
         ToolDef {
@@ -78,6 +90,134 @@ pub fn defs() -> Vec<ToolDef> {
                 "required": ["url"],
             }),
             read_only: true,
+            repeatable: true,
+            outside: true,
+        },
+        ToolDef {
+            name: WORKER_DELEGATION.into(),
+            description: "Start a background worker, list the workers, or cancel them. A worker does not see this \
+                          conversation, and its result comes later as a message. Example: {\"objective\": \"Find out \
+                          when the city library in Graz is open on Sundays and name the source.\", \"profile\": \
+                          \"researcher\"}"
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["spawn", "status", "cancel"],
+                        "description": "spawn starts a worker (default), status lists the workers, cancel stops them.",
+                    },
+                    "objective": text("What the worker is to do. Name every path, address, name and number it needs."),
+                    "context": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Texts that the worker needs word for word, such as data or an error message.",
+                    },
+                    // `Toolbox` puts the configured ones in.
+                    "profile": text("Which tools the worker has."),
+                    "depends_on": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Numbers of workers to wait for, such as [12]. It is given their results.",
+                    },
+                    "depends_on_previous": {
+                        "type": "boolean",
+                        "description": "Wait for all workers you have started before this one in the same answer. It is \
+                                        given their results.",
+                    },
+                    "not_before": text(
+                        "Earliest start, such as `in 10 minutes`, `16:20`, `tomorrow 09:00` or `2026-12-28T09:00`.",
+                    ),
+                    "timeout": {
+                        "type": "integer",
+                        "minimum": 10,
+                        "maximum": 3600,
+                        "description": "Seconds it may take, 10 to 3600. Leave it out for the usual time.",
+                    },
+                    "run_if_failed": {
+                        "type": "boolean",
+                        "description": "Start even if a worker it waits for has failed (default: false).",
+                    },
+                    "target": {
+                        "type": ["integer", "string"],
+                        "description": "Only for cancel: the number of a worker, or all.",
+                    },
+                },
+            }),
+            read_only: false,
+            repeatable: true,
+            outside: true,
+        },
+        ToolDef {
+            name: TASK.into(),
+            description: "Manage the tasks of this conversation: goals, reminders and scheduled actions. Actions: \
+                          add, update, complete, pause, resume, delete, list. Example: {\"action\": \"add\", \
+                          \"content\": \"Check email\", \"schedule_type\": \"daily\", \"at\": \"09:00\"}"
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "update", "complete", "pause", "resume", "delete", "list"],
+                        "description": "What to do.",
+                    },
+                    "content": text("What the task is, for add and update. A reminder gives it to the user word for word."),
+                    "task_id": number("Number of the task, for update, complete, pause, resume and delete."),
+                    "reason": text("Required for complete: what shows that the task is truly finished."),
+                    "status": {
+                        "type": "string",
+                        "enum": ["active", "paused", "completed", "all"],
+                        "description": "For list: which tasks (default: active).",
+                    },
+                    "schedule_type": {
+                        "type": "string",
+                        "enum": ["once", "daily", "weekly", "monthly", "interval"],
+                        "description": "Leave it out for a goal without a time. An update that has it replaces the \
+                                        whole schedule.",
+                    },
+                    "at": text(
+                        "Required for once, daily, weekly and monthly. For once such as `2026-12-28T09:00`, `tomorrow \
+                         09:00` or `in 10 minutes`, otherwise HH:MM.",
+                    ),
+                    "day_of_week": {
+                        "type": "string",
+                        "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+                        "description": "Required for weekly.",
+                    },
+                    "day_of_month": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 31,
+                        "description": "Required for monthly. A shorter month has it on its last day.",
+                    },
+                    "interval_seconds": {
+                        "type": "integer",
+                        "minimum": SHORTEST_INTERVAL,
+                        "maximum": LONGEST_INTERVAL,
+                        "description": "Required for interval.",
+                    },
+                    "window_start": text("For interval: earliest time of day, HH:MM. Only with window_end."),
+                    "window_end": text("For interval: latest time of day, HH:MM. Only with window_start."),
+                    "execution_mode": {
+                        "type": "string",
+                        "enum": ["reminder", "autonomous_notify", "autonomous_silent"],
+                        "description": "reminder gives the user the content (default). autonomous_notify has a worker \
+                                        do ai_prompt and tells the user the result. autonomous_silent does the same \
+                                        and tells the user only of a failure.",
+                    },
+                    "ai_prompt": text(
+                        "Required for the autonomous modes and only for them: what the worker is to do each time. It \
+                         does not see this conversation, so name everything it needs.",
+                    ),
+                    // `Toolbox` puts the configured ones in.
+                    "profile": text("Which tools the worker has."),
+                },
+                "required": ["action"],
+            }),
+            read_only: false,
+            repeatable: true,
             outside: true,
         },
     ]

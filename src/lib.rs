@@ -1,5 +1,6 @@
 pub mod api;
 pub mod app;
+pub mod background;
 pub mod client;
 pub mod commands;
 pub mod config;

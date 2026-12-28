@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { addDelta, atBottom, follow, place, refusal, sends } from "./chat.js";
+import { addDelta, atBottom, follow, newest, place, refusal, sends, teller } from "./chat.js";
 
 // As much of a page as chat.js touches.
 class Element {
-  constructor(id, text = "", children = []) {
-    Object.assign(this, { id, text, children: [] });
+  constructor(id, text = "", children = [], keyed = false) {
+    Object.assign(this, { id, text, keyed, children: [], dataset: {} });
     this.append(...children);
   }
   append(...elements) {
@@ -26,6 +26,13 @@ class Element {
   }
   insertAdjacentHTML(_, html) {
     this.text += html;
+  }
+  dispatchEvent() {}
+  hasAttribute() {
+    return this.keyed;
+  }
+  remove() {
+    this.parent.children.splice(this.parent.children.indexOf(this), 1);
   }
   isEqualNode(other) {
     const same = this.id === other.id && this.text === other.text && this.children.length === other.children.length;
@@ -122,6 +129,113 @@ test("focus moves to the message box when its button goes away", () => {
   body.find("kg-stop-run").focus();
   place([new Element("kg-stop", "gone")], false);
   assert.equal(document.activeElement, body.find("kg-text"));
+});
+
+// The strip of workers, with these approvals and rows.
+function strip(steps, rows) {
+  const boxes = steps.map((step) => new Element(`step-${step}`, "", [new Element(`allow-${step}`)]));
+  const list = Object.entries(rows).map(([n, text]) => new Element(`worker-${n}`, text, [new Element(`cancel-${n}`)]));
+  const keyed = (id, children) => new Element(id, "", children, true);
+  const count = new Element("kg-worker-summary", String(list.length));
+  const details = keyed("kg-worker-list", [count, keyed("kg-worker-rows", list)]);
+  return keyed("kg-workers", list.length ? [keyed("kg-approvals", boxes), details] : []);
+}
+
+test("a refresh of the workers leaves alone what has not changed", () => {
+  const body = page();
+  body.append(strip([7], { 1: "At work", 2: "At work" }));
+  const [strip_, details, box, row] = ["kg-workers", "kg-worker-list", "step-7", "worker-2"].map((id) => body.find(id));
+  details.open = false;
+  body.find("allow-7").focus();
+  const focused = document.activeElement;
+  place([strip([7, 9], { 1: "Done", 2: "At work", 3: "At work" })], false);
+  assert.equal(body.find("kg-workers"), strip_);
+  assert.equal(body.find("kg-worker-list"), details);
+  assert.equal(body.find("step-7"), box);
+  assert.equal(body.find("worker-2"), row);
+  assert.equal(document.activeElement, focused);
+  assert.equal(body.find("worker-1").text, "Done");
+  assert.deepEqual(body.find("kg-approvals").children.map(({ id }) => id), ["step-7", "step-9"]);
+  assert.deepEqual(body.find("kg-worker-rows").children.map(({ id }) => id), ["worker-1", "worker-2", "worker-3"]);
+  assert.equal(body.find("kg-worker-summary").text, "3");
+});
+
+test("workers come and go, and focus never stays on one that is gone", () => {
+  const body = page();
+  body.append(strip([], {}));
+  place([strip([], { 1: "At work" })], false);
+  body.find("cancel-1").focus();
+  place([strip([], { 1: "At work, 1 min" })], false);
+  assert.equal(document.activeElement, body.find("cancel-1"));
+  place([strip([], {})], false);
+  assert.equal(body.find("kg-workers").children.length, 0);
+  assert.equal(document.activeElement, body.find("kg-text"));
+});
+
+test("the note about the settings comes with the answer to their form", () => {
+  const body = page(turn(1));
+  body.append(new Element("kg-settings-note"));
+  place([new Element("kg-settings-note", "Saved.")], true);
+  assert.equal(body.find("kg-settings-note").text, "Saved.");
+});
+
+test("a setting that has changed is shown, and what is typed in another field stays", () => {
+  const field = (name, was, text) => Object.assign(new Element(`field-${name}`, text), { dataset: { was } });
+  const fields = (...children) => new Element("kg-settings-fields", "", children, true);
+  const body = page();
+  // As menu.js or the user has changed it since.
+  body.append(fields(field("lite", "default", "changed"), field("backend", "default", "changed")));
+  const lite = body.find("field-lite");
+  place([fields(field("lite", "default", "as sent"), field("backend", "large", "as sent"))], true);
+  assert.equal(body.find("field-lite"), lite);
+  assert.equal(body.find("field-lite").text, "changed");
+  assert.equal(body.find("field-backend").text, "as sent");
+});
+
+const soon = () => new Promise((done) => setTimeout(done, 5));
+
+test("messages that come while the server is being told are told too", async () => {
+  let last = 1;
+  const told = [];
+  const answers = [];
+  const tell = teller(() => last, (message) => (told.push(message), new Promise((done) => answers.push(done))), 0);
+  tell();
+  await soon();
+  assert.deepEqual(told, [], "the page was loaded with it");
+  last = 2;
+  tell();
+  await soon();
+  for (last of [3, 4]) tell();
+  await soon();
+  assert.deepEqual(told, [2]);
+  answers[0](true);
+  await soon();
+  assert.deepEqual(told, [2, 4]);
+  answers[1](true);
+  await soon();
+  assert.deepEqual(told, [2, 4]);
+});
+
+test("a message that the server was not told of is told with the next one", async () => {
+  let last = 1;
+  const told = [];
+  const tell = teller(() => last, async (message) => told.push(message) > 1, 0);
+  last = 2;
+  tell();
+  await soon();
+  assert.deepEqual(told, [2]);
+  last = 3;
+  tell();
+  await soon();
+  assert.deepEqual(told, [2, 3]);
+});
+
+test("the last message is known whatever the order of the turns", () => {
+  const turns = [turn(1), turn(2), turn(3)];
+  turns[0].dataset.last = "12";
+  turns[1].dataset.last = "9";
+  assert.equal(newest({ children: turns }), 12);
+  assert.equal(newest({ children: [] }), 0);
 });
 
 test("text of the draft goes to the run that writes it", () => {

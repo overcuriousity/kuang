@@ -517,3 +517,16 @@ async fn the_system_prompt_stays_the_same_while_a_run_goes_on() {
     assert!(prompts[0].ends_with("Current date and time: Friday, 2026-01-02 03:04 (UTC, UTC+00:00)"), "{}", prompts[0]);
     assert!(prompts.iter().all(|prompt| *prompt == prompts[0]), "{prompts:?}");
 }
+
+#[tokio::test]
+async fn a_held_run_is_not_advanced() {
+    let f = engine().await;
+    let run = support::worker_run(&f.store.pool, f.store.user, "dig", "held").await;
+
+    let token = CancellationToken::new();
+    let refused = tokio::time::timeout(Duration::from_secs(2), f.engine.advance(run, &token)).await.unwrap();
+
+    assert!(matches!(refused, Err(kuang::Error::Impossible)), "{refused:?}");
+    assert_eq!(f.store.store.run(run).await.unwrap().status, RunStatus::Held);
+    assert!(f.store.store.steps(run).await.unwrap().is_empty());
+}

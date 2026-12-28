@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT w.run_id AS \"run_id!\" FROM workflows f JOIN workers w ON w.workflow_id = f.id\n               JOIN runs r ON r.id = w.run_id\n               WHERE f.thread_id = ?1 AND NOT f.dropped AND (r.ended_at IS NULL OR w.run_id IN (\n                 SELECT v.run_id FROM workflows g JOIN workers v ON v.workflow_id = g.id JOIN runs o ON o.id = v.run_id\n                 WHERE g.thread_id = ?1 AND NOT g.dropped AND o.ended_at IS NOT NULL\n                 ORDER BY julianday(o.ended_at) DESC, o.id DESC LIMIT ?2))\n               ORDER BY w.run_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "01a54458d818fab271205b8feda2f86f107c603c96b45f0ddaddb836bade8522"
+}

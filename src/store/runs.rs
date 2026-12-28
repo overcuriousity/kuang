@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 
 use super::messages::{self, insert};
 use super::threads::touch;
-use super::{NewMessage, Role, Run, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, Usage, Verdict};
+use super::{NewMessage, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, Usage, Verdict};
 use crate::error::Error;
 
 const NOT_DONE: &str = "Not done: the run was stopped.";
@@ -24,7 +24,7 @@ impl Store {
     pub async fn enqueue(&self, thread: i64, first: NewMessage) -> Result<Run, Error> {
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
-        let run = queue(&mut tx, thread, &first, now).await?;
+        let run = queue(&mut tx, thread, &first, 0, now).await?;
         touch(&mut tx, thread, now).await?;
         tx.commit().await?;
         Ok(run)
@@ -34,10 +34,10 @@ impl Store {
     pub async fn next_run(&self, thread: i64) -> Result<Option<Run>, Error> {
         Ok(sqlx::query_as!(
             Run,
-            r#"SELECT id AS "id!", thread_id, status AS "status: RunStatus", verdict AS "verdict: Verdict", error,
-                      outside AS "outside: bool", rounds AS "rounds: u32", tokens AS "tokens: u64",
-                      active_ms AS "active_ms: u64", created_at AS "created_at: OffsetDateTime",
-                      ended_at AS "ended_at: OffsetDateTime"
+            r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
+                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
+                      created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting') ORDER BY id LIMIT 1"#,
             thread
         )
@@ -55,6 +55,16 @@ impl Store {
         Ok(rows.into_iter().map(|row| (row.id, row.thread_id)).collect())
     }
 
+    /// The threads with a run that has not ended.
+    pub async fn busy_threads(&self) -> Result<Vec<i64>, Error> {
+        Ok(sqlx::query_scalar!(
+            "SELECT DISTINCT thread_id FROM runs INDEXED BY runs_open WHERE status IN ('queued','running','waiting')
+             ORDER BY thread_id"
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn open_runs_in(&self, thread: i64) -> Result<Vec<i64>, Error> {
         Ok(sqlx::query_scalar!(
             r#"SELECT id AS "id!" FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting')
@@ -63,6 +73,40 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// The runs of a thread after the run `after`, the oldest first.
+    pub async fn runs_after(&self, thread: i64, after: i64, limit: u32) -> Result<Vec<Run>, Error> {
+        Ok(sqlx::query_as!(
+            Run,
+            r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
+                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
+                      created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
+               FROM runs WHERE thread_id = ? AND id > ? ORDER BY id LIMIT ?"#,
+            thread,
+            after,
+            limit
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The runs of a thread that have not ended, and the newest one.
+    pub async fn latest_runs(&self, thread: i64) -> Result<Vec<Run>, Error> {
+        let mut tx = self.pool.begin().await?;
+        let ids = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM (SELECT id FROM runs WHERE thread_id = ?1 ORDER BY id DESC LIMIT 1)
+               UNION SELECT id FROM runs WHERE thread_id = ?1 AND status IN ('queued','running','waiting') ORDER BY 1"#,
+            thread
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut runs = Vec::with_capacity(ids.len());
+        for id in ids {
+            runs.extend(find(&mut tx, id).await?);
+        }
+        Ok(runs)
     }
 
     /// How many runs in all threads of the user have not ended.
@@ -76,10 +120,21 @@ impl Store {
         .await?)
     }
 
+    /// Also one of a worker, whose thread the user cannot open.
     pub async fn owned_run(&self, user: i64, id: i64) -> Result<Run, Error> {
-        let run = self.run(id).await?;
-        self.owned_thread(user, run.thread_id).await?;
-        Ok(run)
+        sqlx::query_as!(
+            Run,
+            r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
+                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
+                      created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
+               FROM runs WHERE id = ? AND thread_id IN (SELECT id FROM threads WHERE user_id = ?)"#,
+            id,
+            user
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::Kit(OcError::NotFound))
     }
 
     /// The run of a step, if it is in a thread of the user.
@@ -128,36 +183,32 @@ impl Store {
         Ok(done.rows_affected() == 1)
     }
 
-    /// How many steps of this call ended with `output` since a call with this id last had an answer. Some servers give
-    /// the same id to another call later.
-    pub async fn interrupted_attempts(&self, run: i64, call_id: &str, output: &str) -> Result<u32, Error> {
+    /// How many steps of this kind for this call ended with `output` since a call with this id last had an answer. Some
+    /// servers give the same id to another call later.
+    pub async fn interrupted_attempts(
+        &self,
+        run: i64,
+        kind: StepKind,
+        call_id: &str,
+        output: &str,
+    ) -> Result<u32, Error> {
         Ok(sqlx::query_scalar!(
             r#"SELECT COUNT(*) AS "count: u32" FROM steps
-               WHERE run_id = ?1 AND kind = 'tool' AND status = 'failed' AND call_id = ?2 AND output = ?3
+               WHERE run_id = ?1 AND kind = ?4 AND status = 'failed' AND call_id = ?2 AND output = ?3
                AND seq > (SELECT COALESCE(MAX(seq), 0) FROM steps
-                          WHERE run_id = ?1 AND kind = 'tool' AND call_id = ?2 AND ended_at IS NOT NULL
+                          WHERE run_id = ?1 AND kind = ?4 AND call_id = ?2 AND ended_at IS NOT NULL
                           AND (status <> 'failed' OR output <> ?3))"#,
             run,
             call_id,
-            output
+            output,
+            kind
         )
         .fetch_one(&self.pool)
         .await?)
     }
 
     pub async fn run(&self, id: i64) -> Result<Run, Error> {
-        sqlx::query_as!(
-            Run,
-            r#"SELECT id AS "id!", thread_id, status AS "status: RunStatus", verdict AS "verdict: Verdict", error,
-                      outside AS "outside: bool", rounds AS "rounds: u32", tokens AS "tokens: u64",
-                      active_ms AS "active_ms: u64", created_at AS "created_at: OffsetDateTime",
-                      ended_at AS "ended_at: OffsetDateTime"
-               FROM runs WHERE id = ?"#,
-            id
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Error::Kit(OcError::NotFound))
+        find(&mut *self.pool.acquire().await?, id).await?.ok_or(Error::Kit(OcError::NotFound))
     }
 
     /// Moves an open run between `running` and `waiting`. False when its present status does not allow the move.
@@ -173,11 +224,64 @@ impl Store {
                     .execute(&self.pool)
                     .await?
             }
-            RunStatus::Queued | RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled => {
-                return Err(Error::Impossible);
-            }
+            RunStatus::Held
+            | RunStatus::Queued
+            | RunStatus::Done
+            | RunStatus::Failed
+            | RunStatus::Cancelled
+            | RunStatus::Skipped => return Err(Error::Impossible),
         };
-        Ok(done.rows_affected() == 1)
+        Ok(self.changed(done.rows_affected() == 1))
+    }
+
+    /// Nudges the keeper if something was changed, which it passes on.
+    pub(super) fn changed(&self, changed: bool) -> bool {
+        if changed {
+            self.nudge();
+        }
+        changed
+    }
+
+    /// Why nothing can be added to a run that is not open.
+    async fn not_open(&self, run: i64) -> Result<Error, Error> {
+        Ok(if self.run(run).await?.status.has_ended() { Error::RunEnded } else { Error::Impossible })
+    }
+
+    /// The number of the last step in which the run has done something to tasks with this tool, 0 if there is none.
+    pub async fn last_task_step(&self, run: i64, tool: &str) -> Result<i64, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT COALESCE(MAX(seq), 0) AS "seq!: i64" FROM steps
+               WHERE run_id = ? AND kind = 'tool' AND name = ? AND status = 'done'
+               AND json_extract(input, '$.action') IS NOT 'list'"#,
+            run,
+            tool
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// How many answers of the run before the last one had a call that was really made, of a tool other than these two.
+    pub async fn rounds_of_calls(&self, run: i64, except: [&str; 2]) -> Result<u32, Error> {
+        let [one, other] = except;
+        Ok(sqlx::query_scalar!(
+            r#"SELECT COUNT(DISTINCT (SELECT MAX(m.seq) FROM steps m
+                                      WHERE m.run_id = t.run_id AND m.kind = 'model' AND m.seq < t.seq)) AS "count: u32"
+               FROM steps t
+               WHERE t.run_id = ?1 AND t.kind = 'tool' AND t.ended_at IS NOT NULL AND NOT t.refused
+                     AND t.name NOT IN (?2, ?3)
+                     AND t.seq < (SELECT MAX(seq) FROM steps WHERE run_id = ?1 AND kind = 'model')"#,
+            run,
+            one,
+            other
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// For what a run is given besides its messages.
+    pub async fn mark_outside(&self, run: i64) -> Result<(), Error> {
+        sqlx::query!("UPDATE runs SET outside = 1 WHERE id = ?", run).execute(&self.pool).await?;
+        Ok(())
     }
 
     /// Fails for a run that has ended, so that nothing new happens in it.
@@ -190,10 +294,38 @@ impl Store {
         call_id: Option<&str>,
         input: &Value,
     ) -> Result<Step, Error> {
+        self.open_step(run, kind, status, name, call_id, input, None, OffsetDateTime::now_utc()).await
+    }
+
+    /// As [`Store::begin_step`], for a call that waits for the owner. `why` says why he is asked whatever the settings
+    /// say, and `asked_at` is the moment from which the times in it count.
+    pub async fn begin_question(
+        &self,
+        run: i64,
+        name: &str,
+        call_id: &str,
+        input: &Value,
+        why: Option<&str>,
+        asked_at: OffsetDateTime,
+    ) -> Result<Step, Error> {
+        self.open_step(run, StepKind::Tool, StepStatus::Waiting, name, Some(call_id), input, why, asked_at).await
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "they are the columns of a step")]
+    async fn open_step(
+        &self,
+        run: i64,
+        kind: StepKind,
+        status: StepStatus,
+        name: &str,
+        call_id: Option<&str>,
+        input: &Value,
+        why: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Result<Step, Error> {
         if !matches!(status, StepStatus::Waiting | StepStatus::Started) {
             return Err(Error::Impossible);
         }
-        let now = OffsetDateTime::now_utc();
         let text = input.to_string();
         let mut tx = self.write().await?;
         // What the run is about to read may carry outside content from an earlier run of the thread.
@@ -207,8 +339,8 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         let row = sqlx::query!(
-            r#"INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, started_at)
-               SELECT id, (SELECT COALESCE(MAX(seq), 0) + 1 FROM steps WHERE run_id = runs.id), ?, ?, ?, ?, ?, ?
+            r#"INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, why, started_at)
+               SELECT id, (SELECT COALESCE(MAX(seq), 0) + 1 FROM steps WHERE run_id = runs.id), ?, ?, ?, ?, ?, ?, ?
                FROM runs WHERE id = ? AND status IN ('queued','running','waiting')
                RETURNING id AS "id!", seq"#,
             kind,
@@ -216,6 +348,7 @@ impl Store {
             name,
             call_id,
             text,
+            why,
             now,
             run
         )
@@ -223,10 +356,10 @@ impl Store {
         .await?;
         let Some(row) = row else {
             drop(tx);
-            self.run(run).await?;
-            return Err(Error::RunEnded);
+            return Err(self.not_open(run).await?);
         };
         tx.commit().await?;
+        self.changed(status == StepStatus::Waiting);
         Ok(Step {
             id: row.id,
             run_id: run,
@@ -236,6 +369,7 @@ impl Store {
             name: name.to_owned(),
             call_id: call_id.map(str::to_owned),
             input: input.clone(),
+            why: why.map(str::to_owned),
             output: None,
             backend: None,
             usage: Usage::default(),
@@ -266,13 +400,13 @@ impl Store {
         .await?
         else {
             drop(tx);
-            self.run(run).await?;
-            return Err(Error::RunEnded);
+            return Err(self.not_open(run).await?);
         };
         sqlx::query!(
-            "INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, output, started_at, ended_at)
+            "INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, output, started_at, ended_at,
+                                refused)
              VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM steps WHERE run_id = ?1), 'tool', 'failed',
-                     ?2, ?3, ?4, ?5, ?6, ?6)",
+                     ?2, ?3, ?4, ?5, ?6, ?6, 1)",
             run,
             name,
             call_id,
@@ -310,7 +444,7 @@ impl Store {
         let rows = sqlx::query_as!(
             StepRow,
             r#"SELECT id AS "id!", run_id, seq, kind AS "kind: StepKind", status AS "status: StepStatus", name,
-                      call_id, input AS "input: Json<Value>", output, backend, tokens_in AS "tokens_in: u32",
+                      call_id, input AS "input: Json<Value>", why, output, backend, tokens_in AS "tokens_in: u32",
                       tokens_out AS "tokens_out: u32", outside AS "outside: bool",
                       started_at AS "started_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM steps WHERE run_id = ?1 AND (NOT ?2 OR status IN ('waiting','approved','started')) ORDER BY seq"#,
@@ -330,7 +464,7 @@ impl Store {
         )
         .execute(&self.pool)
         .await?;
-        Ok(done.rows_affected() == 1)
+        Ok(self.changed(done.rows_affected() == 1))
     }
 
     /// False when the step is not approved or its run has ended, so that the call must not be run.
@@ -388,19 +522,22 @@ impl Store {
         let mut tx = self.write().await?;
         let closed = close_step(&mut tx, step, end, messages, decline).await?;
         tx.commit().await?;
+        self.changed(decline.is_some() && closed.is_some());
         Ok(closed)
     }
 
-    /// Closes the run, its unfinished steps and its open tool calls. False when the run had already ended.
+    /// Closes the run, its unfinished steps and its open tool calls. False when the run had already ended. Only a held
+    /// run can be skipped, and it cannot be done; false for these too.
     pub async fn end_run(&self, run: i64, status: RunStatus, error: Option<&str>) -> Result<bool, Error> {
-        if matches!(status, RunStatus::Queued | RunStatus::Running | RunStatus::Waiting) {
+        if !status.has_ended() {
             return Err(Error::Impossible);
         }
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
         let Some(ended) = sqlx::query!(
-            r#"UPDATE runs SET status = ?, error = ?, ended_at = ?
-               WHERE id = ? AND status IN ('queued','running','waiting')
+            r#"UPDATE runs SET status = ?1, error = ?2, ended_at = ?3
+               WHERE id = ?4 AND ((status = 'held' AND ?1 <> 'done')
+                                  OR (status IN ('queued','running','waiting') AND ?1 <> 'skipped'))
                RETURNING thread_id, outside AS "outside: bool""#,
             status,
             error,
@@ -414,14 +551,15 @@ impl Store {
         };
         let mut running = sqlx::query_scalar!(
             r#"SELECT call_id AS "call_id!" FROM steps
-               WHERE run_id = ? AND status = 'started' AND ended_at IS NULL AND call_id IS NOT NULL"#,
+               WHERE run_id = ? AND kind = 'tool' AND status = 'started' AND ended_at IS NULL AND call_id IS NOT NULL"#,
             run
         )
         .fetch_all(&mut *tx)
         .await?;
         // A step left open would let a late result answer its call a second time.
         sqlx::query!(
-            "UPDATE steps SET status = CASE status WHEN 'started' THEN 'unknown' ELSE 'failed' END, ended_at = ?
+            "UPDATE steps SET status = CASE status WHEN 'started' THEN 'unknown' ELSE 'failed' END, ended_at = ?,
+                              refused = (status <> 'started')
              WHERE run_id = ? AND ended_at IS NULL",
             now,
             run
@@ -449,7 +587,7 @@ impl Store {
         }
         touch(&mut tx, ended.thread_id, now).await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(self.changed(true))
     }
 }
 
@@ -462,6 +600,7 @@ pub(super) struct StepRow {
     pub(super) name: String,
     pub(super) call_id: Option<String>,
     pub(super) input: Json<Value>,
+    pub(super) why: Option<String>,
     pub(super) output: Option<String>,
     pub(super) backend: Option<String>,
     pub(super) tokens_in: u32,
@@ -482,6 +621,7 @@ impl From<StepRow> for Step {
             name: r.name,
             call_id: r.call_id,
             input: r.input.0,
+            why: r.why,
             output: r.output,
             backend: r.backend,
             usage: Usage { input: r.tokens_in, output: r.tokens_out },
@@ -492,21 +632,37 @@ impl From<StepRow> for Step {
     }
 }
 
+pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Run>, Error> {
+    Ok(sqlx::query_as!(
+        Run,
+        r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
+                  verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                  rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
+                  created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
+           FROM runs WHERE id = ?"#,
+        id
+    )
+    .fetch_optional(db)
+    .await?)
+}
+
 pub(super) async fn queue(
     db: &mut SqliteConnection,
     thread: i64,
     first: &NewMessage,
+    hops: u32,
     now: OffsetDateTime,
 ) -> Result<Run, Error> {
     let run = sqlx::query_as!(
         Run,
-        r#"INSERT INTO runs (thread_id, kind, status, outside, created_at) VALUES (?, 'chat', 'queued', ?, ?)
-           RETURNING id AS "id!", thread_id, status AS "status: RunStatus", verdict AS "verdict: Verdict", error,
-                     outside AS "outside: bool", rounds AS "rounds: u32", tokens AS "tokens: u64",
-                     active_ms AS "active_ms: u64", created_at AS "created_at: OffsetDateTime",
-                     ended_at AS "ended_at: OffsetDateTime""#,
+        r#"INSERT INTO runs (thread_id, kind, status, outside, hops, created_at) VALUES (?, 'chat', 'queued', ?, ?, ?)
+           RETURNING id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
+                     verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                     rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
+                     created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime""#,
         thread,
         first.outside,
+        hops,
         now
     )
     .fetch_one(&mut *db)
@@ -529,7 +685,7 @@ pub(super) async fn close_step(
     let waiting_only = decline.is_some();
     let Some(ended) = sqlx::query!(
         r#"UPDATE steps SET status = ?1, output = ?2, backend = ?3, tokens_in = ?4, tokens_out = ?5,
-                            outside = ?6, ended_at = ?7
+                            outside = ?6, ended_at = ?7, refused = (status <> 'started')
            WHERE id = ?8 AND ended_at IS NULL
                  AND (status = 'started' OR (?1 = 'failed' AND status IN ('waiting','approved')))
                  AND (?9 = 0 OR status = 'waiting')
@@ -559,7 +715,7 @@ pub(super) async fn close_step(
             outside: false,
         });
     }
-    let rounds = u32::from(matches!(ended.kind, StepKind::Model | StepKind::Compaction));
+    let rounds = u32::from(matches!(ended.kind, StepKind::Model | StepKind::Compaction | StepKind::Translation));
     let tokens = i64::from(end.usage.input) + i64::from(end.usage.output);
     let elapsed = i64::try_from(end.elapsed.as_millis()).unwrap_or(i64::MAX);
     let run = sqlx::query!(

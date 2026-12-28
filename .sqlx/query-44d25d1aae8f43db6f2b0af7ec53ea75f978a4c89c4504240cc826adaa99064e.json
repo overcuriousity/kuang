@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT objective FROM workers WHERE run_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "objective",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "objective"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "44d25d1aae8f43db6f2b0af7ec53ea75f978a4c89c4504240cc826adaa99064e"
+}

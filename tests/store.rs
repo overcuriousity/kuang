@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use kuang::Error;
 use kuang::store::{
-    Message, NewMessage, Origin, Role, Run, RunStatus, StepEnd, StepKind, StepStatus, Store, ToolCall, Usage, Verdict,
+    Message, NewMessage, Origin, Role, Run, RunKind, RunStatus, StepEnd, StepKind, StepStatus, Store, ToolCall, Usage,
+    Verdict,
 };
 use oc_kit::OcError;
 use serde_json::json;
-use support::{TestStore, add_user, store};
+use support::{TestStore, add_user, store, worker_run};
 
 fn message(role: Role, content: &str) -> NewMessage {
     NewMessage { role, content: content.into(), tool_calls: Vec::new(), call_id: None, hidden: false, outside: false }
@@ -299,10 +300,17 @@ async fn a_run_moves_between_its_open_states() {
         assert_eq!(t.store.set_status(run.id, to).await.unwrap(), saved, "{to:?}");
         assert_eq!(status().await, after);
     }
-    for to in [RunStatus::Queued, RunStatus::Done, RunStatus::Failed, RunStatus::Cancelled] {
+    for to in [
+        RunStatus::Held,
+        RunStatus::Queued,
+        RunStatus::Done,
+        RunStatus::Failed,
+        RunStatus::Cancelled,
+        RunStatus::Skipped,
+    ] {
         assert!(matches!(t.store.set_status(run.id, to).await, Err(Error::Impossible)), "{to:?}");
     }
-    for to in [RunStatus::Queued, RunStatus::Running, RunStatus::Waiting] {
+    for to in [RunStatus::Held, RunStatus::Queued, RunStatus::Running, RunStatus::Waiting] {
         assert!(matches!(t.store.end_run(run.id, to, None).await, Err(Error::Impossible)), "{to:?}");
     }
     assert_eq!(status().await, RunStatus::Running);
@@ -335,4 +343,136 @@ async fn an_outside_message_marks_its_step_and_run() {
         sqlx::query_scalar("SELECT outside FROM steps WHERE id = ?").bind(id).fetch_one(&t.pool).await.unwrap();
     assert!(outside);
     assert!(t.store.run(run.id).await.unwrap().outside);
+}
+
+fn is_not_found<T>(result: Result<T, Error>) -> bool {
+    matches!(result, Err(Error::Kit(OcError::NotFound)))
+}
+
+#[tokio::test]
+async fn the_thread_list_leaves_out_threads_of_workers() {
+    let t = store().await;
+    let mine = t.store.thread(t.user, Some("a"), Origin::Web).await.unwrap();
+    worker_run(&t.pool, t.user, "dig", "running").await;
+
+    let listed: Vec<i64> = t.store.threads(t.user).await.unwrap().iter().map(|t| t.id).collect();
+    assert_eq!(listed, [mine.id]);
+}
+
+#[tokio::test]
+async fn a_worker_thread_cannot_be_opened_read_or_written_to() {
+    let t = store().await;
+    let run = worker_run(&t.pool, t.user, "dig", "running").await;
+    let hidden = t.store.run(run).await.unwrap().thread_id;
+
+    // Everything that reads or writes a thread for a user asks for it this way first.
+    assert!(is_not_found(t.store.owned_thread(t.user, hidden).await));
+    assert!(t.store.threads(t.user).await.unwrap().is_empty());
+    assert!(t.store.latest_thread(t.user, Origin::Worker).await.unwrap().is_none());
+    assert!(matches!(t.store.thread(t.user, Some("dig"), Origin::Worker).await, Err(Error::Impossible)));
+
+    // Its name is free for the user, whose thread then opens by it as always.
+    let mine = t.store.thread(t.user, Some("dig"), Origin::Web).await.unwrap();
+    assert_ne!(mine.id, hidden);
+    assert_eq!(mine.origin, Origin::Web);
+    assert_eq!(t.store.thread(t.user, Some("dig"), Origin::Terminal).await.unwrap().id, mine.id);
+}
+
+#[tokio::test]
+async fn the_run_of_a_worker_is_shown_to_its_user_only() {
+    let t = store().await;
+    let other = add_user(&t.pool, "eve").await;
+    let run = worker_run(&t.pool, t.user, "dig", "running").await;
+    let step = t.store.begin_step(run, StepKind::Tool, StepStatus::Waiting, "s", None, &json!({})).await.unwrap().id;
+
+    let found = t.store.owned_run(t.user, run).await.unwrap();
+    assert_eq!((found.id, found.kind, found.hops), (run, RunKind::Worker, 1));
+    assert_eq!(t.store.run_of_step(t.user, step).await.unwrap().id, run);
+    assert!(is_not_found(t.store.owned_run(other, run).await));
+    assert!(is_not_found(t.store.run_of_step(other, step).await));
+}
+
+#[tokio::test]
+async fn two_workers_may_have_threads_of_the_same_name() {
+    let t = store().await;
+    let first = worker_run(&t.pool, t.user, "dig", "running").await;
+    let second = worker_run(&t.pool, t.user, "dig", "running").await;
+
+    let thread = async |run| t.store.run(run).await.unwrap().thread_id;
+    assert_ne!(thread(first).await, thread(second).await);
+    // Two threads of the user still may not.
+    let twice = "INSERT INTO threads (user_id, name, origin, created_at, updated_at) VALUES (?, 'a', 'web', '', '')";
+    sqlx::query(twice).bind(t.user).execute(&t.pool).await.unwrap();
+    assert!(sqlx::query(twice).bind(t.user).execute(&t.pool).await.is_err());
+}
+
+#[tokio::test]
+async fn held_runs_are_not_picked_up() {
+    let t = store().await;
+    let run = worker_run(&t.pool, t.user, "dig", "held").await;
+    let thread = t.store.run(run).await.unwrap().thread_id;
+
+    assert!(t.store.next_run(thread).await.unwrap().is_none());
+    assert!(t.store.open_runs().await.unwrap().is_empty());
+    assert_eq!(t.store.open_run_count(t.user).await.unwrap(), 0);
+    assert!(!t.store.set_status(run, RunStatus::Running).await.unwrap());
+
+    sqlx::query("UPDATE runs SET status = 'queued' WHERE id = ?").bind(run).execute(&t.pool).await.unwrap();
+    assert_eq!(t.store.next_run(thread).await.unwrap().unwrap().id, run);
+    assert_eq!(t.store.open_runs().await.unwrap(), [(run, thread)]);
+    assert_eq!(t.store.open_run_count(t.user).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_held_run_can_be_cancelled() {
+    let t = store().await;
+    let run = worker_run(&t.pool, t.user, "dig", "held").await;
+
+    assert!(t.store.end_run(run, RunStatus::Cancelled, None).await.unwrap());
+
+    let ended = t.store.run(run).await.unwrap();
+    assert_eq!(ended.status, RunStatus::Cancelled);
+    assert!(ended.ended_at.is_some());
+    assert!(!t.store.end_run(run, RunStatus::Cancelled, None).await.unwrap());
+}
+
+#[tokio::test]
+async fn only_a_run_that_never_started_can_be_skipped() {
+    let t = store().await;
+    let held = worker_run(&t.pool, t.user, "dig", "held").await;
+    let running = worker_run(&t.pool, t.user, "dig", "running").await;
+
+    assert!(t.store.end_run(held, RunStatus::Skipped, Some("why")).await.unwrap());
+    assert!(!t.store.end_run(running, RunStatus::Skipped, None).await.unwrap());
+
+    assert_eq!(t.store.run(held).await.unwrap().status, RunStatus::Skipped);
+    assert_eq!(t.store.run(running).await.unwrap().status, RunStatus::Running);
+}
+
+#[tokio::test]
+async fn a_run_that_never_started_cannot_be_done() {
+    let t = store().await;
+    let run = worker_run(&t.pool, t.user, "dig", "held").await;
+
+    assert!(!t.store.end_run(run, RunStatus::Done, None).await.unwrap());
+
+    assert_eq!(t.store.run(run).await.unwrap().status, RunStatus::Held);
+}
+
+#[tokio::test]
+async fn a_step_in_a_held_run_is_refused_but_not_as_in_one_that_has_ended() {
+    let t = store().await;
+    let run = worker_run(&t.pool, t.user, "dig", "held").await;
+
+    let begun = t.store.begin_step(run, StepKind::Tool, StepStatus::Started, "s", None, &json!({})).await;
+    assert!(matches!(begun, Err(Error::Impossible)), "{begun:?}");
+    let rejected = t.store.reject_call(run, "s", "c", &json!({}), "no").await;
+    assert!(matches!(rejected, Err(Error::Impossible)), "{rejected:?}");
+}
+
+#[test]
+fn a_run_has_ended_in_its_four_last_states_only() {
+    use RunStatus::{Cancelled, Done, Failed, Held, Queued, Running, Skipped, Waiting};
+    assert!([Done, Failed, Cancelled, Skipped].into_iter().all(RunStatus::has_ended));
+    assert!(![Held, Queued, Running, Waiting].into_iter().any(RunStatus::has_ended));
 }

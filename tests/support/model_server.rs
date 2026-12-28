@@ -8,6 +8,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Response, StatusCode, Uri, header};
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 pub enum Reply {
@@ -24,22 +25,53 @@ pub enum Reply {
     Cut(usize),
     /// Sends the headers, waits, then answers with text.
     Slow(Duration),
+    /// Sends the headers, then answers with the text once the token is cancelled.
+    Once(CancellationToken, String),
+    /// As `Once`, for calls as in `Calls`.
+    CallsOnce(CancellationToken, Vec<(String, String)>),
     /// Sends what comes before any content of a text answer, goes silent, then finishes it.
     Hold(Duration),
     /// Sends the first content of a text answer, goes silent, then finishes it.
     Stall(Duration),
 }
 
+/// What to answer to a request, and after how long.
+pub type Script = fn(&Value) -> (Duration, Reply);
+
 const DONE: &str = "data: [DONE]\n\n";
 
 #[derive(Default)]
 struct Inner {
     replies: VecDeque<Reply>,
+    /// For requests that find no reply in the queue.
+    script: Option<Script>,
+    refused: usize,
     requests: Vec<Value>,
     seen: Vec<(String, HeaderMap)>,
     calls: u32,
     /// Speaks the Anthropic Messages API instead of Chat Completions.
     anthropic: bool,
+    /// Requests whose answer has not begun, and the most there ever were.
+    open: usize,
+    most_open: usize,
+}
+
+/// A request until its answer begins, which is before the client can have made another one because of it.
+struct Open(Arc<Mutex<Inner>>);
+
+impl Open {
+    fn new(inner: &Arc<Mutex<Inner>>) -> Self {
+        let mut counts = inner.lock().unwrap();
+        counts.open += 1;
+        counts.most_open = counts.most_open.max(counts.open);
+        Self(inner.clone())
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().open -= 1;
+    }
 }
 
 pub struct ModelServer {
@@ -73,6 +105,16 @@ impl ModelServer {
         self.inner.lock().unwrap().replies.push_back(r);
     }
 
+    /// For requests that can come more than once or in any order.
+    pub fn follow(&self, script: Script) {
+        self.inner.lock().unwrap().script = Some(script);
+    }
+
+    /// How many requests had a history that no model server takes.
+    pub fn refused(&self) -> usize {
+        self.inner.lock().unwrap().refused
+    }
+
     /// Forgets the replies that nothing has asked for.
     pub fn clear(&self) {
         self.inner.lock().unwrap().replies.clear();
@@ -82,6 +124,11 @@ impl ModelServer {
         self.inner.lock().unwrap().requests.clone()
     }
 
+    /// The largest number of requests that waited for their answer at the same time.
+    pub fn most_at_once(&self) -> usize {
+        self.inner.lock().unwrap().most_open
+    }
+
     /// The path and headers of every request.
     pub fn seen(&self) -> Vec<(String, HeaderMap)> {
         self.inner.lock().unwrap().seen.clone()
@@ -89,25 +136,32 @@ impl ModelServer {
 }
 
 async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response<Body> {
+    let open = Open::new(&inner);
     let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let usage = request["stream_options"]["include_usage"] == json!(true);
-    let (reply, first_call, anthropic) = {
+    let (wait, reply, first_call, anthropic) = {
         let mut inner = inner.lock().unwrap();
         let anthropic = inner.anthropic;
         let broken = if anthropic { broken_blocks(&request) } else { broken_history(&request) };
+        let scripted = inner.script.filter(|_| inner.replies.is_empty()).map(|script| script(&request));
         inner.requests.push(request);
         inner.seen.push((uri.path().to_owned(), headers));
         if let Some(why) = broken {
+            inner.refused += 1;
             let body = json!({"error": {"message": why}}).to_string();
             return respond(400, "application/json", body.into_bytes());
         }
-        let reply = inner.replies.pop_front();
+        let (wait, reply) = match scripted {
+            Some((wait, reply)) => (wait, Some(reply)),
+            None => (Duration::ZERO, inner.replies.pop_front()),
+        };
         let first_call = inner.calls;
-        if let Some(Reply::Calls(_, calls)) = &reply {
+        if let Some(Reply::Calls(_, calls) | Reply::CallsOnce(_, calls)) = &reply {
             inner.calls += calls.len() as u32;
         }
-        (reply, first_call, anthropic)
+        (wait, reply, first_call, anthropic)
     };
+    tokio::time::sleep(wait).await;
     let text_events = |text: &str, reason: &str, usage: bool| {
         if anthropic { message_events(Some(text), &[], 0, reason) } else { text_events(text, reason, usage) }
     };
@@ -126,17 +180,35 @@ async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: Heade
             body.truncate(after.min(body.len() - DONE.len()));
             broken_off(body)
         }
-        Some(Reply::Slow(wait)) => paused(text_events("ok", "stop", usage), 0, wait),
+        Some(Reply::Slow(wait)) => paused(text_events("ok", "stop", usage), 0, async move {
+            tokio::time::sleep(wait).await;
+            drop(open);
+        }),
+        Some(Reply::Once(go, text)) => paused(text_events(&text, "stop", usage), 0, async move {
+            go.cancelled().await;
+            drop(open);
+        }),
+        Some(Reply::CallsOnce(go, calls)) => {
+            let body = if anthropic {
+                message_events(None, &calls, first_call, "tool_calls")
+            } else {
+                call_events(None, &calls, first_call, usage)
+            };
+            paused(body, 0, async move {
+                go.cancelled().await;
+                drop(open);
+            })
+        }
         // The Messages API opens with `message_start`, `ping` and an empty block, Chat Completions with a role.
         Some(Reply::Hold(wait)) => {
             let body = text_events("ok", "stop", usage);
             let at = events_end(&body, if anthropic { 3 } else { 1 });
-            paused(body, at, wait)
+            paused(body, at, tokio::time::sleep(wait))
         }
         Some(Reply::Stall(wait)) => {
             let body = text_events("ok", "stop", usage);
             let at = events_end(&body, if anthropic { 4 } else { 2 });
-            paused(body, at, wait)
+            paused(body, at, tokio::time::sleep(wait))
         }
         Some(Reply::Status(status, body)) => {
             let kind = if body.starts_with("data:") { "text/event-stream" } else { "application/json" };
@@ -280,9 +352,9 @@ fn events_end(body: &[u8], count: usize) -> usize {
 }
 
 /// Waits after the first `at` bytes of the body.
-fn paused(body: Vec<u8>, at: usize, wait: Duration) -> Response<Body> {
+fn paused(body: Vec<u8>, at: usize, wait: impl Future<Output = ()> + Send + 'static) -> Response<Body> {
     let rest = split(&body[at..]);
-    let pause = futures_util::stream::once(tokio::time::sleep(wait)).filter_map(|()| async { None });
+    let pause = futures_util::stream::once(wait).filter_map(|()| async { None });
     response(200, "text/event-stream", Body::from_stream(split(&body[..at]).chain(pause).chain(rest)))
 }
 

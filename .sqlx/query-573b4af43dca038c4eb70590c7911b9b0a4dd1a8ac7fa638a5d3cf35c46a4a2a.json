@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT kind AS \"kind: StepKind\" FROM steps\n               WHERE run_id = ?1 AND status = 'failed' AND output IS NOT ?3\n               AND CASE kind WHEN 'tool' THEN name WHEN 'translation' THEN json_extract(input, '$.tool') END = ?2\n               AND (?4 IS NULL OR call_id IN (SELECT value FROM json_each(?4)))\n               AND COALESCE(json_extract(input, '$.action'), 'spawn') NOT IN ('status','cancel')\n               AND seq > (SELECT COALESCE(MAX(seq), 0) FROM steps WHERE run_id = ?1 AND kind = 'model')\n               ORDER BY kind = 'tool' DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "kind: StepKind",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "kind"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "573b4af43dca038c4eb70590c7911b9b0a4dd1a8ac7fa638a5d3cf35c46a4a2a"
+}

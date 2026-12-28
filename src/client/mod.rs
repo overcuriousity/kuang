@@ -5,7 +5,9 @@ mod config;
 mod follow;
 mod http;
 mod status;
+mod tasks;
 pub mod terminal;
+mod watch;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -39,6 +41,15 @@ pub enum Command {
         #[arg(long, value_name = "NAME")]
         thread: Option<String>,
         message: Option<String>,
+    },
+    /// List the active and the paused tasks of all threads. For the owner only.
+    Tasks {
+        /// List the completed ones too.
+        #[arg(long)]
+        all: bool,
+        /// Print the answer of the server as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Show the version, the model servers and the context of the last terminal thread.
     Status {
@@ -122,6 +133,7 @@ async fn carry_out(command: Command) -> Result<Outcome, Error> {
             interrupts.guard(login(&url, allow_plain_http)).await?;
         }
         Command::Logout => logout()?,
+        Command::Tasks { all, json } => interrupts.guard(tasks::tasks(all, json)).await?,
         Command::Status { json } => interrupts.guard(status::status(json)).await?,
     }
     Ok(Outcome::Done)

@@ -1,0 +1,52 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT thread_id, schedule IS NOT NULL AS \"timed!: bool\", deleted_from AS \"was: TaskStatus\",\n                      (schedule IS NOT NULL AND next_at IS NULL AND reason IS NULL AND fired > 0 AND NOT EXISTS (\n                         SELECT 1 FROM workflows\n                         WHERE thread_id = tasks.thread_id AND status = 'open' AND task_id = tasks.id\n                       )) AS \"over!: bool\"\n               FROM tasks WHERE id = ? AND status = 'deleted'",
+  "describe": {
+    "columns": [
+      {
+        "name": "thread_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "timed!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "was: TaskStatus",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "deleted_from"
+          }
+        }
+      },
+      {
+        "name": "over!: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "04334cad91363c7b7169ecffc2b2193be5861f6e43f8cc02985ca4ff70579bc3"
+}

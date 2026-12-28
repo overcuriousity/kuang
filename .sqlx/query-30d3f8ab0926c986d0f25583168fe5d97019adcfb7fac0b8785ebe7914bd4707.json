@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE workers SET ready = 1 WHERE NOT ready\n         AND run_id IN (SELECT id FROM runs INDEXED BY runs_held WHERE status = 'held')\n         AND EXISTS (SELECT 1 FROM runs WHERE id = workers.parent_run AND status IN ('done','failed'))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "30d3f8ab0926c986d0f25583168fe5d97019adcfb7fac0b8785ebe7914bd4707"
+}

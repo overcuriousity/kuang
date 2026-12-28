@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR IGNORE INTO worker_needs (run_id, needs) VALUES (?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "b7dcc106915ad62c0c78b2dd9a440f16128328f3dadb039a5705a752126ce304"
+}

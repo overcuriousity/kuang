@@ -95,6 +95,7 @@ async fn a_field_that_is_not_known_or_missing_is_named() {
     for (uri, body, field) in [
         ("/api/v1/threads", json!({"origin": "web", "colour": "red"}), "colour"),
         ("/api/v1/threads", json!({"name": "garden"}), "origin"),
+        ("/api/v1/threads", json!({"name": "garden", "origin": "worker"}), "worker"),
         ("/api/v1/steps/1/decision", json!({}), "allow"),
     ] {
         let (status, sentence) = refusal(post(&a, uri, &token, &body).await).await;
@@ -313,4 +314,53 @@ async fn one_address_has_a_limit_of_its_own_also_behind_a_trusted_proxy() {
     assert_eq!(refused.headers()[header::RETRY_AFTER], "1");
     assert_eq!(refusal(refused).await, (StatusCode::TOO_MANY_REQUESTS, sentence));
     assert_eq!(from("192.0.2.2").await.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_question_that_the_settings_do_not_ask_says_why() {
+    let (a, server, token) = api_app().await;
+    let thread = thread(&a, &token, "garden").await;
+    let task = json!({"action": "add", "content": "Mail", "execution_mode": "autonomous_silent",
+                      "ai_prompt": "Sum up the new mail.", "schedule_type": "daily", "at": "09:00"});
+    server.reply(calls(&[("worker_delegation", json!({"objective": "Plan", "profile": "orchestrator"}))]));
+    server.reply(Reply::Text("Asked.".into()));
+    let run = send(&a, &token, thread, "go").await;
+    run_once(&a, &token, run, &["done"]).await;
+    server.reply(calls(&[("task", task.clone())]));
+    a.st.service.resume().await.unwrap();
+
+    let uri = format!("/api/v1/threads/{thread}/workers");
+    let approval = loop {
+        let workers = json(get(&a, &uri, &token).await).await;
+        if workers[0]["approval"].is_object() {
+            break workers[0]["approval"].clone();
+        }
+        assert_ne!(workers[0]["status"], "done", "{workers}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        (&approval["input"], &approval["why"]),
+        (
+            &task,
+            &json!("A worker asks for this and not you. It adds a task that a worker does by itself, daily at 09:00.")
+        )
+    );
+
+    // The chat then answers to the report of the worker, and asks for the same.
+    let mut stream = Stream::open(&a, &token, thread).await;
+    server.reply(Reply::Text("It is planned.".into()));
+    server.reply(calls(&[("task", task)]));
+    let uri = format!("/api/v1/steps/{}/decision", approval["step"]);
+    assert_eq!(post(&a, &uri, &token, &json!({"allow": false})).await.status(), StatusCode::NO_CONTENT);
+    let asked = loop {
+        let (name, data) = stream.next().await.unwrap();
+        if name == "approval_needed" {
+            break serde_json::from_str::<Value>(&data).unwrap();
+        }
+    };
+    let why = asked["why"].as_str().unwrap();
+    assert!(why.starts_with("Work in the background has led to this and no message of yours. "), "{why}");
+    let detail = run_once(&a, &token, asked["run"].as_i64().unwrap(), &["waiting"]).await;
+    assert_eq!(detail["steps"][1]["why"], why);
+    assert_eq!(detail["steps"][0]["why"], Value::Null);
 }

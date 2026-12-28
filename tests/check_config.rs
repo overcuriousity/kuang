@@ -67,6 +67,8 @@ fn a_role_must_name_a_configured_backend() {
     assert_refused(&toml, "app.roles.base names x, which is not in app.backends.");
     let toml = config("owner = \"alice\"", &format!("{BACKEND}compaction = [\"y\"]\n"));
     assert_refused(&toml, "app.roles.compaction names y, which is not in app.backends.");
+    let toml = config("owner = \"alice\"", &format!("{BACKEND}translation = [\"z\"]\n"));
+    assert_refused(&toml, "app.roles.translation names z, which is not in app.backends.");
 }
 
 #[test]
@@ -261,4 +263,29 @@ fn an_error_in_the_configuration_does_not_repeat_the_value() {
     }
     let said = refusal(&key("4815162342"));
     assert!(said.contains("expected a string") && !said.contains("4815162342"), "{said}");
+}
+
+#[test]
+fn a_profile_with_an_unknown_tool_is_refused_at_the_start() {
+    let with = |rest: &str| config("owner = \"alice\"", &format!("{BACKEND}\n{rest}"));
+    let toml = with("[app.profiles.reader]\ntools = [\"read_file\", \"reed\"]");
+    assert_refused(&toml, "app.profiles.reader names reed, which is not a tool; use one of execute_shell,");
+    let toml = with("[app.profiles.reader]\ntools = []");
+    assert_refused(&toml, "Give app.profiles.reader at least one tool.");
+    let toml = with("[app.profiles.reader]\ntools = [\"read_file\"]\nsecnds = 3");
+    assert_refused(&toml, "secnds");
+}
+
+#[test]
+fn a_setting_of_the_workers_out_of_its_range_is_refused() {
+    for (key, value, sentence) in [
+        ("seconds", 9, "Set app.workers.seconds to a number from 10 to 3600."),
+        ("seconds", 3601, "Set app.workers.seconds to a number from 10 to 3600."),
+        ("extensions", 11, "Set app.workers.extensions to a number from 0 to 10."),
+        ("parallel", 0, "Set app.workers.parallel to a number from 1 to 32."),
+        ("rounds", 0, "Set app.workers.rounds to a number above zero."),
+    ] {
+        let toml = config("owner = \"alice\"", &format!("{BACKEND}\n[app.workers]\n{key} = {value}"));
+        assert_refused(&toml, sentence);
+    }
 }

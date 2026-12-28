@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO workers (run_id, workflow_id, parent_run, asked_message, asked_call, depth, profile, objective,\n                              context, seconds, not_before, run_if_failed, ready)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 13
+    },
+    "nullable": []
+  },
+  "hash": "0f517452f7d4ada72e2eaa28679f4cfcd109a69b50f8b987af7177ba924bdbbd"
+}
