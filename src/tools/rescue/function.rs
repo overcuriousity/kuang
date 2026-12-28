@@ -20,7 +20,9 @@ impl<'t> Found<'_, 't> {
     /// Which of two blocks quotes the other is decided by which begins first. The values of a function are not escaped,
     /// so what they quote can seem to go on behind its end; from there the text is read anew.
     pub(super) fn all_blocks(&mut self, content: &'t str) -> Vec<Written<'t>> {
-        let marks = marks(&FUNCTION_MARK, content);
+        let mut marks = marks(&FUNCTION_MARK, content);
+        // A tag alone in backticks is only mentioned. No call that begins or ends there has it so.
+        marks.retain(|mark| !(content[..mark.start].ends_with('`') && content[mark.end..].starts_with('`')));
         let names = tag_pattern(&[self.known, self.others].concat());
         let quotes_other_forms =
             |text: &str| MARK_OF_OTHER_FORMS.is_match(text) || names.as_ref().is_some_and(|names| names.is_match(text));

@@ -26,7 +26,7 @@ macro_rules! patterns {
 mod function;
 mod outside;
 
-pub use outside::{Outside, quoted_from};
+pub use outside::Outside;
 
 /// In a text, a tag of this name is more likely to be about something else unless an object of arguments is in it.
 const PLAIN_WORDS: [&str; 2] = ["task", WORKER_DELEGATION];
@@ -40,6 +40,7 @@ patterns! {
     TOOL_NAME = r"^\w+\s*";
     FUNCTION_START = r"(?i)<\s*function\s*=\s*[^<>\s]+\s*>";
     BACKTICKS_OR_BLANK_LINE = r"`+|\n[ \t\r]*\n";
+    BLOCKQUOTE = r"^\s*(?:(?:[-*+]|[0-9]+[.)])\s+)*>";
     TAG_WRAPPER_END = r"(?i)<\s*/\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>|\[/\w+\]";
     FENCE_END = r"```";
     BRACKET_WRAPPER_END = r"(?i)\[/TOOL_CALL\]";
@@ -63,10 +64,6 @@ pub struct Rescued {
     pub call: ToolCall,
     /// The part of the reply the call was read from, byte for byte; shared by the calls of one block.
     pub source: Arc<str>,
-    /// The source up to the first tag that could be its end. A quoted call can seem to go on behind its own.
-    pub shortest: Arc<str>,
-    /// Texts that stand on a page if the call was begun there, wherever it ends.
-    begins: Vec<String>,
     /// Where in the reply this block begins, once for each time that it was written as a call.
     starts: Arc<[usize]>,
 }
@@ -101,15 +98,11 @@ pub fn rescue_with_source(content: &str, known: &[&str], others: &[&str]) -> Vec
         let call = ToolCall { id: format!("rescue_{id}"), name, arguments };
         let same_block = last.is_some_and(|last| std::ptr::eq(last, source));
         last = Some(source);
-        let begins = outside::begins(content, source, &call.name);
-        let (source, shortest, starts) = match calls.last().filter(|_| same_block) {
-            Some(before) => (before.source.clone(), before.shortest.clone(), before.starts.clone()),
-            None => {
-                let starts = starts.get(source).map(Vec::as_slice).unwrap_or_default();
-                (source.into(), outside::shortest(source).into(), starts.into())
-            }
+        let (source, starts) = match calls.last().filter(|_| same_block) {
+            Some(before) => (before.source.clone(), before.starts.clone()),
+            None => (source.into(), starts.get(source).map(Vec::as_slice).unwrap_or_default().into()),
         };
-        calls.push(Rescued { call, source, shortest, begins, starts });
+        calls.push(Rescued { call, source, starts });
     }
     if !calls.is_empty() {
         let names: Vec<&str> = calls.iter().map(|c| c.call.name.as_str()).collect();
@@ -177,8 +170,8 @@ fn outermost<'t>(content: &str, mut written: Vec<Written<'t>>) -> Vec<Written<'t
     written
 }
 
-/// Leaves out what is no call and what stands in inline backticks. A fence is not one of those, because small models
-/// put their only call into one.
+/// Leaves out what is no call, what begins in the line of a blockquote and what stands in inline backticks. A fence is
+/// not one of those, because small models put their only call into one.
 fn without_quoted<'t>(content: &str, mut written: Vec<Written<'t>>) -> Vec<Written<'t>> {
     let span = |call: &Written<'_>| {
         let start = start_in(content, call.source);
@@ -208,8 +201,17 @@ fn without_quoted<'t>(content: &str, mut written: Vec<Written<'t>>) -> Vec<Writt
             next += more + 1;
         }
     }
+    let (mut line, mut seen) = (0, 0);
     written.retain(|call| {
         let (from, to) = span(call);
+        // They are in the order of the text.
+        if let Some(at) = content.get(seen..from).and_then(|text| text.rfind('\n')) {
+            line = seen + at + 1;
+        }
+        seen = from;
+        if BLOCKQUOTE.is_match(&content[line..from]) {
+            return false;
+        }
         let quote = quotes.get(quotes.partition_point(|quote| quote.1 < to));
         !call.name.is_empty() && quote.is_none_or(|quote| from < quote.0)
     });
