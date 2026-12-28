@@ -448,6 +448,51 @@ async fn a_time_means_what_it_meant_when_the_owner_was_asked() {
 }
 
 #[tokio::test]
+async fn a_second_question_about_a_relative_time_is_answered_with_one_yes() {
+    let f = engine().await;
+    let id = put(&f, TaskMode::AutonomousSilent, "Mail").await;
+    let run = run_from(&f, From::Reader).await;
+    let asked = json!({"action": "update", "task_id": id, "schedule_type": "once", "at": "in 10 minutes"});
+    assert_eq!(call(&f, &run, &asked).await, None);
+    let (first, _) = question(&f, &run).await;
+    let at = |started: OffsetDateTime| Schedule::Once { at: started + Duration::minutes(10) }.describe("UTC");
+    let started = async |step: i64| {
+        let steps = f.store.store.open_steps(run.id).await.unwrap();
+        steps.into_iter().find(|open| open.id == step).unwrap().started_at
+    };
+    // As if some minutes had gone by before each yes.
+    let ago = async |step: i64, minutes: i64| {
+        let then = started(step).await - Duration::minutes(minutes);
+        sqlx::query("UPDATE steps SET started_at = ? WHERE id = ?")
+            .bind(then)
+            .bind(step)
+            .execute(&f.store.pool)
+            .await
+            .unwrap();
+        then
+    };
+    ago(first, 7).await;
+    let query = "UPDATE tasks SET content = 'Other mail' WHERE id = ?";
+    sqlx::query(query).bind(id).execute(&f.store.pool).await.unwrap();
+    assert!(f.engine.decide(first, true).await.unwrap());
+    f.advance(&run).await;
+
+    let (second, why) = question(&f, &run).await;
+    let shown = at(started(second).await);
+    assert!(second != first && why.contains("Other mail") && why.contains(&shown), "{shown}: {why}");
+    let then = ago(second, 5).await;
+    sqlx::query("UPDATE steps SET why = ? WHERE id = ?")
+        .bind(why.replace(&shown, &at(then)))
+        .bind(second)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    assert!(decide(&f, &run, true).await.contains("Changed task"));
+    let next = task(&f, id).await.next_at.unwrap();
+    assert_eq!(next.unix_timestamp(), (then + Duration::minutes(10)).unix_timestamp());
+}
+
+#[tokio::test]
 async fn a_kill_between_two_questions_loses_neither_the_call_nor_the_question() {
     let mut f = engine().await;
     let run = run_from(&f, From::Reader).await;

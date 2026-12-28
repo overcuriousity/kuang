@@ -1089,7 +1089,9 @@ async fn a_question_that_the_settings_do_not_ask_says_why() {
     for run in [parent, worker] {
         g.set(run, "status = 'waiting'").await;
         let input = json!({"action": "resume", "task_id": 1});
-        asked.push(g.store.begin_question(run, "task", "c", &input, Some(why)).await.unwrap().id);
+        asked.push(
+            g.store.begin_question(run, "task", "c", &input, Some(why), OffsetDateTime::now_utc()).await.unwrap().id,
+        );
     }
     let task = g.task("Rest", TaskMode::Reminder).await;
     g.press(&format!("/tasks/{task}/pause"), "").await;

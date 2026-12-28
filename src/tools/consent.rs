@@ -17,7 +17,8 @@ use crate::tools::{Refusal, Toolbox};
 impl Toolbox {
     /// Why the owner has to be asked about this call of `task`, or nothing if the settings decide. An `Err` is the
     /// answer to a call that cannot be done, about which nobody should be asked. `run` is as it is now, and the times
-    /// of the call count from `said_at`. As long as the task stays the same, so does the reason.
+    /// of the call count from `said_at`. The reason is the same again only for the same task, marks of the run and
+    /// `said_at`: another moment can give a relative time another meaning.
     pub(super) async fn needs_consent(
         &self,
         args: &Map<String, Value>,

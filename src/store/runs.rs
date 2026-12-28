@@ -294,11 +294,11 @@ impl Store {
         call_id: Option<&str>,
         input: &Value,
     ) -> Result<Step, Error> {
-        self.open_step(run, kind, status, name, call_id, input, None).await
+        self.open_step(run, kind, status, name, call_id, input, None, OffsetDateTime::now_utc()).await
     }
 
     /// As [`Store::begin_step`], for a call that waits for the owner. `why` says why he is asked whatever the settings
-    /// say.
+    /// say, and `asked_at` is the moment from which the times in it count.
     pub async fn begin_question(
         &self,
         run: i64,
@@ -306,8 +306,9 @@ impl Store {
         call_id: &str,
         input: &Value,
         why: Option<&str>,
+        asked_at: OffsetDateTime,
     ) -> Result<Step, Error> {
-        self.open_step(run, StepKind::Tool, StepStatus::Waiting, name, Some(call_id), input, why).await
+        self.open_step(run, StepKind::Tool, StepStatus::Waiting, name, Some(call_id), input, why, asked_at).await
     }
 
     #[expect(clippy::too_many_arguments, reason = "they are the columns of a step")]
@@ -320,11 +321,11 @@ impl Store {
         call_id: Option<&str>,
         input: &Value,
         why: Option<&str>,
+        now: OffsetDateTime,
     ) -> Result<Step, Error> {
         if !matches!(status, StepStatus::Waiting | StepStatus::Started) {
             return Err(Error::Impossible);
         }
-        let now = OffsetDateTime::now_utc();
         let text = input.to_string();
         let mut tx = self.write().await?;
         // What the run is about to read may carry outside content from an earlier run of the thread.

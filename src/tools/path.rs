@@ -274,33 +274,33 @@ impl ToolPath {
 
         let shown = earlier.filter(|_| approved.is_some());
         // A time such as `09:00` means what it meant when the owner was asked.
-        let said_at = shown.map_or_else(OffsetDateTime::now_utc, |step| step.started_at);
-        let why = if def.name == TASK {
-            // Read now, because an earlier call of the same answer may have brought outside content in.
-            let now = self.store.run(run.id).await?;
-            match self.tools.needs_consent(&args, &now, scope, said_at).await {
-                Ok(why) => why,
-                // The tool refuses it with the same sentence.
-                Err(_) if approved.is_some() => None,
-                Err(sentence) => {
-                    let sentence = self.redactor.clean(&sentence);
-                    self.store.reject_call(run.id, &name, &id, &input, &sentence).await?;
-                    return Ok(Outcome::Done);
-                }
-            }
-        } else {
-            None
+        let mut said_at = shown.map_or_else(OffsetDateTime::now_utc, |step| step.started_at);
+        // The tool refuses an approved call with the same sentence.
+        let mut why = match self.needs_consent(run, scope, def, &args, said_at).await? {
+            Err(_) if approved.is_some() => Ok(None),
+            why => why,
         };
         // The task can have changed since the owner was asked, and the yes was not for that. A kill before the new
         // question leaves a call without a step, which is asked about as any other.
-        let outdated = shown.filter(|step| why.is_some() && why != step.why);
+        let outdated = shown.filter(|step| why.as_ref().is_ok_and(|why| why.is_some() && *why != step.why));
         if let Some(step) = outdated {
+            // The new question is about the times as they are now, and the next yes is for those.
+            said_at = OffsetDateTime::now_utc();
+            why = self.needs_consent(run, scope, def, &args, said_at).await?;
             let end = ended(StepStatus::Failed, ASKED_ANEW.to_owned(), false, Duration::ZERO);
             if !self.store.end_step(step.id, end, Vec::new()).await? {
                 return Ok(Outcome::Cancelled);
             }
             self.send(run, Event::ToolEnded { step: step.id, ok: false });
         }
+        let why = match why {
+            Ok(why) => why,
+            Err(sentence) => {
+                let sentence = self.redactor.clean(&sentence);
+                self.store.reject_call(run.id, &name, &id, &input, &sentence).await?;
+                return Ok(Outcome::Done);
+            }
+        };
         let approved = approved.filter(|_| outdated.is_none());
 
         let step = match approved {
@@ -316,7 +316,7 @@ impl ToolPath {
                     self.store.reject_call(run.id, &name, &id, &input, NO_OWNER).await?;
                     return Ok(Outcome::Done);
                 }
-                let step = self.store.begin_question(run.id, &name, &id, &input, why.as_deref()).await?.id;
+                let step = self.store.begin_question(run.id, &name, &id, &input, why.as_deref(), said_at).await?.id;
                 self.send(run, Event::ApprovalNeeded { step, line, why });
                 return Ok(Outcome::NeedsApproval);
             }
@@ -353,6 +353,23 @@ impl ToolPath {
         }
         self.send(run, Event::ToolEnded { step, ok: status == StepStatus::Done });
         Ok(if interrupted { Outcome::Cancelled } else { Outcome::Done })
+    }
+
+    /// As [`Toolbox::needs_consent`], for a call of any tool.
+    async fn needs_consent(
+        &self,
+        run: &Run,
+        scope: &Scope,
+        def: &ToolDef,
+        args: &Map<String, Value>,
+        said_at: OffsetDateTime,
+    ) -> Result<Result<Option<String>, String>, Error> {
+        if def.name != TASK {
+            return Ok(Ok(None));
+        }
+        // Read now, because an earlier call of the same answer may have brought outside content in.
+        let now = self.store.run(run.id).await?;
+        Ok(self.tools.needs_consent(args, &now, scope, said_at).await)
     }
 
     fn permission(&self, name: &str) -> Permission {
