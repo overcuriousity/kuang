@@ -71,6 +71,15 @@ pub struct Judgement {
     pub backend: Option<String>,
 }
 
+/// The decision model, and from which probability on its answers count.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Measured {
+    pub model: String,
+    pub active: bool,
+    /// Of every question, as it is worded now.
+    pub thresholds: Vec<(Question, Option<f64>)>,
+}
+
 /// What the language model has said.
 #[derive(Default)]
 struct Spoken {
@@ -119,6 +128,16 @@ impl Judges {
                 evidence_chars: settings.context_chars,
             }),
         })
+    }
+
+    /// Nothing without a decision model.
+    pub async fn measured(&self) -> Result<Option<Measured>, Error> {
+        let Some(Decision { model, active, .. }) = &self.decision else { return Ok(None) };
+        let mut thresholds = Vec::new();
+        for question in Question::ALL {
+            thresholds.push((question, self.store.threshold(model, question, self.wordings.hash(question)).await?));
+        }
+        Ok(Some(Measured { model: model.clone(), active: *active, thresholds }))
     }
 
     /// With another limit for a whole check.

@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use axum::http::header;
 use kuang::config::Permission;
-use kuang::store::{NewMessage, NewWorker, Origin, Parent, Role, Spawned, StepKind, StepStatus, Store};
+use kuang::store::{
+    CheckAnswer, Judged, NewCheck, NewMessage, NewWorker, Origin, Parent, Question, Role, RunStatus, Spawned, StepEnd,
+    StepKind, StepStatus, Store, Usage,
+};
 use oc_kit::assets::AssetSet;
 use oc_kit::config::OcConfig;
 use oc_kit::identity::users;
@@ -94,7 +97,41 @@ async fn every_rendered_page_passes_the_html_rules() {
     let gone = service.add_task(&user, garden, args.as_object().unwrap().clone()).await.unwrap().id;
     store.delete_task(gone).await.unwrap();
 
+    let empty_checks = body(a.get("/checks").await).await;
+    assert!(empty_checks.contains("No checks yet."), "{empty_checks}");
+    let answer = NewMessage { role: Role::Assistant, ..text("I have set the reminder.") };
+    let judged = store.enqueue(garden, text("wake me")).await.unwrap().id;
+    let end = || StepEnd {
+        status: StepStatus::Done,
+        output: String::new(),
+        backend: None,
+        usage: Usage::default(),
+        outside: false,
+        elapsed: Duration::ZERO,
+    };
+    let step = store.begin_step(judged, StepKind::Model, StepStatus::Started, "m", None, &json!({})).await.unwrap().id;
+    let answer = store.end_step_with_ids(step, end(), vec![answer]).await.unwrap().unwrap()[0];
+    let input = json!({"message": answer});
+    let step = store.begin_step(judged, StepKind::Check, StepStatus::Started, "check", None, &input).await.unwrap().id;
+    let check = NewCheck {
+        question: Question::ClaimedTask,
+        wording: "w".into(),
+        evidence: "<i>".into(),
+        answer: CheckAnswer::Yes,
+        judge: Some(Judged::Language),
+        backend: Some("local".into()),
+        language_answer: Some(CheckAnswer::Yes),
+        reason: Some("<i>".into()),
+        decision_model: None,
+        probabilities: None,
+    };
+    assert!(store.end_check(step, end(), vec![check], None, None).await.unwrap());
+    store.end_run(judged, RunStatus::Done, None).await.unwrap();
+
     let mut pages = vec![
+        ("/checks".to_owned(), "id=\"check-1\""),
+        ("/checks?only=marked&marked=1".to_owned(), "id=\"check-1\""),
+        (format!("/runs/{judged}"), "Check of the answer"),
         ("/tasks".to_owned(), "<h3>Plan</h3>"),
         (format!("/tasks?deleted={gone}"), "Deleted 'Gone &#60;i&#62;'"),
         (format!("/workflows/{workflow}"), "Waits for other workers"),
@@ -108,6 +145,7 @@ async fn every_rendered_page_passes_the_html_rules() {
         ("/nope".into(), "Page not found."),
         ("/runs/999".into(), "Page not found."),
     ];
+    pages.push((format!("/threads/{garden}"), "id=\"mark-"));
     // Without it, the stream opens and none of its events reaches the page.
     pages.push((format!("/threads/{empty}"), "sse-swap=\"thread,turn,delta,workers,say\""));
     pages.extend(runs.iter().map(|run| (format!("/runs/{run}"), "kg-step__name")));
@@ -116,6 +154,7 @@ async fn every_rendered_page_passes_the_html_rules() {
         let found = oc_check::check_html_for(html, "http://localhost:8080");
         findings.extend(found.into_iter().map(|f| format!("{uri}:{}: {}", f.line, f.message)));
     };
+    check("/checks without any", &empty_checks);
     for (uri, shows) in &pages {
         let res = a.get(uri).await;
         let policy = res.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap();

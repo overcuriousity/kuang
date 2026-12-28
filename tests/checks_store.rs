@@ -117,6 +117,16 @@ impl Fixture {
         assert!(saved.unwrap());
     }
 
+    async fn flagged(&self, thread: i64) -> Vec<(i64, Question)> {
+        let runs: Vec<i64> = sqlx::query_scalar("SELECT id FROM runs WHERE thread_id = ?")
+            .bind(thread)
+            .fetch_all(&self.t.pool)
+            .await
+            .unwrap();
+        let flags = self.t.store.flagged(&runs).await.unwrap();
+        flags.into_iter().map(|flag| (flag.message, flag.question)).collect()
+    }
+
     async fn verdict(&self, run: i64) -> Verdict {
         self.t.store.run(run).await.unwrap().verdict
     }
@@ -501,30 +511,32 @@ async fn the_answers_of_a_thread_with_a_yes_are_flagged() {
     f.checked(vec![check(Question::ClaimedTask, no)]).await;
     let last = f.checked(vec![check(Question::EmptyPromise, yes)]).await;
 
-    let flagged = f.t.store.flagged(f.thread).await.unwrap();
+    let flagged = f.flagged(f.thread).await;
     let wanted = [(first, Question::ClaimedTask), (first, Question::ClaimedChange), (last, Question::EmptyPromise)];
     assert_eq!(flagged, wanted);
     let other = f.t.store.thread(f.t.user, Some("b"), Origin::Web).await.unwrap().id;
-    assert!(f.t.store.flagged(other).await.unwrap().is_empty());
+    assert!(f.flagged(other).await.is_empty());
 
     // The owner has the last word.
     let ids = f.listed(None, OnlyChecks::Flagged).await;
     assert!(f.t.store.mark_check(ids[0], Some(no)).await.unwrap());
     assert!(f.t.store.mark_check(ids[1], Some(yes)).await.unwrap());
-    assert_eq!(f.t.store.flagged(f.thread).await.unwrap(), wanted[..2]);
+    assert_eq!(f.flagged(f.thread).await, wanted[..2]);
     assert!(f.t.store.mark_check(ids[0], None).await.unwrap());
-    assert_eq!(f.t.store.flagged(f.thread).await.unwrap(), wanted);
+    assert_eq!(f.flagged(f.thread).await, wanted);
 }
 
 /// The rows of checks hold the evidence, so what is looked for in many of them has to be in an index.
 #[tokio::test]
 async fn no_question_about_checks_reads_through_the_table() {
     let asked = [
-        ("flagged", "SELECT c.message_id, c.question"),
+        ("flagged", "INDEXED BY checks_yes"),
         ("checked", "s.input, '$.message') = ?"),
         ("corrected", "WHERE run_id = ? AND corrected"),
         ("interrupted", "input, '$.message') = ?2"),
         ("checks", "SELECT id FROM judged_checks"),
+        ("check", "FROM judged_checks WHERE id = ?"),
+        ("checks_in", "FROM steps s CROSS JOIN checks c"),
         ("check_counts", "COUNT(mark)"),
         ("take_verdict", "SELECT COALESCE(c.mark, c.answer)"),
         ("is_result_judged", "FROM checks WHERE message_id = ? AND question"),

@@ -16,12 +16,13 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
 use super::markdown::to_html;
+use super::workflows::finding;
 use super::{Ctx, Fields, owners_only, workbench};
 use crate::commands::TaskAction;
 use crate::engine::prompt::shown;
 use crate::engine::to_the_end;
 use crate::state::AppState;
-use crate::store::{FIRED, NOT_RUN, Task, TaskFilter, TaskMode, TaskStatus, Thread};
+use crate::store::{FIRED, NOT_RUN, RunStatus, Task, TaskFilter, TaskMode, TaskStatus, Thread};
 use crate::tools::path::one_line;
 use crate::tools::tasks::parts_of;
 use crate::tools::workers::DEFAULT_PROFILE;
@@ -99,6 +100,8 @@ struct TaskView {
     profile: String,
     last: Option<String>,
     result: Option<Html>,
+    /// Of the last result.
+    finding: Option<Finding>,
     reason: Option<String>,
     deleted: Option<String>,
     worker: Option<i64>,
@@ -106,6 +109,12 @@ struct TaskView {
     thread_name: String,
     /// Why what was just asked for could not be done.
     refused: Option<String>,
+}
+
+struct Finding {
+    worker: i64,
+    words: &'static str,
+    reason: Option<String>,
 }
 
 struct Form {
@@ -238,7 +247,7 @@ async fn page(
         let tasks = tasks.into_iter().map(|task| {
             let worker = workers.iter().find(|(id, _)| *id == task.id).map(|(_, worker)| *worker);
             let refused = undone.take_if(|(id, _)| *id == task.id).map(|(_, sentence)| sentence);
-            TaskView { worker, refused, ..TaskView::new(task, &threads, timezone) }
+            TaskView { worker, refused, ..TaskView::new(st, task, &threads) }
         });
         Group { id, name, count, tasks: tasks.collect(), newer: None, older: None }
     };
@@ -319,7 +328,7 @@ async fn later_page(st: &AppState, ctx: &Ctx, long: Long, number: u32) -> Result
         id,
         name: long.name(),
         count: all as usize,
-        tasks: tasks.into_iter().map(|task| TaskView::new(task, &threads, timezone)).collect(),
+        tasks: tasks.into_iter().map(|task| TaskView::new(st, task, &threads)).collect(),
         newer: Some(long.address(number - 1)),
         older: long.older(number, all),
     };
@@ -340,7 +349,8 @@ async fn place_of(st: &AppState, ctx: &Ctx, id: i64) -> Result<String, OcError> 
 }
 
 impl TaskView {
-    fn new(task: Task, threads: &[Thread], timezone: &str) -> Self {
+    fn new(st: &AppState, task: Task, threads: &[Thread]) -> Self {
+        let timezone = &st.settings.timezone;
         let local = |time: OffsetDateTime| shown(time, timezone, "%A %Y-%m-%d %H:%M");
         let of_thread = threads.iter().find(|thread| thread.id == task.thread_id);
         Self {
@@ -360,6 +370,11 @@ impl TaskView {
             profile: task.profile.unwrap_or_else(|| DEFAULT_PROFILE.to_owned()),
             last: task.last_fired_at.map(local),
             result: task.last_result.filter(|result| !result.trim().is_empty()).map(|result| to_html(&result)),
+            finding: task.finding.and_then(|of| {
+                // Only a worker that is done leaves a result with a finding.
+                let words = finding(st, RunStatus::Done, of.verdict)?;
+                Some(Finding { worker: of.worker, words, reason: of.reason })
+            }),
             reason: task.reason.map(|reason| match reason.as_str() {
                 FIRED => "It was due and has run.".to_owned(),
                 NOT_RUN => "It was due, but could not run.".to_owned(),

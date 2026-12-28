@@ -43,7 +43,7 @@ async fn a_token_can_send_a_message_and_follow_the_reply() {
     assert_eq!((&detail["status"], &detail["thread"]), (&json!("done"), &json!(thread)));
     assert_eq!(
         detail["reply"],
-        json!({"message": reply["message"], "text": "Two things are due.", "continues": false})
+        json!({"message": reply["message"], "text": "Two things are due.", "continues": false, "questions": []})
     );
     let step = &detail["steps"][0];
     assert_eq!((&step["kind"], &step["status"], &step["backend"]), (&json!("model"), &json!("done"), &json!("local")));
@@ -130,7 +130,9 @@ async fn every_route_is_in_the_openapi_document() {
     assert_eq!(
         routes,
         [
+            "DELETE /api/v1/checks/{id}/mark",
             "DELETE /api/v1/tasks/{id}",
+            "GET /api/v1/checks",
             "GET /api/v1/me",
             "GET /api/v1/openapi.json",
             "GET /api/v1/runs/{id}",
@@ -156,6 +158,7 @@ async fn every_route_is_in_the_openapi_document() {
             "POST /api/v1/threads/{id}/messages",
             "POST /api/v1/threads/{id}/tasks",
             "POST /api/v1/workers/{run}/cancel",
+            "PUT /api/v1/checks/{id}/mark",
         ]
     );
 }
@@ -768,4 +771,124 @@ async fn a_change_with_a_cookie_from_elsewhere_is_refused() {
     }
     let store = Store::new(a.st.pool.clone());
     assert_eq!(store.task(task).await.unwrap().unwrap().content, "Water the beans");
+}
+
+/// An app that checks answers, and a thread with one that claims what did not happen. Gives its run too.
+async fn claimed() -> (App, String, i64, i64) {
+    let server = ModelServer::start().await;
+    let url = server.url();
+    let a = app_with(OcConfig::default(), |s| {
+        s.backends[0].base_url = Some(url);
+        s.checks.answers = true;
+        s.limits.rounds = 1;
+    })
+    .await;
+    let token = token(&a, "alice").await;
+    let thread = thread(&a, &token, "garden").await;
+    let mut stream = Stream::open(&a, &token, thread).await;
+    server.reply(Reply::Text("I have set the reminder.".into()));
+    let verdict = json!({"claimed_task": {"quote": "set the reminder", "verdict": "yes"}});
+    server.reply(Reply::Text(verdict.to_string()));
+    let res = post(&a, &format!("/api/v1/threads/{thread}/messages"), &token, &json!({"text": "wake me"})).await;
+    let run = json(res).await["run"].as_i64().unwrap();
+    let events = stream.until_ended().await;
+    let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).filter(|name| *name != "delta").collect();
+    assert_eq!(names, ["queued", "started", "reply", "checking", "checked", "ended"]);
+    let of = |wanted: &str| &events.iter().find(|(name, _)| name == wanted).unwrap().1;
+    assert_eq!(
+        (&of("checking")["message"], &of("checked")["message"]),
+        (&of("reply")["message"], &of("reply")["message"])
+    );
+    assert_eq!(of("checked")["questions"], json!(["claimed_task"]));
+    (a, token, thread, run)
+}
+
+#[tokio::test]
+async fn checks_can_be_read_and_marked() {
+    let (a, token, thread, run) = claimed().await;
+    let reply = async || json(get(&a, &format!("/api/v1/runs/{run}"), &token).await).await["reply"].clone();
+    assert_eq!(reply().await["questions"], json!(["claimed_task"]));
+
+    let checks = json(get(&a, "/api/v1/checks?only=flagged", &token).await).await;
+    assert_eq!(checks.as_array().unwrap().len(), 1, "{checks}");
+    let check = &checks[0];
+    assert_eq!((&check["run"], &check["message"]), (&json!(run), &reply().await["message"]));
+    assert_eq!((&check["question"], &check["answer"]), (&json!("claimed_task"), &json!("yes")));
+    assert_eq!((&check["judge"], &check["language_answer"]), (&json!("language"), &json!("yes")));
+    assert_eq!((&check["reason"], &check["mark"]), (&json!("set the reminder"), &Value::Null));
+    assert!(check["evidence"].as_str().unwrap().contains("I have set the reminder."), "{check}");
+    let of_question = json(get(&a, "/api/v1/checks?question=claimed_task", &token).await).await;
+    assert_eq!(of_question[0]["id"], check["id"]);
+    let id = check["id"].as_i64().unwrap();
+    assert!(json(get(&a, "/api/v1/checks", &token).await).await.as_array().unwrap().len() > 1);
+    let before = json(get(&a, &format!("/api/v1/checks?only=flagged&before={id}"), &token).await).await;
+    assert_eq!(before, json!([]));
+
+    let mut stream = Stream::open(&a, &token, thread).await;
+    let mark = format!("/api/v1/checks/{id}/mark");
+    let marked = call(&a, "PUT", &mark, &token, Some(&json!({"answer": "no"}))).await;
+    assert_eq!(marked.status(), StatusCode::OK);
+    let marked = json(marked).await;
+    assert_eq!((&marked["id"], &marked["mark"]), (&json!(id), &json!("no")));
+    assert!(marked["marked_at"].is_string());
+    let (name, data) = stream.next().await.unwrap();
+    let data: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!((name.as_str(), &data["run"], &data["questions"]), ("marked", &json!(run), &json!([])));
+    assert_eq!(reply().await["questions"], json!([]));
+
+    let back = json(call(&a, "DELETE", &mark, &token, None).await).await;
+    assert_eq!((&back["mark"], &back["marked_at"]), (&Value::Null, &Value::Null));
+    assert_eq!(reply().await["questions"], json!(["claimed_task"]));
+}
+
+#[tokio::test]
+async fn only_the_owner_can_read_and_mark_checks() {
+    let (mut a, token, ..) = claimed().await;
+    let eve = support::api::token(&a, "eve").await;
+    let forbidden = json(get(&a, "/api/v1/tasks", &eve).await).await;
+    let id = json(get(&a, "/api/v1/checks?only=flagged", &token).await).await[0]["id"].as_i64().unwrap();
+    let mark = format!("/api/v1/checks/{id}/mark");
+    let no = json!({"answer": "no"});
+    for refused in [
+        get(&a, "/api/v1/checks", &eve).await,
+        call(&a, "PUT", &mark, &eve, Some(&no)).await,
+        call(&a, "DELETE", &mark, &eve, None).await,
+    ] {
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(json(refused).await, forbidden);
+    }
+    for (uri, body, status) in [
+        (mark.as_str(), json!({"answer": "met"}), 422),
+        (&mark, json!({"answer": "unknown"}), 422),
+        (&mark, json!({"answer": "perhaps"}), 422),
+        ("/api/v1/checks/999/mark", no.clone(), 404),
+    ] {
+        assert_eq!(call(&a, "PUT", uri, &token, Some(&body)).await.status(), status, "{uri} {body}");
+    }
+
+    // With the cookie of a browser, a write has to come from this site.
+    a.sign_in("alice").await;
+    let write = |origin: &str| {
+        let request = a.req("PUT", &mark).header("content-type", "application/json");
+        let mut request = request.body(no.to_string().into()).unwrap();
+        request.headers_mut().insert("origin", origin.parse().unwrap());
+        request
+    };
+    assert_eq!(a.send(write("https://evil.example")).await.status(), StatusCode::FORBIDDEN);
+    let mark_of = async || json(get(&a, "/api/v1/checks?only=flagged", &token).await).await[0]["mark"].clone();
+    assert_eq!(mark_of().await, Value::Null);
+    assert_eq!(a.send(write(&format!("http://{}", a.host))).await.status(), StatusCode::OK);
+    assert_eq!(mark_of().await, "no");
+}
+
+#[tokio::test]
+async fn the_status_says_which_checks_are_on() {
+    let a = app_with(OcConfig::default(), |s| s.checks.answers = true).await;
+    let token = token(&a, "alice").await;
+    let status = json(get(&a, "/api/v1/status", &token).await).await;
+    assert_eq!(status["checks"], json!({"answers": true, "workers": false}));
+    let thread = thread(&a, &token, "garden").await;
+    let res = post(&a, &format!("/api/v1/threads/{thread}/messages"), &token, &json!({"text": "/status"})).await;
+    let said = json(res).await["reply"].as_str().unwrap().to_owned();
+    assert!(said.contains("\nChecks: of answers only\n"), "{said}");
 }

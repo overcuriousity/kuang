@@ -24,6 +24,7 @@ use super::chat::{Drafts, context, everything, stop};
 use super::turn::turn;
 use super::workflows::{Strip, asking, strip};
 use super::{Ctx, Id};
+use crate::checks::doubt;
 use crate::error::Error;
 use crate::state::AppState;
 use crate::store::RunStatus;
@@ -49,8 +50,16 @@ async fn live(State(st): State<AppState>, ctx: Ctx, Id(id): Id, parts: Parts) ->
         let retry = [(header::RETRY_AFTER, streams::RETRY_AFTER)];
         return Ok((StatusCode::TOO_MANY_REQUESTS, retry, streams::refusal()).into_response());
     };
-    let live =
-        Live { st: st.clone(), user: ctx.user, thread: id, events, drafts, begun: false, workers: Workers::default() };
+    let live = Live {
+        st: st.clone(),
+        user: ctx.user,
+        thread: id,
+        events,
+        drafts,
+        begun: false,
+        first: 0,
+        workers: Workers::default(),
+    };
     let pieces = stream::unfold(live, |mut live| async {
         match live.next().await {
             Ok(pieces) => pieces.map(|pieces| (stream::iter(pieces.into_iter().map(Ok::<_, Infallible>)), live)),
@@ -75,6 +84,8 @@ struct Live {
     /// What the page has of the answers that are being written.
     drafts: Drafts,
     begun: bool,
+    /// The first run that the page was given.
+    first: i64,
     workers: Workers,
 }
 
@@ -151,7 +162,8 @@ impl Live {
     }
 
     async fn everything(&mut self) -> Result<Piece, Error> {
-        let everything = everything(&self.st, &self.user, self.thread, &self.drafts).await?;
+        let (everything, first) = everything(&self.st, &self.user, self.thread, &self.drafts).await?;
+        self.first = first;
         let strip = strip(&self.st, &self.user, self.thread).await?;
         self.workers.take(&strip);
         Ok(piece("thread", &Html::join([everything, strip.html])))
@@ -171,6 +183,10 @@ impl Live {
     }
 
     async fn pieces(&mut self, Envelope { run, event, .. }: Envelope) -> Result<Vec<Piece>, Error> {
+        // The page would put it above its first turn, as if nothing had been between them.
+        if matches!(event, Event::Marked { .. }) && run < self.first {
+            return Ok(Vec::new());
+        }
         let ended = matches!(event, Event::Ended { .. });
         let said = match event {
             Event::Delta(text) => {
@@ -190,10 +206,12 @@ impl Live {
                 error.or_else(|| (status == RunStatus::Cancelled).then(|| "The answer was stopped.".into()))
             }
             Event::ApprovalNeeded { line, why, .. } => Some(asking("Kuang", &line, why.as_deref())),
+            Event::Checked { questions, .. } => (!questions.is_empty()).then(|| doubt(&questions)),
             Event::Background
             | Event::Queued
             | Event::Started
-            | Event::Checked { .. }
+            | Event::Checking { .. }
+            | Event::Marked { .. }
             | Event::ToolStarted { .. }
             | Event::ToolEnded { .. } => None,
         };

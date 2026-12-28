@@ -11,13 +11,15 @@ use oc_kit::ui::{CopyButton, Fact, Facts, Html, Icon, Page};
 use serde::Deserialize;
 use time::{Duration, OffsetDateTime};
 
-use super::turn::{input, step_state, visible, waits};
+use super::checks::{self, in_words, label, marked};
+use super::turn::{input, is_checking, step_state, visible, waits};
 use super::workflows::finding;
 use super::{Ctx, Fields, Hx, Id, workbench};
+use crate::engine::REPEATED_FINDING;
 use crate::engine::prompt::zoned;
 use crate::service::RunDetail;
 use crate::state::AppState;
-use crate::store::{Run, RunKind, RunStatus, Step};
+use crate::store::{Found, Run, RunKind, RunStatus, Step, StepKind};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -48,6 +50,37 @@ struct StepView {
     /// Why the owner was asked whatever the settings say.
     why: Option<Html>,
     output: Option<(Html, CopyButton)>,
+    check: Option<CheckView>,
+}
+
+/// What a step that checks has found, in the place of its input and output.
+struct CheckView {
+    found: Vec<(&'static str, String)>,
+    repeated: bool,
+    corrected: bool,
+    /// Why it has found nothing.
+    said: Option<String>,
+    /// For the owner, where the checks can be marked.
+    place: Option<String>,
+}
+
+impl CheckView {
+    fn new(step: &Step, found: &[Found], owner: bool) -> Self {
+        let of_step: Vec<&Found> = found.iter().filter(|found| found.step == step.id).collect();
+        let output = step.output.as_deref().unwrap_or_default();
+        let repeated = output.split(", ").any(|part| part == REPEATED_FINDING);
+        let in_words = |found: &&Found| {
+            let mark = marked(found.question, found.answer, found.mark).map(|mark| format!(", {mark}"));
+            (label(found.question), format!("{}{}", in_words(found.answer), mark.unwrap_or_default()))
+        };
+        Self {
+            found: of_step.iter().map(in_words).collect(),
+            repeated,
+            corrected: of_step.iter().any(|found| found.corrected),
+            said: (of_step.is_empty() && !repeated && !output.is_empty()).then(|| output.to_owned()),
+            place: of_step.last().filter(|_| owner).map(|last| checks::place_of(last.check, "")),
+        }
+    }
 }
 
 impl From<Step> for StepView {
@@ -65,6 +98,7 @@ impl From<Step> for StepView {
                 .output
                 .filter(|output| !output.is_empty())
                 .map(|output| (visible(&output), CopyButton::new(output, "output"))),
+            check: None,
         }
     }
 }
@@ -81,6 +115,8 @@ async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, O
     let status = match run.status {
         RunStatus::Held => "Not released yet",
         RunStatus::Queued => "Waiting to start",
+        RunStatus::Running if is_checking(&steps) && worker.is_some() => "Checking the result",
+        RunStatus::Running if is_checking(&steps) => "Checking the answer",
         RunStatus::Running if !waits(&steps) => "Under way",
         RunStatus::Running | RunStatus::Waiting if thread.is_none() => "Waits for approval",
         RunStatus::Waiting if !waits(&steps) => "Waits for its own workers",
@@ -107,7 +143,7 @@ async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, O
         let workflow = worker.workflow;
         rows.push(Fact::new("Workflow", format!("Workflow {workflow}")).href(format!("/workflows/{workflow}")));
         rows.push(Fact::new("Profile", worker.profile.clone()));
-        if let Some(finding) = finding(worker, st.settings.checks.workers) {
+        if let Some(finding) = finding(&st, worker.run.status, worker.run.verdict) {
             rows.push(Fact::new("Objective", finding));
             rows.extend(worker.reason.clone().map(|reason| Fact::new("Reason", reason)));
         }
@@ -117,7 +153,16 @@ async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, O
         rows.push(Fact::new("Duration", duration(ended - run.created_at)));
     }
     rows.push(Fact::new("Tokens", run.tokens.to_string()));
-    let steps = steps.into_iter().map(StepView::from).collect();
+    let (found, owner) = (st.service.checks_in(&ctx.user, id).await?, st.service.is_owner(&ctx.user));
+    let steps = steps.into_iter().map(|step| match step.kind {
+        StepKind::Check => StepView {
+            check: Some(CheckView::new(&step, &found, owner)),
+            name: format!("Check of the {}", if worker.is_some() { "result" } else { "answer" }),
+            ..StepView::from(step)
+        },
+        _ => StepView::from(step),
+    });
+    let steps = steps.collect();
     let body = Html::render(&RunPage {
         id,
         facts: Facts { rows },

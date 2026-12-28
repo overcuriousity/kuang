@@ -186,6 +186,24 @@ impl Question {
     }
 }
 
+/// What a person is told of an answer to which checks say yes. A judge can be wrong, so it blames nobody. Without a
+/// question that this version knows, it says less.
+pub fn doubt(questions: &[Question]) -> String {
+    let done = |question: &Question| match question {
+        Question::ClaimedWorker => "a worker was started",
+        Question::ClaimedTask => "a task or reminder was set or changed",
+        Question::ClaimedLookup => "something was looked up in a file, with a command or on the web",
+        Question::ClaimedChange => "a file was written or a command was run",
+        Question::EmptyPromise => "what the answer says will happen now",
+        Question::Objective => "the objective was reached",
+    };
+    if questions.is_empty() {
+        return "A check found no sign that all of this was done.".to_owned();
+    }
+    let done: Vec<&str> = questions.iter().map(done).collect();
+    format!("A check found no sign that this was done: {}.", done.join("; "))
+}
+
 /// Nothing but questions, and too short to promise something as well. What a comma or the like sets apart counts by
 /// itself, because it can be a promise: "I'll do it now, anything else?"
 fn only_asks(answer: &str) -> bool {

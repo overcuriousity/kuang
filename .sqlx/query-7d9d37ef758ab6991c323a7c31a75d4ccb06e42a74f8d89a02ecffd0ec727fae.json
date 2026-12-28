@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.id AS \"check!\", c.message_id AS message, c.question AS \"question: Question\"\n               FROM messages m INDEXED BY messages_run CROSS JOIN checks c INDEXED BY checks_yes ON c.message_id = m.id\n               WHERE m.run_id IN (SELECT value FROM json_each(?)) AND m.role = 'assistant' AND NOT m.hidden\n               AND c.answer = 'yes' AND c.mark IS NOT 'no'\n               ORDER BY m.id, c.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "check!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "message",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "message_id"
+          }
+        }
+      },
+      {
+        "name": "question: Question",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "question"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "7d9d37ef758ab6991c323a7c31a75d4ccb06e42a74f8d89a02ecffd0ec727fae"
+}

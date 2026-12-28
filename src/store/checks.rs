@@ -5,9 +5,11 @@ use std::fmt;
 use std::str::FromStr;
 
 use oc_kit::OcError;
+use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::OffsetDateTime;
+use utoipa::ToSchema;
 
 use super::{NewMessage, Run, RunStatus, StepEnd, StepStatus, Store, Verdict, messages, runs};
 use crate::engine::context::has_marks;
@@ -16,8 +18,9 @@ use crate::error::Error;
 const NOT_CHECKED: &str = "The result could not be checked.";
 const DOES_NOT_FIT: &str = "This answer does not fit the question of the check.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, sqlx::Type, Serialize, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum Question {
     ClaimedWorker,
     ClaimedTask,
@@ -28,8 +31,9 @@ pub enum Question {
     Objective,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum CheckAnswer {
     Yes,
     No,
@@ -40,8 +44,9 @@ pub enum CheckAnswer {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum Judged {
     Language,
     Decision,
@@ -92,6 +97,27 @@ pub struct Check {
     pub mark: Option<CheckAnswer>,
     pub marked_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
+    /// Whose run it is.
+    pub user_id: i64,
+}
+
+/// As the page of a run shows a check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub check: i64,
+    pub step: i64,
+    pub question: Question,
+    pub answer: CheckAnswer,
+    pub corrected: bool,
+    pub mark: Option<CheckAnswer>,
+}
+
+/// An answer of which a check says yes to a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flag {
+    pub check: i64,
+    pub message: i64,
+    pub question: Question,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -101,8 +127,9 @@ pub struct CheckFilter {
     pub only: OnlyChecks,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, sqlx::Type)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, sqlx::Type, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum OnlyChecks {
     #[default]
     All,
@@ -373,7 +400,8 @@ impl Store {
         let questions = Json(questions.into_iter().map(Question::as_str).collect::<Vec<_>>());
         let before = before.unwrap_or(i64::MAX);
         // The ids come from the index alone. The plus signs keep SQLite from going through the rows in their order.
-        let rows = sqlx::query!(
+        let rows = sqlx::query_as!(
+            CheckRow,
             r#"SELECT id AS "id!", run_id AS "run_id!", step_id AS "step_id!", message_id AS "message_id!",
                       question AS "question!: Question", wording AS "wording!", evidence AS "evidence!",
                       outside AS "outside!: bool", answer AS "answer!: CheckAnswer", judge AS "judge: Judged", backend,
@@ -381,7 +409,9 @@ impl Store {
                       decision_answer AS "decision_answer: CheckAnswer", reason, decision_model,
                       probabilities AS "probabilities: Json<BTreeMap<String, f64>>", corrected AS "corrected!: bool",
                       mark AS "mark: CheckAnswer", marked_at AS "marked_at: OffsetDateTime",
-                      created_at AS "created_at!: OffsetDateTime"
+                      created_at AS "created_at!: OffsetDateTime",
+                      (SELECT t.user_id FROM runs r JOIN threads t ON t.id = r.thread_id
+                       WHERE r.id = judged_checks.run_id) AS "user_id!: i64"
                FROM judged_checks WHERE id IN (
                  SELECT id FROM judged_checks
                  WHERE question IN (SELECT value FROM json_each(?1)) AND +id < ?2
@@ -400,29 +430,41 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?;
-        let checks = rows.into_iter().map(|row| Check {
-            id: row.id,
-            run_id: row.run_id,
-            step_id: row.step_id,
-            message_id: row.message_id,
-            question: row.question,
-            wording: row.wording,
-            evidence: row.evidence,
-            outside: row.outside,
-            answer: row.answer,
-            judge: row.judge,
-            backend: row.backend,
-            language_answer: row.language_answer,
-            decision_answer: row.decision_answer,
-            reason: row.reason,
-            decision_model: row.decision_model,
-            probabilities: row.probabilities.map(|probabilities| probabilities.0),
-            corrected: row.corrected,
-            mark: row.mark,
-            marked_at: row.marked_at,
-            created_at: row.created_at,
-        });
-        Ok(checks.collect())
+        Ok(rows.into_iter().map(Check::from).collect())
+    }
+
+    pub async fn check(&self, id: i64) -> Result<Option<Check>, Error> {
+        let row = sqlx::query_as!(
+            CheckRow,
+            r#"SELECT id AS "id!", run_id AS "run_id!", step_id AS "step_id!", message_id AS "message_id!",
+                      question AS "question!: Question", wording AS "wording!", evidence AS "evidence!",
+                      outside AS "outside!: bool", answer AS "answer!: CheckAnswer", judge AS "judge: Judged", backend,
+                      language_answer AS "language_answer: CheckAnswer",
+                      decision_answer AS "decision_answer: CheckAnswer", reason, decision_model,
+                      probabilities AS "probabilities: Json<BTreeMap<String, f64>>", corrected AS "corrected!: bool",
+                      mark AS "mark: CheckAnswer", marked_at AS "marked_at: OffsetDateTime",
+                      created_at AS "created_at!: OffsetDateTime",
+                      (SELECT t.user_id FROM runs r JOIN threads t ON t.id = r.thread_id
+                       WHERE r.id = judged_checks.run_id) AS "user_id!: i64"
+               FROM judged_checks WHERE id = ?"#,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Check::from))
+    }
+
+    /// Those of a run, the oldest first.
+    pub async fn checks_in(&self, run: i64) -> Result<Vec<Found>, Error> {
+        Ok(sqlx::query_as!(
+            Found,
+            r#"SELECT c.id AS "check!", c.step_id AS step, c.question AS "question: Question",
+                      c.answer AS "answer: CheckAnswer", c.corrected AS "corrected: bool", c.mark AS "mark: CheckAnswer"
+               FROM steps s CROSS JOIN checks c ON c.step_id = s.id WHERE s.run_id = ? ORDER BY c.id"#,
+            run
+        )
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// Saves what the right answer is, or takes that back. The verdict of a worker follows the check of its last
@@ -471,20 +513,21 @@ impl Store {
         .await?)
     }
 
-    /// The visible answers of the thread of which a check says yes to something, with what it is, without those of
-    /// which the owner says no.
-    pub async fn flagged(&self, thread: i64) -> Result<Vec<(i64, Question)>, Error> {
-        let rows = sqlx::query!(
-            r#"SELECT c.message_id, c.question AS "question: Question"
-               FROM messages m CROSS JOIN checks c INDEXED BY checks_yes ON c.message_id = m.id
-               WHERE m.thread_id = ? AND m.role = 'assistant' AND NOT m.hidden AND c.answer = 'yes'
-               AND c.mark IS NOT 'no'
+    /// The visible answers in these runs of which a check says yes to something, without those of which the owner says
+    /// no.
+    pub async fn flagged(&self, runs: &[i64]) -> Result<Vec<Flag>, Error> {
+        let runs = Json(runs);
+        Ok(sqlx::query_as!(
+            Flag,
+            r#"SELECT c.id AS "check!", c.message_id AS message, c.question AS "question: Question"
+               FROM messages m INDEXED BY messages_run CROSS JOIN checks c INDEXED BY checks_yes ON c.message_id = m.id
+               WHERE m.run_id IN (SELECT value FROM json_each(?)) AND m.role = 'assistant' AND NOT m.hidden
+               AND c.answer = 'yes' AND c.mark IS NOT 'no'
                ORDER BY m.id, c.id"#,
-            thread
+            runs
         )
         .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(|row| (row.message_id, row.question)).collect())
+        .await?)
     }
 
     /// The probability from which on an answer of this decision model counts, if one was measured for this wording.
@@ -522,6 +565,58 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+}
+
+struct CheckRow {
+    id: i64,
+    run_id: i64,
+    step_id: i64,
+    message_id: i64,
+    question: Question,
+    wording: String,
+    evidence: String,
+    outside: bool,
+    answer: CheckAnswer,
+    judge: Option<Judged>,
+    backend: Option<String>,
+    language_answer: Option<CheckAnswer>,
+    decision_answer: Option<CheckAnswer>,
+    reason: Option<String>,
+    decision_model: Option<String>,
+    probabilities: Option<Json<BTreeMap<String, f64>>>,
+    corrected: bool,
+    mark: Option<CheckAnswer>,
+    marked_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
+    user_id: i64,
+}
+
+impl From<CheckRow> for Check {
+    fn from(row: CheckRow) -> Self {
+        Self {
+            id: row.id,
+            run_id: row.run_id,
+            step_id: row.step_id,
+            message_id: row.message_id,
+            question: row.question,
+            wording: row.wording,
+            evidence: row.evidence,
+            outside: row.outside,
+            answer: row.answer,
+            judge: row.judge,
+            backend: row.backend,
+            language_answer: row.language_answer,
+            decision_answer: row.decision_answer,
+            reason: row.reason,
+            decision_model: row.decision_model,
+            probabilities: row.probabilities.map(|probabilities| probabilities.0),
+            corrected: row.corrected,
+            mark: row.mark,
+            marked_at: row.marked_at,
+            created_at: row.created_at,
+            user_id: row.user_id,
+        }
     }
 }
 

@@ -67,8 +67,18 @@ pub enum Event {
         message: i64,
         markdown: String,
     },
+    /// The answer is there, and a check of it begins.
+    Checking {
+        message: i64,
+    },
     /// A check has found that an answer claims what did not happen. If the answer is corrected, that comes after this.
+    /// Without questions, the answer only repeats an earlier one, and is always corrected.
     Checked {
+        message: i64,
+        questions: Vec<Question>,
+    },
+    /// The owner has said whether a check of an answer was right. These are the questions that still stand.
+    Marked {
         message: i64,
         questions: Vec<Question>,
     },

@@ -20,6 +20,8 @@ use crate::tools::path::Event;
 /// Said of a worker.
 const NO_VERDICT: &str = "No judge gave a usable answer.";
 const REPEATED: &str = "You have given this answer before. Answer what was asked now, or say what keeps you from it.";
+/// What the output of a step says of such an answer, beside what its checks have found.
+pub(crate) const REPEATED_FINDING: &str = "repeated";
 /// How many answers of the thread one is compared with.
 const EARLIER_ANSWERS: usize = 5;
 
@@ -91,6 +93,7 @@ impl Engine {
 
         let input = json!({"message": message});
         let step = store.begin_step(run.id, StepKind::Check, StepStatus::Started, "check", None, &input).await?;
+        self.send(run, Event::Checking { message });
         let began = Instant::now();
         let evidence = evidence(run, &facts, conversation, scope.worker.as_ref(), &parts.redactor);
         let judging = self.role(&parts.judging, scope);
@@ -138,7 +141,8 @@ impl Engine {
             let reason = if verdict == Verdict::Unknown { Some(NO_VERDICT.to_owned()) } else { check.reason.clone() };
             Some((verdict, reason))
         });
-        if store.end_check(step.id, end, checks, verdict, told).await? && !flagged.is_empty() {
+        let corrects = told.is_some();
+        if store.end_check(step.id, end, checks, verdict, told).await? && (corrects || !flagged.is_empty()) {
             self.send(run, Event::Checked { message, questions: flagged });
         }
         Ok(true)
@@ -181,5 +185,5 @@ fn repeats(run: &Run, facts: &Facts, conversation: &Conversation) -> bool {
 
 fn findings(checks: &[NewCheck], repeated: bool) -> String {
     let checks = checks.iter().map(|check| format!("{}: {}", check.question, check.answer));
-    checks.chain(repeated.then(|| "repeated".to_owned())).collect::<Vec<_>>().join(", ")
+    checks.chain(repeated.then(|| REPEATED_FINDING.to_owned())).collect::<Vec<_>>().join(", ")
 }

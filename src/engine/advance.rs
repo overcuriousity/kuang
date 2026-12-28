@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use crate::checks::Judges;
+use crate::checks::{Judges, Measured};
 use crate::config::{BackendConfig, Checks, ContextSettings, Limits, Workers};
 use crate::engine::answer::{CONTINUE, TEXT_CUT_OFF, asks_to_go_on};
 use crate::engine::prompt::{Prompts, TaskList, WorkerTexts, is_report};
@@ -15,8 +15,8 @@ use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::llm::{NamedBackend, Pool, Request, estimate_input};
 use crate::store::{
-    Conversation, Message, Notice, Role, Run, RunKind, RunStatus, Step, StepStatus, Store, Summary, TaskFilter,
-    TaskStatus, ToolCall, Worker,
+    Conversation, Message, Notice, Question, Role, Run, RunKind, RunStatus, Step, StepStatus, Store, Summary,
+    TaskFilter, TaskStatus, ToolCall, Worker,
 };
 use crate::tools::Toolbox;
 use crate::tools::defs::{TASK, ToolDef};
@@ -416,6 +416,16 @@ impl Engine {
         self.parts.events.send(Envelope { thread, run: 0, event: Event::Background });
     }
 
+    /// For what has changed about an answer that may be long finished.
+    pub(crate) fn send_marked(&self, run: &Run, message: i64, questions: Vec<Question>) {
+        self.send(run, Event::Marked { message, questions });
+    }
+
+    /// Nothing when none is configured.
+    pub(crate) async fn decision_model(&self) -> Result<Option<Measured>, Error> {
+        self.parts.judges.measured().await
+    }
+
     pub(super) fn send_ended(&self, run: &Run, status: RunStatus, error: Option<&str>) {
         self.send(run, Event::Ended { status, error: error.map(str::to_owned) });
     }
@@ -441,7 +451,9 @@ impl Engine {
             | Event::ToolStarted { .. }
             | Event::ToolEnded { .. }
             | Event::ApprovalNeeded { .. }
+            | Event::Checking { .. }
             | Event::Checked { .. }
+            | Event::Marked { .. }
             | Event::Background => {}
         }
         self.parts.events.send(Envelope { thread: run.thread_id, run: run.id, event });

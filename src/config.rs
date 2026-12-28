@@ -204,13 +204,25 @@ pub struct PlainCalls {
 }
 
 /// Which questions are asked after an answer.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Checks {
     /// Whether an answer claims what did not happen.
     pub answers: bool,
     /// Whether a worker reached its objective.
     pub workers: bool,
+}
+
+impl Checks {
+    /// Which are on.
+    pub fn in_words(&self) -> &'static str {
+        match (self.answers, self.workers) {
+            (true, true) => "of answers and of workers",
+            (true, false) => "of answers only",
+            (false, true) => "of workers only",
+            (false, false) => "off",
+        }
+    }
 }
 
 impl Default for Checks {

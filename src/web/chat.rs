@@ -54,6 +54,8 @@ struct Chat {
     /// Another thread has something new.
     unread: bool,
     owner: bool,
+    /// Some answers are checked, and this user may see how.
+    checks: bool,
     settings: SettingsForm,
     turns: Html,
     workers: Html,
@@ -201,7 +203,7 @@ async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: O
     let trail = [(format!("/threads/{id}"), thread.name.clone())];
     let title = thread.name.clone();
     // The stream brings the draft. Without JavaScript nothing would put the answer in its place.
-    let (turns, last) = turns(st, user, id, before, &HashMap::new()).await?;
+    let Turns { html: turns, last, .. } = turns(st, user, id, before, &HashMap::new()).await?;
     if before.is_none() {
         st.service.see(user, id, last).await?;
     }
@@ -217,6 +219,7 @@ async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: O
         threads: threads.collect(),
         unread: !unread.is_empty(),
         owner: st.service.is_owner(user),
+        checks: st.service.is_owner(user) && (st.settings.checks.answers || st.settings.checks.workers),
         settings: SettingsForm { fields: setting_fields(st, user, id, &typed).await?, refused },
         turns,
         workers: strip(st, user, id).await?.html,
@@ -238,23 +241,21 @@ async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: O
     Ok(page.into_response())
 }
 
-/// The whole body of the thread, as the stream sends it after every connect.
-pub(super) async fn everything(st: &AppState, user: &User, thread: i64, drafts: &Drafts) -> Result<Html, Error> {
-    Ok(Html::join([
-        turns(st, user, thread, None, drafts).await?.0,
-        stop(st, user, thread).await?,
-        context(st, user, thread).await?,
-    ]))
+/// The whole body of the thread, as the stream sends it after every connect, and the first run in it.
+pub(super) async fn everything(st: &AppState, user: &User, thread: i64, drafts: &Drafts) -> Result<(Html, i64), Error> {
+    let Turns { html, first, .. } = turns(st, user, thread, None, drafts).await?;
+    Ok((Html::join([html, stop(st, user, thread).await?, context(st, user, thread).await?]), first))
 }
 
-/// Also gives the last message that is among them.
-async fn turns(
-    st: &AppState,
-    user: &User,
-    thread: i64,
-    before: Option<i64>,
-    drafts: &Drafts,
-) -> Result<(Html, i64), Error> {
+struct Turns {
+    html: Html,
+    /// The run of the first of them, or 0.
+    first: i64,
+    /// The last message that is among them, or 0.
+    last: i64,
+}
+
+async fn turns(st: &AppState, user: &User, thread: i64, before: Option<i64>, drafts: &Drafts) -> Result<Turns, Error> {
     let (turns, earlier) = st.service.turns(user, thread, before.unwrap_or(i64::MAX)).await?;
     let owner = st.service.is_owner(user);
     let mut html = String::from("<div class=\"kg-turns\" id=\"kg-turns\">\n");
@@ -267,7 +268,8 @@ async fn turns(
     }
     html.push_str("</div>\n");
     let last = turns.iter().flat_map(|turn| &turn.messages).map(|message| message.id).max();
-    Ok((Html::raw(html), last.unwrap_or_default()))
+    let first = turns.first().map(|turn| turn.run.id);
+    Ok(Turns { html: Html::raw(html), first: first.unwrap_or_default(), last: last.unwrap_or_default() })
 }
 
 /// `typed` are the values that have been changed in the form but could not be saved.

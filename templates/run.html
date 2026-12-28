@@ -16,6 +16,27 @@
       <h2 class="kg-step"><span class="oc-muted">{{ step.seq }}</span><span class="kg-step__name">{{ step.name }}</span>{{ step.state }}
         {%- if let Some(backend) = step.backend %}<span class="oc-secondary">{{ backend }}</span>{% endif %}
         {%- if let Some(duration) = step.duration %}<span class="oc-secondary">{{ duration }}</span>{% endif %}</h2>
+      {%- if let Some(check) = step.check %}
+      {%- if !check.found.is_empty() %}
+      <dl class="oc-facts">
+      {%- for (question, answer) in check.found %}
+        <dt>{{ question }}</dt><dd>{{ answer }}</dd>
+      {%- endfor %}
+      </dl>
+      {%- endif %}
+      {%- if check.repeated %}
+      <p>The answer was given before.</p>
+      {%- endif %}
+      {%- if check.corrected || check.repeated %}
+      <p class="oc-secondary">The model was asked to put this right.</p>
+      {%- endif %}
+      {%- if let Some(text) = check.said %}
+      <p class="oc-secondary">{{ text }}</p>
+      {%- endif %}
+      {%- if let Some(place) = check.place %}
+      <p><a class="oc-link--data" href="{{ place }}">Evidence and marks</a></p>
+      {%- endif %}
+      {%- else %}
       <h3 class="oc-label">Input</h3>
       <dl class="kg-input">
       {%- for (name, value) in step.input %}
@@ -30,6 +51,7 @@
       {%- if let Some((output, copy)) = step.output %}
       <div class="oc-row"><h3 class="oc-label">Output</h3>{{ copy }}</div>
       <pre class="kg-block" tabindex="0">{{ output }}</pre>
+      {%- endif %}
       {%- endif %}
     </li>
   {%- endfor %}

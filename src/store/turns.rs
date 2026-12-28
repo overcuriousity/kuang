@@ -1,10 +1,10 @@
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
-use super::messages::MessageRow;
+use super::messages::{MessageRow, final_answer};
 use super::runs::StepRow;
 use super::{
-    Beginning, Message, Role, Run, RunKind, RunStatus, Step, StepKind, StepStatus, Store, ToolCall, Turn, Verdict,
+    Beginning, Flag, Message, Role, Run, RunKind, RunStatus, Step, StepKind, StepStatus, Store, ToolCall, Turn, Verdict,
 };
 use crate::error::Error;
 
@@ -65,16 +65,22 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         let beginning = self.beginning(thread).await?;
+        let flags = self.flagged(&runs.iter().map(|run| run.id).collect::<Vec<_>>()).await?;
 
         let mut messages = messages.into_iter().map(Message::from).peekable();
         let mut steps = steps.into_iter().map(Step::from).peekable();
         Ok(runs
             .into_iter()
-            .map(|run| Turn {
-                messages: std::iter::from_fn(|| messages.next_if(|message| message.run_id <= run.id)).collect(),
-                steps: std::iter::from_fn(|| steps.next_if(|step| step.run_id <= run.id)).collect(),
-                begins: beginning.filter(|(first, _)| *first == run.id).map(|(_, why)| why),
-                run,
+            .map(|run| {
+                let messages: Vec<Message> =
+                    std::iter::from_fn(|| messages.next_if(|message| message.run_id <= run.id)).collect();
+                Turn {
+                    flags: standing(&flags, &messages),
+                    messages,
+                    steps: std::iter::from_fn(|| steps.next_if(|step| step.run_id <= run.id)).collect(),
+                    begins: beginning.filter(|(first, _)| *first == run.id).map(|(_, why)| why),
+                    run,
+                }
             })
             .collect())
     }
@@ -92,4 +98,14 @@ impl Store {
         .await?;
         Ok(row.map(|row| (row.id, if row.summarised { Beginning::Summarised } else { Beginning::StartedOver })))
     }
+}
+
+/// Those of the last answer in these messages of a run. While a correction is being written, the one before it stands.
+fn standing(flags: &[Flag], messages: &[Message]) -> Vec<Flag> {
+    let of_run = |flag: &&Flag| messages.iter().any(|message| message.id == flag.message);
+    if !flags.iter().any(|flag| of_run(&flag)) {
+        return Vec::new();
+    }
+    let answer = final_answer(messages.to_vec()).map(|answer| answer.message);
+    flags.iter().filter(|flag| Some(flag.message) == answer).copied().collect()
 }

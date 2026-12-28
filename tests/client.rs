@@ -500,10 +500,15 @@ async fn a_corrected_answer_follows_the_one_that_was_wrong() {
     queue();
     let out = s.run(&["chat", "go"], None).await;
     assert_eq!((code(&out), stdout(&out)), (0, "No, I have not set it.\n"), "{}", stderr(&out));
+    // Whoever gets only the last answer is not told of the first.
+    assert!(!stderr(&out).contains("A check found"), "{}", stderr(&out));
     queue();
     let (code, shown) = Terminal::open(&s, "chat go").end().await;
     // Between them can be a line that says that the answer starts again.
     assert!(code == 0 && shown.starts_with("I have set the reminder.\n"), "{shown}");
+    assert!(shown.contains(LINE), "{shown}");
+    // Its check can be over before the terminal hears of it.
+    let shown = shown.strip_suffix("· Checking the answer\n").unwrap_or(&shown);
     assert!(shown.ends_with("\nNo, I have not set it.\n"), "{shown}");
 }
 
@@ -521,7 +526,69 @@ async fn the_first_answer_is_printed_when_its_correction_fails() {
     assert_eq!((code(&out), stdout(&out)), (0, "I have set the reminder.\n"), "{}", stderr(&out));
     queue();
     let (code, shown) = Terminal::open(&s, "chat go").end().await;
-    assert_eq!((code, shown.as_str()), (0, "I have set the reminder.\n"));
+    // The answer stands with its claim.
+    assert_eq!((code, shown), (0, format!("I have set the reminder.\n· Checking the answer\n{LINE}")));
+}
+
+const LINE: &str = "· A check found no sign that this was done: a task or reminder was set or changed.\n";
+
+/// What a judge says of the claim to have set a reminder.
+fn claimed() -> Reply {
+    text(&json!({"claimed_task": {"quote": "set the reminder", "verdict": "yes"}}).to_string())
+}
+
+/// The first answer stands, because there is no room for a correction.
+async fn checking() -> Setup {
+    setup_with(|s| {
+        s.checks.answers = true;
+        s.limits.rounds = 1;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_claim_that_a_check_has_found_is_told_below_the_answer() {
+    let s = checking().await;
+    let queue = || {
+        s.model.reply(text("I have set the reminder."));
+        s.model.reply(claimed());
+    };
+    queue();
+    let out = s.run(&["chat", "go"], None).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "I have set the reminder.\n"), "{}", stderr(&out));
+    assert_eq!(stderr(&out), LINE);
+    queue();
+    let (code, shown) = Terminal::open(&s, "chat go").end().await;
+    assert_eq!((code, shown), (0, format!("I have set the reminder.\n· Checking the answer\n{LINE}")));
+}
+
+#[tokio::test]
+async fn a_claim_is_told_once_also_when_the_stream_breaks() {
+    let s = checking().await;
+    for bytes in [0, 300, 700, 900, 1100] {
+        s.stream_bytes.store(bytes, Ordering::SeqCst);
+        s.model.reply(text("I have set the reminder."));
+        s.model.reply(claimed());
+        let (code, shown) = Terminal::open(&s, "chat go").end().await;
+        assert_eq!((code, shown.matches(LINE).count()), (0, 1), "{bytes}: {shown}");
+        // The line about the connection can stand in the middle of it.
+        assert_eq!(shown.matches("reminder.").count(), 1, "{bytes}: {shown}");
+        // The connection can also break after both.
+        assert!(shown.find("reminder.") < shown.find(LINE), "{bytes}: {shown}");
+    }
+}
+
+#[tokio::test]
+async fn a_terminal_says_that_the_answer_is_being_checked() {
+    let s = checking().await;
+    let judged = CancellationToken::new();
+    s.model.reply(text("The museum opens at ten."));
+    s.model.reply(Reply::Once(judged.clone(), "{}".into()));
+    let terminal = Terminal::open(&s, "chat go");
+    terminal.wait_for("The museum opens at ten.\n· Checking the answer").await;
+    judged.cancel();
+    let (code, shown) = terminal.end().await;
+    assert_eq!((code, shown.as_str()), (0, "The museum opens at ten.\n· Checking the answer\n"));
 }
 
 #[tokio::test]
@@ -531,6 +598,7 @@ async fn status_is_for_people_and_for_scripts() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert!(stdout(&out).starts_with("Version: "), "{}", stdout(&out));
     assert!(stdout(&out).contains("\nBackend local: m, reachable\n"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("\nChecks: off\n"), "{}", stdout(&out));
     let out = s.run(&["status", "--json"], None).await;
     let status: Value = serde_json::from_str(stdout(&out)).unwrap();
     assert_eq!(status["backends"][0]["name"], "local");

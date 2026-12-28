@@ -4,6 +4,9 @@
     {%- if owner %}
     <a href="/tasks">Tasks</a>
     {%- endif %}
+    {%- if checks %}
+    <a href="/checks">Checks</a>
+    {%- endif %}
     <ul role="list">
     {%- for (t, unread) in threads %}
       <li><a href="/threads/{{ t.id }}"{% if t.id == thread.id %} aria-current="page"{% endif %}>{{ t.name }}{% if *unread %}<span class="kg-unread"><span class="oc-sr-only">, new messages</span></span>{% endif %}</a></li>

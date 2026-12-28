@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.id AS \"check!\", c.step_id AS step, c.question AS \"question: Question\",\n                      c.answer AS \"answer: CheckAnswer\", c.corrected AS \"corrected: bool\", c.mark AS \"mark: CheckAnswer\"\n               FROM steps s CROSS JOIN checks c ON c.step_id = s.id WHERE s.run_id = ? ORDER BY c.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "check!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "step",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "step_id"
+          }
+        }
+      },
+      {
+        "name": "question: Question",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "question"
+          }
+        }
+      },
+      {
+        "name": "answer: CheckAnswer",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "answer"
+          }
+        }
+      },
+      {
+        "name": "corrected: bool",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "corrected"
+          }
+        }
+      },
+      {
+        "name": "mark: CheckAnswer",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "mark"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "1b1b695c11e70e0eb5c6bea61867c70d9b4e05fc508aad07437b689662aa3792"
+}

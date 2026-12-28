@@ -13,6 +13,8 @@ use url::Url;
 use super::config::Login;
 use super::terminal::one_line;
 use super::{Error, Me};
+use crate::checks;
+use crate::store::Question;
 
 const CONNECT: Duration = Duration::from_secs(10);
 const ANSWER: Duration = Duration::from_secs(30);
@@ -125,6 +127,22 @@ pub(super) struct Reply {
     pub(super) text: String,
     #[serde(default)]
     pub(super) continues: bool,
+    /// What checks say that it claims although it did not happen.
+    #[serde(default)]
+    questions: Vec<String>,
+}
+
+impl Reply {
+    /// Nothing when no check has found anything.
+    pub(super) fn doubt(&self) -> Option<String> {
+        doubt(&self.questions)
+    }
+}
+
+/// A question of a newer server is not named, but there is something to tell all the same.
+pub(super) fn doubt(questions: &[String]) -> Option<String> {
+    let known: Vec<Question> = questions.iter().filter_map(|name| name.parse().ok()).collect();
+    (!questions.is_empty()).then(|| checks::doubt(&known))
 }
 
 pub(super) enum Heard {
@@ -169,6 +187,11 @@ pub(super) enum Event {
     Reply {
         message: i64,
         markdown: String,
+    },
+    Checking,
+    Checked {
+        message: i64,
+        questions: Vec<String>,
     },
     Ended,
     /// The workers or the tasks of the thread have changed.
@@ -444,6 +467,15 @@ mod tests {
         assert_eq!(run("queued"), Some(RunStatus::Queued));
         assert_eq!(run("skipped"), Some(RunStatus::Skipped));
         assert_eq!(run("done"), Some(RunStatus::Done));
+    }
+
+    #[test]
+    fn a_claim_that_this_version_does_not_know_is_told_without_its_name() {
+        let said = |names: &[&str]| doubt(&names.iter().map(ToString::to_string).collect::<Vec<_>>());
+        assert_eq!(said(&[]), None);
+        assert_eq!(said(&["claimed_visit"]).as_deref(), Some("A check found no sign that all of this was done."));
+        let known = Some("A check found no sign that this was done: a worker was started.");
+        assert_eq!(said(&["claimed_worker", "claimed_visit"]).as_deref(), known);
     }
 
     #[test]

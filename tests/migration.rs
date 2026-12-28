@@ -159,7 +159,7 @@ async fn a_stage_two_database_keeps_everything() {
     let reason: Option<String> = sqlx::query_scalar("SELECT reason FROM workers").fetch_one(&pool).await.unwrap();
     assert_eq!(reason, None);
     let store = kuang::store::Store::new(pool);
-    assert!(store.flagged(3).await.unwrap().is_empty());
+    assert!(store.flagged(&[1, 2, 3]).await.unwrap().is_empty());
     assert_eq!(store.threshold("m", kuang::store::Question::Objective, "w").await.unwrap(), None);
 }
 

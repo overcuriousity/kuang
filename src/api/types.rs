@@ -1,15 +1,18 @@
 //! What goes over the wire. The names of the fields are what clients go by.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use utoipa::openapi::{RefOr, Schema};
 use utoipa::{IntoParams, PartialSchema, ToSchema};
 
-use crate::service::{self, RunDetail, WorkerDetail};
+use crate::config::Checks;
+use crate::service::{self, RunDetail, Service, WorkerDetail};
 use crate::store::{
-    Message, Origin, Role, Run, RunStatus, Setting, Step, StepKind, StepStatus, Task, TaskFilter, TaskMode, TaskStatus,
-    Thread, ToolCall, Verdict, Workflow,
+    Check, CheckAnswer, CheckFilter, Judged, Message, OnlyChecks, Origin, Question, Role, Run, RunStatus, Setting,
+    Step, StepKind, StepStatus, Task, TaskFilter, TaskMode, TaskStatus, Thread, ToolCall, Verdict, Workflow,
 };
 use crate::tools::defs::{TASK, defs};
 use crate::tools::path::{Event, line};
@@ -172,11 +175,21 @@ pub(super) enum EventKind {
         message: i64,
         markdown: String,
     },
-    /// A check has found that this reply claims what did not happen. `questions` names what, such as `claimed_task`.
-    /// Another reply can follow that puts it right.
+    /// This reply is being checked. It stays as it is, and the run goes on until the check is done.
+    Checking {
+        message: i64,
+    },
+    /// A check has found that this reply claims what did not happen. `questions` names what. Another reply can follow
+    /// that puts it right. Without questions, the reply only repeats an earlier one, and another follows.
     Checked {
         message: i64,
-        questions: Vec<String>,
+        questions: Vec<Question>,
+    },
+    /// You have marked a check of this reply. `questions` names what still stands of what `checked` told. The run can
+    /// have ended long before.
+    Marked {
+        message: i64,
+        questions: Vec<Question>,
     },
     Ended {
         status: RunStatus,
@@ -198,7 +211,9 @@ impl EventKind {
             Self::ToolEnded { .. } => "tool_ended",
             Self::ApprovalNeeded { .. } => "approval_needed",
             Self::Reply { .. } => "reply",
+            Self::Checking { .. } => "checking",
             Self::Checked { .. } => "checked",
+            Self::Marked { .. } => "marked",
             Self::Ended { .. } => "ended",
             Self::Background => "background",
         }
@@ -214,9 +229,9 @@ impl EventKind {
             Event::ToolEnded { step, ok } => Self::ToolEnded { step, ok },
             Event::ApprovalNeeded { step, line, why } => Self::ApprovalNeeded { step, line, why },
             Event::Reply { message, markdown } => Self::Reply { message, markdown },
-            Event::Checked { message, questions } => {
-                Self::Checked { message, questions: questions.iter().map(ToString::to_string).collect() }
-            }
+            Event::Checking { message } => Self::Checking { message },
+            Event::Checked { message, questions } => Self::Checked { message, questions },
+            Event::Marked { message, questions } => Self::Marked { message, questions },
             Event::Ended { status, error } => Self::Ended { status, error },
             Event::Background => Self::Background,
         }
@@ -230,7 +245,8 @@ pub(super) struct RunView {
     pub(super) status: RunStatus,
     /// Of a worker, whether it has reached its objective; of an answer to you, your rating.
     pub(super) verdict: Verdict,
-    /// Why a worker has its verdict. It is the text of a model, or that of Kuang when the result was not checked.
+    /// Why a worker that is done has its verdict. It is the text of a model, or that of Kuang when the result was not
+    /// checked. Nothing once you have marked the verdict as wrong.
     pub(super) reason: Option<String>,
     /// No message of yours has led to it: it is a notice, or it answers a report of workers.
     pub(super) unasked: bool,
@@ -250,6 +266,8 @@ pub(super) struct ReplyView {
     pub(super) text: String,
     /// The text was cut off and the next message goes on in the middle of it. Any other one starts after a blank line.
     pub(super) continues: bool,
+    /// What the reply claims although it did not happen, as checks say. Without what you have marked as wrong.
+    pub(super) questions: Vec<Question>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -302,7 +320,7 @@ impl From<Step> for StepView {
 }
 
 impl From<RunDetail> for RunView {
-    fn from(RunDetail { run, steps, reason, reply }: RunDetail) -> Self {
+    fn from(RunDetail { run, steps, reason, reply, flags }: RunDetail) -> Self {
         Self {
             id: run.id,
             thread: run.thread_id,
@@ -318,6 +336,7 @@ impl From<RunDetail> for RunView {
                 message: answer.message,
                 text: answer.text,
                 continues: answer.continues,
+                questions: flags.iter().map(|flag| flag.question).collect(),
             }),
         }
     }
@@ -465,7 +484,7 @@ pub(super) struct TaskView {
     pub(super) last_result: Option<String>,
     /// Whether the last result reaches what was asked for. Nothing when it is not the result of a worker.
     pub(super) result_verdict: Option<Verdict>,
-    /// Why it has this verdict.
+    /// Why it has this verdict, as in a run.
     pub(super) result_reason: Option<String>,
     /// Why it was completed, or why Kuang has paused it.
     pub(super) reason: Option<String>,
@@ -476,7 +495,9 @@ pub(super) struct TaskView {
 }
 
 impl TaskView {
-    pub(super) fn new(task: Task, timezone: &str) -> Self {
+    pub(super) fn new(task: Task, service: &Service) -> Self {
+        let timezone = service.timezone();
+        let tells = |verdict| service.tells(RunStatus::Done, verdict);
         Self {
             id: task.id,
             thread: task.thread_id,
@@ -496,7 +517,7 @@ impl TaskView {
             last_fired_at: task.last_fired_at,
             last_result: task.last_result,
             result_verdict: task.finding.as_ref().map(|finding| finding.verdict),
-            result_reason: task.finding.and_then(|finding| finding.reason),
+            result_reason: task.finding.filter(|finding| tells(finding.verdict)).and_then(|finding| finding.reason),
             reason: task.reason,
             created_at: task.created_at,
             ended_at: task.ended_at,
@@ -520,7 +541,7 @@ pub(super) struct WorkerView {
     pub(super) status: RunStatus,
     /// Whether it has reached its objective, as far as that was checked.
     pub(super) verdict: Verdict,
-    /// Why it has this verdict. It is the text of a model, or that of Kuang when the result was not checked.
+    /// As in a run.
     pub(super) reason: Option<String>,
     /// Why it failed.
     pub(super) error: Option<String>,
@@ -677,6 +698,7 @@ pub(super) struct StatusView {
     pub(super) version: String,
     pub(super) backends: Vec<BackendView>,
     pub(super) shell: ShellView,
+    pub(super) checks: ChecksView,
     pub(super) context_used: u32,
     pub(super) context_size: u32,
     pub(super) open_runs: u32,
@@ -687,6 +709,21 @@ pub(super) struct BackendView {
     pub(super) name: String,
     pub(super) model: String,
     pub(super) reachable: bool,
+}
+
+/// Which checks are on.
+#[derive(Serialize, ToSchema)]
+pub(super) struct ChecksView {
+    /// Whether an answer claims what did not happen.
+    pub(super) answers: bool,
+    /// Whether a worker has reached its objective.
+    pub(super) workers: bool,
+}
+
+impl From<Checks> for ChecksView {
+    fn from(Checks { answers, workers }: Checks) -> Self {
+        Self { answers, workers }
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -703,9 +740,99 @@ impl From<service::Status> for StatusView {
             version: s.version,
             backends: s.backends.into_iter().map(backend).collect(),
             shell: ShellView { available: s.shell.is_ok(), reason: s.shell.err() },
+            checks: s.checks.into(),
             context_used: s.context_used,
             context_size: s.context_size,
             open_runs: s.open_runs,
         }
     }
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(super) struct ChecksQuery {
+    pub(super) question: Option<Question>,
+    /// Without one, you get all of them. `flagged` are those with the answer yes or not_met, `disagreeing` those to
+    /// which both judges gave an answer, and not the same one.
+    pub(super) only: Option<OnlyChecks>,
+    /// The id of the oldest check you have.
+    pub(super) before: Option<i64>,
+}
+
+impl ChecksQuery {
+    pub(super) fn filter(&self) -> CheckFilter {
+        CheckFilter { question: self.question, only: self.only.unwrap_or_default() }
+    }
+}
+
+/// What a judge has said of an answer. The questions with `claimed` in their name and `empty_promise` are answered with
+/// yes when the answer claims or promises what did not happen; `objective` asks whether a worker has reached its own.
+#[derive(Serialize, ToSchema)]
+pub(super) struct CheckView {
+    pub(super) id: i64,
+    /// It can be that of a guest, which you cannot open.
+    pub(super) run: i64,
+    pub(super) step: i64,
+    /// The answer that was judged.
+    pub(super) message: i64,
+    pub(super) question: Question,
+    /// Changes with the words in which the question was asked.
+    pub(super) wording: String,
+    /// What the judge was shown. It can hold text from outside.
+    pub(super) evidence: String,
+    /// The evidence and the reason may have come from elsewhere than you.
+    pub(super) outside: bool,
+    pub(super) answer: CheckAnswer,
+    /// Whose answer counts. Nothing when it is unknown.
+    pub(super) judge: Option<Judged>,
+    pub(super) backend: Option<String>,
+    pub(super) language_answer: Option<CheckAnswer>,
+    pub(super) decision_model: Option<String>,
+    pub(super) decision_answer: Option<CheckAnswer>,
+    /// Of the decision model, by answer. Of a question with yes or no, only that of yes.
+    pub(super) probabilities: Option<BTreeMap<String, f64>>,
+    /// For an objective the reason of the language model, otherwise the words of the answer that it goes by.
+    pub(super) reason: Option<String>,
+    /// The model was asked to put this right.
+    pub(super) corrected: bool,
+    /// The right answer, as you say.
+    pub(super) mark: Option<CheckAnswer>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub(super) marked_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub(super) created_at: OffsetDateTime,
+}
+
+impl From<Check> for CheckView {
+    fn from(check: Check) -> Self {
+        Self {
+            id: check.id,
+            run: check.run_id,
+            step: check.step_id,
+            message: check.message_id,
+            question: check.question,
+            wording: check.wording,
+            evidence: check.evidence,
+            outside: check.outside,
+            answer: check.answer,
+            judge: check.judge,
+            backend: check.backend,
+            language_answer: check.language_answer,
+            decision_model: check.decision_model,
+            decision_answer: check.decision_answer,
+            probabilities: check.probabilities,
+            reason: check.reason,
+            corrected: check.corrected,
+            mark: check.mark,
+            marked_at: check.marked_at,
+            created_at: check.created_at,
+        }
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MarkCheck {
+    /// The right answer: `yes` or `no`, for an objective `met`, `not_met` or `blocked`.
+    pub(super) answer: CheckAnswer,
 }

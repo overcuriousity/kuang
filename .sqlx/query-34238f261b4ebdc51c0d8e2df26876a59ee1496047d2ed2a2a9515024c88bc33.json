@@ -1,0 +1,261 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", run_id AS \"run_id!\", step_id AS \"step_id!\", message_id AS \"message_id!\",\n                      question AS \"question!: Question\", wording AS \"wording!\", evidence AS \"evidence!\",\n                      outside AS \"outside!: bool\", answer AS \"answer!: CheckAnswer\", judge AS \"judge: Judged\", backend,\n                      language_answer AS \"language_answer: CheckAnswer\",\n                      decision_answer AS \"decision_answer: CheckAnswer\", reason, decision_model,\n                      probabilities AS \"probabilities: Json<BTreeMap<String, f64>>\", corrected AS \"corrected!: bool\",\n                      mark AS \"mark: CheckAnswer\", marked_at AS \"marked_at: OffsetDateTime\",\n                      created_at AS \"created_at!: OffsetDateTime\",\n                      (SELECT t.user_id FROM runs r JOIN threads t ON t.id = r.thread_id\n                       WHERE r.id = judged_checks.run_id) AS \"user_id!: i64\"\n               FROM judged_checks WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "run_id!",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "step_id!",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "step_id"
+          }
+        }
+      },
+      {
+        "name": "message_id!",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "message_id"
+          }
+        }
+      },
+      {
+        "name": "question!: Question",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "question"
+          }
+        }
+      },
+      {
+        "name": "wording!",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "wording"
+          }
+        }
+      },
+      {
+        "name": "evidence!",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "evidence"
+          }
+        }
+      },
+      {
+        "name": "outside!: bool",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "answer!: CheckAnswer",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "answer"
+          }
+        }
+      },
+      {
+        "name": "judge: Judged",
+        "ordinal": 9,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "judge"
+          }
+        }
+      },
+      {
+        "name": "backend",
+        "ordinal": 10,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "backend"
+          }
+        }
+      },
+      {
+        "name": "language_answer: CheckAnswer",
+        "ordinal": 11,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "language_answer"
+          }
+        }
+      },
+      {
+        "name": "decision_answer: CheckAnswer",
+        "ordinal": 12,
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "name": "reason",
+        "ordinal": 13,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "name": "decision_model",
+        "ordinal": 14,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "decision_model"
+          }
+        }
+      },
+      {
+        "name": "probabilities: Json<BTreeMap<String, f64>>",
+        "ordinal": 15,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "probabilities"
+          }
+        }
+      },
+      {
+        "name": "corrected!: bool",
+        "ordinal": 16,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "corrected"
+          }
+        }
+      },
+      {
+        "name": "mark: CheckAnswer",
+        "ordinal": 17,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "mark"
+          }
+        }
+      },
+      {
+        "name": "marked_at: OffsetDateTime",
+        "ordinal": 18,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "marked_at"
+          }
+        }
+      },
+      {
+        "name": "created_at!: OffsetDateTime",
+        "ordinal": 19,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "user_id!: i64",
+        "ordinal": 20,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "threads",
+            "name": "user_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "34238f261b4ebdc51c0d8e2df26876a59ee1496047d2ed2a2a9515024c88bc33"
+}

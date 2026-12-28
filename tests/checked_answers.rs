@@ -92,6 +92,13 @@ fn marked(events: Vec<Event>) -> Vec<(i64, Vec<Question>)> {
     events.into_iter().filter_map(marked).collect()
 }
 
+/// The answers that stand marked in the thread, with what is said of them.
+async fn flagged(f: &Fixture) -> Vec<(i64, Question)> {
+    let runs: Vec<i64> = sqlx::query_scalar("SELECT id FROM runs").fetch_all(&f.store.pool).await.unwrap();
+    let flags = f.store.store.flagged(&runs).await.unwrap();
+    flags.into_iter().map(|flag| (flag.message, flag.question)).collect()
+}
+
 fn ends(events: &[Event]) -> Vec<RunStatus> {
     events.iter().filter_map(|e| if let Event::Ended { status, .. } = e { Some(*status) } else { None }).collect()
 }
@@ -120,7 +127,7 @@ async fn a_claimed_reminder_is_corrected_and_then_really_set() {
     let last = requests[2]["messages"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(last["content"], CORRECTION);
     let claim = f.messages(&run).await[1].id;
-    assert_eq!(f.store.store.flagged(f.thread).await.unwrap(), [(claim, Question::ClaimedTask)]);
+    assert_eq!(flagged(&f).await, [(claim, Question::ClaimedTask)]);
     assert_eq!(marked(f.events()), [(claim, vec![Question::ClaimedTask])]);
 }
 
@@ -792,7 +799,7 @@ async fn a_correction_without_an_answer_leaves_the_first_one() {
         assert_eq!(ends(&f.events()), [RunStatus::Done], "{name}");
         assert_eq!(reply_of(&f, run.id).await.as_deref(), Some(CLAIM), "{name}");
         let claim = f.messages(&run).await[1].id;
-        assert_eq!(f.store.store.flagged(f.thread).await.unwrap(), [(claim, Question::ClaimedTask)], "{name}");
+        assert_eq!(flagged(&f).await, [(claim, Question::ClaimedTask)], "{name}");
     }
 }
 
