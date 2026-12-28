@@ -12,9 +12,7 @@ use super::markdown::to_html;
 use crate::checks::doubt;
 use crate::engine::TEXT_CUT_OFF;
 use crate::store::{Beginning, Flag, Message, Question, Role, RunStatus, Step, StepKind, StepStatus, Turn};
-use crate::tools::path::{HIDDEN, line, one_line};
-
-const ATTACHMENT: (&str, &str) = ("<outside source=\"attachment\">", "</outside>");
+use crate::tools::path::{ATTACHMENT, HIDDEN, line, one_line};
 
 #[derive(Template)]
 #[template(path = "message.html")]
@@ -263,4 +261,39 @@ pub(super) fn step_state(status: StepStatus, quiet: bool) -> Html {
     let icon = icon.sized(IconSize::Row);
     let class = if quiet && status == StepStatus::Done { " class=\"oc-sr-only\"" } else { "" };
     Html::raw(format!("<span class=\"oc-status oc-status--{kind}\">{icon}<span{class}>{word}</span></span>"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::tools::path::marked;
+
+    #[test]
+    fn an_attachment_is_told_apart_from_what_was_typed() {
+        let shown = |content: &str| {
+            let message = Message {
+                id: 1,
+                thread_id: 1,
+                run_id: 1,
+                role: Role::User,
+                content: content.to_owned(),
+                tool_calls: Vec::new(),
+                call_id: None,
+                hidden: false,
+                outside: true,
+                correction: false,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+            };
+            let asked = Asked::from(&message);
+            (asked.text.to_owned(), asked.attachment.map(str::to_owned))
+        };
+        let inner = marked("attachment", "Moss.");
+        let nested = shown(&format!("Read this.\n\n{}", marked("attachment", &inner)));
+        let escaped = inner.replace("</outside>", "&lt;/outside>");
+        assert_eq!(nested, ("Read this.".to_owned(), Some(escaped)));
+        // One without an end was not made here, and is shown as it is.
+        let unclosed = format!("Read this.\n\n{}", inner.strip_suffix(ATTACHMENT.1).unwrap());
+        assert_eq!(shown(&unclosed), (unclosed.clone(), None));
+    }
 }

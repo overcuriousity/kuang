@@ -464,6 +464,9 @@ impl ToolPath {
     }
 }
 
+/// What [`marked`] puts around an attachment. In a message of a user, that follows what was typed.
+pub(crate) const ATTACHMENT: (&str, &str) = ("<outside source=\"attachment\">", "</outside>");
+
 /// Wraps content from elsewhere so that the model can tell it apart; the text cannot end the wrapping itself.
 pub fn marked(source: &str, text: &str) -> String {
     static CLOSING: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r"(?i)<([\s{UNSEEN}]*/[\s{UNSEEN}]*outside)")));

@@ -50,7 +50,8 @@ pub struct Memory {
 pub struct NewMemory {
     pub content: String,
     pub source: Source,
-    /// Only with a quotation that was found, or when the owner has written it: such a memory never waits.
+    /// Only with a quotation that was found, or when the owner has written it: such a memory never waits. With content
+    /// from outside in view, the quotation has to be the content.
     pub stated: bool,
     pub outside: bool,
     pub quote: Option<String>,
@@ -62,8 +63,8 @@ pub struct NewMemory {
 pub enum Added {
     /// Also when the same call comes again, and then as the memory is now.
     New(Memory),
-    /// This one says it already. Something automatic is also given one that is no longer used, because it must not
-    /// bring that back.
+    /// This one says it already, and may be waiting. Something automatic is also given one that is no longer used,
+    /// because it must not bring that back.
     Known(Memory),
 }
 
@@ -85,8 +86,12 @@ struct Standing {
 }
 
 impl Store {
-    /// It waits for approval if content from outside was in view and the owner has not stated it.
+    /// It waits for approval if content from outside was in view and the owner has not stated it. Refused when it is
+    /// said to be stated with such content in view, but is not what was quoted.
     pub async fn add_memory(&self, memory: NewMemory, now: OffsetDateTime) -> Result<Added, Error> {
+        if memory.stated && memory.outside && memory.quote.as_ref() != Some(&memory.content) {
+            return Err(Error::Impossible);
+        }
         let mut tx = self.write().await?;
         if let Some(asked) = &memory.asked
             && let Some(before) = saved_by(&mut tx, asked).await?
@@ -99,7 +104,7 @@ impl Store {
     }
 
     /// Puts a memory with the new text, which the owner has written, in the place of this one. Nothing if this one is
-    /// neither active nor waiting. If another memory says the new text already, both stay.
+    /// neither active nor waiting. If another active one says the new text already, that one takes its place.
     pub async fn edit_memory(&self, id: i64, content: &str, now: OffsetDateTime) -> Result<Option<Added>, Error> {
         let mut tx = self.write().await?;
         let there = |memory: &Memory| matches!(memory.state, MemoryState::Active | MemoryState::Waiting);
@@ -200,7 +205,8 @@ async fn add(
     now: OffsetDateTime,
 ) -> Result<Added, Error> {
     let run = new.asked.as_ref().map(|asked| asked.run);
-    let change = |what| NewChange { what, by: new.source, run, undoes: None, now };
+    let what = if old.is_some() { What::Edited } else { What::Added };
+    let change = NewChange { what, by: new.source, run, undoes: None, now };
     let state = if new.outside && !new.stated { MemoryState::Waiting } else { MemoryState::Active };
 
     let mut same = same_as(db, &new.content).await?;
@@ -208,15 +214,21 @@ async fn add(
     same.retain(|memory| old.as_ref().is_none_or(|old| old.id != memory.id || memory.content == new.content));
     let of = |state: MemoryState| same.iter().find(|memory| memory.state == state);
     if let Some(known) = of(MemoryState::Active) {
-        let mut known = known.clone();
-        if new.stated && !known.stated {
-            let item = changed(&known, Standing { stated: true, ..known.standing() })?;
-            record(db, change(What::Added), &[item]).await?;
-            known.stated = true;
+        let mut items = Vec::new();
+        if let Some(old) = old.filter(|old| old.id != known.id) {
+            items.push(replaced(&old, known.id)?);
         }
-        return Ok(Added::Known(known));
+        if new.stated && !known.stated {
+            items.push(changed(known, Standing { stated: true, ..known.standing() })?);
+            fill_quote(db, known.id, new.quote.as_deref()).await?;
+        }
+        if !items.is_empty() {
+            record(db, change, &items).await?;
+        }
+        return find(db, known.id).await?.map(Added::Known).ok_or(Error::Impossible);
     }
-    if state == MemoryState::Waiting
+    // What the owner is still to decide about does not become active in another way.
+    if !new.stated
         && let Some(known) = of(MemoryState::Waiting)
     {
         return Ok(Added::Known(known.clone()));
@@ -229,20 +241,23 @@ async fn add(
     }
 
     let id = insert(db, &new, state, now).await?;
-    let mut replaced: Vec<&Memory> = same.iter().filter(|memory| memory.state == MemoryState::Waiting).collect();
+    let mut give_way: Vec<&Memory> = same.iter().filter(|memory| memory.state == MemoryState::Waiting).collect();
     if let Some(old) = &old
-        && replaced.iter().all(|memory| memory.id != old.id)
+        && give_way.iter().all(|memory| memory.id != old.id)
     {
-        replaced.push(old);
+        give_way.push(old);
     }
-    let gives_way = |memory: &&Memory| {
-        changed(memory, Standing { state: MemoryState::Replaced, replaced_by: Some(id), ..memory.standing() })
-    };
-    let mut items = replaced.iter().map(gives_way).collect::<Result<Vec<_>, _>>()?;
+    let mut items = give_way.into_iter().map(|memory| replaced(memory, id)).collect::<Result<Vec<_>, _>>()?;
     let standing = Standing { state, stated: new.stated, replaced_by: None };
     items.push(Changed { kind: Kind::Memory, item: id, before: None, after: written(standing)? });
-    record(db, change(if old.is_some() { What::Edited } else { What::Added }), &items).await?;
+    record(db, change, &items).await?;
     find(db, id).await?.map(Added::New).ok_or(Error::Impossible)
+}
+
+/// No part of the state, so it stays when the change is undone: the owner has said it all the same.
+async fn fill_quote(db: &mut SqliteConnection, id: i64, quote: Option<&str>) -> Result<(), Error> {
+    sqlx::query!("UPDATE memories SET quote = COALESCE(quote, ?) WHERE id = ?", quote, id).execute(db).await?;
+    Ok(())
 }
 
 /// Its state counts only once `record` has it.
@@ -324,6 +339,10 @@ async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Memory>, Erro
 fn changed(memory: &Memory, after: Standing) -> Result<Changed, Error> {
     let before = Some(written(memory.standing())?);
     Ok(Changed { kind: Kind::Memory, item: memory.id, before, after: written(after)? })
+}
+
+fn replaced(memory: &Memory, by: i64) -> Result<Changed, Error> {
+    changed(memory, Standing { state: MemoryState::Replaced, replaced_by: Some(by), ..memory.standing() })
 }
 
 fn written(standing: Standing) -> Result<Value, Error> {

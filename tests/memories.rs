@@ -157,7 +157,8 @@ async fn a_stated_duplicate_makes_the_known_one_stated() {
     let t = store().await;
     let first = add(&t.store, noted(TEA)).await;
     let again = known(&t.store, stated("the user drinks green tea")).await;
-    assert_eq!(again, Memory { stated: true, ..first.clone() });
+    let quote = Some("the user drinks green tea".to_owned());
+    assert_eq!(again, Memory { stated: true, quote: quote.clone(), ..first.clone() });
     assert_eq!(t.store.memory(first.id).await.unwrap().unwrap(), again);
     assert_eq!(changes(&t.store).await.len(), 2);
     known(&t.store, stated(TEA)).await;
@@ -165,8 +166,14 @@ async fn a_stated_duplicate_makes_the_known_one_stated() {
     assert_eq!(changes(&t.store).await.len(), 2);
     assert_logged(&t).await;
 
+    // The owner has said so all the same.
     undo(&t.store, last_change(&t.store).await).await;
-    assert_eq!(t.store.memory(first.id).await.unwrap().unwrap(), first);
+    assert_eq!(t.store.memory(first.id).await.unwrap().unwrap(), Memory { quote, ..first });
+
+    let quoted = NewMemory { quote: Some("I have a cat".into()), ..noted("The user has a cat.") };
+    let quoted = add(&t.store, quoted).await;
+    let again = known(&t.store, stated("The user has a cat")).await;
+    assert_eq!(again, Memory { stated: true, ..quoted });
 }
 
 #[tokio::test]
@@ -180,10 +187,16 @@ async fn a_waiting_duplicate_of_an_active_memory_is_not_saved() {
 }
 
 #[tokio::test]
-async fn what_can_be_active_takes_the_place_of_the_same_that_waits() {
+async fn what_waits_is_only_replaced_by_the_same_in_the_owners_words() {
     let t = store().await;
     let waits = add(&t.store, from_outside(TEA)).await;
-    let new = add(&t.store, noted("the user drinks green tea")).await;
+    for source in [Source::Chat, Source::Worker, Source::Harvest, Source::Dream] {
+        let again = NewMemory { source, ..noted("the user drinks green tea") };
+        assert_eq!(known(&t.store, again).await, waits);
+    }
+    assert_eq!(changes(&t.store).await.len(), 1);
+
+    let new = add(&t.store, stated("the user drinks green tea")).await;
     assert_eq!(new.state, MemoryState::Active);
     let replaced = t.store.memory(waits.id).await.unwrap().unwrap();
     assert_eq!((replaced.state, replaced.replaced_by), (MemoryState::Replaced, Some(new.id)));
@@ -192,6 +205,45 @@ async fn what_can_be_active_takes_the_place_of_the_same_that_waits() {
     undo(&t.store, last_change(&t.store).await).await;
     assert_eq!(state(&t.store, new.id).await, MemoryState::Deleted);
     assert_eq!(t.store.memory(waits.id).await.unwrap().unwrap(), waits);
+}
+
+#[tokio::test]
+async fn with_outside_content_in_view_only_the_quotation_itself_is_stated() {
+    let t = store().await;
+    for quote in [None, Some("I drink green tea".to_owned())] {
+        let wrong = NewMemory { outside: true, quote, ..stated(TEA) };
+        assert!(matches!(t.store.add_memory(wrong, now()).await.unwrap_err(), Error::Impossible));
+    }
+    assert!(all(&t.store).await.is_empty() && changes(&t.store).await.is_empty());
+    add(&t.store, NewMemory { outside: true, ..stated(TEA) }).await;
+}
+
+#[tokio::test]
+async fn an_edit_to_what_another_memory_says_leaves_that_one() {
+    let t = store().await;
+    let old = add(&t.store, noted(TEA)).await;
+    let other = add(&t.store, noted("The user drinks coffee.")).await;
+    let edit = async |id: i64| match t.store.edit_memory(id, "the user drinks coffee", now()).await.unwrap() {
+        Some(Added::Known(known)) => known,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(edit(old.id).await, Memory { stated: true, ..other.clone() });
+    let replaced = t.store.memory(old.id).await.unwrap().unwrap();
+    assert_eq!((replaced.state, replaced.replaced_by), (MemoryState::Replaced, Some(other.id)));
+    let change = &changes(&t.store).await[0];
+    assert_eq!((change.id, change.what, change.by, change.items.len()), (3, What::Edited, Source::Owner, 2));
+    assert_logged(&t).await;
+
+    undo(&t.store, change.id).await;
+    assert_eq!(t.store.memory(old.id).await.unwrap().unwrap(), old);
+    assert_eq!(t.store.memory(other.id).await.unwrap().unwrap(), other);
+
+    // One that waits is replaced too, also by one that is stated already.
+    known(&t.store, stated("The user drinks coffee.")).await;
+    let waits = add(&t.store, from_outside("The user has a cat.")).await;
+    edit(waits.id).await;
+    assert_eq!(state(&t.store, waits.id).await, MemoryState::Replaced);
+    assert_logged(&t).await;
 }
 
 #[tokio::test]
@@ -253,15 +305,9 @@ async fn an_edit_by_the_owner_is_stated() {
     assert!(t.store.edit_memory(waits.id, "The user drinks coffee.", now()).await.unwrap().is_none());
     assert!(t.store.edit_memory(99, "The user drinks coffee.", now()).await.unwrap().is_none());
 
-    // The same words but for their case are a correction, and the same as another memory are not saved again.
+    // The same words but for their case are a correction.
     let cased = edited(&t.store, new.id, "The user drinks Black Tea").await;
     assert_eq!(cased.content, "The user drinks Black Tea");
-    let other = add(&t.store, noted("The user drinks coffee.")).await;
-    let Some(Added::Known(same)) = t.store.edit_memory(cased.id, "the user drinks coffee", now()).await.unwrap() else {
-        panic!("saved again")
-    };
-    assert_eq!(same, Memory { stated: true, ..other });
-    assert_eq!(state(&t.store, cased.id).await, MemoryState::Active);
 
     // Sending the text as it is says that it is right.
     let unsure = add(&t.store, noted("The user has a cat.")).await;
