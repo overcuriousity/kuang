@@ -369,8 +369,8 @@ async fn a_second_result_that_is_not_judged_does_not_keep_the_first_verdict() {
     let given_up = "The server stopped three times during this check.".to_owned();
     assert_eq!(finding(&f, &worker).await, (RunStatus::Done, Verdict::Unknown, Some(given_up)));
     // A mark on the first result says nothing about the second.
-    let first = f.store.store.checks(&CheckFilter::default(), None, 1).await.unwrap().remove(0);
-    f.store.store.mark_check(first.id, Some(CheckAnswer::Met)).await.unwrap();
+    let first = f.store.store.checks(f.store.user, &CheckFilter::default(), None, 1).await.unwrap().remove(0);
+    f.store.store.mark_check(f.store.user, first.id, Some(CheckAnswer::Met)).await.unwrap();
     assert_eq!(finding(&f, &worker).await.1, Verdict::Unknown);
     let report = report(&f).await;
     assert!(report.starts_with(&format!("[WORKER {} DONE, NOT CHECKED]\n", worker.id)), "{report}");
@@ -708,8 +708,8 @@ async fn pages_and_api_show_the_verdict_with_its_reason() {
         .unwrap();
 
     // The reason of the judge is not that of the owner.
-    let check = store.checks(&CheckFilter::default(), None, 1).await.unwrap().remove(0);
-    store.mark_check(check.id, Some(CheckAnswer::Met)).await.unwrap();
+    let check = store.checks(alice, &CheckFilter::default(), None, 1).await.unwrap().remove(0);
+    store.mark_check(alice, check.id, Some(CheckAnswer::Met)).await.unwrap();
     for uri in &pages {
         let html = body(a.get(uri).await).await;
         assert!(html.contains("Reached") && !html.contains("hole"), "{uri}: {html}");

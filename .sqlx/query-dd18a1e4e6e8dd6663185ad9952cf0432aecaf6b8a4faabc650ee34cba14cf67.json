@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT question AS \"question!: Question\", answer AS \"answer!: CheckAnswer\", COUNT(*) AS \"checks!: u32\",\n                      COUNT(mark) AS \"marked!: u32\", COUNT(*) FILTER (WHERE mark = answer) AS \"right!: u32\",\n                      COUNT(*) FILTER (WHERE language_answer <> 'unknown' AND decision_answer IS NOT NULL)\n                        AS \"compared!: u32\",\n                      COUNT(*) FILTER (WHERE language_answer <> 'unknown' AND language_answer = decision_answer)\n                        AS \"agreed!: u32\"\n               FROM judged_checks\n               GROUP BY question, answer ORDER BY question, answer",
+  "query": "SELECT question AS \"question!: Question\", answer AS \"answer!: CheckAnswer\", COUNT(*) AS \"checks!: u32\",\n                      COUNT(mark) AS \"marked!: u32\", COUNT(*) FILTER (WHERE mark = answer) AS \"right!: u32\",\n                      COUNT(*) FILTER (WHERE language_answer <> 'unknown' AND decision_answer IS NOT NULL)\n                        AS \"compared!: u32\",\n                      COUNT(*) FILTER (WHERE language_answer <> 'unknown' AND language_answer = decision_answer)\n                        AS \"agreed!: u32\"\n               FROM judged_checks WHERE user_id = ?\n               GROUP BY question, answer ORDER BY question, answer",
   "describe": {
     "columns": [
       {
@@ -57,7 +57,7 @@
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 1
     },
     "nullable": [
       false,
@@ -69,5 +69,5 @@
       false
     ]
   },
-  "hash": "2206f1d682fb58539c17c3d179b69e3b091d18ca41215d47a95a17a1ea61303c"
+  "hash": "dd18a1e4e6e8dd6663185ad9952cf0432aecaf6b8a4faabc650ee34cba14cf67"
 }

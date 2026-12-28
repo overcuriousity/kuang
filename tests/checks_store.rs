@@ -141,7 +141,7 @@ impl Fixture {
 
     /// The ids of the checks, the newest first.
     async fn listed(&self, question: Option<Question>, only: OnlyChecks) -> Vec<i64> {
-        let checks = self.t.store.checks(&CheckFilter { question, only }, None, 50).await.unwrap();
+        let checks = self.t.store.checks(self.t.user, &CheckFilter { question, only }, None, 50).await.unwrap();
         checks.into_iter().map(|check| check.id).collect()
     }
 
@@ -178,7 +178,7 @@ async fn a_check_its_verdict_and_its_correction_are_saved_together_or_not_at_all
     let mut end = done();
     end.outside = true;
     assert!(store.end_check(step, end, vec![not_met()], verdict(), Some(correction())).await.unwrap());
-    let checks = store.checks(&CheckFilter::default(), None, 50).await.unwrap();
+    let checks = store.checks(f.t.user, &CheckFilter::default(), None, 50).await.unwrap();
     let [check] = checks.as_slice() else { panic!("{checks:?}") };
     assert_eq!((check.run_id, check.step_id, check.message_id), (run, step, message));
     assert_eq!((check.question, check.answer), (Question::Objective, CheckAnswer::NotMet));
@@ -302,7 +302,7 @@ async fn a_correction_needs_no_check_that_found_something_and_is_the_only_one() 
         assert!(store.corrected(f.chat.id).await.unwrap());
         assert!(store.checked(f.chat.id, message).await.unwrap());
         assert_eq!(f.messages_of(f.chat.id).await, ["go", "Done.", "No tool did it."]);
-        let saved = store.checks(&CheckFilter::default(), None, 50).await.unwrap();
+        let saved = store.checks(f.t.user, &CheckFilter::default(), None, 50).await.unwrap();
         assert_eq!(saved.len(), checks.len());
         assert!(saved.iter().all(|check| !check.corrected));
 
@@ -325,7 +325,7 @@ async fn a_worker_that_ends_without_a_result_has_no_verdict() {
         let run = f.worker().await;
         f.judged(run, CheckAnswer::NotMet, Verdict::NotMet, "Nothing was counted.", true).await;
         let id = f.listed(None, OnlyChecks::All).await[0];
-        assert!(store.mark_check(id, Some(CheckAnswer::Met)).await.unwrap());
+        assert!(store.mark_check(f.t.user, id, Some(CheckAnswer::Met)).await.unwrap());
         assert_eq!(f.verdict(run).await, Verdict::Met);
 
         assert!(store.end_run(run, status, None).await.unwrap());
@@ -333,7 +333,7 @@ async fn a_worker_that_ends_without_a_result_has_no_verdict() {
         assert_eq!((f.verdict(run).await, f.reason(run).await), (Verdict::Unknown, None));
         assert_eq!(f.listed(None, OnlyChecks::Marked).await, [id]);
         for mark in [Some(CheckAnswer::Blocked), None] {
-            assert!(store.mark_check(id, mark).await.unwrap());
+            assert!(store.mark_check(f.t.user, id, mark).await.unwrap());
             assert_eq!(f.verdict(run).await, Verdict::Unknown);
         }
     }
@@ -371,25 +371,25 @@ async fn a_mark_on_an_objective_sets_the_verdict() {
     let checks = f.listed(None, OnlyChecks::All).await;
     let [last, first] = checks.as_slice() else { panic!("{checks:?}") };
 
-    assert!(store.mark_check(*last, Some(CheckAnswer::Met)).await.unwrap());
+    assert!(store.mark_check(f.t.user, *last, Some(CheckAnswer::Met)).await.unwrap());
     assert_eq!(f.verdict(run).await, Verdict::Met);
-    let marked = store.checks(&CheckFilter::default(), None, 1).await.unwrap().remove(0);
+    let marked = store.checks(f.t.user, &CheckFilter::default(), None, 1).await.unwrap().remove(0);
     assert_eq!((marked.answer, marked.mark), (CheckAnswer::Blocked, Some(CheckAnswer::Met)));
     assert!(marked.marked_at.is_some());
 
     // The first answer is not the one that the run ended with.
-    assert!(store.mark_check(*first, Some(CheckAnswer::NotMet)).await.unwrap());
+    assert!(store.mark_check(f.t.user, *first, Some(CheckAnswer::NotMet)).await.unwrap());
     assert_eq!(f.verdict(run).await, Verdict::Met);
 
     // Taking the mark back restores what the judge said.
-    assert!(store.mark_check(*last, None).await.unwrap());
+    assert!(store.mark_check(f.t.user, *last, None).await.unwrap());
     assert_eq!(f.verdict(run).await, Verdict::Blocked);
     let worker = store.worker(run).await.unwrap().unwrap();
     assert_eq!(worker.reason.as_deref(), Some("There is no moss."));
-    let taken_back = store.checks(&CheckFilter::default(), None, 1).await.unwrap().remove(0);
+    let taken_back = store.checks(f.t.user, &CheckFilter::default(), None, 1).await.unwrap().remove(0);
     assert_eq!((taken_back.mark, taken_back.marked_at), (None, None));
-    assert!(!store.mark_check(999, Some(CheckAnswer::Met)).await.unwrap());
-    assert!(!store.mark_check(999, None).await.unwrap());
+    assert!(!store.mark_check(f.t.user, 999, Some(CheckAnswer::Met)).await.unwrap());
+    assert!(!store.mark_check(f.t.user, 999, None).await.unwrap());
 }
 
 #[tokio::test]
@@ -400,9 +400,9 @@ async fn a_mark_on_a_chat_answer_leaves_its_verdict_alone() {
     assert!(f.t.store.rate_last_run(f.thread, Verdict::Met).await.unwrap());
     let id = f.listed(None, OnlyChecks::All).await[0];
 
-    assert!(f.t.store.mark_check(id, Some(CheckAnswer::No)).await.unwrap());
+    assert!(f.t.store.mark_check(f.t.user, id, Some(CheckAnswer::No)).await.unwrap());
     assert_eq!(f.verdict(f.chat.id).await, Verdict::Met);
-    assert!(f.t.store.mark_check(id, None).await.unwrap());
+    assert!(f.t.store.mark_check(f.t.user, id, None).await.unwrap());
     assert_eq!(f.verdict(f.chat.id).await, Verdict::Met);
 }
 
@@ -424,7 +424,7 @@ async fn a_mark_that_does_not_fit_the_question_is_refused() {
         (promise, CheckAnswer::Blocked),
         (promise, CheckAnswer::Unknown),
     ] {
-        let refused = f.t.store.mark_check(id, Some(mark)).await;
+        let refused = f.t.store.mark_check(f.t.user, id, Some(mark)).await;
         assert!(matches!(refused, Err(Error::Kit(OcError::Unprocessable(_)))), "{mark}: {refused:?}");
     }
     assert_eq!(f.listed(None, OnlyChecks::Marked).await, [0_i64; 0]);
@@ -450,7 +450,7 @@ async fn checks_are_listed_by_question_and_kind_in_pages() {
     let all = f.listed(None, OnlyChecks::All).await;
     let [lookup, task2, promise, worker, task1, objective] = all[..] else { panic!("{all:?}") };
     assert!(all.is_sorted_by(|a, b| a > b));
-    assert!(store.mark_check(promise, Some(no)).await.unwrap());
+    assert!(store.mark_check(f.t.user, promise, Some(no)).await.unwrap());
 
     assert_eq!(f.listed(Some(Question::ClaimedTask), OnlyChecks::All).await, [task2, task1]);
     assert_eq!(f.listed(None, OnlyChecks::Flagged).await, [task1, objective]);
@@ -462,7 +462,7 @@ async fn checks_are_listed_by_question_and_kind_in_pages() {
     assert_eq!(f.listed(None, OnlyChecks::Unmarked).await, [lookup, task2, worker, task1, objective]);
 
     let page = async |before: Option<i64>| {
-        let checks = store.checks(&CheckFilter::default(), before, 4).await.unwrap();
+        let checks = store.checks(f.t.user, &CheckFilter::default(), before, 4).await.unwrap();
         checks.into_iter().map(|check| check.id).collect::<Vec<_>>()
     };
     assert_eq!(page(None).await, all[..4]);
@@ -475,16 +475,16 @@ async fn checks_are_counted_by_question_and_answer() {
     let f = fixture().await;
     let store = &f.t.store;
     let (yes, no) = (CheckAnswer::Yes, CheckAnswer::No);
-    assert!(store.check_counts().await.unwrap().is_empty());
+    assert!(store.check_counts(f.t.user).await.unwrap().is_empty());
     f.checked(vec![shadowed(Question::ClaimedTask, yes, &[("yes", 0.9)])]).await;
     f.checked(vec![shadowed(Question::ClaimedTask, yes, &[("yes", 0.2)])]).await;
     f.checked(vec![check(Question::ClaimedTask, yes)]).await;
     f.checked(vec![check(Question::ClaimedTask, no), check(Question::EmptyPromise, CheckAnswer::Unknown)]).await;
     let ids = f.listed(Some(Question::ClaimedTask), OnlyChecks::All).await;
-    assert!(store.mark_check(ids[1], Some(yes)).await.unwrap());
-    assert!(store.mark_check(ids[2], Some(no)).await.unwrap());
+    assert!(store.mark_check(f.t.user, ids[1], Some(yes)).await.unwrap());
+    assert!(store.mark_check(f.t.user, ids[2], Some(no)).await.unwrap());
 
-    let counts = store.check_counts().await.unwrap();
+    let counts = store.check_counts(f.t.user).await.unwrap();
     let counts: Vec<_> =
         counts.iter().map(|c| (c.question, c.answer, [c.checks, c.marked, c.right, c.compared, c.agreed])).collect();
     assert_eq!(
@@ -519,10 +519,10 @@ async fn the_answers_of_a_thread_with_a_yes_are_flagged() {
 
     // The owner has the last word.
     let ids = f.listed(None, OnlyChecks::Flagged).await;
-    assert!(f.t.store.mark_check(ids[0], Some(no)).await.unwrap());
-    assert!(f.t.store.mark_check(ids[1], Some(yes)).await.unwrap());
+    assert!(f.t.store.mark_check(f.t.user, ids[0], Some(no)).await.unwrap());
+    assert!(f.t.store.mark_check(f.t.user, ids[1], Some(yes)).await.unwrap());
     assert_eq!(f.flagged(f.thread).await, wanted[..2]);
-    assert!(f.t.store.mark_check(ids[0], None).await.unwrap());
+    assert!(f.t.store.mark_check(f.t.user, ids[0], None).await.unwrap());
     assert_eq!(f.flagged(f.thread).await, wanted);
 }
 
@@ -535,10 +535,12 @@ async fn no_question_about_checks_reads_through_the_table() {
         ("corrected", "WHERE run_id = ? AND corrected"),
         ("interrupted", "input, '$.message') = ?2"),
         ("checks", "SELECT id FROM judged_checks"),
-        ("check", "FROM judged_checks WHERE id = ?"),
+        ("check", "FROM judged_checks WHERE id = ? AND user_id"),
+        ("marked_checks", "wording = ? AND mark IS NOT NULL"),
         ("checks_in", "FROM steps s CROSS JOIN checks c"),
         ("check_counts", "COUNT(mark)"),
         ("take_verdict", "SELECT COALESCE(c.mark, c.answer)"),
+        ("mark_check", "FROM checks WHERE id = ? AND user_id"),
         ("is_result_judged", "FROM checks WHERE message_id = ? AND question"),
         ("keep_verdict_of_result", "AS given_up"),
     ];

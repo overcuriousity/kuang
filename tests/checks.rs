@@ -1303,7 +1303,7 @@ async fn what_a_judge_gives_can_be_saved_as_it_is() {
     let input = json!({"message": ids[0]});
     let step = store.begin_step(run.id, StepKind::Check, StepStatus::Started, "a", None, &input).await.unwrap();
     assert!(store.end_check(step.id, end(), judgement.checks.clone(), None, None).await.unwrap());
-    assert_eq!(store.checks(&Default::default(), None, 10).await.unwrap().len(), 3);
+    assert_eq!(store.checks(f.store.user, &Default::default(), None, 10).await.unwrap().len(), 3);
 }
 
 #[tokio::test]

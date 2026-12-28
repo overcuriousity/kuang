@@ -524,7 +524,7 @@ impl Home {
                 store.begin_step(run, StepKind::Check, StepStatus::Started, "check", None, &input).await.unwrap();
             assert!(store.end_check(step.id, done(), vec![check(answer, wording)], None, None).await.unwrap());
             let id = sqlx::query_scalar("SELECT MAX(id) FROM checks").fetch_one(&self.pool).await.unwrap();
-            assert!(store.mark_check(id, Some(if is_yes { Yes } else { No })).await.unwrap());
+            assert!(store.mark_check(user, id, Some(if is_yes { Yes } else { No })).await.unwrap());
             store.end_run(run, RunStatus::Done, None).await.unwrap();
         }
     }

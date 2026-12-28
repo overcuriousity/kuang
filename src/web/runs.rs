@@ -65,7 +65,7 @@ struct CheckView {
 }
 
 impl CheckView {
-    fn new(step: &Step, found: &[Found], owner: bool) -> Self {
+    fn new(step: &Step, (found, correcting): &(Vec<Found>, Option<i64>), owner: bool) -> Self {
         let of_step: Vec<&Found> = found.iter().filter(|found| found.step == step.id).collect();
         let output = step.output.as_deref().unwrap_or_default();
         let repeated = output.split(", ").any(|part| part == REPEATED_FINDING);
@@ -76,7 +76,7 @@ impl CheckView {
         Self {
             found: of_step.iter().map(in_words).collect(),
             repeated,
-            corrected: of_step.iter().any(|found| found.corrected),
+            corrected: *correcting == Some(step.id),
             said: (of_step.is_empty() && !repeated && !output.is_empty()).then(|| output.to_owned()),
             place: of_step.last().filter(|_| owner).map(|last| checks::place_of(last.check, "")),
         }

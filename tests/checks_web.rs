@@ -12,8 +12,8 @@ use axum::http::{Response, StatusCode, header};
 use kuang::checks::Wordings;
 use kuang::config::Settings;
 use kuang::store::{
-    CheckAnswer, CheckFilter, Judged, NewCheck, NewMessage, NewTask, NewWorker, Origin, Parent, Question, Role,
-    RunStatus, Spawned, StepEnd, StepKind, StepStatus, Store, TaskMode, Usage, Verdict,
+    CheckAnswer, Judged, NewCheck, NewMessage, NewTask, NewWorker, Origin, Parent, Question, Role, RunStatus, Spawned,
+    StepEnd, StepKind, StepStatus, Store, TaskMode, Usage, Verdict,
 };
 use oc_kit::config::OcConfig;
 use oc_kit::identity::users;
@@ -142,9 +142,8 @@ impl Garden {
         let said: Vec<String> = checks.iter().map(|check| format!("{}: {}", check.question, check.answer)).collect();
         let verdict = verdict.map(|verdict| (verdict, checks[0].reason.clone()));
         assert!(self.store.end_check(step.unwrap().id, end(&said.join(", ")), checks, verdict, None).await.unwrap());
-        let mut saved = self.store.checks(&CheckFilter::default(), None, count).await.unwrap();
-        saved.reverse();
-        saved.into_iter().map(|check| check.id).collect()
+        let saved = "SELECT id FROM (SELECT id FROM checks ORDER BY id DESC LIMIT ?) ORDER BY id";
+        sqlx::query_scalar(saved).bind(count).fetch_all(&self.a.st.pool).await.unwrap()
     }
 
     /// A run of the thread that has ended with an answer. Gives the run, the message and the checks.
@@ -190,8 +189,7 @@ impl Garden {
     }
 
     async fn marks(&self) -> Vec<Option<CheckAnswer>> {
-        let checks = self.store.checks(&CheckFilter::default(), None, 100).await.unwrap();
-        checks.into_iter().rev().map(|check| check.mark).collect()
+        sqlx::query_scalar("SELECT mark FROM checks ORDER BY id").fetch_all(&self.a.st.pool).await.unwrap()
     }
 }
 
@@ -199,6 +197,11 @@ impl Garden {
 fn between<'a>(page: &'a str, from: &str, to: &str) -> &'a str {
     let start = page.find(from).unwrap_or_else(|| panic!("no {from} in {page}"));
     page[start..].split_once(to).unwrap_or_else(|| panic!("no {to} after {from} in {page}")).0
+}
+
+/// The numbers in a row of the table.
+fn cells(row: &str) -> Vec<&str> {
+    row.split("<td class=\"oc-num\">").skip(1).map(|cell| cell.split_once('<').unwrap().0).collect()
 }
 
 fn item(page: &str, check: i64) -> &str {
@@ -244,7 +247,7 @@ async fn a_check_is_listed_with_both_judges_its_evidence_and_its_run() {
         "Language model local: Yes",
         "Decision model kev-4b: No (yes 23%)",
         "set the reminder",
-        "<summary>Evidence</summary>",
+        &format!("<summary>Evidence<span class=\"oc-sr-only\"> of check {}</span></summary>", checks[0]),
         "The user: wake me.\n\nThe answer: I have set the reminder.",
         &format!("href=\"/runs/{run}\""),
     ] {
@@ -278,11 +281,6 @@ async fn a_guest_finds_no_checks_and_can_mark_none() {
     let mut g = garden().await;
     let hall = guest(&g).await;
     let (_, message, checks) = g.answered(hall, "I have set the reminder.", vec![claim()]).await;
-    // The owner sees the check, but cannot open the run of someone else.
-    let page = g.page("/checks").await;
-    let of_guest = item(&page, checks[0]);
-    assert!(of_guest.contains("Of a guest") && !of_guest.contains("href=\"/runs/"), "{of_guest}");
-
     g.a.sign_in("eve").await;
 
     for uri in ["/checks", "/checks?only=flagged"] {
@@ -296,6 +294,114 @@ async fn a_guest_finds_no_checks_and_can_mark_none() {
     let line = between(&chat, &format!("id=\"mark-{message}\""), "</p>");
     assert!(line.contains(LINE) && !line.contains("href"), "{line}");
     assert!(!chat.contains("/checks"), "{chat}");
+}
+
+/// Their evidence holds what a guest has written.
+#[tokio::test]
+async fn the_owner_neither_sees_nor_counts_nor_marks_the_checks_of_guests() {
+    let g = garden().await;
+    let hall = guest(&g).await;
+    let of_guest = || NewCheck { evidence: "a secret of Eve".into(), ..claim() };
+    let unknown =
+        || NewCheck { evidence: "a secret of Eve".into(), ..check(Question::ClaimedTask, CheckAnswer::Unknown) };
+    let disagreeing = || NewCheck {
+        decision_model: Some("kev-4b".into()),
+        probabilities: Some(BTreeMap::from([("yes".to_owned(), 0.1)])),
+        ..of_guest()
+    };
+    let eves = g.answered(hall, "Done.", vec![of_guest()]).await.2[0];
+    assert!(g.page("/checks").await.contains("No checks yet."));
+
+    let mut own = Vec::new();
+    for index in 0..25 {
+        own.extend(g.answered(g.thread, "Done.", vec![claim()]).await.2);
+        let theirs = if index % 2 == 0 { unknown() } else { disagreeing() };
+        let theirs = g.answered(hall, "Done.", vec![theirs]).await.2[0];
+        if index % 3 == 0 {
+            g.sql(&format!("UPDATE checks SET mark = 'yes', marked_at = created_at WHERE id = {theirs}")).await;
+        }
+    }
+    own.reverse();
+
+    let page = g.page("/checks").await;
+    assert_eq!(listed(&page), own[..20]);
+    assert!(!page.contains("a secret of Eve"));
+    let second = g.page(&format!("/checks?before={}", own[19])).await;
+    assert_eq!(listed(&second), own[20..]);
+    assert!(!second.contains("Older checks"));
+    let row = between(&page, "<th scope=\"row\">Claims a change of a task</th>", "</tr>");
+    assert_eq!(cells(row), ["25", "25", "0", "–", "–"]);
+    for (only, wanted) in
+        [("flagged", &own[..20]), ("unmarked", &own[..20]), ("unknown", &[]), ("disagreeing", &[]), ("marked", &[])]
+    {
+        assert_eq!(listed(&g.page(&format!("/checks?only={only}")).await), wanted, "{only}");
+    }
+
+    let before = g.marks().await;
+    for id in [eves, 9999] {
+        let page = g.page(&format!("/checks?marked={id}")).await;
+        assert!(!page.contains(&format!("Check {id} ")), "{page}");
+        for form in ["answer=no", "answer="] {
+            let res = g.press(&format!("/checks/{id}/mark"), form).await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{id} {form}");
+        }
+    }
+    assert_eq!(g.marks().await, before);
+}
+
+#[tokio::test]
+async fn the_link_of_a_confirmed_check_no_longer_asks() {
+    let g = garden().await;
+    let two = vec![claim(), check(Question::ClaimedLookup, CheckAnswer::Yes)];
+    let (.., checks) = g.answered(g.thread, "Done.", two).await;
+    let asks = |chat: &str| {
+        let line = between(chat, "id=\"check-of-", "</p>").to_owned();
+        let place = between(&line, "#check-", "\"").trim_start_matches("#check-").parse::<i64>().unwrap();
+        (line.contains("Is the check right?"), line.contains("You have confirmed this"), place)
+    };
+    assert_eq!(asks(&g.chat().await), (true, false, checks[1]));
+    g.mark(checks[1], "answer=yes").await;
+    // One is left to be marked.
+    assert_eq!(asks(&g.chat().await), (true, false, checks[0]));
+    g.mark(checks[0], "answer=yes").await;
+    assert_eq!(asks(&g.chat().await), (false, true, checks[1]));
+}
+
+#[tokio::test]
+async fn the_page_of_a_run_speaks_of_a_correction_only_if_there_was_one() {
+    let g = garden().await;
+    let run = g.store.enqueue(g.thread, message(Role::User, "go")).await.unwrap().id;
+    let answer = g.say(run, "Done.").await;
+    let input = json!({ "message": answer });
+    let step = g.store.begin_step(run, StepKind::Check, StepStatus::Started, "check", None, &input).await.unwrap().id;
+    assert!(g.store.end_check(step, end("repeated"), Vec::new(), None, None).await.unwrap());
+    let uri = format!("/runs/{run}");
+    let page = g.page(&uri).await;
+    assert!(page.contains("The answer was given before.") && !page.contains("asked to put this right"), "{page}");
+    g.sql(&format!("UPDATE steps SET corrected = 1 WHERE id = {step}")).await;
+    assert!(g.page(&uri).await.contains("The model was asked to put this right."));
+}
+
+#[tokio::test]
+async fn a_blocked_worker_is_counted_as_blocked_and_not_as_something_found() {
+    let g = garden().await;
+    let (_, blocked) = g.worker(CheckAnswer::Blocked, "The gate is locked.").await;
+    let (_, not_met) = g.worker(CheckAnswer::NotMet, "No hole.").await;
+    let page = g.page("/checks").await;
+    let row = between(&page, "<th scope=\"row\">Objective of a worker", "</tr>");
+    assert_eq!(cells(row)[..2], ["2", "1"], "{row}");
+    assert!(row.contains("1 blocked"), "{row}");
+    assert!(item(&page, blocked).contains("Blocked"));
+    assert_eq!(listed(&g.page("/checks?only=flagged").await), [not_met]);
+}
+
+#[tokio::test]
+async fn a_number_with_a_sign_is_written_without_it() {
+    let g = garden().await;
+    let id = g.answered(g.thread, "Done.", vec![claim()]).await.2[0];
+    let page = g.page("/checks?before=%2B100").await;
+    assert!(page.contains("name=\"before\" value=\"100\""), "{page}");
+    assert_eq!(g.mark(id, "answer=no&before=%2B100").await, format!("/checks?before=100&marked={id}#check-{id}"));
 }
 
 #[tokio::test]
@@ -361,6 +467,10 @@ async fn a_mark_that_takes_the_check_off_the_page_says_so_with_a_way_back() {
     let notice = between(&page, &format!("id=\"check-{}\"", ids[1]), "</form>");
     assert!(notice.contains(&format!("Check {} is marked as wrong", ids[1])), "{notice}");
     assert!(notice.contains(">Take back<") && notice.contains("name=\"only\" value=\"unmarked\""), "{notice}");
+    g.mark(ids[1], "answer=").await;
+    let page = g.page(&format!("/checks?only=marked&marked={}", ids[1])).await;
+    assert!(page.contains(&format!("Check {} is not marked.", ids[1])), "{page}");
+    g.mark(ids[1], "answer=no").await;
     // Who comes later is not told.
     assert!(!g.page("/checks?only=unmarked").await.contains("is marked as wrong"));
 }
@@ -636,10 +746,8 @@ async fn checks_are_counted_by_question() {
     let page = g.page("/checks").await;
 
     let row = between(&page, "<th scope=\"row\">Claims a change of a task</th>", "</tr>");
-    let cells: Vec<&str> =
-        row.split("<td class=\"oc-num\">").skip(1).map(|cell| cell.split_once('<').unwrap().0).collect();
     // All, found, without an answer, right of those that were marked, and equal of those that were compared.
-    assert_eq!(cells, ["4", "3", "1", "1 of 2", "1 of 2"]);
+    assert_eq!(cells(row), ["4", "3", "1", "1 of 2", "1 of 2"]);
 }
 
 #[tokio::test]

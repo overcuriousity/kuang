@@ -548,8 +548,8 @@ impl Service {
         Ok(RunDetail { run, steps, reason, reply, flags })
     }
 
-    /// At most [`CHECK_PAGE`] of everybody's checks that are older than the check `before`, the newest first, and
-    /// whether there are older ones.
+    /// At most [`CHECK_PAGE`] of the checks of the owner's own runs that are older than the check `before`, the newest
+    /// first, and whether there are older ones.
     pub async fn checks(
         &self,
         user: &User,
@@ -557,7 +557,7 @@ impl Service {
         before: Option<i64>,
     ) -> Result<(Vec<Check>, bool), Error> {
         self.check_owner(user)?;
-        let mut checks = self.parts.store.checks(filter, before, CHECK_PAGE + 1).await?;
+        let mut checks = self.parts.store.checks(user.id, filter, before, CHECK_PAGE + 1).await?;
         let older = checks.len() > CHECK_PAGE as usize;
         checks.truncate(CHECK_PAGE as usize);
         Ok((checks, older))
@@ -565,18 +565,18 @@ impl Service {
 
     pub async fn check(&self, user: &User, id: i64) -> Result<Check, Error> {
         self.check_owner(user)?;
-        self.parts.store.check(id).await?.ok_or(Error::Kit(OcError::NotFound))
+        self.parts.store.check(user.id, id).await?.ok_or(Error::Kit(OcError::NotFound))
     }
 
     pub async fn check_counts(&self, user: &User) -> Result<Vec<CheckCount>, Error> {
         self.check_owner(user)?;
-        self.parts.store.check_counts().await
+        self.parts.store.check_counts(user.id).await
     }
 
-    /// Those of a run, which a guest has too.
-    pub async fn checks_in(&self, user: &User, run: i64) -> Result<Vec<Found>, Error> {
+    /// Those of a run, which a guest has too, and the step that has led to a correction.
+    pub async fn checks_in(&self, user: &User, run: i64) -> Result<(Vec<Found>, Option<i64>), Error> {
         self.parts.store.owned_run(user.id, run).await?;
-        self.parts.store.checks_in(run).await
+        Ok((self.parts.store.checks_in(run).await?, self.parts.store.correcting_step(run).await?))
     }
 
     /// Nothing when none is configured.
@@ -588,10 +588,10 @@ impl Service {
     /// Says what the right answer to a check is, or takes that back, and tells the chat.
     pub async fn mark_check(&self, user: &User, id: i64, mark: Option<CheckAnswer>) -> Result<Check, Error> {
         let check = self.check(user, id).await?;
-        let parts = self.parts.clone();
+        let (parts, user) = (self.parts.clone(), user.id);
         to_the_end(async move {
             let ServiceParts { store, engine, .. } = &*parts;
-            store.mark_check(id, mark).await?;
+            store.mark_check(user, id, mark).await?;
             let run = store.run(check.run_id).await?;
             match store.worker(run.id).await? {
                 Some(worker) => engine.send_background(worker.thread),
@@ -601,7 +601,7 @@ impl Service {
                     engine.send_marked(&run, check.message_id, left.map(|flag| flag.question).collect());
                 }
             }
-            store.check(id).await?.ok_or(Error::Kit(OcError::NotFound))
+            store.check(user, id).await?.ok_or(Error::Kit(OcError::NotFound))
         })
         .await
     }

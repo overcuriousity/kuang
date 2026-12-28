@@ -29,14 +29,14 @@ use crate::commands::TaskAction;
 use crate::error::Error;
 use crate::service::Sent;
 use crate::state::AppState;
-use crate::store::{TaskFilter, TaskStatus};
+use crate::store::{OnlyChecks, TaskFilter, TaskStatus};
 use crate::streams;
 pub use crate::streams::Recheck;
 use crate::tools::path::Envelope;
 use types::{
     After, AfterRun, CheckView, ChecksQuery, CommandReply, Decision, ErrorBody, EventData, EventKind, Latest,
     MarkCheck, Me, MessageView, OpenThread, Queued, RunLine, RunView, SendMessage, SettingChanges, SettingView,
-    StatusQuery, StatusView, TaskArguments, TaskQuery, TaskView, ThreadView, WorkerView, WorkflowView,
+    StatusOfTasks, StatusQuery, StatusView, TaskArguments, TaskQuery, TaskView, ThreadView, WorkerView, WorkflowView,
 };
 
 /// Requests a minute from one address, and how many of them may come at once.
@@ -54,6 +54,8 @@ send 120 requests a minute, 30 at once; a 429 says in `Retry-After` how many sec
 carries a cookie has to carry this server's `Origin` too. That also holds beside a bearer token, so a client that uses \
 a token should send no cookie, or the write is refused with 403."
     ),
+    // Types that only parameters have are not found by themselves.
+    components(schemas(OnlyChecks, StatusOfTasks)),
     security(("bearer" = []), ("session" = []))
 )]
 struct Doc;
@@ -551,7 +553,8 @@ async fn decide(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// At most 20 checks of answers and workers, the newest first. For the owner only, who gets those of guests too.
+/// At most 20 checks of answers and workers, the newest first. For the owner only, and only those of the
+/// owner's own runs.
 #[utoipa::path(get, path = "/checks", params(ChecksQuery),
     responses((status = 200, body = Vec<CheckView>), (status = 403, body = ErrorBody)))]
 async fn checks(

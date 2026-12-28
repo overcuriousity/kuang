@@ -15,7 +15,7 @@
     <thead><tr><th scope="col">Question</th><th scope="col" class="oc-num">Checks</th><th scope="col" class="oc-num">Found</th><th scope="col" class="oc-num">No answer</th><th scope="col" class="oc-num">Judge was right</th><th scope="col" class="oc-num">Judges agree</th></tr></thead>
     <tbody>
     {%- for count in counts %}
-      <tr><th scope="row">{{ count.question }}</th><td class="oc-num">{{ count.checks }}</td><td class="oc-num">{{ count.found }}</td><td class="oc-num">{{ count.unknown }}</td><td class="oc-num">{{ count.right }}</td><td class="oc-num">{{ count.agreed }}</td></tr>
+      <tr><th scope="row">{{ count.question }}{% if count.blocked > 0 %}, {{ count.blocked }} blocked{% endif %}</th><td class="oc-num">{{ count.checks }}</td><td class="oc-num">{{ count.found }}</td><td class="oc-num">{{ count.unknown }}</td><td class="oc-num">{{ count.right }}</td><td class="oc-num">{{ count.agreed }}</td></tr>
     {%- endfor %}
     </tbody>
   </table>
@@ -27,7 +27,7 @@
     <button type="submit" class="oc-btn">Show</button>
   </form>
   {%- if let Some(gone) = gone %}
-  <div class="oc-notice oc-notice--success" id="check-{{ gone.id }}" tabindex="-1" role="status">{{ Icon::Success }}<span class="oc-notice__text">Check {{ gone.id }} is {% if let Some(mark) = gone.mark %}{{ mark }}{% else %}no longer marked{% endif %}.</span>
+  <div class="oc-notice oc-notice--success" id="check-{{ gone.id }}" tabindex="-1" role="status">{{ Icon::Success }}<span class="oc-notice__text">Check {{ gone.id }} is {% if let Some(mark) = gone.mark %}{{ mark }}{% else %}not marked{% endif %}.</span>
     {%- if gone.mark.is_some() %}
     <form method="post" action="/checks/{{ gone.id }}/mark">
       <input type="hidden" name="question" value="{{ asked.question }}">
@@ -55,11 +55,7 @@
         {%- if check.outside %}
         <span>With outside text</span>
         {%- endif %}
-        {%- if let Some(run) = check.run %}
-        <a class="oc-link--data" href="/runs/{{ run }}">Run {{ run }}</a>
-        {%- else %}
-        <span>Of a guest</span>
-        {%- endif %}
+        <a class="oc-link--data" href="/runs/{{ check.run }}">Run {{ check.run }}</a>
       </p>
       {%- if check.corrected %}
       <p class="oc-secondary">The model was asked to put this right.</p>
@@ -67,7 +63,7 @@
       {%- if let Some((name, reason)) = check.reason %}
       <p class="kg-text">{{ name }}: {{ reason }}</p>
       {%- endif %}
-      <details><summary>Evidence</summary><pre class="kg-block" tabindex="0">{{ check.evidence }}</pre></details>
+      <details><summary>Evidence<span class="oc-sr-only"> of check {{ check.id }}</span></summary><pre class="kg-block" tabindex="0">{{ check.evidence }}</pre></details>
       <form class="kg-buttons kg-marks" method="post" action="/checks/{{ check.id }}/mark">
         <input type="hidden" name="question" value="{{ asked.question }}">
         <input type="hidden" name="only" value="{{ asked.only }}">

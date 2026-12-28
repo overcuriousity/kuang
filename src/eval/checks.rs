@@ -194,6 +194,7 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
         )));
     }
     let pool = db::open_as_it_is(&data, Use::Read).await?;
+    // `app.owner` names one account, so there is one owner. Without that account, only the examples of Kuang are asked.
     let owner = users::by_username(&pool, settings.owner.trim()).await?.map(|user| user.id);
     let store = Store::new(pool);
     let wordings = Wordings::load(&data)?;

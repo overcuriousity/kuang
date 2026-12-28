@@ -105,20 +105,24 @@ pub(super) fn is_checking(steps: &[Step]) -> bool {
 #[template(
     source = "<p class=\"oc-notice oc-notice--info\" id=\"mark-{{ message }}\">{{ Icon::Info }}\
               <span class=\"oc-notice__text\">{{ text }}{% if let Some(place) = place %} \
-              <a id=\"check-of-{{ message }}\" href=\"{{ place }}\">Is the check right?</a>{% endif %}</span></p>",
+              <a id=\"check-of-{{ message }}\" href=\"{{ place }}\">\
+              {% if confirmed %}You have confirmed this.{% else %}Is the check right?{% endif %}</a>{% endif %}</span></p>",
     ext = "html"
 )]
 struct Line {
     message: i64,
     text: String,
     place: Option<String>,
+    /// Every check that has found something, so nothing is left to be asked.
+    confirmed: bool,
 }
 
 fn line_of(flags: &[Flag], owner: bool) -> Option<Html> {
     let last = flags.last()?;
+    let unmarked = flags.iter().rfind(|flag| !flag.confirmed);
     let questions: Vec<Question> = flags.iter().map(|flag| flag.question).collect();
-    let place = owner.then(|| place_of(last.check, "flagged"));
-    Some(Html::render(&Line { message: last.message, text: doubt(&questions), place }))
+    let place = owner.then(|| place_of(unmarked.unwrap_or(last).check, "flagged"));
+    Some(Html::render(&Line { message: last.message, text: doubt(&questions), place, confirmed: unmarked.is_none() }))
 }
 
 /// The answers and the calls in the order they came.

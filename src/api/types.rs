@@ -752,8 +752,8 @@ impl From<service::Status> for StatusView {
 #[into_params(parameter_in = Query)]
 pub(super) struct ChecksQuery {
     pub(super) question: Option<Question>,
-    /// Without one, you get all of them. `flagged` are those with the answer yes or not_met, `disagreeing` those to
-    /// which both judges gave an answer, and not the same one.
+    /// Without one, you get all of them. `flagged` are those with the answer yes or not_met, but not blocked;
+    /// `disagreeing` those to which both judges gave an answer, and not the same one.
     pub(super) only: Option<OnlyChecks>,
     /// The id of the oldest check you have.
     pub(super) before: Option<i64>,
@@ -770,7 +770,6 @@ impl ChecksQuery {
 #[derive(Serialize, ToSchema)]
 pub(super) struct CheckView {
     pub(super) id: i64,
-    /// It can be that of a guest, which you cannot open.
     pub(super) run: i64,
     pub(super) step: i64,
     /// The answer that was judged.

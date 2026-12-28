@@ -97,18 +97,16 @@ pub struct Check {
     pub mark: Option<CheckAnswer>,
     pub marked_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
-    /// Whose run it is.
-    pub user_id: i64,
 }
 
-/// As the page of a run shows a check.
+/// As the page of a run shows a check. Whether it led to a correction is said by the step, see
+/// [`Store::correcting_step`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
     pub check: i64,
     pub step: i64,
     pub question: Question,
     pub answer: CheckAnswer,
-    pub corrected: bool,
     pub mark: Option<CheckAnswer>,
 }
 
@@ -118,6 +116,8 @@ pub struct Flag {
     pub check: i64,
     pub message: i64,
     pub question: Question,
+    /// The owner says so too.
+    pub confirmed: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -133,7 +133,7 @@ pub struct CheckFilter {
 pub enum OnlyChecks {
     #[default]
     All,
-    /// The judge found something that is wrong with the answer.
+    /// The judge found something that is wrong with the answer, as [`CheckAnswer::is_flagged`] says.
     Flagged,
     Unknown,
     /// Both judges gave an answer, and not the same one.
@@ -205,8 +205,9 @@ impl CheckAnswer {
         }
     }
 
-    /// Something is wrong with the judged answer that its model may put right.
-    fn is_flagged(self) -> bool {
+    /// Something is wrong with the judged answer that its model may put right. A worker that was blocked is none: what
+    /// it says of itself is right.
+    pub fn is_flagged(self) -> bool {
         matches!(self, Self::Yes | Self::NotMet)
     }
 }
@@ -301,8 +302,8 @@ impl Store {
             return Ok(false);
         }
         let judged = sqlx::query!(
-            r#"SELECT r.id AS "run!", r.outside AS "outside: bool", m.id AS "message!"
-               FROM steps s JOIN runs r ON r.id = s.run_id
+            r#"SELECT r.id AS "run!", r.outside AS "outside: bool", m.id AS "message!", t.user_id AS "user!"
+               FROM steps s JOIN runs r ON r.id = s.run_id JOIN threads t ON t.id = r.thread_id
                JOIN messages m ON m.id = json_extract(s.input, '$.message') AND m.run_id = s.run_id
                WHERE s.id = ? AND s.kind = 'check' AND m.role = 'assistant'"#,
             step
@@ -311,7 +312,7 @@ impl Store {
         .await?
         .ok_or(Error::Impossible)?;
         if corrects {
-            if has_correction(&mut tx, judged.run).await? {
+            if correcting_step(&mut tx, judged.run).await?.is_some() {
                 return Err(Error::Impossible);
             }
             sqlx::query!("UPDATE steps SET corrected = 1 WHERE id = ?", step).execute(&mut *tx).await?;
@@ -323,10 +324,11 @@ impl Store {
             let outside = check.is_outside(judged.outside);
             let probabilities = check.probabilities.map(Json);
             sqlx::query!(
-                "INSERT INTO checks (run_id, step_id, message_id, question, wording, evidence, outside, answer, judge,
+                "INSERT INTO checks (user_id, run_id, step_id, message_id, question, wording, evidence, outside, answer, judge,
                                      backend, language_answer, reason, decision_model, probabilities, corrected,
                                      created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                judged.user,
                 judged.run,
                 step,
                 judged.message,
@@ -391,11 +393,24 @@ impl Store {
 
     /// Whether a step that checks an answer has led to a correction in this run.
     pub async fn corrected(&self, run: i64) -> Result<bool, Error> {
-        has_correction(&mut *self.pool.acquire().await?, run).await
+        Ok(self.correcting_step(run).await?.is_some())
     }
 
-    /// The newest first, at most `limit` that are older than the check `before`.
-    pub async fn checks(&self, filter: &CheckFilter, before: Option<i64>, limit: u32) -> Result<Vec<Check>, Error> {
+    /// The step that has led to the correction in this run.
+    pub async fn correcting_step(&self, run: i64) -> Result<Option<i64>, Error> {
+        correcting_step(&mut *self.pool.acquire().await?, run).await
+    }
+
+    /// Of the runs of this user, the newest first, at most `limit` that are older than the check `before`.
+    pub async fn checks(
+        &self,
+        user: i64,
+        filter: &CheckFilter,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<Check>, Error> {
+        let flagged = CheckAnswer::ALL.into_iter().filter(|answer| answer.is_flagged());
+        let flagged = Json(flagged.map(CheckAnswer::as_str).collect::<Vec<_>>());
         let questions = filter.question.map_or(Question::ALL.to_vec(), |question| vec![question]);
         let questions = Json(questions.into_iter().map(Question::as_str).collect::<Vec<_>>());
         let before = before.unwrap_or(i64::MAX);
@@ -409,13 +424,11 @@ impl Store {
                       decision_answer AS "decision_answer: CheckAnswer", reason, decision_model,
                       probabilities AS "probabilities: Json<BTreeMap<String, f64>>", corrected AS "corrected!: bool",
                       mark AS "mark: CheckAnswer", marked_at AS "marked_at: OffsetDateTime",
-                      created_at AS "created_at!: OffsetDateTime",
-                      (SELECT t.user_id FROM runs r JOIN threads t ON t.id = r.thread_id
-                       WHERE r.id = judged_checks.run_id) AS "user_id!: i64"
+                      created_at AS "created_at!: OffsetDateTime"
                FROM judged_checks WHERE id IN (
                  SELECT id FROM judged_checks
-                 WHERE question IN (SELECT value FROM json_each(?1)) AND +id < ?2
-                 AND CASE ?3 WHEN 'flagged' THEN answer IN ('yes','not_met')
+                 WHERE user_id = ?5 AND question IN (SELECT value FROM json_each(?1)) AND +id < ?2
+                 AND CASE ?3 WHEN 'flagged' THEN answer IN (SELECT value FROM json_each(?6))
                              WHEN 'unknown' THEN answer = 'unknown'
                              WHEN 'disagreeing' THEN language_answer <> 'unknown' AND language_answer <> decision_answer
                              WHEN 'unmarked' THEN mark IS NULL
@@ -426,14 +439,17 @@ impl Store {
             questions,
             before,
             filter.only,
-            limit
+            limit,
+            user,
+            flagged
         )
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(Check::from).collect())
     }
 
-    pub async fn check(&self, id: i64) -> Result<Option<Check>, Error> {
+    /// Nothing for one of a run of someone else.
+    pub async fn check(&self, user: i64, id: i64) -> Result<Option<Check>, Error> {
         let row = sqlx::query_as!(
             CheckRow,
             r#"SELECT id AS "id!", run_id AS "run_id!", step_id AS "step_id!", message_id AS "message_id!",
@@ -443,11 +459,10 @@ impl Store {
                       decision_answer AS "decision_answer: CheckAnswer", reason, decision_model,
                       probabilities AS "probabilities: Json<BTreeMap<String, f64>>", corrected AS "corrected!: bool",
                       mark AS "mark: CheckAnswer", marked_at AS "marked_at: OffsetDateTime",
-                      created_at AS "created_at!: OffsetDateTime",
-                      (SELECT t.user_id FROM runs r JOIN threads t ON t.id = r.thread_id
-                       WHERE r.id = judged_checks.run_id) AS "user_id!: i64"
-               FROM judged_checks WHERE id = ?"#,
-            id
+                      created_at AS "created_at!: OffsetDateTime"
+               FROM judged_checks WHERE id = ? AND user_id = ?"#,
+            id,
+            user
         )
         .fetch_optional(&self.pool)
         .await?;
@@ -459,7 +474,7 @@ impl Store {
         Ok(sqlx::query_as!(
             Found,
             r#"SELECT c.id AS "check!", c.step_id AS step, c.question AS "question: Question",
-                      c.answer AS "answer: CheckAnswer", c.corrected AS "corrected: bool", c.mark AS "mark: CheckAnswer"
+                      c.answer AS "answer: CheckAnswer", c.mark AS "mark: CheckAnswer"
                FROM steps s CROSS JOIN checks c ON c.step_id = s.id WHERE s.run_id = ? ORDER BY c.id"#,
             run
         )
@@ -469,13 +484,16 @@ impl Store {
 
     /// Saves what the right answer is, or takes that back. The verdict of a worker follows the check of its last
     /// answer, unless it has failed or was cancelled, or that answer was not checked; `workers.reason` stays that of
-    /// the judge. False when there is no such check. Refused for an answer that the question does not have.
-    pub async fn mark_check(&self, id: i64, mark: Option<CheckAnswer>) -> Result<bool, Error> {
+    /// the judge. False when this user has no such check. Refused for an answer that the question does not have.
+    pub async fn mark_check(&self, user: i64, id: i64, mark: Option<CheckAnswer>) -> Result<bool, Error> {
         let mut tx = self.write().await?;
-        let Some(check) =
-            sqlx::query!(r#"SELECT run_id, question AS "question: Question" FROM checks WHERE id = ?"#, id)
-                .fetch_optional(&mut *tx)
-                .await?
+        let Some(check) = sqlx::query!(
+            r#"SELECT run_id, question AS "question: Question" FROM checks WHERE id = ? AND user_id = ?"#,
+            id,
+            user
+        )
+        .fetch_optional(&mut *tx)
+        .await?
         else {
             return Ok(false);
         };
@@ -496,8 +514,8 @@ impl Store {
         Ok(true)
     }
 
-    /// In the order of the names.
-    pub async fn check_counts(&self) -> Result<Vec<CheckCount>, Error> {
+    /// Of the runs of this user, in the order of the names.
+    pub async fn check_counts(&self, user: i64) -> Result<Vec<CheckCount>, Error> {
         Ok(sqlx::query_as!(
             CheckCount,
             r#"SELECT question AS "question!: Question", answer AS "answer!: CheckAnswer", COUNT(*) AS "checks!: u32",
@@ -506,8 +524,9 @@ impl Store {
                         AS "compared!: u32",
                       COUNT(*) FILTER (WHERE language_answer <> 'unknown' AND language_answer = decision_answer)
                         AS "agreed!: u32"
-               FROM judged_checks
-               GROUP BY question, answer ORDER BY question, answer"#
+               FROM judged_checks WHERE user_id = ?
+               GROUP BY question, answer ORDER BY question, answer"#,
+            user
         )
         .fetch_all(&self.pool)
         .await?)
@@ -519,7 +538,8 @@ impl Store {
         let runs = Json(runs);
         Ok(sqlx::query_as!(
             Flag,
-            r#"SELECT c.id AS "check!", c.message_id AS message, c.question AS "question: Question"
+            r#"SELECT c.id AS "check!", c.message_id AS message, c.question AS "question: Question",
+                      c.mark IS NOT NULL AS "confirmed!: bool"
                FROM messages m INDEXED BY messages_run CROSS JOIN checks c INDEXED BY checks_yes ON c.message_id = m.id
                WHERE m.run_id IN (SELECT value FROM json_each(?)) AND m.role = 'assistant' AND NOT m.hidden
                AND c.answer = 'yes' AND c.mark IS NOT 'no'
@@ -552,12 +572,12 @@ impl Store {
     ) -> Result<Vec<(String, CheckAnswer)>, Error> {
         let rows = sqlx::query!(
             r#"SELECT c.evidence, c.mark AS "mark!: CheckAnswer"
-               FROM checks c JOIN runs r ON r.id = c.run_id JOIN threads t ON t.id = r.thread_id
-               WHERE c.question = ? AND c.wording = ? AND c.mark IS NOT NULL AND t.user_id = ?
+               FROM checks c WHERE c.id IN (
+                 SELECT id FROM checks WHERE user_id = ? AND question = ? AND wording = ? AND mark IS NOT NULL)
                ORDER BY c.id DESC"#,
+            user,
             question,
-            wording,
-            user
+            wording
         )
         .fetch_all(&self.pool)
         .await?;
@@ -611,7 +631,6 @@ struct CheckRow {
     mark: Option<CheckAnswer>,
     marked_at: Option<OffsetDateTime>,
     created_at: OffsetDateTime,
-    user_id: i64,
 }
 
 impl From<CheckRow> for Check {
@@ -637,16 +656,15 @@ impl From<CheckRow> for Check {
             mark: row.mark,
             marked_at: row.marked_at,
             created_at: row.created_at,
-            user_id: row.user_id,
         }
     }
 }
 
-async fn has_correction(db: &mut SqliteConnection, run: i64) -> Result<bool, Error> {
+async fn correcting_step(db: &mut SqliteConnection, run: i64) -> Result<Option<i64>, Error> {
     let corrected = sqlx::query!(r#"SELECT id AS "id!" FROM steps WHERE run_id = ? AND corrected LIMIT 1"#, run)
         .fetch_optional(db)
         .await?;
-    Ok(corrected.is_some())
+    Ok(corrected.map(|step| step.id))
 }
 
 /// Of a worker that ends as done. What was said of an answer before its result says nothing about that, so if the check

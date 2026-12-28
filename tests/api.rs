@@ -119,6 +119,27 @@ async fn a_reader_that_falls_behind_is_told_to_resync() {
 }
 
 #[tokio::test]
+async fn every_reference_in_the_openapi_document_names_something_in_it() {
+    fn references<'a>(value: &'a Value, found: &mut Vec<&'a str>) {
+        match value {
+            Value::Object(entries) => {
+                found.extend(entries.get("$ref").and_then(Value::as_str));
+                entries.values().for_each(|value| references(value, found));
+            }
+            Value::Array(values) => values.iter().for_each(|value| references(value, found)),
+            _ => {}
+        }
+    }
+    let (a, _server, token) = api_app().await;
+    let spec = json(get(&a, "/api/v1/openapi.json", &token).await).await;
+    let mut found = Vec::new();
+    references(&spec, &mut found);
+    assert!(found.len() > 10);
+    found.retain(|name| name.strip_prefix('#').and_then(|pointer| spec.pointer(pointer)).is_none());
+    assert_eq!(found, [""; 0]);
+}
+
+#[tokio::test]
 async fn every_route_is_in_the_openapi_document() {
     let (a, _server, token) = api_app().await;
     let spec = json(get(&a, "/api/v1/openapi.json", &token).await).await;
@@ -868,17 +889,54 @@ async fn only_the_owner_can_read_and_mark_checks() {
 
     // With the cookie of a browser, a write has to come from this site.
     a.sign_in("alice").await;
-    let write = |origin: &str| {
-        let request = a.req("PUT", &mark).header("content-type", "application/json");
+    let write = |method: &str, origin: &str| {
+        let request = a.req(method, &mark).header("content-type", "application/json");
         let mut request = request.body(no.to_string().into()).unwrap();
         request.headers_mut().insert("origin", origin.parse().unwrap());
         request
     };
-    assert_eq!(a.send(write("https://evil.example")).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(a.send(write("PUT", "https://evil.example")).await.status(), StatusCode::FORBIDDEN);
     let mark_of = async || json(get(&a, "/api/v1/checks?only=flagged", &token).await).await[0]["mark"].clone();
     assert_eq!(mark_of().await, Value::Null);
-    assert_eq!(a.send(write(&format!("http://{}", a.host))).await.status(), StatusCode::OK);
+    let here = format!("http://{}", a.host);
+    assert_eq!(a.send(write("PUT", &here)).await.status(), StatusCode::OK);
     assert_eq!(mark_of().await, "no");
+    assert_eq!(a.send(write("DELETE", "https://evil.example")).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(mark_of().await, "no");
+    assert_eq!(a.send(write("DELETE", &here)).await.status(), StatusCode::OK);
+    assert_eq!(mark_of().await, Value::Null);
+}
+
+#[tokio::test]
+async fn a_check_of_a_guest_is_for_the_owner_one_that_does_not_exist() {
+    let (a, token, ..) = claimed().await;
+    let id = json(get(&a, "/api/v1/checks?only=flagged", &token).await).await[0]["id"].as_i64().unwrap();
+    // The run of the owner becomes one of a guest.
+    support::api::token(&a, "eve").await;
+    let eve = oc_kit::identity::users::by_username(&a.st.pool, "eve").await.unwrap().unwrap().id;
+    hand_over(&a, eve).await;
+
+    assert_eq!(json(get(&a, "/api/v1/checks", &token).await).await, json!([]));
+    for method in ["PUT", "DELETE"] {
+        let body = (method == "PUT").then(|| json!({"answer": "no"}));
+        let mut answers = Vec::new();
+        for id in [id, 9999] {
+            let res = call(&a, method, &format!("/api/v1/checks/{id}/mark"), &token, body.as_ref()).await;
+            answers.push((res.status(), json(res).await));
+        }
+        assert_eq!(answers[0].0, StatusCode::NOT_FOUND, "{method}");
+        assert_eq!(answers[0], answers[1], "{method}");
+    }
+    let mark: Option<String> =
+        sqlx::query_scalar("SELECT mark FROM checks WHERE id = ?").bind(id).fetch_one(&a.st.pool).await.unwrap();
+    assert_eq!(mark, None);
+}
+
+async fn hand_over(a: &App, user: i64) {
+    for table in ["threads", "checks"] {
+        let hand_over = sqlx::AssertSqlSafe(format!("UPDATE {table} SET user_id = ?"));
+        sqlx::query(hand_over).bind(user).execute(&a.st.pool).await.unwrap();
+    }
 }
 
 #[tokio::test]

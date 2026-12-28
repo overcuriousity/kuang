@@ -27,7 +27,7 @@
       {%- if check.repeated %}
       <p>The answer was given before.</p>
       {%- endif %}
-      {%- if check.corrected || check.repeated %}
+      {%- if check.corrected %}
       <p class="oc-secondary">The model was asked to put this right.</p>
       {%- endif %}
       {%- if let Some(text) = check.said %}

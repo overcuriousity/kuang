@@ -181,6 +181,7 @@ async fn every_reference_names_a_table_that_is_there() {
         ("checks", "message_id", "messages"),
         ("checks", "run_id", "runs"),
         ("checks", "step_id", "steps"),
+        ("checks", "user_id", "oc_users"),
         ("messages", "run_id", "runs"),
         ("messages", "thread_id", "threads"),
         ("runs", "thread_id", "threads"),

@@ -71,6 +71,11 @@ fn number(text: &str) -> Result<Option<i64>, OcError> {
     text.parse().map(Some).map_err(|_| OcError::NotFound)
 }
 
+/// For an address, where a plus sign would be a space.
+fn written(number: Option<i64>) -> String {
+    number.map(|number| number.to_string()).unwrap_or_default()
+}
+
 #[derive(Template)]
 #[template(path = "checks.html")]
 struct ChecksPage {
@@ -96,6 +101,8 @@ struct Count {
     question: &'static str,
     checks: u32,
     found: u32,
+    /// Workers that something stood in the way of, which is nothing wrong with what they say.
+    blocked: u32,
     unknown: u32,
     /// How many of the marked ones, not counting those without an answer.
     right: String,
@@ -111,8 +118,7 @@ struct View {
     judges: Vec<String>,
     outside: bool,
     corrected: bool,
-    /// Nothing for someone else's.
-    run: Option<i64>,
+    run: i64,
     /// With what it is.
     reason: Option<(&'static str, Html)>,
     evidence: Html,
@@ -122,7 +128,7 @@ struct View {
 }
 
 impl View {
-    fn new(check: Check, user: i64, timezone: &str) -> Self {
+    fn new(check: Check, timezone: &str) -> Self {
         let is_objective = check.question == Question::Objective;
         let given = |answer: &CheckAnswer| Some(*answer) != check.mark;
         let answers = check.question.answers().iter().filter(|answer| given(answer));
@@ -142,7 +148,7 @@ impl View {
             judges: judges(&check),
             outside: check.outside,
             corrected: check.corrected,
-            run: (check.user_id == user).then_some(check.run_id),
+            run: check.run_id,
             reason: check
                 .reason
                 .as_deref()
@@ -250,10 +256,8 @@ fn counted(counts: &[CheckCount]) -> Vec<Count> {
         (!answers.is_empty()).then(|| Count {
             question: label(question),
             checks: sum(|count| count.checks),
-            found: sum(|count| match count.answer {
-                CheckAnswer::Yes | CheckAnswer::NotMet | CheckAnswer::Blocked => count.checks,
-                CheckAnswer::No | CheckAnswer::Met | CheckAnswer::Unknown => 0,
-            }),
+            found: sum(|count| if count.answer.is_flagged() { count.checks } else { 0 }),
+            blocked: sum(|count| if count.answer == CheckAnswer::Blocked { count.checks } else { 0 }),
             unknown: sum(|count| if count.answer == CheckAnswer::Unknown { count.checks } else { 0 }),
             right: part(sum(|count| count.right), marked),
             agreed: part(sum(|count| count.agreed), sum(|count| count.compared)),
@@ -307,7 +311,7 @@ async fn checks(
         },
         None => None,
     };
-    let asked = Asked { marked: String::new(), ..asked };
+    let asked = Asked { marked: String::new(), before: written(before), ..asked };
     let page_from = |before: String| Asked { before, ..asked.clone() }.address();
     let named = |question: Question| (question.to_string(), label(question).to_owned());
     let questions = std::iter::once((String::new(), "All".to_owned())).chain(Question::ALL.map(named));
@@ -324,7 +328,7 @@ async fn checks(
         gone,
         newest: before.map(|_| page_from(String::new())),
         older: checks.last().filter(|_| older).map(|last| page_from(last.id.to_string())),
-        checks: checks.into_iter().map(|check| View::new(check, user.id, timezone)).collect(),
+        checks: checks.into_iter().map(|check| View::new(check, timezone)).collect(),
         asked,
     });
     Ok(workbench(&st, &ctx, &[("/checks".into(), "Checks".into())], "Checks", body))
@@ -351,9 +355,8 @@ async fn mark(
 ) -> Result<Redirect, OcError> {
     // First, so that a guest learns nothing from how a mark is refused.
     st.service.check(&ctx.user, id).await.map_err(owners_only)?;
-    let asked = Asked { question, only, before, marked: id.to_string() };
+    let asked = Asked { question, only, before: written(number(&before)?), marked: id.to_string() };
     asked.filter()?;
-    number(&asked.before)?;
     let answer = Some(answer).filter(|answer| !answer.is_empty());
     let answer = answer.map(|answer| answer.parse::<CheckAnswer>()).transpose()?;
     st.service.mark_check(&ctx.user, id, answer).await?;

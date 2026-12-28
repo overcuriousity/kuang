@@ -82,7 +82,7 @@ async fn hidden(f: &Fixture, run: &Run) -> Vec<String> {
 
 /// The question, the answer and whether it led to a correction, of each check, the oldest first.
 async fn checks(f: &Fixture) -> Vec<(Question, CheckAnswer, bool)> {
-    let checks = f.store.store.checks(&CheckFilter::default(), None, 100).await.unwrap();
+    let checks = f.store.store.checks(f.store.user, &CheckFilter::default(), None, 100).await.unwrap();
     checks.into_iter().rev().map(|check| (check.question, check.answer, check.corrected)).collect()
 }
 
@@ -951,7 +951,7 @@ async fn a_check_whose_judge_saw_outside_text_says_so() {
         let run = f.ask("Hi.").await;
 
         assert!(!run.outside);
-        let checks = f.store.store.checks(&CheckFilter::default(), None, 100).await.unwrap();
+        let checks = f.store.store.checks(f.store.user, &CheckFilter::default(), None, 100).await.unwrap();
         let marks: Vec<bool> = checks.iter().filter(|c| c.run_id == run.id).map(|check| check.outside).collect();
         assert!(marks.len() == 5 && marks.iter().all(|mark| *mark == outside), "{marks:?}");
     }

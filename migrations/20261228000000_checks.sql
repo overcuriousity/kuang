@@ -1,5 +1,7 @@
 CREATE TABLE checks (
-  id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id),
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES oc_users(id),   -- whose run it is, and so who may read the evidence
+  run_id INTEGER NOT NULL REFERENCES runs(id),
   step_id INTEGER NOT NULL REFERENCES steps(id), message_id INTEGER NOT NULL REFERENCES messages(id),
   question TEXT NOT NULL, wording TEXT NOT NULL,      -- first 16 hex digits of the SHA-256 of the wording
   evidence TEXT NOT NULL, outside INTEGER NOT NULL,
@@ -11,7 +13,8 @@ CREATE TABLE checks (
   mark TEXT, marked_at TEXT, created_at TEXT NOT NULL, UNIQUE (step_id, question));
 CREATE INDEX checks_message ON checks(message_id);
 -- Rows hold the evidence, so these have all that is counted and filtered by, and all that a chat asks for.
-CREATE INDEX checks_judged ON checks(question, answer, mark, judge, language_answer, probabilities);
+CREATE INDEX checks_judged
+  ON checks(user_id, question, answer, mark, judge, language_answer, probabilities, wording);
 CREATE INDEX checks_yes ON checks(message_id, question, mark) WHERE answer = 'yes';
 -- What the decision model said, if it was asked: the answer where it was the judge, otherwise the likelier one.
 CREATE VIEW judged_checks AS SELECT *, CASE

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT c.evidence, c.mark AS \"mark!: CheckAnswer\"\n               FROM checks c JOIN runs r ON r.id = c.run_id JOIN threads t ON t.id = r.thread_id\n               WHERE c.question = ? AND c.wording = ? AND c.mark IS NOT NULL AND t.user_id = ?\n               ORDER BY c.id DESC",
+  "query": "SELECT c.evidence, c.mark AS \"mark!: CheckAnswer\"\n               FROM checks c WHERE c.id IN (\n                 SELECT id FROM checks WHERE user_id = ? AND question = ? AND wording = ? AND mark IS NOT NULL)\n               ORDER BY c.id DESC",
   "describe": {
     "columns": [
       {
@@ -34,5 +34,5 @@
       true
     ]
   },
-  "hash": "7547b22d5374e5934f3da80f0da50477bf3d8570e48f986e128738531cd9f7c3"
+  "hash": "c297c62f876b48c3946a0a409cb4603fe8c0100816da16ff2101c83924514058"
 }
