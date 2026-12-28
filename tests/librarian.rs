@@ -21,6 +21,7 @@ use kuang::tools::redact::Redactor;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use support::engine::{Fixture, engine, engine_with, reply, run_id};
+use support::llm::Waits;
 use support::model_server::{ModelServer, Reply, Script};
 use support::{TestStore, add_user, store};
 use time::OffsetDateTime;
@@ -334,6 +335,36 @@ async fn a_text_that_is_too_long_is_left_out_at_once() {
         assert_eq!(with_vectors(&t).await, [good]);
         assert_eq!(server.requests().iter().filter(|body| says(body, "tea")).count(), 2);
     }
+}
+
+#[tokio::test]
+async fn a_batch_that_is_too_large_is_told_once() {
+    fn takes_one(body: &Value) -> (Duration, Reply) {
+        let is_large = body["input"].as_array().unwrap().len() > 1;
+        if is_large || says(body, "endless") {
+            (Duration::ZERO, Reply::Status(413, "{}".into()))
+        } else {
+            endpoint(body)
+        }
+    }
+    let advice = "Lower max_chars or batch in app.memory.embeddings.";
+    let (t, server, log) = (store().await, ModelServer::start().await, Waits::record());
+    server.follow(takes_one);
+    let job = vectors_of(&t.store, &Embeddings { batch: 2, ..embeddings(server.url()) });
+    // Here a text is to blame, and that is said of the text.
+    remember(&t.store, "An endless text.", false).await;
+    remember(&t.store, "Tom is a cat.", false).await;
+    persist(&job).await;
+    assert_eq!(log.text().matches("has no vector").count(), 1, "{}", log.text());
+    assert_eq!(log.text().matches("a batch of texts").count(), 0, "{}", log.text());
+
+    for n in 0..4 {
+        remember(&t.store, &format!("The user has {n} cats."), false).await;
+    }
+    persist(&job).await;
+    assert_eq!(with_vectors(&t).await.len(), 5);
+    let told: Vec<String> = log.text().lines().filter(|l| l.contains("a batch of texts")).map(str::to_owned).collect();
+    assert!(told.len() == 1 && told[0].contains(advice), "{told:?}");
 }
 
 /// As a filter in front of the endpoint does it.

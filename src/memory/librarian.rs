@@ -1,7 +1,7 @@
 //! The loop that does what nobody waits for: it keeps the search index up to date. A loop of its own beside the keeper,
 //! because a request to a model can take minutes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -266,6 +266,17 @@ pub struct Vectors {
     kinds: Vec<Indexed>,
     /// Only in memory, so that a restart, perhaps with other settings, tries all of them once more.
     doubtful: Mutex<HashMap<(Indexed, i64), Doubt>>,
+    too_large: Mutex<TooLarge>,
+}
+
+/// Batches that were refused as too large. Only once the endpoint has taken each text of one alone is it known that
+/// none of them is too long.
+#[derive(Default)]
+struct TooLarge {
+    /// Of each batch the texts that have not been taken yet.
+    batches: Vec<HashSet<(Indexed, i64)>>,
+    /// It was logged, so that it is not logged again with each batch.
+    told: bool,
 }
 
 struct Doubt {
@@ -284,11 +295,30 @@ struct Missing {
 
 impl Vectors {
     pub fn new(store: Store, embedder: Arc<Embedder>, kinds: Vec<Indexed>) -> Self {
-        Self { store, embedder, kinds, doubtful: Mutex::default() }
+        Self { store, embedder, kinds, doubtful: Mutex::default(), too_large: Mutex::default() }
     }
 
     fn doubtful(&self) -> MutexGuard<'_, HashMap<(Indexed, i64), Doubt>> {
         self.doubtful.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn too_large(&self) -> MutexGuard<'_, TooLarge> {
+        self.too_large.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Says what to do when a batch was too large and none of its texts is.
+    fn note_taken(&self, text: (Indexed, i64)) {
+        let mut too_large = self.too_large();
+        for batch in &mut too_large.batches {
+            batch.remove(&text);
+        }
+        let before = too_large.batches.len();
+        too_large.batches.retain(|batch| !batch.is_empty());
+        if too_large.batches.len() < before && !too_large.told {
+            too_large.told = true;
+            let error = sentence(&LlmError::ContextTooLarge);
+            tracing::warn!(error, "a batch of texts was refused, so they are sent one by one");
+        }
     }
 
     /// How often this text has failed, or nothing if there is no doubt about it.
@@ -353,6 +383,10 @@ impl Vectors {
         if blame == Blame::Endpoint {
             return Err(failure(&error));
         }
+        if error == LlmError::ContextTooLarge && batch.len() > 1 {
+            let texts = batch.iter().map(|missing| (missing.kind, missing.item)).collect();
+            self.too_large().batches.push(texts);
+        }
         let first = batch.remove(0);
         for missing in batch {
             self.doubt(missing, 0);
@@ -373,6 +407,7 @@ impl Vectors {
         }
         let Err(error) = self.ask(std::slice::from_ref(&missing)).await? else {
             self.doubtful().remove(&(kind, item));
+            self.note_taken((kind, item));
             return Ok(());
         };
         let blame = self.blame(&error).await;
@@ -383,6 +418,7 @@ impl Vectors {
         };
         self.doubt(missing, failures);
         if failures >= MOST_FAILURES {
+            self.too_large().batches.retain(|batch| !batch.contains(&(kind, item)));
             let error = sentence(&error);
             tracing::warn!(?kind, item, error, "has no vector until the next start or /rebuild-index");
         }
@@ -422,6 +458,7 @@ impl Job for Vectors {
 
     fn start_over(&self) {
         self.doubtful().clear();
+        *self.too_large() = TooLarge::default();
     }
 }
 
