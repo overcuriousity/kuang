@@ -178,18 +178,24 @@ impl Engine {
             RunKind::Worker => TOOL_NAMES.into_iter().filter(|name| !known.contains(name)).collect(),
             RunKind::Chat | RunKind::Notice | RunKind::Nightly => Vec::new(),
         };
-        let mut found = rescue_with_source(text, &known, &others);
-        let all = found.len();
-        if !found.is_empty() {
-            let Conversation { summary, messages, .. } = conversation;
-            let messages = messages.iter().filter(|m| m.outside).map(|m| m.content.as_str());
-            let summary = summary.iter().filter(|s| s.outside).map(|s| s.content.as_str());
-            let tasks = frame.tasks.iter().filter(|tasks| tasks.outside).map(|tasks| tasks.text.as_str());
-            let outside = Outside::new(summary.chain(messages).chain(tasks));
-            found = outside.without_quoted(found);
+        let found = rescue_with_source(text, &known, &others);
+        if found.is_empty() {
+            return (found, false);
         }
-        let quotes = found.len() < all;
-        (found, quotes)
+        let Conversation { summary, messages, .. } = conversation;
+        // What the model said itself after it had read something from outside is not from there.
+        let messages = messages.iter().filter(|m| m.outside && m.role != Role::Assistant).map(|m| m.content.as_str());
+        let summary = summary.iter().filter(|s| s.outside).map(|s| s.content.as_str());
+        let tasks = frame.tasks.iter().flat_map(|tasks| &tasks.outside).map(String::as_str);
+        let (own, quoted) = Outside::new(summary.chain(messages).chain(tasks)).split(found);
+        let names = |calls: &[Rescued]| calls.iter().map(|c| c.call.name.clone()).collect::<Vec<_>>();
+        if !own.is_empty() {
+            tracing::info!(names = ?names(&own), "tool calls were taken from the text of a reply");
+        }
+        if !quoted.is_empty() {
+            tracing::debug!(names = ?names(&quoted), "tool calls in a reply were left, because they are quotes");
+        }
+        (own, !quoted.is_empty())
     }
 }
 

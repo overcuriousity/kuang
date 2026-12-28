@@ -104,10 +104,6 @@ pub fn rescue_with_source(content: &str, known: &[&str], others: &[&str]) -> Vec
         };
         calls.push(Rescued { call, source, starts });
     }
-    if !calls.is_empty() {
-        let names: Vec<&str> = calls.iter().map(|c| c.call.name.as_str()).collect();
-        tracing::info!(?names, "tool calls were taken from the text of a reply");
-    }
     calls
 }
 

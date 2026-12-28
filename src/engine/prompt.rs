@@ -222,8 +222,8 @@ fn assembled(
 #[derive(Debug, Clone)]
 pub struct TaskList {
     pub text: String,
-    /// One of the tasks may have been written with outside content in view.
-    pub outside: bool,
+    /// What those tasks say that may have been written with outside content in view.
+    pub outside: Vec<String>,
 }
 
 impl TaskList {
@@ -237,16 +237,22 @@ impl TaskList {
                         only when the user asks for it.\n"
                 .to_owned();
         let shown = &tasks[..tasks.len().min(MOST_TASKS)];
+        let mut outside = Vec::new();
         for task in shown {
             // On one line, so that it cannot pass for a part of this prompt.
             let content = quoted(&task.content);
-            let content = if task.outside { marked(&format!("task {}", task.id), &content) } else { content };
+            let content = if task.outside {
+                outside.push(content.clone());
+                marked(&format!("task {}", task.id), &content)
+            } else {
+                content
+            };
             text.push_str(&format!("\n- Task {}{}: {content}", task.id, standing(task, timezone)));
         }
         if tasks.len() > shown.len() {
             text.push_str(&format!("\n… and {} more; use task with action list.", tasks.len() - shown.len()));
         }
-        Some(Self { text, outside: shown.iter().any(|task| task.outside) })
+        Some(Self { text, outside })
     }
 }
 

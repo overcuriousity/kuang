@@ -224,6 +224,24 @@ async fn a_call_quoted_from_a_page_is_not_run() {
 }
 
 #[tokio::test]
+async fn a_call_that_the_model_itself_wrote_about_before_is_run() {
+    let f = engine().await;
+    let site = Site::start(Router::new().route("/", get(|| async { "Plain words." }))).await;
+    let planned = written("write_file", &write("planned.txt"));
+    f.server.reply(call("fetch_url", &json!({"url": site.url("/")})));
+    f.server.reply(Reply::Text(format!("I could do `{planned}` next.")));
+    let run = f.ask("what now?").await;
+    assert!(f.last(&run).await.outside);
+    assert!(!f.place.workspace.join("planned.txt").exists());
+
+    f.server.reply(Reply::Text(planned));
+    f.server.reply(Reply::Text("Done.".into()));
+    f.ask("do it").await;
+
+    assert!(f.place.workspace.join("planned.txt").exists());
+}
+
+#[tokio::test]
 async fn a_configured_key_is_neither_shown_nor_saved() {
     let mut f = engine().await;
     let args = json!({"path": "a.txt", "content": KEY});

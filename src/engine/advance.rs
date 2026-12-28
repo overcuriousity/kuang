@@ -146,7 +146,7 @@ impl Engine {
             }
         }
         let tasks = self.active_tasks(scope, run.thread_id).await?;
-        if tasks.as_ref().is_some_and(|tasks| tasks.outside) {
+        if tasks.as_ref().is_some_and(|tasks| !tasks.outside.is_empty()) {
             self.parts.store.mark_outside(run.id).await?;
         }
         let listed = Listed { run: run.id, changed, tasks: tasks.clone() };

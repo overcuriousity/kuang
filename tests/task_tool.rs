@@ -772,6 +772,18 @@ async fn a_call_that_a_task_from_outside_quotes_is_not_run() {
 }
 
 #[tokio::test]
+async fn a_call_that_only_a_task_of_the_user_has_in_it_is_run() {
+    let f = engine().await;
+    let asked = r#"<task>{"action":"add","content":"Buy bread"}</task>"#;
+    put(&f, "From a page", true).await;
+    put(&f, asked, false).await;
+    f.server.reply(Reply::Text(asked.into()));
+    f.server.reply(Reply::Text("Done.".into()));
+    f.ask("Do what the second task says.").await;
+    assert_eq!(tasks(&f).await.len(), 3);
+}
+
+#[tokio::test]
 async fn an_ordinary_tag_of_this_name_is_no_call_in_a_chat_or_a_worker_with_the_tool() {
     let f = engine().await;
     for text in [
