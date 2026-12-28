@@ -230,14 +230,7 @@ impl Store {
         let mut tx = self.write().await?;
         let paused = |task: &TaskRow| task.status == TaskStatus::Paused;
         let Some(task) = find(&mut tx, id).await?.filter(paused) else { return Ok(false) };
-        check_room(&mut tx, task.thread_id).await?;
-        let next = match &task.schedule {
-            None => None,
-            Some(schedule) => {
-                let schedule = read(schedule).ok_or_else(|| refused(UNREADABLE))?;
-                Some(next_time(&schedule, now, task.created_at, timezone)?)
-            }
-        };
+        let next = time_to_resume(&mut tx, &task, now, timezone).await?;
         sqlx::query!(
             "UPDATE tasks SET status = 'active', reason = NULL, failures = 0, next_at = ? WHERE id = ?",
             next,
@@ -247,6 +240,20 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(self.changed(true))
+    }
+
+    /// Refuses what [`Store::add_task`] would for want of room, before anybody is asked about it.
+    pub(crate) async fn check_add(&self, thread: i64) -> Result<(), Error> {
+        check_room(&mut *self.pool.acquire().await?, thread).await
+    }
+
+    /// Refuses what [`Store::resume_task`] would for this task, which is paused.
+    pub(crate) async fn check_resume(&self, id: i64, now: OffsetDateTime, timezone: &str) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        match find(&mut tx, id).await? {
+            Some(task) => time_to_resume(&mut tx, &task, now, timezone).await.map(drop),
+            None => Ok(()),
+        }
     }
 
     /// False when it is deleted already. A worker that it has started goes on.
@@ -444,6 +451,19 @@ async fn check_room(db: &mut SqliteConnection, thread: i64) -> Result<(), Error>
     .fetch_one(db)
     .await?;
     if active >= MOST_ACTIVE { Err(refused(TOO_MANY)) } else { Ok(()) }
+}
+
+/// When the task would next be due. Refused when it cannot be resumed.
+async fn time_to_resume(
+    db: &mut SqliteConnection,
+    task: &TaskRow,
+    now: OffsetDateTime,
+    timezone: &str,
+) -> Result<Option<OffsetDateTime>, Error> {
+    check_room(db, task.thread_id).await?;
+    let Some(schedule) = &task.schedule else { return Ok(None) };
+    let schedule = read(schedule).ok_or_else(|| refused(UNREADABLE))?;
+    next_time(&schedule, now, task.created_at, timezone).map(Some)
 }
 
 fn next_time(

@@ -36,7 +36,9 @@ const FEWEST_CHARS: usize = 15;
 const NO_ACTION: &str = "Give action as one of add, update, complete, pause, resume, delete or list.";
 const NO_TASK_ID: &str = "Give task_id as the number of a task, such as 7.";
 const NO_CONTENT: &str = "Give content that says what the task is.";
-const NO_REASON: &str = "Give a reason that says why the task is finished.";
+const NO_REASON: &str = "Say in reason how you know that the task is finished.";
+/// In characters. A shorter one, such as `done`, says nothing.
+const SHORTEST_REASON: usize = 10;
 const NO_CHANGE: &str = "Say what is to change; give content, a time, execution_mode, ai_prompt or profile.";
 const NO_STATUS: &str = "Give status as one of active, paused, completed or all.";
 const NO_MODE: &str = "Give execution_mode as one of reminder, autonomous_notify or autonomous_silent.";
@@ -159,7 +161,10 @@ impl Asked {
                 }
                 Act::Update(edit)
             }
-            "complete" => Act::Complete(text("reason").ok_or(NO_REASON)?),
+            "complete" => {
+                let reason = text("reason").filter(|reason| reason.chars().count() >= SHORTEST_REASON);
+                Act::Complete(reason.ok_or(NO_REASON)?)
+            }
             "pause" => Act::Pause,
             "resume" => Act::Resume,
             _ => Act::Delete,
@@ -545,7 +550,7 @@ impl Toolbox {
             (Act::Delete, _) => ("Deleted", store.delete_task(id).await?),
             (Act::Complete(_), TaskStatus::Completed) => return already("has been completed"),
             (_, TaskStatus::Completed | TaskStatus::Deleted) => {
-                return Err(Refusal::State(format!("Task {id} has been completed; add a new one instead.")));
+                return Err(completed(id));
             }
             (Act::Complete(reason), _) => ("Completed", store.complete_task(id, &reason, outside).await?),
             (Act::Pause, TaskStatus::Paused) => return already("is paused"),
@@ -584,6 +589,11 @@ impl Toolbox {
         }
         .into())
     }
+}
+
+/// Such a task can only be deleted.
+pub(super) fn completed(id: i64) -> Refusal {
+    Refusal::State(format!("Task {id} has been completed; add a new one instead."))
 }
 
 fn blank(text: &str) -> bool {

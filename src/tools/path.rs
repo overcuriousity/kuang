@@ -369,7 +369,8 @@ impl ToolPath {
         }
         // Read now, because an earlier call of the same answer may have brought outside content in.
         let now = self.store.run(run.id).await?;
-        Ok(self.tools.needs_consent(args, &now, scope, said_at).await)
+        let asks = self.permission(&def.name) == Permission::Ask;
+        Ok(self.tools.needs_consent(args, &now, scope, said_at, asks).await)
     }
 
     fn permission(&self, name: &str) -> Permission {
