@@ -71,7 +71,7 @@ passkeys = true
 # allow_weaker = false
 
 # [app.tools]                    # allow (default), ask or deny
-# execute_shell = "ask"
+# execute_shell = "ask"          # some changes of tasks are asked about even with allow, such as those of a worker
 
 # [app.workers]
 # seconds = 300                  # time of one worker before its first extension, 10 to 3600
