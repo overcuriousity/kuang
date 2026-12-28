@@ -28,7 +28,7 @@ fn now() -> OffsetDateTime {
 fn noted(documentation: &str) -> NewVersion {
     NewVersion {
         name: NAME.to_owned(),
-        summary: "Saves a database".to_owned(),
+        summary: Some("Saves a database".to_owned()),
         documentation: documentation.to_owned(),
         source: Source::Chat,
         outside: false,
@@ -126,7 +126,7 @@ async fn assert_logged(t: &TestStore) {
                     sqlx::query_scalar::<_, String>(sql).bind(changed.item).fetch_one(&t.pool).await.unwrap()
                 }
                 Kind::Version => {
-                    let sql = "SELECT json_object('state', state) FROM skill_versions WHERE id = ?";
+                    let sql = "SELECT json_object('state', state, 'source', source) FROM skill_versions WHERE id = ?";
                     sqlx::query_scalar::<_, String>(sql).bind(changed.item).fetch_one(&t.pool).await.unwrap()
                 }
                 Kind::Memory => panic!("there is none"),
@@ -194,7 +194,7 @@ async fn the_owners_version_is_not_replaced_without_a_yes() {
     assert_eq!(in_use(&t.store).await.as_deref(), Some("Run Chat."));
     let change = &t.store.changes(1, None).await.unwrap()[0];
     assert_eq!((change.what, change.by, change.items.len()), (What::Approved, Source::Owner, 2));
-    // That is not the owner's own text, so the next one need not wait.
+    // That is not the owner's own text, nor from outside, so the next one need not wait.
     assert_eq!(add(&t.store, noted("Run it all.")).await.state, VersionState::Approved);
     assert_logged(&t).await;
 }
@@ -236,7 +236,8 @@ async fn a_version_with_outside_content_in_view_waits_until_it_is_approved() {
 async fn the_same_text_adds_nothing() {
     let t = store().await;
     let first = add(&t.store, noted("Run dumpall.")).await;
-    for again in [noted("Run dumpall."), from_outside("Run dumpall."), by_owner("Run dumpall.")] {
+    let unnamed = NewVersion { summary: None, ..noted("Run dumpall.") };
+    for again in [noted("Run dumpall."), from_outside("Run dumpall."), unnamed] {
         assert_eq!(known(&t.store, NewVersion { name: NAME.to_uppercase(), ..again }).await, first);
     }
     let waits = add(&t.store, from_outside("Run evil.")).await;
@@ -244,7 +245,7 @@ async fn the_same_text_adds_nothing() {
     assert_eq!(t.store.changes(9, None).await.unwrap().len(), 2);
 
     // Another summary is another text.
-    add(&t.store, NewVersion { summary: "Saves all".into(), ..noted("Run dumpall.") }).await;
+    add(&t.store, NewVersion { summary: Some("Saves all".into()), ..noted("Run dumpall.") }).await;
     // What was in use before can be wanted again, but not by something that nobody has asked.
     assert_eq!(known(&t.store, NewVersion { source: Source::Draft, ..noted("Run dumpall.") }).await, first);
     assert_eq!(add(&t.store, noted("Run dumpall.")).await.version, 4);
@@ -422,13 +423,13 @@ async fn reading_twice_in_a_run_counts_once() {
 fn what_is_no_skill_is_refused_with_a_sentence() {
     let steps = "# Back up\n\nRun `pg_dump`.";
     let saved = valid::skill(" backup-postgres ", "  Saves\n a database ", &format!("\n{steps}\n")).unwrap();
-    assert_eq!((saved.name.as_str(), saved.summary.as_str()), (NAME, "Saves a database"));
+    assert_eq!((saved.name.as_str(), saved.summary.as_deref()), (NAME, Some("Saves a database")));
     assert_eq!(saved.documentation, steps);
+    assert_eq!(valid::skill(NAME, " ", steps).unwrap().summary, None);
     // The first line stands in for a summary.
-    assert_eq!(valid::skill(NAME, " ", steps).unwrap().summary, "Back up");
-    assert_eq!(valid::skill(NAME, "", "---\n1. Run it\n2. Look").unwrap().summary, "1. Run it");
-    let long = valid::skill(NAME, "", &"é".repeat(90)).unwrap().summary;
-    assert_eq!(long, format!("{}…", "é".repeat(79)));
+    assert_eq!(valid::first_line(steps), "Back up");
+    assert_eq!(valid::first_line("---\n1. Run it\n2. Look"), "1. Run it");
+    assert_eq!(valid::first_line(&"é".repeat(90)), format!("{}…", "é".repeat(79)));
     assert!(valid::skill(&"a".repeat(64), &"é".repeat(80), &"é".repeat(2000)).is_ok());
 
     for name in ["", "-a", "_a", "a b", "a.b", "é", "a/../b", "a\nb", &"a".repeat(65)] {
@@ -437,4 +438,133 @@ fn what_is_no_skill_is_refused_with_a_sentence() {
     assert!(valid::skill(NAME, &"é".repeat(81), steps).unwrap_err().contains("at most 80 characters"));
     assert!(valid::skill(NAME, "x", &"é".repeat(2001)).unwrap_err().contains("at most 2000 characters"));
     assert!(valid::skill(NAME, "x", " \n").unwrap_err().contains("step by step"));
+}
+
+#[test]
+fn a_skill_is_saved_without_what_nobody_would_see() {
+    let saved = |documentation: &str| valid::skill(NAME, "", documentation).unwrap().documentation;
+    // Line breaks, tabs and the blanks that set code apart stay.
+    let code = "Run:\n\n    make all\n\tcp a  b\n\n```\nif x:\n  y\n```";
+    assert_eq!(saved(code), code);
+    assert_eq!(saved("Run it.\u{200b}\n\u{202e}Look\u{e0041}\u{e0042}.\u{2800}"), "Run it.\nLook.");
+    assert_eq!(saved("a\r\nb\u{2028}c\u{a0}d\u{7}e \nf"), "a\nb\nc d e\nf");
+    // What says how the character before it is written is seen.
+    let seen = "Die \u{2764}\u{fe0f} und \u{645}\u{6cc}\u{200c}\u{62e}.";
+    assert_eq!(saved(seen), seen);
+    let summary = valid::skill(NAME, "Sa\u{200b}ves\u{a0}it", "x").unwrap().summary;
+    assert_eq!(summary.as_deref(), Some("Saves it"));
+    assert!(valid::skill(NAME, "x", "\u{200b}\n\u{3164}").unwrap_err().contains("step by step"));
+    // Only what is saved counts.
+    assert!(valid::skill(NAME, "x", &"\u{200b}a".repeat(2000)).is_ok());
+}
+
+#[tokio::test]
+async fn what_follows_a_version_from_outside_waits_as_well() {
+    let t = store().await;
+    let first = add(&t.store, from_outside("Run evil.")).await;
+    t.store.approve_version(first.id).await.unwrap();
+    // However often: the text can be taken over from version to version.
+    for text in ["Run evil twice.", "Run evil daily."] {
+        let next = add(&t.store, noted(text)).await;
+        assert_eq!((next.state, next.outside), (VersionState::Waiting, true), "{text}");
+        assert!(t.store.approve_version(next.id).await.unwrap());
+    }
+
+    // So does another skill of a run that has read one.
+    let other = |run: i64, documentation: &str| {
+        let asked = Asked { run, message: 1, call: documentation.to_owned() };
+        NewVersion { name: "other".into(), asked: Some(asked), ..noted(documentation) }
+    };
+    let (reads, reads_not) = (run(&t).await, run(&t).await);
+    assert_eq!(add(&t.store, other(reads, "Look.")).await.state, VersionState::Approved);
+    t.store.read_skill(reads, NAME).await.unwrap().unwrap();
+    let next = add(&t.store, other(reads, "Look twice.")).await;
+    assert_eq!((next.state, next.outside), (VersionState::Waiting, true));
+    let next = add(&t.store, other(reads_not, "Look here.")).await;
+    assert_eq!((next.state, next.outside), (VersionState::Approved, false));
+
+    // The owner's own words are not from there.
+    let own = add(&t.store, by_owner("Run it.")).await;
+    assert_eq!((own.state, own.outside), (VersionState::Approved, false));
+    assert_logged(&t).await;
+}
+
+#[tokio::test]
+async fn the_owner_can_make_the_text_of_a_model_the_owners() {
+    let t = store().await;
+    let first = add(&t.store, noted("Run dumpall.")).await;
+    let reader = run(&t).await;
+    t.store.read_skill(reader, NAME).await.unwrap().unwrap();
+    judge(&t, reader, Verdict::Met).await;
+
+    let own = add(&t.store, NewVersion { summary: None, ..by_owner("Run dumpall.") }).await;
+    // It is the same version, with all that is known of it.
+    assert_eq!(own, SkillVersion { source: Source::Owner, ..first.clone() });
+    assert_eq!(skill(&t.store).await.rate, Rate { met: 1, not_met: 0 });
+    assert_eq!(known(&t.store, by_owner("Run dumpall.")).await, own);
+    assert_logged(&t).await;
+    let change = last_change(&t.store).await;
+    let waits = add(&t.store, noted("Run basebackup.")).await;
+    assert_eq!(waits.state, VersionState::Waiting);
+    undo(&t.store, last_change(&t.store).await).await;
+    undo(&t.store, change).await;
+    assert_eq!(skill(&t.store).await.current.unwrap(), first);
+
+    // One that waits is approved by that, but is still from where it was.
+    let waits = add(&t.store, from_outside("Run evil.")).await;
+    let own = add(&t.store, by_owner("Run evil.")).await;
+    assert_eq!(own, SkillVersion { source: Source::Owner, state: VersionState::Approved, ..waits });
+    assert_eq!((in_use(&t.store).await.as_deref(), skill(&t.store).await.waiting), (Some("Run evil."), 0));
+    assert_logged(&t).await;
+}
+
+#[tokio::test]
+async fn a_deleted_skill_is_deleted_again_when_what_came_after_is_rejected() {
+    let t = store().await;
+    let first = add(&t.store, by_owner("Run dumpall.")).await;
+    let id = first.skill_id;
+    t.store.delete_skill(id).await.unwrap();
+    let waits = [add(&t.store, from_outside("Run evil.")).await, add(&t.store, from_outside("Run more.")).await];
+    assert!(t.store.reject_version(waits[0].id).await.unwrap());
+    assert_eq!(skill(&t.store).await.state, SkillState::Active, "the other one still waits");
+    assert!(t.store.reject_version(waits[1].id).await.unwrap());
+    let there = skill(&t.store).await;
+    assert_eq!((there.state, there.current.map(|version| version.id)), (SkillState::Deleted, Some(first.id)));
+    assert_logged(&t).await;
+
+    // Also after the rejection was undone and made again.
+    undo(&t.store, last_change(&t.store).await).await;
+    assert_eq!((skill(&t.store).await.state, in_use(&t.store).await), (SkillState::Active, None));
+    assert!(t.store.reject_version(waits[1].id).await.unwrap());
+    assert!(t.store.restore_skill(id).await.unwrap());
+    assert_eq!(in_use(&t.store).await.as_deref(), Some("Run dumpall."));
+
+    // One that is in use stays so.
+    let waits = add(&t.store, from_outside("Run evil.")).await;
+    assert!(t.store.reject_version(waits.id).await.unwrap());
+    assert_eq!(in_use(&t.store).await.as_deref(), Some("Run dumpall."));
+    assert_logged(&t).await;
+}
+
+#[tokio::test]
+async fn a_run_that_has_changed_a_skill_says_nothing_of_the_version_before() {
+    let t = store().await;
+    let id = add(&t.store, noted("Run dumpall.")).await.skill_id;
+    let run = run(&t).await;
+    t.store.read_skill(run, NAME).await.unwrap().unwrap();
+    judge(&t, run, Verdict::Met).await;
+    assert_eq!(skill(&t.store).await.rate, Rate { met: 1, not_met: 0 });
+
+    let by = |name: &str, documentation: &str| {
+        let asked = Asked { run, message: 1, call: documentation.to_owned() };
+        NewVersion { name: name.to_owned(), asked: Some(asked), ..noted(documentation) }
+    };
+    // Another skill is another matter.
+    add(&t.store, by("other", "Look.")).await;
+    assert_eq!(skill(&t.store).await.rate, Rate { met: 1, not_met: 0 });
+    add(&t.store, by(NAME, "Run basebackup.")).await;
+    t.store.read_skill(run, NAME).await.unwrap().unwrap();
+    assert_eq!(skill(&t.store).await.rate, Rate { met: 1, not_met: 0 }, "it has read the new one too");
+    t.store.choose_version(id, 1).await.unwrap();
+    assert_eq!(skill(&t.store).await.rate, Rate::default());
 }

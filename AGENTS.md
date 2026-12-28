@@ -47,10 +47,13 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 
 A skill is a procedure under a name, with versions whose text never changes. The tool `skill` (`src/tools/skills.rs`) saves, reads and finds them; `src/store/skills.rs` has the rest.
 
-- What is read is text that the model is meant to follow, and has no outside mark. So nothing but the version in use is ever given to a model, and that is always an approved one. `record` refuses a change after which it would not be.
-- A version that the owner has not written waits if outside content was in view, or if the version in use is the owner's. The version in use stays. What brings a deleted skill back does not bring its earlier text back while the new one waits.
+- What is read is text that the model is meant to follow, and has no outside mark. So nothing but the version in use is ever given to a model, and that is always an approved one. `record` refuses a change after which it would not be. Hidden characters go when a version is saved (`valid::skill`), so that the owner approves what a model reads.
+- A version that the owner has not written waits if outside content was in view, if the version in use is the owner's, or if outside content went into the version in use or into one that the run has read. The version in use stays. What brings a deleted skill back does not bring its earlier text back while the new one waits, and the skill is deleted again if that is rejected.
+- An approved version keeps `outside`. Reading it does not mark the run, but a call that is quoted from it does not run (`Store::versions_from_outside`), and what is written after it waits and is `outside` too.
+- When the owner saves the text that a model has saved, that version becomes the owner's. So the source of a version is part of its standing in the log.
 - Every change of a skill or a version goes through `record`, which also keeps the words of the version in use and drops the vector of another one.
-- The rate comes from `runs.verdict` alone, over the runs that have read the version in use. A prompt has it from three verdicts on, and only from runs that had ended when the run began, so that a prompt stays the same while its run works.
+- The rate comes from `runs.verdict` alone, over the runs that have read the version in use and have not saved a newer one. A prompt has it from three verdicts on. `Store::look_up` saves the version and the rate of each line, so that a prompt stays the same while its run works; only a skill that leaves use, or whose version is taken back, is gone at once.
+- What a description in plain words is translated to may have no command, option, path or number that the description does not have (`src/tools/invented.rs`).
 - `src/engine/known.rs` chooses the list together with the memories, for workers too, by their objective, and in at most a twentieth of the context. Only a run that is offered `skill` has a list. Guests have none.
 
 ## The librarian

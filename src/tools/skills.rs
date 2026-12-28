@@ -118,7 +118,11 @@ pub(super) fn saved(Versioned { skill, version }: &Versioned) -> String {
     let in_use = skill.current.as_ref().filter(|_| skill.is_active());
     match version.state {
         VersionState::Waiting => {
-            let why = if version.outside { "outside content is in view" } else { "the owner wrote the version in use" };
+            let why = match in_use {
+                Some(current) if current.outside => "the version in use was written with outside content in view",
+                _ if version.outside => "outside content is in view",
+                _ => "the owner wrote the version in use",
+            };
             let stays = in_use.map(|current| format!(" Version {} stays in use.", current.version));
             format!(
                 "Version {number} of the skill {name} waits for the owner's approval on the page Skills, because \

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO shown (run_id, kind, item, place, version_id, met, not_met)\n                 VALUES (?, 'skill', ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "5ba262c3ca182d125d19fe3140df17d749023f610aa02a8e375ceedb93126462"
+}

@@ -1,6 +1,6 @@
 //! The log of what was changed in what Kuang has learned, and undoing it.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::SqliteConnection;
 use sqlx::types::Json;
@@ -11,7 +11,7 @@ use super::{Store, memories, skills};
 use crate::error::Error;
 
 /// Who made something, and who changed it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
@@ -219,7 +219,7 @@ impl Store {
                 (Some(before), _) => before,
                 (None, Kind::Memory) => memories::taken_back(&after)?,
                 (None, Kind::Skill) => skills::taken_back()?,
-                (None, Kind::Version) => skills::version_taken_back()?,
+                (None, Kind::Version) => skills::version_taken_back(&after)?,
             };
             back.push(Changed { kind, item, before: Some(present), after: restored });
         }

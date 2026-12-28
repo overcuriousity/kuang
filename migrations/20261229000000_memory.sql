@@ -42,7 +42,9 @@ CREATE INDEX changed_item ON changed(kind, item, change_id);
 
 CREATE TABLE shown (             -- what the prompt of a run was given
   run_id INTEGER NOT NULL REFERENCES runs(id), kind TEXT NOT NULL CHECK (kind IN ('memory','skill')),
-  item INTEGER NOT NULL, place INTEGER NOT NULL, PRIMARY KEY (run_id, kind, item)) WITHOUT ROWID;
+  item INTEGER NOT NULL, place INTEGER NOT NULL,
+  version_id INTEGER REFERENCES skill_versions(id), met INTEGER, not_met INTEGER,   -- of a skill, as they were then
+  PRIMARY KEY (run_id, kind, item)) WITHOUT ROWID;
 ALTER TABLE runs ADD COLUMN looked_up INTEGER NOT NULL DEFAULT 0;
 
 -- One for each kind, so that a word weighs what it weighs among its own. rowid = item. The text is what words.rs makes of it.

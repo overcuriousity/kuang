@@ -16,7 +16,7 @@ use crate::tools::defs::SKILL;
 /// Of the context of the model: what is left has to hold the conversation, and `fit` cannot shorten memories.
 pub(crate) const PART_OF_CONTEXT: u32 = 10;
 /// The same for skills.
-const PART_FOR_SKILLS: u32 = 20;
+pub(crate) const PART_FOR_SKILLS: u32 = 20;
 /// How many are tried beyond those that are shown, in the place of some that are too long.
 const FURTHER: u32 = 100;
 
@@ -46,7 +46,7 @@ impl Engine {
             store.look_up(run.id, &memories, &skills).await?;
         }
         let memories = if of_memories { store.shown_memories(run.id).await? } else { Vec::new() };
-        let skills = if of_skills { store.shown_skills(run.id, Some(run.created_at)).await? } else { Vec::new() };
+        let skills = if of_skills { store.shown_skills(run.id).await? } else { Vec::new() };
         Ok((MemoryList::new(&memories), SkillList::new(skills)))
     }
 
@@ -189,7 +189,7 @@ impl Engine {
         if expected.is_empty()
             && let Some(run) = store.last_looked_up(thread).await?
         {
-            expected = store.shown_skills(run, None).await?;
+            expected = store.shown_skills(run).await?;
         }
         if expected.is_empty() {
             expected = self.first_skills(self.parts.skills.shown).await?;

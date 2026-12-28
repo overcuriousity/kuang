@@ -262,7 +262,7 @@ impl ToolPath {
             }
             let args = parsed.as_ref().map_err(Clone::clone)?;
             if scope.plain_calls && translate::describes(&def.name, args) {
-                return Err(translate::NOT_ALONE.into());
+                return Err(translate::not_alone(&def.name).into());
             }
             check_args(def, args)?;
             Ok((def, coerce_args(def, args)))
@@ -520,7 +520,7 @@ pub(crate) fn escaped(text: &str) -> String {
 }
 
 #[expect(clippy::expect_used, reason = "the patterns are constants, and every one of them is used by a test")]
-fn pattern(pattern: &str) -> Regex {
+pub(crate) fn pattern(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a valid pattern")
 }
 
@@ -589,6 +589,19 @@ pub(crate) fn flat(text: &str) -> String {
 /// A text on one line for a model to read: as [`flat`], but without the hidden characters, except those that say how the
 /// character before them is written.
 pub(crate) fn readable(text: &str) -> String {
+    let text = seen(text);
+    text.split([' ', '\t']).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// As [`readable`], for a text of several lines whose blanks mean something, such as one with code in it.
+pub(crate) fn readable_lines(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    let lines = text.split(['\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}']);
+    lines.map(|line| seen(line).trim_end().to_owned()).collect::<Vec<_>>().join("\n")
+}
+
+/// With a plain blank for every other one but a tab, and without the hidden characters.
+fn seen(text: &str) -> String {
     static BLANK: LazyLock<Regex> = LazyLock::new(|| pattern(r"[\p{Z}\p{Cc}\x{2800}\x{3164}\x{FFA0}]"));
     // Signs before numbers in Arabic and other scripts count as format characters, but are seen.
     static LEFT_OUT: LazyLock<Regex> =
@@ -597,14 +610,11 @@ pub(crate) fn readable(text: &str) -> String {
     let mut line = String::with_capacity(text.len());
     for c in text.chars() {
         if is(&BLANK, c) {
-            if !line.is_empty() && !line.ends_with(' ') {
-                line.push(' ');
-            }
+            line.push(if c == '\t' { c } else { ' ' });
         } else if !is(&LEFT_OUT, c) || line.chars().next_back().is_some_and(|before| belongs_to(before, c)) {
             line.push(c);
         }
     }
-    line.truncate(line.trim_end().len());
     line
 }
 

@@ -345,6 +345,7 @@ async fn every_reference_names_a_table_that_is_there() {
         ("messages", "thread_id", "threads"),
         ("runs", "thread_id", "threads"),
         ("shown", "run_id", "runs"),
+        ("shown", "version_id", "skill_versions"),
         ("skill_reads", "run_id", "runs"),
         ("skill_reads", "version_id", "skill_versions"),
         ("skill_versions", "run_id", "runs"),

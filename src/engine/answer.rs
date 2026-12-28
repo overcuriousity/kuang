@@ -10,11 +10,12 @@ use crate::engine::check::without_unanswered;
 use crate::engine::context::fit;
 use crate::error::Error;
 use crate::llm::{Completion, Finish, LlmError, PoolError, Progress, Request, estimate_input};
+use crate::store::skills::SkillVersion;
 use crate::store::{
     Conversation, NewMessage, Role, Run, RunKind, RunStatus, StepEnd, StepKind, StepStatus, ToolCall, Usage,
 };
 use crate::tools::defs::TOOL_NAMES;
-use crate::tools::path::Event;
+use crate::tools::path::{Event, without_headings, without_marks};
 use crate::tools::redact::RedactStream;
 use crate::tools::rescue::{Outside, Rescued, rescue_with_source, without_calls};
 
@@ -79,7 +80,7 @@ impl Engine {
         end.status = StepStatus::Done;
         end.backend = Some(backend);
         end.usage = completion.usage;
-        let answer = self.saved_form(completion, frame, conversation);
+        let answer = self.saved_form(completion, frame, conversation).await?;
         end.output = answer.text;
         let shown = |m: &NewMessage| m.role == Role::Assistant && !m.content.is_empty();
         // An answer has one assistant message at most, and it comes first.
@@ -131,7 +132,12 @@ impl Engine {
         }
     }
 
-    fn saved_form(&self, completion: Completion, frame: &Frame<'_>, conversation: &Conversation) -> Answer {
+    async fn saved_form(
+        &self,
+        completion: Completion,
+        frame: &Frame<'_>,
+        conversation: &Conversation,
+    ) -> Result<Answer, Error> {
         let redactor = &self.parts.redactor;
         let cut_off = completion.finish == Finish::Length;
         let text = if cut_off {
@@ -143,7 +149,7 @@ impl Engine {
         let mut content = text.clone();
         let mut calls = completion.calls;
         let (found, quotes) =
-            if calls.is_empty() { self.written_calls(&text, frame, conversation) } else { (Vec::new(), false) };
+            if calls.is_empty() { self.written_calls(&text, frame, conversation).await? } else { (Vec::new(), false) };
         let rescued = !found.is_empty();
         if rescued {
             content = without_calls(&text, &found, quotes);
@@ -168,12 +174,17 @@ impl Engine {
             (false, true) if cut_off => vec![assistant(content, Vec::new()), hidden(TEXT_CUT_OFF)],
             _ => vec![assistant(content, calls)],
         };
-        Answer { text, messages, rescued }
+        Ok(Answer { text, messages, rescued })
     }
 
     /// The calls the model wrote into its text, without those it only quotes from outside content, and whether
     /// there are such quotes.
-    fn written_calls(&self, text: &str, frame: &Frame<'_>, conversation: &Conversation) -> (Vec<Rescued>, bool) {
+    async fn written_calls(
+        &self,
+        text: &str,
+        frame: &Frame<'_>,
+        conversation: &Conversation,
+    ) -> Result<(Vec<Rescued>, bool), Error> {
         let known: Vec<&str> = frame.tools.iter().map(|tool| tool.name.as_str()).collect();
         let others: Vec<&str> = match frame.scope.kind {
             // Its text is its result, so a call that it may not make has to be refused and not passed on.
@@ -182,7 +193,7 @@ impl Engine {
         };
         let found = rescue_with_source(text, &known, &others);
         if found.is_empty() {
-            return (found, false);
+            return Ok((found, false));
         }
         let Conversation { summary, messages, .. } = conversation;
         // What the model said itself after it had read something from outside is not from there.
@@ -190,7 +201,11 @@ impl Engine {
         let summary = summary.iter().filter(|s| s.outside).map(|s| s.content.as_str());
         let tasks = frame.lists.tasks.iter().flat_map(|tasks| &tasks.outside).map(String::as_str);
         let memories = frame.lists.memories.iter().flat_map(|memories| &memories.outside).map(String::as_str);
-        let (own, quoted) = Outside::new(summary.chain(messages).chain(memories).chain(tasks)).split(found);
+        // One can have been read in an earlier run of the conversation, so not only those of this run.
+        let skills: Vec<String> = self.parts.store.versions_from_outside().await?.iter().flat_map(given).collect();
+        let skills = skills.iter().map(String::as_str);
+        let texts = summary.chain(messages).chain(memories).chain(tasks).chain(skills);
+        let (own, quoted) = Outside::new(texts).split(found);
         let names = |calls: &[Rescued]| calls.iter().map(|c| c.call.name.clone()).collect::<Vec<_>>();
         if !own.is_empty() {
             tracing::info!(names = ?names(&own), "tool calls were taken from the text of a reply");
@@ -198,8 +213,15 @@ impl Engine {
         if !quoted.is_empty() {
             tracing::debug!(names = ?names(&quoted), "tool calls in a reply were left, because they are quotes");
         }
-        (own, !quoted.is_empty())
+        Ok((own, !quoted.is_empty()))
     }
+}
+
+/// The texts of a version as they were saved, and as a model is given them.
+fn given(version: &SkillVersion) -> [String; 4] {
+    let given = |text: &str| without_headings(&without_marks(text));
+    let SkillVersion { summary, documentation, .. } = version;
+    [given(summary), given(documentation), summary.clone(), documentation.clone()]
 }
 
 struct Answer {

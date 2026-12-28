@@ -5,6 +5,7 @@ use time::OffsetDateTime;
 use super::Store;
 use super::changes::Source;
 use super::memories::{Memory, MemoryState};
+use super::skills::{Rate, Skill, find, find_version};
 use crate::error::Error;
 
 impl Store {
@@ -23,18 +24,25 @@ impl Store {
         if first.rows_affected() == 0 {
             return Ok(());
         }
-        for (kind, items) in [("memory", memories), ("skill", skills)] {
-            for (item, place) in items.iter().zip(0_i64..) {
-                sqlx::query!(
-                    "INSERT INTO shown (run_id, kind, item, place) VALUES (?, ?, ?, ?)",
-                    run,
-                    kind,
-                    item,
-                    place
-                )
+        for (item, place) in memories.iter().zip(0_i64..) {
+            sqlx::query!("INSERT INTO shown (run_id, kind, item, place) VALUES (?, 'memory', ?, ?)", run, item, place)
                 .execute(&mut *tx)
                 .await?;
-            }
+        }
+        for (item, place) in skills.iter().zip(0_i64..) {
+            let Some(Skill { current: Some(version), rate, .. }) = find(&mut tx, *item).await? else { continue };
+            sqlx::query!(
+                "INSERT INTO shown (run_id, kind, item, place, version_id, met, not_met)
+                 VALUES (?, 'skill', ?, ?, ?, ?, ?)",
+                run,
+                item,
+                place,
+                version.id,
+                rate.met,
+                rate.not_met
+            )
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -53,6 +61,30 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// The skills that the run was given, in their order, each with the version and the rate that it had then. What
+    /// happens while a run works must not change its prompt. Without those that are no longer in use, and those whose
+    /// version was taken back.
+    pub(crate) async fn shown_skills(&self, run: i64) -> Result<Vec<Skill>, Error> {
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query!(
+            r#"SELECT s.id AS "id!", v.id AS "version!", x.met AS "met!: u32", x.not_met AS "not_met!: u32"
+               FROM shown x JOIN skills s ON s.id = x.item JOIN skill_versions v ON v.id = x.version_id
+               WHERE x.run_id = ? AND x.kind = 'skill' AND s.state = 'active' AND s.version_id IS NOT NULL
+                 AND v.state = 'approved' ORDER BY x.place"#,
+            run
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut skills = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(skill) = find(&mut tx, row.id).await? {
+                let current = find_version(&mut tx, row.version).await?;
+                skills.push(Skill { current, rate: Rate { met: row.met, not_met: row.not_met }, ..skill });
+            }
+        }
+        Ok(skills)
     }
 
     /// The last run of the thread for which [`Store::look_up`] was called.

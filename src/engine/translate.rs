@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::advance::{Advance, CANCELLED, Engine};
 use crate::engine::compact::question;
+use crate::engine::known::PART_FOR_SKILLS;
 use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::llm::{Finish, LlmError, Request};
@@ -17,16 +18,23 @@ use crate::store::{
     Usage,
 };
 use crate::tools::defs::{SKILL, TASK, ToolDef};
-use crate::tools::translate::{Translated, calls, list_of_tasks, read};
+use crate::tools::invented::invented;
+use crate::tools::translate::{Translated, calls, list_of_tasks, read, with_given};
 
-/// How many names of skills the prompt has.
+/// How many names of skills the prompt has at most.
 const MOST_NAMES: u32 = 100;
 /// How often a model is asked for one description.
 const ATTEMPTS: u32 = 2;
 const AGAIN: &str = "That cannot be used. Answer with the JSON only: one object with the arguments of a call, or an \
 array of such objects.";
+/// Before what the text of a skill has in it that its description does not.
+const NOT_SAID: &str = "The description does not have this:";
 const NOT_UNDERSTOOD: &str = "This call could not be understood; make it again in simpler words, with one thing in each \
 call.";
+const ONLY_WHAT_IS_SAID: &str = "Answer again with the JSON only, and with no number, path, option or command that the \
+description does not have, word for word.";
+/// Between the names of skills.
+const SEPARATOR: &str = ", ";
 const TOO_LONG: &str = "This description is too long to be translated; say it in fewer words.";
 
 struct Translation {
@@ -77,7 +85,9 @@ impl Engine {
         (end.backend, end.usage) = (backend, usage);
         match made {
             Ok(arguments) => {
-                let arguments = arguments.into_iter().map(|args| redactor.clean(&Value::Object(args).to_string()));
+                let arguments = with_given(call, arguments)
+                    .into_iter()
+                    .map(|args| redactor.clean(&Value::Object(args).to_string()));
                 let calls = calls(call, arguments.collect(), &message.tool_calls, |id| redactor.clean(id));
                 end.status = StepStatus::Done;
                 // `Store::described_with` looks for the ids.
@@ -105,12 +115,13 @@ impl Engine {
             return Ok(Translation { made: Ok(vec![args]), backend: None, usage });
         }
         let parts = &self.parts;
-        let numbers = self.numbers(run, scope, tool).await?;
+        let numbers = self.numbers(run, scope, tool, description).await?;
         let now = OffsetDateTime::now_utc();
         let prompt = parts.prompts.translation(tool, &numbers, now, &parts.timezone, description);
         let mut messages = vec![question(prompt.ok_or(Error::Impossible)?)];
         let mut backend = None;
         let backends = self.role(&parts.translation, scope);
+        let mut refusal = NOT_UNDERSTOOD.to_owned();
         for _ in 0..ATTEMPTS {
             let max_tokens = backends.primary().max_tokens;
             let request = Request { system: "", messages: &messages, tools: &[], max_tokens, schema: None };
@@ -130,30 +141,40 @@ impl Engine {
             usage.input = usage.input.saturating_add(completion.usage.input);
             usage.output = usage.output.saturating_add(completion.usage.output);
             // One that was cut off can lack calls, however complete it looks.
-            match read(&completion.content).filter(|_| completion.finish != Finish::Length) {
-                Some(Translated::Calls(calls)) => return Ok(Translation { made: Ok(calls), backend, usage }),
+            let again = match read(&completion.content).filter(|_| completion.finish != Finish::Length) {
+                Some(Translated::Calls(calls)) => {
+                    let of_skills = calls.iter().filter(|_| tool.name == SKILL);
+                    match of_skills.filter_map(|args| invented(args, description)).next() {
+                        None => return Ok(Translation { made: Ok(calls), backend, usage }),
+                        Some(piece) => {
+                            refusal = format!(
+                                "The skill could not be written down without this, which the description does not \
+                                 have: {piece}\nIf it belongs there, describe it again with every command, path and \
+                                 number, word for word."
+                            );
+                            format!("{NOT_SAID} {piece}\n{ONLY_WHAT_IS_SAID}")
+                        }
+                    }
+                }
                 Some(Translated::Refused(sentence)) => {
                     return Ok(Translation { made: Err(sentence), backend, usage });
                 }
-                None => {}
-            }
+                None => {
+                    NOT_UNDERSTOOD.clone_into(&mut refusal);
+                    AGAIN.to_owned()
+                }
+            };
             messages.push(Message { role: Role::Assistant, ..question(parts.redactor.clean(&completion.content)) });
-            messages.push(question(AGAIN.to_owned()));
+            messages.push(question(parts.redactor.clean(&again)));
         }
-        Ok(Translation { made: Err(NOT_UNDERSTOOD.to_owned()), backend, usage })
+        Ok(Translation { made: Err(refusal), backend, usage })
     }
 
     /// A sentence with the numbers of the tasks or workers that a call of the run may name, or with the names of skills.
-    async fn numbers(&self, run: &Run, scope: &Scope, tool: &ToolDef) -> Result<String, Error> {
+    async fn numbers(&self, run: &Run, scope: &Scope, tool: &ToolDef, description: &str) -> Result<String, Error> {
         let store = &self.parts.store;
         if tool.name == SKILL {
-            let skills = store.skills(&SkillFilter { usable: true, limit: Some(MOST_NAMES), state: None }).await?;
-            let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
-            return Ok(if names.is_empty() {
-                "There are no skills yet.".to_owned()
-            } else {
-                format!("Names of the skills there are: {}.", names.join(", "))
-            });
+            return self.names_of_skills(scope, description).await;
         }
         let (what, numbers): (_, Vec<String>) = if tool.name == TASK {
             let thread = scope.worker.as_ref().map_or(run.thread_id, |worker| worker.thread);
@@ -171,6 +192,40 @@ impl Engine {
             return Ok(format!("There are no {what}."));
         }
         Ok(format!("Numbers of the {what}: {}.", numbers.join(", ")))
+    }
+}
+
+impl Engine {
+    /// A sentence with the names of all skills if there is room for them, or else first with those that have to do with
+    /// the description.
+    async fn names_of_skills(&self, scope: &Scope, description: &str) -> Result<String, Error> {
+        let store = &self.parts.store;
+        let filter = SkillFilter { usable: true, limit: Some(MOST_NAMES + 1), state: None };
+        let skills = store.skills(&filter).await?;
+        if skills.is_empty() {
+            return Ok("There are no skills yet.".to_owned());
+        }
+        let room = self.role(&self.parts.translation, scope).primary().context_size / PART_FOR_SKILLS * 3;
+        let length = |name: &str| name.len() + SEPARATOR.len();
+        let all: usize = skills.iter().map(|skill| length(&skill.name)).sum();
+        let mut names: Vec<String> = skills.into_iter().map(|skill| skill.name).collect();
+        if names.len() <= MOST_NAMES as usize && all <= room as usize {
+            return Ok(format!("Names of the skills there are: {}.", names.join(SEPARATOR)));
+        }
+        let mut ranked = Vec::new();
+        for found in self.parts.search.skills(description, MOST_NAMES as usize).await? {
+            ranked.extend(store.skill_with_id(found.item).await?.map(|skill| skill.name));
+        }
+        names.retain(|name| !ranked.contains(name));
+        ranked.append(&mut names);
+        let mut left = room as usize;
+        ranked.retain(|name| {
+            let fits = length(name) <= left;
+            left -= if fits { length(name) } else { 0 };
+            fits
+        });
+        ranked.truncate(MOST_NAMES as usize);
+        Ok(format!("Names of some of the skills there are: {}.", ranked.join(SEPARATOR)))
     }
 }
 

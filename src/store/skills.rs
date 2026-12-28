@@ -4,6 +4,7 @@
 use oc_kit::OcError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sqlx::types::Json;
 use sqlx::{Sqlite, SqliteConnection, Transaction};
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
@@ -13,6 +14,7 @@ use super::changes::{Changed, Kind, NewChange, Source, What, record};
 use super::index::{Indexed, drop_words, set_words};
 use super::memories::Asked;
 use crate::error::Error;
+use crate::memory::valid::first_line;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
@@ -56,13 +58,15 @@ pub struct SkillVersion {
     pub documentation: String,
     pub state: VersionState,
     pub source: Source,
-    /// It was written with content from outside in view.
+    /// It was written with content from outside in view, or after a version that was. That stays so when the owner
+    /// approves it.
     pub outside: bool,
     pub run_id: Option<i64>,
     pub created_at: OffsetDateTime,
 }
 
-/// How the runs have ended that read a version. Those without a clear verdict do not count.
+/// How the runs have ended that read a version. Those without a clear verdict do not count, nor does one that has saved
+/// a newer version, because it did not go by this one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rate {
     pub met: u32,
@@ -73,9 +77,11 @@ pub struct Rate {
 #[derive(Debug, Clone)]
 pub struct NewVersion {
     pub name: String,
-    pub summary: String,
+    /// Without one, the first line of the documentation stands in for it.
+    pub summary: Option<String>,
     pub documentation: String,
     pub source: Source,
+    /// Content from outside was in view.
     pub outside: bool,
     /// The call that saves it, if one does.
     pub asked: Option<Asked>,
@@ -90,7 +96,7 @@ pub struct Versioned {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddedVersion {
-    /// Also when the same call comes again.
+    /// Also when the same call comes again, or when the text of a model has become the owner's.
     New(Versioned),
     /// This one has the same text, and may be waiting. Something automatic is also given one that is no longer used.
     Known(Versioned),
@@ -116,12 +122,15 @@ struct Standing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct VersionStanding {
     state: VersionState,
+    /// The owner can take over the text of a model.
+    source: Source,
 }
 
 impl Store {
     /// Adds a version, and the skill if there is none of this name. It is in use at once, unless content from outside was
-    /// in view or the version in use is the owner's: then it waits, and what is in use stays. Nothing is added if the
-    /// version in use has the same text. A deleted skill comes back with the new version, but not with its earlier text.
+    /// in view or went into the version in use or into one that the run has read, or the version in use is the owner's:
+    /// then it waits, and what is in use stays. Nothing is added if the version in use has the same text; from the owner,
+    /// that makes it the owner's. A deleted skill comes back with the new version, but not with its earlier text.
     pub async fn add_version(&self, version: NewVersion, now: OffsetDateTime) -> Result<AddedVersion, Error> {
         let mut tx = self.write().await?;
         if let Some(asked) = &version.asked
@@ -139,7 +148,7 @@ impl Store {
     /// already, or when the skill is deleted.
     pub async fn choose_version(&self, skill: i64, version: u32) -> Result<bool, Error> {
         let mut tx = self.write().await?;
-        let Some(skill) = find(&mut tx, skill, None).await?.filter(Skill::is_active) else { return Ok(false) };
+        let Some(skill) = find(&mut tx, skill).await?.filter(Skill::is_active) else { return Ok(false) };
         let versions = versions_of(&mut tx, skill.id).await?;
         let wanted = |of: &&SkillVersion| of.version == version && of.state == VersionState::Approved;
         let Some(version) = versions.iter().find(wanted).filter(|of| Some(of.id) != skill.standing().version_id) else {
@@ -155,30 +164,38 @@ impl Store {
         let Some(version) = find_version(&mut tx, version).await?.filter(SkillVersion::waits) else {
             return Ok(false);
         };
-        let Some(skill) = find(&mut tx, version.skill_id, None).await?.filter(Skill::is_active) else {
+        let Some(skill) = find(&mut tx, version.skill_id).await?.filter(Skill::is_active) else {
             return Ok(false);
         };
         let items = [
-            changed_version(&version, VersionState::Approved)?,
+            changed_version(&version, VersionState::Approved, version.source)?,
             changed(&skill, Standing { version_id: Some(version.id), ..skill.standing() })?,
         ];
         self.record_by_owner(tx, What::Approved, &items).await
     }
 
-    /// False when it does not wait.
+    /// A skill that was deleted before is deleted again with the last version that waited. False when it does not wait.
     pub async fn reject_version(&self, version: i64) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let Some(version) = find_version(&mut tx, version).await?.filter(SkillVersion::waits) else {
             return Ok(false);
         };
-        let item = changed_version(&version, VersionState::Rejected)?;
-        self.record_by_owner(tx, What::Rejected, &[item]).await
+        let mut items = vec![changed_version(&version, VersionState::Rejected, version.source)?];
+        let skill = find(&mut tx, version.skill_id).await?.ok_or(Error::Impossible)?;
+        if skill.is_active()
+            && skill.current.is_none()
+            && skill.waiting == 1
+            && let Some(before) = deleted_before(&mut tx, skill.id).await?
+        {
+            items.push(changed(&skill, before)?);
+        }
+        self.record_by_owner(tx, What::Rejected, &items).await
     }
 
     /// Its versions stay. False when it is not active.
     pub async fn delete_skill(&self, id: i64) -> Result<bool, Error> {
         let mut tx = self.write().await?;
-        let Some(skill) = find(&mut tx, id, None).await?.filter(Skill::is_active) else { return Ok(false) };
+        let Some(skill) = find(&mut tx, id).await?.filter(Skill::is_active) else { return Ok(false) };
         let item = changed(&skill, Standing { state: SkillState::Deleted, ..skill.standing() })?;
         self.record_by_owner(tx, What::Deleted, &[item]).await
     }
@@ -188,7 +205,7 @@ impl Store {
     pub async fn restore_skill(&self, id: i64) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let deleted = |skill: &Skill| !skill.is_active();
-        let Some(skill) = find(&mut tx, id, None).await?.filter(deleted) else { return Ok(false) };
+        let Some(skill) = find(&mut tx, id).await?.filter(deleted) else { return Ok(false) };
         if versions_of(&mut tx, id).await?.iter().all(|version| version.state == VersionState::Rejected) {
             return Ok(false);
         }
@@ -217,7 +234,7 @@ impl Store {
     /// As [`Store::skill`], by number.
     pub async fn skill_with_id(&self, id: i64) -> Result<Option<Skill>, Error> {
         let mut tx = self.pool.begin().await?;
-        find(&mut tx, id, None).await
+        find(&mut tx, id).await
     }
 
     /// By name.
@@ -234,7 +251,7 @@ impl Store {
         )
         .fetch_all(&mut *tx)
         .await?;
-        all(&mut tx, ids, None).await
+        all(&mut tx, ids).await
     }
 
     /// Those with a version in use that the owner has written, the newest of these first, by their numbers.
@@ -248,19 +265,18 @@ impl Store {
         .await?)
     }
 
-    /// The skills that the prompt of the run was given, without those that cannot be read any more. Their rates are those
-    /// at the time `at`, because what ends while a run works must not change its prompt.
-    pub(crate) async fn shown_skills(&self, run: i64, at: Option<OffsetDateTime>) -> Result<Vec<Skill>, Error> {
-        let mut tx = self.pool.begin().await?;
-        let ids = sqlx::query_scalar!(
-            r#"SELECT s.id AS "id!" FROM shown x JOIN skills s ON s.id = x.item
-               WHERE x.run_id = ? AND x.kind = 'skill' AND s.state = 'active' AND s.version_id IS NOT NULL
-               ORDER BY x.place"#,
-            run
+    /// The versions that were written with content from outside in view and that a model can have been given: in a
+    /// prompt, in what it has read, or in what it has found, which nothing keeps.
+    pub(crate) async fn versions_from_outside(&self) -> Result<Vec<SkillVersion>, Error> {
+        Ok(sqlx::query_as!(
+            SkillVersion,
+            r#"SELECT id AS "id!", skill_id, version AS "version: u32", summary, documentation,
+                      state AS "state: VersionState", source AS "source: Source", outside AS "outside: bool", run_id,
+                      created_at AS "created_at: OffsetDateTime"
+               FROM skill_versions WHERE outside AND state <> 'waiting'"#
         )
-        .fetch_all(&mut *tx)
-        .await?;
-        all(&mut tx, ids, at).await
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// The newest first.
@@ -292,6 +308,10 @@ impl Skill {
 }
 
 impl SkillVersion {
+    fn standing(&self) -> VersionStanding {
+        VersionStanding { state: self.state, source: self.source }
+    }
+
     fn waits(&self) -> bool {
         self.state == VersionState::Waiting
     }
@@ -305,35 +325,55 @@ async fn add(db: &mut SqliteConnection, new: NewVersion, now: OffsetDateTime) ->
         Some(skill) => versions_of(db, skill.id).await?,
         None => Vec::new(),
     };
-    let same = |of: &&SkillVersion| of.summary == new.summary && of.documentation == new.documentation;
+    let summary = new.summary.clone().unwrap_or_else(|| first_line(&new.documentation));
+    // Without a summary, nothing is said against the one that is there.
+    let same = |of: &&SkillVersion| {
+        of.documentation == new.documentation && new.summary.as_ref().is_none_or(|summary| of.summary == *summary)
+    };
     let known = if let Some(current) = in_use.as_ref().filter(same) {
         Some(current)
     } else if new.source.is_automatic() {
         // Nobody has asked for what was replaced, rejected or deleted to come back.
         versions.iter().find(same)
-    } else if new.source != Source::Owner && is_active {
+    } else if is_active {
         versions.iter().filter(|version| version.waits()).find(same)
     } else {
         None
     };
     if let Some((skill, version)) = there.clone().zip(known) {
+        if new.source == Source::Owner && (version.source, version.state) != (Source::Owner, VersionState::Approved) {
+            return taken_over(db, &skill, version, now).await.map(AddedVersion::New);
+        }
         return Ok(AddedVersion::Known(Versioned { skill, version: version.clone() }));
     }
 
     let of_owner = in_use.as_ref().is_some_and(|version| version.source == Source::Owner);
-    let waits = new.source != Source::Owner && (new.outside || of_owner);
+    let follows_outside = in_use.as_ref().is_some_and(|version| version.outside)
+        || match &new.asked {
+            Some(asked) => has_read_outside(db, asked.run).await?,
+            None => false,
+        };
+    // What a model writes after it has read such a text can be that text again. What the owner writes is the owner's.
+    let outside = new.outside || new.source != Source::Owner && follows_outside;
+    let waits = new.source != Source::Owner && (outside || of_owner);
     let state = if waits { VersionState::Waiting } else { VersionState::Approved };
     let id = match &there {
         Some(skill) => skill.id,
         None => insert_skill(db, &new.name, now).await?,
     };
     let number = versions.first().map_or(1, |newest| newest.version + 1);
-    let version = insert_version(db, id, number, &new, state, now).await?;
+    let version =
+        insert_version(db, id, number, &NewVersion { summary: Some(summary), outside, ..new.clone() }, state, now)
+            .await?;
 
     let version_id = if waits { in_use.map(|version| version.id) } else { Some(version) };
     let after = Standing { state: SkillState::Active, version_id };
-    let added =
-        Changed { kind: Kind::Version, item: version, before: None, after: written(VersionStanding { state })? };
+    let added = Changed {
+        kind: Kind::Version,
+        item: version,
+        before: None,
+        after: written(VersionStanding { state, source: new.source })?,
+    };
     let mut items = vec![added];
     match &there {
         None => items.push(Changed { kind: Kind::Skill, item: id, before: None, after: written(after)? }),
@@ -344,6 +384,47 @@ async fn add(db: &mut SqliteConnection, new: NewVersion, now: OffsetDateTime) ->
     let what = if is_active { What::Edited } else { What::Added };
     record(db, NewChange { what, by: new.source, run, undoes: None, now }, &items).await?;
     versioned(db, version).await.map(AddedVersion::New)
+}
+
+/// The owner has written what a model had saved, so that is the owner's now, and in use.
+async fn taken_over(
+    db: &mut SqliteConnection,
+    skill: &Skill,
+    version: &SkillVersion,
+    now: OffsetDateTime,
+) -> Result<Versioned, Error> {
+    let mut items = vec![changed_version(version, VersionState::Approved, Source::Owner)?];
+    let after = Standing { version_id: Some(version.id), ..skill.standing() };
+    if skill.standing() != after {
+        items.push(changed(skill, after)?);
+    }
+    record(db, NewChange::by_owner(What::Edited, now), &items).await?;
+    versioned(db, version.id).await
+}
+
+async fn has_read_outside(db: &mut SqliteConnection, run: i64) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM skill_versions v JOIN skill_reads x ON x.version_id = v.id
+                          WHERE v.outside AND x.run_id = ?) AS "read!: bool""#,
+        run
+    )
+    .fetch_one(db)
+    .await?)
+}
+
+/// How the skill was before a new version brought it back. Nothing if it was not deleted, or if the owner has brought it
+/// back.
+async fn deleted_before(db: &mut SqliteConnection, skill: i64) -> Result<Option<Standing>, Error> {
+    let last = sqlx::query!(
+        r#"SELECT c.before AS "before!: Json<Value>", h.what AS "what: What"
+           FROM changed c JOIN changes h ON h.id = c.change_id
+           WHERE c.kind = 'skill' AND c.item = ? AND c.before ->> 'state' = 'deleted'
+           ORDER BY c.change_id DESC LIMIT 1"#,
+        skill
+    )
+    .fetch_optional(db)
+    .await?;
+    last.filter(|last| last.what != What::Restored).map(|last| read(&last.before)).transpose()
 }
 
 /// Its state counts only once `record` has it.
@@ -411,7 +492,7 @@ pub(super) async fn saved_by(
 
 async fn versioned(db: &mut SqliteConnection, version: i64) -> Result<Versioned, Error> {
     let version = find_version(db, version).await?.ok_or(Error::Impossible)?;
-    let skill = find(db, version.skill_id, None).await?.ok_or(Error::Impossible)?;
+    let skill = find(db, version.skill_id).await?.ok_or(Error::Impossible)?;
     Ok(Versioned { skill, version })
 }
 
@@ -419,34 +500,33 @@ async fn named(db: &mut SqliteConnection, name: &str) -> Result<Option<Skill>, E
     let id =
         sqlx::query_scalar!(r#"SELECT id AS "id!" FROM skills WHERE name = ?"#, name).fetch_optional(&mut *db).await?;
     match id {
-        Some(id) => find(db, id, None).await,
+        Some(id) => find(db, id).await,
         None => Ok(None),
     }
 }
 
-async fn all(db: &mut SqliteConnection, ids: Vec<i64>, at: Option<OffsetDateTime>) -> Result<Vec<Skill>, Error> {
+async fn all(db: &mut SqliteConnection, ids: Vec<i64>) -> Result<Vec<Skill>, Error> {
     let mut skills = Vec::with_capacity(ids.len());
     for id in ids {
-        skills.extend(find(db, id, at).await?);
+        skills.extend(find(db, id).await?);
     }
     Ok(skills)
 }
 
-/// With `at`, only runs that had ended by then count for the rate.
-async fn find(db: &mut SqliteConnection, id: i64, at: Option<OffsetDateTime>) -> Result<Option<Skill>, Error> {
-    let at = at.map(|at| at.to_offset(UtcOffset::UTC));
+pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Skill>, Error> {
     let Some(row) = sqlx::query!(
         r#"SELECT s.id AS "id!", name, state AS "state: SkillState", version_id,
                   (SELECT COUNT(*) FROM skill_versions WHERE skill_id = s.id AND state = 'waiting') AS "waiting!: u32",
                   (SELECT COUNT(*) FROM skill_reads x JOIN runs r ON r.id = x.run_id
                    WHERE x.version_id = s.version_id AND r.verdict = 'met'
-                     AND (?2 IS NULL OR julianday(r.ended_at) <= julianday(?2))) AS "met!: u32",
+                     AND NOT EXISTS (SELECT 1 FROM skill_versions n WHERE n.run_id = r.id AND n.skill_id = s.id
+                                                                      AND n.id > x.version_id)) AS "met!: u32",
                   (SELECT COUNT(*) FROM skill_reads x JOIN runs r ON r.id = x.run_id
                    WHERE x.version_id = s.version_id AND r.verdict = 'not_met'
-                     AND (?2 IS NULL OR julianday(r.ended_at) <= julianday(?2))) AS "not_met!: u32"
-           FROM skills s WHERE s.id = ?1"#,
-        id,
-        at
+                     AND NOT EXISTS (SELECT 1 FROM skill_versions n WHERE n.run_id = r.id AND n.skill_id = s.id
+                                                                      AND n.id > x.version_id)) AS "not_met!: u32"
+           FROM skills s WHERE s.id = ?"#,
+        id
     )
     .fetch_optional(&mut *db)
     .await?
@@ -461,7 +541,7 @@ async fn find(db: &mut SqliteConnection, id: i64, at: Option<OffsetDateTime>) ->
     Ok(Some(Skill { id: row.id, name: row.name, state: row.state, current, waiting: row.waiting, rate }))
 }
 
-async fn find_version(db: &mut SqliteConnection, id: i64) -> Result<Option<SkillVersion>, Error> {
+pub(super) async fn find_version(db: &mut SqliteConnection, id: i64) -> Result<Option<SkillVersion>, Error> {
     Ok(sqlx::query_as!(
         SkillVersion,
         r#"SELECT id AS "id!", skill_id, version AS "version: u32", summary, documentation,
@@ -493,9 +573,9 @@ fn changed(skill: &Skill, after: Standing) -> Result<Changed, Error> {
     Ok(Changed { kind: Kind::Skill, item: skill.id, before, after: written(after)? })
 }
 
-fn changed_version(version: &SkillVersion, state: VersionState) -> Result<Changed, Error> {
-    let before = Some(written(VersionStanding { state: version.state })?);
-    Ok(Changed { kind: Kind::Version, item: version.id, before, after: written(VersionStanding { state })? })
+fn changed_version(version: &SkillVersion, state: VersionState, source: Source) -> Result<Changed, Error> {
+    let before = Some(written(version.standing())?);
+    Ok(Changed { kind: Kind::Version, item: version.id, before, after: written(VersionStanding { state, source })? })
 }
 
 fn written(standing: impl Serialize) -> Result<Value, Error> {
@@ -507,11 +587,11 @@ fn read<'a, T: Deserialize<'a>>(standing: &'a Value) -> Result<T, Error> {
 }
 
 pub(super) async fn standing(db: &mut SqliteConnection, id: i64) -> Result<Option<Value>, Error> {
-    find(db, id, None).await?.map(|skill| written(skill.standing())).transpose()
+    find(db, id).await?.map(|skill| written(skill.standing())).transpose()
 }
 
 pub(super) async fn version_standing(db: &mut SqliteConnection, id: i64) -> Result<Option<Value>, Error> {
-    find_version(db, id).await?.map(|version| written(VersionStanding { state: version.state })).transpose()
+    find_version(db, id).await?.map(|version| written(version.standing())).transpose()
 }
 
 /// Only for `record`. The words of a skill are in the index exactly while a version is in use, and are those of it.
@@ -545,8 +625,8 @@ pub(super) async fn set_standing(db: &mut SqliteConnection, id: i64, standing: &
 
 /// Only for `record`.
 pub(super) async fn set_version_standing(db: &mut SqliteConnection, id: i64, standing: &Value) -> Result<(), Error> {
-    let VersionStanding { state } = read(standing)?;
-    sqlx::query!("UPDATE skill_versions SET state = ? WHERE id = ?", state, id).execute(db).await?;
+    let VersionStanding { state, source } = read(standing)?;
+    sqlx::query!("UPDATE skill_versions SET state = ?, source = ? WHERE id = ?", state, source, id).execute(db).await?;
     Ok(())
 }
 
@@ -556,14 +636,14 @@ pub(super) fn taken_back() -> Result<Value, Error> {
 }
 
 /// As [`taken_back`], of a version.
-pub(super) fn version_taken_back() -> Result<Value, Error> {
-    written(VersionStanding { state: VersionState::Rejected })
+pub(super) fn version_taken_back(standing: &Value) -> Result<Value, Error> {
+    written(VersionStanding { state: VersionState::Rejected, ..read(standing)? })
 }
 
 /// Refuses a change that puts a version in use which is not approved. An undo could, when what it goes back to was taken
 /// back in between.
 pub(super) async fn check_in_use(db: &mut SqliteConnection, skill: i64) -> Result<(), Error> {
-    let Some(Skill { name, current: Some(version), .. }) = find(db, skill, None).await? else { return Ok(()) };
+    let Some(Skill { name, current: Some(version), .. }) = find(db, skill).await? else { return Ok(()) };
     if version.state == VersionState::Approved && version.skill_id == skill {
         return Ok(());
     }
