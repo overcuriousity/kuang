@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use oc_kit::OcError;
 use time::OffsetDateTime;
 use tokio::time::Instant;
 
@@ -16,7 +17,7 @@ use crate::config::Settings;
 use crate::error::Error;
 use crate::llm::LlmError;
 use crate::store::Store;
-use crate::store::index::Indexed;
+use crate::store::index::{Indexed, NewVector};
 
 /// How often each job is asked when nothing wakes the loop.
 const LONGEST: Duration = Duration::from_secs(60);
@@ -25,12 +26,17 @@ const SHORTEST: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE_MINUTES: u64 = 60;
 /// How many messages are indexed in one transaction.
 const MESSAGES: u32 = 500;
+/// How often in a row a job may say that it did something. That much work done at once is followed by a pause too.
+const MOST_IN_A_ROW: u32 = 1000;
+/// How often a text may fail alone, each time after a pause, before it is left out.
+const MOST_FAILURES: u32 = 3;
 /// A text that every embeddings model takes.
 const PROBE: &str = "test";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Did {
-    /// It is asked again after the others have had their turn.
+    /// It is asked again at once, after the others have had their turn. So it must have come closer to its end, by what
+    /// it has saved or by what it has given up. Said a thousand times in a row, it counts as an error.
     Something,
     /// It is asked again when something wakes the loop, and after a minute at the latest.
     Nothing,
@@ -110,7 +116,7 @@ pub struct Librarian {
 impl Librarian {
     pub fn start(LibrarianParts { store, jobs }: LibrarianParts) -> Self {
         let starts_over = Arc::new(AtomicBool::new(false));
-        let jobs = jobs.into_iter().map(|job| Turn { job, failures: 0, not_before: None }).collect();
+        let jobs = jobs.into_iter().map(|job| Turn { job, failures: 0, in_a_row: 0, not_before: None }).collect();
         let rounds = Rounds { store: store.clone(), jobs, starts_over: starts_over.clone() };
         Self { looping: Looping::start("librarian", rounds.go_on()), store, starts_over }
     }
@@ -137,6 +143,8 @@ struct Turn {
     job: Box<dyn AnyJob>,
     /// Since it last ended well.
     failures: u32,
+    /// How often it did something since it last did not.
+    in_a_row: u32,
     not_before: Option<Instant>,
 }
 
@@ -155,7 +163,14 @@ impl Rounds {
     async fn round(&mut self) -> Duration {
         if self.starts_over.swap(false, Ordering::Acquire) {
             for turn in &mut self.jobs {
-                turn.job.start_over();
+                let job = &turn.job;
+                let done = guarded(async {
+                    job.start_over();
+                    Ok(())
+                });
+                if let Err(error) = done.await {
+                    tracing::error!(job = job.name(), ?error, "a job of the librarian could not start over");
+                }
                 (turn.failures, turn.not_before) = (0, None);
             }
         }
@@ -174,7 +189,15 @@ impl Turn {
         {
             return left;
         }
-        match guarded(async { self.job.next(OffsetDateTime::now_utc()).await }).await {
+        let did = guarded(async { self.job.next(OffsetDateTime::now_utc()).await }).await;
+        self.in_a_row = if matches!(did, Ok(Did::Something)) { self.in_a_row + 1 } else { 0 };
+        let did = if self.in_a_row < MOST_IN_A_ROW {
+            did
+        } else {
+            self.in_a_row = 0;
+            Err(OcError::internal("it was busy for too long without a pause").into())
+        };
+        match did {
             Ok(did) => {
                 (self.failures, self.not_before) = (0, None);
                 match did {
@@ -221,70 +244,117 @@ impl Job for Messages {
 }
 
 /// Has the vectors made that are missing.
+///
+/// When a batch fails, any of its texts can be the reason, and some even end the endpoint. So each of them is doubtful
+/// from then on and is sent alone, after all others. One that is refused is left out at once. Any other failure can
+/// pass, so it is followed by a pause, and only the third one of the same text leaves it out.
 pub struct Vectors {
     store: Store,
     embedder: Arc<Embedder>,
     kinds: Vec<Indexed>,
-    /// The texts that the endpoint does not take. Only in memory, so that a restart, perhaps with other settings, tries
-    /// them once more. With the text, because that of a skill changes.
-    refused: Mutex<HashMap<(Indexed, i64), String>>,
+    /// Only in memory, so that a restart, perhaps with other settings, tries all of them once more.
+    doubtful: Mutex<HashMap<(Indexed, i64), Doubt>>,
+}
+
+struct Doubt {
+    /// That of a skill changes, and then the doubt is over.
+    text: String,
+    /// Alone, while the endpoint took another text. From [`MOST_FAILURES`] on it is left out.
+    failures: u32,
+}
+
+/// What has no vector.
+struct Missing {
+    kind: Indexed,
+    item: i64,
+    text: String,
 }
 
 impl Vectors {
     pub fn new(store: Store, embedder: Arc<Embedder>, kinds: Vec<Indexed>) -> Self {
-        Self { store, embedder, kinds, refused: Mutex::default() }
+        Self { store, embedder, kinds, doubtful: Mutex::default() }
     }
 
-    fn refused(&self) -> MutexGuard<'_, HashMap<(Indexed, i64), String>> {
-        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    fn doubtful(&self) -> MutexGuard<'_, HashMap<(Indexed, i64), Doubt>> {
+        self.doubtful.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// One batch of those that were not refused.
-    async fn missing(&self, kind: Indexed) -> Result<Vec<(i64, String)>, Error> {
-        let batch = self.embedder.batch();
-        // The refused ones are among the oldest that are missing, so without room for them they would hide the others.
-        let most = u32::try_from(batch + self.refused().len()).unwrap_or(u32::MAX);
-        let mut missing = self.store.missing_vectors(kind, self.embedder.model(), most).await?;
-        let refused = self.refused();
-        missing.retain(|(item, text)| refused.get(&(kind, *item)) != Some(text));
-        missing.truncate(batch);
-        Ok(missing)
+    /// How often this text has failed, or nothing if there is no doubt about it.
+    fn failures(&self, missing: &Missing) -> Option<u32> {
+        let doubtful = self.doubtful();
+        let doubt = doubtful.get(&(missing.kind, missing.item)).filter(|doubt| doubt.text == missing.text)?;
+        Some(doubt.failures)
     }
 
-    async fn make(&self, kind: Indexed, batch: Vec<(i64, String)>) -> Result<(), Error> {
-        let (items, texts): (Vec<i64>, Vec<String>) = batch.into_iter().unzip();
-        match self.embedder.documents(&texts).await {
-            Ok(vectors) => {
-                for (item, vector) in items.into_iter().zip(vectors) {
-                    self.store.set_vector(kind, item, self.embedder.model(), &vector).await?;
-                }
-                Ok(())
-            }
-            Err(error) if can_be_the_text(&error) => self.make_one_by_one(kind, items, texts).await,
-            Err(error) => Err(failure(&error)),
+    fn doubt(&self, Missing { kind, item, text }: Missing, failures: u32) {
+        self.doubtful().insert((kind, item), Doubt { text, failures });
+    }
+
+    /// The oldest of this kind, enough for one batch besides those that are doubtful.
+    async fn missing(&self, kind: Indexed) -> Result<Vec<Missing>, Error> {
+        let most = u32::try_from(self.embedder.batch() + self.doubtful().len()).unwrap_or(u32::MAX);
+        let missing = self.store.missing_vectors(kind, self.embedder.model(), most).await?;
+        Ok(missing.into_iter().map(|(item, text)| Missing { kind, item, text }).collect())
+    }
+
+    /// They are all of one kind.
+    async fn ask(&self, texts: &[Missing]) -> Result<Result<(), LlmError>, Error> {
+        let asked: Vec<String> = texts.iter().map(|missing| missing.text.clone()).collect();
+        let vectors = match self.embedder.documents(&asked).await {
+            Ok(vectors) => vectors,
+            Err(error) => return Ok(Err(error)),
+        };
+        let vectors: Vec<_> = texts
+            .iter()
+            .zip(vectors)
+            .map(|(Missing { kind, item, text }, vector)| NewVector { kind: *kind, item: *item, text, vector })
+            .collect();
+        self.store.set_vectors(self.embedder.model(), &vectors).await?;
+        Ok(Ok(()))
+    }
+
+    /// The batch is not empty.
+    async fn make(&self, mut batch: Vec<Missing>) -> Result<(), Error> {
+        let Err(error) = self.ask(&batch).await? else { return Ok(()) };
+        let blame = Blame::of(&error);
+        if blame == Blame::Endpoint {
+            return Err(failure(&error));
         }
+        let first = batch.remove(0);
+        for missing in batch {
+            self.doubt(missing, 0);
+        }
+        if blame == Blame::Text {
+            return self.make_alone(first, 0).await;
+        }
+        self.doubt(first, 0);
+        Err(failure(&error))
     }
 
-    /// Finds out which of the texts is refused.
-    async fn make_one_by_one(&self, kind: Indexed, items: Vec<i64>, texts: Vec<String>) -> Result<(), Error> {
-        // An endpoint that takes nothing at all, such as one with another model, says nothing about these texts.
-        self.embedder.documents(&[PROBE.to_owned()]).await.map_err(|error| failure(&error))?;
-        for (item, text) in items.into_iter().zip(texts) {
-            match self.embedder.documents(std::slice::from_ref(&text)).await {
-                Ok(vectors) => {
-                    for vector in vectors {
-                        self.store.set_vector(kind, item, self.embedder.model(), &vector).await?;
-                    }
-                }
-                Err(error) if can_be_the_text(&error) => {
-                    let error = sentence(&error);
-                    tracing::warn!(?kind, item, error, "has no vector until the next start or /rebuild-index");
-                    self.refused().insert((kind, item), text);
-                }
-                Err(error) => return Err(failure(&error)),
-            }
+    async fn make_alone(&self, missing: Missing, failures: u32) -> Result<(), Error> {
+        let (kind, item) = (missing.kind, missing.item);
+        // An endpoint that takes nothing at all, such as one with another model, says nothing about this text. Asked
+        // before, because it may be the text that ends the endpoint.
+        if let Err(error) = self.embedder.documents(&[PROBE.to_owned()]).await {
+            self.doubt(missing, failures);
+            return Err(failure(&error));
         }
-        Ok(())
+        let Err(error) = self.ask(std::slice::from_ref(&missing)).await? else {
+            self.doubtful().remove(&(kind, item));
+            return Ok(());
+        };
+        let blame = Blame::of(&error);
+        let failures = match blame {
+            Blame::Text => MOST_FAILURES,
+            Blame::Unclear => failures + 1,
+            Blame::Endpoint => failures,
+        };
+        self.doubt(missing, failures);
+        if failures >= MOST_FAILURES {
+            let error = sentence(&error);
+            tracing::warn!(?kind, item, error, "has no vector until the next start or /rebuild-index");
+        }
+        if blame == Blame::Text { Ok(()) } else { Err(failure(&error)) }
     }
 }
 
@@ -293,29 +363,54 @@ impl Job for Vectors {
         "vectors"
     }
 
+    /// Sends one batch, or one text alone, so that the other jobs wait for one slow answer at most.
     async fn next(&self, _now: OffsetDateTime) -> Result<Did, Error> {
+        let mut doubtful = Vec::new();
         for kind in &self.kinds {
-            let batch = self.missing(*kind).await?;
+            let mut batch = Vec::new();
+            for missing in self.missing(*kind).await? {
+                match self.failures(&missing) {
+                    None => batch.push(missing),
+                    Some(failures) if failures < MOST_FAILURES => doubtful.push((failures, missing)),
+                    Some(_) => {}
+                }
+            }
             if !batch.is_empty() {
-                self.make(*kind, batch).await?;
+                batch.truncate(self.embedder.batch());
+                self.make(batch).await?;
                 return Ok(Did::Something);
             }
         }
-        Ok(Did::Nothing)
+        let Some((failures, missing)) = doubtful.into_iter().min_by_key(|(failures, _)| *failures) else {
+            return Ok(Did::Nothing);
+        };
+        self.make_alone(missing, failures).await?;
+        Ok(Did::Something)
     }
 
     fn start_over(&self) {
-        self.refused().clear();
+        self.doubtful().clear();
     }
 }
 
-/// Whether another text could have an answer. Some servers say 500 to one that is too long, or give a vector that is
-/// not one; and many long texts can take too long together.
-fn can_be_the_text(error: &LlmError) -> bool {
-    match error {
-        LlmError::ContextTooLarge | LlmError::BadResponse(_) | LlmError::TimedOut => true,
-        LlmError::Status(status) => matches!(status, 400 | 413 | 422 | 500),
-        LlmError::RateLimited { .. } | LlmError::Unauthorized | LlmError::Unreachable => false,
+/// What a failed request says about the texts in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blame {
+    /// One of them is refused.
+    Text,
+    /// The endpoint has not looked at any.
+    Endpoint,
+    /// It can be a bad moment of the endpoint, or a text that it cannot cope with.
+    Unclear,
+}
+
+impl Blame {
+    fn of(error: &LlmError) -> Self {
+        match error {
+            LlmError::ContextTooLarge | LlmError::Status(400 | 413 | 422) => Self::Text,
+            LlmError::RateLimited { .. } | LlmError::Unauthorized | LlmError::Unreachable => Self::Endpoint,
+            LlmError::TimedOut | LlmError::BadResponse(_) | LlmError::Status(_) => Self::Unclear,
+        }
     }
 }
 

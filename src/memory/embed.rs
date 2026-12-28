@@ -28,6 +28,11 @@ pub struct Embedder {
 
 impl Embedder {
     pub fn new(settings: &Embeddings, redactor: Redactor) -> Result<Self, Error> {
+        Self::with_limit(settings, redactor, DOCUMENTS)
+    }
+
+    /// `limit` is for each request with documents.
+    pub fn with_limit(settings: &Embeddings, redactor: Redactor, limit: Duration) -> Result<Self, Error> {
         const NAME: &str = "app.memory.embeddings";
         let http = |limit| {
             let url = endpoint(NAME, Some(settings.base_url.clone()), &["embeddings"])?;
@@ -38,7 +43,7 @@ impl Embedder {
             Some(dimensions) => format!("{}@{dimensions}", settings.model),
             None => settings.model.clone(),
         };
-        Ok(Self { queries: http(QUERY)?, documents: http(DOCUMENTS)?, settings: settings.clone(), model, redactor })
+        Ok(Self { queries: http(QUERY)?, documents: http(limit)?, settings: settings.clone(), model, redactor })
     }
 
     /// What vectors are kept under. Those of two models cannot be compared.

@@ -29,16 +29,24 @@ const MOST_BYTES: usize = 1_000_000;
 /// What there is to find, and what is still to be done for that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexStatus {
-    /// Active ones.
-    pub memories: u32,
-    /// Active ones with a version in use.
-    pub skills: u32,
+    /// Active ones. Nothing when memory is off.
+    pub memories: Option<u32>,
+    /// Active ones with a version in use. Nothing when skills are off.
+    pub skills: Option<u32>,
     /// Of the owner's messages, those that are not indexed yet.
     pub messages: u32,
     /// What cannot be found by meaning yet, or not at all because the endpoint refuses the text.
     pub missing_vectors: u32,
     /// Memories and versions of skills that the owner has not decided about.
     pub waiting: u32,
+}
+
+/// The vector of a text, which has length 1.
+pub(crate) struct NewVector<'a> {
+    pub(crate) kind: Indexed,
+    pub(crate) item: i64,
+    pub(crate) text: &'a str,
+    pub(crate) vector: Vec<f32>,
 }
 
 /// The same statement for the table of the kind. A name cannot be bound, and only a literal is checked when it is built.
@@ -187,7 +195,7 @@ impl Store {
         Ok(())
     }
 
-    /// Only what is among `kinds` counts as still to be done, and vectors only with a `model`.
+    /// Only what is among `kinds` counts, and vectors only with a `model`.
     pub async fn index_status(
         &self,
         username: &str,
@@ -200,8 +208,9 @@ impl Store {
         Ok(sqlx::query_as!(
             IndexStatus,
             r#"SELECT
-                 (SELECT COUNT(*) FROM memories WHERE state = 'active') AS "memories!: u32",
-                 (SELECT COUNT(*) FROM skills WHERE state = 'active' AND version_id IS NOT NULL) AS "skills!: u32",
+                 CASE WHEN ?3 THEN (SELECT COUNT(*) FROM memories WHERE state = 'active') END AS "memories?: u32",
+                 CASE WHEN ?4 THEN (SELECT COUNT(*) FROM skills WHERE state = 'active' AND version_id IS NOT NULL)
+                 END AS "skills?: u32",
                  (SELECT COUNT(*) FROM messages m
                   WHERE ?1 AND id > (SELECT last_message FROM index_state) AND role IN ('user','assistant')
                     AND NOT hidden
@@ -215,9 +224,9 @@ impl Store {
                     WHERE ?4 AND ?5 IS NOT NULL AND state = 'active' AND version_id IS NOT NULL
                       AND NOT EXISTS (SELECT 1 FROM vectors WHERE kind = 'skill' AND item = s.id AND model = ?5)
                  ) AS "missing_vectors!: u32",
-                 (SELECT COUNT(*) FROM memories WHERE state = 'waiting')
+                 (SELECT COUNT(*) FROM memories WHERE ?3 AND state = 'waiting')
                  + (SELECT COUNT(*) FROM skill_versions v JOIN skills s ON s.id = v.skill_id
-                    WHERE v.state = 'waiting' AND s.state = 'active') AS "waiting!: u32""#,
+                    WHERE ?4 AND v.state = 'waiting' AND s.state = 'active') AS "waiting!: u32""#,
             of_messages,
             username,
             of_memories,
@@ -343,6 +352,37 @@ impl Store {
         )
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// Saves those whose item is in use and still has the text that the vector is of. The others may have changed while
+    /// the model was asked, and are missing again if they are still in use.
+    pub(crate) async fn set_vectors(&self, model: &str, vectors: &[NewVector<'_>]) -> Result<(), Error> {
+        let mut tx = self.write().await?;
+        for NewVector { kind, item, text, vector } in vectors {
+            let vector: Vec<u8> = vector.iter().flat_map(|number| number.to_le_bytes()).collect();
+            sqlx::query!(
+                "INSERT INTO vectors (kind, item, model, vector)
+                 SELECT ?1, ?2, ?3, ?4
+                 WHERE CASE ?1
+                       WHEN 'memory' THEN
+                         EXISTS (SELECT 1 FROM memories WHERE id = ?2 AND state = 'active' AND content = ?5)
+                       WHEN 'skill' THEN
+                         EXISTS (SELECT 1 FROM skills s JOIN skill_versions v ON v.id = s.version_id
+                                 WHERE s.id = ?2 AND s.state = 'active'
+                                   AND s.name || char(10) || v.summary || char(10) || v.documentation = ?5)
+                       ELSE FALSE END
+                 ON CONFLICT (kind, item) DO UPDATE SET model = excluded.model, vector = excluded.vector",
+                kind,
+                item,
+                model,
+                vector,
+                text
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 

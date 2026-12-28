@@ -4,7 +4,7 @@
 
 mod support;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ use kuang::tools::redact::Redactor;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use support::engine::{Fixture, engine, engine_with, reply, run_id};
-use support::model_server::{ModelServer, Reply};
+use support::model_server::{ModelServer, Reply, Script};
 use support::{TestStore, add_user, store};
 use time::OffsetDateTime;
 use tokio::time::Instant;
@@ -53,7 +53,7 @@ fn vectors_of(store: &Store, settings: &Embeddings) -> Vectors {
 fn endpoint(body: &Value) -> (Duration, Reply) {
     let texts: Vec<&str> = body["input"].as_array().unwrap().iter().map(|text| text.as_str().unwrap()).collect();
     if texts.iter().any(|text| text.contains("unreadable")) {
-        return (Duration::ZERO, Reply::Status(500, r#"{"error": "cannot be read"}"#.into()));
+        return (Duration::ZERO, Reply::Status(400, r#"{"error": "cannot be read"}"#.into()));
     }
     let vector = |(index, text): (usize, &&str)| json!({"index": index, "embedding": [text.len(), 1.0]});
     let data: Vec<Value> = texts.iter().enumerate().map(vector).collect();
@@ -295,17 +295,193 @@ async fn a_refused_text_does_not_stop_the_others() {
 
 #[tokio::test]
 async fn an_endpoint_that_refuses_everything_is_no_reason_to_leave_a_text_out() {
+    let refuses = |_: &Value| (Duration::ZERO, Reply::Status(400, "{}".into()));
+    // After a refusal each text could be the reason, so the probe is sent. A failure can pass.
+    for (script, status, requests) in [(refuses as Script, 400, 2), (broken, 500, 1)] {
+        let (t, server) = (store().await, ModelServer::start().await);
+        server.follow(script);
+        let ids =
+            [remember(&t.store, "The user likes tea.", false).await, remember(&t.store, "Tom is a cat.", false).await];
+        let job = vectors_of(&t.store, &embeddings(server.url()));
+        let error = job.next(OffsetDateTime::now_utc()).await.unwrap_err().to_string();
+        assert_eq!(error, format!("The embeddings endpoint answered with status {status}. Check its log."));
+        assert_eq!(server.requests().len(), requests, "not each text alone");
+        for _ in 0..5 {
+            job.next(OffsetDateTime::now_utc()).await.unwrap_err();
+        }
+        server.follow(endpoint);
+        finish(&job).await;
+        assert_eq!(with_vectors(&t).await, ids);
+    }
+}
+
+/// Whether one of the texts of the request says this.
+fn says(body: &Value, word: &str) -> bool {
+    body["input"].as_array().unwrap().iter().any(|text| text.as_str().unwrap().contains(word))
+}
+
+/// As the librarian does it after each pause: until nothing is left to do. How often there was an error.
+async fn persist(job: &impl Job) -> usize {
+    let mut errors = 0;
+    for _ in 0..100 {
+        match job.next(OffsetDateTime::now_utc()).await {
+            Ok(Did::Nothing) => return errors,
+            Ok(_) => {}
+            Err(_) => errors += 1,
+        }
+    }
+    panic!("the job does not end");
+}
+
+/// The first failure is that of the batch, the second that of the text alone.
+#[tokio::test]
+async fn a_failure_that_passes_leaves_no_text_without_a_vector() {
+    const LIMIT: Duration = Duration::from_millis(500);
+    fn times_out(body: &Value) -> (Duration, Reply) {
+        static TIMES: AtomicUsize = AtomicUsize::new(0);
+        let fails = says(body, "tea") && TIMES.fetch_add(1, Ordering::Relaxed) < 2;
+        if fails { (LIMIT * 2, Reply::Empty) } else { endpoint(body) }
+    }
+    fn breaks_off(body: &Value) -> (Duration, Reply) {
+        static TIMES: AtomicUsize = AtomicUsize::new(0);
+        let fails = says(body, "tea") && TIMES.fetch_add(1, Ordering::Relaxed) < 2;
+        if fails { (Duration::ZERO, Reply::Cut(10)) } else { endpoint(body) }
+    }
+    for script in [times_out as Script, breaks_off] {
+        let (t, server) = (store().await, ModelServer::start().await);
+        server.follow(script);
+        let ids =
+            [remember(&t.store, "The user likes tea.", false).await, remember(&t.store, "Tom is a cat.", false).await];
+        let embedder = Embedder::with_limit(&embeddings(server.url()), Redactor::new([]), LIMIT).unwrap();
+        let job = Vectors::new(t.store.clone(), Arc::new(embedder), BOTH.to_vec());
+        job.next(OffsetDateTime::now_utc()).await.unwrap_err();
+        assert_eq!(server.requests().len(), 1, "the other jobs have their turn first");
+        assert_eq!(persist(&job).await, 1);
+        assert_eq!(with_vectors(&t).await, ids);
+    }
+}
+
+#[tokio::test]
+async fn a_text_that_fails_again_and_again_is_left_out_in_the_end() {
+    fn fails(body: &Value) -> (Duration, Reply) {
+        if says(body, "tea") { broken(body) } else { endpoint(body) }
+    }
     let (t, server) = (store().await, ModelServer::start().await);
-    server.follow(broken);
+    server.follow(fails);
+    remember(&t.store, "The user likes tea.", false).await;
+    let good = remember(&t.store, "Tom is a cat.", false).await;
+    let job = vectors_of(&t.store, &embeddings(server.url()));
+    assert_eq!(persist(&job).await, 4, "in the batch and three times alone");
+    assert_eq!(with_vectors(&t).await, [good]);
+    assert_eq!(server.requests().iter().filter(|body| says(body, "tea")).count(), 4);
+}
+
+#[tokio::test]
+async fn a_text_that_crashes_the_endpoint_does_not_stop_the_others() {
+    /// The one request after a crash finds the endpoint not ready yet.
+    fn crashes(body: &Value) -> (Duration, Reply) {
+        static DOWN: AtomicBool = AtomicBool::new(false);
+        if DOWN.swap(false, Ordering::Relaxed) {
+            return (Duration::ZERO, Reply::Status(503, "{}".into()));
+        }
+        if says(body, "crash") {
+            DOWN.store(true, Ordering::Relaxed);
+            return (Duration::ZERO, Reply::Cut(0));
+        }
+        endpoint(body)
+    }
+    let (t, server) = (store().await, ModelServer::start().await);
+    server.follow(crashes);
+    remember(&t.store, "This makes it crash.", false).await;
+    let mut good = Vec::new();
+    for n in 0..5 {
+        good.push(remember(&t.store, &format!("The user has {n} cats."), false).await);
+    }
+    let job = vectors_of(&t.store, &Embeddings { batch: 3, ..embeddings(server.url()) });
+    persist(&job).await;
+    assert_eq!(with_vectors(&t).await, good);
+    assert_eq!(server.requests().iter().filter(|body| says(body, "crash")).count(), 4);
+}
+
+/// Answers so late that something can happen before.
+fn late(body: &Value) -> (Duration, Reply) {
+    (Duration::from_millis(300), endpoint(body).1)
+}
+
+#[tokio::test]
+async fn a_vector_is_saved_only_for_the_text_it_is_of() {
+    let (t, server) = (store().await, ModelServer::start().await);
+    server.follow(late);
+    remember(&t.store, "The user likes tea.", false).await;
+    let deleted = remember(&t.store, "Tom is a cat.", false).await;
+    let skill = skill(&t.pool, "backup", "Copies the files").await;
+    let job = Vectors::new(
+        t.store.clone(),
+        Arc::new(Embedder::new(&embeddings(server.url()), Redactor::new([])).unwrap()),
+        vec![Indexed::Memory],
+    );
+    let of_skills = Vectors::new(
+        t.store.clone(),
+        Arc::new(Embedder::new(&embeddings(server.url()), Redactor::new([])).unwrap()),
+        vec![Indexed::Skill],
+    );
+    let change = async {
+        support::engine::until(|| server.requests().len() == 2).await;
+        t.store.delete_memory(deleted).await.unwrap();
+        sqlx::query("UPDATE skill_versions SET summary = 'Copies all files'").execute(&t.pool).await.unwrap();
+    };
+    let now = OffsetDateTime::now_utc();
+    let (memories, skills, ()) = tokio::join!(job.next(now), of_skills.next(now), change);
+    memories.unwrap();
+    skills.unwrap();
+    assert_eq!(numbers(&t.pool, "SELECT COUNT(*) FROM vectors WHERE kind = 'skill'").await, [0]);
+    assert!(!with_vectors(&t).await.contains(&deleted));
+    assert_eq!(with_vectors(&t).await.len(), 1);
+    finish(&of_skills).await;
+    assert_eq!(numbers(&t.pool, "SELECT item FROM vectors WHERE kind = 'skill'").await, [skill]);
+}
+
+#[tokio::test]
+async fn a_reset_during_a_vector_request_loses_nothing() {
+    let (t, server) = (store().await, ModelServer::start().await);
+    server.follow(late);
     let ids =
         [remember(&t.store, "The user likes tea.", false).await, remember(&t.store, "Tom is a cat.", false).await];
-    let job = vectors_of(&t.store, &embeddings(server.url()));
-    let error = job.next(OffsetDateTime::now_utc()).await.unwrap_err().to_string();
-    assert_eq!(error, "The embeddings endpoint answered with status 500. Check its log.");
-    assert_eq!(server.requests().len(), 2, "not each text alone");
-    server.follow(endpoint);
-    finish(&job).await;
+    let job = vectors_of(&t.store, &Embeddings { batch: 1, ..embeddings(server.url()) });
+    job.next(OffsetDateTime::now_utc()).await.unwrap();
+    let reset = async {
+        support::engine::until(|| server.requests().len() == 2).await;
+        t.store.reset_index().await.unwrap();
+    };
+    let (done, ()) = tokio::join!(job.next(OffsetDateTime::now_utc()), reset);
+    assert_eq!(done.unwrap(), Did::Something);
+    assert_eq!(with_vectors(&t).await, ids[1..]);
+    assert_eq!(finish(&job).await, 1);
     assert_eq!(with_vectors(&t).await, ids);
+}
+
+#[tokio::test]
+async fn a_reset_between_reading_and_writing_messages_loses_none() {
+    let t = store().await;
+    let mut ids = say(&t, t.user, "a", &[("user", false, "I like giraffes")]).await;
+    finish(&Messages::new(t.store.clone(), "alice")).await;
+    ids.extend(say(&t, t.user, "a", &[("user", false, "I like zebras")]).await);
+    // While this holds the database, messages can be read but not written.
+    let mut tx = t.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let store = t.store.clone();
+    let indexing = tokio::spawn(async move { store.index_messages("alice", 500).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!indexing.is_finished());
+    for sql in
+        ["INSERT INTO words_messages (words_messages) VALUES ('delete-all')", "UPDATE index_state SET last_message = 0"]
+    {
+        sqlx::query(sql).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert!(indexing.await.unwrap(), "it has to be asked again");
+    assert_eq!(indexed(&t).await, Vec::<i64>::new());
+    finish(&Messages::new(t.store.clone(), "alice")).await;
+    assert_eq!(indexed(&t).await, ids);
 }
 
 #[tokio::test]
@@ -331,7 +507,7 @@ async fn rebuilding_the_index_changes_no_memory() {
             .await
             .unwrap()
     };
-    let all = IndexStatus { memories: 1, skills: 1, messages: 0, missing_vectors: 0, waiting: 1 };
+    let all = IndexStatus { memories: Some(1), skills: Some(1), messages: 0, missing_vectors: 0, waiting: 1 };
     assert_eq!(status().await, all);
 
     t.store.reset_index().await.unwrap();
@@ -458,6 +634,57 @@ async fn starting_over_ends_the_pauses() {
     assert_eq!(started_over.load(Ordering::Relaxed), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_job_that_is_never_done_does_not_keep_the_loop_busy() {
+    let job = Told::new(|_| Ok(Did::Something));
+    let asked = job.asked.clone();
+    let librarian = Librarian::start(LibrarianParts { store: no_database(), jobs: vec![boxed(job)] });
+    // It never waits otherwise, so without a guard this would not end.
+    for _ in 0..200_000 {
+        tokio::task::yield_now().await;
+        if asked.lock().unwrap().len() > 1000 {
+            break;
+        }
+    }
+    let at_once = asked.lock().unwrap().len();
+    if at_once == 1000 {
+        tokio::time::sleep(Duration::from_secs(150)).await;
+    }
+    librarian.shutdown().await;
+    assert_eq!((at_once, asked.lock().unwrap().len()), (1000, 3000));
+}
+
+/// Panics when it is to start over.
+struct Clumsy(Arc<AtomicUsize>);
+
+impl Job for Clumsy {
+    fn name(&self) -> &'static str {
+        "clumsy"
+    }
+
+    async fn next(&self, _: OffsetDateTime) -> Result<Did, Error> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(Did::Nothing)
+    }
+
+    fn start_over(&self) {
+        assert!(std::hint::black_box(false), "this panic is part of the test");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panic_while_starting_over_does_not_end_the_loop() {
+    let (asked, failing) = (Arc::new(AtomicUsize::new(0)), Told::new(fails));
+    let started_over = failing.started_over.clone();
+    let jobs = vec![boxed(Clumsy(asked.clone())), boxed(failing)];
+    let librarian = Librarian::start(LibrarianParts { store: no_database(), jobs });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    librarian.start_over();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    librarian.shutdown().await;
+    assert_eq!((asked.load(Ordering::Relaxed), started_over.load(Ordering::Relaxed)), (2, 1));
+}
+
 #[tokio::test]
 async fn it_stops_within_a_second_during_a_request() {
     let (t, server) = (store().await, ModelServer::start().await);
@@ -552,8 +779,16 @@ async fn memory_says_what_there_is_and_whether_search_by_meaning_works() {
 
     f.restart(|settings| settings.memory.enabled = false);
     let service = f.service();
-    assert!(command(&f, &service, "/memory").await.starts_with("Memories: off\nSkills: 1\n"));
-    f.restart(|settings| settings.skills.enabled = false);
+    let said = command(&f, &service, "/memory").await;
+    assert!(said.starts_with("Memories: off\nSkills: 1\nWaiting for your approval: 0\n"), "{said}");
+    let status = command(&f, &service, "/status").await;
+    assert!(status.ends_with("\nMemory: 1 skill, 0 waiting for your approval"), "{status}");
+    f.restart(|settings| (settings.memory.enabled, settings.skills.enabled) = (true, false));
+    let said = command(&f, &f.service(), "/memory").await;
+    assert!(said.starts_with("Memories: 1\nSkills: off\nWaiting for your approval: 1\n"), "{said}");
+    let status = command(&f, &f.service(), "/status").await;
+    assert!(status.ends_with("\nMemory: 1 memory, 1 waiting for your approval"), "{status}");
+    f.restart(|settings| settings.memory.enabled = false);
     let service = f.service();
     for text in ["/memory", "/rebuild-index"] {
         assert_eq!(command(&f, &service, text).await, "Memory and skills are off in the configuration.");
@@ -582,6 +817,23 @@ async fn rebuild_index_says_how_much_there_is_to_do_and_does_it() {
     until(&f.store.pool, "SELECT COUNT(*) FROM vectors").await;
     until(&f.store.pool, "SELECT COUNT(*) FROM words_messages").await;
     assert_eq!(server.requests().len(), 2);
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_jobs_start_over_also_when_nothing_can_be_counted() {
+    let (f, server) = with_embeddings().await;
+    server.follow(broken);
+    remember(&f.store.store, "The user likes tea.", false).await;
+    let service = f.service();
+    service.resume().await.unwrap();
+    support::engine::until(|| !server.requests().is_empty()).await;
+    server.follow(endpoint);
+    let user = f.user().await;
+    // Only counting looks at it, not emptying.
+    sqlx::query("ALTER TABLE oc_users RENAME TO away").execute(&f.store.pool).await.unwrap();
+    service.send(&user, f.thread, "/rebuild-index", None).await.unwrap_err();
+    until(&f.store.pool, "SELECT COUNT(*) FROM vectors").await;
     service.shutdown().await;
 }
 

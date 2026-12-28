@@ -750,9 +750,9 @@ impl Service {
     }
 
     async fn memory_command(&self) -> Result<String, Error> {
-        let ServiceParts { settings, embedder, .. } = &*self.parts;
+        let embedder = &self.parts.embedder;
         let Some(status) = self.index_status().await? else { return Ok(NO_MEMORY.to_owned()) };
-        let count = |on: bool, count: u32| if on { count.to_string() } else { "off".to_owned() };
+        let count = |count: Option<u32>| count.map_or_else(|| "off".to_owned(), |count| count.to_string());
         let by_meaning = match embedder {
             None => "off, because app.memory.embeddings is not set".to_owned(),
             Some(embedder) => match embedder.query("test").await {
@@ -761,8 +761,8 @@ impl Service {
             },
         };
         let mut lines = vec![
-            format!("Memories: {}", count(settings.memory.enabled, status.memories)),
-            format!("Skills: {}", count(settings.skills.enabled, status.skills)),
+            format!("Memories: {}", count(status.memories)),
+            format!("Skills: {}", count(status.skills)),
             format!("Waiting for your approval: {}", status.waiting),
             format!("Search by meaning: {by_meaning}"),
         ];
@@ -780,11 +780,12 @@ impl Service {
             return Ok(NO_MEMORY.to_owned());
         }
         self.parts.store.reset_index().await?;
-        let status = self.index_status().await?;
+        let status = self.index_status().await;
+        // Also when that has failed, because the index is empty by now.
         if let Some(librarian) = self.librarian.get() {
             librarian.start_over();
         }
-        let to_do: Vec<String> = status
+        let to_do: Vec<String> = status?
             .into_iter()
             .flat_map(|status| [(status.messages, "message", "to read"), (status.missing_vectors, "vector", "to make")])
             .filter(|(count, ..)| *count > 0)
@@ -965,8 +966,12 @@ impl fmt::Display for Status {
         writeln!(f, "Context: {} of {} tokens", self.context_used, self.context_size)?;
         write!(f, "Open runs: {}", self.open_runs)?;
         if let Some(IndexStatus { memories, skills, waiting, .. }) = self.memory {
-            let memories = if memories == 1 { "1 memory".to_owned() } else { format!("{memories} memories") };
-            write!(f, "\nMemory: {memories}, {}, {waiting} waiting for your approval", counted(skills, "skill"))?;
+            let memories = memories.map(|count| match count {
+                1 => "1 memory".to_owned(),
+                _ => format!("{count} memories"),
+            });
+            let there: Vec<String> = memories.into_iter().chain(skills.map(|count| counted(count, "skill"))).collect();
+            write!(f, "\nMemory: {}, {waiting} waiting for your approval", there.join(", "))?;
         }
         Ok(())
     }
