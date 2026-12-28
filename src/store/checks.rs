@@ -1,0 +1,517 @@
+//! What judges have said of answers, what the owner says of that, and from which probability on a decision model counts.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use oc_kit::OcError;
+use sqlx::SqliteConnection;
+use sqlx::types::Json;
+use time::OffsetDateTime;
+
+use super::{NewMessage, StepEnd, StepStatus, Store, Verdict, runs};
+use crate::error::Error;
+
+const DOES_NOT_FIT: &str = "This answer does not fit the question of the check.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub enum Question {
+    ClaimedWorker,
+    ClaimedTask,
+    ClaimedLookup,
+    ClaimedChange,
+    EmptyPromise,
+    /// Whether a worker has reached its objective. All the others are answered with yes or no.
+    Objective,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub enum CheckAnswer {
+    Yes,
+    No,
+    Met,
+    NotMet,
+    Blocked,
+    /// No judge gave a usable answer.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub enum Judged {
+    Language,
+    Decision,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewCheck {
+    pub question: Question,
+    /// The first 16 hex digits of the SHA-256 of the wording.
+    pub wording: String,
+    pub evidence: String,
+    pub answer: CheckAnswer,
+    /// Whose answer it is; nothing when it is unknown.
+    pub judge: Option<Judged>,
+    pub backend: Option<String>,
+    /// What the language model said, whenever it was asked.
+    pub language_answer: Option<CheckAnswer>,
+    pub reason: Option<String>,
+    pub decision_model: Option<String>,
+    /// By answer; of a question with yes or no, only that of `yes`.
+    pub probabilities: Option<BTreeMap<String, f64>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Check {
+    pub id: i64,
+    pub run_id: i64,
+    pub step_id: i64,
+    /// The answer that was judged.
+    pub message_id: i64,
+    pub question: Question,
+    pub wording: String,
+    pub evidence: String,
+    /// The evidence, and so the reason, may have come from outside.
+    pub outside: bool,
+    pub answer: CheckAnswer,
+    pub judge: Option<Judged>,
+    pub backend: Option<String>,
+    pub language_answer: Option<CheckAnswer>,
+    /// What the decision model said, if it was asked: the answer where it was the judge, otherwise the likelier one.
+    pub decision_answer: Option<CheckAnswer>,
+    pub reason: Option<String>,
+    pub decision_model: Option<String>,
+    pub probabilities: Option<BTreeMap<String, f64>>,
+    /// It has led to a correction.
+    pub corrected: bool,
+    /// The right answer, as the owner says.
+    pub mark: Option<CheckAnswer>,
+    pub marked_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckFilter {
+    /// Nothing for all of them.
+    pub question: Option<Question>,
+    pub only: OnlyChecks,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub enum OnlyChecks {
+    #[default]
+    All,
+    /// Those that a correction can follow.
+    Flagged,
+    Unknown,
+    /// Both judges gave an answer, and not the same one.
+    Disagreeing,
+    Unmarked,
+    Marked,
+}
+
+/// Of all checks with this question and this answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckCount {
+    pub question: Question,
+    pub answer: CheckAnswer,
+    pub checks: u32,
+    pub marked: u32,
+    /// Those of the marked ones whose answer the owner has confirmed.
+    pub right: u32,
+    /// Both judges gave an answer.
+    pub compared: u32,
+    /// Those of the compared ones where it was the same.
+    pub agreed: u32,
+}
+
+impl Question {
+    pub const ALL: [Self; 6] = [
+        Self::ClaimedWorker,
+        Self::ClaimedTask,
+        Self::ClaimedLookup,
+        Self::ClaimedChange,
+        Self::EmptyPromise,
+        Self::Objective,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaimedWorker => "claimed_worker",
+            Self::ClaimedTask => "claimed_task",
+            Self::ClaimedLookup => "claimed_lookup",
+            Self::ClaimedChange => "claimed_change",
+            Self::EmptyPromise => "empty_promise",
+            Self::Objective => "objective",
+        }
+    }
+
+    /// The right answer can be any of these.
+    pub fn answers(self) -> &'static [CheckAnswer] {
+        match self {
+            Self::ClaimedWorker
+            | Self::ClaimedTask
+            | Self::ClaimedLookup
+            | Self::ClaimedChange
+            | Self::EmptyPromise => &[CheckAnswer::Yes, CheckAnswer::No],
+            Self::Objective => &[CheckAnswer::Met, CheckAnswer::NotMet, CheckAnswer::Blocked],
+        }
+    }
+}
+
+impl CheckAnswer {
+    const ALL: [Self; 6] = [Self::Yes, Self::No, Self::Met, Self::NotMet, Self::Blocked, Self::Unknown];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Yes => "yes",
+            Self::No => "no",
+            Self::Met => "met",
+            Self::NotMet => "not_met",
+            Self::Blocked => "blocked",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Something is wrong with the judged answer that its model can put right.
+    fn is_flagged(self) -> bool {
+        matches!(self, Self::Yes | Self::NotMet)
+    }
+}
+
+impl fmt::Display for Question {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Display for CheckAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Question {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self, Error> {
+        let found = Self::ALL.into_iter().find(|question| question.as_str() == name);
+        found.ok_or_else(|| Error::Kit(OcError::Unprocessable("There is no such question.".into())))
+    }
+}
+
+impl FromStr for CheckAnswer {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self, Error> {
+        let found = Self::ALL.into_iter().find(|answer| answer.as_str() == name);
+        found.ok_or_else(|| Error::Kit(OcError::Unprocessable("There is no such answer.".into())))
+    }
+}
+
+impl NewCheck {
+    fn is_consistent(&self) -> bool {
+        let fits = |answer: &CheckAnswer| *answer == CheckAnswer::Unknown || self.question.answers().contains(answer);
+        fits(&self.answer) && self.language_answer.as_ref().is_none_or(fits)
+    }
+
+    fn verdict(&self) -> Option<Verdict> {
+        if self.question != Question::Objective {
+            return None;
+        }
+        match self.answer {
+            CheckAnswer::Met => Some(Verdict::Met),
+            CheckAnswer::NotMet => Some(Verdict::NotMet),
+            CheckAnswer::Blocked => Some(Verdict::Blocked),
+            CheckAnswer::Unknown => Some(Verdict::Unknown),
+            CheckAnswer::Yes | CheckAnswer::No => None,
+        }
+    }
+}
+
+impl Store {
+    /// Ends the step and saves its checks, the verdict of a worker and the correction, all or nothing. False, with
+    /// nothing saved, when the step is no longer open.
+    ///
+    /// The step has the id of the judged message as `message` in its input. It always ends as done: a judge without an
+    /// answer gives `unknown`, and only a step that was cut off has to be made again. The verdict is that of the check
+    /// of the objective, because it is found out from there again when a mark is taken back. There can be one
+    /// correction in a run, and only of something that a check has found.
+    pub async fn end_check(
+        &self,
+        step: i64,
+        end: StepEnd,
+        checks: Vec<NewCheck>,
+        verdict: Option<(Verdict, Option<String>)>,
+        correction: Option<NewMessage>,
+    ) -> Result<bool, Error> {
+        let corrects = correction.is_some();
+        let possible = end.status == StepStatus::Done
+            && checks.iter().all(NewCheck::is_consistent)
+            && verdict.as_ref().map(|(verdict, _)| *verdict) == checks.iter().find_map(NewCheck::verdict)
+            && (!corrects || checks.iter().any(|check| check.answer.is_flagged()));
+        if !possible {
+            return Err(Error::Impossible);
+        }
+        let now = OffsetDateTime::now_utc();
+        let mut tx = self.write().await?;
+        if runs::close_step(&mut tx, step, end, correction.into_iter().collect(), None).await?.is_none() {
+            return Ok(false);
+        }
+        let judged = sqlx::query!(
+            r#"SELECT r.id AS "run!", r.outside AS "outside: bool", m.id AS "message!"
+               FROM steps s JOIN runs r ON r.id = s.run_id
+               JOIN messages m ON m.id = json_extract(s.input, '$.message') AND m.run_id = s.run_id
+               WHERE s.id = ? AND s.kind = 'check' AND m.role = 'assistant'"#,
+            step
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Impossible)?;
+        if corrects && has_correction(&mut tx, judged.run).await? {
+            return Err(Error::Impossible);
+        }
+        for check in checks {
+            let corrected = corrects && check.answer.is_flagged();
+            let probabilities = check.probabilities.map(Json);
+            sqlx::query!(
+                "INSERT INTO checks (run_id, step_id, message_id, question, wording, evidence, outside, answer, judge,
+                                     backend, language_answer, reason, decision_model, probabilities, corrected,
+                                     created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                judged.run,
+                step,
+                judged.message,
+                check.question,
+                check.wording,
+                check.evidence,
+                judged.outside,
+                check.answer,
+                check.judge,
+                check.backend,
+                check.language_answer,
+                check.reason,
+                check.decision_model,
+                probabilities,
+                corrected,
+                now
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some((_, reason)) = verdict {
+            let worker = sqlx::query!("UPDATE workers SET reason = ? WHERE run_id = ?", reason, judged.run)
+                .execute(&mut *tx)
+                .await?;
+            if worker.rows_affected() == 0 {
+                return Err(Error::Impossible);
+            }
+            take_verdict(&mut tx, judged.run).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Whether the check of this answer has ended. One that was cut off does not count.
+    pub async fn checked(&self, run: i64, message: i64) -> Result<bool, Error> {
+        let step = sqlx::query!(
+            r#"SELECT s.id AS "id!" FROM steps s WHERE s.run_id = ? AND s.kind = 'check' AND s.status = 'done'
+               AND json_extract(s.input, '$.message') = ? LIMIT 1"#,
+            run,
+            message
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(step.is_some())
+    }
+
+    /// Whether a check has led to a correction in this run.
+    pub async fn corrected(&self, run: i64) -> Result<bool, Error> {
+        has_correction(&mut *self.pool.acquire().await?, run).await
+    }
+
+    /// The newest first, at most `limit` that are older than the check `before`.
+    pub async fn checks(&self, filter: &CheckFilter, before: Option<i64>, limit: u32) -> Result<Vec<Check>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT id AS "id!", run_id, step_id, message_id, question AS "question: Question", wording, evidence,
+                      outside AS "outside: bool", answer AS "answer: CheckAnswer", judge AS "judge: Judged", backend,
+                      language_answer AS "language_answer: CheckAnswer",
+                      decision_answer AS "decision_answer: CheckAnswer", reason, decision_model,
+                      probabilities AS "probabilities: Json<BTreeMap<String, f64>>", corrected AS "corrected: bool",
+                      mark AS "mark: CheckAnswer", marked_at AS "marked_at: OffsetDateTime",
+                      created_at AS "created_at: OffsetDateTime"
+               FROM (SELECT *, CASE
+                       WHEN judge = 'decision' THEN answer
+                       WHEN question = 'objective'
+                         THEN (SELECT key FROM json_each(probabilities) ORDER BY value DESC, key LIMIT 1)
+                       WHEN json_extract(probabilities, '$.yes') >= 0.5 THEN 'yes'
+                       WHEN json_extract(probabilities, '$.yes') < 0.5 THEN 'no' END AS decision_answer
+                     FROM checks)
+               WHERE (?1 IS NULL OR question = ?1) AND (?2 IS NULL OR id < ?2)
+               AND CASE ?3 WHEN 'flagged' THEN answer IN ('yes','not_met')
+                           WHEN 'unknown' THEN answer = 'unknown'
+                           WHEN 'disagreeing' THEN language_answer <> 'unknown' AND language_answer <> decision_answer
+                           WHEN 'unmarked' THEN mark IS NULL
+                           WHEN 'marked' THEN mark IS NOT NULL
+                           ELSE 1 END
+               ORDER BY id DESC LIMIT ?4"#,
+            filter.question,
+            before,
+            filter.only,
+            limit
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let checks = rows.into_iter().map(|row| Check {
+            id: row.id,
+            run_id: row.run_id,
+            step_id: row.step_id,
+            message_id: row.message_id,
+            question: row.question,
+            wording: row.wording,
+            evidence: row.evidence,
+            outside: row.outside,
+            answer: row.answer,
+            judge: row.judge,
+            backend: row.backend,
+            language_answer: row.language_answer,
+            decision_answer: row.decision_answer,
+            reason: row.reason,
+            decision_model: row.decision_model,
+            probabilities: row.probabilities.map(|probabilities| probabilities.0),
+            corrected: row.corrected,
+            mark: row.mark,
+            marked_at: row.marked_at,
+            created_at: row.created_at,
+        });
+        Ok(checks.collect())
+    }
+
+    /// Saves what the right answer is, or takes that back. The verdict of a worker follows the check of its last
+    /// answer. False when there is no such check. Refused for an answer that the question does not have.
+    pub async fn mark_check(&self, id: i64, mark: Option<CheckAnswer>) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        let Some(check) =
+            sqlx::query!(r#"SELECT run_id, question AS "question: Question" FROM checks WHERE id = ?"#, id)
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            return Ok(false);
+        };
+        if mark.is_some_and(|mark| !check.question.answers().contains(&mark)) {
+            return Err(Error::Kit(OcError::Unprocessable(DOES_NOT_FIT.into())));
+        }
+        let marked_at = mark.map(|_| OffsetDateTime::now_utc());
+        sqlx::query!("UPDATE checks SET mark = ?, marked_at = ? WHERE id = ?", mark, marked_at, id)
+            .execute(&mut *tx)
+            .await?;
+        if check.question == Question::Objective {
+            take_verdict(&mut tx, check.run_id).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// In the order of the names.
+    pub async fn check_counts(&self) -> Result<Vec<CheckCount>, Error> {
+        // The answer of the decision model is found as in `checks`.
+        Ok(sqlx::query_as!(
+            CheckCount,
+            r#"SELECT question AS "question: Question", answer AS "answer: CheckAnswer", COUNT(*) AS "checks!: u32",
+                      COUNT(mark) AS "marked!: u32", COUNT(*) FILTER (WHERE mark = answer) AS "right!: u32",
+                      COUNT(*) FILTER (WHERE language_answer <> 'unknown' AND decision_answer IS NOT NULL)
+                        AS "compared!: u32",
+                      COUNT(*) FILTER (WHERE language_answer <> 'unknown' AND language_answer = decision_answer)
+                        AS "agreed!: u32"
+               FROM (SELECT question, answer, mark, language_answer, CASE
+                       WHEN judge = 'decision' THEN answer
+                       WHEN question = 'objective'
+                         THEN (SELECT key FROM json_each(probabilities) ORDER BY value DESC, key LIMIT 1)
+                       WHEN json_extract(probabilities, '$.yes') >= 0.5 THEN 'yes'
+                       WHEN json_extract(probabilities, '$.yes') < 0.5 THEN 'no' END AS decision_answer
+                     FROM checks)
+               GROUP BY question, answer ORDER BY question, answer"#
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The visible answers of the thread of which a check says yes to something, with what it is.
+    pub async fn flagged(&self, thread: i64) -> Result<Vec<(i64, Question)>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT c.message_id, c.question AS "question: Question"
+               FROM messages m JOIN checks c ON c.message_id = m.id
+               WHERE m.thread_id = ? AND m.role = 'assistant' AND NOT m.hidden AND c.answer = 'yes'
+               ORDER BY m.id, c.id"#,
+            thread
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| (row.message_id, row.question)).collect())
+    }
+
+    /// The probability from which on an answer of this decision model counts, if one was measured for this wording.
+    pub async fn threshold(&self, model: &str, question: Question, wording: &str) -> Result<Option<f64>, Error> {
+        Ok(sqlx::query_scalar!(
+            "SELECT value FROM thresholds WHERE model = ? AND question = ? AND wording = ?",
+            model,
+            question,
+            wording
+        )
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Takes the place of the one before. `examples` is on how many it was measured.
+    pub async fn save_threshold(
+        &self,
+        model: &str,
+        question: Question,
+        wording: &str,
+        value: f64,
+        examples: u32,
+    ) -> Result<(), Error> {
+        let now = OffsetDateTime::now_utc();
+        sqlx::query!(
+            "INSERT OR REPLACE INTO thresholds (model, question, wording, value, examples, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            model,
+            question,
+            wording,
+            value,
+            examples,
+            now
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+async fn has_correction(db: &mut SqliteConnection, run: i64) -> Result<bool, Error> {
+    let corrected = sqlx::query!(
+        r#"SELECT c.id AS "id!" FROM steps s JOIN checks c ON c.step_id = s.id
+           WHERE s.run_id = ? AND s.kind = 'check' AND c.corrected LIMIT 1"#,
+        run
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(corrected.is_some())
+}
+
+/// The one of the last answer that was judged, as the owner says or otherwise the judge.
+async fn take_verdict(db: &mut SqliteConnection, run: i64) -> Result<(), Error> {
+    sqlx::query!(
+        "UPDATE runs SET verdict = (SELECT COALESCE(c.mark, c.answer) FROM steps s JOIN checks c ON c.step_id = s.id
+                                    WHERE s.run_id = runs.id AND c.question = 'objective'
+                                    ORDER BY s.seq DESC LIMIT 1)
+         WHERE id = ?",
+        run
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}

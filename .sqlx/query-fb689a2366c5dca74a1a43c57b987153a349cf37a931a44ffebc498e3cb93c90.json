@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.message_id, c.question AS \"question: Question\"\n               FROM messages m JOIN checks c ON c.message_id = m.id\n               WHERE m.thread_id = ? AND m.role = 'assistant' AND NOT m.hidden AND c.answer = 'yes'\n               ORDER BY m.id, c.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "message_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "message_id"
+          }
+        }
+      },
+      {
+        "name": "question: Question",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "question"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "fb689a2366c5dca74a1a43c57b987153a349cf37a931a44ffebc498e3cb93c90"
+}

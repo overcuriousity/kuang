@@ -11,14 +11,15 @@ use support::add_user;
 
 const STAGE_ONE: [&str; 6] = ["threads", "runs", "steps", "messages", "summaries", "clean_files"];
 const FIRST_OF_STAGE_TWO: i64 = 20_261_227_000_000;
+const FIRST_OF_STAGE_THREE: i64 = 20_261_228_000_000;
 
-/// The database as the server of stage one left it.
-async fn stage_one(dir: &std::path::Path) -> SqlitePool {
+/// The database as the server left it that had only the migrations before `first`, which are `count`.
+async fn before(dir: &std::path::Path, first: i64, count: usize) -> SqlitePool {
     let pool = oc_kit::db::connect(dir, "kuang.sqlite").await.unwrap();
     oc_kit::db::migrate_kit(&pool).await.unwrap();
     let mut old = sqlx::migrate!("./migrations");
-    old.migrations.to_mut().retain(|migration| migration.version < FIRST_OF_STAGE_TWO);
-    assert_eq!(old.migrations.len(), 2);
+    old.migrations.to_mut().retain(|migration| migration.version < first);
+    assert_eq!(old.migrations.len(), count);
     old.set_ignore_missing(true);
     old.run(&pool).await.unwrap();
     pool
@@ -78,7 +79,7 @@ async fn indexes(pool: &SqlitePool) -> BTreeSet<String> {
 #[tokio::test]
 async fn a_stage_one_database_keeps_everything() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = stage_one(dir.path()).await;
+    let pool = before(dir.path(), FIRST_OF_STAGE_TWO, 2).await;
     fill(&pool).await;
     let old_indexes = indexes(&pool).await;
     assert!(old_indexes.contains("runs_open"), "{old_indexes:?}");
@@ -112,6 +113,57 @@ async fn a_stage_one_database_keeps_everything() {
 }
 
 #[tokio::test]
+async fn a_stage_two_database_keeps_everything() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = before(dir.path(), FIRST_OF_STAGE_THREE, 3).await;
+    let alice = add_user(&pool, "alice").await;
+    let statements = format!(
+        r#"
+        INSERT INTO threads VALUES
+          (3, {alice}, 'garden', 'web', 22, '2026-12-27T10:00:00Z', '2026-12-27T10:05:00.5Z'),
+          (4, {alice}, 'Worker', 'worker', 0, '2026-12-27T10:01:00Z', '2026-12-27T10:04:00Z');
+        INSERT INTO runs (id, thread_id, kind, status, verdict, created_at, ended_at) VALUES
+          (5, 3, 'chat', 'done', 'met', '2026-12-27T10:00:00Z', '2026-12-27T10:01:00Z'),
+          (6, 4, 'worker', 'done', 'unknown', '2026-12-27T10:01:00Z', '2026-12-27T10:04:00Z');
+        INSERT INTO steps (id, run_id, seq, kind, status, name, input, started_at) VALUES
+          (11, 5, 1, 'model', 'done', 'model', '{{}}', '2026-12-27T10:00:00Z');
+        INSERT INTO messages (id, thread_id, run_id, role, content, created_at) VALUES
+          (21, 3, 5, 'user', 'What grows?', '2026-12-27T10:00:00Z'),
+          (22, 3, 5, 'assistant', 'Moss.', '2026-12-27T10:01:00Z');
+        INSERT INTO workflows (id, thread_id, parent_run, status, created_at) VALUES
+          (7, 3, 5, 'ended', '2026-12-27T10:01:00Z');
+        INSERT INTO workers (run_id, workflow_id, parent_run, asked_message, asked_call, depth, profile, objective,
+                             context, seconds, extensions, ready) VALUES
+          (6, 7, 5, 22, 'c1', 1, 'full_worker', 'Count the moss.', 'North wall.', 300, 1, 1);
+        INSERT INTO tasks (id, thread_id, content, mode, created_at) VALUES
+          (8, 3, 'Water it', 'reminder', '2026-12-27T10:00:00Z');
+        "#
+    );
+    sqlx::raw_sql(AssertSqlSafe(statements)).execute(&pool).await.unwrap();
+    let mut old = Vec::new();
+    for table in ["threads", "runs", "steps", "messages", "workflows", "workers", "tasks"] {
+        let columns = columns(&pool, table).await;
+        let rows = rows(&pool, table, &columns).await;
+        assert!(!rows.is_empty(), "{table}");
+        old.push((table, columns, rows));
+    }
+    let old_indexes = indexes(&pool).await;
+    pool.close().await;
+
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+
+    for (table, columns, old) in old {
+        assert_eq!(rows(&pool, table, &columns).await, old, "{table}");
+    }
+    assert!(old_indexes.is_subset(&indexes(&pool).await));
+    let reason: Option<String> = sqlx::query_scalar("SELECT reason FROM workers").fetch_one(&pool).await.unwrap();
+    assert_eq!(reason, None);
+    let store = kuang::store::Store::new(pool);
+    assert!(store.flagged(3).await.unwrap().is_empty());
+    assert_eq!(store.threshold("m", kuang::store::Question::Objective, "w").await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn every_reference_names_a_table_that_is_there() {
     let dir = tempfile::tempdir().unwrap();
     let pool = kuang::db::open(dir.path()).await.unwrap();
@@ -126,6 +178,9 @@ async fn every_reference_names_a_table_that_is_there() {
 
     let found: BTreeSet<_> = found.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())).collect();
     let expected = [
+        ("checks", "message_id", "messages"),
+        ("checks", "run_id", "runs"),
+        ("checks", "step_id", "steps"),
         ("messages", "run_id", "runs"),
         ("messages", "thread_id", "threads"),
         ("runs", "thread_id", "threads"),

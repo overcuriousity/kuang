@@ -1,0 +1,73 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT question AS \"question: Question\", answer AS \"answer: CheckAnswer\", COUNT(*) AS \"checks!: u32\",\n                      COUNT(mark) AS \"marked!: u32\", COUNT(*) FILTER (WHERE mark = answer) AS \"right!: u32\",\n                      COUNT(*) FILTER (WHERE language_answer <> 'unknown' AND decision_answer IS NOT NULL)\n                        AS \"compared!: u32\",\n                      COUNT(*) FILTER (WHERE language_answer <> 'unknown' AND language_answer = decision_answer)\n                        AS \"agreed!: u32\"\n               FROM (SELECT question, answer, mark, language_answer, CASE\n                       WHEN judge = 'decision' THEN answer\n                       WHEN question = 'objective'\n                         THEN (SELECT key FROM json_each(probabilities) ORDER BY value DESC, key LIMIT 1)\n                       WHEN json_extract(probabilities, '$.yes') >= 0.5 THEN 'yes'\n                       WHEN json_extract(probabilities, '$.yes') < 0.5 THEN 'no' END AS decision_answer\n                     FROM checks)\n               GROUP BY question, answer ORDER BY question, answer",
+  "describe": {
+    "columns": [
+      {
+        "name": "question: Question",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "question"
+          }
+        }
+      },
+      {
+        "name": "answer: CheckAnswer",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "answer"
+          }
+        }
+      },
+      {
+        "name": "checks!: u32",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "marked!: u32",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "right!: u32",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "compared!: u32",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "agreed!: u32",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "1a95b610a710a6bb88a8a473caf6ae038f845f925ad172448eda6a9944b4aaf9"
+}
