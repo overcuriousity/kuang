@@ -761,3 +761,35 @@ async fn what_has_the_same_number_in_another_kind_stays_apart() {
     assert_eq!(search.skills("tea", 10).await.unwrap(), []);
     assert_eq!(items(search.skills("coffee", 10).await.unwrap()), [1]);
 }
+
+#[tokio::test]
+async fn a_word_is_the_same_with_and_without_a_sign_for_its_look() {
+    let t = store().await;
+    let plain = add(&t.store, "The user has the number 1 on the door of 葛城.").await;
+    let styled = add(&t.store, "The user's flat is 2\u{fe0f}\u{20e3} in 辻\u{e0100}堂.").await;
+    let search = by_words(&t.store);
+    for text in ["1", "1\u{fe0f}\u{20e3}", "葛城", "葛\u{e0100}城"] {
+        assert_eq!(memories(&search, text).await, [plain], "{text:?}");
+    }
+    for text in ["2", "2\u{fe0f}\u{20e3}", "辻堂", "辻\u{e0101}堂"] {
+        assert_eq!(memories(&search, text).await, [styled], "{text:?}");
+    }
+}
+
+#[tokio::test]
+async fn common_words_are_searched_when_the_others_find_nothing() {
+    let t = store().await;
+    let first = say(&t, t.user, "tea", "The tea is cold.").await;
+    let mut last = 0;
+    for number in 0..10 {
+        last = say(&t, t.user, "tea", &format!("More tea, cup {number}.")).await;
+    }
+    let kettle = say(&t, t.user, "tea", "The kettle makes tea.").await;
+    let search = by_words(&t.store);
+    let found = async |before| items(search.messages("kettle tea", 20, before).await.unwrap());
+    assert_eq!(found(None).await, [kettle]);
+    // Only the kettle is uncommon, and that message is not among those looked through.
+    let mut before = found(Some(last)).await;
+    before.sort_unstable();
+    assert_eq!(before, (first..last).collect::<Vec<_>>());
+}

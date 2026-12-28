@@ -75,7 +75,7 @@ fn runs(text: &str) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     let mut goes_on = false;
     // Letters can be written in several ways, such as in half or full width.
-    for c in text.nfkc() {
+    for c in text.nfkc().filter(|c| !changes_only_the_look(*c)) {
         let is_mark = is_combining_mark(c);
         let unspaced = is_without_spaces(c);
         match runs.last_mut().filter(|_| goes_on) {
@@ -93,6 +93,11 @@ fn runs(text: &str) -> Vec<Run> {
         goes_on = true;
     }
     runs
+}
+
+/// Asks for another form of the character before it, such as an emoji or a variant in a font. It is the same word.
+fn changes_only_the_look(c: char) -> bool {
+    matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' | '\u{20e3}')
 }
 
 #[cfg(test)]

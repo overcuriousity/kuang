@@ -74,20 +74,23 @@ impl Search {
     async fn both(&self, kind: Indexed, text: &str, most: usize, before: Option<i64>) -> Result<Vec<Found>, Error> {
         let by_meaning = self.by_meaning(kind, text).await?;
         let all = words::terms(text);
-        let mut terms = self.store.uncommon(kind, &all).await?;
-        if terms.is_empty() && by_meaning.is_none() {
-            terms = all;
+        let uncommon = self.store.uncommon(kind, &all).await?;
+        let mut by_words = self.by_words(kind, &uncommon, before).await?;
+        // They can be only in what is not looked through, such as a later message.
+        if by_words.is_empty() && by_meaning.is_none() && uncommon.len() < all.len() {
+            by_words = self.by_words(kind, &all, before).await?;
         }
-        let by_words = match (words::any_of(&terms), kind) {
-            (None, _) => Vec::new(),
-            (Some(query), Indexed::Memory) => self.store.memories_with_words(&query, LIST).await?,
-            (Some(query), Indexed::Skill) => self.store.skills_with_words(&query, LIST).await?,
-            (Some(query), Indexed::Message) => {
-                self.store.messages_with_words(&self.owner, &query, before, LIST).await?
-            }
-            (Some(query), Indexed::Run) => self.store.runs_with_words(&self.owner, &query, LIST).await?,
-        };
         Ok(fused([by_words, by_meaning.unwrap_or_default()], most))
+    }
+
+    async fn by_words(&self, kind: Indexed, terms: &[String], before: Option<i64>) -> Result<Vec<i64>, Error> {
+        let Some(query) = words::any_of(terms) else { return Ok(Vec::new()) };
+        match kind {
+            Indexed::Memory => self.store.memories_with_words(&query, LIST).await,
+            Indexed::Skill => self.store.skills_with_words(&query, LIST).await,
+            Indexed::Message => self.store.messages_with_words(&self.owner, &query, before, LIST).await,
+            Indexed::Run => self.store.runs_with_words(&self.owner, &query, LIST).await,
+        }
     }
 
     /// Nothing when nothing can be compared: then words alone have to do.
