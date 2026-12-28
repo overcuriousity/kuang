@@ -861,7 +861,7 @@ async fn serve(folder: &Path, port: u16) -> Child {
 async fn an_answer_survives_a_killed_server() {
     let folder = tempfile::tempdir_in("/var/tmp").unwrap();
     let model = ModelServer::start().await;
-    let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let port = support::server::free_address().port();
     let backend = format!("base_url = \"{}\"\nmodel", model.url());
     let config = format!("bind = \"127.0.0.1:{port}\"\n{}", CONFIG.replace("model", &backend));
     std::fs::write(folder.path().join("config.toml"), config).unwrap();
