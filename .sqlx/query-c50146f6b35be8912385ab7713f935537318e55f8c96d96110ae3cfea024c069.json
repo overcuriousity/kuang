@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE tasks SET status = 'paused', reason = ?, next_at = NULL WHERE id = ? AND status = 'active'\n           RETURNING id AS \"id!\", thread_id, content, mode AS \"mode: TaskMode\", outside AS \"outside: bool\"",
+  "query": "UPDATE tasks SET last_result = ?, outside = outside OR ?,\n                            failures = CASE ? WHEN 'done' THEN 0 WHEN 'cancelled' THEN failures ELSE failures + 1 END\n           WHERE id = ?\n           RETURNING id AS \"id!\", thread_id, content, mode AS \"mode: TaskMode\", outside AS \"outside: bool\",\n                     status AS \"status: TaskStatus\"",
   "describe": {
     "columns": [
       {
@@ -57,12 +57,24 @@
             "name": "outside"
           }
         }
+      },
+      {
+        "name": "status: TaskStatus",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "status"
+          }
+        }
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 4
     },
     "nullable": [
+      false,
       false,
       false,
       false,
@@ -70,5 +82,5 @@
       false
     ]
   },
-  "hash": "b532d9368a5f5977d8fa082a6fe70b25bbbcab5f3f1868fb2b40a3e1900f486f"
+  "hash": "c50146f6b35be8912385ab7713f935537318e55f8c96d96110ae3cfea024c069"
 }

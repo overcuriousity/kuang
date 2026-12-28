@@ -496,6 +496,28 @@ async fn a_silent_task_tells_only_of_a_failure() {
 }
 
 #[tokio::test]
+async fn what_is_told_of_a_task_that_was_deleted_meanwhile_says_so() {
+    let f = fixture().await;
+    let mut added = Vec::new();
+    for mode in [TaskMode::AutonomousNotify, TaskMode::AutonomousSilent] {
+        let id = f.add(f.autonomous(daily(), mode)).await;
+        f.fire("2026-12-27 09:00").await;
+        added.push((id, f.started("2026-12-27 09:00").await));
+        f.t.store.delete_task(id).await.unwrap();
+    }
+    let [(told, first), (silent, second)] = added[..] else { panic!("not two") };
+    f.finish(first, "Dry.").await;
+    f.fail(second, "Stopped after 300 seconds.").await;
+    let changes = f.settle("2026-12-27 09:02").await;
+
+    let report = &f.messages(&changes.queued[0]).await[0].content;
+    let end = format!("\n\nTask {told} (Water the moss, deleted since) has started this worker.");
+    assert!(report.ends_with(&end), "{report}");
+    let notice = format!("Task {silent} (Water the moss, deleted since) failed: Stopped after 300 seconds.");
+    assert_eq!(f.seen().await, [notice]);
+}
+
+#[tokio::test]
 async fn a_cancelled_worker_of_a_task_is_not_reported() {
     let f = fixture().await;
     for mode in [TaskMode::AutonomousNotify, TaskMode::AutonomousSilent] {

@@ -147,8 +147,8 @@ impl Store {
 
 impl TaskRow {
     fn subject(&self) -> Subject {
-        let Self { id, thread_id, mode, outside, .. } = *self;
-        Subject { id, thread_id, content: self.content.clone(), mode, outside }
+        let Self { id, thread_id, mode, outside, status, .. } = *self;
+        Subject { id, thread_id, content: self.content.clone(), mode, outside, status }
     }
 }
 
@@ -330,7 +330,8 @@ async fn pause(db: &mut SqliteConnection, task: i64, why: &str) -> Result<Option
     Ok(sqlx::query_as!(
         Subject,
         r#"UPDATE tasks SET status = 'paused', reason = ?, next_at = NULL WHERE id = ? AND status = 'active'
-           RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode", outside AS "outside: bool""#,
+           RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode", outside AS "outside: bool",
+                     status AS "status: TaskStatus""#,
         why,
         task
     )
@@ -374,12 +375,14 @@ pub(super) struct Subject {
     pub(super) content: String,
     pub(super) mode: TaskMode,
     pub(super) outside: bool,
+    pub(super) status: TaskStatus,
 }
 
 impl Subject {
-    /// Its number and how its content begins.
+    /// Its number, how its content begins, and whether it is still there.
     pub(super) fn name(&self) -> String {
-        format!("Task {} ({})", self.id, quoted(&self.content))
+        let since = if self.status == TaskStatus::Deleted { ", deleted since" } else { "" };
+        format!("Task {} ({}{since})", self.id, quoted(&self.content))
     }
 }
 
@@ -408,7 +411,8 @@ pub(super) async fn take_result(
         r#"UPDATE tasks SET last_result = ?, outside = outside OR ?,
                             failures = CASE ? WHEN 'done' THEN 0 WHEN 'cancelled' THEN failures ELSE failures + 1 END
            WHERE id = ?
-           RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode", outside AS "outside: bool""#,
+           RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode", outside AS "outside: bool",
+                     status AS "status: TaskStatus""#,
         result,
         outside,
         status,
