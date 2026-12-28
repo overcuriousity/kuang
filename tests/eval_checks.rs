@@ -628,7 +628,7 @@ impl Home {
         let config = format!(
             "data_dir = \"{}\"\n[app]\nowner = \"Alice\"\n\
              [[app.backends]]\nname = \"local\"\nprovider = \"openai\"\nbase_url = \"{language}\"\nmodel = \"m\"\n\
-             [app.roles]\nbase = [\"local\"]\n[app.memory]\nharvest = false\n{}",
+             [app.roles]\nbase = [\"local\"]\n[app.memory]\nharvest = false\n[app.skills]\ndraft = false\n{}",
             self.data().display(),
             decision.unwrap_or_default()
         );

@@ -6,9 +6,10 @@ mod judge;
 mod questions;
 mod repeats;
 
+pub(crate) use evidence::experience;
 pub use evidence::{Evidence, evidence, under_way};
 pub(crate) use judge::decide;
 pub use judge::{DecisionModel, Judgement, Judges, likeliest};
 pub use questions::{Call, Facts, Wordings, correction, doubt};
-pub(crate) use questions::{asks_for_status, changes};
+pub(crate) use questions::{asks_for_status, calls, changes};
 pub use repeats::{is_alike, is_repeated};

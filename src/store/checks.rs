@@ -534,6 +534,7 @@ impl Store {
             }
         }
         tx.commit().await?;
+        self.nudge_librarian();
         Ok(true)
     }
 

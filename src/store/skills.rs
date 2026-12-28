@@ -317,7 +317,12 @@ impl SkillVersion {
     }
 }
 
-async fn add(db: &mut SqliteConnection, new: NewVersion, now: OffsetDateTime) -> Result<AddedVersion, Error> {
+/// For a transaction that saves more than the version.
+pub(super) async fn add(
+    db: &mut SqliteConnection,
+    new: NewVersion,
+    now: OffsetDateTime,
+) -> Result<AddedVersion, Error> {
     let there = named(db, &new.name).await?;
     let is_active = there.as_ref().is_some_and(Skill::is_active);
     let in_use = there.as_ref().filter(|_| is_active).and_then(|skill| skill.current.clone());

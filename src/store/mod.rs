@@ -3,6 +3,7 @@
 pub mod changes;
 mod checks;
 mod clean_files;
+pub mod drafts;
 mod firing;
 pub mod harvests;
 pub mod index;
@@ -61,8 +62,8 @@ impl Store {
         self.nudge.nudged().await;
     }
 
-    /// Has the librarian look whether there is something to do. Whatever makes a memory or a skill active or ends a run
-    /// through the store does so itself.
+    /// Has the librarian look whether there is something to do. Whatever makes a memory or a skill active, ends a run or
+    /// changes its verdict through the store does so itself.
     pub fn nudge_librarian(&self) {
         self.to_index.nudge();
     }

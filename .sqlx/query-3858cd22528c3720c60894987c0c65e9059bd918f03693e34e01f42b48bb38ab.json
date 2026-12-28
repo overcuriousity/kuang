@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM runs WHERE id IN (SELECT value FROM json_each(?1)) AND outside)\n               OR EXISTS (SELECT 1 FROM skill_reads x JOIN skill_versions v ON v.id = x.version_id\n                          WHERE x.run_id IN (SELECT value FROM json_each(?1)) AND v.outside) AS \"outside!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "outside!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3858cd22528c3720c60894987c0c65e9059bd918f03693e34e01f42b48bb38ab"
+}

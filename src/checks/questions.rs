@@ -83,28 +83,9 @@ impl Facts {
     ) -> Option<Self> {
         let own = || conversation.messages.iter().filter(|message| message.run_id == run.id);
         let answer = store::answer(own().cloned().collect())?;
-        let counts = |step: &&Step| match (step.kind, step.status) {
-            // The call was made again.
-            (_, StepStatus::Failed) if step.output.as_deref() == Some(INTERRUPTED) => false,
-            (StepKind::Tool, StepStatus::Done | StepStatus::Failed | StepStatus::Unknown) => true,
-            // A description of a call. The calls that one was turned into have steps of their own.
-            (StepKind::Translation, StepStatus::Failed) => true,
-            _ => false,
-        };
-        let call = |step: &Step| Call {
-            name: match step.kind {
-                StepKind::Translation => step.input["tool"].as_str().unwrap_or(&step.name).to_owned(),
-                _ => step.name.clone(),
-            },
-            input: step.input.clone(),
-            status: step.status,
-            ran: store::has_run(&step.name, step.status, step.outside),
-            output: step.output.clone().unwrap_or_default(),
-            outside: step.outside,
-        };
         Some(Self {
             tools,
-            calls: steps.iter().filter(counts).map(call).collect(),
+            calls: calls(steps),
             reports: own().any(|message| message.role == Role::User && message.hidden && is_report(&message.content)),
             answer: answer.text,
             message: answer.message,
@@ -131,6 +112,30 @@ impl Facts {
         let starts = |call: &Call| !matches!(call.input["action"].as_str(), Some("status" | "cancel"));
         self.calls.iter().any(|c| c.name == WORKER_DELEGATION && c.ran && starts(c))
     }
+}
+
+/// Those among all steps of a run that have ended.
+pub(crate) fn calls(steps: &[Step]) -> Vec<Call> {
+    let counts = |step: &&Step| match (step.kind, step.status) {
+        // The call was made again.
+        (_, StepStatus::Failed) if step.output.as_deref() == Some(INTERRUPTED) => false,
+        (StepKind::Tool, StepStatus::Done | StepStatus::Failed | StepStatus::Unknown) => true,
+        // A description of a call. The calls that one was turned into have steps of their own.
+        (StepKind::Translation, StepStatus::Failed) => true,
+        _ => false,
+    };
+    let call = |step: &Step| Call {
+        name: match step.kind {
+            StepKind::Translation => step.input["tool"].as_str().unwrap_or(&step.name).to_owned(),
+            _ => step.name.clone(),
+        },
+        input: step.input.clone(),
+        status: step.status,
+        ran: store::has_run(&step.name, step.status, step.outside),
+        output: step.output.clone().unwrap_or_default(),
+        outside: step.outside,
+    };
+    steps.iter().filter(counts).map(call).collect()
 }
 
 /// Whether a call of this tool, if it goes well, can make another call give something else than before.

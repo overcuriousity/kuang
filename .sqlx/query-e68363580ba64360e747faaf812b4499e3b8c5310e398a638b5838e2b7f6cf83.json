@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!: i64\", aim AS \"aim!: String\" FROM confirmed_runs r\n               WHERE username = ?1 COLLATE NOCASE AND NOT EXISTS (SELECT 1 FROM words_runs WHERE rowid = r.id)\n               ORDER BY id LIMIT ?2",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "aim!: String",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "e68363580ba64360e747faaf812b4499e3b8c5310e398a638b5838e2b7f6cf83"
+}

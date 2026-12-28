@@ -77,8 +77,26 @@ CREATE TABLE harvests (
   error TEXT, backend TEXT, tokens INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
 CREATE INDEX harvests_thread ON harvests(thread_id);
 CREATE INDEX messages_spoken ON messages(thread_id, run_id, id) WHERE NOT hidden AND role <> 'tool';
+-- The runs that a verdict says have done what they were for, with that: the objective of a worker, or the message that a
+-- chat was sent. One that has only an attachment says nothing about it.
+CREATE VIEW confirmed_runs AS
+  SELECT * FROM (
+    SELECT r.id, u.username, r.ended_at,
+           COALESCE(w.objective, (SELECT content FROM messages m WHERE m.run_id = r.id AND m.role = 'user' AND NOT m.hidden
+                                  ORDER BY m.id LIMIT 1)) AS aim
+    FROM runs r JOIN threads t ON t.id = r.thread_id JOIN oc_users u ON u.id = t.user_id
+    LEFT JOIN workers w ON w.run_id = r.id
+    WHERE r.verdict = 'met' AND r.status = 'done' AND r.kind IN ('chat','worker'))
+  WHERE aim IS NOT NULL AND ltrim(aim, char(10) || ' ') NOT LIKE '<outside source="attachment">%';
+CREATE INDEX runs_confirmed ON runs(thread_id) WHERE verdict = 'met' AND status = 'done';
+
+-- What was made of several runs that were alike.
 CREATE TABLE drafts (
-  id INTEGER PRIMARY KEY, status TEXT NOT NULL CHECK (status IN ('done','nothing','failed')),
+  id INTEGER PRIMARY KEY, status TEXT NOT NULL CHECK (status IN ('trying','done','nothing','failed')),
   version_id INTEGER REFERENCES skill_versions(id), backend TEXT, tokens INTEGER NOT NULL DEFAULT 0,
+  tries INTEGER NOT NULL DEFAULT 0,        -- how often it was the fault of the runs
+  again_at TEXT,                           -- of one that is `trying`: not asked about before
   created_at TEXT NOT NULL);
+-- Each run is in one at most, so that nothing is made of it twice.
 CREATE TABLE draft_runs (run_id INTEGER PRIMARY KEY REFERENCES runs(id), draft_id INTEGER NOT NULL REFERENCES drafts(id));
+CREATE INDEX draft_runs_draft ON draft_runs(draft_id);

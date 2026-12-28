@@ -190,6 +190,8 @@ impl Store {
         )
         .execute(&self.pool)
         .await?;
+        // A confirmed run can be one to learn from.
+        self.nudge_librarian();
         Ok(done.rows_affected() == 1)
     }
 

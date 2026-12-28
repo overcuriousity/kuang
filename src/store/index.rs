@@ -171,6 +171,43 @@ impl Store {
         Ok(true)
     }
 
+    /// Makes the confirmed runs of this user ones that can be found by what they were for, and takes out those whose
+    /// verdict has changed, at most `most` of each. False when nothing is left to do.
+    pub async fn index_runs(&self, username: &str, most: u32) -> Result<bool, Error> {
+        let gone = sqlx::query_scalar!(
+            r#"SELECT rowid AS "run!: i64" FROM words_runs w
+               WHERE NOT EXISTS (SELECT 1 FROM confirmed_runs WHERE id = w.rowid AND username = ?1 COLLATE NOCASE)
+               ORDER BY rowid LIMIT ?2"#,
+            username,
+            most
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let new = sqlx::query!(
+            r#"SELECT id AS "id!: i64", aim AS "aim!: String" FROM confirmed_runs r
+               WHERE username = ?1 COLLATE NOCASE AND NOT EXISTS (SELECT 1 FROM words_runs WHERE rowid = r.id)
+               ORDER BY id LIMIT ?2"#,
+            username,
+            most
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        if gone.is_empty() && new.is_empty() {
+            return Ok(false);
+        }
+        // Whatever has changed since they were read is put right the next time.
+        let mut tx = self.write().await?;
+        for run in gone {
+            drop_words(&mut tx, Indexed::Run, run).await?;
+            sqlx::query!("DELETE FROM vectors WHERE kind = 'run' AND item = ?", run).execute(&mut *tx).await?;
+        }
+        for run in new {
+            set_words(&mut tx, Indexed::Run, run.id, valid::typed(&run.aim)).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Empties the index. The words of memories and skills are written again at once, because otherwise only a change of
     /// their state would do that. The librarian does the rest once it is told to start over, so that what there is to do
     /// can be counted before.
@@ -217,6 +254,7 @@ impl Store {
         let of_messages = kinds.contains(&Indexed::Message);
         let of_memories = kinds.contains(&Indexed::Memory);
         let of_skills = kinds.contains(&Indexed::Skill);
+        let of_runs = kinds.contains(&Indexed::Run);
         Ok(sqlx::query_as!(
             IndexStatus,
             r#"SELECT
@@ -235,6 +273,10 @@ impl Store {
                  + (SELECT COUNT(*) FROM skills s
                     WHERE ?4 AND ?5 IS NOT NULL AND state = 'active' AND version_id IS NOT NULL
                       AND NOT EXISTS (SELECT 1 FROM vectors WHERE kind = 'skill' AND item = s.id AND model = ?5)
+                 )
+                 + (SELECT COUNT(*) FROM words_runs w
+                    WHERE ?6 AND ?5 IS NOT NULL
+                      AND NOT EXISTS (SELECT 1 FROM vectors WHERE kind = 'run' AND item = w.rowid AND model = ?5)
                  ) AS "missing_vectors!: u32",
                  (SELECT COUNT(*) FROM memories WHERE ?3 AND state = 'waiting')
                  + (SELECT COUNT(*) FROM skill_versions v JOIN skills s ON s.id = v.skill_id
@@ -243,7 +285,8 @@ impl Store {
             username,
             of_memories,
             of_skills,
-            model
+            model,
+            of_runs
         )
         .fetch_one(&self.pool)
         .await?)
@@ -407,6 +450,8 @@ impl Store {
                          EXISTS (SELECT 1 FROM skills s JOIN skill_versions v ON v.id = s.version_id
                                  WHERE s.id = ?2 AND s.state = 'active'
                                    AND s.name || char(10) || v.summary || char(10) || v.documentation = ?5)
+                       -- What it was for never changes.
+                       WHEN 'run' THEN EXISTS (SELECT 1 FROM confirmed_runs WHERE id = ?2)
                        ELSE FALSE END
                  ON CONFLICT (kind, item) DO UPDATE SET model = excluded.model, vector = excluded.vector",
                 kind,
@@ -423,7 +468,7 @@ impl Store {
     }
 
     /// Those that this model has made. Of memories and skills only those in use: the others keep theirs, for the case
-    /// that they come back. Of runs those of everybody.
+    /// that they come back.
     pub async fn vectors(&self, kind: Indexed, model: &str) -> Result<Vec<(i64, Vec<f32>)>, Error> {
         let rows = sqlx::query!(
             r#"SELECT item, vector FROM vectors v
@@ -458,7 +503,7 @@ impl Store {
         Ok(rows.into_iter().map(|row| (row.item, numbers(&row.vector))).collect())
     }
 
-    /// What is in use and has no vector by this model, the oldest first, with the text that the vector is to be of.
+    /// What is in use, or was confirmed and is indexed, and has no vector by this model, the oldest first, with the text that the vector is to be of.
     pub async fn missing_vectors(&self, kind: Indexed, model: &str, most: u32) -> Result<Vec<(i64, String)>, Error> {
         let rows = match kind {
             Indexed::Memory => {
@@ -489,8 +534,21 @@ impl Store {
                 .fetch_all(&self.pool)
                 .await?
             }
-            // Messages never have any, and no run is indexed yet.
-            Indexed::Message | Indexed::Run => Vec::new(),
+            Indexed::Run => {
+                sqlx::query!(
+                    r#"SELECT id AS "id!: i64", aim AS "aim!: String" FROM confirmed_runs r
+                       WHERE EXISTS (SELECT 1 FROM words_runs WHERE rowid = r.id)
+                         AND NOT EXISTS (SELECT 1 FROM vectors WHERE kind = 'run' AND item = r.id AND model = ?)
+                       ORDER BY id LIMIT ?"#,
+                    model,
+                    most
+                )
+                .map(|row| (row.id, valid::typed(&row.aim).to_owned()))
+                .fetch_all(&self.pool)
+                .await?
+            }
+            // Those never have any.
+            Indexed::Message => Vec::new(),
         };
         Ok(rows)
     }

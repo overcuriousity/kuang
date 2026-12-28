@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO drafts (status, version_id, backend, tokens, tries, again_at, created_at)\n         VALUES (?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "1097e8b81d7440f76437b4c5f5cd822cd7aff3030e6a6a17b75d6de8d14850a7"
+}

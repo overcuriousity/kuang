@@ -64,6 +64,8 @@ pub struct Prompts {
     pub harvest: String,
     /// For the job that compares two memories. The whole system prompt.
     pub merge: String,
+    /// For the job that writes skills from confirmed runs. The whole system prompt.
+    pub draft: String,
     /// By the tool whose calls they are for.
     translations: Vec<(&'static str, String)>,
     seeds: Vec<(&'static str, String)>,
@@ -102,6 +104,7 @@ impl Prompts {
 
         let harvest = read(&dir.join("harvest.txt"), include_str!("../../prompts/harvest.txt"))?;
         let merge = read(&dir.join("merge.txt"), include_str!("../../prompts/merge.txt"))?;
+        let draft = read(&dir.join("draft.txt"), include_str!("../../prompts/draft.txt"))?;
 
         let places = [
             (ARGUMENTS, "the arguments of the tool belong"),
@@ -125,7 +128,7 @@ impl Prompts {
                 Ok((*language, text))
             })
             .collect::<Result<_, Error>>()?;
-        Ok(Self { base, worker, compaction, harvest, merge, translations, seeds })
+        Ok(Self { base, worker, compaction, harvest, merge, draft, translations, seeds })
     }
 
     pub fn system(

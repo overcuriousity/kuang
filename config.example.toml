@@ -106,7 +106,7 @@ passkeys = true
 # harvest = true                 # look for facts in finished conversations, also all from before; asks the model of roles.memory
 # merge = true                   # make one of two memories that say nearly the same; needs embeddings, asks the model of roles.memory
 
-# An embeddings model finds memories by their meaning. It is sent memories, skills and what is searched for.
+# An embeddings model finds memories by their meaning. It is sent memories, skills, what confirmed runs were for and what is searched for.
 # [app.memory.embeddings]
 # base_url = "http://127.0.0.1:8081/v1"  # no user name or password in it
 # api_key = "file:///run/secrets/embeddings-key"  # one under 8 characters is not hidden in replies and logs
@@ -123,7 +123,7 @@ passkeys = true
 # [app.skills]
 # enabled = true                 # false: no tool skill, and no list in prompts
 # shown = 20                     # skills listed in a prompt at most, in a twentieth of context_size; 0: none, only a search finds them
-# draft = true                   # draft skills from confirmed runs
+# draft = true                   # write a skill once three confirmed runs were for nearly the same; asks the model of roles.memory
 
 # The tools of each kind of worker. These four are built in; one of the same name replaces it, and others can be added.
 # [app.profiles.researcher]

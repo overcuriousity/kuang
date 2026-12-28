@@ -1,4 +1,5 @@
-//! The loop that does what nobody waits for: it keeps the search index up to date. A loop of its own beside the keeper,
+//! The loop that does what nobody waits for: it keeps the search index up to date, and asks a model what is to be
+//! learned from what was said and done. A loop of its own beside the keeper,
 //! because a request to a model can take minutes.
 
 use std::collections::{HashMap, HashSet};
@@ -11,6 +12,7 @@ use oc_kit::OcError;
 use time::OffsetDateTime;
 use tokio::time::Instant;
 
+use super::draft::{DraftParts, Drafts};
 use super::embed::{Embedder, sentence};
 use super::harvest::{Harvest, HarvestParts};
 use super::merge::{MergeParts, Merges};
@@ -34,6 +36,8 @@ const LOOK: Duration = Duration::from_millis(250);
 const LONGEST_PAUSE_MINUTES: u64 = 60;
 /// How many messages are indexed in one transaction.
 const MESSAGES: u32 = 500;
+/// The same for runs.
+const RUNS: u32 = 500;
 /// How often in a row a job may say that it did something. That much work done at once is followed by a pause too.
 const MOST_IN_A_ROW: u32 = 1000;
 /// How often a text may fail alone, each time after a pause, before it is left out.
@@ -104,7 +108,10 @@ pub fn boxed(job: impl Job + 'static) -> Box<dyn AnyJob> {
 /// What is to be found by a search with these settings.
 pub(crate) fn kinds(settings: &Settings) -> Vec<Indexed> {
     let memory = settings.memory.enabled.then_some([Indexed::Memory, Indexed::Message]);
-    memory.into_iter().flatten().chain(settings.skills.enabled.then_some(Indexed::Skill)).collect()
+    let skills = settings.skills.enabled.then_some(Indexed::Skill);
+    // Only the drafts look for runs. Switched on later, they find all from before.
+    let runs = (settings.skills.enabled && settings.skills.draft).then_some(Indexed::Run);
+    memory.into_iter().flatten().chain(skills).chain(runs).collect()
 }
 
 /// The jobs that these settings ask for. A new one is added here.
@@ -114,6 +121,10 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
     let mut jobs = Vec::new();
     if kinds.contains(&Indexed::Message) {
         jobs.push(boxed(Messages::new(store.clone(), &settings.owner)));
+    }
+    let drafts = kinds.contains(&Indexed::Run);
+    if drafts {
+        jobs.push(boxed(Runs::new(store.clone(), &settings.owner)));
     }
     if let Some(embedder) = embedder {
         jobs.push(boxed(Vectors::new(store.clone(), embedder.clone(), kinds)));
@@ -133,6 +144,16 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             embedder: embedder.clone(),
             backends: parts.remembering.clone(),
             prompt: parts.prompts.merge.clone(),
+            redactor: parts.redactor.clone(),
+        })));
+    }
+    if drafts {
+        jobs.push(boxed(Drafts::new(DraftParts {
+            store: store.clone(),
+            owner: settings.owner.trim().to_owned(),
+            embedder: embedder.clone(),
+            backends: parts.remembering.clone(),
+            prompt: parts.prompts.draft.clone(),
             redactor: parts.redactor.clone(),
         })));
     }
@@ -331,6 +352,29 @@ impl Job for Messages {
 
     async fn next(&self, _now: OffsetDateTime) -> Result<Did, Error> {
         Ok(if self.store.index_messages(&self.owner, MESSAGES).await? { Did::Something } else { Did::Nothing })
+    }
+}
+
+/// Makes the runs of the owner that were confirmed ones that can be found, by what they were for.
+pub struct Runs {
+    store: Store,
+    owner: String,
+}
+
+impl Runs {
+    /// `owner` is the username in `app.owner`.
+    pub fn new(store: Store, owner: &str) -> Self {
+        Self { store, owner: owner.trim().to_owned() }
+    }
+}
+
+impl Job for Runs {
+    fn name(&self) -> &'static str {
+        "runs"
+    }
+
+    async fn next(&self, _now: OffsetDateTime) -> Result<Did, Error> {
+        Ok(if self.store.index_runs(&self.owner, RUNS).await? { Did::Something } else { Did::Nothing })
     }
 }
 
