@@ -14,7 +14,7 @@ use support::model_server::{ModelServer, Reply};
 
 async fn call(pool: &Pool) -> Result<String, PoolError> {
     let messages = [message(Role::User, "Hello")];
-    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100 };
+    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100, schema: None };
     pool.call(&request, &mut |_| {}).await.map(|(_, name)| name)
 }
 
@@ -121,7 +121,7 @@ async fn a_refusal_is_logged_without_what_the_server_repeats_of_the_conversation
     let server = ModelServer::start().await;
     let pool = Pool::new(vec![backend("a", Provider::Openai, server.url())]);
     let messages = [message(Role::User, "Hello")];
-    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100 };
+    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100, schema: None };
     let long = "x".repeat(5000);
     for (status, body) in [
         (400, json!({"error": {"message": "bad\nfield", "type": "invalid_request"}, "input": "my diary"}).to_string()),

@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
-use reqwest::header::{AUTHORIZATION, HeaderMap};
+use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 
 use crate::config::BackendConfig;
 use crate::error::Error;
-use crate::llm::http::{Http, Reading, TIMEOUTS, Timeouts, bad, endpoint, field, take_lines};
+use crate::llm::http::{Http, Reading, TIMEOUTS, Timeouts, bad, bearer, endpoint, field, take_lines};
 use crate::llm::types::{Completion, Finish, LlmError, OnDelta, Request, completion, estimate, estimate_input};
 use crate::store::{Message, Role, ToolCall, Usage};
 
@@ -21,9 +21,9 @@ impl OpenAi {
     }
 
     pub fn with_timeouts(backend: &BackendConfig, timeouts: Timeouts) -> Result<Self, Error> {
-        let url = endpoint(backend, None, &["chat", "completions"])?;
-        let bearer = |key: &str| (AUTHORIZATION, format!("Bearer {key}"));
-        let http = Http::new(backend, url, HeaderMap::new(), bearer, timeouts)?;
+        let server = format!("the backend {}", backend.name);
+        let url = endpoint(&server, backend.base_url.clone(), &["chat", "completions"])?;
+        let http = Http::new(&server, backend.api_key.as_ref(), url, HeaderMap::new(), bearer, timeouts)?;
         Ok(Self { http, model: backend.model.clone(), reasoning: backend.reasoning })
     }
 
@@ -36,7 +36,7 @@ impl OpenAi {
     }
 
     pub async fn complete(&self, req: &Request<'_>, on_delta: OnDelta<'_>) -> Result<Completion, LlmError> {
-        let reading = self.http.post(&self.body(req)).await?;
+        let reading = self.http.ask(req, |req| self.body(req)).await?;
         let answer = self.read(reading, on_delta).await?;
         let ending = self.ending(answer.reason.as_deref())?;
         answer.finish(req, ending)
@@ -62,6 +62,10 @@ impl OpenAi {
                         {"name": t.name, "description": t.description, "parameters": t.parameters}})
                 })
                 .collect();
+        }
+        if let Some(schema) = req.schema {
+            let format = json!({"name": "answer", "strict": true, "schema": schema});
+            body["response_format"] = json!({"type": "json_schema", "json_schema": format});
         }
         body
     }
@@ -325,7 +329,7 @@ mod tests {
         };
         let (idle, total) = (Duration::from_millis(50), Duration::from_millis(400));
         let client = OpenAi::with_timeouts(&backend, Timeouts { connect: total, idle, total }).unwrap();
-        let request = Request { system: "", messages: &[], tools: &[], max_tokens: 1 };
+        let request = Request { system: "", messages: &[], tools: &[], max_tokens: 1, schema: None };
         let started = std::time::Instant::now();
         let result = client.complete(&request, &mut |_| {}).await;
         assert_eq!(result, Err(LlmError::TimedOut));

@@ -362,7 +362,7 @@ impl Engine {
 
     pub(super) fn request_without_messages<'a>(&self, frame: &'a Frame<'_>, system: &'a str) -> Request<'a> {
         let max_tokens = frame.base.primary().max_tokens;
-        Request { system, messages: &[], tools: &frame.tools, max_tokens }
+        Request { system, messages: &[], tools: &frame.tools, max_tokens, schema: None }
     }
 
     pub(super) async fn end(&self, run: &Run, status: RunStatus, error: Option<&str>) -> Result<Advance, Error> {

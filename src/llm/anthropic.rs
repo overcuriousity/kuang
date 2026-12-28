@@ -25,10 +25,13 @@ impl Anthropic {
     }
 
     pub fn with_timeouts(backend: &BackendConfig, timeouts: Timeouts) -> Result<Self, Error> {
-        let url = endpoint(backend, Some(BASE_URL), &["v1", "messages"])?;
+        let server = format!("the backend {}", backend.name);
+        let base = backend.base_url.clone().or_else(|| BASE_URL.parse().ok());
+        let url = endpoint(&server, base, &["v1", "messages"])?;
         let version = (HeaderName::from_static("anthropic-version"), HeaderValue::from_static(API_VERSION));
         let api_key = |key: &str| (HeaderName::from_static("x-api-key"), key.to_owned());
-        let http = Http::new(backend, url, HeaderMap::from_iter([version]), api_key, timeouts)?;
+        let http =
+            Http::new(&server, backend.api_key.as_ref(), url, HeaderMap::from_iter([version]), api_key, timeouts)?;
         Ok(Self { http, model: backend.model.clone() })
     }
 
@@ -41,7 +44,7 @@ impl Anthropic {
     }
 
     pub async fn complete(&self, req: &Request<'_>, on_delta: OnDelta<'_>) -> Result<Completion, LlmError> {
-        let reading = self.http.post(&self.body(req)).await?;
+        let reading = self.http.ask(req, |req| self.body(req)).await?;
         let answer = self.read(reading, on_delta).await?;
         let ending = self.ending(answer.reason.as_deref())?;
         answer.finish(req, ending)
@@ -73,6 +76,9 @@ impl Anthropic {
         if let Some(last) = tools.last_mut() {
             last["cache_control"] = mark;
             body["tools"] = tools.into();
+        }
+        if let Some(schema) = req.schema {
+            body["output_config"] = json!({"format": {"type": "json_schema", "schema": schema}});
         }
         body
     }

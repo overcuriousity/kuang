@@ -110,7 +110,7 @@ impl Engine {
         let backends = self.role(&parts.translation, scope);
         for _ in 0..ATTEMPTS {
             let max_tokens = backends.primary().max_tokens;
-            let request = Request { system: "", messages: &messages, tools: &[], max_tokens };
+            let request = Request { system: "", messages: &messages, tools: &[], max_tokens, schema: None };
             let (completion, name) = match backends.call(&request, &mut |_| {}).await {
                 Ok(answered) => answered,
                 Err(error) => {

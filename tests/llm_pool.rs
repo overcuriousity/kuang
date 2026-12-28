@@ -14,7 +14,7 @@ use support::model_server::{ModelServer, Reply};
 /// The answer, and the progress with `None` standing for `Restarted`.
 async fn call(pool: &Pool) -> (Result<(Completion, String), PoolError>, Vec<Option<String>>) {
     let messages = [message(Role::User, "Hello")];
-    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100 };
+    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100, schema: None };
     let mut progress = Vec::new();
     let result = pool
         .call(&request, &mut |p: Progress<'_>| {

@@ -37,7 +37,7 @@ async fn complete(backend: &BackendConfig, req: &Request<'_>) -> Result<Completi
     Backend::OpenAi(OpenAi::new(backend).unwrap()).complete(req, &mut |_| {}).await
 }
 
-const EMPTY: Request<'static> = Request { system: "", messages: &[], tools: &[], max_tokens: 9 };
+const EMPTY: Request<'static> = Request { system: "", messages: &[], tools: &[], max_tokens: 9, schema: None };
 
 async fn answer_to(body: impl Into<String>) -> Result<Completion, LlmError> {
     let server = ModelServer::start().await;
@@ -148,7 +148,7 @@ async fn the_model_server_refuses_a_history_that_real_servers_refuse() {
     ] {
         let server = ModelServer::start().await;
         server.reply(Reply::Text("ok".into()));
-        let request = Request { system: "", messages: &history, tools: &[], max_tokens: 9 };
+        let request = Request { system: "", messages: &history, tools: &[], max_tokens: 9, schema: None };
         let result = complete(&config(server.url()), &request).await;
         match result {
             Ok(_) => assert!(accepted, "{history:?}"),
@@ -287,7 +287,7 @@ async fn history_and_tools_are_sent_in_the_openai_shape() {
     }];
     let mut backend = config(server.url());
     backend.reasoning = true;
-    let request = Request { system: "", messages: &messages, tools: &tools, max_tokens: 9 };
+    let request = Request { system: "", messages: &messages, tools: &tools, max_tokens: 9, schema: None };
     complete(&backend, &request).await.unwrap();
     let sent = &server.requests()[0];
     assert_eq!(sent["max_completion_tokens"], 9);

@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
+
 use crate::llm::http::bad;
 use crate::store::{Message, ToolCall, Usage};
 use crate::tools::defs::ToolDef;
@@ -11,6 +13,9 @@ pub struct Request<'a> {
     pub messages: &'a [Message],
     pub tools: &'a [ToolDef],
     pub max_tokens: u32,
+    /// What the answer has to look like: every object in it needs `additionalProperties: false` and all of its fields
+    /// in `required`. A server that takes no schemas answers without, so the answer may still look different.
+    pub schema: Option<&'a Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +70,8 @@ pub(crate) fn estimate_input(req: &Request<'_>) -> u32 {
     let messages = req.messages.iter().map(estimate_message);
     let tools =
         req.tools.iter().map(|t| estimate(&t.name) + estimate(&t.description) + estimate(&t.parameters.to_string()));
-    messages.chain(tools).fold(estimate(req.system), u32::saturating_add)
+    let schema = req.schema.map(|schema| estimate(&schema.to_string()));
+    messages.chain(tools).chain(schema).fold(estimate(req.system), u32::saturating_add)
 }
 
 /// Puts together what was read of an answer. A call without an id, or with one already taken, gets one.

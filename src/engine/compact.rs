@@ -164,7 +164,8 @@ impl Engine {
         let mut retried = false;
         let answered = loop {
             let history = history(prior.as_ref(), messages, room);
-            let request = Request { system: "", messages: &[question(prompt(&history))], tools: &[], max_tokens };
+            let request =
+                Request { system: "", messages: &[question(prompt(&history))], tools: &[], max_tokens, schema: None };
             match backends.call(&request, &mut |_| {}).await {
                 Err(PoolError { error: LlmError::ContextTooLarge, .. }) if !retried => {
                     retried = true;

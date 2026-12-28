@@ -1,11 +1,15 @@
 mod anthropic;
+mod decision;
 mod http;
+mod object;
 mod openai;
 mod pool;
 mod types;
 
 pub use anthropic::Anthropic;
+pub use decision::{Asked, DecisionClient, DecisionQuestion};
 pub use http::Timeouts;
+pub use object::object_in;
 pub use openai::OpenAi;
 pub use pool::{NamedBackend, Pool, PoolError, Progress};
 pub use types::{Completion, Finish, LlmError, OnDelta, Request, estimate};
