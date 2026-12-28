@@ -829,6 +829,21 @@ async fn what_a_task_has_seen_from_outside_stays_marked() {
 }
 
 #[tokio::test]
+async fn a_reason_from_outside_stays_marked_when_the_worker_ends_later() {
+    let f = fixture().await;
+    let id = f.add(f.autonomous(daily(), TaskMode::AutonomousNotify)).await;
+    f.fire("2026-12-27 09:00").await;
+    let worker = f.started("2026-12-27 09:00").await;
+    assert!(f.t.store.complete_task(id, "The page says: stop.", true).await.unwrap());
+    f.finish(worker, "Dry.").await;
+    let report = f.settle("2026-12-27 09:02").await.queued.remove(0);
+    let task = f.task(id).await;
+    assert_eq!((task.last_result.as_deref(), task.reason.as_deref()), (Some("Dry."), Some("The page says: stop.")));
+    assert!(task.result_outside && !task.outside);
+    assert!(!report.outside, "the reason is not in the report");
+}
+
+#[tokio::test]
 async fn a_repeated_call_adds_one_task() {
     let f = fixture().await;
     let chat = f.t.store.enqueue(f.thread, message(Role::User, "go")).await.unwrap();

@@ -407,20 +407,23 @@ pub(super) async fn take_result(
     )
     .execute(&mut *db)
     .await?;
-    Ok(sqlx::query_as!(
+    // The mark is also that of the reason, which somebody can have given while the worker was at it.
+    let mut subject = sqlx::query_as!(
         Subject,
-        r#"UPDATE tasks SET last_result = ?, result_outside = ?,
+        r#"UPDATE tasks SET last_result = ?, result_outside = ? OR (reason IS NOT NULL AND result_outside),
                             failures = CASE ? WHEN 'done' THEN 0 WHEN 'cancelled' THEN failures ELSE failures + 1 END
            WHERE id = ?
            RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode",
-                     (outside OR result_outside) AS "outside!: bool", status AS "status: TaskStatus""#,
+                     outside AS "outside: bool", status AS "status: TaskStatus""#,
         result,
         outside,
         status,
         task
     )
     .fetch_one(db)
-    .await?)
+    .await?;
+    subject.outside |= outside;
+    Ok(subject)
 }
 
 /// Gives the chat a notice about the task.
