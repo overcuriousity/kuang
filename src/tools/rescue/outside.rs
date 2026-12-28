@@ -87,6 +87,8 @@ fn letters(text: &str) -> String {
         String::from_utf16_lossy(&units.collect::<Vec<_>>())
     });
     let text: String = text.nfkd().collect();
+    // Both can have brought out an entity, and that another character in an unusual form.
+    let text: String = decode_html_entities(&text).nfkd().collect();
     let text = UNSEEN_OR_MARK.replace_all(&text, "");
     let text = ESCAPES.replace_all(&text, "\n");
     let text = LINE_NUMBERS.replace_all(&text, "");
