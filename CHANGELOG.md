@@ -24,7 +24,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Tool calls that are written in the form of the Qwen coder models are read.
 - Kuang remembers facts about you. The tool `append_memory` saves them, and each answer is given up to `shown` of them, chosen by your message. After text from elsewhere, only your own words are saved at once; anything else waits for your approval. `[app.memory] enabled = false` turns this off.
 - The tool `recall` looks through memories and all your earlier messages, so Kuang finds again what a summary or `/new` has taken out of view. Workers and guests do not have it.
-- Kuang reads finished conversations of yours in the background and saves lasting facts from them. It leaves out attachments and answers that may follow text from elsewhere, and waits until no answer is being written, an hour at most. After the update it reads all earlier conversations, which can take many requests to the model. `app.roles.memory` names another model for it, and `[app.memory] harvest = false` turns it off.
+- Kuang reads finished conversations of yours in the background and saves lasting facts from them, each with your own words that it comes from. It leaves out attachments and answers that may follow text from elsewhere. It gives way while an answer is being written, for an hour at most. After the update it reads all earlier conversations, which can take many requests to the model. `app.roles.memory` names another model for it, and `[app.memory] harvest = false` turns it off.
 - `/memory` says how many memories and skills there are and whether search by meaning works, and `/rebuild-index` makes the search index again. After the update, earlier messages are indexed in the background.
 
 ### Changed

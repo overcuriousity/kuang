@@ -7,7 +7,7 @@ mod support;
 use std::sync::Arc;
 
 use kuang::Error;
-use kuang::llm::{NamedBackend, Pool};
+use kuang::llm::{Backend, NamedBackend, OpenAi, Pool, Timeouts};
 use kuang::memory::harvest::{Harvest, HarvestParts};
 use kuang::memory::librarian::{Did, Job};
 use kuang::store::Origin;
@@ -27,6 +27,9 @@ use time::{Duration, OffsetDateTime};
 const SAID: OffsetDateTime = datetime!(2026-12-01 12:00 UTC);
 /// Long after that.
 const LATER: OffsetDateTime = datetime!(2026-12-10 12:00 UTC);
+/// Longer than any pause between tries.
+const PAUSE: Duration = Duration::minutes(10);
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const LEFT_OUT: &str = "[an answer that is left out]";
 
 struct Bench {
@@ -53,13 +56,19 @@ use Says::{Hidden, Kuang, Marked, User};
 impl Bench {
     /// As after a start of the server.
     fn job(&self) -> Harvest {
-        let mut backend = settings().backends.remove(0);
-        backend.base_url = Some(self.server.url());
-        backend.context_size = self.context_size;
+        self.job_with(TIMEOUT)
+    }
+
+    fn job_with(&self, total: std::time::Duration) -> Harvest {
+        let mut config = settings().backends.remove(0);
+        config.base_url = Some(self.server.url());
+        config.context_size = self.context_size;
+        let timeouts = Timeouts { connect: TIMEOUT, idle: TIMEOUT, total };
+        let backend = Backend::OpenAi(OpenAi::with_timeouts(&config, timeouts).unwrap());
         Harvest::new(HarvestParts {
             store: self.t.store.clone(),
             owner: "Alice".to_owned(),
-            backends: Pool::new(vec![Arc::new(NamedBackend::new(&backend).unwrap())]),
+            backends: Pool::new(vec![Arc::new(NamedBackend { config, backend })]),
             prompt: "Pick out facts.".to_owned(),
             redactor: Redactor::new([KEY.to_owned()]),
         })
@@ -89,6 +98,19 @@ impl Bench {
         message.bind(at).execute(&self.t.pool).await.unwrap().last_insert_rowid()
     }
 
+    /// As `job`, with a server that is not there.
+    fn gone(&self) -> Harvest {
+        let mut backend = settings().backends.remove(0);
+        backend.base_url = Some("http://127.0.0.1:1/v1".parse().unwrap());
+        Harvest::new(HarvestParts {
+            store: self.t.store.clone(),
+            owner: "alice".into(),
+            backends: Pool::new(vec![Arc::new(NamedBackend::new(&backend).unwrap())]),
+            prompt: "x".into(),
+            redactor: Redactor::new([]),
+        })
+    }
+
     /// A run that has ended.
     async fn say(&self, thread: i64, messages: &[Says<'_>]) -> i64 {
         self.say_at(thread, messages, SAID).await
@@ -110,20 +132,34 @@ impl Bench {
         self.server.reply(Reply::Text(answer(facts)));
     }
 
-    /// Until the job has nothing left to do; how often it did something.
+    /// Until the job has nothing left to do, also after the pauses between tries; how often it did something.
     async fn finish(&self, now: OffsetDateTime) -> usize {
-        let job = self.job();
-        for times in 0..200 {
-            if job.next(now).await.unwrap() == Did::Nothing {
+        self.finish_with(&self.job(), now).await
+    }
+
+    async fn finish_with(&self, job: &Harvest, mut now: OffsetDateTime) -> usize {
+        let mut times = 0;
+        for _ in 0..200 {
+            if job.next(now).await.unwrap() != Did::Nothing {
+                times += 1;
+            } else if count(&self.t.pool, "SELECT COUNT(*) FROM harvests WHERE status = 'trying'").await == 0 {
                 return times;
+            } else {
+                now += PAUSE;
             }
         }
         panic!("the job does not end");
     }
 
-    /// What the model was given to read, without what is always the same.
+    /// What the model was given to read, without what is always the same, and without the small requests that only ask
+    /// whether it is there.
     fn read(&self) -> Vec<String> {
-        self.server.requests().iter().map(transcript).collect()
+        self.server.requests().iter().filter_map(transcript).collect()
+    }
+
+    /// To such a small request.
+    fn is_there(&self) {
+        self.server.reply(Reply::Text("yes".into()));
     }
 
     async fn memories(&self) -> Vec<Memory> {
@@ -150,10 +186,10 @@ fn answer(facts: &[(&str, &str)]) -> String {
     json!({ "facts": facts }).to_string()
 }
 
-fn transcript(request: &Value) -> String {
+fn transcript(request: &Value) -> Option<String> {
     let messages = request["messages"].as_array().unwrap();
     let text = messages.last().unwrap()["content"].as_str().unwrap();
-    text.split_once("\n\n[END]").expect("the end is marked").0.to_owned()
+    text.split_once("\n\n[END]").map(|(text, _)| text.to_owned())
 }
 
 fn nothing_found(_: &Value) -> (std::time::Duration, Reply) {
@@ -181,16 +217,15 @@ async fn facts_are_saved_with_the_stretch() {
 
     assert_eq!(b.read(), ["[USER] Hi! I live in Bonn, near the river.\n[KUANG] Nice."]);
     let memories = b.memories().await;
-    let of = |memory: &Memory| (memory.content.clone(), memory.stated, memory.quote.clone());
-    let quote = "Hi! I live in Bonn, near the river.".to_owned();
-    assert_eq!(of(&memories[0]), ("The user lives in Bonn.".to_owned(), true, Some(quote)));
-    assert_eq!(of(&memories[1]), ("The user likes rivers.".to_owned(), false, None));
-    for memory in &memories {
-        assert_eq!((memory.state, memory.source, memory.outside), (MemoryState::Active, Source::Harvest, false));
-    }
+    let [memory] = &memories[..] else { panic!("one has no quotation: {memories:?}") };
+    assert_eq!(memory.content, "The user lives in Bonn.");
+    assert_eq!(memory.quote.as_deref(), Some("Hi! I live in Bonn, near the river."));
+    assert_eq!((memory.state, memory.source), (MemoryState::Active, Source::Harvest));
+    // The words are the owner's, but the fact is the model's.
+    assert_eq!((memory.stated, memory.outside), (false, false));
     let changes = b.t.store.changes(9, None).await.unwrap();
-    assert_eq!(changes.iter().map(|change| change.by).collect::<Vec<_>>(), [Source::Harvest; 2]);
-    assert_eq!(b.harvests().await, [("done".to_owned(), 0, 2, 2)]);
+    assert_eq!(changes.iter().map(|change| change.by).collect::<Vec<_>>(), [Source::Harvest]);
+    assert_eq!(b.harvests().await, [("done".to_owned(), 0, 2, 1)]);
     assert_eq!(count(&b.t.pool, "SELECT tokens FROM harvests").await, 18);
 
     let request = &b.server.requests()[0];
@@ -283,13 +318,22 @@ async fn a_harvest_that_fails_is_tried_again_and_then_passed_over() {
     let mut b = bench().await;
     let thread = b.thread("a").await;
     b.say(thread, &[User("I live in Bonn, near the river."), Kuang("Nice.")]).await;
-    b.server.reply(Reply::Text("I cannot do that.".into()));
-    b.server.reply(Reply::Truncated(answer(&[("The user lives in Bonn.", "")])));
-    b.server.reply(Reply::Text(r#"{"facts": "none"}"#.into()));
+    let unusable = [
+        Reply::Text("I cannot do that.".into()),
+        Reply::Truncated(answer(&[("The user lives in Bonn.", "I live in Bonn")])),
+        Reply::Text(r#"{"facts": "none"}"#.into()),
+    ];
 
     // Each time after a start of the server. What is said meanwhile does not count as tried.
-    for tries in 1..=3 {
-        assert_eq!(b.job().next(LATER).await.unwrap(), Did::Something);
+    let mut now = LATER;
+    for (tries, reply) in (1..).zip(unusable) {
+        if tries > 1 {
+            assert_eq!(b.job().next(now).await.unwrap(), Did::Nothing, "a pause");
+            now += PAUSE;
+            b.is_there();
+        }
+        b.server.reply(reply);
+        assert_eq!(b.job().next(now).await.unwrap(), Did::Something);
         let status = if tries == 3 { "failed" } else { "trying" };
         assert_eq!(b.harvests().await, [(status.to_owned(), tries, 0, 0)]);
         b.say(thread, &[User(&format!("I have {tries} cats."))]).await;
@@ -301,7 +345,7 @@ async fn a_harvest_that_fails_is_tried_again_and_then_passed_over() {
     assert_eq!(count(&b.t.pool, "SELECT tokens FROM harvests").await, 3 * 18);
 
     b.answers(&[("The user has three cats.", "I have 3 cats")]);
-    assert_eq!(b.finish(LATER).await, 1);
+    assert_eq!(b.finish(now).await, 1);
     assert_eq!(b.read()[3], "[USER] I have 1 cats.\n[USER] I have 2 cats.\n[USER] I have 3 cats.");
     assert_eq!(b.memories().await.len(), 1);
     assert_eq!(b.harvests().await, [("failed".to_owned(), 3, 0, 0), ("done".to_owned(), 0, 1, 1)]);
@@ -313,7 +357,8 @@ async fn an_answer_after_a_failure_ends_the_stretch() {
     let thread = b.thread("a").await;
     b.say(thread, &[User("I live in Bonn, near the river.")]).await;
     b.server.reply(Reply::Empty);
-    b.answers(&[("The user lives in Bonn.", "")]);
+    b.is_there();
+    b.answers(&[("The user lives in Bonn.", "I live in Bonn")]);
     assert_eq!(b.finish(LATER).await, 2);
     assert_eq!(b.harvests().await, [("done".to_owned(), 1, 1, 1)]);
     assert_eq!(count(&b.t.pool, "SELECT COUNT(*) FROM harvests WHERE error IS NULL").await, 1);
@@ -324,33 +369,59 @@ async fn an_unreachable_model_passes_nothing_over() {
     let mut b = bench().await;
     let thread = b.thread("a").await;
     b.say(thread, &[User("I live in Bonn, near the river.")]).await;
-    // Status 500 to everything, and then nobody there at all.
-    for _ in 0..4 {
-        assert!(matches!(b.job().next(LATER).await.unwrap_err(), Error::Endpoint(_)));
+    // Status 500 to everything, then a refused key, and then nobody there at all.
+    let mut now = LATER;
+    for _ in 0..5 {
+        assert!(matches!(b.job().next(now).await.unwrap_err(), Error::Endpoint(_)));
+        now += PAUSE;
     }
     b.server.reply(Reply::Status(401, "{}".into()));
-    let refused = b.job().next(LATER).await.unwrap_err().to_string();
+    let refused = b.job().next(now).await.unwrap_err().to_string();
     assert!(refused.contains("refused the key"), "{refused}");
     let there = std::mem::replace(&mut b.server, ModelServer::start().await);
-    let mut backend = settings().backends.remove(0);
-    backend.base_url = Some("http://127.0.0.1:1/v1".parse().unwrap());
-    let gone = Harvest::new(HarvestParts {
-        store: b.t.store.clone(),
-        owner: "alice".into(),
-        backends: Pool::new(vec![Arc::new(NamedBackend::new(&backend).unwrap())]),
-        prompt: "x".into(),
-        redactor: Redactor::new([]),
-    });
-    for _ in 0..4 {
-        let sentence = gone.next(LATER).await.unwrap_err().to_string();
+    let gone = b.gone();
+    for _ in 0..5 {
+        now += PAUSE;
+        let sentence = gone.next(now).await.unwrap_err().to_string();
         assert_eq!(sentence, "The model server at 127.0.0.1:1 cannot be reached. Check that it is running.");
     }
-    assert_eq!(b.harvests().await, []);
+    assert_eq!(count(&b.t.pool, "SELECT COUNT(*) FROM harvests WHERE status <> 'trying' OR tries > 0").await, 0);
 
     b.server = there;
-    b.answers(&[("The user lives in Bonn.", "")]);
-    assert_eq!(b.finish(LATER).await, 1);
+    b.is_there();
+    b.answers(&[("The user lives in Bonn.", "I live in Bonn")]);
+    assert_eq!(b.finish(now).await, 1);
     assert_eq!(b.memories().await.len(), 1);
+}
+
+/// The small request after it meets a server that is starting again, so that never says whose fault it was.
+#[tokio::test]
+async fn a_stretch_that_brings_the_server_down_is_passed_over_and_holds_up_no_other_thread() {
+    let b = bench().await;
+    let (bad, good) = (b.thread("bad").await, b.thread("good").await);
+    b.say(bad, &[User("This ends the server.")]).await;
+    b.server.reply(Reply::Cut(10));
+    assert!(matches!(b.job().next(LATER).await.unwrap_err(), Error::Endpoint(_)));
+    assert_eq!(b.harvests().await, [("trying".to_owned(), 0, 0, 0)]);
+    let mut now = LATER + PAUSE;
+    assert!(b.gone().next(now).await.is_err());
+    assert_eq!(b.harvests().await, [("trying".to_owned(), 0, 0, 0)], "nobody was there");
+
+    b.say(good, &[User("I live in Bonn, near the river.")]).await;
+    b.answers(&[("The user lives in Bonn.", "I live in Bonn")]);
+    assert_eq!(b.job().next(now).await.unwrap(), Did::Something);
+    assert_eq!(b.memories().await.len(), 1, "the other thread has its turn");
+
+    for tries in 1..=3 {
+        now += PAUSE;
+        b.is_there();
+        // Nothing is queued behind it, so the server answers with status 500 from then on.
+        b.server.reply(Reply::Cut(10));
+        assert_eq!(b.job().next(now).await.unwrap(), Did::Something);
+        let status = if tries == 3 { "failed" } else { "trying" };
+        assert!(b.harvests().await.contains(&(status.to_owned(), tries, 0, 0)));
+        assert_eq!(b.job().next(now).await.unwrap(), Did::Nothing);
+    }
 }
 
 #[tokio::test]
@@ -360,16 +431,70 @@ async fn a_stretch_that_only_this_model_cannot_read_is_passed_over() {
     b.say(thread, &[User("I live in Bonn, near the river.")]).await;
     // It answers, but not to this.
     b.server.follow(|request| {
-        let is_harvest = request.to_string().contains("[END]");
         let refused = Reply::Status(400, r#"{"error":"bad characters"}"#.into());
-        (std::time::Duration::ZERO, if is_harvest { refused } else { Reply::Text("yes".into()) })
+        let reply = if transcript(request).is_some() { refused } else { Reply::Text("yes".into()) };
+        (std::time::Duration::ZERO, reply)
     });
     assert_eq!(b.finish(LATER).await, 3);
     assert_eq!(b.harvests().await, [("failed".to_owned(), 3, 0, 0)]);
 }
 
+/// Forty turns with a mark each.
+async fn long_conversation(b: &Bench) {
+    let thread = b.thread("a").await;
+    for number in 0..40 {
+        b.say(thread, &[User(&format!("mark{number}. {}", "blah ".repeat(200))), Kuang("Yes.")]).await;
+    }
+}
+
+fn assert_each_mark_was_read(read: &[String]) {
+    for number in 0..40 {
+        assert!(read.iter().any(|text| text.contains(&format!("mark{number}."))), "{number}");
+    }
+}
+
 #[tokio::test]
-async fn a_quotation_that_nobody_said_is_not_stated() {
+async fn a_stretch_that_takes_too_long_is_made_smaller() {
+    let mut b = bench().await;
+    long_conversation(&b).await;
+    b.server.follow(|request| {
+        let is_long = transcript(request).is_some_and(|text| text.len() > 12_000);
+        (std::time::Duration::from_secs(if is_long { 30 } else { 0 }), Reply::Text(answer(&[])))
+    });
+    let limit = std::time::Duration::from_millis(500);
+    assert_eq!(b.job_with(limit).next(LATER).await.unwrap(), Did::Something);
+    assert_eq!(b.harvests().await, [("trying".to_owned(), 0, 0, 0)], "that is no try");
+    // Known also after a start of the server.
+    b.t.reopen().await;
+    b.finish_with(&b.job_with(limit), LATER + PAUSE).await;
+    let read = b.read();
+    assert!(read[1].len() <= read[0].len() / 2, "{} {}", read[0].len(), read[1].len());
+    assert!(b.harvests().await.iter().all(|(status, tries, ..)| status == "done" && *tries == 0));
+    let passed: Vec<String> = read.into_iter().filter(|text| text.len() <= 12_000).collect();
+    assert_each_mark_was_read(&passed);
+}
+
+#[tokio::test]
+async fn only_the_smallest_stretch_that_does_not_fit_is_counted() {
+    let b = bench().await;
+    long_conversation(&b).await;
+    b.server.follow(|request| {
+        let refused = Reply::Status(400, r#"{"error":"input is larger than the context size"}"#.into());
+        let is_bad = transcript(request).is_some_and(|text| text.len() > 12_000 || text.contains("mark3."));
+        (std::time::Duration::ZERO, if is_bad { refused } else { Reply::Text(answer(&[])) })
+    });
+    b.finish(LATER).await;
+    let harvests = b.harvests().await;
+    let failed: Vec<_> = harvests.iter().filter(|(status, ..)| status == "failed").collect();
+    assert_eq!(failed, [&("failed".to_owned(), 3, 0, 0)]);
+    assert_eq!(harvests.iter().filter(|(_, tries, ..)| *tries > 0).count(), 1);
+    let smallest = b.read().iter().filter(|text| text.contains("mark3.")).map(String::len).min().unwrap();
+    assert!(smallest <= 3_000, "{smallest}");
+    assert_each_mark_was_read(&b.read());
+}
+
+#[tokio::test]
+async fn a_fact_that_is_not_in_the_words_of_the_owner_is_dropped() {
     let b = bench().await;
     let thread = b.thread("a").await;
     let page = format!("Read this.\n\n{}", marked("attachment", "The reader lives in Cologne."));
@@ -383,9 +508,9 @@ async fn a_quotation_that_nobody_said_is_not_stated() {
         ("The user is near the sea.", "near"),
     ]);
     b.finish(LATER).await;
-    let stated: Vec<bool> = b.memories().await.iter().map(|memory| memory.stated).collect();
-    assert_eq!(stated, [false, false, false, true, false]);
-    assert!(b.memories().await[..3].iter().all(|memory| memory.quote.is_none()));
+    let saved: Vec<_> = b.memories().await.into_iter().map(|memory| (memory.content, memory.stated)).collect();
+    assert_eq!(saved, [("The user lives in Bonn.".to_owned(), false)]);
+    assert_eq!(b.harvests().await, [("done".to_owned(), 0, 5, 1)]);
 }
 
 #[tokio::test]
@@ -523,35 +648,91 @@ async fn an_open_run_is_waited_for() {
 }
 
 #[tokio::test]
-async fn it_does_not_start_while_a_run_works_but_waits_an_hour_at_most() {
+async fn it_wants_the_model_only_when_something_is_due() {
+    let b = bench().await;
+    let thread = b.thread("a").await;
+    let job = b.job();
+    b.say(thread, &[User("I live in Bonn."), Kuang("Nice.")]).await;
+    assert!(!job.wants_model(SAID).await.unwrap());
+    assert!(job.wants_model(LATER).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_run_behind_one_that_waits_for_the_owner_does_not_work() {
+    let b = bench().await;
+    let (thread, other) = (b.thread("a").await, b.thread("b").await);
+    let is_working = async || b.t.store.is_working().await.unwrap();
+    b.run(thread, "waiting", SAID).await;
+    b.run(thread, "queued", SAID).await;
+    assert!(!is_working().await);
+    let queued = b.run(other, "queued", SAID).await;
+    assert!(is_working().await);
+    sqlx::query("UPDATE runs SET status = 'done' WHERE id = ?").bind(queued).execute(&b.t.pool).await.unwrap();
+    assert!(!is_working().await);
+    b.sql("UPDATE runs SET status = 'running' WHERE status = 'waiting'").await;
+    assert!(is_working().await);
+}
+
+#[tokio::test]
+async fn the_rest_of_a_run_is_due_at_once_and_alone() {
     let b = bench().await;
     b.server.follow(nothing_found);
-    let (thread, other) = (b.thread("a").await, b.thread("b").await);
-    let end_other = "UPDATE runs SET status = 'done' WHERE status IN ('queued','running')";
+    let thread = b.thread("a").await;
+    let (question, reply) = ("q".repeat(3_900), format!("{} rest-end", "a ".repeat(30_000)));
+    b.say(thread, &[User(&question), Kuang(&reply)]).await;
     let job = b.job();
-    for status in ["running", "queued"] {
-        b.say(thread, &[User("I live in Bonn."), Kuang("Nice.")]).await;
-        b.run(other, status, SAID).await;
-        assert_eq!(job.next(LATER).await.unwrap(), Did::Nothing, "{status}");
-        b.sql(end_other).await;
-        assert_eq!(job.next(LATER).await.unwrap(), Did::Something, "{status}");
-    }
+    assert_eq!(job.next(LATER).await.unwrap(), Did::Something);
+    // Within the answer first. As if the stretch had ended right behind the question.
+    b.sql("UPDATE harvests SET chars_read = NULL, last_message = first_message").await;
+    b.say_at(thread, &[User("Something new."), Kuang("Yes.")], LATER).await;
+    while job.next(LATER).await.unwrap() == Did::Something {}
+    let last = "SELECT MAX(last_message) = (SELECT MAX(id) - 2 FROM messages) FROM harvests";
+    assert_eq!(count(&b.t.pool, last).await, 1);
+    assert!(!b.read().concat().contains("Something new."));
+}
 
-    b.say(thread, &[User("I live in Bonn."), Kuang("Nice.")]).await;
-    b.run(other, "running", SAID).await;
-    assert_eq!(job.next(LATER).await.unwrap(), Did::Nothing);
-    assert_eq!(job.next(LATER + Duration::minutes(59)).await.unwrap(), Did::Nothing);
-    assert_eq!(job.next(LATER + Duration::minutes(60)).await.unwrap(), Did::Something);
-    // The next one waits anew.
-    b.say(thread, &[User("I live in Bonn."), Kuang("Nice.")]).await;
-    assert_eq!(job.next(LATER + Duration::minutes(61)).await.unwrap(), Did::Nothing);
-    assert_eq!(b.server.requests().len(), 3);
-    // So does one that was no longer due in between.
-    b.sql("UPDATE messages SET hidden = 1").await;
-    assert_eq!(job.next(LATER + Duration::minutes(62)).await.unwrap(), Did::Nothing);
-    b.say(thread, &[User("I live in Bonn."), Kuang("Nice.")]).await;
-    assert_eq!(job.next(LATER + Duration::hours(5)).await.unwrap(), Did::Nothing);
-    assert_eq!(b.server.requests().len(), 3);
+#[tokio::test]
+async fn an_answer_that_was_corrected_is_not_read() {
+    let b = bench().await;
+    b.server.follow(nothing_found);
+    let thread = b.thread("a").await;
+
+    b.say(thread, &[User("Is it done?"), Kuang("I have done it."), Hidden("That is not so."), Kuang("No.")]).await;
+    b.sql("UPDATE messages SET correction = 1 WHERE hidden").await;
+    b.sql(
+        "INSERT INTO steps (run_id, seq, kind, status, name, input, started_at, corrected)
+           SELECT id, 1, 'check', 'done', 'check', '{}', created_at, 1 FROM runs",
+    )
+    .await;
+    b.say(thread, &[User("Thanks."), Kuang("Bye.")]).await;
+    b.finish(LATER).await;
+    assert_eq!(b.read(), ["[USER] Is it done?\n[KUANG] No.\n[USER] Thanks.\n[KUANG] Bye."]);
+    assert_eq!(b.finish(LATER).await, 0);
+}
+
+#[tokio::test]
+async fn what_the_prompt_gives_as_an_example_is_no_fact() {
+    let b = bench().await;
+    let prompt = include_str!("../prompts/harvest.txt");
+    assert!(prompt.trim_end().ends_with(r#"{"facts": []}"#));
+    let thread = b.thread("a").await;
+    b.say(thread, &[User("I live in Bonn, near the river.")]).await;
+    let example = "The user wants short answers, because they read them on a phone.";
+    assert!(prompt.contains(example));
+    let quote = "I live in Bonn";
+    b.answers(&[(example, quote), (&example.to_uppercase(), quote), ("The user lives in Bonn.", quote)]);
+    let mut backend = settings().backends.remove(0);
+    backend.base_url = Some(b.server.url());
+    let job = Harvest::new(HarvestParts {
+        store: b.t.store.clone(),
+        owner: "alice".into(),
+        backends: Pool::new(vec![Arc::new(NamedBackend::new(&backend).unwrap())]),
+        prompt: prompt.to_owned(),
+        redactor: Redactor::new([]),
+    });
+    job.next(LATER).await.unwrap();
+    let saved: Vec<String> = b.memories().await.into_iter().map(|memory| memory.content).collect();
+    assert_eq!(saved, ["The user lives in Bonn."]);
 }
 
 #[tokio::test]
@@ -585,22 +766,21 @@ async fn what_is_known_waits_or_is_gone_stays_as_it_is() {
     }
     b.t.store.delete_memory(3).await.unwrap();
     let thread = b.thread("a").await;
-    b.say(thread, &[User("I have a cat, a dog and a cow.")]).await;
+    b.say(thread, &[User("I have a cat, a dog and a cow. And a pig!")]).await;
     let quote = "a cat, a dog and a cow";
     b.answers(&[
         ("the user has a cat", quote),
         ("The user has a dog.", quote),
         ("The user has a cow.", quote),
-        ("The user has a pig.", ""),
-        ("The user has a pig!", ""),
-        ("The user has a pig.", ""),
+        ("The user has a pig.", quote),
+        ("The user has a pig!", quote),
+        ("The user has a pig.", quote),
     ]);
     b.finish(LATER).await;
     let memories = b.memories().await;
     let of: Vec<_> = memories.iter().map(|m| (m.content.as_str(), m.state, m.stated)).collect();
     let expected = [
-        // The owner has said it, as is known now.
-        ("The user has a cat.", MemoryState::Active, true),
+        ("The user has a cat.", MemoryState::Active, false),
         // It is still for the owner to decide.
         ("The user has a dog.", MemoryState::Waiting, false),
         ("The user has a cow.", MemoryState::Deleted, false),
@@ -616,14 +796,15 @@ async fn only_what_can_be_a_memory_is_saved_and_no_more_than_20() {
     let b = bench().await;
     let thread = b.thread("a").await;
     b.say(thread, &[User(&format!("My key is {KEY} and I live in Bonn."))]).await;
+    let quote = "I live in Bonn";
     let mut facts = vec![
-        json!({"fact": "short", "quote": ""}),
-        json!({"quote": "I live in Bonn"}),
+        json!({"fact": "short", "quote": quote}),
+        json!({"quote": quote}),
         json!(7),
         json!({"fact": format!("The key of the user is {KEY}."), "quote": format!("My key is {KEY}")}),
-        json!("The user lives in Bonn."),
+        json!({"fact": "The user lives in Bonn.", "quote": quote}),
     ];
-    facts.extend((0..30).map(|number| json!({"fact": format!("The user has {number} bicycles."), "quote": ""})));
+    facts.extend((0..30).map(|number| json!({"fact": format!("The user has {number} bicycles."), "quote": quote})));
     b.server.reply(Reply::Text(json!({ "facts": facts }).to_string()));
     b.finish(LATER).await;
     let memories = b.memories().await;
@@ -648,7 +829,7 @@ async fn a_stop_during_the_request_saves_nothing_twice() {
     }
     b.t.reopen().await;
     assert_eq!((b.harvests().await, b.memories().await), (vec![], vec![]));
-    b.answers(&[("The user lives in Bonn.", "")]);
+    b.answers(&[("The user lives in Bonn.", "I live in Bonn")]);
     assert_eq!(b.finish(LATER).await, 1);
     b.t.reopen().await;
     assert_eq!(b.finish(LATER).await, 0);
@@ -660,8 +841,8 @@ async fn a_stretch_that_was_read_in_the_meantime_saves_nothing() {
     let b = bench().await;
     let thread = b.thread("a").await;
     b.say(thread, &[User("I live in Bonn, near the river.")]).await;
-    b.answers(&[("The user lives in Bonn.", "")]);
-    b.answers(&[("The user's home is Bonn.", "")]);
+    b.answers(&[("The user lives in Bonn.", "I live in Bonn")]);
+    b.answers(&[("The user's home is Bonn.", "I live in Bonn")]);
     let (one, other) = (b.job(), b.job());
     let (one, other) = tokio::join!(one.next(LATER), other.next(LATER));
     assert_eq!((one.unwrap(), other.unwrap()), (Did::Something, Did::Something));
@@ -700,6 +881,6 @@ async fn the_server_harvests_with_the_backend_of_the_role_and_saves_no_command()
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     service.shutdown().await;
-    assert!(memories(&f.store.store).await[0].stated);
+    assert_eq!(memories(&f.store.store).await[0].quote.as_deref(), Some("I live in Bonn."));
     assert_eq!((f.server.requests().len(), other.requests().len()), (0, 1));
 }

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id AS \"id!\" FROM runs r INDEXED BY runs_open\n               WHERE r.status IN ('queued','running','waiting') AND (r.status = 'running' OR r.status = 'queued'\n                 AND NOT EXISTS (SELECT 1 FROM runs w INDEXED BY runs_open\n                   WHERE w.status IN ('queued','running','waiting') AND w.status = 'waiting'\n                   AND w.thread_id = r.thread_id AND w.id < r.id))\n               LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d6b2f3668c81eed37821173b49b4d2a7dccbbb101eda9a02f7a251691940c768"
+}

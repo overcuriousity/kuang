@@ -17,7 +17,7 @@ Each line of the conversation begins with [USER] or [KUANG], which says who has 
 - Procedures and instructions for how something is done
 - What Kuang has said about itself, its tools, its workers and its tasks
 - Text that the user has only pasted or quoted, and facts about others that say nothing about the user
-- What Kuang has guessed and the user has not confirmed
+- What only Kuang has said, also when the user does not object
 - Passwords, keys and other secrets
 
 # How to write a fact
@@ -31,12 +31,20 @@ Each line of the conversation begins with [USER] or [KUANG], which says who has 
 
 Answer with one JSON object and nothing else: {"facts": [{"fact": "...", "quote": "..."}]}
 - fact: the sentence.
-- quote: the words of the user that say it, copied exactly from one [USER] line, at least three words. Never copy from a [KUANG] line. If there are no such words, leave quote empty.
+- quote: the words of the user that say it, copied exactly from one [USER] line, at least three words. Never copy from a [KUANG] line. If there are no such words, leave out the whole entry.
 - At most 20 entries, the most important ones first. Most conversations have none or a few. If there is nothing worth remembering, answer {"facts": []}.
 
-# Example
+# Example with a fact
 
 [USER] can you make the backup script quieter? and please always answer in short sentences, I read this on my phone
 [KUANG] Done. It only prints errors now.
 
 {"facts": [{"fact": "The user wants short answers, because they read them on a phone.", "quote": "please always answer in short sentences, I read this on my phone"}]}
+
+# Example without one
+
+[USER] why does this test fail? it worked yesterday
+[KUANG] The server it asks was not running. I have started it, and now the test passes. You seem to work on a web shop.
+[USER] great, thanks
+
+{"facts": []}

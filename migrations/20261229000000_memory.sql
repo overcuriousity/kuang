@@ -67,7 +67,8 @@ CREATE TABLE harvests (
   first_message INTEGER NOT NULL, last_message INTEGER NOT NULL,
   chars_read INTEGER,                      -- of the last message, when the rest of it is for the next stretch
   status TEXT NOT NULL CHECK (status IN ('trying','done','failed')),   -- one at most is `trying`, the newest
-  tries INTEGER NOT NULL DEFAULT 0,        -- how often no answer could be used
+  tries INTEGER NOT NULL DEFAULT 0,        -- how often it was the fault of the stretch
+  again_at TEXT,                           -- of one that is `trying`: not asked about before
   found INTEGER NOT NULL, saved INTEGER NOT NULL,
   error TEXT, backend TEXT, tokens INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
 CREATE INDEX harvests_thread ON harvests(thread_id);

@@ -1,0 +1,59 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT t.id AS \"thread!\", COALESCE(h.id, 0) AS \"after!: i64\", COALESCE(l.run_id, 0) AS \"run!: i64\",\n                      COALESCE(l.id, 0) AS \"message!: i64\", h.chars_read\n               FROM threads t JOIN oc_users u ON u.id = t.user_id\n               LEFT JOIN harvests h\n                 ON h.id = (SELECT MAX(id) FROM harvests WHERE thread_id = t.id AND status <> 'trying')\n               LEFT JOIN messages l ON l.id = h.last_message\n               WHERE t.origin <> 'worker' AND u.username = ? COLLATE NOCASE\n                 AND (h.chars_read IS NOT NULL OR EXISTS (\n                   SELECT 1 FROM messages m WHERE m.thread_id = t.id AND NOT m.hidden AND m.role <> 'tool'\n                   AND m.tool_calls IS NULL AND m.run_id = l.run_id AND m.id > l.id) OR EXISTS (\n                   SELECT 1 FROM messages m WHERE m.thread_id = t.id AND NOT m.hidden AND m.role <> 'tool'\n                   AND m.role = 'user' AND (m.run_id, m.id) > (COALESCE(l.run_id, 0), COALESCE(l.id, 0))))\n               ORDER BY EXISTS (SELECT 1 FROM harvests WHERE thread_id = t.id AND status = 'trying'), t.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "thread!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "threads",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "after!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "run!: i64",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "message!: i64",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "chars_read",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "harvests",
+            "name": "chars_read"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "359411edbb3f70b1cbaba42a57f0700f869507346d22d1ffd8ade33e868595bd"
+}

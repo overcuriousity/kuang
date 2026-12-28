@@ -11,7 +11,7 @@ use time::{Duration, OffsetDateTime};
 
 use super::memories::{Added, NewMemory, add};
 use super::messages::MessageRow;
-use super::{Message, Role, Store, ToolCall, Usage};
+use super::{Message, Role, Store, ToolCall, Usage, runs};
 use crate::error::Error;
 use crate::memory::valid::typed;
 
@@ -33,8 +33,12 @@ pub struct Stretch {
     pub messages: Vec<Message>,
     /// So many characters of the first one were in the stretch before.
     pub skipped: usize,
-    /// The stretch ends after so many characters of the last one. Nothing if it ends with that.
+    /// The stretch ends after so many characters of the last one. Nothing if it ends with that. They are counted after
+    /// secrets were taken out, so when the secrets of the configuration have changed since, the next stretch begins a
+    /// few characters too early or too late.
     pub chars_read: Option<usize>,
+    /// A request with it has failed before.
+    pub tried: bool,
     /// The last harvest of the thread that has ended.
     after: i64,
 }
@@ -52,6 +56,8 @@ pub struct Harvested {
 /// Why it has made nothing of it.
 #[derive(Debug, Clone)]
 pub struct Unusable {
+    /// Whether it was the fault of the stretch, so that this counts as one of its tries.
+    pub counts: bool,
     pub sentence: String,
     pub backend: Option<String>,
     pub usage: Usage,
@@ -76,7 +82,7 @@ impl Behind {
 impl Store {
     /// The next stretch of a conversation of this user that there is reason to read by now. It has the whole of each run
     /// in it and ends with the run in which `most` characters are reached, so the caller has to shorten it. One that a
-    /// model has failed with is given again as it was then.
+    /// model has failed with is given again as it was then, after a pause and after what is due of other threads.
     pub async fn harvest_due(
         &self,
         username: &str,
@@ -94,8 +100,10 @@ impl Store {
                WHERE t.origin <> 'worker' AND u.username = ? COLLATE NOCASE
                  AND (h.chars_read IS NOT NULL OR EXISTS (
                    SELECT 1 FROM messages m WHERE m.thread_id = t.id AND NOT m.hidden AND m.role <> 'tool'
+                   AND m.tool_calls IS NULL AND m.run_id = l.run_id AND m.id > l.id) OR EXISTS (
+                   SELECT 1 FROM messages m WHERE m.thread_id = t.id AND NOT m.hidden AND m.role <> 'tool'
                    AND m.role = 'user' AND (m.run_id, m.id) > (COALESCE(l.run_id, 0), COALESCE(l.id, 0))))
-               ORDER BY t.id"#,
+               ORDER BY EXISTS (SELECT 1 FROM harvests WHERE thread_id = t.id AND status = 'trying'), t.id"#,
             username
         )
         .fetch_all(&self.pool)
@@ -110,27 +118,30 @@ impl Store {
 
     async fn stretch(&self, behind: &Behind, most: usize, now: OffsetDateTime) -> Result<Option<Stretch>, Error> {
         let Behind { thread, after, run, message, chars_read } = *behind;
+        // A run that ends between two of these would otherwise be read without its answer.
+        let mut tx = self.pool.begin().await?;
         let first_open = sqlx::query_scalar!(
             r#"SELECT MIN(id) AS "id: i64" FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting')"#,
             thread
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?
         .unwrap_or(i64::MAX);
         let tried = sqlx::query!(
-            r#"SELECT m.run_id, h.last_message, h.chars_read FROM harvests h JOIN messages m ON m.id = h.last_message
+            r#"SELECT m.run_id, h.last_message, h.chars_read, h.again_at AS "again_at: OffsetDateTime"
+               FROM harvests h JOIN messages m ON m.id = h.last_message
                WHERE h.thread_id = ? AND h.status = 'trying'"#,
             thread
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        if tried.is_none() && !behind.is_within_a_message() && !self.is_enough(behind, first_open, now).await? {
-            return Ok(None);
-        }
-
+        let is_tried = tried.is_some();
         let (last_run, last_message, read_then) = match tried {
+            Some(tried) if tried.again_at.is_some_and(|time| time > now) => return Ok(None),
             Some(tried) => (tried.run_id, tried.last_message, tried.chars_read),
-            None => (first_open - 1, i64::MAX, None),
+            None if is_enough(&mut tx, behind, first_open, now).await? => (first_open - 1, i64::MAX, None),
+            // The rest of a run that a stretch has ended in is due, but nothing after it.
+            None => (run, i64::MAX, None),
         };
         // What was read to its end is not read again.
         let from = if behind.is_within_a_message() { message } else { message + 1 };
@@ -150,7 +161,7 @@ impl Store {
             last_run,
             last_message
         )
-        .fetch(&self.pool);
+        .fetch(&mut *tx);
         let (mut messages, mut chars): (Vec<Message>, usize) = (Vec::new(), 0);
         while let Some(row) = rows.try_next().await? {
             if chars >= most && messages.last().is_some_and(|last| last.run_id != row.run_id) {
@@ -164,6 +175,9 @@ impl Store {
             };
             messages.push(row.into());
         }
+        drop(rows);
+        tx.commit().await?;
+        self.leave_out_replaced(&mut messages).await?;
         let count = |chars: i64| usize::try_from(chars).unwrap_or_default();
         let is_whole = |last: &Message| last.id == last_message;
         Ok((!messages.is_empty()).then(|| Stretch {
@@ -171,38 +185,33 @@ impl Store {
             skipped: chars_read.map_or(0, count),
             chars_read: read_then.filter(|_| messages.last().is_some_and(is_whole)).map(count),
             messages,
+            tried: is_tried,
             after,
         }))
     }
 
-    /// Whether the owner has said enough in runs that have ended, or has been quiet for long enough. Reminders and
-    /// reports do not end the quiet.
-    async fn is_enough(&self, behind: &Behind, first_open: i64, now: OffsetDateTime) -> Result<bool, Error> {
-        let said = sqlx::query!(
-            r#"SELECT COUNT(*) AS "count!: i64", MAX(m.run_id) AS "last_run: i64",
-                      (SELECT created_at FROM messages n WHERE n.thread_id = ?1 AND NOT n.hidden AND n.role <> 'tool'
-                         AND n.role = 'user' ORDER BY n.run_id DESC, n.id DESC LIMIT 1) AS "at: OffsetDateTime"
-               FROM messages m
-               WHERE m.thread_id = ?1 AND NOT m.hidden AND m.role <> 'tool' AND m.role = 'user'
-                 AND (m.run_id, m.id) > (?2, ?3) AND m.run_id < ?4"#,
-            behind.thread,
-            behind.run,
-            behind.message,
-            first_open
-        )
-        .fetch_one(&self.pool)
-        .await?;
-        let Some(last_run) = said.last_run else { return Ok(false) };
-        let answered = self.run(last_run).await?.ended_at;
-        let quiet = said.at.max(answered).map_or(Duration::ZERO, |since| now - since);
-        Ok(said.count >= MANY || said.count >= SOME && quiet >= SHORT_QUIET || quiet >= LONG_QUIET)
+    /// The answers that a correction has replaced stay in the stretch without their text, because it can end with one.
+    async fn leave_out_replaced(&self, messages: &mut [Message]) -> Result<(), Error> {
+        let answers: Vec<i64> =
+            messages.iter().filter(|message| message.role == Role::Assistant).map(|message| message.id).collect();
+        let replaced = self.taken_back(&answers).await?;
+        for message in messages.iter_mut().filter(|message| replaced.contains(&message.id)) {
+            message.content.clear();
+            message.outside = false;
+        }
+        Ok(())
     }
 
-    /// Whether a run of anybody is at work or waits for its turn, so not one that waits for the owner.
+    /// Whether a run of anybody is at work or waits for its turn, so not one that waits for the owner, and none behind
+    /// that in its thread.
     pub async fn is_working(&self) -> Result<bool, Error> {
         let working = sqlx::query_scalar!(
-            r#"SELECT id AS "id!" FROM runs INDEXED BY runs_open
-               WHERE status IN ('queued','running','waiting') AND status <> 'waiting' LIMIT 1"#
+            r#"SELECT r.id AS "id!" FROM runs r INDEXED BY runs_open
+               WHERE r.status IN ('queued','running','waiting') AND (r.status = 'running' OR r.status = 'queued'
+                 AND NOT EXISTS (SELECT 1 FROM runs w INDEXED BY runs_open
+                   WHERE w.status IN ('queued','running','waiting') AND w.status = 'waiting'
+                   AND w.thread_id = r.thread_id AND w.id < r.id))
+               LIMIT 1"#
         );
         Ok(working.fetch_optional(&self.pool).await?.is_some())
     }
@@ -225,7 +234,8 @@ impl Store {
             saved += i64::from(matches!(add(&mut tx, fact, None, now).await?, Added::New(_)));
         }
         let Harvested { found, backend, usage } = harvested;
-        let end = End { status: "done", found: i64::try_from(found).unwrap_or(i64::MAX), saved, error: None, backend };
+        let found = i64::try_from(found).unwrap_or(i64::MAX);
+        let end = End { status: "done", found, saved, error: None, backend, again_at: None };
         let tries = tries(&mut tx, stretch.thread).await?;
         write(&mut tx, stretch, tries, end, usage, now).await?;
         tx.commit().await?;
@@ -233,18 +243,20 @@ impl Store {
         Ok(true)
     }
 
-    /// Counts that a model gave nothing that can be used for the stretch, and passes it over the third time. That is
-    /// saved, because a server that is restarted often would otherwise try for ever. False, with nothing saved, when the
-    /// stretch was read in the meantime.
+    /// Notes that a model gave nothing that can be used for the stretch, so that it is tried again after a pause, or
+    /// passes it over when that has counted the third time. That is saved, because a server that is restarted often
+    /// would otherwise try for ever. False, with nothing saved, when the stretch was read in the
+    /// meantime.
     pub async fn fail_harvest(&self, stretch: &Stretch, why: Unusable, now: OffsetDateTime) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         if last_ended(&mut tx, stretch.thread).await? != stretch.after {
             return Ok(false);
         }
-        let Unusable { sentence, backend, usage } = why;
-        let tries = tries(&mut tx, stretch.thread).await? + 1;
-        let status = if tries < MOST_TRIES { "trying" } else { "failed" };
-        let end = End { status, found: 0, saved: 0, error: Some(sentence), backend };
+        let Unusable { counts, sentence, backend, usage } = why;
+        let tries = tries(&mut tx, stretch.thread).await? + i64::from(counts);
+        let (status, again_at) =
+            if tries < MOST_TRIES { ("trying", Some(now + Duration::minutes(1 << tries))) } else { ("failed", None) };
+        let end = End { status, found: 0, saved: 0, error: Some(sentence), backend, again_at };
         write(&mut tx, stretch, tries, end, usage, now).await?;
         tx.commit().await?;
         Ok(true)
@@ -266,6 +278,35 @@ struct End {
     saved: i64,
     error: Option<String>,
     backend: Option<String>,
+    again_at: Option<OffsetDateTime>,
+}
+
+/// Whether the owner has said enough in runs that have ended, or has been quiet for long enough. Reminders and
+/// reports do not end the quiet.
+async fn is_enough(
+    db: &mut SqliteConnection,
+    behind: &Behind,
+    first_open: i64,
+    now: OffsetDateTime,
+) -> Result<bool, Error> {
+    let said = sqlx::query!(
+        r#"SELECT COUNT(*) AS "count!: i64", MAX(m.run_id) AS "last_run: i64",
+                  (SELECT created_at FROM messages n WHERE n.thread_id = ?1 AND NOT n.hidden AND n.role <> 'tool'
+                     AND n.role = 'user' ORDER BY n.run_id DESC, n.id DESC LIMIT 1) AS "at: OffsetDateTime"
+           FROM messages m
+           WHERE m.thread_id = ?1 AND NOT m.hidden AND m.role <> 'tool' AND m.role = 'user'
+             AND (m.run_id, m.id) > (?2, ?3) AND m.run_id < ?4"#,
+        behind.thread,
+        behind.run,
+        behind.message,
+        first_open
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    let Some(last_run) = said.last_run else { return Ok(false) };
+    let answered = runs::find(db, last_run).await?.and_then(|run| run.ended_at);
+    let quiet = said.at.max(answered).map_or(Duration::ZERO, |since| now - since);
+    Ok(said.count >= MANY || said.count >= SOME && quiet >= SHORT_QUIET || quiet >= LONG_QUIET)
 }
 
 async fn last_ended(db: &mut SqliteConnection, thread: i64) -> Result<i64, Error> {
@@ -287,7 +328,7 @@ async fn write(
     db: &mut SqliteConnection,
     stretch: &Stretch,
     tries: i64,
-    End { status, found, saved, error, backend }: End,
+    End { status, found, saved, error, backend, again_at }: End,
     usage: Usage,
     now: OffsetDateTime,
 ) -> Result<(), Error> {
@@ -303,15 +344,16 @@ async fn write(
     let tokens = before.unwrap_or_default() + i64::from(usage.input) + i64::from(usage.output);
     let chars_read = stretch.chars_read.map(|chars| i64::try_from(chars).unwrap_or(i64::MAX));
     sqlx::query!(
-        "INSERT INTO harvests (thread_id, first_message, last_message, chars_read, status, tries, found, saved, error,
-                               backend, tokens, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO harvests (thread_id, first_message, last_message, chars_read, status, tries, again_at, found, saved,
+                               error, backend, tokens, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         stretch.thread,
         first.id,
         last.id,
         chars_read,
         status,
         tries,
+        again_at,
         found,
         saved,
         error,

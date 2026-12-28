@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) AS \"count!: i64\", MAX(m.run_id) AS \"last_run: i64\",\n                      (SELECT created_at FROM messages n WHERE n.thread_id = ?1 AND NOT n.hidden AND n.role <> 'tool'\n                         AND n.role = 'user' ORDER BY n.run_id DESC, n.id DESC LIMIT 1) AS \"at: OffsetDateTime\"\n               FROM messages m\n               WHERE m.thread_id = ?1 AND NOT m.hidden AND m.role <> 'tool' AND m.role = 'user'\n                 AND (m.run_id, m.id) > (?2, ?3) AND m.run_id < ?4",
+  "query": "SELECT COUNT(*) AS \"count!: i64\", MAX(m.run_id) AS \"last_run: i64\",\n                  (SELECT created_at FROM messages n WHERE n.thread_id = ?1 AND NOT n.hidden AND n.role <> 'tool'\n                     AND n.role = 'user' ORDER BY n.run_id DESC, n.id DESC LIMIT 1) AS \"at: OffsetDateTime\"\n           FROM messages m\n           WHERE m.thread_id = ?1 AND NOT m.hidden AND m.role <> 'tool' AND m.role = 'user'\n             AND (m.run_id, m.id) > (?2, ?3) AND m.run_id < ?4",
   "describe": {
     "columns": [
       {
@@ -36,5 +36,5 @@
       true
     ]
   },
-  "hash": "e4efe5a54c3c7b6ecd3a46b1d8689e297107e91751b969280126ab00112b0ca3"
+  "hash": "e7d6d077641498ed4de52a0579f858461bec7c693ba66a364cd7b7c3202757c5"
 }

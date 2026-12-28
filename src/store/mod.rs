@@ -62,7 +62,7 @@ impl Store {
 
     /// Has the librarian look whether there is something to do. Whatever makes a memory or a skill active or ends a run
     /// through the store does so itself.
-    pub(crate) fn nudge_librarian(&self) {
+    pub fn nudge_librarian(&self) {
         self.to_index.nudge();
     }
 

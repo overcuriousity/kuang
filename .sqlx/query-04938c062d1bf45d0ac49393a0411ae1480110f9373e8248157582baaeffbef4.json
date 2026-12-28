@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT m.run_id, h.last_message, h.chars_read FROM harvests h JOIN messages m ON m.id = h.last_message\n               WHERE h.thread_id = ? AND h.status = 'trying'",
+  "query": "SELECT m.run_id, h.last_message, h.chars_read, h.again_at AS \"again_at: OffsetDateTime\"\n               FROM harvests h JOIN messages m ON m.id = h.last_message\n               WHERE h.thread_id = ? AND h.status = 'trying'",
   "describe": {
     "columns": [
       {
@@ -35,6 +35,17 @@
             "name": "chars_read"
           }
         }
+      },
+      {
+        "name": "again_at: OffsetDateTime",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "harvests",
+            "name": "again_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -43,8 +54,9 @@
     "nullable": [
       false,
       false,
+      true,
       true
     ]
   },
-  "hash": "4195abf71e18805cc3ae348ac9be9b48269e4d5eb0c413d4fc173210d438b256"
+  "hash": "04938c062d1bf45d0ac49393a0411ae1480110f9373e8248157582baaeffbef4"
 }

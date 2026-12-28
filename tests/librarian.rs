@@ -939,3 +939,106 @@ async fn a_guest_learns_nothing_of_the_memory() {
     let of_owner = command(&f, &service, "/memory now").await;
     assert_eq!(of_owner, "Send /memory on its own, without any text after it.");
 }
+
+/// A job that asks a model once for each thing it has to do.
+struct Asks {
+    server: ModelServer,
+    left: AtomicUsize,
+}
+
+impl Asks {
+    async fn once() -> Arc<Self> {
+        Arc::new(Self { server: ModelServer::start().await, left: AtomicUsize::new(1) })
+    }
+
+    fn asked(&self) -> usize {
+        self.server.requests().len()
+    }
+
+    fn is_done(&self) -> bool {
+        self.left.load(Ordering::SeqCst) == 0
+    }
+}
+
+struct Asking(Arc<Asks>);
+
+impl Job for Asking {
+    fn name(&self) -> &'static str {
+        "asking"
+    }
+
+    async fn wants_model(&self, _: OffsetDateTime) -> Result<bool, Error> {
+        Ok(!self.0.is_done())
+    }
+
+    async fn next(&self, _: OffsetDateTime) -> Result<Did, Error> {
+        if self.0.is_done() {
+            return Ok(Did::Nothing);
+        }
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let answer = http.post(self.0.server.url()).body(r#"{"messages":[]}"#).send().await.unwrap();
+        answer.text().await.unwrap();
+        self.0.left.fetch_sub(1, Ordering::SeqCst);
+        Ok(Did::Something)
+    }
+}
+
+/// With one run of the owner that has ended.
+async fn beside_a_run(longest_wait: Duration) -> (TestStore, Librarian, [Arc<Asks>; 2]) {
+    let t = store().await;
+    say(&t, t.user, "a", &[("user", false, "Hello")]).await;
+    let asks = [Asks::once().await, Asks::once().await];
+    let jobs = asks.iter().map(|asks| boxed(Asking(asks.clone()))).collect();
+    set_run(&t, "running").await;
+    let parts = LibrarianParts { store: t.store.clone(), jobs };
+    let librarian = Librarian::with_longest_wait(parts, longest_wait);
+    (t, librarian, asks)
+}
+
+async fn set_run(t: &TestStore, status: &str) {
+    sqlx::query("UPDATE runs SET status = ?").bind(status).execute(&t.pool).await.unwrap();
+    // As the end of a run does it.
+    t.store.nudge_librarian();
+}
+
+fn asked(asks: &[Arc<Asks>; 2]) -> [usize; 2] {
+    [asks[0].asked(), asks[1].asked()]
+}
+
+#[tokio::test]
+async fn a_request_to_a_model_gives_way_to_a_run_and_is_made_again() {
+    let (t, librarian, asks) = beside_a_run(Duration::from_secs(3600)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(asked(&asks), [0, 0], "neither starts while a run works");
+
+    asks[0].server.reply(Reply::Slow(Duration::from_secs(60)));
+    asks[0].server.reply(Reply::Text("yes".into()));
+    asks[1].server.reply(Reply::Text("yes".into()));
+    set_run(&t, "done").await;
+    support::engine::until(|| asks[0].asked() == 1).await;
+    // Nobody tells the librarian of a run that starts.
+    sqlx::query("UPDATE runs SET status = 'queued'").execute(&t.pool).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(asked(&asks), [1, 0], "the other one does not start either");
+    assert!(!asks[0].is_done());
+
+    set_run(&t, "done").await;
+    // Long before the slow answer would be there.
+    support::engine::until(|| asks.iter().all(|asks| asks.is_done())).await;
+    assert_eq!(asked(&asks), [2, 1]);
+    librarian.shutdown().await;
+}
+
+#[tokio::test]
+async fn after_the_longest_wait_a_request_is_made_beside_a_run_and_no_longer_dropped() {
+    let (_t, librarian, asks) = beside_a_run(Duration::from_millis(700)).await;
+    for asks in &asks {
+        asks.server.reply(Reply::Slow(Duration::from_secs(1)));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(asked(&asks), [0, 0]);
+    // The second one has waited as long, also behind the first.
+    support::engine::until(|| asks.iter().all(|asks| asks.is_done())).await;
+    assert_eq!(asked(&asks), [1, 1]);
+    librarian.shutdown().await;
+}

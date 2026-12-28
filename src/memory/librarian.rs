@@ -25,6 +25,11 @@ use crate::store::index::{Indexed, NewVector};
 const LONGEST: Duration = Duration::from_secs(60);
 /// A job that names a time in the past must not keep the loop busy.
 const SHORTEST: Duration = Duration::from_secs(1);
+/// How long runs can hold up a job that wants a model. On a server that always has something to do, it would otherwise
+/// never have its turn.
+const LONGEST_WAIT: Duration = Duration::from_secs(60 * 60);
+/// How often a request to a model looks whether a run wants to have that.
+const LOOK: Duration = Duration::from_millis(250);
 const LONGEST_PAUSE_MINUTES: u64 = 60;
 /// How many messages are indexed in one transaction.
 const MESSAGES: u32 = 500;
@@ -55,6 +60,12 @@ pub trait Job: Send + Sync {
     /// Does the next step. After an error the job pauses, 1 minute at first and up to an hour.
     fn next(&self, now: OffsetDateTime) -> impl Future<Output = Result<Did, Error>> + Send;
 
+    /// Of a job that asks a language model: whether it has something to ask now. Then the librarian calls `next` only
+    /// in a quiet moment, and drops it when a run wants the model. The job needs nothing of its own for that.
+    fn wants_model(&self, _now: OffsetDateTime) -> impl Future<Output = Result<bool, Error>> + Send {
+        async { Ok(false) }
+    }
+
     /// Forgets what is only in memory, because the index is rebuilt.
     fn start_over(&self) {}
 }
@@ -63,6 +74,7 @@ pub trait Job: Send + Sync {
 pub trait AnyJob: Send + Sync {
     fn name(&self) -> &'static str;
     fn next(&self, now: OffsetDateTime) -> BoxFuture<'_, Result<Did, Error>>;
+    fn wants_model(&self, now: OffsetDateTime) -> BoxFuture<'_, Result<bool, Error>>;
     fn start_over(&self);
 }
 
@@ -73,6 +85,10 @@ impl<J: Job> AnyJob for J {
 
     fn next(&self, now: OffsetDateTime) -> BoxFuture<'_, Result<Did, Error>> {
         Box::pin(Job::next(self, now))
+    }
+
+    fn wants_model(&self, now: OffsetDateTime) -> BoxFuture<'_, Result<bool, Error>> {
+        Box::pin(Job::wants_model(self, now))
     }
 
     fn start_over(&self) {
@@ -126,10 +142,15 @@ pub struct Librarian {
 }
 
 impl Librarian {
-    pub fn start(LibrarianParts { store, jobs }: LibrarianParts) -> Self {
+    pub fn start(parts: LibrarianParts) -> Self {
+        Self::with_longest_wait(parts, LONGEST_WAIT)
+    }
+
+    /// For tests, which cannot wait for an hour.
+    pub fn with_longest_wait(LibrarianParts { store, jobs }: LibrarianParts, longest_wait: Duration) -> Self {
         let starts_over = Arc::new(AtomicBool::new(false));
-        let jobs = jobs.into_iter().map(|job| Turn { job, failures: 0, in_a_row: 0, not_before: None }).collect();
-        let rounds = Rounds { store: store.clone(), jobs, starts_over: starts_over.clone() };
+        let jobs = jobs.into_iter().map(Turn::new).collect();
+        let rounds = Rounds { store: store.clone(), jobs, longest_wait, starts_over: starts_over.clone() };
         Self { looping: Looping::start("librarian", rounds.go_on()), store, starts_over }
     }
 
@@ -148,6 +169,7 @@ impl Librarian {
 struct Rounds {
     store: Store,
     jobs: Vec<Turn>,
+    longest_wait: Duration,
     starts_over: Arc<AtomicBool>,
 }
 
@@ -158,6 +180,8 @@ struct Turn {
     /// How often it did something since it last did not.
     in_a_row: u32,
     not_before: Option<Instant>,
+    /// Since when it wants a model without having had its answer.
+    due_since: Option<Instant>,
 }
 
 impl Rounds {
@@ -188,20 +212,63 @@ impl Rounds {
         }
         let mut wait = LONGEST;
         for turn in &mut self.jobs {
-            wait = wait.min(turn.take().await);
+            wait = wait.min(turn.take(&self.store, self.longest_wait).await);
         }
         wait
     }
 }
 
 impl Turn {
-    async fn take(&mut self) -> Duration {
+    fn new(job: Box<dyn AnyJob>) -> Self {
+        Self { job, failures: 0, in_a_row: 0, not_before: None, due_since: None }
+    }
+
+    /// Nothing if it gave way to a run. A model may be on the same hardware as that of the chats, and nobody should wait
+    /// for an answer because of what nobody waits for.
+    async fn step(&mut self, store: &Store, longest_wait: Duration) -> Result<Option<Did>, Error> {
+        let now = OffsetDateTime::now_utc();
+        if !self.job.wants_model(now).await? {
+            self.due_since = None;
+            return self.job.next(now).await.map(Some);
+        }
+        let until = *self.due_since.get_or_insert_with(Instant::now) + longest_wait;
+        let can_wait = || Instant::now() < until;
+        if can_wait() && store.is_working().await? {
+            return Ok(None);
+        }
+        let run_wants_it = async {
+            while can_wait() {
+                tokio::time::sleep(LOOK).await;
+                if can_wait() && matches!(store.is_working().await, Ok(true)) {
+                    return;
+                }
+            }
+            std::future::pending().await
+        };
+        let did = tokio::select! {
+            biased;
+            did = self.job.next(now) => did,
+            () = run_wants_it => return Ok(None),
+        };
+        self.due_since = None;
+        did.map(Some)
+    }
+
+    async fn take(&mut self, store: &Store, longest_wait: Duration) -> Duration {
         if let Some(left) = self.not_before.map(|time| time.saturating_duration_since(Instant::now()))
             && !left.is_zero()
         {
             return left;
         }
-        let did = guarded(async { self.job.next(OffsetDateTime::now_utc()).await }).await;
+        let did = match guarded(self.step(store, longest_wait)).await {
+            Ok(Some(did)) => Ok(did),
+            // The end of the run wakes the loop.
+            Ok(None) => {
+                let waited = self.due_since.map_or(Duration::ZERO, |since| since.elapsed());
+                return longest_wait.saturating_sub(waited).min(LONGEST);
+            }
+            Err(error) => Err(error),
+        };
         self.in_a_row = if matches!(did, Ok(Did::Something)) { self.in_a_row + 1 } else { 0 };
         let did = if self.in_a_row < MOST_IN_A_ROW {
             did

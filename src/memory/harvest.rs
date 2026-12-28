@@ -4,11 +4,13 @@
 //! Nothing from outside is in what the model reads: no attachment, and no answer with the outside mark. So what it finds
 //! need not wait for the owner.
 
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use regex::Regex;
 use serde_json::{Value, json};
-use time::{Duration, OffsetDateTime};
+use time::OffsetDateTime;
 
 use crate::engine::question;
 use crate::error::Error;
@@ -32,8 +34,6 @@ const MOST_FACTS: usize = 20;
 const MAX_TOKENS: u32 = 4096;
 /// In tokens, what a request takes around its texts.
 const FRAME: u32 = 64;
-/// How long the runs of others can hold up a harvest.
-const LONGEST_WAIT: Duration = Duration::HOUR;
 
 const LEFT_OUT: &str = "[an answer that is left out]";
 const ATTACHED: &str = "[an attachment that is left out]";
@@ -55,8 +55,8 @@ pub struct HarvestParts {
 
 pub struct Harvest {
     parts: HarvestParts,
-    /// Since when a stretch waits for the runs of others to end.
-    held_up_since: Mutex<Option<OffsetDateTime>>,
+    /// In bytes, what the model could read in time. Only in memory, because it can be faster after a restart.
+    most_bytes: AtomicUsize,
 }
 
 /// What a request has room for beside its other texts.
@@ -78,19 +78,7 @@ struct Line {
 
 impl Harvest {
     pub fn new(parts: HarvestParts) -> Self {
-        Self { parts, held_up_since: Mutex::default() }
-    }
-
-    /// The model may run on the same hardware as that of the chats, and an answer must not wait for a harvest. But on a
-    /// server that always has something to do, there would never be one.
-    async fn is_held_up(&self, now: OffsetDateTime) -> Result<bool, Error> {
-        let is_working = self.parts.store.is_working().await?;
-        let mut since = self.held_up_since.lock().unwrap_or_else(PoisonError::into_inner);
-        if is_working && now - *since.get_or_insert(now) < LONGEST_WAIT {
-            return Ok(true);
-        }
-        *since = None;
-        Ok(false)
+        Self { parts, most_bytes: AtomicUsize::new(usize::MAX) }
     }
 
     fn room(&self, taken: u32, max_tokens: u32) -> Room {
@@ -100,42 +88,49 @@ impl Harvest {
         });
         // The reverse of `estimate`.
         let bytes = tokens.min().unwrap_or_default() as usize * 3;
-        Room { chars: MOST_CHARS, bytes: bytes.max(FEWEST_BYTES) }
+        Room { chars: MOST_CHARS, bytes: bytes.min(self.most_bytes.load(Ordering::Relaxed)).max(FEWEST_BYTES) }
     }
 
     async fn read(&self, mut stretch: Stretch, now: OffsetDateTime) -> Result<(), Error> {
+        let started = Instant::now();
         let HarvestParts { store, backends, prompt, redactor, .. } = &self.parts;
         let max_tokens = backends.longest_answer(MAX_TOKENS);
         let schema = schema();
         let taken = [prompt, END, &schema.to_string()].iter().map(|text| estimate(text)).sum::<u32>() + FRAME;
-        let transcript = transcript(&mut stretch, self.room(taken, max_tokens), redactor);
+        let room = self.room(taken, max_tokens);
+        let transcript = transcript(&mut stretch, room, redactor);
         let said = said(&stretch, redactor);
         // The rest of a long answer, or nothing but attachments.
         if said.is_empty() {
             store.end_harvest(&stretch, Vec::new(), Harvested::default(), now).await?;
             return Ok(());
         }
+        // Before the stretch, because that may end the server, and then nobody could say whose fault it was.
+        if stretch.tried {
+            self.probe().await.map_err(|error| Error::Endpoint(self.sentence(&error)))?;
+        }
         let messages = [question(format!("{transcript}{END}"))];
         let request = Request { system: prompt, messages: &messages, tools: &[], max_tokens, schema: Some(&schema) };
-        let (completion, backend) = match backends.call(&request, &mut |_| {}).await {
+        let answered = backends.call(&request, &mut |_| {}).await;
+        let (completion, backend) = match answered {
             Ok(answered) => answered,
             Err(error) => {
-                let sentence = match error.error {
-                    LlmError::ContextTooLarge => TOO_LONG.to_owned(),
-                    _ => redactor.clean(&error.to_string()),
-                };
-                if !self.is_about_the_text(&error).await {
-                    return Err(Error::Endpoint(sentence));
-                }
+                let is_its_fault = stretch.tried || self.is_about_the_text(&error).await;
+                let is_too_much = matches!(error.error, LlmError::TimedOut | LlmError::ContextTooLarge);
+                let counts = is_its_fault && !(is_too_much && self.shorten(&mut stretch, room, &transcript));
+                let sentence = self.sentence(&error);
                 let backend = Some(error.backend).filter(|name| !name.is_empty());
-                return self.give_up(&stretch, Unusable { sentence, backend, usage: Default::default() }, now).await;
+                let why = Unusable { counts, sentence: sentence.clone(), backend, usage: Default::default() };
+                self.give_up(&stretch, why, now + started.elapsed()).await?;
+                return if is_its_fault { Ok(()) } else { Err(Error::Endpoint(sentence)) };
             }
         };
         let (usage, backend) = (completion.usage, Some(backend));
         // One that was cut off can end within a fact.
         let is_whole = completion.finish != Finish::Length;
         let Some(facts) = facts(&redactor.clean(&completion.content)).filter(|_| is_whole) else {
-            return self.give_up(&stretch, Unusable { sentence: NO_ANSWER.to_owned(), backend, usage }, now).await;
+            let why = Unusable { counts: true, sentence: NO_ANSWER.to_owned(), backend, usage };
+            return self.give_up(&stretch, why, now + started.elapsed()).await;
         };
         let found = facts.len();
         let memories = facts.into_iter().filter_map(|fact| self.memory(fact, &said)).collect();
@@ -149,34 +144,65 @@ impl Harvest {
         Ok(())
     }
 
+    fn sentence(&self, error: &PoolError) -> String {
+        match error.error {
+            LlmError::ContextTooLarge => TOO_LONG.to_owned(),
+            _ => self.parts.redactor.clean(&error.to_string()),
+        }
+    }
+
+    /// Makes the stretch half as long, and those after it no longer than that. False if it is as short as it can be.
+    fn shorten(&self, stretch: &mut Stretch, room: Room, before: &str) -> bool {
+        let bytes = (before.len() / 2).max(FEWEST_BYTES);
+        let is_shorter = before.len() > FEWEST_BYTES
+            && transcript(stretch, Room { bytes, ..room }, &self.parts.redactor).len() < before.len();
+        // If even the shortest fails, it is not the length that the model cannot cope with.
+        self.most_bytes.store(if is_shorter { bytes } else { usize::MAX }, Ordering::Relaxed);
+        is_shorter
+    }
+
+    /// A small request that every model can answer.
+    async fn probe(&self) -> Result<(), PoolError> {
+        let messages = [question("Answer with the word yes.".to_owned())];
+        let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 16, schema: None };
+        self.parts.backends.call(&request, &mut |_| {}).await.map(|_| ())
+    }
+
     /// Whether the model would have answered to something else. One that is away or takes nothing says nothing about the
     /// conversation, which would otherwise be passed over.
     async fn is_about_the_text(&self, error: &PoolError) -> bool {
         match error.error {
             LlmError::ContextTooLarge => true,
             LlmError::Unreachable | LlmError::Unauthorized | LlmError::RateLimited { .. } => false,
-            LlmError::TimedOut | LlmError::BadResponse(_) | LlmError::Status(_) => {
-                let messages = [question("Answer with the word yes.".to_owned())];
-                let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 16, schema: None };
-                self.parts.backends.call(&request, &mut |_| {}).await.is_ok()
-            }
+            LlmError::TimedOut | LlmError::BadResponse(_) | LlmError::Status(_) => self.probe().await.is_ok(),
         }
     }
 
-    /// `said` is what the owner has said in the stretch, the last first. Nothing if the fact is not fit to be a memory.
+    /// `said` is what the owner has said in the stretch, the last first. Nothing if the fact is not fit to be a memory
+    /// or is not in the owner's words: a small model also gives what only Kuang has said.
     fn memory(&self, fact: Fact, said: &[Message]) -> Option<NewMemory> {
         // Reading the JSON can have uncovered a secret that was written with escapes.
         let content = valid::memory(&self.parts.redactor.clean(&fact.fact));
         let content = content.inspect_err(|why| tracing::debug!(why, "a harvested fact is not saved")).ok()?;
-        let quote = valid::quoted_in(&self.parts.redactor.clean(&fact.quote), said);
+        if self.is_an_example(&content) {
+            return None;
+        }
+        let quote = valid::quoted_in(&self.parts.redactor.clean(&fact.quote), said)?;
         Some(NewMemory {
             content,
             source: Source::Harvest,
-            stated: quote.is_some(),
+            // The words are the owner's, but the fact is what the model has made of them.
+            stated: false,
             outside: false,
-            quote,
+            quote: Some(quote),
             asked: None,
         })
+    }
+
+    /// A small model repeats the examples of the prompt when it finds nothing.
+    fn is_an_example(&self, fact: &str) -> bool {
+        let (prompt, fact) = (valid::sameness(&self.parts.prompt), valid::sameness(fact));
+        ["", "."].iter().any(|end| prompt.contains(&format!("\"{fact}{end}\"")))
     }
 }
 
@@ -185,14 +211,14 @@ impl Job for Harvest {
         "harvest"
     }
 
+    async fn wants_model(&self, now: OffsetDateTime) -> Result<bool, Error> {
+        Ok(self.parts.store.harvest_due(&self.parts.owner, 1, now).await?.is_some())
+    }
+
     async fn next(&self, now: OffsetDateTime) -> Result<Did, Error> {
         let Some(stretch) = self.parts.store.harvest_due(&self.parts.owner, MOST_CHARS, now).await? else {
-            *self.held_up_since.lock().unwrap_or_else(PoisonError::into_inner) = None;
             return Ok(Did::Nothing);
         };
-        if self.is_held_up(now).await? {
-            return Ok(Did::Nothing);
-        }
         self.read(stretch, now).await?;
         Ok(Did::Something)
     }
@@ -340,8 +366,7 @@ fn facts(answer: &str) -> Option<Vec<Fact>> {
     let object = object_in(answer)?;
     let given = object["facts"].as_array()?;
     let read = |entry: &Value| {
-        // A model without the schema can give only the sentence.
-        let fact = entry.as_str().or_else(|| entry["fact"].as_str())?;
+        let fact = entry["fact"].as_str()?;
         Some(Fact { fact: fact.to_owned(), quote: entry["quote"].as_str().unwrap_or_default().to_owned() })
     };
     let facts: Vec<Fact> = given.iter().filter_map(read).take(MOST_FACTS).collect();

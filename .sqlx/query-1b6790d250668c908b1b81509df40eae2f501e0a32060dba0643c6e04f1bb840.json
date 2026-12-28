@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO harvests (thread_id, first_message, last_message, chars_read, status, tries, again_at, found, saved,\n                               error, backend, tokens, created_at)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 13
+    },
+    "nullable": []
+  },
+  "hash": "1b6790d250668c908b1b81509df40eae2f501e0a32060dba0643c6e04f1bb840"
+}
