@@ -43,8 +43,14 @@ impl Anthropic {
         self.http.reachable(1).await
     }
 
-    pub async fn complete(&self, req: &Request<'_>, on_delta: OnDelta<'_>) -> Result<Completion, LlmError> {
-        let reading = self.http.ask(req, |req| self.body(req)).await?;
+    /// `refused` says whether the server has refused the schema of this request before.
+    pub(super) async fn attempt(
+        &self,
+        req: &Request<'_>,
+        refused: &mut bool,
+        on_delta: OnDelta<'_>,
+    ) -> Result<Completion, LlmError> {
+        let reading = self.http.ask(req, refused, |req| self.body(req)).await?;
         let answer = self.read(reading, on_delta).await?;
         let ending = self.ending(answer.reason.as_deref())?;
         answer.finish(req, ending)

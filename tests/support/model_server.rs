@@ -33,6 +33,8 @@ pub enum Reply {
     Hold(Duration),
     /// Sends the first content of a text answer, goes silent, then finishes it.
     Stall(Duration),
+    /// Sends a space after each such pause, without end.
+    Drip(Duration),
 }
 
 /// What to answer to a request, and after how long.
@@ -47,6 +49,7 @@ struct Inner {
     script: Option<Script>,
     refused: usize,
     requests: Vec<Value>,
+    texts: Vec<String>,
     seen: Vec<(String, HeaderMap)>,
     calls: u32,
     /// Speaks the Anthropic Messages API instead of Chat Completions.
@@ -126,6 +129,11 @@ impl ModelServer {
         self.inner.lock().unwrap().requests.clone()
     }
 
+    /// The requests as they came.
+    pub fn texts(&self) -> Vec<String> {
+        self.inner.lock().unwrap().texts.clone()
+    }
+
     /// The largest number of requests that waited for their answer at the same time.
     pub fn most_at_once(&self) -> usize {
         self.inner.lock().unwrap().most_open
@@ -147,6 +155,7 @@ async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: Heade
         let broken = if anthropic { broken_blocks(&request) } else { broken_history(&request) };
         let scripted = inner.script.filter(|_| inner.replies.is_empty()).map(|script| script(&request));
         inner.requests.push(request);
+        inner.texts.push(String::from_utf8_lossy(&body).into_owned());
         inner.seen.push((uri.path().to_owned(), headers));
         if let Some(why) = broken {
             inner.refused += 1;
@@ -211,6 +220,13 @@ async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: Heade
             let body = text_events("ok", "stop", usage);
             let at = events_end(&body, if anthropic { 4 } else { 2 });
             paused(body, at, tokio::time::sleep(wait))
+        }
+        Some(Reply::Drip(pause)) => {
+            let drops = futures_util::stream::repeat(()).then(move |()| async move {
+                tokio::time::sleep(pause).await;
+                Ok::<_, std::io::Error>(Bytes::from_static(b" "))
+            });
+            response(200, "application/json", Body::from_stream(drops))
         }
         Some(Reply::Status(status, body)) => {
             let kind = if body.starts_with("data:") { "text/event-stream" } else { "application/json" };

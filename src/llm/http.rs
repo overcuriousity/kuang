@@ -63,6 +63,7 @@ pub(super) struct Http {
     key: Option<Secret>,
     idle: Duration,
     refuses_schemas: AtomicBool,
+    logs_reasons: bool,
 }
 
 impl Http {
@@ -99,7 +100,13 @@ impl Http {
             key: key.map(Secret::new),
             idle: timeouts.idle,
             refuses_schemas: AtomicBool::new(false),
+            logs_reasons: true,
         })
+    }
+
+    /// The server's own words about a refusal, which can repeat what it was sent, stay out of the log.
+    pub(super) fn without_reasons(self) -> Self {
+        Self { logs_reasons: false, ..self }
     }
 
     /// The host and port, as a person would name the server.
@@ -132,23 +139,27 @@ impl Http {
     }
 
     /// Posts the body that `body` makes of a request, without the schema for a server that has refused one before.
+    /// `refused` is kept by the caller for as long as it asks the same again.
     pub(super) async fn ask(
         &self,
         req: &Request<'_>,
+        refused: &mut bool,
         body: impl Fn(&Request<'_>) -> Value,
     ) -> Result<Reading, LlmError> {
         let plain = Request { schema: None, ..*req };
         if req.schema.is_none() || self.refuses_schemas.load(Ordering::Relaxed) {
             return self.post(&body(&plain)).await;
         }
-        match self.post(&body(req)).await {
-            Err(LlmError::Status(400 | 422)) => {}
-            answered => return answered,
+        if !*refused {
+            match self.post(&body(req)).await {
+                Err(LlmError::Status(400 | 422)) => *refused = true,
+                answered => return answered,
+            }
         }
         let reading = self.post(&body(&plain)).await?;
         // Only now is it known that the schema was the reason.
         self.refuses_schemas.store(true, Ordering::Relaxed);
-        tracing::info!(server = self.host(), "the model server takes no schemas; it is asked without them from now on");
+        tracing::warn!(host = self.host(), "the model server takes no schemas; it is asked without them from now on");
         Ok(reading)
     }
 
@@ -196,7 +207,14 @@ impl Http {
         let body = String::from_utf8_lossy(&body);
         // Not the whole body, because some servers repeat the request in it.
         let (kind, reason) = self.named_error(&body);
-        tracing::warn!(status = status.as_u16(), kind, reason, "the model server refused a request");
+        let reason = reason.filter(|_| self.logs_reasons);
+        tracing::warn!(
+            host = self.host(),
+            status = status.as_u16(),
+            kind,
+            reason,
+            "the model server refused a request"
+        );
         match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => LlmError::Unauthorized,
             StatusCode::TOO_MANY_REQUESTS => LlmError::RateLimited { retry_after },

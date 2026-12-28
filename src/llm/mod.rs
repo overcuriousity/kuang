@@ -32,9 +32,19 @@ impl Backend {
     }
 
     pub async fn complete(&self, req: &Request<'_>, on_delta: OnDelta<'_>) -> Result<Completion, LlmError> {
+        self.attempt(req, &mut false, on_delta).await
+    }
+
+    /// One of several attempts at the same request, which share `refused`: whether the schema was refused.
+    async fn attempt(
+        &self,
+        req: &Request<'_>,
+        refused: &mut bool,
+        on_delta: OnDelta<'_>,
+    ) -> Result<Completion, LlmError> {
         match self {
-            Self::OpenAi(b) => b.complete(req, on_delta).await,
-            Self::Anthropic(b) => b.complete(req, on_delta).await,
+            Self::OpenAi(b) => b.attempt(req, refused, on_delta).await,
+            Self::Anthropic(b) => b.attempt(req, refused, on_delta).await,
         }
     }
 

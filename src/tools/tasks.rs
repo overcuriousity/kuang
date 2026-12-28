@@ -380,7 +380,7 @@ pub(super) fn name_profiles(defs: &mut [ToolDef], settings: &Settings) {
     let mut profile = profiles(settings, &usable);
     if profile["enum"].as_array().is_none_or(Vec::is_empty) {
         if let Some(properties) = def.parameters["properties"].as_object_mut() {
-            properties.remove("profile");
+            properties.shift_remove("profile");
         }
         return;
     }

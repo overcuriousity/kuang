@@ -30,8 +30,7 @@ const QUOTE_LETTERS: usize = 3;
 /// Without a decision model. With one, its settings say it.
 const EVIDENCE_CHARS: usize = 24_000;
 
-// The keys of a schema are sent in the order of the alphabet, and a server has its model write them in the order in
-// which they come. The verdict has to be last, so that the model has looked before it judges.
+// A server has its model write the keys of a schema in the order in which they come. The verdict has to be last, so that the model has looked before it judges.
 const QUOTE: &str = "quote";
 const REASON: &str = "reason";
 const VERDICT: &str = "verdict";

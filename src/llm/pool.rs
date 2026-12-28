@@ -122,11 +122,12 @@ async fn ask(
     let req = Request { max_tokens: req.max_tokens.min(named.config.max_tokens), ..*req };
     let mut backoff = FIRST_WAIT;
     let mut waits = 0;
+    let mut refused = false;
     loop {
         let mut shown = false;
         let result = named
             .backend
-            .complete(&req, &mut |text: &str| {
+            .attempt(&req, &mut refused, &mut |text: &str| {
                 shown = true;
                 on(Progress::Delta(text));
             })

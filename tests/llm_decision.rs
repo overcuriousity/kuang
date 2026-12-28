@@ -108,6 +108,8 @@ async fn a_system_one_server_is_sent_the_evidence_as_a_string_and_the_questions_
         },
     });
     assert_eq!(server.requests(), [expected]);
+    let options = r#"{"met":"It was reached.","not_met":"It was not.","blocked":"Something stood in the way."}"#;
+    assert!(server.texts()[0].contains(options), "{}", server.texts()[0]);
     let (path, headers) = &server.seen()[0];
     assert_eq!(path, "/v1/systemone");
     assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
@@ -339,16 +341,32 @@ async fn a_server_that_hangs_is_given_up_on_whether_or_not_it_has_begun_to_answe
 }
 
 #[tokio::test]
-async fn the_key_stays_out_of_the_log() {
+async fn a_body_that_keeps_dripping_does_not_outlast_the_limit() {
+    const LIMIT: Duration = Duration::from_millis(400);
+    let server = ModelServer::start().await;
+    server.reply(Reply::Drip(Duration::from_millis(20)));
+    let client = DecisionClient::with_timeout(&settings(DecisionFormat::Decisions, server.url()), LIMIT).unwrap();
+    let started = Instant::now();
+    assert_eq!(client.ask(EVIDENCE, &questions()).await.unwrap_err(), LlmError::TimedOut);
+    assert!(started.elapsed() >= LIMIT && started.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn the_key_and_the_evidence_stay_out_of_the_log() {
     let waits = Waits::record();
     let server = ModelServer::start().await;
-    server.reply(Reply::Status(400, json!({"error": {"message": format!("bad key {KEY}")}}).to_string()));
+    server.reply(Reply::Status(
+        400,
+        json!({"error": {"type": "invalid_state", "message": format!("bad state {EVIDENCE} for {KEY}")}}).to_string(),
+    ));
     let settings = settings(DecisionFormat::Systemone, server.url());
     tracing::info!(?settings, "as given");
     DecisionClient::new(&settings).unwrap().ask(EVIDENCE, &questions()).await.unwrap_err();
     let log = waits.text();
-    assert!(log.contains("bad key") && log.contains("as given"), "{log}");
-    assert!(!log.contains(KEY), "{log}");
+    let host = format!("127.0.0.2:{}", server.url().port().unwrap());
+    let line = log.lines().find(|line| line.contains("refused a request")).unwrap();
+    assert!(line.contains("400") && line.contains("invalid_state") && line.contains(&host), "{line}");
+    assert!(log.contains("as given") && !log.contains(KEY) && !log.contains("reminder"), "{log}");
 }
 
 #[test]

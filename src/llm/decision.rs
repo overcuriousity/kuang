@@ -56,7 +56,8 @@ impl DecisionClient {
         };
         let url = endpoint(NAME, Some(settings.base_url.clone()), &["v1", path])?;
         let timeouts = Timeouts { connect: limit, idle: limit, total: limit };
-        let http = Http::new(NAME, settings.api_key.as_ref(), url, HeaderMap::new(), bearer, timeouts)?;
+        let http =
+            Http::new(NAME, settings.api_key.as_ref(), url, HeaderMap::new(), bearer, timeouts)?.without_reasons();
         Ok(Self { http, format: settings.format, model: settings.model.clone() })
     }
 

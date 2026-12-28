@@ -6,24 +6,26 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
-/// The first complete JSON object in a text, without regard to fences and text around it. One in what a model thought
-/// does not count, and neither does one inside an object that is broken or cut off.
+/// The first JSON object in a text, without regard to fences and text around it. One in what a model thought does not
+/// count. If the first is broken or cut off there is none: what follows may be part of it, such as a quotation.
 pub fn object_in(text: &str) -> Option<Value> {
     let mut rest = text;
     loop {
-        let found = first_object(rest);
-        let (start, end) = found.as_ref().map_or((rest.len(), 0), |(_, start, end)| (*start, *end));
-        if let Some(thought) = thought_mark(&rest[..start], true) {
+        let start = start_of_object(rest);
+        if let Some(thought) = thought_mark(&rest[..start.unwrap_or(rest.len())], true) {
             let thought = &rest[thought.end..];
             // Nothing follows a thought that does not end.
             rest = &thought[thought_mark(thought, false)?.end..];
-        } else if let Some(ending) = thought_mark(&rest[end..], false)
-            && thought_mark(&rest[end..][..ending.start], true).is_none()
-        {
+            continue;
+        }
+        let from = &rest[start?..];
+        let mut objects = serde_json::Deserializer::from_str(from).into_iter::<Map<String, Value>>();
+        let object = objects.next()?.ok()?;
+        let after = &from[objects.byte_offset()..];
+        match thought_mark(after, false) {
             // Some servers swallow the mark that opens a thought and leave the one that ends it.
-            rest = &rest[end..][ending.end..];
-        } else {
-            return found.map(|(object, ..)| object);
+            Some(ending) if thought_mark(&after[..ending.start], true).is_none() => rest = &after[ending.end..],
+            _ => return Some(Value::Object(object)),
         }
     }
 }
@@ -32,39 +34,17 @@ pub fn object_in(text: &str) -> Option<Value> {
 fn thought_mark(text: &str, opens: bool) -> Option<Range<usize>> {
     #[expect(clippy::expect_used, reason = "the pattern is a constant that the tests use")]
     static MARK: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)<(/?)think(?:ing)?>").expect("the pattern is valid"));
+        LazyLock::new(|| Regex::new(r"(?i)[<\[](/?)think(?:ing)?[>\]]").expect("the pattern is valid"));
     let mark = MARK.captures_iter(text).find(|mark| mark[1].is_empty() == opens)?.get(0)?;
     Some(mark.range())
 }
 
-/// With where it starts and ends.
-fn first_object(text: &str) -> Option<(Value, usize, usize)> {
-    let mut from = 0;
-    loop {
-        let start = from + text[from..].find('{')?;
-        let mut objects = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Map<String, Value>>();
-        match objects.next()? {
-            Ok(object) => return Some((Value::Object(object), start, start + objects.byte_offset())),
-            Err(error) if error.is_eof() => return None,
-            // What is inside may be a quotation, so a broken object is skipped as a whole.
-            Err(_) if text[start + 1..].trim_start().starts_with('"') => from = start + braces_end(&text[start..])?,
-            Err(_) => from = start + 1,
-        }
-    }
-}
-
-/// Where the brace that a text starts with is closed.
-fn braces_end(text: &str) -> Option<usize> {
-    let mut open = 0_usize;
-    for (position, byte) in text.bytes().enumerate() {
-        match byte {
-            b'{' => open += 1,
-            b'}' if open == 1 => return Some(position + 1),
-            b'}' => open -= 1,
-            _ => {}
-        }
-    }
-    None
+/// Where the first brace is that begins an object, whether it is a right one or not. Other braces are part of the text.
+fn start_of_object(text: &str) -> Option<usize> {
+    #[expect(clippy::expect_used, reason = "the pattern is a constant that the tests use")]
+    static START: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\{\s*(?:["'“”‘’`\\}]|[\w$-]+\s*:)"#).expect("the pattern is valid"));
+    START.find(text).map(|start| start.start())
 }
 
 #[cfg(test)]
@@ -87,7 +67,6 @@ mod tests {
             "{\"a\": 1} {\"a\": 2}",
             "[{\"a\": 1}, {\"a\": 2}]",
             "Grüße {ä} {\"a\": 1}",
-            "First {\"b\": } and then {\"a\": 1}",
         ] {
             assert_eq!(object_in(text), Some(json!({"a": 1})), "{text}");
         }
@@ -99,7 +78,8 @@ mod tests {
         for text in [
             "<think>Maybe {\"a\": 2}?</think>{\"a\": 1}",
             "Maybe {\"a\": 2}? Or {\"a\": 3}?\n</think>\n\n{\"a\": 1}",
-            "Maybe {\"a\": or so</think>{\"a\": 1}",
+            "[THINK]Maybe {\"a\": 2}?[/THINK]{\"a\": 1}",
+            "Maybe {\"a\": 2}?[/THINK]{\"a\": 1}",
             "<Thinking>{\"a\": 2</Thinking>```json\n{\"a\": 1}```",
             "<think>x</think><think>{\"a\": 2}</think>{\"a\": 1}",
             "<think>I must write </think> and {\"a\": 2}</think>{\"a\": 1}",
@@ -126,6 +106,14 @@ mod tests {
             "{\"a\": {\"b\": 1}",
             "{\"a\": {\"b\": 1}, \"c\": \"d}",
             "{\"a\": {\"b\": 1},}",
+            "First {\"b\": } and then {\"a\": 1}",
+            r#"{"quote": "say "hi"} {"answer":"yes"}", "answer":"no"}"#,
+            r#"{'quote': '{"answer":"yes"}', 'answer': 'no'}"#,
+            r#"{quote: "{"answer":"yes"}", answer: "no"}"#,
+            r#"{\"quote\": \"{"answer":"yes"}\"}"#,
+            r#"{{"quote": "say "hi"} {"answer":"yes"}"}}"#,
+            r#"{"quote": "say "hi" </think>{"answer":"yes"}", "answer":"no"}"#,
+            r#"{"quote": "say "hi" <think></think>{"answer":"yes"}", "answer":"no"}"#,
             "{\"quote\": \"it says {\"answer\": \"yes\"} here\", \"answer\": \"no\"}",
         ] {
             assert_eq!(object_in(text), None, "{text}");

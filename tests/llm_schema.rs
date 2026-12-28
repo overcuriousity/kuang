@@ -6,7 +6,7 @@ use kuang::config::Provider;
 use kuang::llm::{Completion, Finish, LlmError, Pool, PoolError, Request};
 use kuang::store::Role;
 use serde_json::{Value, json};
-use support::llm::{backend, message, nowhere};
+use support::llm::{Waits, backend, message, nowhere};
 use support::model_server::{ModelServer, Reply};
 
 const ANSWER: &str = r#"{"met":"yes"}"#;
@@ -83,6 +83,49 @@ async fn an_anthropic_server_is_sent_the_schema_as_the_output_format() {
         "output_config": {"format": {"type": "json_schema", "schema": schema()}},
     });
     assert_eq!(server.requests(), [expected]);
+}
+
+/// Servers have the model write the fields in the order in which the schema names them.
+#[tokio::test]
+async fn the_fields_of_a_schema_are_sent_in_the_order_they_were_given_in() {
+    let text = r#"{"type":"object","properties":{"quote":{"type":"string"},"answer":{"type":"string"}},"required":["quote","answer"],"additionalProperties":false}"#;
+    let schema: Value = serde_json::from_str(text).unwrap();
+    for provider in [Provider::Openai, Provider::Anthropic] {
+        let server = server_of(provider).await;
+        server.reply(Reply::Text(ANSWER.into()));
+        ask(&Pool::new(vec![backend("b", provider, server.url())]), Some(&schema)).await.unwrap();
+        assert!(server.texts()[0].contains(text), "{}", server.texts()[0]);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_schema_is_not_sent_again_after_waiting_for_a_busy_server() {
+    for provider in [Provider::Openai, Provider::Anthropic] {
+        let server = server_of(provider).await;
+        server.reply(refusal(400));
+        server.reply(Reply::Status(429, "0".into()));
+        server.reply(Reply::Text(ANSWER.into()));
+        let pool = Pool::new(vec![backend("b", provider, server.url())]);
+        ask(&pool, Some(&schema())).await.unwrap();
+        let sent: Vec<bool> = server.requests().iter().map(|r| r.get(member(provider)).is_some()).collect();
+        assert_eq!(sent, [true, false, false], "{provider:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_log_warns_of_a_server_that_takes_no_schemas_and_names_it() {
+    let waits = Waits::record();
+    let server = ModelServer::start().await;
+    server.reply(refusal(400));
+    server.reply(Reply::Text(ANSWER.into()));
+    let pool = Pool::new(vec![backend("local", Provider::Openai, server.url())]);
+    ask(&pool, Some(&schema())).await.unwrap();
+    let log = waits.text();
+    let host = format!("127.0.0.2:{}", server.url().port().unwrap());
+    for said in ["the model server refused a request", "the model server takes no schemas"] {
+        let line = log.lines().find(|line| line.contains(said)).unwrap();
+        assert!(line.contains("WARN") && line.contains(&host), "{line}");
+    }
 }
 
 #[tokio::test]

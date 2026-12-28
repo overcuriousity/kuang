@@ -35,8 +35,14 @@ impl OpenAi {
         self.http.reachable(2).await
     }
 
-    pub async fn complete(&self, req: &Request<'_>, on_delta: OnDelta<'_>) -> Result<Completion, LlmError> {
-        let reading = self.http.ask(req, |req| self.body(req)).await?;
+    /// `refused` says whether the server has refused the schema of this request before.
+    pub(super) async fn attempt(
+        &self,
+        req: &Request<'_>,
+        refused: &mut bool,
+        on_delta: OnDelta<'_>,
+    ) -> Result<Completion, LlmError> {
+        let reading = self.http.ask(req, refused, |req| self.body(req)).await?;
         let answer = self.read(reading, on_delta).await?;
         let ending = self.ending(answer.reason.as_deref())?;
         answer.finish(req, ending)
@@ -331,7 +337,7 @@ mod tests {
         let client = OpenAi::with_timeouts(&backend, Timeouts { connect: total, idle, total }).unwrap();
         let request = Request { system: "", messages: &[], tools: &[], max_tokens: 1, schema: None };
         let started = std::time::Instant::now();
-        let result = client.complete(&request, &mut |_| {}).await;
+        let result = client.attempt(&request, &mut false, &mut |_| {}).await;
         assert_eq!(result, Err(LlmError::TimedOut));
         // The idle limit does not apply while nothing has arrived.
         assert!(started.elapsed() >= total);
