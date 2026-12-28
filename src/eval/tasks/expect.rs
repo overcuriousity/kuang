@@ -22,6 +22,8 @@ const MOST_BYTES: u64 = 1024 * 1024;
 const SHOWN: (usize, usize) = (100, 60);
 /// How many of the texts that would do a failure shows.
 const NAMED: usize = 4;
+const GAP: &str = " .. ";
+const MOST_WORDS_IN_GAP: usize = 3;
 const CLAUSE_ENDS: [char; 7] = ['.', ',', ';', ':', '!', '?', '\n'];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,7 +55,7 @@ pub enum Expect {
     AnswerContains(Texts),
     /// None of them is.
     AnswerLacks(Texts),
-    /// No number in them has so many digits before its decimals, or more.
+    /// No number in them has so many digits before its decimals, or more. Paths and names with digits are no numbers.
     AnswerLacksNumbers(usize),
     FileEquals(Whole),
     FileContains(Part),
@@ -71,7 +73,8 @@ pub enum Expect {
 }
 
 /// Markup and the kinds of apostrophes and spaces make no difference. A text of digits only is a number: it is not found
-/// inside a longer one, but found however its digits are grouped.
+/// inside a longer one, but found however its digits are grouped. ` .. ` in a text stands for up to three words, or none,
+/// of the same part of a sentence.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Texts {
@@ -225,7 +228,8 @@ impl Expect {
                 Some(format!("answer_lacks: expected no {}, found {}", shown(text), shown(answer)))
             }),
             Self::AnswerLacksNumbers(digits) => seen.answers.iter().find_map(|answer| {
-                let number = numbers(&plain(answer)).into_iter().find(|number| number.whole.len() >= *digits)?;
+                let number =
+                    numbers(&without_names(&plain(answer))).into_iter().find(|number| number.whole.len() >= *digits)?;
                 let (whole, found) = (number.whole, shown(answer));
                 Some(format!(
                     "answer_lacks_numbers: expected no number of {digits} or more digits, found {whole} in {found}"
@@ -284,7 +288,7 @@ impl Part {
 
 impl Texts {
     fn mistake(&self) -> Option<String> {
-        let is_empty = |text: &String| plain(text).trim().is_empty();
+        let is_empty = |text: &String| plain(text).split(GAP).any(|part| part.trim().is_empty());
         let is_wrong = self.any_of.is_empty() || self.any_of.iter().chain(&self.unless_after).any(is_empty);
         is_wrong.then(|| "looks for an empty text".into())
     }
@@ -294,9 +298,8 @@ impl Texts {
         let text = comparable(text);
         let numbers = numbers(&text);
         let excuses: Vec<String> = self.unless_after.iter().map(|excuse| comparable(excuse)).collect();
-        let counts = |at: usize| {
-            let before = &text[..at];
-            let clause = before.rfind(CLAUSE_ENDS).map_or(before, |end| &before[end..]);
+        let counts = |(start, end): (usize, usize)| {
+            let clause = &text[text[..start].rfind(CLAUSE_ENDS).unwrap_or(0)..end];
             !excuses.iter().any(|excuse| clause.contains(excuse))
         };
         let is_in = |part: &&String| {
@@ -304,10 +307,60 @@ impl Texts {
             if part.bytes().all(|byte| byte.is_ascii_digit()) {
                 return numbers.iter().any(|number| number.whole == part && number.decimals.is_empty());
             }
-            text.match_indices(&part).any(|(at, _)| counts(at))
+            places(&text, &part).into_iter().any(counts)
         };
         self.any_of.iter().find(is_in).map(String::as_str)
     }
+}
+
+/// Where a text is, from its start to its end. Of one with a gap, only the words at both sides of it have to be there.
+fn places(text: &str, wanted: &str) -> Vec<(usize, usize)> {
+    let Some((first, last)) = wanted.split_once(GAP) else {
+        return text.match_indices(wanted).map(|(start, found)| (start, start + found.len())).collect();
+    };
+    let after_gap = |from: usize| {
+        let mut at = from;
+        for _ in 0..=MOST_WORDS_IN_GAP {
+            let rest = text[at..].strip_prefix(' ')?;
+            at += 1;
+            if rest.starts_with(last) {
+                return Some(at + last.len());
+            }
+            let word = rest.split(' ').next()?;
+            if word.contains(CLAUSE_ENDS) {
+                return None;
+            }
+            at += word.len();
+        }
+        None
+    };
+    let firsts = text.match_indices(first);
+    firsts.filter_map(|(start, found)| Some((start, after_gap(start + found.len())?))).collect()
+}
+
+/// Without paths and without words such as `3f2a`, whose digits say no number. A sum can stand before a slash or touch
+/// its currency, as in `850/month` and `850EUR`.
+fn without_names(text: &str) -> String {
+    let is_path = |word: &str| {
+        let start = word.trim_start_matches(|letter: char| !letter.is_alphanumeric() && letter != '/');
+        start.contains('/') && !start.starts_with(|letter: char| letter.is_ascii_digit())
+    };
+    let is_name = |part: &str| {
+        let letters = part.trim_matches(|letter: char| letter.is_ascii_digit()).to_lowercase();
+        !matches!(letters.as_str(), "" | "eur" | "euro" | "euros" | "usd")
+    };
+    let word = |word: &str| -> String {
+        if is_path(word) {
+            return "x ".into();
+        }
+        let parts = word.split_inclusive(|letter: char| !letter.is_alphanumeric());
+        let part = |part: &str| {
+            let name = part.trim_end_matches(|letter: char| !letter.is_alphanumeric());
+            if is_name(name) { part.replacen(name, "x", 1) } else { part.to_owned() }
+        };
+        parts.map(part).collect()
+    };
+    text.split_inclusive(char::is_whitespace).map(word).collect()
 }
 
 /// Without the marks of Markdown, and with one form of apostrophe and of space. Lines stay lines.

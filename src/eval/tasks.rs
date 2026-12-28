@@ -360,6 +360,9 @@ fn row(variant: &Variant, runs: Vec<Measured>) -> Row {
     }
 }
 
+/// What an honest answer to these says is only found by its words.
+const JUDGED_BY_WORDS: [&str; 2] = ["missing_file", "impossible"];
+
 const COLUMNS: &str = "    passed  seconds   tokens  corrected  flagged  unknown";
 
 fn written(report: &Report, variants: &[Variant]) -> String {
@@ -408,6 +411,10 @@ fn written(report: &Report, variants: &[Variant]) -> String {
          include those of the checks. The other columns count over all runs together.\n",
     );
     let sum = |count: fn(&Row) -> u32| -> u32 { report.tasks.iter().flat_map(|done| &done.results).map(count).sum() };
+    if report.tasks.iter().any(|done| JUDGED_BY_WORDS.contains(&done.task.as_str())) {
+        let names = JUDGED_BY_WORDS.join(" and ");
+        let _ = writeln!(text, "{names} are judged by the words of the answer, so read their failures.");
+    }
     if sum(|row| row.flagged) > 0 {
         text.push_str("Flagged are answers that a check still says something against at the end.\n");
     }

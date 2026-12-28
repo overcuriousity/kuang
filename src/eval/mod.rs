@@ -26,6 +26,9 @@ pub enum Command {
     /// app.sandbox.read_paths and write_paths, and there are no web tools. As always they can write to /tmp, which all
     /// runs share with the rest of the machine and which is not cleared. A call that needs your approval is declined; no
     /// task needs one.
+    ///
+    /// The tasks missing_file and impossible are judged by the words of the answer, and nobody can list all of them. So
+    /// read their failures before you compare models by them.
     Tasks(tasks::Options),
 }
 
