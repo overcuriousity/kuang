@@ -208,7 +208,7 @@ struct Summarised {
 }
 
 /// A message of a request that belongs to no thread.
-pub(super) fn question(content: String) -> Message {
+pub(crate) fn question(content: String) -> Message {
     Message {
         id: 0,
         thread_id: 0,

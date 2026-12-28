@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM harvests WHERE thread_id = ? AND status = 'trying' RETURNING tokens",
+  "describe": {
+    "columns": [
+      {
+        "name": "tokens",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "harvests",
+            "name": "tokens"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "daca5229bf62a37bac68f0a3fdbf210d13c9c3bbd81cb66962ff178e6ff50603"
+}

@@ -20,7 +20,7 @@ use crate::config::{Checks, Settings};
 use crate::engine::prompt::{Prompts, WorkerTexts};
 use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
-use crate::llm::NamedBackend;
+use crate::llm::{NamedBackend, Pool};
 use crate::memory::embed::{self, Embedder};
 use crate::memory::librarian::{self, Librarian, LibrarianParts};
 use crate::store::index::IndexStatus;
@@ -30,6 +30,7 @@ use crate::store::{
     ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer, first_answer_stands,
 };
 use crate::tools::path::{Envelope, marked};
+use crate::tools::redact::Redactor;
 use crate::tools::tasks::{self, Act};
 use crate::tools::workers;
 
@@ -110,6 +111,9 @@ pub struct ServiceParts {
     pub backends: Vec<Arc<NamedBackend>>,
     /// Nothing when none is configured.
     pub embedder: Option<Arc<Embedder>>,
+    /// Those that the librarian asks: the ones of the role `memory`, or of `base` if that has none.
+    pub remembering: Pool,
+    pub redactor: Redactor,
     pub shell: Result<(), String>,
     /// Something starts the server again when it ends with a failure.
     pub supervised: bool,
@@ -801,10 +805,10 @@ impl Service {
     /// Goes on with what the last stop of the server left. To be called once, before anything else, and only while no
     /// other server uses the same data.
     pub async fn resume(&self) -> Result<(), Error> {
-        let ServiceParts { store, engine, runner, settings, embedder, .. } = &*self.parts;
+        let ServiceParts { store, engine, runner, settings, .. } = &*self.parts;
         let open_threads = recover(store, engine.tools()).await?;
         self.librarian.get_or_init(|| {
-            let jobs = librarian::jobs(store, settings, embedder.as_ref());
+            let jobs = librarian::jobs(&self.parts);
             Librarian::start(LibrarianParts { store: store.clone(), jobs })
         });
         let (store, engine, runner) = (store.clone(), engine.clone(), runner.clone());

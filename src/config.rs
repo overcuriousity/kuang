@@ -133,6 +133,13 @@ pub struct Roles {
     pub memory: Vec<String>,
 }
 
+impl Roles {
+    /// Those that the librarian asks.
+    pub fn for_memory(&self) -> &[String] {
+        if self.memory.is_empty() { &self.base } else { &self.memory }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {

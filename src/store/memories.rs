@@ -211,8 +211,8 @@ impl Memory {
     }
 }
 
-/// With `old`, the new memory takes its place.
-async fn add(
+/// Within a transaction. With `old`, the new memory takes its place.
+pub(super) async fn add(
     db: &mut SqliteConnection,
     new: NewMemory,
     old: Option<Memory>,
@@ -241,8 +241,9 @@ async fn add(
         }
         return find(db, known.id).await?.map(Added::Known).ok_or(Error::Impossible);
     }
-    // What the owner is still to decide about does not become active in another way.
-    if !new.stated
+    // What the owner is still to decide about does not become active in another way. Something automatic has only looked
+    // for the owner's words, and may have found others than those that say this.
+    if (!new.stated || new.source.is_automatic())
         && let Some(known) = of(MemoryState::Waiting)
     {
         return Ok(Added::Known(known.clone()));

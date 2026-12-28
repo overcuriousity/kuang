@@ -60,12 +60,18 @@ CREATE TABLE vectors (
 CREATE TABLE index_state (one INTEGER PRIMARY KEY CHECK (one = 1), last_message INTEGER NOT NULL DEFAULT 0);
 INSERT INTO index_state (one) VALUES (1);
 
-CREATE TABLE harvests (          -- the stretches of a thread that were read
+-- The stretches of a thread that were read, in the order of its runs and in each of its messages: a message queued behind
+-- a run has a lower number than the answer of that run.
+CREATE TABLE harvests (
   id INTEGER PRIMARY KEY, thread_id INTEGER NOT NULL REFERENCES threads(id),
   first_message INTEGER NOT NULL, last_message INTEGER NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('done','failed')), found INTEGER NOT NULL, saved INTEGER NOT NULL,
+  chars_read INTEGER,                      -- of the last message, when the rest of it is for the next stretch
+  status TEXT NOT NULL CHECK (status IN ('trying','done','failed')),   -- one at most is `trying`, the newest
+  tries INTEGER NOT NULL DEFAULT 0,        -- how often no answer could be used
+  found INTEGER NOT NULL, saved INTEGER NOT NULL,
   error TEXT, backend TEXT, tokens INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
-CREATE INDEX harvests_thread ON harvests(thread_id, last_message);
+CREATE INDEX harvests_thread ON harvests(thread_id);
+CREATE INDEX messages_spoken ON messages(thread_id, run_id, id) WHERE NOT hidden AND role <> 'tool';
 CREATE TABLE drafts (
   id INTEGER PRIMARY KEY, status TEXT NOT NULL CHECK (status IN ('done','nothing','failed')),
   version_id INTEGER REFERENCES skill_versions(id), backend TEXT, tokens INTEGER NOT NULL DEFAULT 0,

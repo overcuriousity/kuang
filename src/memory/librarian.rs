@@ -12,10 +12,12 @@ use time::OffsetDateTime;
 use tokio::time::Instant;
 
 use super::embed::{Embedder, sentence};
+use super::harvest::{Harvest, HarvestParts};
 use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
 use crate::error::Error;
 use crate::llm::LlmError;
+use crate::service::ServiceParts;
 use crate::store::Store;
 use crate::store::index::{Indexed, NewVector};
 
@@ -89,7 +91,8 @@ pub(crate) fn kinds(settings: &Settings) -> Vec<Indexed> {
 }
 
 /// The jobs that these settings ask for. A new one is added here.
-pub(crate) fn jobs(store: &Store, settings: &Settings, embedder: Option<&Arc<Embedder>>) -> Vec<Box<dyn AnyJob>> {
+pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
+    let ServiceParts { store, settings, embedder, .. } = parts;
     let kinds = kinds(settings);
     let mut jobs = Vec::new();
     if kinds.contains(&Indexed::Message) {
@@ -97,6 +100,15 @@ pub(crate) fn jobs(store: &Store, settings: &Settings, embedder: Option<&Arc<Emb
     }
     if let Some(embedder) = embedder {
         jobs.push(boxed(Vectors::new(store.clone(), embedder.clone(), kinds)));
+    }
+    if settings.memory.enabled && settings.memory.harvest {
+        jobs.push(boxed(Harvest::new(HarvestParts {
+            store: store.clone(),
+            owner: settings.owner.trim().to_owned(),
+            backends: parts.remembering.clone(),
+            prompt: parts.prompts.harvest.clone(),
+            redactor: parts.redactor.clone(),
+        })));
     }
     jobs
 }

@@ -111,7 +111,9 @@ impl Fixture {
     }
 
     pub fn service_for(&self, open_threads: Vec<i64>) -> Service {
-        let backends = self.settings.backends.iter().map(|b| Arc::new(NamedBackend::new(b).unwrap())).collect();
+        let backends: Vec<_> = self.settings.backends.iter().map(|b| Arc::new(NamedBackend::new(b).unwrap())).collect();
+        let asked = self.settings.roles.for_memory();
+        let remembering = backends.iter().filter(|backend| asked.contains(&backend.config.name)).cloned().collect();
         Service::new(ServiceParts {
             store: self.store.store.clone(),
             engine: self.engine.clone(),
@@ -120,6 +122,8 @@ impl Fixture {
             prompts: Prompts::load(self.place.workspace.parent().unwrap()).unwrap(),
             backends,
             embedder: embedder(&self.settings),
+            remembering: Pool::new(remembering),
+            redactor: Redactor::new([KEY.to_owned()]),
             shell: self.place.sandbox.shell_available().map_err(|reason| reason.to_string()),
             supervised: self.supervised,
         })

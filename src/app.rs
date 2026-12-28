@@ -93,9 +93,22 @@ pub fn service(
         timezone: settings.timezone.clone(),
     }));
     let runner = Runner::start(engine.clone(), Vec::new());
+    let remembering = pool(settings.roles.for_memory());
     // It is inherited like INVOCATION_ID, but tells a service from a server that was started by hand within one.
     let supervised = std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == std::process::id().to_string());
-    Ok(Service::new(ServiceParts { store, engine, runner, settings, prompts, backends, embedder, shell, supervised }))
+    Ok(Service::new(ServiceParts {
+        store,
+        engine,
+        runner,
+        settings,
+        prompts,
+        backends,
+        embedder,
+        remembering,
+        redactor,
+        shell,
+        supervised,
+    }))
 }
 
 pub async fn build(

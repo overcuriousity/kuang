@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT m.run_id, h.last_message, h.chars_read FROM harvests h JOIN messages m ON m.id = h.last_message\n               WHERE h.thread_id = ? AND h.status = 'trying'",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "last_message",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "harvests",
+            "name": "last_message"
+          }
+        }
+      },
+      {
+        "name": "chars_read",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "harvests",
+            "name": "chars_read"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "4195abf71e18805cc3ae348ac9be9b48269e4d5eb0c413d4fc173210d438b256"
+}

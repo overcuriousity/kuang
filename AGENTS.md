@@ -44,11 +44,15 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 
 ## The librarian
 
-`src/memory/librarian.rs` does what nobody waits for: the index of earlier messages and the vectors. It is a loop of its own, because a request to a model must never hold up the keeper.
+`src/memory/librarian.rs` does what nobody waits for: the index of earlier messages, the vectors and the harvest. It is a loop of its own, because a request to a model must never hold up the keeper.
 
 - Something new to do is a `Job`, added in `jobs` in the same file. It finds out from the tables what there is to do, does one step for each call of `next`, and saves it in one transaction, because it can be dropped anywhere. No transaction is open while a model is asked.
 - A job that fails pauses, from one minute up to an hour, and the others go on. `Store::nudge_librarian` wakes the loop; whatever makes a memory or a skill active or ends a run calls it after the commit.
 - Only messages in the owner's chats are indexed, and only from `index_state.last_message` on. `/rebuild-index` empties the index and changes no memory.
+- The harvest (`src/memory/harvest.rs`) reads the owner's conversations in stretches and saves the facts in one transaction with how far it has read (`Store::end_harvest`). The place in a thread is a run and a message in it, not the number of a message alone: one that is queued has a lower number than the answer before it. Only runs that have ended are read.
+- What it finds is saved without the owner's yes, because nothing from outside is in what it reads. So whatever is added to its transcript must have no outside mark, and must not be able to look like a line of somebody else (`without_labels`).
+- A failure is counted against a stretch only when the model would have answered to something else, and the count is in `harvests`. The third one passes the stretch over.
+- A job that asks a language model starts only while no run works (`Store::is_working`), because both may share the hardware, and waits an hour at most.
 - `tests/support` and `kuang eval tasks` switch off the jobs that ask a model.
 
 ## Checks

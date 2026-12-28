@@ -330,7 +330,7 @@ impl Judges {
         }
         let system = self.wordings.system(questions);
         let schema = schema(questions);
-        let max_tokens = most_tokens(language);
+        let max_tokens = language.longest_answer(MAX_TOKENS);
         // Last, because a small model has forgotten the form after a long evidence.
         let end = format!("\n\n{}\nNow answer the questions with JSON only.", labelled("the end"));
         let taken = [&system, &end, &schema.to_string()].iter().map(|text| estimate(text)).sum::<u32>() + FRAME;
@@ -376,12 +376,6 @@ impl Judges {
             failure: None,
         }
     }
-}
-
-/// A reasoning model needs them all, also when it only takes over from another one.
-fn most_tokens(language: &Pool) -> u32 {
-    let reasoning = language.configs().filter(|config| config.reasoning).map(|config| config.max_tokens);
-    reasoning.max().map_or(MAX_TOKENS, |most| most.max(MAX_TOKENS))
 }
 
 /// As much of the evidence as each of the backends has room for, beside the `taken` tokens and its answer.

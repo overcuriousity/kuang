@@ -56,6 +56,8 @@ pub struct Prompts {
     base: Vec<Section>,
     worker: Vec<Section>,
     compaction: String,
+    /// For the job that looks for facts in conversations. The whole system prompt.
+    pub harvest: String,
     /// By the tool whose calls they are for.
     translations: Vec<(&'static str, String)>,
     seeds: Vec<(&'static str, String)>,
@@ -92,6 +94,8 @@ impl Prompts {
         let compaction =
             template(&path, include_str!("../../prompts/compaction.txt"), &[(HISTORY, "the conversation belongs")])?;
 
+        let harvest = read(&dir.join("harvest.txt"), include_str!("../../prompts/harvest.txt"))?;
+
         let places = [
             (ARGUMENTS, "the arguments of the tool belong"),
             (NOW, "the current time belongs"),
@@ -112,7 +116,7 @@ impl Prompts {
                 Ok((*language, text))
             })
             .collect::<Result<_, Error>>()?;
-        Ok(Self { base, worker, compaction, translations, seeds })
+        Ok(Self { base, worker, compaction, harvest, translations, seeds })
     }
 
     pub fn system(

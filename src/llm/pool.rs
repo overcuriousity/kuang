@@ -86,6 +86,13 @@ impl Pool {
         self.backends.iter().map(|named| (named.config.name.as_str(), named.backend.host()))
     }
 
+    /// How many tokens an answer may take for which `enough` are enough. A reasoning model needs all it has, also when it
+    /// only takes over from another one.
+    pub fn longest_answer(&self, enough: u32) -> u32 {
+        let reasoning = self.configs().filter(|config| config.reasoning).map(|config| config.max_tokens);
+        reasoning.max().map_or(enough, |most| most.max(enough))
+    }
+
     /// Must not be called on an empty pool.
     pub fn primary(&self) -> &BackendConfig {
         &self.backends[0].config

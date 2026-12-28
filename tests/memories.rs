@@ -481,3 +481,12 @@ async fn memories_and_changes_are_listed_in_parts_the_newest_first() {
     assert_eq!(numbers(t.store.changes(2, None).await.unwrap()), [6, 5]);
     assert_eq!(numbers(t.store.changes(2, Some(5)).await.unwrap()), [4, 3]);
 }
+
+#[tokio::test]
+async fn a_harvest_leaves_what_waits_to_the_owner() {
+    let t = store().await;
+    let waits = add(&t.store, from_outside(TEA)).await;
+    let again = NewMemory { stated: true, quote: Some("I like green tea".into()), ..harvested(TEA) };
+    assert_eq!(known(&t.store, again).await, waits);
+    assert_eq!(all(&t.store).await, [waits]);
+}
