@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use kuang::Error;
@@ -403,15 +404,11 @@ async fn new_ends_a_worker_that_is_at_work() {
 }
 
 #[tokio::test]
-async fn new_that_was_killed_in_the_middle_leaves_no_report_to_come() {
+async fn new_that_does_not_go_through_leaves_the_workers_alone() {
     let mut f = engine().await;
     let [done, open] = workers(&f, ["Find moss", "Find fern"]).await;
-    let sum = NewWorker { needs: vec![done, open], run_if_failed: true, ..worker(asked_by(1, "Sum up"), "Sum up") };
-    sqlx::query("UPDATE runs SET status = 'running' WHERE id = 1").execute(&f.store.pool).await.unwrap();
-    let sum = spawn(&f, sum).await;
-    sqlx::query("UPDATE runs SET status = 'done' WHERE id = 1").execute(&f.store.pool).await.unwrap();
     f.store.store.end_run(done, RunStatus::Done, None).await.unwrap();
-    // The conversation cannot be put away, as if the server had been killed before that.
+    // The conversation cannot be put away.
     sqlx::query(
         "CREATE TRIGGER stop BEFORE UPDATE OF archived_at ON messages BEGIN SELECT RAISE(ABORT, 'killed'); END",
     )
@@ -421,21 +418,20 @@ async fn new_that_was_killed_in_the_middle_leaves_no_report_to_come() {
     assert!(f.service().send(&f.user().await, f.thread, "/new", None).await.is_err());
     sqlx::query("DROP TRIGGER stop").execute(&f.store.pool).await.unwrap();
 
-    let _service = f.restarted().await;
-
-    for run in [open, sum] {
-        assert_eq!(f.ended(run).await.status, RunStatus::Cancelled);
+    let known = f.store.store.known_workers(Asker::Chat(f.thread)).await.unwrap();
+    assert_eq!(known.iter().map(|known| known.worker).collect::<BTreeSet<_>>(), BTreeSet::from([done, open]));
+    for text in ["It is a fern.", "Both are found."] {
+        f.server.reply(Reply::Text(text.into()));
     }
-    closed_workflows(&f).await;
-    assert_eq!(reports(&f).await, Vec::<String>::new());
-    assert!(f.store.store.known_workers(Asker::Chat(f.thread)).await.unwrap().is_empty());
+    let _service = f.restarted().await;
+    assert_eq!(f.ended(open).await.status, RunStatus::Done);
 }
 
 #[tokio::test]
 async fn a_worker_that_is_started_while_new_stops_the_answer_goes_too() {
     let mut f = engine().await;
     let chat = f.send("go").await;
-    // It comes in once the workers of the thread have been cancelled and the answer has not ended yet.
+    // It comes in once the answer has been cancelled and before the conversation is put away.
     sqlx::query(
         "CREATE TRIGGER late AFTER UPDATE OF status ON runs WHEN NEW.status = 'cancelled' AND NEW.kind = 'chat' BEGIN
            INSERT INTO threads (id, user_id, name, origin, created_at, updated_at)

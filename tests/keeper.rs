@@ -365,8 +365,7 @@ async fn the_others_go_on_while_a_worker_is_slow_to_stop() {
     f.store.store.hand_over(message).await.unwrap();
 
     assert_eq!(f.ended(other).await.status, RunStatus::Done);
-    let let_go = tokio::time::timeout(Duration::from_millis(20), service.cancel(&alice, slow));
-    assert!(let_go.await.is_err(), "the slow one is no longer worked on");
+    assert_eq!(pids(&sleep).len(), 1, "the slow one has stopped by now");
     drop(frozen);
     until_running(&sleep, 0).await;
     go.cancel();

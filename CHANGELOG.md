@@ -25,6 +25,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - If you have your own `prompts/base.txt` in the data directory, take over the sections `tasks`, `delegation` and `system events` from the new one, or the model does not know how to use tasks and workers. Kuang names those that are missing in its log when it starts.
 - A tool call that the model quotes in inline backticks, or inside a call in a form that Kuang does not read, is text and does not run.
 - `/new` also ends the workers of the conversation before.
+- The first start after the update takes a while on a large database, because it rewrites the tables of runs and messages.
 
 ## [2026.12.0] - 2026-12-27
 

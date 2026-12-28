@@ -301,16 +301,6 @@ impl Store {
         Ok(workers)
     }
 
-    /// Ends the workers that the conversation of the chat thread has started, without a report and for good, also when
-    /// some of them are done already. Those of tasks go on, because the tasks do too.
-    pub async fn drop_workers(&self, thread: i64) -> Result<(), Error> {
-        let mut tx = self.write().await?;
-        drop_in(&mut tx, thread).await?;
-        tx.commit().await?;
-        self.nudge();
-        Ok(())
-    }
-
     /// Lets the workers start that this run has asked for. False when there are no new ones, or when the run has ended:
     /// somebody may have cancelled it, and them with it, since the caller looked.
     pub async fn hand_over(&self, run: i64) -> Result<bool, Error> {
@@ -469,7 +459,8 @@ impl Store {
     }
 }
 
-/// As [`Store::drop_workers`].
+/// Ends the workers that the conversation of the chat thread has started, without a report and for good, also when some
+/// of them are done already. Those of tasks go on, because the tasks do too.
 pub(super) async fn drop_in(db: &mut SqliteConnection, thread: i64) -> Result<(), Error> {
     sqlx::query!(
         "UPDATE workflows SET dropped = 1 WHERE thread_id = ? AND NOT dropped AND task_id IS NULL

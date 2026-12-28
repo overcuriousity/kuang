@@ -156,10 +156,7 @@ async fn decide(
 }
 
 async fn cancel(State(st): State<AppState>, ctx: Ctx, Hx(hx): Hx, Id(id): Id) -> Result<Response, OcError> {
-    match st.service.worker(&ctx.user, id).await? {
-        Some(_) => st.service.cancel_worker_run(&ctx.user, id).await?,
-        None => st.service.cancel(&ctx.user, id).await?,
-    }
+    st.service.cancel(&ctx.user, id).await?;
     let run = st.service.run(&ctx.user, id).await?.run;
     Ok(done(hx, &place_of(&st, &ctx, &run).await?))
 }

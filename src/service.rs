@@ -571,10 +571,15 @@ impl Service {
         .await
     }
 
-    /// Changes nothing when the run has already ended.
+    /// Changes nothing when the run has already ended. A worker ends a moment later, with those it has started.
     pub async fn cancel(&self, user: &User, run: i64) -> Result<(), Error> {
-        self.parts.store.owned_run(user.id, run).await?;
-        self.parts.runner.cancel(run).await
+        if self.worker(user, run).await?.is_none() {
+            return self.parts.runner.cancel(run).await;
+        }
+        match self.cancel_worker_run(user, run).await {
+            Err(Error::RunEnded) => Ok(()),
+            asked => asked,
+        }
     }
 
     /// Answers a call that waits for the owner.
@@ -725,8 +730,6 @@ impl Service {
 
     async fn start_over(&self, thread: i64) -> Result<Sent, Error> {
         let parts = &self.parts;
-        // First, so that none of them reports in the meantime, also when the server is killed before the rest is done.
-        parts.store.drop_workers(thread).await?;
         // The newest first, so that none of those behind a cancelled run starts.
         for run in parts.store.open_runs_in(thread).await?.into_iter().rev() {
             if !parts.runner.stop(run).await? {

@@ -678,6 +678,29 @@ async fn a_call_of_a_worker_is_seen_in_full_and_approved() {
 }
 
 #[tokio::test]
+async fn a_worker_that_is_stopped_as_a_run_takes_those_it_has_started_with_it() {
+    let (a, server, token) = api_app().await;
+    let (_, _, worker, _) = background(&a, "alice").await;
+    let second = spawn(&Store::new(a.st.pool.clone()), worker, "Look closer").await;
+    for _ in 0..3 {
+        server.reply(Reply::Slow(Duration::from_secs(60)));
+    }
+    a.st.service.resume().await.unwrap();
+    let uri = |run: i64| format!("/api/v1/runs/{run}");
+    once(&a, &token, &uri(worker), |run| run["status"] == "running").await;
+    for _ in 0..2 {
+        let stopped = post(&a, &format!("{}/cancel", uri(worker)), &token, &json!({})).await;
+        assert_eq!(stopped.status(), StatusCode::NO_CONTENT);
+        for ended in [worker, second] {
+            once(&a, &token, &uri(ended), |run| run["status"] == "cancelled").await;
+        }
+    }
+    // Only the keeper ends workers, and this is how it is asked to.
+    let asked = "SELECT cancel FROM workers WHERE run_id = ?";
+    assert!(sqlx::query_scalar::<_, bool>(asked).bind(worker).fetch_one(&a.st.pool).await.unwrap());
+}
+
+#[tokio::test]
 async fn a_worker_of_any_level_is_listed_and_cancelled_once() {
     let (a, _server, token) = api_app().await;
     let (thread, _, worker, workflow) = background(&a, "alice").await;

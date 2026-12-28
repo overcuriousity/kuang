@@ -523,7 +523,7 @@ async fn run(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<
     Ok(Json(st.service.run(&user, id).await?.into()))
 }
 
-/// Stop a run. A run that has ended stays as it is.
+/// Stop a run. A run that has ended stays as it is, and a worker ends a moment later with those it has started.
 #[utoipa::path(post, path = "/runs/{id}/cancel", params(("id" = i64, Path)),
     responses((status = 204), (status = 404, body = ErrorBody)))]
 async fn cancel(
