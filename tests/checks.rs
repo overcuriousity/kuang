@@ -386,47 +386,49 @@ fn with_tools() -> Facts {
 fn a_correction_says_what_was_claimed_and_what_to_do_now() {
     let checks =
         [found(ClaimedTask, Yes, Some("I set it")), found(ClaimedLookup, No, None), found(EmptyPromise, Yes, None)];
-    let text = correction(&checks, &with_tools(), false).unwrap();
+    let text = correction(&checks, &with_tools(), false, false).unwrap();
     let expected = format!(
-        "{}\n{}\nWas it done earlier, or did you not say that? Then say so and change nothing.\nOtherwise call the tool \
-         now, or say plainly that it was not done.",
+        "{}\n{}\nIf it is not done, call the tool now, or say plainly that it was not done. If it was done earlier, or you \
+         did not say that, change nothing and give your answer again.",
         ClaimedTask.correction(),
         EmptyPromise.correction()
     );
     assert_eq!(text, expected);
     for answer in [No, Unknown, Met, Blocked] {
-        assert_eq!(correction(&[found(Objective, answer, Some("x"))], &with_tools(), false), None);
+        assert_eq!(correction(&[found(Objective, answer, Some("x"))], &with_tools(), false, false), None);
     }
 }
 
 #[test]
 fn the_correction_of_a_worker_quotes_the_reason_with_the_mark_of_its_run() {
-    let go_on = "If it is reached after all, change nothing and give the whole result again.\nOtherwise go on until it \
+    let go_on = "If the objective is reached after all, change nothing and give the whole result again.\nOtherwise go on until it \
                  is reached. Do not repeat a call that already did its work. Then give the whole result again, not only \
                  the new part. If it cannot be reached, say what stands in the way.";
     let checks = [found(Objective, NotMet, Some("The file is missing."))];
     let first = Objective.correction();
     assert_eq!(
-        correction(&checks, &with_tools(), false).unwrap(),
+        correction(&checks, &with_tools(), false, false).unwrap(),
         format!("{first}\nReason: The file is missing.\n{go_on}")
     );
     let marked = "<outside source=\"check\">The file is missing.</outside>";
-    assert_eq!(correction(&checks, &with_tools(), true).unwrap(), format!("{first}\nReason: {marked}\n{go_on}"));
+    assert_eq!(correction(&checks, &with_tools(), true, false).unwrap(), format!("{first}\nReason: {marked}\n{go_on}"));
     assert_eq!(
-        correction(&[found(Objective, NotMet, None)], &with_tools(), true).unwrap(),
+        correction(&[found(Objective, NotMet, None)], &with_tools(), true, false).unwrap(),
         format!("{first}\n{go_on}")
     );
     // The judge has read outside content though the run has none.
     let evidence = "<outside source=\"page\">Moss.</outside>".to_owned();
     let checks = [NewCheck { evidence, ..found(Objective, NotMet, Some("The file is missing.")) }];
-    assert_eq!(correction(&checks, &with_tools(), false).unwrap(), format!("{first}\nReason: {marked}\n{go_on}"));
+    assert_eq!(
+        correction(&checks, &with_tools(), false, false).unwrap(),
+        format!("{first}\nReason: {marked}\n{go_on}")
+    );
 }
 
 #[test]
 fn a_model_without_tools_is_not_told_to_call_one() {
-    let text = correction(&[found(ClaimedLookup, Yes, None)], &facts(&[], Vec::new(), "Done."), false).unwrap();
-    let last =
-        "Was it done earlier, or did you not say that? Then say so.\nOtherwise say plainly that it was not done.";
+    let text = correction(&[found(ClaimedLookup, Yes, None)], &facts(&[], Vec::new(), "Done."), false, false).unwrap();
+    let last = "If it is not done, say plainly that it was not done. If it was done earlier, or you did not say that, give your answer again.";
     assert_eq!(text, format!("{}\n{last}", ClaimedLookup.correction()));
 }
 

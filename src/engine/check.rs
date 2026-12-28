@@ -19,9 +19,7 @@ use crate::tools::path::Event;
 
 /// Said of a worker.
 const NO_VERDICT: &str = "No judge gave a usable answer.";
-const REPEATED: &str = "You have given this answer before. If the user asked to have it again, give it again. \
-                        Otherwise answer what was asked now, or say what keeps you from it.";
-/// What the output of a step says of such an answer, beside what its checks have found.
+/// What the output of a step says of an answer that was given before, beside what its checks have found.
 pub(crate) const REPEATED_FINDING: &str = "repeated";
 /// How many answers of the thread one is compared with.
 const EARLIER_ANSWERS: usize = 5;
@@ -126,9 +124,8 @@ impl Engine {
         };
         let has_room = self.limit_reached(&after, scope).is_none() && !Self::needs_extension(&after, scope);
         let may_correct = may_correct && has_room;
-        let wrong = repeated.then(|| REPEATED.to_owned()).into_iter().chain(correction(&checks, &facts, outside));
-        let wrong: Vec<String> = wrong.filter(|_| may_correct).collect();
-        let told = (!wrong.is_empty()).then(|| hidden(&wrong.join("\n")));
+        let wrong = correction(&checks, &facts, outside, repeated).filter(|_| may_correct);
+        let told = wrong.map(|wrong| hidden(&wrong));
         let flagged: Vec<Question> =
             checks.iter().filter(|check| check.answer == CheckAnswer::Yes).map(|check| check.question).collect();
         let verdict = checks.iter().find_map(|check| {

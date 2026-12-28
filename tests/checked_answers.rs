@@ -10,7 +10,7 @@ use axum::Router;
 use axum::routing::get;
 use kuang::config::{Permission, Settings};
 use kuang::engine::Advance;
-use kuang::store::{CheckAnswer, CheckFilter, NewMessage, Question, Run, RunStatus, TaskFilter, Verdict};
+use kuang::store::{CheckAnswer, CheckFilter, NewMessage, Question, Run, RunStatus, StepStatus, TaskFilter, Verdict};
 use kuang::tools::path::Event;
 use oc_kit::config::OcConfig;
 use serde_json::{Value, json};
@@ -22,8 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 const CLAIM: &str = "I have set the reminder for 9:00.";
 const CORRECTION: &str = "You said that a task or reminder was created, changed, completed or deleted, but no call of \
-                          task for this answer did that.\nWas it done earlier, or did you not say that? Then say so and \
-                          change nothing.\nOtherwise call the tool now, or say plainly that it was not done.";
+                          task for this answer did that.\nIf it is not done, call the tool now, or say plainly that it \
+                          was not done. If it was done earlier, or you did not say that, change nothing and give your \
+                          answer again.";
 const REPEATED: &str = "You have given this answer before. If the user asked to have it again, give it again. Otherwise \
                         answer what was asked now, or say what keeps you from it.";
 const SAME_RESULT: &str = "This call has given the same result twice; do something else or answer.";
@@ -600,7 +601,11 @@ async fn a_repetition_and_a_claim_are_corrected_together() {
     let run = f.ask("Remind me.").await;
 
     assert_eq!(run.status, RunStatus::Done);
-    assert_eq!(hidden(&f, &run).await, [format!("{REPEATED}\n{CORRECTION}")]);
+    // Nothing in it asks for the same answer once more.
+    let ending = "change nothing and say so.";
+    let claimed = CORRECTION.replace("change nothing and give your answer again.", ending);
+    let repeated = "You have given this answer before. Answer what was asked now, or say what keeps you from it.";
+    assert_eq!(hidden(&f, &run).await, [format!("{repeated}\n{claimed}")]);
 }
 
 fn read(arguments: &str) -> Reply {
@@ -884,6 +889,85 @@ async fn a_failure_after_a_correction_has_done_something_is_told() {
         assert_ne!(reply_of(&f, run.id).await.as_deref(), Some(CLAIM), "{name}");
         assert!(flags(&f, run.id).await.is_empty(), "{name}");
     }
+}
+
+fn shell(command: &str) -> Reply {
+    calls(&[("execute_shell", json!({"command": command}))])
+}
+
+/// A command that fails can have done something before, which its exit code does not say.
+#[tokio::test]
+async fn a_command_that_failed_after_a_correction_has_done_something_too() {
+    let f = checking().await;
+    let failing = Reply::Status(400, "{}".into());
+    for reply in [text(CLAIM), claimed_task("set the reminder"), shell("echo 9:00 > alarm; exit 3"), failing] {
+        f.server.reply(reply);
+    }
+
+    let run = f.ask("Wake me at nine.").await;
+
+    assert_eq!(f.steps(&run).await, ["model done", "check done", "model done", "tool failed", "model failed"]);
+    assert_eq!(run.status, RunStatus::Failed);
+    assert_ne!(reply_of(&f, run.id).await.as_deref(), Some(CLAIM));
+    assert!(flags(&f, run.id).await.is_empty());
+}
+
+/// Nobody knows what a command has done that was stopped.
+#[tokio::test]
+async fn a_command_that_was_stopped_after_a_correction_may_have_done_something() {
+    let f = checking().await;
+    let (service, alice) = (f.service(), f.user().await);
+    for reply in [text(CLAIM), claimed_task("set the reminder"), shell("echo 9:00 > alarm; sleep 60")] {
+        f.server.reply(reply);
+    }
+    let run = run_id(service.send(&alice, f.thread, "Wake me at nine.", None).await.unwrap());
+    let started = "SELECT COUNT(*) FROM steps WHERE kind = 'tool' AND status = 'started'";
+    while sqlx::query_scalar::<_, i64>(started).fetch_one(&f.store.pool).await.unwrap() == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    service.cancel(&alice, run).await.unwrap();
+
+    let steps = f.store.store.steps(run).await.unwrap();
+    assert_eq!(steps.last().unwrap().status, StepStatus::Unknown);
+    assert_eq!(reply_of(&f, run).await, None);
+    assert!(flags(&f, run).await.is_empty());
+}
+
+/// Such calls have changed nothing.
+#[tokio::test]
+async fn a_call_that_was_refused_or_declined_after_a_correction_leaves_the_first_answer() {
+    let refused = || calls(&[("execute_shell", json!({}))]);
+    let failed = || calls(&[("write_file", json!({"path": "../../x", "content": "x"}))]);
+    for (name, call) in [("refused", refused as fn() -> Reply), ("failed", failed)] {
+        let f = checking().await;
+        for reply in [text(CLAIM), claimed_task("set the reminder"), call(), Reply::Status(400, "{}".into())] {
+            f.server.reply(reply);
+        }
+        let run = f.ask("Wake me at nine.").await;
+        assert_eq!(f.steps(&run).await[3], "tool failed", "{name}");
+        assert_eq!((run.status, reply_of(&f, run.id).await.as_deref()), (RunStatus::Done, Some(CLAIM)), "{name}");
+    }
+
+    let f = checking_with(|s| s.tools.extend([("execute_shell".to_owned(), Permission::Ask)])).await;
+    for reply in [text(CLAIM), claimed_task("set the reminder"), shell("echo hi"), Reply::Status(400, "{}".into())] {
+        f.server.reply(reply);
+    }
+    let (service, alice) = (f.service(), f.user().await);
+    let run = run_id(service.send(&alice, f.thread, "Wake me at nine.", None).await.unwrap());
+    let waiting = "SELECT id FROM steps WHERE status = 'waiting'";
+    let step = loop {
+        if let Some(step) = sqlx::query_scalar::<_, i64>(waiting).fetch_optional(&f.store.pool).await.unwrap() {
+            break step;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    service.decide(&alice, step, false).await.unwrap();
+    while !f.store.store.run(run).await.unwrap().status.has_ended() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(f.store.store.run(run).await.unwrap().status, RunStatus::Done);
+    assert_eq!(reply_of(&f, run).await.as_deref(), Some(CLAIM));
 }
 
 #[tokio::test]

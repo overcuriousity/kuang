@@ -87,7 +87,7 @@ passkeys = true
 # [app.checks]                   # each costs one more request to a model
 # answers = true                 # ask after an answer whether it claims what did not happen
 # workers = true                 # ask whether a worker reached its objective
-# correct = true                 # tell the model once what was found; false: only mark it
+# correct = true                 # tell the model once what was found; false: only mark it, and leave a repeated answer alone
 
 # A decision model gives probabilities for the questions of the checks. It is sent parts of the conversation.
 # [app.decision]

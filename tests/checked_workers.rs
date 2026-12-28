@@ -149,8 +149,8 @@ async fn a_result_that_misses_the_objective_is_corrected_and_judged_again() {
     f.drive(&worker).await;
 
     assert_eq!(finding(&f, &worker).await, (RunStatus::Done, Verdict::Met, Some("Dug.".into())));
-    let correction = "Your result does not reach the objective yet.\nReason: Nothing was dug.\nIf it is \
-                      reached after all, change nothing and give the whole result again.\nOtherwise go on until it is \
+    let correction = "Your result does not reach the objective yet.\nReason: Nothing was dug.\nIf the \
+                      objective is reached after all, change nothing and give the whole result again.\nOtherwise go on until it is \
                       reached. Do not repeat a call that already did its work. Then give the whole result again, not \
                       only the new part. If it cannot be reached, say what stands in the way.";
     assert_eq!(hidden(&f, &worker).await, [correction]);
@@ -213,6 +213,19 @@ async fn a_worker_that_fails_after_its_correction_has_done_something_has_failed(
         let report = report(&f).await;
         assert!(report.starts_with(&format!("[WORKER {} FAILED]\n", worker.id)), "{report}");
     }
+}
+
+#[tokio::test]
+async fn a_worker_whose_command_failed_after_its_correction_has_failed() {
+    let f = checking().await;
+    let worker = worker(&f, "Dig").await;
+    let dig = calls(&[("execute_shell", json!({"command": "echo deep > hole; exit 3"}))]);
+    replies(&f, corrected().into_iter().take(2).chain([dig, Reply::Status(400, "{}".into())]));
+
+    assert_eq!(f.drive(&worker).await.status, RunStatus::Failed);
+
+    let report = report(&f).await;
+    assert!(report.starts_with(&format!("[WORKER {} FAILED]\n", worker.id)), "{report}");
 }
 
 #[tokio::test]

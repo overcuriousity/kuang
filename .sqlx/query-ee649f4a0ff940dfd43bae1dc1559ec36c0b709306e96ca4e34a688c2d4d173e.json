@@ -1,0 +1,57 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT kind = 'tool' AS \"is_call!: bool\", name, status AS \"status: StepStatus\", outside AS \"outside: bool\"\n           FROM steps WHERE run_id = ?1 AND seq >= (SELECT seq FROM steps WHERE run_id = ?1 AND corrected)",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_call!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "name",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "status: StepStatus",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "outside"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "ee649f4a0ff940dfd43bae1dc1559ec36c0b709306e96ca4e34a688c2d4d173e"
+}

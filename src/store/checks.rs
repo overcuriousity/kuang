@@ -11,7 +11,7 @@ use sqlx::types::Json;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 
-use super::{NewMessage, Run, RunStatus, StepEnd, StepStatus, Store, Verdict, messages, runs};
+use super::{NewMessage, Run, RunStatus, StepEnd, StepStatus, Store, Verdict, may_have_run, messages, runs};
 use crate::engine::context::has_marks;
 use crate::error::Error;
 
@@ -683,14 +683,16 @@ impl From<CheckRow> for Check {
 }
 
 pub(super) async fn first_answer_stands(db: &mut SqliteConnection, run: i64) -> Result<bool, Error> {
-    Ok(sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM steps c WHERE c.run_id = ?1 AND c.corrected AND NOT EXISTS (
-             SELECT 1 FROM steps t WHERE t.run_id = ?1 AND t.seq > c.seq AND t.kind = 'tool' AND t.status = 'done'))
-           AS "stands!: bool""#,
+    let steps = sqlx::query!(
+        r#"SELECT kind = 'tool' AS "is_call!: bool", name, status AS "status: StepStatus", outside AS "outside: bool"
+           FROM steps WHERE run_id = ?1 AND seq >= (SELECT seq FROM steps WHERE run_id = ?1 AND corrected)"#,
         run
     )
-    .fetch_one(db)
-    .await?)
+    .fetch_all(db)
+    .await?;
+    // The step of the correction is among them.
+    let mut calls = steps.iter().filter(|step| step.is_call);
+    Ok(!steps.is_empty() && !calls.any(|step| may_have_run(&step.name, step.status, step.outside)))
 }
 
 async fn correcting_step(db: &mut SqliteConnection, run: i64) -> Result<Option<i64>, Error> {

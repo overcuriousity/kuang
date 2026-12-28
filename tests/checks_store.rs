@@ -557,7 +557,7 @@ async fn no_question_about_checks_reads_through_the_table() {
         ("flagged", "INDEXED BY checks_yes"),
         ("checked", "s.input, '$.message') = ?"),
         ("corrected", "WHERE run_id = ? AND corrected"),
-        ("first_answer_stands", "c.corrected AND NOT EXISTS"),
+        ("first_answer_stands", "seq >= (SELECT seq"),
         ("interrupted", "input, '$.message') = ?2"),
         ("checks", "SELECT id FROM judged_checks"),
         ("check", "WHERE c.id = ? AND user_id"),

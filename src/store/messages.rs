@@ -5,8 +5,8 @@ use time::OffsetDateTime;
 use super::threads::touch;
 use super::workers::drop_in;
 use super::{
-    Answer, Conversation, Message, NewMessage, Role, Run, Step, StepEnd, StepKind, StepStatus, Store, Summary,
-    ToolCall, runs,
+    Answer, Conversation, Message, NewMessage, Role, Run, Step, StepEnd, StepKind, Store, Summary, ToolCall,
+    may_have_run, runs,
 };
 use crate::engine::{TEXT_CUT_OFF, asks_to_go_on};
 use crate::error::Error;
@@ -286,11 +286,12 @@ pub(crate) fn final_answer(messages: Vec<Message>, first_stands: bool) -> Option
     answer(messages).filter(|_| !is_unfinished).or_else(|| answer(before))
 }
 
-/// Whether an answer was corrected, and no call has ended well since. After one that has, the answer can be untrue in
-/// another way than its check says. `steps` are all those of the run.
+/// Whether an answer was corrected, and no call since may have changed something. After one that has, the answer can be
+/// untrue in another way than its check says. `steps` are all those of the run.
 pub(crate) fn first_answer_stands(steps: &[Step]) -> bool {
     let mut since = steps.iter().skip_while(|step| !step.corrected);
-    since.next().is_some() && !since.any(|step| step.kind == StepKind::Tool && step.status == StepStatus::Done)
+    since.next().is_some()
+        && !since.any(|step| step.kind == StepKind::Tool && may_have_run(&step.name, step.status, step.outside))
 }
 
 /// It stays in the table, like the messages.

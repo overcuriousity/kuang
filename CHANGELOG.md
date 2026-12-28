@@ -32,7 +32,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Answers and workers cost one more request to a model each, because of the checks. A run ends only after its check, so `kuang chat` returns later.
 - The report of a worker says whether its objective was reached. If you have your own `prompts/base.txt` or `prompts/worker.txt`, take over what is new, which the log does not name. In `base.txt`, under "system events": the lines `NOT CHECKED`, `NOT CONFIRMED`, `BLOCKED` and `CANCELLED`, the exception for `[NO_ACTION]`, and the sentence about the report of a workflow. In `worker.txt`: the line about a result that does not reach the objective yet, and the one about results of other workers that begin with such a line.
 - A call that has ended well twice with the same result is refused the third time, and an answer that repeats an earlier one although something else was asked is corrected, unless you asked to have it again.
-- If something goes wrong after a correction, the run counts as done with its first answer. If the model had done something by then, the run has failed, and says why.
+- If something goes wrong after a correction, the run counts as done with its first answer. If the model may have done something by then, the run has failed, and says why.
 - A tool call that stands in full in a text from elsewhere does not run when the model repeats it, also if its characters are written in another way there.
 - `/new` also ends the workers of the conversation before.
 - The first start after the update takes a while on a large database, because it rewrites the tables of runs and messages.

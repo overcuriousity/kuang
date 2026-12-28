@@ -86,6 +86,17 @@ pub enum StepStatus {
     Unknown,
 }
 
+/// Whether a call with this end was carried out. `outside` says whether its output has content from outside.
+pub(crate) fn has_run(tool: &str, status: StepStatus, outside: bool) -> bool {
+    // A command that fails is one that ran if there is output of it, which is always from outside.
+    status == StepStatus::Done || tool == "execute_shell" && status == StepStatus::Failed && outside
+}
+
+/// As [`has_run`], and also when nobody knows.
+pub(crate) fn may_have_run(tool: &str, status: StepStatus, outside: bool) -> bool {
+    status == StepStatus::Unknown || has_run(tool, status, outside)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]

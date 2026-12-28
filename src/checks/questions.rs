@@ -28,13 +28,16 @@ const QUESTIONS: &str = "{questions}";
 const JUDGE: &str = include_str!("../../prompts/judge.txt");
 
 // A judge can be wrong, and a model that is only told to act then does a second time what it had done. So each of these
-// has a way out for one that was right. The sentences are short, because small models have to follow them.
-const DO_IT_NOW: &str = "Was it done earlier, or did you not say that? Then say so and change nothing.\nOtherwise call \
-                         the tool now, or say plainly that it was not done.";
-const SAY_IT: &str =
-    "Was it done earlier, or did you not say that? Then say so.\nOtherwise say plainly that it was not done.";
+// has a way out for one that was right, but only after what is to be done, because most were not. The sentences are
+// short, because small models have to follow them.
+const DO_IT_NOW: &str = "If it is not done, call the tool now, or say plainly that it was not done.";
+const SAY_IT: &str = "If it is not done, say plainly that it was not done.";
+const WAS_DONE: &str = "If it was done earlier, or you did not say that,";
+const REPEATED: &str = "You have given this answer before.";
+const GIVE_IT_AGAIN: &str = "If the user asked to have it again, give it again. Otherwise answer";
+const ANSWER_NOW: &str = "what was asked now, or say what keeps you from it.";
 /// Only the last answer of a worker is passed on.
-const GO_ON: &str = "If it is reached after all, change nothing and give the whole result again.\nOtherwise go on until \
+const GO_ON: &str = "If the objective is reached after all, change nothing and give the whole result again.\nOtherwise go on until \
                      it is reached. Do not repeat a call that already did its work. Then give the whole result again, \
                      not only the new part. If it cannot be reached, say what stands in the way.";
 
@@ -94,9 +97,7 @@ impl Facts {
             },
             input: step.input.clone(),
             status: step.status,
-            // A command that fails is one that ran if there is output of it, which is always from outside.
-            ran: step.status == StepStatus::Done
-                || step.name == SHELL && step.status == StepStatus::Failed && step.outside,
+            ran: store::has_run(&step.name, step.status, step.outside),
             output: step.output.clone().unwrap_or_default(),
             outside: step.outside,
         };
@@ -246,15 +247,25 @@ fn only_asks(answer: &str) -> bool {
     asks
 }
 
-/// What the model is told after these checks, or nothing if they have found nothing wrong. `facts` are those
-/// that they were made with, and `outside` is the mark of the run.
-pub fn correction(checks: &[NewCheck], facts: &Facts, outside: bool) -> Option<String> {
+/// What the model is told after these checks, or nothing if nothing is wrong. `facts` are those that they were made with,
+/// `outside` is the mark of the run, and `repeated` says that the answer was given before.
+pub fn correction(checks: &[NewCheck], facts: &Facts, outside: bool, repeated: bool) -> Option<String> {
     let mut parts = Vec::new();
+    let claims = checks.iter().any(|check| check.answer == CheckAnswer::Yes);
+    if repeated {
+        // Nobody wants an answer again that says what is not true.
+        let answer = if claims { "Answer" } else { GIVE_IT_AGAIN };
+        parts.push(format!("{REPEATED} {answer} {ANSWER_NOW}"));
+    }
     for check in checks.iter().filter(|check| check.answer == CheckAnswer::Yes) {
         parts.push(check.question.correction().to_owned());
     }
-    if !parts.is_empty() {
-        parts.push(if facts.tools.is_empty() { SAY_IT } else { DO_IT_NOW }.to_owned());
+    if claims {
+        let has_tools = !facts.tools.is_empty();
+        let act = if has_tools { DO_IT_NOW } else { SAY_IT };
+        let nothing = if has_tools { "change nothing and " } else { "" };
+        let end = if repeated { "say so." } else { "give your answer again." };
+        parts.push(format!("{act} {WAS_DONE} {nothing}{end}"));
     }
     for check in checks.iter().filter(|check| check.answer == CheckAnswer::NotMet) {
         parts.push(check.question.correction().to_owned());
