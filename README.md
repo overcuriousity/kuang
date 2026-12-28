@@ -58,12 +58,12 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 
 ## Checks
 
-A model can say that it has done what it has not. So a judge is asked about each answer whether it claims a worker, a reminder, a lookup, a written file or a command although no such call ended well, or promises something and stops. The model then gets one chance to put it right, and an answer that stays wrong is marked in the chat. A worker is judged by its objective, and its report says when that was not reached or not checked.
+A model can say that it has done what it has not. So a judge is asked about each answer whether it claims a worker, a reminder, a lookup, a written file or a command although no such call ended well, or promises something and stops. The model then gets one chance to put it right, or to say that it was right, and an answer that stays wrong is marked in the chat. A worker is judged by its objective, and its report says when that was not reached or not checked.
 
-- **Cost**: one more request to a model for each check, and at least two more for a correction. Nothing is asked where the calls that were made rule every claim out. You read the answer before its check, but your next message waits for the end of the run: at most two minutes for a check, with the correction and its own check on top.
+- **Cost**: one more request to a model for nearly every answer and every worker, and at least two more for a correction. You read the answer before its check, but your next message waits for the end of the run: at most two minutes for a check, with the correction and its own check on top.
 - **Errors**: the judge is a model too, so it misses false claims and doubts true ones. How often is not known: it has not been measured with real models yet.
-- **Data**: the judge gets parts of the conversation. It is the model that also answers, unless `app.roles.checks` names another. What it was shown is saved with each question, so the database grows, and nothing deletes it yet.
-- `[app.checks]` turns the checks of answers and those of workers off.
+- **Data**: the judge gets parts of the conversation. It is the model that also answers, unless `app.roles.checks` names another. What it was shown is saved with each check, so the database grows, and nothing deletes it yet.
+- `[app.checks]` turns the checks of answers and those of workers off. With `correct = false`, what they find is only marked, and a worker is not sent back to its work.
 
 The Checks page, linked from the chat, lists what the judge has said. Mark there whether it was right, or how a worker really ended. A false alarm that you mark as wrong goes from the chat, and your marks are what the judges are measured by. The answers to guests are checked too, but are not on the page.
 
@@ -78,7 +78,7 @@ base_url = "http://127.0.0.1:8090/v1"
 model = "kev-4b"
 ```
 
-At first it is only asked beside the language model, which still decides. That is one more request for each check, with the same parts of the conversation. Once active, it decides a question only from a threshold on, which takes at least 50 examples of that question, 20 of them marked by you. This proposes thresholds, if the model separates the cases well enough, and saves them:
+At first it is only asked beside the language model, which still decides. That is one more request for each check, with the same parts of the conversation. Once active, it decides a question only from a threshold on, which takes at least 50 examples of that question, 20 of them marked by you. For the objective of workers, the answers "not reached" have to be right often enough too. This proposes thresholds, if the model separates the cases well enough, and saves them:
 
 ```sh
 kuang --config config.toml eval checks --judge decision --save

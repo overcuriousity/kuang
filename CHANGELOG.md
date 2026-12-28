@@ -17,7 +17,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Tasks written after reading text from elsewhere are marked on the Tasks page, in `/tasks` and in `kuang tasks`.
 - `[app.plain_calls]` lets small models describe tasks and workers in plain words. `app.roles.translation` names the model that turns them into calls.
 - The API has routes for tasks, workers, workflows, the runs and the settings of a thread.
-- Checks: after an answer, a judge is asked whether it claims what did not happen, and after a worker, whether it reached its objective. The model is corrected once, and an answer that stays wrong is marked in the chat. `[app.checks]` turns them off, and `app.roles.checks` names another judge.
+- Checks: after an answer, a judge is asked whether it claims what did not happen, and after a worker, whether it reached its objective. The model is corrected once, and an answer that stays wrong is marked in the chat. `[app.checks]` turns them off, or with `correct = false` only the corrections, and `app.roles.checks` names another judge.
 - A Checks page, where you see what the judges have said and mark whether they were right. The API has `/checks` for it.
 - `[app.decision]` adds a decision model, which at first only answers beside the language model. With `active = true` it decides the questions for which it has a threshold.
 - `kuang eval checks` measures the judges and proposes thresholds. `kuang eval tasks` lets a model do twelve small tasks and counts how many it gets right, with checks and without.
@@ -31,8 +31,9 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - A tool call that the model quotes in inline backticks, or inside a call in a form that Kuang does not read, is text and does not run.
 - Answers and workers cost one more request to a model each, because of the checks. A run ends only after its check, so `kuang chat` returns later.
 - The report of a worker says whether its objective was reached. If you have your own `prompts/base.txt` or `prompts/worker.txt`, take over what is new, which the log does not name. In `base.txt`, under "system events": the lines `NOT CHECKED`, `NOT CONFIRMED`, `BLOCKED` and `CANCELLED`, the exception for `[NO_ACTION]`, and the sentence about the report of a workflow. In `worker.txt`: the line about a result that does not reach the objective yet, and the one about results of other workers that begin with such a line.
-- A call that has given the same result twice is refused the third time, and an answer that repeats an earlier one although something else was asked is corrected.
-- A tool call that stands in full in a text from elsewhere does not run when the model repeats it.
+- A call that has ended well twice with the same result is refused the third time, and an answer that repeats an earlier one although something else was asked is corrected, unless you asked to have it again.
+- If something goes wrong after a correction, the run counts as done with its first answer. If the model had done something by then, the run has failed, and says why.
+- A tool call that stands in full in a text from elsewhere does not run when the model repeats it, also if its characters are written in another way there.
 - `/new` also ends the workers of the conversation before.
 - The first start after the update takes a while on a large database, because it rewrites the tables of runs and messages.
 
