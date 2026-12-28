@@ -279,7 +279,8 @@ async fn only_the_owner_is_offered_the_tools_that_open_the_workspace() {
             "fetch_url",
             "worker_delegation",
             "task",
-            "append_memory"
+            "append_memory",
+            "recall"
         ]
     );
     assert_eq!(offered(guest), ["search_web", "fetch_url"]);

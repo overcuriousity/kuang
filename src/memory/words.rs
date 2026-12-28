@@ -1,8 +1,11 @@
-//! What the index of words is given of a text, and how a text becomes a query for FTS5.
+//! What the index of words is given of a text, how a text becomes a query for FTS5, and where in a text its words are.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
@@ -12,6 +15,8 @@ const MOST_TERMS: usize = 32;
 /// Shorter words are searched as they are: what is left of one would begin too many others.
 const SHORTEST_CUT: usize = 6;
 const CUT: usize = 2;
+/// How far an end of a passage is moved to begin or end with a whole word. Some scripts have no blanks.
+const LONGEST_MOVE: usize = 40;
 
 /// Letters and digits in a row that belong together.
 enum Run {
@@ -100,6 +105,165 @@ fn changes_only_the_look(c: char) -> bool {
     matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' | '\u{20e3}')
 }
 
+/// A piece of a text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Passage {
+    pub(crate) text: String,
+    /// How many of the terms are in it.
+    pub(crate) hits: usize,
+}
+
+/// The piece with the most of the [`terms`] in it, or the start of a text that has none. It has at most `most`
+/// characters, with `…` where something is left out. `line` is one line that has been through `without_marks`: what is
+/// left of a mark there is in the piece whole or not at all.
+pub(crate) fn passage(line: &str, terms: &[String], most: usize) -> Passage {
+    let chars: Vec<char> = line.chars().collect();
+    let marks = marks(line);
+    let mut places = places(&chars, terms);
+    places.retain(|(place, _)| !marks.iter().any(|mark| mark.start < place.end && place.start < mark.end));
+    let is_short = chars.len() <= most;
+    // Without the `…` at both ends.
+    let room = if is_short { chars.len() } else { most.saturating_sub(2) };
+    let (found, hits) = densest(&places, room);
+    if is_short {
+        return Passage { text: line.to_owned(), hits };
+    }
+    let end = (found.start.saturating_sub((room - found.len()) / 2) + room).min(chars.len());
+    let start = end - room;
+    let can_part = |at: &usize| {
+        !marks.iter().any(|mark| mark.start < *at && *at < mark.end)
+            && !(0 < *at && *at < chars.len() && belong_together(chars[at - 1], chars[*at]))
+    };
+    let is_blank = |at: usize| chars.get(at) == Some(&' ');
+    let start = if start == 0 {
+        0
+    } else {
+        let mut near = (start..=found.start).take(LONGEST_MOVE).filter(can_part);
+        let whole = near.find(|at| is_blank(at - 1));
+        whole.or_else(|| (start..=found.start).find(can_part)).unwrap_or(found.start)
+    };
+    let end = if end == chars.len() {
+        end
+    } else {
+        let mut near = (found.end..=end).rev().take(LONGEST_MOVE).filter(can_part);
+        let whole = near.find(|at| is_blank(*at));
+        whole.or_else(|| (found.end..=end).rev().find(can_part)).unwrap_or(found.end)
+    };
+    let piece: String = chars[start..end].iter().collect();
+    let (before, after) = (if start > 0 { "…" } else { "" }, if end < chars.len() { "…" } else { "" });
+    Passage { text: format!("{before}{}{after}", piece.trim()), hits }
+}
+
+/// The shortest place, at most `room` long, that has as many different terms as any other, and how many. The first of
+/// several. An empty one at the start if there are no terms.
+fn densest(places: &[(Range<usize>, usize)], room: usize) -> (Range<usize>, usize) {
+    let mut best = (0..0, 0);
+    let mut inside: HashMap<usize, usize> = HashMap::new();
+    let mut first = 0;
+    for (place, term) in places {
+        *inside.entry(*term).or_default() += 1;
+        while let Some((start, of_first)) = places.get(first).filter(|(start, _)| start.start <= place.start) {
+            let is_twice = inside.get(of_first).is_some_and(|count| *count > 1);
+            if place.end - start.start <= room && !is_twice {
+                break;
+            }
+            if let Some(count) = inside.get_mut(of_first) {
+                *count -= 1;
+            }
+            inside.retain(|_, count| *count > 0);
+            first += 1;
+        }
+        let start = places.get(first).map_or(place.end, |(start, _)| start.start.min(place.end));
+        if inside.len() > best.1 || inside.len() == best.1 && place.end - start < best.0.len() {
+            best = (start..place.end, inside.len());
+        }
+    }
+    best
+}
+
+/// Where the text has what the terms find, by the number of the term, in characters.
+fn places(chars: &[char], terms: &[String]) -> Vec<(Range<usize>, usize)> {
+    let words = words_at(chars);
+    let read = |(number, term): (usize, &String)| {
+        let (quoted, is_start) = term.strip_suffix('*').map_or((term.as_str(), false), |term| (term, true));
+        let words: Vec<String> = quoted.trim_matches('"').split(' ').map(folded).collect();
+        (number, words, is_start)
+    };
+    let wanted: Vec<_> = terms.iter().enumerate().map(read).collect();
+    let mut places = Vec::new();
+    for (at, (place, _)) in words.iter().enumerate() {
+        for (number, wanted, is_start) in &wanted {
+            let Some(here) = words.get(at..at + wanted.len()) else { continue };
+            let fits = |((_, word), wanted): (&(Range<usize>, String), &String)| {
+                if *is_start { word.starts_with(wanted.as_str()) } else { word == wanted }
+            };
+            if here.iter().zip(wanted).all(fits) {
+                places.push((place.start..here.last().map_or(place.end, |(last, _)| last.end), *number));
+            }
+        }
+    }
+    places
+}
+
+/// The words as [`runs`] parts them, each character of a script without spaces for itself, with their places.
+fn words_at(chars: &[char]) -> Vec<(Range<usize>, String)> {
+    let mut words: Vec<(Range<usize>, String)> = Vec::new();
+    // Whether the last word goes on, and whether it is one of a script without spaces.
+    let mut open: Option<bool> = None;
+    for (at, c) in chars.iter().enumerate() {
+        let plain: String = std::iter::once(*c).nfkc().collect();
+        let Some(first) = plain.chars().next() else { continue };
+        let goes_on = open.is_some() && (changes_only_the_look(*c) || is_combining_mark(first));
+        let unspaced = is_without_spaces(first);
+        if goes_on || open == Some(false) && !unspaced && first.is_alphanumeric() {
+            if let Some((place, word)) = words.last_mut() {
+                place.end = at + 1;
+                word.push_str(&plain);
+            }
+        } else if first.is_alphanumeric() || unspaced {
+            words.push((at..at + 1, plain));
+            open = Some(unspaced);
+        } else {
+            open = None;
+        }
+    }
+    words.into_iter().map(|(place, word)| (place, folded(&word))).collect()
+}
+
+/// As the index compares words: without case and accents. Marks of other scripts are part of the word.
+fn folded(word: &str) -> String {
+    let is_accent = |c: &char| matches!(c, '\u{300}'..='\u{36f}');
+    word.to_lowercase().nfkd().filter(|c| !is_accent(c) && !changes_only_the_look(*c)).collect()
+}
+
+/// What `without_marks` has made of marks, in characters.
+fn marks(line: &str) -> Vec<Range<usize>> {
+    #[expect(clippy::expect_used, reason = "the pattern is a constant that the tests use")]
+    static MARK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)&lt;[\s/]*outside(?:\s+source="[^"<>]{0,100}")?\s*>?"#).expect("a valid pattern")
+    });
+    let (mut chars, mut bytes) = (0, 0);
+    let mut marks = Vec::new();
+    for mark in MARK.find_iter(line) {
+        let start = chars + line[bytes..mark.start()].chars().count();
+        (chars, bytes) = (start + mark.as_str().chars().count(), mark.end());
+        marks.push(start..chars);
+    }
+    marks
+}
+
+/// Whether two characters are seen as one, or the second changes the first.
+fn belong_together(before: char, after: char) -> bool {
+    let is_joiner = |c: char| matches!(c, '\u{200c}' | '\u{200d}');
+    let is_flag_letter = |c: char| matches!(c, '\u{1f1e6}'..='\u{1f1ff}');
+    is_combining_mark(after)
+        || changes_only_the_look(after)
+        || is_joiner(after)
+        || is_joiner(before)
+        || matches!(after, '\u{1f3fb}'..='\u{1f3ff}')
+        || is_flag_letter(before) && is_flag_letter(after)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -164,6 +328,61 @@ mod tests {
         assert_eq!(count(&format!("{words}緑茶")), (31, 32));
         assert_eq!(count(&format!("w1 w2 {text}")), (2, 32));
         assert_eq!(count("w1 緑茶を"), (1, 3));
+    }
+
+    fn piece(line: &str, query: &str, most: usize) -> (String, usize) {
+        let Passage { text, hits } = passage(line, &terms(query), most);
+        assert!(text.chars().count() <= most, "{text}");
+        (text, hits)
+    }
+
+    #[test]
+    fn a_passage_has_the_place_with_the_most_words() {
+        let line = "tea one two three four five six seven Tea and COFFEE nine ten eleven twelve coffee";
+        assert_eq!(piece(line, "coffee tea", 30), ("…seven Tea and COFFEE nine…".into(), 2));
+        assert_eq!(piece(line, "tea", 20), ("tea one two three…".into(), 1));
+        assert_eq!(piece(line, "coffees", 20).0, "…and COFFEE nine…");
+        assert_eq!(piece(line, "milk", 20), ("tea one two three…".into(), 0));
+        assert_eq!(piece(line, "twelve", 200), (line.into(), 1));
+        assert_eq!(piece("", "tea", 20), (String::new(), 0));
+    }
+
+    #[test]
+    fn a_passage_is_found_as_the_index_finds_it() {
+        let fill = "x ".repeat(50);
+        for (word, query) in [
+            ("Café", "cafe"),
+            ("cafe\u{301}", "café"),
+            ("Bibliotheken", "bibliothek"),
+            ("ＡＢＣ", "abc"),
+            ("हिन्दी", "हिन्दी"),
+            ("毎朝緑茶を飲む", "緑茶"),
+            ("กินข้าว", "ข้าว"),
+        ] {
+            let (text, hits) = piece(&format!("{fill}{word} {fill}"), query, 30);
+            assert!(hits > 0 && text.contains(word), "{word}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_passage_cuts_nothing_that_belongs_together() {
+        let family = "👩\u{200d}👩\u{200d}👧";
+        for (before, unit) in [
+            ("", family),
+            ("", "e\u{301}"),
+            ("", "🇩🇪 "),
+            ("", "👍🏽"),
+            (" ", "&lt;outside source=\"x\">"),
+            ("", "&lt;/outside>"),
+        ] {
+            let around = format!("{before}{unit}").repeat(40);
+            for most in 20..90 {
+                let (text, hits) = piece(&format!("{around} tea {around}"), "tea outside", most);
+                assert_eq!(hits, 1, "{text}");
+                let rest = text.replace(unit.trim(), "").replace(['…', ' '], "");
+                assert_eq!(rest, "tea", "{most}: {text}");
+            }
+        }
     }
 
     #[test]

@@ -38,7 +38,8 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 - What a page says must never reach a later prompt as a memory without the owner's yes. So whether outside content is in view is read when the call is carried out, and then the text of the model waits. The one exception is what `valid::quoted_in` has found in a message that the owner typed: that text is saved, and not what the model wrote beside it.
 - `src/engine/known.rs` decides once per run which memories its prompt has, in at most a tenth of the context, and `Store::look_up` saves that, so a restart neither searches again nor changes the prompt. Only active ones are shown, so what the owner deletes is gone with the next request.
 - `flat` in `src/tools/path.rs` shows hidden characters as codes, for whoever approves something; `readable` leaves them out, for a model.
-- Workers are given none, and guests neither read nor write any.
+- `recall` finds memories and earlier messages that the prompt does not have. What it gives goes through `readable`, `without_marks` and `without_headings` as in the prompt, and one marked message or memory in it marks the run. A message is cleaned of secrets before it is cut. Whoever narrows a search for messages does it in `MessageFilter` and not afterwards, because a search gives 50 at most.
+- Workers are given none and cannot use `recall`, and guests neither read nor write any.
 - Memory is on in `tests/support`: with an empty table a prompt has no memories and no request more. Only the jobs that ask a model are off.
 
 ## The librarian

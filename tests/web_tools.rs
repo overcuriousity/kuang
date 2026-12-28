@@ -60,7 +60,16 @@ async fn search_is_absent_until_configured() {
     let without = tools().await;
     assert_eq!(
         without.names(),
-        ["execute_shell", "read_file", "write_file", "fetch_url", "worker_delegation", "task", "append_memory"]
+        [
+            "execute_shell",
+            "read_file",
+            "write_file",
+            "fetch_url",
+            "worker_delegation",
+            "task",
+            "append_memory",
+            "recall"
+        ]
     );
     let called = without.run("search_web", json!({"query": "x"})).await;
     assert!(!called.ok && called.text.starts_with("There is no tool named search_web"), "{}", called.text);

@@ -83,14 +83,23 @@ pub(crate) fn sameness(text: &str) -> String {
 
 /// What the owner has typed of a message, without what is attached to it.
 pub(crate) fn typed(content: &str) -> &str {
-    content.split_once(ATTACHMENT.0).map_or(content, |(typed, _)| typed).trim_end()
+    parted(content).0
 }
 
-/// What a user has typed and the text that is attached to it, without the mark around that.
+/// What a user has typed, and the text that is attached to it, without the mark around that.
+pub(crate) fn parted(content: &str) -> (&str, Option<&str>) {
+    match content.split_once(ATTACHMENT.0) {
+        Some((typed, attached)) => (typed.trim_end(), Some(attached.strip_suffix(ATTACHMENT.1).unwrap_or(attached))),
+        None => (content.trim_end(), None),
+    }
+}
+
+/// Both of them as one text.
 pub(crate) fn unmarked(content: &str) -> Cow<'_, str> {
-    let Some((_, attached)) = content.split_once(ATTACHMENT.0) else { return Cow::Borrowed(content) };
-    let attached = attached.strip_suffix(ATTACHMENT.1).unwrap_or(attached);
-    Cow::Owned(format!("{}\n\n{attached}", typed(content)))
+    match parted(content) {
+        (typed, Some(attached)) => Cow::Owned(format!("{typed}\n\n{attached}")),
+        (_, None) => Cow::Borrowed(content),
+    }
 }
 
 /// What the owner has typed around the quoted words, as it was typed: the whole message if it has at most 500

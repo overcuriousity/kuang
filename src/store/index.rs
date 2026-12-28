@@ -3,6 +3,7 @@
 
 use futures_util::TryStreamExt;
 use sqlx::SqliteConnection;
+use time::OffsetDateTime;
 
 use super::{Role, Store};
 use crate::error::Error;
@@ -39,6 +40,16 @@ pub struct IndexStatus {
     pub missing_vectors: u32,
     /// Memories and versions of skills that the owner has not decided about.
     pub waiting: u32,
+}
+
+/// Which messages are looked through.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MessageFilter {
+    /// Only those that are older than this one.
+    pub before: Option<i64>,
+    pub since: Option<OffsetDateTime>,
+    /// Of this thread only those that are archived. Its runs have the others in view.
+    pub not_in_view_of: Option<i64>,
 }
 
 /// The vector of a text, which has length 1.
@@ -237,6 +248,25 @@ impl Store {
         .await?)
     }
 
+    /// How many messages in conversations of this user a search cannot find yet that has this filter.
+    pub(crate) async fn unindexed(&self, username: &str, filter: MessageFilter) -> Result<u32, Error> {
+        let MessageFilter { before, since, not_in_view_of } = filter;
+        Ok(sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "count!: u32" FROM messages m
+               WHERE id > (SELECT last_message FROM index_state) AND role IN ('user','assistant') AND NOT hidden
+                 AND (?2 IS NULL OR id < ?2) AND (?3 IS NULL OR julianday(created_at) >= julianday(?3))
+                 AND (?4 IS NULL OR thread_id <> ?4 OR archived_at IS NOT NULL)
+                 AND EXISTS (SELECT 1 FROM threads t JOIN oc_users u ON u.id = t.user_id
+                             WHERE t.id = m.thread_id AND t.origin <> 'worker' AND u.username = ?1 COLLATE NOCASE)"#,
+            username,
+            before,
+            since,
+            not_in_view_of
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// Those of the [`words::terms`] that some but not many rows of this kind have. In a small index nothing is common.
     pub(crate) async fn uncommon(&self, kind: Indexed, terms: &[String]) -> Result<Vec<String>, Error> {
         let mut db = self.pool.acquire().await?;
@@ -298,25 +328,30 @@ impl Store {
         .await?)
     }
 
-    /// Messages in the conversations of this user, the best first. With `before`, only those older than that message.
+    /// Messages in the conversations of this user, the best first.
     pub(crate) async fn messages_with_words(
         &self,
         username: &str,
         query: &str,
-        before: Option<i64>,
+        filter: MessageFilter,
         most: u32,
     ) -> Result<Vec<i64>, Error> {
+        let MessageFilter { before, since, not_in_view_of } = filter;
         Ok(sqlx::query_scalar!(
             r#"SELECT rowid AS "item!: i64" FROM words_messages w
                WHERE words_messages MATCH ?1 AND (?2 IS NULL OR rowid < ?2)
                  AND EXISTS (SELECT 1 FROM messages m JOIN threads t ON t.id = m.thread_id
                                                       JOIN oc_users u ON u.id = t.user_id
-                             WHERE m.id = w.rowid AND t.origin <> 'worker' AND u.username = ?3 COLLATE NOCASE)
+                             WHERE m.id = w.rowid AND t.origin <> 'worker' AND u.username = ?3 COLLATE NOCASE
+                               AND (?5 IS NULL OR julianday(m.created_at) >= julianday(?5))
+                               AND (?6 IS NULL OR m.thread_id <> ?6 OR m.archived_at IS NOT NULL))
                ORDER BY bm25(words_messages), rowid DESC LIMIT ?4"#,
             query,
             before,
             username,
-            most
+            most,
+            since,
+            not_in_view_of
         )
         .fetch_all(&self.pool)
         .await?)

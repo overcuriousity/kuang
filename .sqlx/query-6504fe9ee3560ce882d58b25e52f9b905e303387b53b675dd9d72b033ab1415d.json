@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(DISTINCT (SELECT MAX(m.seq) FROM steps m\n                                      WHERE m.run_id = t.run_id AND m.kind = 'model' AND m.seq < t.seq)) AS \"count: u32\"\n               FROM steps t\n               WHERE t.run_id = ?1 AND t.kind = 'tool' AND t.ended_at IS NOT NULL AND NOT t.refused\n                     AND t.name NOT IN (?2, ?3, ?4, ?5)\n                     AND t.seq < (SELECT MAX(seq) FROM steps WHERE run_id = ?1 AND kind = 'model')",
+  "describe": {
+    "columns": [
+      {
+        "name": "count: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6504fe9ee3560ce882d58b25e52f9b905e303387b53b675dd9d72b033ab1415d"
+}

@@ -197,6 +197,14 @@ fn a_saved_memory_is_no_claim_that_a_file_was_changed() {
 }
 
 #[test]
+fn looking_back_is_a_look_up() {
+    let open =
+        |status| Question::open(&facts(&["recall"], vec![call("recall", json!({}), status, "x")], "You said so."));
+    assert_eq!(open(StepStatus::Done), []);
+    assert_eq!(open(StepStatus::Failed), [ClaimedLookup]);
+}
+
+#[test]
 fn a_report_of_workers_clears_only_what_was_looked_up() {
     let facts = Facts { reports: true, ..facts(&ALL_TOOLS, Vec::new(), "It is done.") };
     assert_eq!(Question::open(&facts), [ClaimedWorker, ClaimedTask, ClaimedChange, EmptyPromise]);

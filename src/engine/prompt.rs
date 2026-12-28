@@ -254,7 +254,7 @@ impl MemoryList {
 
     /// With the line break before it. It is one line, so that it cannot pass for a part of the prompt, and whole,
     /// because the start alone can say something else.
-    pub(super) fn line(memory: &Memory) -> String {
+    pub(crate) fn line(memory: &Memory) -> String {
         format!("{}{}", Self::BEFORE, without_headings(&without_marks(&readable(&memory.content))))
     }
 }

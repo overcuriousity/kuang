@@ -73,6 +73,7 @@ fn the_prompt_names_only_tools_that_exist() {
         &["execute_shell", "write_file"],
         &["task"],
         &["append_memory"],
+        &["recall"],
         &["worker_delegation"],
         &all,
     ] {
@@ -94,6 +95,7 @@ fn the_prompt_names_only_tools_that_exist() {
         for part in ["memor", "skill"] {
             assert_eq!(text.to_lowercase().contains(part), names.contains(&"append_memory"), "{part}: {text}");
         }
+        assert_eq!(text.contains("NEVER say that it was never said."), names.contains(&"recall"), "{text}");
         for part in ["remind", "schedul", "[TASK 7]"] {
             assert_eq!(text.contains(part), names.contains(&"task"), "{part}: {text}");
         }

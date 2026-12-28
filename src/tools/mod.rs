@@ -14,7 +14,7 @@ mod web;
 pub mod workers;
 
 use std::borrow::Cow;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use oc_kit::OcError;
 use regex::Regex;
@@ -26,9 +26,10 @@ use crate::config::{Permission, Settings};
 use crate::engine::prompt::WorkerTexts;
 use crate::engine::scope::Scope;
 use crate::error::Error;
+use crate::memory::search::Search;
 use crate::sandbox::Sandbox;
 use crate::store::{Made, Store};
-use crate::tools::defs::{APPEND_MEMORY, TASK, ToolDef, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, RECALL, TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::web::Web;
 
@@ -48,6 +49,7 @@ pub struct ToolOutput {
 
 pub struct Toolbox {
     store: Store,
+    search: Arc<Search>,
     sandbox: Sandbox,
     web: Option<Web>,
     defs: Vec<ToolDef>,
@@ -77,7 +79,7 @@ pub struct Caller<'a> {
 }
 
 impl Toolbox {
-    pub fn new(store: Store, sandbox: Sandbox, settings: &Settings, redactor: Redactor) -> Self {
+    pub fn new(store: Store, search: Arc<Search>, sandbox: Sandbox, settings: &Settings, redactor: Redactor) -> Self {
         let web = Web::new(settings, redactor.clone())
             .inspect_err(|error| tracing::error!(%error, "the web tools are off because no connection can be set up"))
             .ok();
@@ -94,7 +96,7 @@ impl Toolbox {
                 "read_file" | "write_file" => files,
                 "search_web" => web.as_ref().is_some_and(Web::can_search),
                 "fetch_url" => web.is_some(),
-                APPEND_MEMORY => settings.memory.enabled,
+                APPEND_MEMORY | RECALL => settings.memory.enabled,
                 _ => true,
             };
             usable && settings.tools.get(&def.name) != Some(&Permission::Deny)
@@ -104,7 +106,7 @@ impl Toolbox {
         tasks::name_profiles(&mut defs, settings);
         let texts = WorkerTexts::new(&settings.checks);
         let (timezone, worker_seconds) = (settings.timezone.clone(), settings.workers.seconds);
-        Self { store, sandbox, web, defs, redactor, delegation_of_workers, timezone, texts, worker_seconds }
+        Self { store, search, sandbox, web, defs, redactor, delegation_of_workers, timezone, texts, worker_seconds }
     }
 
     pub fn defs(&self) -> &[ToolDef] {
@@ -141,6 +143,11 @@ impl Toolbox {
             (WORKER_DELEGATION, _) => self.worker_delegation(&args, caller).await,
             (TASK, _) => self.task(&args, caller).await,
             (APPEND_MEMORY, _) => self.append_memory(&args, caller).await,
+            (RECALL, _) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => ToolOutput::failed(CANCELLED),
+                output = self.recall(&args, caller) => output,
+            },
             _ => ToolOutput::failed(format!("The tool {name} cannot be used; choose another one.")),
         }
     }

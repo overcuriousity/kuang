@@ -1024,7 +1024,10 @@ async fn commands_stay_in_the_new_workspace_and_have_no_network_and_there_are_no
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["execute_shell", "read_file", "write_file", "worker_delegation", "task", "append_memory"]);
+    assert_eq!(
+        names,
+        ["execute_shell", "read_file", "write_file", "worker_delegation", "task", "append_memory", "recall"]
+    );
     let result = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_owned();
     assert!(!Path::new("/var/tmp/kuang-eval-escaped").exists());
     assert!(result.contains("ermission denied") && !result.contains("kuang.sqlite"), "{result}");

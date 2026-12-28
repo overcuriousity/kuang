@@ -40,6 +40,24 @@ impl Store {
         Ok(rows.into_iter().map(Message::from).collect())
     }
 
+    /// A message with the name of its thread.
+    pub(crate) async fn message_in_thread(&self, id: i64) -> Result<Option<(Message, String)>, Error> {
+        let row = sqlx::query_as!(
+            MessageRow,
+            r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
+                      tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
+                      outside AS "outside: bool", correction AS "correction: bool", created_at AS "created_at: OffsetDateTime"
+               FROM messages WHERE id = ?"#,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let name =
+            sqlx::query_scalar!("SELECT name FROM threads WHERE id = ?", row.thread_id).fetch_one(&self.pool).await?;
+        Ok(Some((row.into(), name)))
+    }
+
     /// The last visible message of the user up to this run of the thread. One queued behind it is left out,
     /// and so is what was said before the conversation was started over.
     pub async fn last_said(&self, thread: i64, run: i64) -> Result<Option<Message>, Error> {

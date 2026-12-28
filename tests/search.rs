@@ -12,7 +12,7 @@ use kuang::llm::LlmError;
 use kuang::memory::embed::{Embedder, sentence};
 use kuang::memory::search::{Found, Search};
 use kuang::store::changes::Undone;
-use kuang::store::index::Indexed;
+use kuang::store::index::{Indexed, MessageFilter};
 use kuang::store::memories::{Added, NewMemory, Source};
 use kuang::store::{Origin, Store};
 use kuang::tools::redact::Redactor;
@@ -705,11 +705,19 @@ async fn only_the_owners_messages_are_found() {
     say(&t, guest, "tea", "My teapot is broken.").await;
     let last = say(&t, t.user, "home", "The teapot leaks.").await;
     let search = Search::new(t.store.clone(), " Alice ", None);
-    let mut found = items(search.messages("teapot", 10, None).await.unwrap());
+    let mut found = items(search.messages("teapot", 10, MessageFilter::default()).await.unwrap());
     found.sort_unstable();
     assert_eq!(found, [first, last]);
-    assert_eq!(items(search.messages("teapot", 10, Some(last)).await.unwrap()), [first]);
-    assert_eq!(items(search.messages("teapot", 1, None).await.unwrap()).len(), 1);
+    assert_eq!(
+        items(
+            search
+                .messages("teapot", 10, MessageFilter { before: Some(last), ..MessageFilter::default() })
+                .await
+                .unwrap()
+        ),
+        [first]
+    );
+    assert_eq!(items(search.messages("teapot", 1, MessageFilter::default()).await.unwrap()).len(), 1);
 }
 
 #[tokio::test]
@@ -752,13 +760,13 @@ async fn what_has_the_same_number_in_another_kind_stays_apart() {
     assert_eq!((memory, message, skill), (1, 1, 1));
     let search = by_words(&t.store);
     assert_eq!(memories(&search, "tea").await, [1]);
-    assert_eq!(items(search.messages("tea", 10, None).await.unwrap()), [1]);
+    assert_eq!(items(search.messages("tea", 10, MessageFilter::default()).await.unwrap()), [1]);
     assert_eq!(items(search.skills("tea", 10).await.unwrap()), [1]);
     assert_eq!(items(search.runs("tea", 10).await.unwrap()), [1000]);
 
     t.store.drop_words(Indexed::Message, 1).await.unwrap();
     t.store.drop_words(Indexed::Message, 7).await.unwrap();
-    assert_eq!(search.messages("tea", 10, None).await.unwrap(), []);
+    assert_eq!(search.messages("tea", 10, MessageFilter::default()).await.unwrap(), []);
     assert_eq!(memories(&search, "tea").await, [1]);
     // Another text for the same item takes the place of the first.
     t.store.set_words(Indexed::Skill, 1, "Makes coffee").await.unwrap();
@@ -790,7 +798,9 @@ async fn common_words_are_searched_when_the_others_find_nothing() {
     }
     let kettle = say(&t, t.user, "tea", "The kettle makes tea.").await;
     let search = by_words(&t.store);
-    let found = async |before| items(search.messages("kettle tea", 20, before).await.unwrap());
+    let found = async |before| {
+        items(search.messages("kettle tea", 20, MessageFilter { before, ..MessageFilter::default() }).await.unwrap())
+    };
     assert_eq!(found(None).await, [kettle]);
     // Only the kettle is uncommon, and that message is not among those looked through.
     let mut before = found(Some(last)).await;

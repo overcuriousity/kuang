@@ -729,7 +729,7 @@ fn listed(task: &Task, timezone: &str, texts: &WorkerTexts, chars: usize) -> Str
     lines.join("\n  ")
 }
 
-fn local(time: OffsetDateTime, timezone: &str) -> String {
+pub(super) fn local(time: OffsetDateTime, timezone: &str) -> String {
     shown(time, timezone, "%A %Y-%m-%d %H:%M")
 }
 

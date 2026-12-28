@@ -23,6 +23,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `kuang eval checks` measures the judges and proposes thresholds. `kuang eval tasks` lets a model do twelve small tasks and counts how many it gets right, with checks and without.
 - Tool calls that are written in the form of the Qwen coder models are read.
 - Kuang remembers facts about you. The tool `append_memory` saves them, and each answer is given up to `shown` of them, chosen by your message. After text from elsewhere, only your own words are saved at once; anything else waits for your approval. `[app.memory] enabled = false` turns this off.
+- The tool `recall` looks through memories and all your earlier messages, so Kuang finds again what a summary or `/new` has taken out of view. Workers and guests do not have it.
 - `/memory` says how many memories and skills there are and whether search by meaning works, and `/rebuild-index` makes the search index again. After the update, earlier messages are indexed in the background.
 
 ### Changed

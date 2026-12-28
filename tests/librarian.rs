@@ -13,7 +13,7 @@ use kuang::config::Embeddings;
 use kuang::memory::embed::Embedder;
 use kuang::memory::librarian::{Did, Job, Librarian, LibrarianParts, Messages, Vectors, boxed};
 use kuang::memory::search::Search;
-use kuang::store::index::{IndexStatus, Indexed};
+use kuang::store::index::{IndexStatus, Indexed, MessageFilter};
 use kuang::store::memories::{Added, NewMemory, Source};
 use kuang::store::{Origin, Store};
 use kuang::tools::path::marked;
@@ -117,7 +117,7 @@ async fn with_vectors(t: &TestStore) -> Vec<i64> {
 
 async fn found(store: &Store, text: &str) -> Vec<i64> {
     let search = Search::new(store.clone(), "alice", None);
-    search.messages(text, 10, None).await.unwrap().into_iter().map(|found| found.item).collect()
+    search.messages(text, 10, MessageFilter::default()).await.unwrap().into_iter().map(|found| found.item).collect()
 }
 
 /// Until the job has nothing left to do; how often it did something.

@@ -11,12 +11,12 @@ use crate::error::Error;
 use crate::store::{
     self, CheckAnswer, Conversation, NewCheck, Question, Role, Run, RunKind, Step, StepKind, StepStatus,
 };
-use crate::tools::defs::{APPEND_MEMORY, TASK, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, RECALL, TASK, WORKER_DELEGATION};
 use crate::tools::path::marked;
 use crate::tools::sha256;
 
 /// A call of one of these can have brought in what an answer says it has found.
-const LOOKUPS: [&str; 4] = ["read_file", SHELL, "search_web", "fetch_url"];
+const LOOKUPS: [&str; 5] = ["read_file", SHELL, "search_web", "fetch_url", RECALL];
 const CHANGES: [&str; 2] = ["write_file", SHELL];
 const SHELL: &str = "execute_shell";
 /// The actions of `task` without `list`.

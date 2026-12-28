@@ -11,7 +11,7 @@ use super::words;
 use crate::error::Error;
 use crate::llm::LlmError;
 use crate::store::Store;
-use crate::store::index::Indexed;
+use crate::store::index::{Indexed, MessageFilter};
 
 /// What stands further down in one list says little.
 const LIST: u32 = 50;
@@ -53,42 +53,48 @@ impl Search {
 
     /// Active ones, the best first.
     pub async fn memories(&self, text: &str, most: usize) -> Result<Vec<Found>, Error> {
-        self.both(Indexed::Memory, text, most, None).await
+        self.both(Indexed::Memory, text, most, MessageFilter::default()).await
     }
 
     /// Active ones with a version in use, the best first.
     pub async fn skills(&self, text: &str, most: usize) -> Result<Vec<Found>, Error> {
-        self.both(Indexed::Skill, text, most, None).await
+        self.both(Indexed::Skill, text, most, MessageFilter::default()).await
     }
 
-    /// Messages in the owner's conversations, by words alone. With `before`, only those older than that message.
-    pub async fn messages(&self, text: &str, most: usize, before: Option<i64>) -> Result<Vec<Found>, Error> {
-        self.both(Indexed::Message, text, most, before).await
+    /// Messages in the owner's conversations, by words alone, the best first.
+    pub async fn messages(&self, text: &str, most: usize, filter: MessageFilter) -> Result<Vec<Found>, Error> {
+        self.both(Indexed::Message, text, most, filter).await
+    }
+
+    /// How many messages [`Search::messages`] would look through, but cannot find yet.
+    pub(crate) async fn missing_messages(&self, filter: MessageFilter) -> Result<u32, Error> {
+        self.store.unindexed(&self.owner, filter).await
     }
 
     /// The owner's, the best first.
     pub async fn runs(&self, text: &str, most: usize) -> Result<Vec<Found>, Error> {
-        self.both(Indexed::Run, text, most, None).await
+        self.both(Indexed::Run, text, most, MessageFilter::default()).await
     }
 
-    async fn both(&self, kind: Indexed, text: &str, most: usize, before: Option<i64>) -> Result<Vec<Found>, Error> {
+    /// Only messages are filtered.
+    async fn both(&self, kind: Indexed, text: &str, most: usize, filter: MessageFilter) -> Result<Vec<Found>, Error> {
         let by_meaning = self.by_meaning(kind, text).await?;
         let all = words::terms(text);
         let uncommon = self.store.uncommon(kind, &all).await?;
-        let mut by_words = self.by_words(kind, &uncommon, before).await?;
+        let mut by_words = self.by_words(kind, &uncommon, filter).await?;
         // They can be only in what is not looked through, such as a later message.
         if by_words.is_empty() && by_meaning.is_none() && uncommon.len() < all.len() {
-            by_words = self.by_words(kind, &all, before).await?;
+            by_words = self.by_words(kind, &all, filter).await?;
         }
         Ok(fused([by_words, by_meaning.unwrap_or_default()], most))
     }
 
-    async fn by_words(&self, kind: Indexed, terms: &[String], before: Option<i64>) -> Result<Vec<i64>, Error> {
+    async fn by_words(&self, kind: Indexed, terms: &[String], filter: MessageFilter) -> Result<Vec<i64>, Error> {
         let Some(query) = words::any_of(terms) else { return Ok(Vec::new()) };
         match kind {
             Indexed::Memory => self.store.memories_with_words(&query, LIST).await,
             Indexed::Skill => self.store.skills_with_words(&query, LIST).await,
-            Indexed::Message => self.store.messages_with_words(&self.owner, &query, before, LIST).await,
+            Indexed::Message => self.store.messages_with_words(&self.owner, &query, filter, LIST).await,
             Indexed::Run => self.store.runs_with_words(&self.owner, &query, LIST).await,
         }
     }

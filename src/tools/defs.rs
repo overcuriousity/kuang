@@ -2,11 +2,21 @@ use serde_json::{Value, json};
 
 use crate::background::schedule::{LONGEST_INTERVAL, SHORTEST_INTERVAL};
 
-pub const TOOL_NAMES: [&str; 8] =
-    ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", WORKER_DELEGATION, TASK, APPEND_MEMORY];
+pub const TOOL_NAMES: [&str; 9] = [
+    "execute_shell",
+    "read_file",
+    "write_file",
+    "search_web",
+    "fetch_url",
+    WORKER_DELEGATION,
+    TASK,
+    APPEND_MEMORY,
+    RECALL,
+];
 pub(crate) const WORKER_DELEGATION: &str = "worker_delegation";
 pub(crate) const TASK: &str = "task";
 pub(crate) const APPEND_MEMORY: &str = "append_memory";
+pub(crate) const RECALL: &str = "recall";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDef {
@@ -240,6 +250,27 @@ pub fn defs() -> Vec<ToolDef> {
             read_only: false,
             repeatable: true,
             outside: false,
+        },
+        ToolDef {
+            name: RECALL.into(),
+            description: "Search what you know about the user and what was said earlier, in this conversation and in \
+                          all others. Example: {\"query\": \"tulips garden\", \"days\": 30}"
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": text("Words that were probably used, not a question."),
+                    "days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Only messages of the last so many days. Leave it out to search all.",
+                    },
+                },
+                "required": ["query"],
+            }),
+            read_only: true,
+            repeatable: true,
+            outside: true,
         },
     ]
 }

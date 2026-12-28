@@ -61,7 +61,8 @@ pub async fn engine_with(change: impl FnOnce(&mut Settings)) -> Fixture {
 fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events) -> Engine {
     let store = store.store.clone();
     let redactor = Redactor::new([KEY.to_owned()]);
-    let tools = Toolbox::new(store.clone(), place.sandbox.clone(), settings, redactor.clone());
+    let search = Arc::new(Search::new(store.clone(), &settings.owner, embedder(settings)));
+    let tools = Toolbox::new(store.clone(), search.clone(), place.sandbox.clone(), settings, redactor.clone());
     let path = ToolPath::new(store.clone(), tools, settings.clone().into(), redactor.clone(), events.clone());
     let backends: Vec<_> = settings.backends.iter().map(|b| Arc::new(NamedBackend::new(b).unwrap())).collect();
     let pool = |names: &[String]| {
@@ -69,7 +70,6 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
         Pool::new(names.iter().map(named).collect())
     };
     let data = place.workspace.parent().unwrap();
-    let search = Search::new(store.clone(), &settings.owner, embedder(settings));
     Engine::new(EngineParts {
         judges: Judges::new(data, settings, store.clone(), redactor.clone()).unwrap(),
         judging: pool(&settings.roles.checks),
@@ -86,7 +86,7 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
         workers: settings.workers.clone(),
         context: settings.context.clone(),
         memory: settings.memory.clone(),
-        search: Arc::new(search),
+        search,
         events: events.clone(),
         redactor,
         timezone: settings.timezone.clone(),

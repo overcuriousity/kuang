@@ -19,7 +19,7 @@ use crate::store::{
     ToolCall, Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
-use crate::tools::defs::{APPEND_MEMORY, TASK, ToolDef, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, RECALL, TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::workers::{MOST_HOPS, MOST_OPEN};
 use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox, translate};
@@ -32,7 +32,7 @@ const NO_OWNER: &str =
 /// The others would open the workspace, the tasks and the memories of the owner.
 const GUEST_TOOLS: [&str; 2] = ["search_web", "fetch_url"];
 /// Calls of these are the business of the chat itself, however many rounds it has made.
-const NOT_FOR_WORKERS: [&str; 3] = [WORKER_DELEGATION, TASK, APPEND_MEMORY];
+const NOT_FOR_WORKERS: [&str; 4] = [WORKER_DELEGATION, TASK, APPEND_MEMORY, RECALL];
 const LINE_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +148,8 @@ impl ToolPath {
         (scope.owner || GUEST_TOOLS.contains(&tool))
             && scope.profile.as_ref().is_none_or(of_profile)
             && (tool != WORKER_DELEGATION || scope.can_start_workers())
+            // One that reads pages is better off without what the owner has said.
+            && (tool != RECALL || scope.kind != RunKind::Worker)
             && self.permission(tool) != Permission::Deny
     }
 

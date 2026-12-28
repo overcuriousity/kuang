@@ -70,7 +70,7 @@ pub fn service(
     let embedder = settings.memory.embeddings.as_ref().map(|settings| Embedder::new(settings, redactor.clone()));
     let embedder = embedder.transpose()?.map(Arc::new);
     let search = Arc::new(Search::new(store.clone(), &settings.owner, embedder.clone()));
-    let tools = Toolbox::new(store.clone(), sandbox, &settings, redactor.clone());
+    let tools = Toolbox::new(store.clone(), search.clone(), sandbox, &settings, redactor.clone());
     let engine = Arc::new(Engine::new(EngineParts {
         store: store.clone(),
         base: pool(&settings.roles.base),
