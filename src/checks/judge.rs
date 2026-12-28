@@ -11,11 +11,11 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
-use crate::checks::evidence::{judged, labelled};
+use crate::checks::evidence::{Evidence, judged, labelled};
 use crate::checks::questions::Wordings;
-use crate::config::Settings;
+use crate::config::{BackendConfig, Settings};
 use crate::error::Error;
-use crate::llm::{Asked, DecisionClient, DecisionQuestion, Finish, Pool, Request, object_in};
+use crate::llm::{Asked, DecisionClient, DecisionQuestion, Finish, Pool, Request, estimate, object_in};
 use crate::store::{CheckAnswer, Judged, Message, NewCheck, Question, Role, Store, Usage};
 use crate::tools::path::{flat, without_headings, without_marks};
 use crate::tools::redact::Redactor;
@@ -25,12 +25,17 @@ const MAX_TOKENS: u32 = 1024;
 /// How long the decision model may take after the language model has answered, when it only answers beside it.
 const GRACE: Duration = Duration::from_secs(2);
 const REASON_CHARS: usize = 300;
-/// A shorter quote is in any answer.
+/// A shorter quote is in any answer. An ideograph says as much as two letters.
 const QUOTE_LETTERS: usize = 3;
-/// Without a decision model. With one, its settings say it.
+/// For the language model, as far as it has room. The settings of a decision model say it for that one.
 const EVIDENCE_CHARS: usize = 24_000;
+/// With less, a judge could only guess.
+const FEWEST_CHARS: usize = 2_000;
+/// In tokens, what a request takes around its texts.
+const FRAME: u32 = 64;
 
-// A server has its model write the keys of a schema in the order in which they come. The verdict has to be last, so that the model has looked before it judges.
+// A server has its model write the keys of a schema in the order in which they come. The verdict has to be last, so that
+// the model has looked before it judges.
 const QUOTE: &str = "quote";
 const REASON: &str = "reason";
 const VERDICT: &str = "verdict";
@@ -42,13 +47,13 @@ pub struct Judges {
     store: Store,
     redactor: Redactor,
     decision: Option<Decision>,
-    evidence_chars: usize,
 }
 
 struct Decision {
     client: DecisionClient,
     model: String,
     active: bool,
+    evidence_chars: usize,
 }
 
 /// What came of the questions, ready for `Store::end_check`.
@@ -56,7 +61,7 @@ struct Decision {
 pub struct Judgement {
     /// One for each question, in the same order. One that nobody has answered is unknown.
     pub checks: Vec<NewCheck>,
-    /// Of all judges together.
+    /// Of the judges whose answers count, so not of a decision model that is only compared.
     pub usage: Usage,
     /// The language model that was asked, if one was.
     pub backend: Option<String>,
@@ -65,6 +70,8 @@ pub struct Judgement {
 /// What the language model has said.
 #[derive(Default)]
 struct Spoken {
+    /// What it was shown.
+    evidence: Option<String>,
     answers: BTreeMap<Question, (CheckAnswer, Option<String>)>,
     usage: Usage,
     backend: Option<String>,
@@ -100,33 +107,30 @@ impl Judges {
             wordings: Wordings::load(data_dir)?,
             store,
             redactor,
-            evidence_chars: settings.decision.as_ref().map_or(EVIDENCE_CHARS, |decision| decision.context_chars),
             decision: decision.map(|(settings, client)| Decision {
                 client,
                 model: settings.model.clone(),
                 active: settings.active,
+                evidence_chars: settings.context_chars,
             }),
         })
     }
 
-    /// How long the evidence may be.
-    pub fn evidence_chars(&self) -> usize {
-        self.evidence_chars
-    }
-
-    /// Asks about an evidence as [`super::evidence`] gives it. Never fails: a question without a usable answer is
+    /// Asks about an evidence. Never fails: a question without a usable answer is
     /// unknown. `language` are the backends that judge.
-    pub async fn judge(&self, evidence: &str, questions: &[Question], language: &Pool) -> Judgement {
+    pub async fn judge(&self, evidence: &Evidence, questions: &[Question], language: &Pool) -> Judgement {
         if questions.is_empty() {
             return Judgement::default();
         }
         let thresholds = self.thresholds(questions).await;
         let ask = |questions: Vec<Question>| async move { self.ask_language(evidence, &questions, language).await };
         let mut decided = BTreeMap::new();
-        let (spoken, (probabilities, usage)) = if thresholds.is_empty() {
+        let mut counted = Usage::default();
+        let (spoken, (probabilities, _)) = if thresholds.is_empty() {
             self.ask_both(evidence, questions, ask(questions.to_vec())).await
         } else {
             let found = self.ask_decision(evidence, questions).await;
+            counted = found.1;
             for (question, threshold) in thresholds {
                 let answer = found.0.get(question.as_str()).and_then(|of| decide(question, of, threshold));
                 decided.extend(answer.map(|answer| (question, answer)));
@@ -136,12 +140,13 @@ impl Judges {
         };
 
         let model = self.decision.as_ref().map(|decision| &decision.model);
+        let shown = spoken.evidence.clone().unwrap_or_else(|| evidence.text(EVIDENCE_CHARS));
         let check = |question: &Question| {
             let probabilities = probabilities.get(question.as_str()).cloned();
             let check = NewCheck {
                 question: *question,
                 wording: self.wordings.hash(*question).to_owned(),
-                evidence: evidence.to_owned(),
+                evidence: shown.clone(),
                 answer: CheckAnswer::Unknown,
                 judge: None,
                 backend: None,
@@ -151,14 +156,16 @@ impl Judges {
                 probabilities,
             };
             if let Some(answer) = decided.get(question) {
-                return NewCheck { answer: *answer, judge: Some(Judged::Decision), ..check };
+                let chars = self.decision.as_ref().map_or(EVIDENCE_CHARS, |decision| decision.evidence_chars);
+                let evidence = evidence.text(chars);
+                return NewCheck { answer: *answer, judge: Some(Judged::Decision), evidence, ..check };
             }
             let (answer, reason) = spoken.answers.get(question).cloned().unwrap_or((CheckAnswer::Unknown, None));
             NewCheck {
                 answer,
                 judge: (answer != CheckAnswer::Unknown).then_some(Judged::Language),
                 backend: spoken.backend.clone(),
-                language_answer: Some(answer),
+                language_answer: spoken.evidence.is_some().then_some(answer),
                 reason,
                 ..check
             }
@@ -166,8 +173,8 @@ impl Judges {
         Judgement {
             checks: questions.iter().map(check).collect(),
             usage: Usage {
-                input: spoken.usage.input.saturating_add(usage.input),
-                output: spoken.usage.output.saturating_add(usage.output),
+                input: spoken.usage.input.saturating_add(counted.input),
+                output: spoken.usage.output.saturating_add(counted.output),
             },
             backend: spoken.backend,
         }
@@ -189,7 +196,7 @@ impl Judges {
     /// The language model answers, and the decision model beside it as far as that costs little time.
     async fn ask_both(
         &self,
-        evidence: &str,
+        evidence: &Evidence,
         questions: &[Question],
         language: impl Future<Output = Spoken>,
     ) -> (Spoken, (Probabilities, Usage)) {
@@ -206,7 +213,7 @@ impl Judges {
     }
 
     /// Nothing when there is no decision model or when it does not answer.
-    async fn ask_decision(&self, evidence: &str, questions: &[Question]) -> (Probabilities, Usage) {
+    async fn ask_decision(&self, evidence: &Evidence, questions: &[Question]) -> (Probabilities, Usage) {
         let Some(decision) = &self.decision else { return Default::default() };
         let asked = |question: &Question| DecisionQuestion {
             name: question.to_string(),
@@ -217,17 +224,22 @@ impl Judges {
             },
         };
         let questions: Vec<DecisionQuestion> = questions.iter().map(asked).collect();
-        let answered = decision.client.ask(evidence, &questions).await;
+        let answered = decision.client.ask(&evidence.text(decision.evidence_chars), &questions).await;
         answered.inspect_err(|error| tracing::warn!(%error, "the decision model gave no answer")).unwrap_or_default()
     }
 
-    async fn ask_language(&self, evidence: &str, questions: &[Question], language: &Pool) -> Spoken {
+    async fn ask_language(&self, evidence: &Evidence, questions: &[Question], language: &Pool) -> Spoken {
         if language.is_empty() {
             return Spoken::default();
         }
         let system = self.wordings.system(questions);
+        let schema = schema(questions);
+        let max_tokens = most_tokens(language);
         // Last, because a small model has forgotten the form after a long evidence.
-        let content = format!("{evidence}\n\n{}\nNow answer the questions with JSON only.", labelled("the end"));
+        let end = format!("\n\n{}\nNow answer the questions with JSON only.", labelled("the end"));
+        let taken = [&system, &end, &schema.to_string()].iter().map(|text| estimate(text)).sum::<u32>() + FRAME;
+        let evidence = &fitted(evidence, language, taken, max_tokens);
+        let content = format!("{evidence}{end}");
         let messages = [Message {
             id: 0,
             thread_id: 0,
@@ -240,15 +252,13 @@ impl Judges {
             outside: false,
             created_at: OffsetDateTime::now_utc(),
         }];
-        let primary = language.primary();
-        let max_tokens = if primary.reasoning { primary.max_tokens } else { MAX_TOKENS };
-        let schema = schema(questions);
         let request = Request { system: &system, messages: &messages, tools: &[], max_tokens, schema: Some(&schema) };
         let (completion, backend) = match language.call(&request, &mut |_| {}).await {
             Ok(answered) => answered,
             // The pool has logged why.
             Err(error) => {
-                return Spoken { backend: Some(error.backend).filter(|name| !name.is_empty()), ..Spoken::default() };
+                let backend = Some(error.backend).filter(|name| !name.is_empty());
+                return Spoken { evidence: Some(evidence.clone()), backend, ..Spoken::default() };
             }
         };
         let text = self.redactor.clean(&completion.content);
@@ -258,8 +268,38 @@ impl Judges {
             tracing::warn!(%backend, "the answer of the judge cannot be used");
         }
         let given = given.unwrap_or_default();
-        let answer = |question: &Question| (*question, read(*question, &given[question.as_str()], judged(evidence)));
-        Spoken { answers: questions.iter().map(answer).collect(), usage: completion.usage, backend: Some(backend) }
+        let answer = |question: &Question| {
+            (*question, read(*question, &given[question.as_str()], judged(evidence), &self.redactor))
+        };
+        Spoken {
+            evidence: Some(evidence.clone()),
+            answers: questions.iter().map(answer).collect(),
+            usage: completion.usage,
+            backend: Some(backend),
+        }
+    }
+}
+
+/// A reasoning model needs them all, also when it only takes over from another one.
+fn most_tokens(language: &Pool) -> u32 {
+    let reasoning = language.configs().filter(|config| config.reasoning).map(|config| config.max_tokens);
+    reasoning.max().map_or(MAX_TOKENS, |most| most.max(MAX_TOKENS))
+}
+
+/// As much of the evidence as each of the backends has room for, beside the `taken` tokens and its answer.
+fn fitted(evidence: &Evidence, language: &Pool, taken: u32, max_tokens: u32) -> String {
+    let room = |config: &BackendConfig| {
+        config.context_size.saturating_sub(max_tokens.min(config.max_tokens)).saturating_sub(taken)
+    };
+    // The reverse of `estimate`.
+    let bytes = language.configs().map(room).min().unwrap_or_default() as usize * 3;
+    let mut chars = EVIDENCE_CHARS.min(bytes).max(FEWEST_CHARS);
+    loop {
+        let text = evidence.text(chars);
+        if text.len() <= bytes || chars == FEWEST_CHARS {
+            return text;
+        }
+        chars = (chars * bytes / text.len()).max(FEWEST_CHARS);
     }
 }
 
@@ -283,19 +323,24 @@ fn explanation(question: Question) -> &'static str {
 }
 
 /// The verdict of a language model on one question, with its reason or quote.
-fn read(question: Question, given: &Value, answer: &str) -> (CheckAnswer, Option<String>) {
-    let text = given[explanation(question)].as_str().unwrap_or_default();
-    let reason = Some(short(text)).filter(|text| !text.is_empty());
+fn read(question: Question, given: &Value, answer: &str, redactor: &Redactor) -> (CheckAnswer, Option<String>) {
+    // Reading the JSON can have uncovered one that was written with escapes.
+    let text = redactor.clean(given[explanation(question)].as_str().unwrap_or_default());
+    let reason = Some(short(&text)).filter(|text| !text.is_empty());
     let verdict = given[VERDICT].as_str().and_then(|word| word.trim().to_lowercase().parse::<CheckAnswer>().ok());
     let verdict = verdict.filter(|verdict| question.answers().contains(verdict));
     // A judge that makes a quote up has not found the claim either.
-    let verdict = verdict.filter(|verdict| *verdict != CheckAnswer::Yes || is_quoted(text, answer));
+    let verdict = verdict.filter(|verdict| *verdict != CheckAnswer::Yes || is_quoted(&text, answer));
     (verdict.unwrap_or(CheckAnswer::Unknown), reason)
 }
 
 fn is_quoted(quote: &str, answer: &str) -> bool {
-    let quote = plain(quote);
-    quote.chars().filter(|c| c.is_alphabetic()).count() >= QUOTE_LETTERS && plain(answer).contains(&quote)
+    let (quote, answer) = (plain(quote), plain(answer));
+    let is_ideograph =
+        |c: char| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{3ffff}');
+    let letters = |c: char| if is_ideograph(c) { 2 } else { usize::from(c.is_alphabetic()) };
+    let says_enough = quote.chars().map(letters).sum::<usize>() >= QUOTE_LETTERS;
+    !quote.is_empty() && (quote == answer || says_enough && answer.contains(&quote))
 }
 
 /// The letters and digits, which is what is left without case, whitespace and markup.

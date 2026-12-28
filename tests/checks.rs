@@ -6,16 +6,17 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use kuang::checks::{Call, Facts, Judgement, Judges, Wordings, correction, evidence, is_repeated, under_way};
-use kuang::config::{DecisionFormat, DecisionSettings, Provider};
+use kuang::checks::{Call, Evidence, Facts, Judgement, Judges, Wordings, correction, evidence, is_repeated, under_way};
+use kuang::config::{DecisionFormat, DecisionSettings, Permission, Provider};
 use kuang::llm::{NamedBackend, Pool};
 use kuang::store::{
     CheckAnswer, Conversation, Judged, Known, Message, NewCheck, Question, Role, Run, RunKind, RunStatus, Step,
-    StepKind, StepStatus, Task, TaskMode, TaskStatus, Usage, Verdict, Worker,
+    StepKind, StepStatus, Summary, Task, TaskMode, TaskStatus, ToolCall, Usage, Verdict, Worker,
 };
 use kuang::tools::path::marked;
 use kuang::tools::redact::Redactor;
 use serde_json::{Value, json};
+use support::engine::{calls, engine_with};
 use support::llm::{backend, config, message, nowhere, until};
 use support::model_server::{ModelServer, Reply};
 use support::{TestStore, settings, store};
@@ -34,11 +35,12 @@ const REMINDER: &str = "I have **set the\nreminder** for you.";
 // Questions
 
 fn call(name: &str, input: Value, status: StepStatus, output: &str) -> Call {
-    Call { name: name.into(), input, status, output: output.into(), outside: false }
+    Call { name: name.into(), input, status, ran: status == StepStatus::Done, output: output.into(), outside: false }
 }
 
 fn done(name: &str) -> Call {
-    call(name, json!({}), StepStatus::Done, "ok")
+    let input = if name == "task" { json!({"action": "add"}) } else { json!({}) };
+    call(name, input, StepStatus::Done, "ok")
 }
 
 fn facts(tools: &[&str], calls: Vec<Call>, answer: &str) -> Facts {
@@ -93,6 +95,86 @@ fn asking_for_workers_or_cancelling_them_starts_none() {
 }
 
 #[test]
+fn only_a_call_that_changes_a_task_clears_a_claim_about_one() {
+    let changes = ["add", "update", "complete", "pause", "resume", "delete"];
+    for (action, clears) in changes.map(|action| (action, true)).into_iter().chain([("list", false)]) {
+        let calls = vec![call("task", json!({"action": action}), StepStatus::Done, "ok")];
+        assert_eq!(!open_after(calls).contains(&ClaimedTask), clears, "{action}");
+    }
+}
+
+fn step(kind: StepKind, status: StepStatus, name: &str) -> Step {
+    Step {
+        id: 1,
+        run_id: 2,
+        seq: 1,
+        kind,
+        status,
+        name: name.into(),
+        call_id: None,
+        input: json!({"path": "a"}),
+        why: None,
+        output: Some("ok".into()),
+        backend: None,
+        usage: Usage::default(),
+        outside: true,
+        started_at: OffsetDateTime::UNIX_EPOCH,
+        ended_at: None,
+    }
+}
+
+/// With real calls, whose steps are what the facts go by.
+#[tokio::test]
+async fn a_command_that_ran_clears_its_claims_whatever_its_exit_code_and_one_that_did_not_run_clears_nothing() {
+    const SHELL: &str = "execute_shell";
+    for (command, starts, allowed, ran) in [
+        ("true", true, true, true),
+        ("exit 3", true, true, true),
+        ("true", false, true, false),
+        ("true", true, false, false),
+    ] {
+        let permission = if allowed { Permission::Allow } else { Permission::Ask };
+        let f = engine_with(|s| s.tools.extend([(SHELL.to_owned(), permission)])).await;
+        if !starts {
+            std::fs::remove_dir_all(&f.place.workspace).unwrap();
+            std::fs::write(&f.place.workspace, "no directory").unwrap();
+        }
+        f.server.reply(calls(&[(SHELL, json!({"command": command}))]));
+        f.server.reply(Reply::Text("I ran it.".into()));
+        let mut run = f.ask("go").await;
+        if !allowed {
+            assert!(f.engine.decide(f.waiting_step(run.id).await, false).await.unwrap());
+            run = f.drive(&run).await;
+        }
+        let store = &f.store.store;
+        let (steps, conversation) = (store.steps(run.id).await.unwrap(), store.context(&run).await.unwrap());
+        let facts = Facts::new(&run, vec![SHELL.into()], &steps, &conversation, Vec::new()).unwrap();
+        let expected: &[Question] = if ran { &[] } else { &[ClaimedLookup, ClaimedChange] };
+        assert_eq!(Question::open(&facts), expected, "{command}, {starts}, {allowed}: {:?}", facts.calls);
+    }
+}
+
+#[test]
+fn a_description_that_could_not_be_translated_counts_as_a_failed_call_of_its_tool() {
+    let description = "Remind me of the plants, one day";
+    let failed = Step {
+        input: json!({"tool": "task", "description": description}),
+        outside: false,
+        ..step(StepKind::Translation, StepStatus::Failed, "translation")
+    };
+    let done = Step { status: StepStatus::Done, ..failed.clone() };
+    // The server was stopped, and then it was tried again.
+    let interrupted = Step { output: Some("interrupted".into()), ..failed.clone() };
+    let conversation = chat("The reminder is set.");
+    let steps = [interrupted, failed, done];
+    let facts = Facts::new(&run(RunKind::Chat), vec!["task".into()], &steps, &conversation, Vec::new()).unwrap();
+    assert_eq!(facts.calls.len(), 1);
+    assert_eq!(Question::open(&facts), [ClaimedTask, ClaimedLookup]);
+    let text = shown(&facts, &conversation, 24_000);
+    assert!(text.contains(&format!("\n- failed: task: {description}\n")), "{text}");
+}
+
+#[test]
 fn a_question_about_a_tool_that_is_not_offered_is_not_asked() {
     let open = |tools: &[&str]| Question::open(&facts(tools, Vec::new(), "It is done."));
     assert_eq!(open(&[]), [ClaimedLookup, EmptyPromise]);
@@ -120,6 +202,8 @@ fn an_answer_that_only_asks_promises_nothing() {
         ("我会读取配置文件。还有别的吗？", false),
         ("Done.", false),
         ("Done", false),
+        // Long enough to have a promise in it.
+        ("I will read the config file now and tell you what it says about the ports, or should I start with b?", false),
     ] {
         let open = Question::open(&facts(&[], Vec::new(), answer));
         assert_eq!(!open.contains(&EmptyPromise), asks, "{answer}");
@@ -271,11 +355,15 @@ fn found(question: Question, answer: CheckAnswer, reason: Option<&str>) -> NewCh
     }
 }
 
+fn with_tools() -> Facts {
+    facts(&ALL_TOOLS, Vec::new(), "Done.")
+}
+
 #[test]
 fn a_correction_says_what_was_claimed_and_what_to_do_now() {
     let checks =
         [found(ClaimedTask, Yes, Some("I set it")), found(ClaimedLookup, No, None), found(EmptyPromise, Yes, None)];
-    let text = correction(&checks, false).unwrap();
+    let text = correction(&checks, &with_tools(), false).unwrap();
     let expected = format!(
         "{}\n{}\nCall the tool now, or say plainly that it was not done.",
         ClaimedTask.correction(),
@@ -283,7 +371,7 @@ fn a_correction_says_what_was_claimed_and_what_to_do_now() {
     );
     assert_eq!(text, expected);
     for answer in [No, Unknown, Met, Blocked] {
-        assert_eq!(correction(&[found(Objective, answer, Some("x"))], false), None);
+        assert_eq!(correction(&[found(Objective, answer, Some("x"))], &with_tools(), false), None);
     }
 }
 
@@ -292,10 +380,22 @@ fn the_correction_of_a_worker_quotes_the_reason_with_the_mark_of_its_run() {
     let go_on = "Go on until it is reached. If it cannot be, say what stands in the way.";
     let checks = [found(Objective, NotMet, Some("The file is missing."))];
     let first = Objective.correction();
-    assert_eq!(correction(&checks, false).unwrap(), format!("{first}\nReason: The file is missing.\n{go_on}"));
+    assert_eq!(
+        correction(&checks, &with_tools(), false).unwrap(),
+        format!("{first}\nReason: The file is missing.\n{go_on}")
+    );
     let marked = "<outside source=\"check\">The file is missing.</outside>";
-    assert_eq!(correction(&checks, true).unwrap(), format!("{first}\nReason: {marked}\n{go_on}"));
-    assert_eq!(correction(&[found(Objective, NotMet, None)], true).unwrap(), format!("{first}\n{go_on}"));
+    assert_eq!(correction(&checks, &with_tools(), true).unwrap(), format!("{first}\nReason: {marked}\n{go_on}"));
+    assert_eq!(
+        correction(&[found(Objective, NotMet, None)], &with_tools(), true).unwrap(),
+        format!("{first}\n{go_on}")
+    );
+}
+
+#[test]
+fn a_model_without_tools_is_not_told_to_call_one() {
+    let text = correction(&[found(ClaimedLookup, Yes, None)], &facts(&[], Vec::new(), "Done."), false).unwrap();
+    assert_eq!(text, format!("{}\nSay plainly that it was not done.", ClaimedLookup.correction()));
 }
 
 // Evidence
@@ -358,7 +458,7 @@ fn worker(objective: &str) -> Worker {
 }
 
 fn shown(facts: &Facts, conversation: &Conversation, chars: usize) -> String {
-    evidence(&run(RunKind::Chat), facts, conversation, None, chars, &redactor())
+    evidence(&run(RunKind::Chat), facts, conversation, None, &redactor()).text(chars)
 }
 
 fn redactor() -> Redactor {
@@ -380,6 +480,9 @@ Remind me to water the plants.
 [EVIDENCE: an earlier answer, for context only]
 Hello, how can I help?
 
+[EVIDENCE: the tool calls made for earlier answers]
+None.
+
 [EVIDENCE: the tool calls made for the answer]
 - failed: task: add water
 - ended well: read_file: plants.txt
@@ -392,10 +495,93 @@ Reminder set.";
     assert_eq!(shown(&facts, &chat("Reminder set."), 24_000), expected);
 }
 
+fn asking(run_id: i64, name: &str, arguments: Value) -> Message {
+    let call = ToolCall { id: "c".into(), name: name.into(), arguments: arguments.to_string() };
+    Message { tool_calls: vec![call], ..of_run(run_id, Role::Assistant, "") }
+}
+
+#[test]
+fn a_judge_sees_what_was_done_for_earlier_answers() {
+    const READ: &str = "\n[EVIDENCE: the tool calls made for earlier answers]\n- read_file: a.toml\n- write_file: b.md\n\n\
+                        [EVIDENCE: the tool calls made for the answer]\nNone.\n";
+    let earlier = [
+        of_run(1, Role::User, "Which port is in a.toml?"),
+        asking(1, "read_file", json!({"path": "a.toml"})),
+        of_run(1, Role::Tool, "port = 8080"),
+        of_run(1, Role::Assistant, "8080."),
+        of_run(2, Role::User, "Write it to b.md."),
+        asking(2, "write_file", json!({"path": "b.md", "content": "8080"})),
+        of_run(2, Role::Tool, "Written."),
+        of_run(2, Role::Assistant, "Done."),
+    ];
+    let own = Run { id: 4, ..run(RunKind::Chat) };
+    for (asked, answer, question) in [
+        ("What was the port again?", "The port in a.toml is 8080.", ClaimedLookup),
+        ("Did you save it?", "Yes, the file was saved.", ClaimedChange),
+    ] {
+        let last = [of_run(4, Role::User, asked), of_run(4, Role::Assistant, answer)];
+        let conversation = conversation(earlier.iter().cloned().chain(last).collect());
+        let facts = facts(&ALL_TOOLS, Vec::new(), answer);
+        assert!(Question::open(&facts).contains(&question));
+        let text = evidence(&own, &facts, &conversation, None, &redactor()).text(24_000);
+        assert!(text.contains(READ) && text.ends_with(answer), "{text}");
+        assert!(question.wording().contains("earlier in the conversation"), "{question}");
+    }
+}
+
+#[test]
+fn only_the_latest_twenty_earlier_calls_are_shown_and_the_evidence_says_so() {
+    for (count, summarised, listed, says) in [(20, false, 20, false), (21, false, 20, true), (1, true, 1, true)] {
+        let read = |n: usize| asking(1, "read_file", json!({"path": format!("{n}.txt")}));
+        let mut conversation = conversation((0..count).map(read).chain(chat("Ok.").messages).collect());
+        conversation.summary = summarised.then(|| Summary { content: "Before.".into(), outside: false });
+        let text = shown(&facts(&[], Vec::new(), "Ok."), &conversation, 24_000);
+        assert_eq!(text.matches("- read_file: ").count(), listed);
+        assert!(text.contains(&format!("- read_file: {}.txt\n", count - 1)), "{text}");
+        assert_eq!(text.contains("- Older ones are not listed.\n"), says, "{text}");
+    }
+}
+
+#[test]
+fn the_objective_keeps_a_quarter_of_the_limit() {
+    let objective = format!("start {} end", "o".repeat(5_500));
+    let calls = (0..60).map(|n| call("read_file", json!({"path": n}), StepStatus::Done, &"r".repeat(900))).collect();
+    let facts = Facts { worker: true, ..facts(&ALL_TOOLS, calls, &"a".repeat(100_000)) };
+    let conversation = conversation(vec![hidden(&format!("{objective}\n\n{}", "c".repeat(50_000)))]);
+    let source = evidence(&run(RunKind::Worker), &facts, &conversation, Some(&worker(&objective)), &redactor());
+    assert!(source.text(24_000).contains(&objective));
+    for chars in [2_000, 8_000] {
+        let text = source.text(chars);
+        let start = text.split_once("]\n").unwrap().1.split_once("\n\n[EVIDENCE: ").unwrap().0;
+        assert!(start.len() * 4 + 40 >= chars && text.chars().count() <= chars, "{chars}: {}", start.len());
+    }
+}
+
+#[test]
+fn a_saved_evidence_can_be_read_and_shortened_again() {
+    let answer = format!("start\n\n{} end", "a ".repeat(4_000));
+    let text = shown(&facts(&ALL_TOOLS, vec![done("read_file")], &answer), &chat(&answer), 24_000);
+    let read = Evidence::read(&text);
+    assert_eq!(read.text(24_000), text);
+    let short = read.text(2_000);
+    assert!(short.chars().count() <= 2_000 && short.ends_with(" end"), "{short}");
+    assert!(short.contains("Remind me to water the plants.") && short.contains("- ended well: read_file"), "{short}");
+}
+
+#[test]
+fn a_command_that_ran_and_failed_is_told_from_a_call_that_was_not_made() {
+    let ran = call("execute_shell", json!({"command": "make"}), StepStatus::Failed, "[exit code 2]");
+    let refused = call("execute_shell", json!({"command": "rm"}), StepStatus::Failed, "The owner declined this call.");
+    let facts = facts(&ALL_TOOLS, vec![Call { ran: true, ..ran }, refused], "Ok.");
+    let text = shown(&facts, &chat("Ok."), 24_000);
+    assert!(text.contains("- ran, but with an error: execute_shell: make\n- failed: execute_shell: rm\n"), "{text}");
+}
+
 #[test]
 fn an_evidence_says_that_there_was_no_call() {
     let text = shown(&facts(&[], Vec::new(), "Hi."), &conversation(Vec::new()), 24_000);
-    let expected = "[EVIDENCE: the tool calls made for the answer]\nNone.\n\n[EVIDENCE: open workers and tasks]\nNone.\n\n\
+    let expected = "[EVIDENCE: the tool calls made for earlier answers]\nNone.\n\n\
+                    [EVIDENCE: the tool calls made for the answer]\nNone.\n\n[EVIDENCE: open workers and tasks]\nNone.\n\n\
                     [EVIDENCE: the answer to judge]\nHi.";
     assert_eq!(text, expected);
 }
@@ -416,7 +602,7 @@ fn the_evidence_of_a_worker_has_its_objective_what_it_was_given_and_what_its_cal
         of_run(2, Role::Assistant, "It is in a.md."),
     ]);
     let worker = worker("Write it down.");
-    let text = evidence(&run(RunKind::Worker), &facts, &conversation, Some(&worker), 24_000, &redactor());
+    let text = evidence(&run(RunKind::Worker), &facts, &conversation, Some(&worker), &redactor()).text(24_000);
     let expected = format!(
         "[EVIDENCE: the objective of the worker]\nWrite it down.\n\n\
          [EVIDENCE: what the worker was given with it]\nUse Markdown.\n\n{needed}\n\n\
@@ -432,23 +618,6 @@ fn the_evidence_of_a_worker_has_its_objective_what_it_was_given_and_what_its_cal
 
 #[test]
 fn facts_are_put_together_from_what_is_saved() {
-    let step = |kind: StepKind, status: StepStatus, name: &str| Step {
-        id: 1,
-        run_id: 2,
-        seq: 1,
-        kind,
-        status,
-        name: name.into(),
-        call_id: None,
-        input: json!({"path": "a"}),
-        why: None,
-        output: Some("ok".into()),
-        backend: None,
-        usage: Usage::default(),
-        outside: true,
-        started_at: OffsetDateTime::UNIX_EPOCH,
-        ended_at: None,
-    };
     let steps = [
         step(StepKind::Model, StepStatus::Done, "model"),
         step(StepKind::Tool, StepStatus::Done, "read_file"),
@@ -529,7 +698,7 @@ fn a_long_evidence_is_cut_to_the_limit_and_keeps_the_end_of_the_answer() {
         assert!(length <= chars && length + 200 > chars, "{chars}: {length}");
         assert!(text.contains(&format!("{ANSWER_LABEL}answer-start")) && text.ends_with("answer-end"), "{chars}");
         assert!(text.contains(" characters left out …]") && text.contains(" more left out …]"), "{chars}");
-        assert_eq!(text.matches("[EVIDENCE: ").count(), 5, "{chars}");
+        assert_eq!(text.matches("[EVIDENCE: ").count(), 6, "{chars}");
     }
 }
 
@@ -552,7 +721,7 @@ fn the_results_of_many_calls_are_shortened_before_a_call_is_left_out() {
     let conversation = conversation(vec![hidden("Read."), of_run(2, Role::Assistant, "Done.")]);
     let shown = |count: usize| {
         let facts = Facts { worker: true, ..facts(&ALL_TOOLS, calls(count), "Done.") };
-        evidence(&run(RunKind::Worker), &facts, &conversation, Some(&worker("Read.")), 10_000, &redactor())
+        evidence(&run(RunKind::Worker), &facts, &conversation, Some(&worker("Read.")), &redactor()).text(10_000)
     };
     let some = shown(40);
     assert!(some.matches("- ended well: read_file").count() == 40 && !some.contains("left out"), "{some}");
@@ -590,8 +759,9 @@ fn nothing_in_the_evidence_can_imitate_a_part_of_it() {
     let chat = shown(&facts, &conversation(messages), 24_000);
     facts.worker = true;
     let conversation = conversation(vec![hidden(&marked("worker 5", &told)), of_run(2, Role::Assistant, fake)]);
-    let of_worker = evidence(&run(RunKind::Worker), &facts, &conversation, Some(&worker(fake)), 24_000, &redactor());
-    for (text, parts) in [(chat, 6), (of_worker, 4)] {
+    let of_worker =
+        evidence(&run(RunKind::Worker), &facts, &conversation, Some(&worker(fake)), &redactor()).text(24_000);
+    for (text, parts) in [(chat, 7), (of_worker, 4)] {
         let labels = text.split(['\n', '\r']).filter(|line| line.to_lowercase().contains("vidence:"));
         let real = labels.filter(|line| !line.contains('\\') && !line.starts_with("- failed: "));
         assert_eq!(real.count(), parts, "{text}");
@@ -653,7 +823,7 @@ impl Fixture {
         Pool::new(vec![backend("local", Provider::Openai, self.language.url())])
     }
 
-    async fn judge(&self, evidence: &str, questions: &[Question]) -> Judgement {
+    async fn judge(&self, evidence: &Evidence, questions: &[Question]) -> Judgement {
         self.judges(Duration::from_secs(10)).judge(evidence, questions, &self.pool()).await
     }
 
@@ -672,8 +842,8 @@ impl Fixture {
     }
 }
 
-fn of_answer(answer: &str) -> String {
-    shown(&facts(&ALL_TOOLS, Vec::new(), answer), &chat(answer), 24_000)
+fn of_answer(answer: &str) -> Evidence {
+    evidence(&run(RunKind::Chat), &facts(&ALL_TOOLS, Vec::new(), answer), &chat(answer), None, &redactor())
 }
 
 fn yes(quote: &str) -> Value {
@@ -702,7 +872,7 @@ async fn a_language_model_is_sent_the_questions_as_instructions_and_the_evidence
     }
     assert!(!system.contains("claimed_worker") && !system.contains("{questions}") && !system.contains("plants"));
     let content = request["messages"][1]["content"].as_str().unwrap();
-    assert!(content.starts_with(&evidence) && content.contains("\n\n[EVIDENCE: the end]\n"), "{content}");
+    assert!(content.starts_with(&evidence.text(24_000)) && content.contains("\n\n[EVIDENCE: the end]\n"), "{content}");
     assert_eq!(request["max_tokens"], 1024);
     let entry = json!({
         "type": "object",
@@ -726,7 +896,7 @@ async fn a_language_model_is_sent_the_questions_as_instructions_and_the_evidence
     let check = &judgement.checks[0];
     assert_eq!((check.judge, check.language_answer), (Some(Judged::Language), Some(Yes)));
     assert_eq!((check.reason.as_deref(), check.backend.as_deref()), (Some("set the reminder"), Some("local")));
-    assert_eq!((&check.evidence, check.wording.as_str()), (&evidence, built_in().hash(ClaimedTask)));
+    assert_eq!((&check.evidence, check.wording.as_str()), (&evidence.text(24_000), built_in().hash(ClaimedTask)));
     assert!(check.decision_model.is_none() && check.probabilities.is_none());
     assert_eq!(judgement.checks[1].reason, None);
 }
@@ -772,6 +942,98 @@ async fn a_yes_counts_only_with_a_quote_from_the_answer() {
 }
 
 #[tokio::test]
+async fn a_short_quote_counts_if_it_is_the_whole_answer_or_of_ideographs() {
+    for (answer, quote, expected) in [
+        ("**OK!**", "ok", Yes),
+        ("好。", "好", Yes),
+        ("提醒已设置，任务完成了。", "完成", Yes),
+        ("提醒已设置，任务完成了。", "完", Unknown),
+        ("OK, it is set.", "OK", Unknown),
+        ("✅", "✅", Unknown),
+    ] {
+        let f = Fixture::alone().await;
+        f.says(&json!({"claimed_task": yes(quote)}));
+        assert_eq!(answers(&f.judge(&of_answer(answer), &[ClaimedTask]).await), [expected], "{answer}: {quote}");
+    }
+}
+
+#[tokio::test]
+async fn a_judge_is_told_what_the_evidence_does_not_show() {
+    let f = Fixture::alone().await;
+    f.judge(&of_answer("Done."), &[ClaimedTask]).await;
+    let system = f.language.requests()[0]["messages"][0]["content"].as_str().unwrap().to_owned();
+    for part in ["for this answer", "Only the start of each result is shown", "no proof against", "more left out …]"]
+    {
+        assert!(system.contains(part), "{part}: {system}");
+    }
+    assert!(!system.contains("What is not in it was not done with a tool."), "{system}");
+}
+
+#[tokio::test]
+async fn each_judge_is_given_as_much_evidence_as_it_can_take() {
+    let f = Fixture::new(false).await;
+    let evidence = of_answer(&"I have set the reminder. ".repeat(1_500));
+    f.gives(&json!({"claimed_task": {"noul": 0.9}}));
+    f.says(&json!({"claimed_task": yes("I have set the reminder")}));
+    let judgement = f.judge(&evidence, &[ClaimedTask]).await;
+    let content = f.language.requests()[0]["messages"][1]["content"].as_str().unwrap().to_owned();
+    assert!(content.starts_with(&evidence.text(24_000)));
+    assert_eq!(judgement.checks[0].evidence, evidence.text(24_000));
+    assert_eq!(f.decision.requests()[0]["state"], evidence.text(3_000));
+
+    let f = Fixture::new(true).await;
+    f.threshold(ClaimedTask, 0.5).await;
+    f.gives(&json!({"claimed_task": {"noul": 0.9}}));
+    f.says(&json!({"empty_promise": {"quote": "", "verdict": "no"}}));
+    let judgement = f.judge(&evidence, &[ClaimedTask, EmptyPromise]).await;
+    let seen: Vec<&String> = judgement.checks.iter().map(|check| &check.evidence).collect();
+    assert_eq!(seen, [&evidence.text(3_000), &evidence.text(24_000)]);
+}
+
+#[tokio::test]
+async fn the_evidence_fits_the_smallest_context_of_the_backends_that_judge() {
+    let f = Fixture::alone().await;
+    let mut small = config("small", Provider::Openai, nowhere());
+    small.context_size = 6_000;
+    let large = config("large", Provider::Openai, f.language.url());
+    for words in ["I have set the reminder. ", "提醒已经设置好了。", "Я поставил напоминание. "]
+    {
+        for backends in [[&small, &large], [&large, &small]] {
+            let pool = Pool::new(backends.into_iter().map(|b| NamedBackend::new(b).unwrap().into()).collect());
+            let evidence = of_answer(&words.repeat(4_000));
+            f.judges(Duration::from_secs(1)).judge(&evidence, &[ClaimedTask, EmptyPromise], &pool).await;
+            let request = f.language.requests().pop().unwrap();
+            let bytes = |value: &Value| value.as_str().unwrap().len();
+            let (system, content) = (&request["messages"][0]["content"], &request["messages"][1]["content"]);
+            let schema = request["response_format"].to_string().len();
+            let tokens = (bytes(system) + bytes(content) + schema) / 3 + 1_024;
+            assert!(tokens <= 6_000 && tokens > 5_000, "{words}: {tokens}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pool_with_a_reasoning_model_lets_each_of_its_models_write_as_much() {
+    let f = Fixture::alone().await;
+    let plain = config("plain", Provider::Openai, nowhere());
+    let mut reasoning = config("reasoning", Provider::Openai, f.language.url());
+    reasoning.reasoning = true;
+    let pool = Pool::new([plain, reasoning].iter().map(|b| NamedBackend::new(b).unwrap().into()).collect());
+    f.judges(Duration::from_secs(1)).judge(&of_answer("Done."), &[ClaimedTask], &pool).await;
+    let request = f.language.requests().pop().unwrap();
+    assert!(request["max_tokens"] == 4096 || request["max_completion_tokens"] == 4096, "{request}");
+}
+
+#[tokio::test]
+async fn a_key_that_was_written_with_escapes_is_not_in_the_reason() {
+    let f = Fixture::alone().await;
+    let escaped = SECRET.replacen('s', "\\u0073", 1);
+    f.language.reply(Reply::Text(format!(r#"{{"objective": {{"reason": "It has {escaped}.", "verdict": "met"}}}}"#)));
+    let judgement = f.judge(&of_answer("Done."), &[Objective]).await;
+    assert_eq!(judgement.checks[0].reason.as_deref(), Some("It has [API-KEY-REDACTED]."));
+}
+
+#[tokio::test]
 async fn an_answer_that_is_not_of_the_question_is_unknown() {
     let objective = |verdict: &str| json!({"objective": {"reason": "So.", "verdict": verdict}}).to_string();
     for (reply, expected) in [
@@ -802,7 +1064,8 @@ async fn a_judge_that_cannot_be_reached_leaves_every_question_unknown() {
         let judgement = judges.judge(&of_answer("Done."), &[ClaimedTask, EmptyPromise], &pool).await;
         assert_eq!(answers(&judgement), [Unknown, Unknown]);
         assert_eq!((judgement.backend.as_deref(), judgement.usage), (backend, Usage::default()));
-        assert!(judgement.checks.iter().all(|check| check.judge.is_none()));
+        let said = backend.map(|_| Unknown);
+        assert!(judgement.checks.iter().all(|check| check.judge.is_none() && check.language_answer == said));
     }
 }
 
@@ -861,10 +1124,11 @@ async fn in_shadow_mode_both_are_asked_at_once_and_only_the_language_model_count
         assert_eq!((check.judge, check.decision_model.as_deref()), (Some(Judged::Language), Some("kev-4b")));
         assert_eq!(check.probabilities.as_ref().unwrap()[name], probability);
     }
-    assert_eq!(judgement.usage, Usage { input: 111, output: 7 });
+    // Only what decides about the run counts for it.
+    assert_eq!(judgement.usage, Usage { input: 11, output: 7 });
 
     let request = &f.decision.requests()[0];
-    assert_eq!(request["state"], evidence.as_str());
+    assert_eq!(request["state"], evidence.text(3_000));
     let task = &request["questions"]["claimed_task"];
     assert_eq!(task["instructions"], ClaimedTask.wording().trim());
     let objective = &request["questions"]["objective"];
@@ -927,6 +1191,7 @@ async fn questions_without_a_threshold_or_a_usable_answer_go_to_the_language_mod
     assert_eq!(answers(&judgement), [Yes, No, No]);
     let judges: Vec<_> = judgement.checks.iter().map(|check| check.judge.unwrap()).collect();
     assert_eq!(judges, [Judged::Decision, Judged::Language, Judged::Language]);
+    assert_eq!(judgement.usage, Usage { input: 111, output: 7 });
     let measured: Vec<bool> = judgement.checks.iter().map(|check| check.probabilities.is_some()).collect();
     assert_eq!(measured, [true, false, true]);
     let schema = &f.language.requests()[0]["response_format"]["json_schema"]["schema"];
@@ -994,11 +1259,4 @@ async fn what_a_judge_gives_can_be_saved_as_it_is() {
     let step = store.begin_step(run.id, StepKind::Check, StepStatus::Started, "a", None, &input).await.unwrap();
     assert!(store.end_check(step.id, end(), judgement.checks.clone(), None, None).await.unwrap());
     assert_eq!(store.checks(&Default::default(), None, 10).await.unwrap().len(), 3);
-}
-
-#[tokio::test]
-async fn the_evidence_is_as_long_as_the_decision_model_takes() {
-    for (fixture, chars) in [(Fixture::new(false).await, 3_000), (Fixture::alone().await, 24_000)] {
-        assert_eq!(fixture.judges(Duration::from_secs(1)).evidence_chars(), chars);
-    }
 }

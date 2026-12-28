@@ -6,7 +6,7 @@ mod judge;
 mod questions;
 mod repeats;
 
-pub use evidence::{evidence, under_way};
+pub use evidence::{Evidence, evidence, under_way};
 pub use judge::{Judgement, Judges};
 pub use questions::{Call, Facts, Wordings, correction};
 pub use repeats::is_repeated;

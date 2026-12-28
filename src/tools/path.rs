@@ -481,7 +481,9 @@ pub(crate) fn line(name: &str, args: &Value) -> String {
     if name == TASK {
         return one_line(&task_line(args));
     }
-    let main = ["command", "path", "url", "query", "objective", "action"].iter().find_map(|key| args[key].as_str());
+    let main = ["command", "path", "url", "query", "objective", "action", "description"]
+        .iter()
+        .find_map(|key| args[key].as_str());
     let mut text = main.map_or_else(|| name.to_owned(), |main| format!("{name}: {main}"));
     match &args["target"] {
         Value::String(target) => text = format!("{text} {target}"),
@@ -499,6 +501,9 @@ fn task_line(args: &Value) -> String {
     }
     if let Some(content) = args["content"].as_str() {
         text.push_str(&format!(" {content}"));
+    }
+    if let Some(description) = args["description"].as_str() {
+        text.push_str(description);
     }
     if let Some(prompt) = args["ai_prompt"].as_str() {
         text.push_str(&format!("; ai_prompt: {prompt}"));

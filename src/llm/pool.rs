@@ -77,6 +77,10 @@ impl Pool {
         Self { backends: std::iter::once(first).chain(others).cloned().collect() }
     }
 
+    pub fn configs(&self) -> impl Iterator<Item = &BackendConfig> {
+        self.backends.iter().map(|named| &named.config)
+    }
+
     /// Must not be called on an empty pool.
     pub fn primary(&self) -> &BackendConfig {
         &self.backends[0].config

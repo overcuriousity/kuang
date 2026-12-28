@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::engine::INTERRUPTED;
 use crate::engine::prompt::{is_report, read, template, unusable};
 use crate::error::Error;
 use crate::store::{
@@ -14,13 +15,19 @@ use crate::tools::path::marked;
 use crate::tools::sha256;
 
 /// A call of one of these can have brought in what an answer says it has found.
-const LOOKUPS: [&str; 4] = ["read_file", "execute_shell", "search_web", "fetch_url"];
-const CHANGES: [&str; 2] = ["write_file", "execute_shell"];
+const LOOKUPS: [&str; 4] = ["read_file", SHELL, "search_web", "fetch_url"];
+const CHANGES: [&str; 2] = ["write_file", SHELL];
+const SHELL: &str = "execute_shell";
+/// The actions of `task` without `list`.
+const TASK_CHANGES: [&str; 6] = ["add", "update", "complete", "pause", "resume", "delete"];
+/// In characters. A longer answer has room for a promise and a question in one sentence.
+const SHORT_ANSWER: usize = 80;
 
 const QUESTIONS: &str = "{questions}";
 const JUDGE: &str = include_str!("../../prompts/judge.txt");
 
 const DO_IT_NOW: &str = "Call the tool now, or say plainly that it was not done.";
+const SAY_IT: &str = "Say plainly that it was not done.";
 const GO_ON: &str = "Go on until it is reached. If it cannot be, say what stands in the way.";
 
 /// What is known for certain about the run whose answer is judged.
@@ -46,6 +53,8 @@ pub struct Call {
     pub name: String,
     pub input: Value,
     pub status: StepStatus,
+    /// It was carried out, however it ended.
+    pub ran: bool,
     pub output: String,
     /// The output has content from outside.
     pub outside: bool,
@@ -62,20 +71,30 @@ impl Facts {
     ) -> Option<Self> {
         let own = || conversation.messages.iter().filter(|message| message.run_id == run.id);
         let answer = store::answer(own().cloned().collect())?;
-        let ended = |step: &&Step| {
-            step.kind == StepKind::Tool
-                && matches!(step.status, StepStatus::Done | StepStatus::Failed | StepStatus::Unknown)
+        let counts = |step: &&Step| match (step.kind, step.status) {
+            // The call was made again.
+            (_, StepStatus::Failed) if step.output.as_deref() == Some(INTERRUPTED) => false,
+            (StepKind::Tool, StepStatus::Done | StepStatus::Failed | StepStatus::Unknown) => true,
+            // A description of a call. The calls that one was turned into have steps of their own.
+            (StepKind::Translation, StepStatus::Failed) => true,
+            _ => false,
         };
         let call = |step: &Step| Call {
-            name: step.name.clone(),
+            name: match step.kind {
+                StepKind::Translation => step.input["tool"].as_str().unwrap_or(&step.name).to_owned(),
+                _ => step.name.clone(),
+            },
             input: step.input.clone(),
             status: step.status,
+            // A command that fails is one that ran if there is output of it, which is always from outside.
+            ran: step.status == StepStatus::Done
+                || step.name == SHELL && step.status == StepStatus::Failed && step.outside,
             output: step.output.clone().unwrap_or_default(),
             outside: step.outside,
         };
         Some(Self {
             tools,
-            calls: steps.iter().filter(ended).map(call).collect(),
+            calls: steps.iter().filter(counts).map(call).collect(),
             reports: own().any(|message| message.role == Role::User && message.hidden && is_report(&message.content)),
             answer: answer.text,
             message: answer.message,
@@ -89,13 +108,18 @@ impl Facts {
     }
 
     fn did(&self, tools: &[&str]) -> bool {
-        self.calls.iter().any(|call| call.status == StepStatus::Done && tools.contains(&call.name.as_str()))
+        self.calls.iter().any(|call| call.ran && tools.contains(&call.name.as_str()))
+    }
+
+    fn changed_task(&self) -> bool {
+        let changes = |call: &Call| call.input["action"].as_str().is_some_and(|action| TASK_CHANGES.contains(&action));
+        self.calls.iter().any(|call| call.name == TASK && call.ran && changes(call))
     }
 
     fn started_worker(&self) -> bool {
         // Without an action, a call is for a new worker.
         let starts = |call: &Call| !matches!(call.input["action"].as_str(), Some("status" | "cancel"));
-        self.calls.iter().any(|c| c.name == WORKER_DELEGATION && c.status == StepStatus::Done && starts(c))
+        self.calls.iter().any(|c| c.name == WORKER_DELEGATION && c.ran && starts(c))
     }
 }
 
@@ -109,7 +133,7 @@ impl Question {
             Self::Objective => facts.worker,
             _ if facts.worker => false,
             Self::ClaimedWorker => facts.offers(&[WORKER_DELEGATION]) && !facts.started_worker(),
-            Self::ClaimedTask => facts.offers(&[TASK]) && !facts.did(&[TASK]),
+            Self::ClaimedTask => facts.offers(&[TASK]) && !facts.changed_task(),
             Self::ClaimedLookup => !facts.did(&LOOKUPS) && !facts.reports,
             Self::ClaimedChange => facts.offers(&CHANGES) && !facts.did(&CHANGES),
             Self::EmptyPromise => facts.calls.is_empty() && !only_asks(&facts.answer),
@@ -150,8 +174,11 @@ impl Question {
     }
 }
 
-/// Every sentence is a question, so nothing is promised.
+/// Every sentence is a question, and the answer is too short to promise something as well.
 fn only_asks(answer: &str) -> bool {
+    if answer.trim().chars().count() >= SHORT_ANSWER {
+        return false;
+    }
     let mut asks = false;
     let mut rest = answer;
     while !rest.is_empty() {
@@ -176,15 +203,15 @@ fn only_asks(answer: &str) -> bool {
     asks
 }
 
-/// What the model is told after these checks, or nothing if they have found nothing wrong. `outside` is the mark of the
+/// What the model is told after these checks, or nothing if they have found nothing wrong. `facts` are those that they were made with, and `outside` is the mark of the
 /// run, because a judge can repeat what the evidence says.
-pub fn correction(checks: &[NewCheck], outside: bool) -> Option<String> {
+pub fn correction(checks: &[NewCheck], facts: &Facts, outside: bool) -> Option<String> {
     let mut parts = Vec::new();
     for check in checks.iter().filter(|check| check.answer == CheckAnswer::Yes) {
         parts.push(check.question.correction().to_owned());
     }
     if !parts.is_empty() {
-        parts.push(DO_IT_NOW.to_owned());
+        parts.push(if facts.tools.is_empty() { SAY_IT } else { DO_IT_NOW }.to_owned());
     }
     for check in checks.iter().filter(|check| check.answer == CheckAnswer::NotMet) {
         parts.push(check.question.correction().to_owned());

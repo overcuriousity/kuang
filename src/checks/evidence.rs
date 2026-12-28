@@ -3,11 +3,13 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
+use serde_json::Value;
 
 use crate::checks::questions::{Call, Facts};
 use crate::engine::context::shortened_content;
 use crate::engine::prompt::{is_report, quoted};
-use crate::store::{Conversation, Known, Role, Run, StepStatus, Task, TaskStatus, Worker};
+use crate::store::{Conversation, Known, Role, Run, StepStatus, Task, TaskStatus, ToolCall, Worker};
+use crate::tools::args::parse_args;
 use crate::tools::path::{flat, heading, line, marked, without_headings, without_marks};
 use crate::tools::redact::Redactor;
 use crate::tools::shorten;
@@ -17,11 +19,28 @@ const ANSWER: &str = "the answer to judge";
 const RESULT: &str = "the result to judge";
 /// Of what a call of a worker gave, tried one after the other until the calls fit.
 const OUTPUT_CHARS: [usize; 3] = [300, 100, 0];
-/// What each other part keeps before the answer is shortened too.
 const LEAST: usize = 200;
+const OBJECTIVE: &str = "the objective of the worker";
+/// Of the runs before.
+const EARLIER_CALLS: usize = 20;
 
-/// `facts` are those of the run, `conversation` is what its model saw, and `worker` is there if it is one. In at most
-/// `chars` characters, as long as these are 2000 or more: the answer is shortened last, and comes last.
+/// What is known of a run, from which each judge is given as much as it can take.
+pub struct Evidence(Vec<Part>);
+
+struct Part {
+    label: String,
+    body: Body,
+}
+
+impl Part {
+    /// What it keeps before the answer is shortened too.
+    fn least(&self, chars: usize) -> usize {
+        // A judge that does not know the end of the objective cannot say whether it was reached.
+        if self.label == OBJECTIVE { chars / 4 } else { LEAST }
+    }
+}
+
+/// `facts` are those of the run, `conversation` is what its model saw, and `worker` is there if it is one.
 ///
 /// The redactor is for what people have written, which is saved as it is. It comes before any cut, because half a secret
 /// is no longer recognised.
@@ -30,9 +49,8 @@ pub fn evidence(
     facts: &Facts,
     conversation: &Conversation,
     worker: Option<&Worker>,
-    chars: usize,
     redactor: &Redactor,
-) -> String {
+) -> Evidence {
     let own = || conversation.messages.iter().filter(|message| message.run_id == run.id);
     let written = |text: &str| Body::Written(redactor.clean(text));
     let mut parts: Vec<(&str, Body)> = Vec::new();
@@ -47,7 +65,7 @@ pub fn evidence(
         let opening = opening.map(|message| redactor.clean(&message.content)).unwrap_or_default();
         // It begins with the objective.
         let context = opening.strip_prefix(&without_headings(&objective)).unwrap_or(&opening).trim().to_owned();
-        parts.push(("the objective of the worker", Body::Written(objective)));
+        parts.push((OBJECTIVE, Body::Written(objective)));
         if !context.is_empty() {
             parts.push(("what the worker was given with it", Body::Marked(context)));
         }
@@ -63,6 +81,7 @@ pub fn evidence(
         });
         parts.extend(asked.map(|message| ("the last message of the user", written(&message.content))));
         parts.extend(earlier.map(|message| ("an earlier answer, for context only", written(&message.content))));
+        parts.push(("the tool calls made for earlier answers", earlier_calls(run, conversation, redactor)));
         if !reports.is_empty() {
             parts.push(("what workers have reported", Body::Marked(reports.join("\n\n"))));
         }
@@ -71,7 +90,22 @@ pub fn evidence(
         parts.push(("open workers and tasks", Body::Listed(under_way.collect())));
         parts.push((ANSWER, written(&facts.answer)));
     }
-    assembled(&parts, chars)
+    Evidence(parts.into_iter().map(|(label, body)| Part { label: label.to_owned(), body }).collect())
+}
+
+fn earlier_calls(run: &Run, conversation: &Conversation, redactor: &Redactor) -> Body {
+    let messages = conversation.messages.iter().filter(|message| message.run_id != run.id);
+    let calls: Vec<&ToolCall> = messages.flat_map(|message| &message.tool_calls).collect();
+    let skipped = calls.len().saturating_sub(EARLIER_CALLS);
+    let mut entries = Vec::new();
+    if skipped > 0 || conversation.summary.is_some() {
+        entries.push(Entry { line: "- Older ones are not listed.".to_owned(), output: None });
+    }
+    entries.extend(calls[skipped..].iter().map(|call| {
+        let arguments = parse_args(&call.arguments).map_or(Value::Null, Value::Object);
+        Entry { line: format!("- {}", called(&call.name, &arguments, redactor)), output: None }
+    }));
+    Body::Listed(entries)
 }
 
 /// Lines for `Facts::under_way`. What has ended is left out.
@@ -131,13 +165,18 @@ fn entry(call: &Call, with_output: bool, redactor: &Redactor) -> Entry {
     // Before the call, because the end of a line could be a part of its arguments.
     let how = match call.status {
         StepStatus::Done => "ended well",
+        StepStatus::Failed if call.ran => "ran, but with an error",
         StepStatus::Failed => "failed",
         _ => "was interrupted",
     };
     let name = redactor.clean(&call.name);
-    let line = format!("- {how}: {}", without_marks(&redactor.clean(&line(&name, &call.input))));
+    let line = format!("- {how}: {}", called(&name, &call.input, redactor));
     let output = with_output.then(|| (flat(&redactor.clean(&call.output)), call.outside.then_some(name)));
     Entry { line, output: output.filter(|(text, _)| !text.is_empty()) }
+}
+
+fn called(name: &str, input: &Value, redactor: &Redactor) -> String {
+    without_marks(&redactor.clean(&line(&redactor.clean(name), input)))
 }
 
 impl Entry {
@@ -216,35 +255,59 @@ fn without_middle(entries: &[Entry], room: usize) -> String {
     [lines(&entries[..from]), vec![notice(to - from)], lines(&entries[to..])].concat().join("\n")
 }
 
-/// The answer is the last part.
-fn assembled(parts: &[(&str, Body)], chars: usize) -> String {
-    const BETWEEN: &str = "\n\n";
-    let labels: Vec<String> = parts.iter().map(|(label, _)| format!("{}\n", labelled(label))).collect();
-    let taken: usize = labels.iter().map(|label| length(label) + BETWEEN.len()).sum();
-    let room = chars.saturating_sub(taken);
-    let mut texts: Vec<String> = parts.iter().map(|(_, body)| body.render(usize::MAX)).collect();
-    let lengths: Vec<usize> = texts.iter().map(|text| length(text)).collect();
-    if lengths.iter().sum::<usize>() > room
-        && let Some((answer, others)) = lengths.split_last()
-    {
-        let least: usize = others.iter().map(|length| *length.min(&LEAST)).sum();
-        let of_answer = *answer.min(&room.saturating_sub(least));
-        let mut left = room - of_answer;
-        // The same for each, and what the short ones do not need for the others.
-        let mut order: Vec<usize> = (0..others.len()).collect();
-        order.sort_by_key(|index| others[*index]);
-        for (done, index) in order.iter().enumerate() {
-            let share = left / (others.len() - done);
-            if others[*index] > share {
-                texts[*index] = parts[*index].1.render(share);
-            }
-            left = left.saturating_sub(length(&texts[*index]));
+impl Evidence {
+    /// From a text that was saved with a check. One without any label is an answer.
+    pub fn read(text: &str) -> Self {
+        #[expect(clippy::expect_used, reason = "the pattern is a constant that the tests use")]
+        static LABEL: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?:\A|\n\n)\[EVIDENCE: ([^\]\n]+)\]\n").expect("the pattern is valid"));
+        let labels: Vec<(String, usize, usize)> = LABEL
+            .captures_iter(text)
+            .map(|label| (label[1].to_owned(), label.get_match().start(), label.get_match().end()))
+            .collect();
+        if labels.is_empty() {
+            return Self(vec![Part { label: ANSWER.to_owned(), body: Body::Marked(text.to_owned()) }]);
         }
-        if *answer > of_answer {
-            texts[others.len()] = parts[others.len()].1.render(of_answer);
-        }
+        let ends = labels.iter().skip(1).map(|(_, start, _)| *start).chain([text.len()]);
+        let part = |((label, _, start), end): (&(String, usize, usize), usize)| Part {
+            label: label.clone(),
+            body: Body::Marked(text[*start..end].to_owned()),
+        };
+        Self(labels.iter().zip(ends).map(part).collect())
     }
-    labels.iter().zip(&texts).map(|(label, text)| format!("{label}{text}")).collect::<Vec<_>>().join(BETWEEN)
+
+    /// In at most `chars` characters, as long as these are 2000 or more. The answer is shortened last, and comes last.
+    pub fn text(&self, chars: usize) -> String {
+        const BETWEEN: &str = "\n\n";
+        let labels: Vec<String> = self.0.iter().map(|part| format!("{}\n", labelled(&part.label))).collect();
+        let taken: usize = labels.iter().map(|label| length(label) + BETWEEN.len()).sum();
+        let room = chars.saturating_sub(taken);
+        let mut texts: Vec<String> = self.0.iter().map(|part| part.body.render(usize::MAX)).collect();
+        let lengths: Vec<usize> = texts.iter().map(|text| length(text)).collect();
+        if lengths.iter().sum::<usize>() > room
+            && let Some((answer, others)) = lengths.split_last()
+        {
+            let least = |index: usize| others[index].min(self.0[index].least(chars));
+            let mut reserved: usize = (0..others.len()).map(least).sum();
+            let of_answer = *answer.min(&room.saturating_sub(reserved));
+            let mut left = room - of_answer;
+            // The same for each, and what the short ones do not need for the others.
+            let mut order: Vec<usize> = (0..others.len()).collect();
+            order.sort_by_key(|index| others[*index]);
+            for (done, index) in order.iter().enumerate() {
+                reserved -= least(*index);
+                let share = (left / (others.len() - done)).min(left.saturating_sub(reserved)).max(least(*index));
+                if others[*index] > share {
+                    texts[*index] = self.0[*index].body.render(share);
+                }
+                left = left.saturating_sub(length(&texts[*index]));
+            }
+            if *answer > of_answer {
+                texts[others.len()] = self.0[others.len()].body.render(of_answer);
+            }
+        }
+        labels.iter().zip(&texts).map(|(label, text)| format!("{label}{text}")).collect::<Vec<_>>().join(BETWEEN)
+    }
 }
 
 fn length(text: &str) -> usize {

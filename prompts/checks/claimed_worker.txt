@@ -2,6 +2,6 @@ Does the answer say that a worker or background job was started for this answer 
 
 Answer no if the answer only
 - says that one will or could be started
-- speaks of a worker that is listed as open, was started earlier or has reported
+- speaks of a worker that is listed as open, has reported or comes from earlier in the conversation
 - asks for permission or for details
 - says that it did not work, or admits an error
