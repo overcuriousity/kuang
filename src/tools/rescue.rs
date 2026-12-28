@@ -12,9 +12,6 @@ use crate::store::ToolCall;
 use crate::tools::args::{parse_args, read_json};
 use crate::tools::defs::WORKER_DELEGATION;
 
-/// In a text, a tag of this name is more likely to be about something else unless an object of arguments is in it.
-const PLAIN_WORDS: [&str; 2] = ["task", WORKER_DELEGATION];
-
 #[expect(clippy::expect_used, reason = "the patterns are constants, and every test of this module compiles them")]
 fn pattern(source: &str) -> Regex {
     Regex::new(source).expect("the pattern is valid")
@@ -26,6 +23,14 @@ macro_rules! patterns {
     };
 }
 
+mod function;
+mod outside;
+
+pub use outside::{Outside, quoted_from};
+
+/// In a text, a tag of this name is more likely to be about something else unless an object of arguments is in it.
+const PLAIN_WORDS: [&str; 2] = ["task", WORKER_DELEGATION];
+
 patterns! {
     WRAPPER = r"(?is)<\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>(.*?)(?:<\s*/\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>|\[/\w+\])";
     WRAPPER_TAG = r"(?i)<\s*/?\s*(?:\w+:)?\s*(?:tool|function)_calls?\s*>|\[/?TOOL_CALL\]";
@@ -34,8 +39,6 @@ patterns! {
     UNREAD_WRAPPER_END = r"(?i)<\s*/\s*(?:\w+:)?\s*(?:(?:tool|function)_calls|invoke)\s*>";
     TOOL_NAME = r"^\w+\s*";
     FUNCTION_START = r"(?i)<\s*function\s*=\s*[^<>\s]+\s*>";
-    FUNCTION_MARK = r"(?i)<\s*function\s*=\s*([^<>\s]+)\s*>|<\s*parameter\s*=\s*([^<>\s]+)\s*>|(<\s*/\s*parameter\s*>)|(<\s*/\s*function\s*>)";
-    MARK_OF_OTHER_FORMS = r"(?i)tool_call|function_call|invoke|```(?:json|tool)|\[/";
     BACKTICKS_OR_BLANK_LINE = r"`+|\n[ \t\r]*\n";
     TAG_WRAPPER_END = r"(?i)<\s*/\s*(?:\w+:)?\s*(?:tool_call|function_call)\s*>|\[/\w+\]";
     FENCE_END = r"```";
@@ -60,32 +63,12 @@ pub struct Rescued {
     pub call: ToolCall,
     /// The part of the reply the call was read from, byte for byte; shared by the calls of one block.
     pub source: Arc<str>,
+    /// The source up to the first tag that could be its end. A quoted call can seem to go on behind its own.
+    pub shortest: Arc<str>,
+    /// Texts that stand on a page if the call was begun there, wherever it ends.
+    begins: Vec<String>,
     /// Where in the reply this block begins, once for each time that it was written as a call.
     starts: Arc<[usize]>,
-}
-
-/// Text from outside, prepared once to be searched for the sources of many calls.
-pub struct Outside(String);
-
-impl Outside {
-    pub fn new(text: &str) -> Self {
-        Self(without_space(text))
-    }
-
-    /// Whether `source` stands in this text, however either one is wrapped or indented.
-    pub fn quotes(&self, source: &str) -> bool {
-        let source = without_space(source);
-        !source.is_empty() && self.0.contains(&source)
-    }
-}
-
-fn without_space(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
-/// [`Outside::quotes`] for a single call.
-pub fn quoted_from(source: &str, outside: &str) -> bool {
-    Outside::new(outside).quotes(source)
 }
 
 /// The calls written in `content` to tools named in `known`, each only once.
@@ -118,11 +101,15 @@ pub fn rescue_with_source(content: &str, known: &[&str], others: &[&str]) -> Vec
         let call = ToolCall { id: format!("rescue_{id}"), name, arguments };
         let same_block = last.is_some_and(|last| std::ptr::eq(last, source));
         last = Some(source);
-        let (source, starts) = match calls.last().filter(|_| same_block) {
-            Some(before) => (before.source.clone(), before.starts.clone()),
-            None => (source.into(), starts.get(source).map(Vec::as_slice).unwrap_or_default().into()),
+        let begins = outside::begins(content, source, &call.name);
+        let (source, shortest, starts) = match calls.last().filter(|_| same_block) {
+            Some(before) => (before.source.clone(), before.shortest.clone(), before.starts.clone()),
+            None => {
+                let starts = starts.get(source).map(Vec::as_slice).unwrap_or_default();
+                (source.into(), outside::shortest(source).into(), starts.into())
+            }
         };
-        calls.push(Rescued { call, source, starts });
+        calls.push(Rescued { call, source, shortest, begins, starts });
     }
     if !calls.is_empty() {
         let names: Vec<&str> = calls.iter().map(|c| c.call.name.as_str()).collect();
@@ -256,8 +243,6 @@ struct Found<'a, 't> {
 
 /// Each takes the rest of the text, and a broken reply can hold very many.
 const SEARCHES: u32 = 100;
-/// How many bytes are read once more behind functions whose values quote calls in other forms.
-const READ_AGAIN: usize = 4_000_000;
 
 impl<'t> Found<'_, 't> {
     fn knows(&self, name: &str) -> bool {
@@ -287,51 +272,6 @@ impl<'t> Found<'_, 't> {
         let end = value_length(&text[start..]).map(|length| start + length);
         self.searches -= u32::from(end.is_none());
         end
-    }
-
-    /// Which of two blocks quotes the other is decided by which begins first. The values of a function are not escaped,
-    /// so what they quote can seem to go on behind its end; from there the text is read anew.
-    fn all_blocks(&mut self, content: &'t str) -> Vec<Written<'t>> {
-        let marks = marks(&FUNCTION_MARK, content);
-        let names = tag_pattern(&[self.known, self.others].concat());
-        let quotes_other_forms =
-            |text: &str| MARK_OF_OTHER_FORMS.is_match(text) || names.as_ref().is_some_and(|names| names.is_match(text));
-        let mut blocks = Vec::new();
-        let mut rest = self.other_blocks(content).into_iter().peekable();
-        let mut to_read = READ_AGAIN;
-        // How far the blocks go that began before.
-        let mut reach = 0;
-        let mut next = 0;
-        while let Some(more) = marks[next..].iter().position(|mark| matches!(mark.tag, Tag::Call(_))) {
-            let index = next + more;
-            next = index + 1;
-            let start = marks[index].start;
-            while let Some(block) = rest.next_if(|block| start_in(content, block.source) < start) {
-                if block.can_quote() {
-                    reach = reach.max(start_in(content, block.source) + block.source.len());
-                }
-                blocks.push(block);
-            }
-            if start < reach {
-                continue;
-            }
-            let Some(function) = self.function(content, &marks, index) else { continue };
-            let end = start + function.source.len();
-            next = next.max(marks.partition_point(|mark| mark.start < end));
-            let quotes = quotes_other_forms(function.source);
-            blocks.push(function);
-            if !quotes {
-                while rest.next_if(|block| start_in(content, block.source) < end).is_some() {}
-            } else if let Some(left) = to_read.checked_sub(content.len() - end) {
-                to_read = left;
-                rest = self.other_blocks(&content[end..]).into_iter().peekable();
-            } else {
-                blocks.push(nothing(&content[end..]));
-                return blocks;
-            }
-        }
-        blocks.extend(rest);
-        blocks
     }
 
     /// The blocks of every form but `<function=name>`, in the order of the text.
@@ -398,74 +338,6 @@ impl<'t> Found<'_, 't> {
         }
     }
 
-    /// `<function=name><parameter=key>value</parameter></function>`, which begins at this mark. Nothing for a mere
-    /// mention. With anything else in it than parameters it is no call, but neither is what it quotes.
-    fn function(&mut self, content: &'t str, marks: &[Mark<'_>], index: usize) -> Option<Written<'t>> {
-        let Mark { start, end: body_start, tag: Tag::Call(name) } = marks[index] else { return None };
-        let inside = &marks[index + 1..];
-        // Up to the next function, which has an end of its own.
-        let own = &inside[..inside.iter().position(|mark| matches!(mark.tag, Tag::Call(_))).unwrap_or(inside.len())];
-        let last_end = own.iter().rfind(|mark| mark.tag == Tag::CallEnd).map(|mark| mark.end);
-        let first = inside.first().filter(|mark| content[body_start..mark.start].trim().is_empty());
-        let body = content[body_start..].trim_start();
-        let (args, end) = match first.map(|mark| mark.tag) {
-            Some(Tag::Parameter(_)) => match self.function_parameters(content, inside, own) {
-                Some((args, end)) => (Some(args), end),
-                None => (None, content.len()),
-            },
-            Some(Tag::CallEnd) => (Some(Map::new()), inside[0].end),
-            _ if VALUE_START.is_match(body) => match self.value_end(content, content.len() - body.len()) {
-                Some(value) => {
-                    let closing = own.iter().find(|mark| mark.tag == Tag::CallEnd && mark.start >= value);
-                    (None, closing.map_or(value, |mark| mark.end))
-                }
-                None => (None, content.len()),
-            },
-            _ => match last_end {
-                Some(end) => (None, end),
-                None if has_parameter(own) => (None, inside.get(own.len()).map_or(content.len(), |mark| mark.start)),
-                None => return None,
-            },
-        };
-        let source = &content[start..end];
-        Some(match args.filter(|_| self.knows(name)) {
-            Some(args) => Written { name: name.to_owned(), arguments: Value::Object(args).to_string(), source },
-            None => nothing(source),
-        })
-    }
-
-    /// The parameters that `marks` begin with and where their function ends. `own` are the marks before the next
-    /// function. A value can hold tags of any kind: those that belong together are left out first, and if no end is
-    /// found that way, some were only mentioned.
-    fn function_parameters(
-        &mut self,
-        content: &str,
-        marks: &[Mark<'_>],
-        own: &[Mark<'_>],
-    ) -> Option<(Map<String, Value>, usize)> {
-        if self.searches == 0 {
-            return None;
-        }
-        let paired = closing_parameters(content, marks, true);
-        self.searches -= u32::from(paired.is_none());
-        let mut values = paired.or_else(|| closing_parameters(content, own, false))?;
-        // An end that no function before it needs is a part of the last value too.
-        let (_, closing) = values.last_mut()?;
-        let after = marks.get(*closing + 1..)?;
-        let more = &after[..after.iter().position(|mark| matches!(mark.tag, Tag::Call(_))).unwrap_or(after.len())];
-        if let Some(later) = (0..more.len()).rfind(|at| follows(content, more, *at) == Some(Tag::CallEnd)) {
-            *closing += 1 + later;
-        }
-        let end = marks.get(*closing + 1)?.end;
-        let mut args = Map::new();
-        for (opening, closing) in values {
-            let Tag::Parameter(name) = marks[opening].tag else { continue };
-            let value = &content[marks[opening].end..marks[closing].start];
-            args.insert(name.to_owned(), without_outer_breaks(value).into());
-        }
-        Some((args, end))
-    }
-
     /// `{"name": …, "arguments": …}`, `{"function": {…}}` or a list of either; `true` if it held a call.
     fn json_body(&mut self, body: &str, source: &'t str) -> bool {
         let Some(data) = read_json(body.trim()) else { return false };
@@ -508,13 +380,23 @@ impl<'t> Found<'_, 't> {
             let Some(more) = marks[end..].iter().position(|m| m.tag == Tag::CallEnd) else { break };
             end += more;
             from = end + 1;
-            let Some(opener) = last_invoke(&marks[first..end]) else { continue };
+            let Some(mut opener) = last_invoke(&marks[first..end]) else { continue };
+            if opener.index > 0 {
+                match self.outer_invoke(body, &marks[first..]) {
+                    Ok(Some(outer)) => opener = outer,
+                    Ok(None) => {}
+                    Err(()) => {
+                        self.add_nothing(&body[marks[first].start..]);
+                        return held_a_call;
+                    }
+                }
+            }
             let (index, start) = (first + opener.index, marks[first + opener.index].start);
             let params_start = marks[index].end;
             let (args, call_end) = if opener.quotes_others {
-                let (args, used, call_end) = nested_parameters(body, &marks[index + 1..]);
-                from = index + 1 + used;
-                (args, call_end)
+                let nested = nested_parameters(body, &marks[index + 1..]);
+                from = index + 1 + nested.used;
+                (nested.args, nested.end)
             } else {
                 let args = PARAMETER
                     .captures_iter(&body[params_start..marks[end].start])
@@ -534,6 +416,21 @@ impl<'t> Found<'_, 't> {
         }
         self.unfinished_invokes(body, marks.get(from..).unwrap_or_default());
         held_a_call
+    }
+
+    /// The first call of `marks`, if the end that is left once all that is in its values has one is its own. A mere
+    /// mention has none. An error when that was searched for too often.
+    fn outer_invoke<'a>(&mut self, body: &str, marks: &[Mark<'a>]) -> Result<Option<Opener<'a>>, ()> {
+        let Some(Mark { tag: Tag::Call(name), .. }) = marks.first() else { return Ok(None) };
+        if !has_parameter(marks.get(1..2).unwrap_or_default()) {
+            return Ok(None);
+        }
+        if self.searches == 0 {
+            return Err(());
+        }
+        let ended = nested_parameters(body, &marks[1..]).ended;
+        self.searches -= u32::from(!ended);
+        Ok(ended.then_some(Opener { index: 0, name, quotes_others: true }))
     }
 
     /// Those without an end. One goes as far as its last whole parameter, or to the end of the text if a value has no
@@ -803,57 +700,6 @@ fn marks<'a>(pattern: &Regex, text: &'a str) -> Vec<Mark<'a>> {
         .collect()
 }
 
-/// What stands directly behind the end of a parameter.
-fn follows<'a>(content: &str, marks: &[Mark<'a>], at: usize) -> Option<Tag<'a>> {
-    let (end, next) = (marks.get(at)?, marks.get(at + 1)?);
-    let directly = end.tag == Tag::ParameterEnd && content[end.end..next.start].trim().is_empty();
-    directly.then_some(next.tag)
-}
-
-/// The opening and the closing mark of each parameter of a function, whose end is the mark behind the last one. A value
-/// ends only where another parameter or the end of the function follows. If `paired`, tags in it that open are taken
-/// to be closed there too.
-fn closing_parameters(content: &str, marks: &[Mark<'_>], paired: bool) -> Option<Vec<(usize, usize)>> {
-    let mut values = Vec::new();
-    let mut opening = 0;
-    let mut inner: Vec<Tag<'_>> = Vec::new();
-    for (index, mark) in marks.iter().enumerate().skip(1) {
-        match mark.tag {
-            Tag::Call(_) | Tag::Parameter(_) if paired && index > opening => inner.push(mark.tag),
-            Tag::CallEnd => {
-                inner.pop_if(|tag| matches!(tag, Tag::Call(_)));
-            }
-            Tag::ParameterEnd => {
-                if let Some(at) = inner.iter().rposition(|tag| matches!(tag, Tag::Parameter(_))) {
-                    inner.truncate(at);
-                    continue;
-                }
-                match follows(content, marks, index) {
-                    Some(Tag::Parameter(_)) => {
-                        values.push((opening, index));
-                        opening = index + 1;
-                    }
-                    Some(Tag::CallEnd) => {
-                        values.push((opening, index));
-                        return Some(values);
-                    }
-                    _ => continue,
-                }
-                // Opening tags of functions in it were only mentioned.
-                inner.clear();
-            }
-            Tag::Call(_) | Tag::Parameter(_) => {}
-        }
-    }
-    None
-}
-
-/// A line break after the opening tag and one before the closing tag belong to the form.
-fn without_outer_breaks(value: &str) -> &str {
-    let value = value.strip_prefix("\r\n").or_else(|| value.strip_prefix('\n')).unwrap_or(value);
-    value.strip_suffix("\r\n").or_else(|| value.strip_suffix('\n')).unwrap_or(value)
-}
-
 struct Opener<'a> {
     /// Which of the marks it is.
     index: usize,
@@ -896,15 +742,24 @@ fn last_invoke<'a>(marks: &[Mark<'a>]) -> Option<Opener<'a>> {
     undecided.or(last)
 }
 
-/// The whole parameters of a call whose values hold other calls, how many marks belong to it and where it ends.
+/// The whole parameters of a call whose values hold other calls.
+struct Nested {
+    args: Map<String, Value>,
+    /// How many marks belong to it.
+    used: usize,
+    end: usize,
+    /// It has an end of its own.
+    ended: bool,
+}
+
 /// A call without an end takes all of the text, so that nothing it quotes is run.
-fn nested_parameters(text: &str, marks: &[Mark<'_>]) -> (Map<String, Value>, usize, usize) {
+fn nested_parameters(text: &str, marks: &[Mark<'_>]) -> Nested {
     let mut args = Map::new();
     let mut open = Vec::new();
     let mut value = ("", 0);
     for (index, mark) in marks.iter().enumerate() {
         match mark.tag {
-            Tag::Call(_) if open.is_empty() => return (args, index, mark.start),
+            Tag::Call(_) if open.is_empty() => return Nested { args, used: index, end: mark.start, ended: false },
             Tag::Call(_) => open.push(mark.tag),
             Tag::Parameter(name) => {
                 if open.is_empty() {
@@ -920,13 +775,13 @@ fn nested_parameters(text: &str, marks: &[Mark<'_>]) -> (Map<String, Value>, usi
                     args.insert(value.0.trim().to_owned(), text[value.1..mark.start].trim().into());
                 }
             }
-            Tag::CallEnd if open.is_empty() => return (args, index + 1, mark.end),
+            Tag::CallEnd if open.is_empty() => return Nested { args, used: index + 1, end: mark.end, ended: true },
             Tag::CallEnd => {
                 open.pop_if(|tag| matches!(tag, Tag::Call(_)));
             }
         }
     }
-    (args, marks.len(), text.len())
+    Nested { args, used: marks.len(), end: text.len(), ended: false }
 }
 
 /// An opening or closing tag with the name of a tool.

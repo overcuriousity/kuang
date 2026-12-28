@@ -187,7 +187,7 @@ impl Engine {
             let tasks = frame.tasks.iter().filter(|tasks| tasks.outside).map(|tasks| tasks.text.as_str());
             let outside: Vec<&str> = summary.chain(messages).chain(tasks).collect();
             let outside = Outside::new(&outside.join("\n"));
-            found.retain(|found| !outside.quotes(&found.source));
+            found.retain(|found| !found.is_from(&outside));
         }
         let quotes = found.len() < all;
         (found, quotes)
