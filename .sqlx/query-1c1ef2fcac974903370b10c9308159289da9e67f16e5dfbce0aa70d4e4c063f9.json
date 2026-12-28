@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO vectors (kind, item, model, vector) VALUES (?, ?, ?, ?)\n             ON CONFLICT (kind, item) DO UPDATE SET model = excluded.model, vector = excluded.vector",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "1c1ef2fcac974903370b10c9308159289da9e67f16e5dfbce0aa70d4e4c063f9"
+}

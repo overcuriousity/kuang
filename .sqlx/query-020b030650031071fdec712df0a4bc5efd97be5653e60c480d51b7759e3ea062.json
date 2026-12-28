@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT item, vector FROM vectors v\n               WHERE kind = ?1 AND model = ?2\n                 AND CASE ?1\n                     WHEN 'memory' THEN EXISTS (SELECT 1 FROM memories WHERE id = v.item AND state = 'active')\n                     WHEN 'skill' THEN\n                       EXISTS (SELECT 1 FROM skills WHERE id = v.item AND state = 'active' AND version_id IS NOT NULL)\n                     ELSE TRUE END\n               ORDER BY item",
+  "describe": {
+    "columns": [
+      {
+        "name": "item",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "vectors",
+            "name": "item"
+          }
+        }
+      },
+      {
+        "name": "vector",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "vectors",
+            "name": "vector"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "020b030650031071fdec712df0a4bc5efd97be5653e60c480d51b7759e3ea062"
+}

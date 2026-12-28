@@ -4,6 +4,7 @@ pub mod changes;
 mod checks;
 mod clean_files;
 mod firing;
+pub mod index;
 mod measure;
 pub mod memories;
 mod messages;

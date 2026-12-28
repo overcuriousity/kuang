@@ -42,7 +42,7 @@ pub(super) const TIMEOUTS: Timeouts =
     Timeouts { connect: Duration::from_secs(10), idle: Duration::from_secs(120), total: Duration::from_secs(300) };
 
 /// The address requests go to: `base` followed by `path`. `server` is what errors call it.
-pub(super) fn endpoint(server: &str, base: Option<Url>, path: &[&str]) -> Result<Url, Error> {
+pub(crate) fn endpoint(server: &str, base: Option<Url>, path: &[&str]) -> Result<Url, Error> {
     let unusable = || Error::Config(format!("Set base_url for {server} to an http or https address."));
     let mut url = base.ok_or_else(unusable)?;
     // Such addresses are often given with the version, so it is not added a second time.
@@ -53,22 +53,23 @@ pub(super) fn endpoint(server: &str, base: Option<Url>, path: &[&str]) -> Result
 }
 
 /// The header most servers take a key in.
-pub(super) fn bearer(key: &str) -> (HeaderName, String) {
+pub(crate) fn bearer(key: &str) -> (HeaderName, String) {
     (AUTHORIZATION, format!("Bearer {key}"))
 }
 
-pub(super) struct Http {
+pub(crate) struct Http {
     client: reqwest::Client,
     url: Url,
     key: Option<Secret>,
     idle: Duration,
     refuses_schemas: AtomicBool,
     logs_reasons: bool,
+    logs_refusals: bool,
 }
 
 impl Http {
     /// `server` is what errors call it; `key_header` says how this kind of server wants to be given the key.
-    pub(super) fn new(
+    pub(crate) fn new(
         server: &str,
         key: Option<&Secret>,
         url: Url,
@@ -101,12 +102,18 @@ impl Http {
             idle: timeouts.idle,
             refuses_schemas: AtomicBool::new(false),
             logs_reasons: true,
+            logs_refusals: true,
         })
     }
 
     /// The server's own words about a refusal, which can repeat what it was sent, stay out of the log.
     pub(super) fn without_reasons(self) -> Self {
         Self { logs_reasons: false, ..self }
+    }
+
+    /// The caller logs what fails, because it knows whether that is new.
+    pub(crate) fn silent(self) -> Self {
+        Self { logs_refusals: false, ..self }
     }
 
     /// The host and port, as a person would name the server.
@@ -130,7 +137,7 @@ impl Http {
         self.client.get(url).timeout(PROBE).send().await.is_ok()
     }
 
-    pub(super) async fn post(&self, body: &Value) -> Result<Reading, LlmError> {
+    pub(crate) async fn post(&self, body: &Value) -> Result<Reading, LlmError> {
         let response = self.client.post(self.url.clone()).json(body).send().await.map_err(send_error)?;
         if !response.status().is_success() {
             return Err(self.refusal(response).await);
@@ -208,13 +215,15 @@ impl Http {
         // Not the whole body, because some servers repeat the request in it.
         let (kind, reason) = self.named_error(&body);
         let reason = reason.filter(|_| self.logs_reasons);
-        tracing::warn!(
-            host = self.host(),
-            status = status.as_u16(),
-            kind,
-            reason,
-            "the model server refused a request"
-        );
+        if self.logs_refusals {
+            tracing::warn!(
+                host = self.host(),
+                status = status.as_u16(),
+                kind,
+                reason,
+                "the model server refused a request"
+            );
+        }
         match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => LlmError::Unauthorized,
             StatusCode::TOO_MANY_REQUESTS => LlmError::RateLimited { retry_after },
@@ -241,7 +250,7 @@ impl Http {
 }
 
 /// The body of an answer as it arrives.
-pub(super) struct Reading {
+pub(crate) struct Reading {
     response: Response,
     idle: Duration,
     answering: bool,
@@ -255,7 +264,7 @@ impl Reading {
 
     /// Appends what arrives next to `buffer`; `false` when nothing more will come.
     /// `complete` says that the answer already has its ending, so a lost connection costs nothing.
-    pub(super) async fn read_into(&mut self, buffer: &mut Vec<u8>, complete: bool) -> Result<bool, LlmError> {
+    pub(crate) async fn read_into(&mut self, buffer: &mut Vec<u8>, complete: bool) -> Result<bool, LlmError> {
         // A server may spend minutes on the prompt after its opening events, so only the total applies until then.
         let next = if self.answering {
             match tokio::time::timeout(self.idle, self.response.chunk()).await {
@@ -314,7 +323,7 @@ fn send_error(e: reqwest::Error) -> LlmError {
     }
 }
 
-pub(super) fn bad(what: &str) -> LlmError {
+pub(crate) fn bad(what: &str) -> LlmError {
     LlmError::BadResponse(format!("The model server's answer could not be read ({what}). Try again."))
 }
 

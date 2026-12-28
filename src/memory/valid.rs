@@ -128,7 +128,7 @@ fn has_whole_words(text: &str, place: &Range<usize>) -> bool {
 }
 
 /// Of a script that puts no spaces between words, so that nothing shows where one ends.
-fn is_without_spaces(c: char) -> bool {
+pub(super) fn is_without_spaces(c: char) -> bool {
     static SCRIPTS: LazyLock<Regex> =
         LazyLock::new(|| pattern(r"[\p{Han}\p{Hiragana}\p{Katakana}\p{Thai}\p{Lao}\p{Khmer}\p{Myanmar}ー]"));
     SCRIPTS.is_match(c.encode_utf8(&mut [0; 4]))

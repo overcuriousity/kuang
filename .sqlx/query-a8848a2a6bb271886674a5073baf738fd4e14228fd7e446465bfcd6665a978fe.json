@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.id AS \"id!\",\n                              s.name || char(10) || v.summary || char(10) || v.documentation AS \"text!: String\"\n                       FROM skills s JOIN skill_versions v ON v.id = s.version_id\n                       WHERE s.state = 'active'\n                         AND NOT EXISTS (SELECT 1 FROM vectors WHERE kind = 'skill' AND item = s.id AND model = ?)\n                       ORDER BY s.id LIMIT ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "text!: String",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "a8848a2a6bb271886674a5073baf738fd4e14228fd7e446465bfcd6665a978fe"
+}

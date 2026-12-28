@@ -11,6 +11,7 @@ pub use super::AskedBy as Asked;
 use super::Store;
 pub use super::changes::Source;
 use super::changes::{Changed, Kind, NewChange, What, before_last, record};
+use super::index::{Indexed, drop_words, set_words};
 use crate::error::Error;
 use crate::memory::valid::sameness;
 
@@ -337,19 +338,23 @@ pub(super) async fn standing(db: &mut SqliteConnection, id: i64) -> Result<Optio
     find(db, id).await?.map(|memory| written(memory.standing())).transpose()
 }
 
-/// Only for `record`.
+/// Only for `record`. The words of a memory are in the index exactly while it is active.
 pub(super) async fn set_standing(db: &mut SqliteConnection, id: i64, standing: &Value) -> Result<(), Error> {
     let Standing { state, stated, replaced_by } = read(standing)?;
-    sqlx::query!(
-        "UPDATE memories SET state = ?, stated = ?, replaced_by = ? WHERE id = ?",
+    let content = sqlx::query_scalar!(
+        "UPDATE memories SET state = ?, stated = ?, replaced_by = ? WHERE id = ? RETURNING content",
         state,
         stated,
         replaced_by,
         id
     )
-    .execute(db)
+    .fetch_one(&mut *db)
     .await?;
-    Ok(())
+    if state == MemoryState::Active {
+        set_words(db, Indexed::Memory, id, &content).await
+    } else {
+        drop_words(db, Indexed::Memory, id).await
+    }
 }
 
 /// What becomes of a memory when the change that added it is undone.

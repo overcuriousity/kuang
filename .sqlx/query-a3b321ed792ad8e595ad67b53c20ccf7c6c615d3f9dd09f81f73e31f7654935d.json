@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT rowid / ?2 AS \"item!: i64\" FROM words\n               WHERE words MATCH ?1 AND rowid % ?2 = ?3 AND (?4 IS NULL OR rowid / ?2 < ?4)\n                 AND EXISTS (SELECT 1 FROM messages m JOIN threads t ON t.id = m.thread_id\n                                                      JOIN oc_users u ON u.id = t.user_id\n                             WHERE m.id = words.rowid / ?2 AND t.origin <> 'worker'\n                               AND u.username = ?5 COLLATE NOCASE)\n               ORDER BY bm25(words), rowid DESC LIMIT ?6",
+  "describe": {
+    "columns": [
+      {
+        "name": "item!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "a3b321ed792ad8e595ad67b53c20ccf7c6c615d3f9dd09f81f73e31f7654935d"
+}

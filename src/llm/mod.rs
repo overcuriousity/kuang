@@ -1,6 +1,6 @@
 mod anthropic;
 mod decision;
-mod http;
+pub(crate) mod http;
 mod object;
 mod openai;
 mod pool;
