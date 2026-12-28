@@ -19,7 +19,7 @@ use crate::engine::{Engine, Runner};
 use crate::error::Error;
 use crate::store::{Changes, Standing, Store};
 
-/// How often it looks when nothing is due, so that a changed clock is noticed, and for workers left behind.
+/// How often it looks when nothing is due, so that a changed clock is noticed, and for runs left behind.
 const LONGEST: Duration = Duration::from_secs(60);
 const AFTER_AN_ERROR: Duration = Duration::from_secs(5);
 
@@ -187,9 +187,10 @@ impl Rounds {
         Ok(Duration::try_from(due - OffsetDateTime::now_utc()).unwrap_or_default().min(look))
     }
 
-    /// The thread of a worker rests when the database fails, and nobody writes to it who would wake it.
+    /// A thread rests when the database fails. Nobody writes to the thread of a worker who would wake it, and to a chat
+    /// with a report or a reminder perhaps for days.
     async fn take_up_again(&self) -> Result<(), Error> {
-        for thread in self.parts.store.busy_worker_threads().await? {
+        for thread in self.parts.store.busy_threads().await? {
             self.parts.runner.wake(thread);
         }
         Ok(())

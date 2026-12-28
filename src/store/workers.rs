@@ -439,16 +439,6 @@ impl Store {
         })
     }
 
-    /// The threads of workers that have started and not ended.
-    pub async fn busy_worker_threads(&self) -> Result<Vec<i64>, Error> {
-        Ok(sqlx::query_scalar!(
-            "SELECT thread_id FROM runs INDEXED BY runs_open WHERE kind = 'worker' AND status IN ('queued','running','waiting')
-             ORDER BY id"
-        )
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
     /// The workers of all workflows that have not ended.
     pub async fn standings(&self) -> Result<Vec<Standing>, Error> {
         Ok(sqlx::query_as!(

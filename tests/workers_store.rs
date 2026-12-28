@@ -143,16 +143,18 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn the_threads_of_all_open_workers_that_have_started_are_busy() {
+async fn the_threads_of_all_runs_that_have_started_and_not_ended_are_busy() {
     let f = fixture().await;
-    let mut threads = Vec::new();
+    // A second run of the chat does not name it twice.
+    f.t.store.enqueue(f.thread, message(Role::User, "go")).await.unwrap();
+    let mut threads = vec![f.thread];
     for status in ["held", "queued", "running", "waiting", "done"] {
         let worker = f.spawn(status, &[]).await;
         let query = "UPDATE runs SET status = ? WHERE id = ?";
         sqlx::query(query).bind(status).bind(worker).execute(&f.t.pool).await.unwrap();
         threads.push(f.thread_of(worker).await);
     }
-    assert_eq!(f.t.store.busy_worker_threads().await.unwrap(), threads[1..4]);
+    assert_eq!(f.t.store.busy_threads().await.unwrap(), [threads[0], threads[2], threads[3], threads[4]]);
 }
 
 #[tokio::test]

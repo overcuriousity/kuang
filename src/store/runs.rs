@@ -55,6 +55,16 @@ impl Store {
         Ok(rows.into_iter().map(|row| (row.id, row.thread_id)).collect())
     }
 
+    /// The threads with a run that has not ended.
+    pub async fn busy_threads(&self) -> Result<Vec<i64>, Error> {
+        Ok(sqlx::query_scalar!(
+            "SELECT DISTINCT thread_id FROM runs INDEXED BY runs_open WHERE status IN ('queued','running','waiting')
+             ORDER BY thread_id"
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn open_runs_in(&self, thread: i64) -> Result<Vec<i64>, Error> {
         Ok(sqlx::query_scalar!(
             r#"SELECT id AS "id!" FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting')

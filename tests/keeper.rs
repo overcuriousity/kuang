@@ -580,6 +580,38 @@ async fn a_worker_left_behind_by_a_database_failure_is_taken_up_again() {
 }
 
 #[tokio::test]
+async fn a_report_left_behind_in_a_chat_by_a_database_failure_is_taken_up_again() {
+    let f = engine().await;
+    let (chat, [worker]) = chat_with(&f, ["Dig"]).await;
+    answer(&f, &chat).await;
+    f.server.reply(Reply::Text("It is dug.".into()));
+    refuse(&f, "no_starts", "UPDATE ON runs WHEN NEW.kind = 'chat' AND NEW.status IN ('running', 'failed')").await;
+    let _service = resumed(&f).await;
+    f.ended(worker).await;
+    let report = loop {
+        if let Some(run) = f.store.store.next_run(f.thread).await.unwrap() {
+            break run.id;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    // Until its thread rests.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    allow(&f, "no_starts").await;
+    f.store.store.nudge();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(status(&f, report).await, RunStatus::Queued);
+    f.server.reply(Reply::Text("Your bed is dug.".into()));
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+
+    let report = f.ended(report).await;
+    assert_eq!(report.status, RunStatus::Done);
+    assert_eq!(f.last(&report).await.content, "Your bed is dug.");
+}
+
+#[tokio::test]
 async fn looking_for_workers_left_behind_does_not_disturb_the_others() {
     let mut f = engine_with(|s| s.workers.parallel = 1).await;
     let (chat, workers) = chat_with(&f, ["a", "b"]).await;
