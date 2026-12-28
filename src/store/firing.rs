@@ -14,7 +14,7 @@ use crate::background::schedule::Schedule;
 use crate::config::Settings;
 use crate::engine::prompt::{quoted, shown};
 use crate::error::Error;
-use crate::tools::path::marked;
+use crate::tools::path::{marked, without_headings};
 use crate::tools::shorten;
 
 pub(crate) const FIRED: &str = "fired";
@@ -301,7 +301,7 @@ fn objective(task: &TaskRow, timezone: &str) -> String {
     let times = if task.fired == 1 { "time" } else { "times" };
     let mut text = format!("{prompt}\n\nThis task has run {} {times}, last on {}.", task.fired, local(last, timezone));
     if let Some(result) = &task.last_result {
-        let result = shorten(result, RESULT_CHARS);
+        let result = without_headings(&shorten(result, RESULT_CHARS));
         let result = if task.result_outside { marked("last result", &result) } else { result };
         text.push_str(&format!(" Last result: {result}"));
     }
@@ -434,6 +434,8 @@ pub(super) async fn tell(
     now: OffsetDateTime,
 ) -> Result<Changes, Error> {
     let thread = task.thread_id;
+    // The model reads it too, in the conversation.
+    let text = without_headings(&text);
     let run = sqlx::query_as!(
         Run,
         r#"INSERT INTO runs (thread_id, kind, status, outside, created_at, ended_at)

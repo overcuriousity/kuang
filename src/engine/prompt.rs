@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use crate::error::Error;
 use crate::store::{RunStatus, Summary, Task, WorkerState};
 use crate::tools::defs::{TASK, TOOL_NAMES, ToolDef, WORKER_DELEGATION};
-use crate::tools::path::{marked, one_line, without_marks};
+use crate::tools::path::{marked, one_line, without_headings, without_marks};
 use crate::tools::tasks::standing;
 use crate::tools::{shorten, translate};
 
@@ -339,7 +339,7 @@ impl WorkerTexts {
         parts.extend(opening.context.map(str::to_owned));
         parts.extend(opening.needs.iter().map(|need| match need.result() {
             Some(text) => {
-                let text = passed_on(need, shorten(text, RESULT_CHARS));
+                let text = passed_on(need, &shorten(text, RESULT_CHARS));
                 format!("Result of worker {} ({}):\n{text}", need.worker, quoted(&need.objective))
             }
             None => format!("Worker {} ended without a result: {}.", need.worker, reason(need)),
@@ -421,7 +421,7 @@ fn notes(worker: i64) -> String {
 
 fn reason(worker: &WorkerState) -> String {
     match (&worker.error, worker.status) {
-        (Some(error), _) => shorten(error.trim_end_matches('.'), REASON_CHARS),
+        (Some(error), _) => without_headings(&shorten(error.trim_end_matches('.'), REASON_CHARS)),
         (None, RunStatus::Cancelled) => "it was cancelled".into(),
         (None, RunStatus::Done) => "it wrote nothing".into(),
         (None, _) => "the reason is not known".into(),
@@ -429,7 +429,9 @@ fn reason(worker: &WorkerState) -> String {
 }
 
 /// The text of a worker as another model is given it.
-fn passed_on(worker: &WorkerState, text: String) -> String {
+fn passed_on(worker: &WorkerState, text: &str) -> String {
+    // After it was shortened, because what is left out can end where a line then begins.
+    let text = without_headings(text);
     if worker.outside { marked(&format!("worker {}", worker.worker), &text) } else { text }
 }
 
@@ -448,7 +450,7 @@ fn part(worker: &WorkerState, room: usize) -> String {
     let room = room.saturating_sub(head.chars().count());
     let mut chars = room;
     loop {
-        let text = passed_on(worker, shorten(text, chars));
+        let text = passed_on(worker, &shorten(text, chars));
         // The notice of what is left out and the marks around outside content take room too.
         let over = text.chars().count().saturating_sub(room);
         if over == 0 || chars == 0 {

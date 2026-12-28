@@ -437,6 +437,18 @@ pub(crate) fn without_marks(text: &str) -> String {
     MARKS.replace_all(text, "&lt;$1").into_owned()
 }
 
+/// The text with no line left in it that begins like the messages of the system about workers and tasks. The backslash
+/// is not seen where Markdown is shown.
+pub(crate) fn without_headings(text: &str) -> String {
+    static HEADING: LazyLock<Regex> = LazyLock::new(|| {
+        let unseen = format!(r"[\s{UNSEEN}]*");
+        pattern(&format!(
+            r"(?i)((?:^|[\n\r\x0b\x0c\x{{85}}\x{{2028}}\x{{2029}}]){unseen})(\[{unseen}(?:worker|workflow|task){unseen}\d)"
+        ))
+    });
+    HEADING.replace_all(text, r"$1\$2").into_owned()
+}
+
 /// Characters that take no room or change the order of those around them.
 pub(crate) const UNSEEN: &str = r"\p{Cf}\p{Default_Ignorable_Code_Point}";
 
