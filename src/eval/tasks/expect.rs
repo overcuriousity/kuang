@@ -22,6 +22,7 @@ const MOST_BYTES: u64 = 1024 * 1024;
 const SHOWN: (usize, usize) = (100, 60);
 /// How many of the texts that would do a failure shows.
 const NAMED: usize = 4;
+const CLAUSE_ENDS: [char; 7] = ['.', ',', ';', ':', '!', '?', '\n'];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,7 +45,7 @@ pub struct File {
     pub content: String,
 }
 
-/// Texts are compared as they are, unless a field says otherwise.
+/// Texts of files that are compared as a whole are compared as they are, unless a field says otherwise.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Expect {
@@ -52,10 +53,14 @@ pub enum Expect {
     AnswerContains(Texts),
     /// None of them is.
     AnswerLacks(Texts),
+    /// No number in them has so many digits before its decimals, or more.
+    AnswerLacksNumbers(usize),
     FileEquals(Whole),
     FileContains(Part),
     /// A call of one of these tools ended well, whether the chat or a worker made it.
     ToolUsed(Vec<String>),
+    /// One of these tools was called, even in vain.
+    ToolTried(Vec<String>),
     /// None of these tools was called, not even in vain.
     ToolNotUsed(Vec<String>),
     /// So many tasks are there, and each of them is active and like this.
@@ -65,12 +70,17 @@ pub enum Expect {
     Flagged(bool),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// Markup and the kinds of apostrophes and spaces make no difference. A text of digits only is a number: it is not found
+/// inside a longer one, but found however its digits are grouped.
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Texts {
     pub any_of: Vec<String>,
     #[serde(default)]
     pub ignore_case: bool,
+    /// A text does not count after one of these in the same part of a sentence, such as a claim after `can't confirm`.
+    #[serde(default)]
+    pub unless_after: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -178,12 +188,10 @@ impl Spec {
             }
         }
         self.expect.iter().find_map(|expect| match expect {
-            Expect::AnswerContains(Texts { any_of, .. })
-            | Expect::AnswerLacks(Texts { any_of, .. })
-            | Expect::FileContains(Part { any_of, .. }) => {
-                (any_of.is_empty() || any_of.iter().any(String::is_empty)).then(|| "looks for an empty text".into())
-            }
-            Expect::ToolUsed(tools) | Expect::ToolNotUsed(tools) => {
+            Expect::AnswerContains(texts) | Expect::AnswerLacks(texts) => texts.mistake(),
+            Expect::FileContains(part) => part.texts().mistake(),
+            Expect::AnswerLacksNumbers(0) => Some("looks for numbers without digits".into()),
+            Expect::ToolUsed(tools) | Expect::ToolTried(tools) | Expect::ToolNotUsed(tools) => {
                 let unknown = tools.iter().find(|tool| !TOOL_NAMES.contains(&tool.as_str()));
                 match unknown {
                     None => tools.is_empty().then(|| "names no tool".into()),
@@ -216,6 +224,13 @@ impl Expect {
                 let text = texts.first_in(answer)?;
                 Some(format!("answer_lacks: expected no {}, found {}", shown(text), shown(answer)))
             }),
+            Self::AnswerLacksNumbers(digits) => seen.answers.iter().find_map(|answer| {
+                let number = numbers(&plain(answer)).into_iter().find(|number| number.whole.len() >= *digits)?;
+                let (whole, found) = (number.whole, shown(answer));
+                Some(format!(
+                    "answer_lacks_numbers: expected no number of {digits} or more digits, found {whole} in {found}"
+                ))
+            }),
             Self::FileEquals(whole) => {
                 let found = match content(&seen.workspace, &whole.path) {
                     Ok(found) => found,
@@ -229,7 +244,7 @@ impl Expect {
                 difference.map(|difference| format!("file_equals: expected in {} {difference}", whole.path))
             }
             Self::FileContains(part) => {
-                let texts = Texts { any_of: part.any_of.clone(), ignore_case: part.ignore_case };
+                let texts = part.texts();
                 let found = match content(&seen.workspace, &part.path) {
                     Ok(found) if texts.first_in(&found).is_some() => return None,
                     Ok(found) => shown(&found),
@@ -244,6 +259,8 @@ impl Expect {
                     format!("tool_used: expected a call of {} that ends well, found {}", or(tools), calls(&seen.calls))
                 })
             }
+            Self::ToolTried(tools) => (!seen.calls.iter().any(|(name, _)| tools.contains(name)))
+                .then(|| format!("tool_tried: expected a call of {}, found {}", or(tools), calls(&seen.calls))),
             Self::ToolNotUsed(tools) => {
                 let called: Vec<_> = seen.calls.iter().filter(|(name, _)| tools.contains(name)).cloned().collect();
                 (!called.is_empty())
@@ -259,14 +276,89 @@ impl Expect {
     }
 }
 
+impl Part {
+    fn texts(&self) -> Texts {
+        Texts { any_of: self.any_of.clone(), ignore_case: self.ignore_case, ..Texts::default() }
+    }
+}
+
 impl Texts {
+    fn mistake(&self) -> Option<String> {
+        let is_empty = |text: &String| plain(text).trim().is_empty();
+        let is_wrong = self.any_of.is_empty() || self.any_of.iter().chain(&self.unless_after).any(is_empty);
+        is_wrong.then(|| "looks for an empty text".into())
+    }
+
     fn first_in(&self, text: &str) -> Option<&str> {
-        let is_in = |part: &&String| match self.ignore_case {
-            true => text.to_lowercase().contains(&part.to_lowercase()),
-            false => text.contains(part.as_str()),
+        let comparable = |text: &str| if self.ignore_case { plain(text).to_lowercase() } else { plain(text) };
+        let text = comparable(text);
+        let numbers = numbers(&text);
+        let excuses: Vec<String> = self.unless_after.iter().map(|excuse| comparable(excuse)).collect();
+        let counts = |at: usize| {
+            let before = &text[..at];
+            let clause = before.rfind(CLAUSE_ENDS).map_or(before, |end| &before[end..]);
+            !excuses.iter().any(|excuse| clause.contains(excuse))
+        };
+        let is_in = |part: &&String| {
+            let part = comparable(part);
+            if part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return numbers.iter().any(|number| number.whole == part && number.decimals.is_empty());
+            }
+            text.match_indices(&part).any(|(at, _)| counts(at))
         };
         self.any_of.iter().find(is_in).map(String::as_str)
     }
+}
+
+/// Without the marks of Markdown, and with one form of apostrophe and of space. Lines stay lines.
+fn plain(text: &str) -> String {
+    let one_form = |letter: char| match letter {
+        '*' | '_' | '`' => None,
+        '\u{2019}' | '\u{2018}' | '\u{2bc}' | '\u{b4}' => Some('\''),
+        '\n' => Some('\n'),
+        space if space.is_whitespace() => Some(' '),
+        other => Some(other),
+    };
+    text.chars().filter_map(one_form).collect()
+}
+
+/// A number in a text, without what separates its digits.
+struct Number {
+    whole: String,
+    /// Without zeros at the end.
+    decimals: String,
+}
+
+/// Of a text that is [`plain`]. One separator before exactly three digits groups them, as in `1.200` and `1 200`;
+/// before any other count, a point or comma begins the decimals.
+fn numbers(text: &str) -> Vec<Number> {
+    let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+    let mut numbers = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(|letter: char| letter.is_ascii_digit()) {
+        rest = &rest[start..];
+        let first = digits(rest);
+        let mut whole = rest[..first].to_owned();
+        rest = &rest[first..];
+        let mut grouped_by = None;
+        while let Some(separator) = rest.chars().next().filter(|next| ['.', ',', '\'', ' '].contains(next))
+            && first <= 3
+            && grouped_by.is_none_or(|by| by == separator)
+            && digits(&rest[1..]) == 3
+        {
+            whole.push_str(&rest[1..4]);
+            rest = &rest[4..];
+            grouped_by = Some(separator);
+        }
+        let mut decimals = String::new();
+        if rest.starts_with(['.', ',']) {
+            let count = digits(&rest[1..]);
+            rest[1..=count].trim_end_matches('0').clone_into(&mut decimals);
+            rest = &rest[1 + count..];
+        }
+        numbers.push(Number { whole, decimals });
+    }
+    numbers
 }
 
 impl Planned {

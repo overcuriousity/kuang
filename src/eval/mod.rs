@@ -4,6 +4,7 @@ pub mod checks;
 pub mod tasks;
 
 use std::path::Path;
+use std::time::Duration;
 
 use clap::Subcommand;
 
@@ -22,8 +23,9 @@ pub enum Command {
     /// Each run has a server of its own in this process, with a new data directory in /var/tmp that is removed
     /// afterwards. Your own data directory is not opened, so your prompts and thresholds are not used and no decision
     /// model is asked. The commands of the model run in the sandbox as usual, but without network and without your
-    /// app.sandbox.write_paths, and there are no web tools. A call that needs your approval is declined; no task needs
-    /// one.
+    /// app.sandbox.read_paths and write_paths, and there are no web tools. As always they can write to /tmp, which all
+    /// runs share with the rest of the machine and which is not cleared. A call that needs your approval is declined; no
+    /// task needs one.
     Tasks(tasks::Options),
 }
 
@@ -32,6 +34,10 @@ pub async fn run(config: Option<&Path>, command: Command) -> Result<(), Error> {
         Command::Checks(options) => checks::run(config, &options).await,
         Command::Tasks(options) => tasks::run(config, &options).await,
     }
+}
+
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Of an even number, the mean of the two in the middle. Zero of none.

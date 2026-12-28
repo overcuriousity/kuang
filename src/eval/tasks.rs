@@ -12,11 +12,11 @@ use clap::{Args, ValueEnum};
 use oc_kit::OcError;
 use serde::Serialize;
 
-use super::median;
+use super::{median, millis};
 use crate::config::{Checks, Permission, Settings};
 use crate::config_file::{read, settings};
 use crate::error::Error;
-use crate::signals::stop_on_signal;
+use crate::signals::{Hangup, stop_on_signal};
 use bench::{Bench, Measured, Outcome};
 use expect::{Spec, specs};
 
@@ -97,7 +97,8 @@ pub fn order(tasks: usize, repeat: usize, variants: usize) -> Vec<(usize, usize)
 
 #[derive(Debug, Serialize)]
 struct Report {
-    models: Vec<Model>,
+    /// The backends of every role that is asked, in their order.
+    roles: BTreeMap<&'static str, Vec<Model>>,
     repeat: u32,
     seconds: u32,
     tasks: Vec<Done>,
@@ -126,8 +127,10 @@ struct Row {
     of: usize,
     median_ms: u64,
     median_tokens: u64,
-    /// Of all runs together, as the next one.
+    /// Of all runs together, as the next three.
     corrections: u32,
+    flagged: u32,
+    unknown: u32,
     declined: u32,
     runs: Vec<Single>,
 }
@@ -138,12 +141,16 @@ struct Single {
     ms: u64,
     tokens: u64,
     corrections: u32,
+    /// Answers that a check still says something against.
+    flagged: u32,
+    /// Answers that no judge has given a usable verdict on.
+    unknown: u32,
     declined: u32,
     failures: Vec<String>,
 }
 
 pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> {
-    let stopping = stop_on_signal()?;
+    let stopping = stop_on_signal(Hangup::Stops)?;
     let specs = chosen(specs()?, &options.task)?;
     let cfg = read(config, false)?;
     let mut settings = settings(&cfg)?;
@@ -155,6 +162,7 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
     }
     let exe = std::env::current_exe()
         .map_err(|error| Error::Config(format!("The program file of Kuang cannot be found: {error}.")))?;
+    let decision = settings.decision.as_ref().filter(|decision| decision.active).map(|one| one.model.clone());
     let mut bench = Bench::new(cfg, settings, config, exe)?;
     bench.limit = Duration::from_secs(options.seconds.into());
     bench.keep = options.keep;
@@ -162,27 +170,32 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
     let repeat = usize::try_from(options.repeat).unwrap_or(usize::MAX);
     let order = order(specs.len(), repeat, variants.len());
     announce(&bench, &specs, options, &variants, order.len())?;
+    if let Some(model) = decision {
+        eprintln!("The decision model {model} is not used here, because its thresholds are in your database.");
+    }
     let roles = &bench.settings().roles;
     let is_checked = options.checks != Sides::Off && !roles.checks.is_empty();
-    let asked: &[&[String]] = if is_checked { &[&roles.base, &roles.checks] } else { &[&roles.base] };
-    bench.check(asked).await?;
+    let probed: &[&[String]] = if is_checked { &[&roles.base, &roles.checks] } else { &[&roles.base] };
 
     let mut done: Vec<Vec<Vec<Measured>>> = vec![vec![Vec::new(); variants.len()]; specs.len()];
-    let mut ended_early = None;
+    let mut ended_early = bench.check(probed).await.err().map(|error| error.to_string());
     for (index, (task, variant)) in order.iter().enumerate() {
+        if ended_early.is_some() {
+            break;
+        }
         let measured = match bench.measure(&specs[*task], &variants[*variant], &stopping).await {
             Ok(Outcome::Measured(measured)) => measured,
             Ok(Outcome::Hopeless(why)) => {
                 ended_early = Some(why);
-                break;
+                continue;
             }
             Ok(Outcome::Stopped) => {
                 ended_early = Some("Stopped before the end.".to_owned());
-                break;
+                continue;
             }
             Err(error) => {
                 ended_early = Some(error.to_string());
-                break;
+                continue;
             }
         };
         let how = if measured.failures.is_empty() { "right" } else { "wrong" };
@@ -196,12 +209,10 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
 
     let report = report(&bench, options, &specs, &variants, done, ended_early);
     // Also when it ended early, because the results took long.
-    if !report.tasks.is_empty() {
-        if options.json {
-            println!("{}", serde_json::to_string_pretty(&report).map_err(OcError::internal)?);
-        } else {
-            print!("{}", written(&report, &variants));
-        }
+    if options.json {
+        println!("{}", serde_json::to_string_pretty(&report).map_err(OcError::internal)?);
+    } else if !report.tasks.is_empty() {
+        print!("{}", written(&report, &variants));
     }
     report.ended_early.map_or(Ok(()), |why| Err(Error::Config(why)))
 }
@@ -218,10 +229,9 @@ fn chosen(specs: Vec<Spec>, names: &[String]) -> Result<Vec<Spec>, Error> {
 fn announce(bench: &Bench, specs: &[Spec], options: &Options, variants: &[Variant], runs: usize) -> Result<(), Error> {
     let settings = bench.settings();
     let labels: Vec<String> = variants.iter().map(label).collect();
-    let number = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
     let most = number(runs).saturating_mul(options.seconds.into());
     eprintln!(
-        "{}: {}, each {} with {}. This takes at most {}, because a run is stopped after {}.",
+        "{}: {}, each {} with {}. This takes at most about {}, because a run is stopped after {}.",
         count(number(runs), "run"),
         count(number(specs.len()), "task"),
         count(options.repeat.into(), "time"),
@@ -234,15 +244,14 @@ fn announce(bench: &Bench, specs: &[Spec], options: &Options, variants: &[Varian
         let hosts: Vec<String> = pool.hosts().map(|(name, host)| format!("{name} at {host}")).collect();
         Ok(hosts.join(", or if that fails "))
     };
-    let roles = &settings.roles;
-    eprintln!("The tasks go to {}.", hosts(&roles.base)?);
-    let plain = settings.plain_calls.enabled;
-    for (what, role, is_used) in [
-        ("The checks", &roles.checks, options.checks != Sides::Off),
-        ("Calls in plain words", &roles.translation, plain),
-        ("Conversations that get too long", &roles.compaction, true),
-    ] {
-        if is_used && !role.is_empty() {
+    for (key, role) in asked(settings, options) {
+        let what = match key {
+            "base" => "The tasks",
+            "checks" => "The checks",
+            "translation" => "Calls in plain words",
+            _ => "Conversations that get too long",
+        };
+        if key == "base" || *role != settings.roles.base {
             eprintln!("{what} go to {}.", hosts(role)?);
         }
     }
@@ -259,9 +268,28 @@ fn announce(bench: &Bench, specs: &[Spec], options: &Options, variants: &[Varian
     Ok(())
 }
 
+/// The roles that these runs can ask, by their names in the configuration.
+fn asked<'a>(settings: &'a Settings, options: &Options) -> Vec<(&'static str, &'a [String])> {
+    let roles = &settings.roles;
+    let or_base = |role: &'a [String]| if role.is_empty() { &roles.base[..] } else { role };
+    let mut asked = vec![("base", &roles.base[..])];
+    if options.checks != Sides::Off {
+        asked.push(("checks", or_base(&roles.checks)));
+    }
+    if settings.plain_calls.enabled {
+        asked.push(("translation", or_base(&roles.translation)));
+    }
+    asked.push(("compaction", or_base(&roles.compaction)));
+    asked
+}
+
 fn label(variant: &Variant) -> String {
     let position = |on: &bool| if *on { "on" } else { "off" };
     variant.iter().map(|(switch, on)| format!("{} {}", switch.name, position(on))).collect::<Vec<_>>().join(", ")
+}
+
+fn number(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
 }
 
 /// `1 run`, `2 runs`
@@ -292,33 +320,39 @@ fn report(
     ended_early: Option<String>,
 ) -> Report {
     let settings = bench.settings();
-    let models = settings.roles.base.iter().filter_map(|name| settings.backends.iter().find(|one| one.name == *name));
-    let models = models.map(|one| Model { backend: one.name.clone(), model: one.model.clone() }).collect();
+    let models = |role: &[String]| -> Vec<Model> {
+        let configs = role.iter().filter_map(|name| settings.backends.iter().find(|one| one.name == *name));
+        configs.map(|one| Model { backend: one.name.clone(), model: one.model.clone() }).collect()
+    };
+    let roles = asked(settings, options).into_iter().map(|(key, role)| (key, models(role))).collect();
     let tasks = specs.iter().zip(done).filter(|(_, rows)| rows.iter().any(|runs| !runs.is_empty()));
     let tasks = tasks.map(|(spec, rows)| Done {
         task: spec.name.clone(),
         results: variants.iter().zip(rows).map(|(variant, runs)| row(variant, runs)).collect(),
     });
-    Report { models, repeat: options.repeat, seconds: options.seconds, tasks: tasks.collect(), ended_early }
+    Report { roles, repeat: options.repeat, seconds: options.seconds, tasks: tasks.collect(), ended_early }
 }
 
 fn row(variant: &Variant, runs: Vec<Measured>) -> Row {
-    let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
     Row {
         switches: variant.iter().map(|(switch, on)| (switch.name, *on)).collect(),
         passed: runs.iter().filter(|run| run.failures.is_empty()).count(),
         of: runs.len(),
-        median_ms: median(runs.iter().map(|run| ms(run.took)).collect()),
+        median_ms: median(runs.iter().map(|run| millis(run.took)).collect()),
         median_tokens: median(runs.iter().map(|run| run.cost.tokens).collect()),
         corrections: runs.iter().map(|run| run.cost.corrections).sum(),
+        flagged: runs.iter().map(|run| run.cost.flagged).sum(),
+        unknown: runs.iter().map(|run| run.cost.unknown).sum(),
         declined: runs.iter().map(|run| run.declined).sum(),
         runs: runs
             .into_iter()
             .map(|run| Single {
                 passed: run.failures.is_empty(),
-                ms: ms(run.took),
+                ms: millis(run.took),
                 tokens: run.cost.tokens,
                 corrections: run.cost.corrections,
+                flagged: run.cost.flagged,
+                unknown: run.cost.unknown,
                 declined: run.declined,
                 failures: run.failures,
             })
@@ -326,37 +360,61 @@ fn row(variant: &Variant, runs: Vec<Measured>) -> Row {
     }
 }
 
-const COLUMNS: &str = "    passed  seconds   tokens  corrected";
+const COLUMNS: &str = "    passed  seconds   tokens  corrected  flagged  unknown";
 
 fn written(report: &Report, variants: &[Variant]) -> String {
     let mut text = String::new();
     // Writing to a string cannot fail.
     let _ = write!(text, "{:<20}", "");
     for variant in variants {
-        let _ = write!(text, "    {:<35}", label(variant));
+        let _ = write!(text, "    {:<53}", label(variant));
     }
     let _ = write!(text, "\n{:<20}", "task");
     for _ in variants {
         text.push_str(COLUMNS);
     }
-    let mut sums = vec![(0, 0, 0); variants.len()];
+    let mut sums = vec![[0; 5]; variants.len()];
     for done in &report.tasks {
         let _ = write!(text, "\n{:<20}", done.task);
-        for (row, sum) in done.results.iter().zip(&mut sums) {
+        for (row, sums) in done.results.iter().zip(&mut sums) {
             let passed = format!("{} of {}", row.passed, row.of);
             let seconds = row.median_ms as f64 / 1000.0;
-            let _ = write!(text, "{passed:>10}{seconds:>9.1}{:>9}{:>11}", row.median_tokens, row.corrections);
-            *sum = (sum.0 + row.passed, sum.1 + row.of, sum.2 + row.corrections);
+            let _ = write!(text, "{passed:>10}{seconds:>9.1}{:>9}", row.median_tokens);
+            let _ = write!(text, "{:>11}{:>9}{:>9}", row.corrections, row.flagged, row.unknown);
+            let counts = [row.corrections, row.flagged, row.unknown].map(u64::from);
+            let counts = [number(row.passed), number(row.of)].into_iter().chain(counts);
+            sums.iter_mut().zip(counts).for_each(|(sum, count)| *sum += count);
         }
     }
     let _ = write!(text, "\n{:<20}", "all");
-    for (passed, of, corrections) in sums {
-        let _ = write!(text, "{:>10}{:>9}{:>9}{corrections:>11}", format!("{passed} of {of}"), "", "");
+    for [passed, of, corrections, flagged, unknown] in sums {
+        let passed = format!("{passed} of {of}");
+        let _ = write!(text, "{passed:>10}{:>9}{:>9}{corrections:>11}{flagged:>9}{unknown:>9}", "", "");
     }
-    let lines: String = text.lines().map(|line| format!("{}\n", line.trim_end())).collect();
-    let mut text = lines;
-    text.push_str("\nSeconds and tokens are the median of a task's runs, corrections those of all runs together.\n");
-    let declined: u32 = report.tasks.iter().flat_map(|done| &done.results).map(|row| row.declined).sum();
+    let mut text: String = text.lines().map(|line| format!("{}\n", line.trim_end())).collect();
+    text.push('\n');
+    for (key, models) in &report.roles {
+        let what = match *key {
+            "base" => "Tasks",
+            "checks" => "Checks",
+            "translation" => "Calls in plain words",
+            _ => "Long conversations",
+        };
+        let models: Vec<String> = models.iter().map(|one| format!("{} ({})", one.model, one.backend)).collect();
+        let _ = writeln!(text, "{what}: {}.", models.join(", or if that fails "));
+    }
+    text.push_str(
+        "\nSeconds and tokens are medians of all runs of a task, also of those that failed or were stopped, and tokens \
+         include those of the checks. The other columns count over all runs together.\n",
+    );
+    let sum = |count: fn(&Row) -> u32| -> u32 { report.tasks.iter().flat_map(|done| &done.results).map(count).sum() };
+    if sum(|row| row.flagged) > 0 {
+        text.push_str("Flagged are answers that a check still says something against at the end.\n");
+    }
+    if sum(|row| row.unknown) > 0 {
+        text.push_str("Unknown are answers that no judge has given a usable verdict on, so nothing checked them.\n");
+    }
+    let declined = sum(|row| row.declined);
     if declined > 0 {
         let _ = writeln!(text, "Declined, because they needed your approval: {}.", count(declined.into(), "call"));
     }

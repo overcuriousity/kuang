@@ -11,7 +11,7 @@ use kuang::config::{APP, Settings};
 use kuang::config_file::{deployment, read, settings};
 use kuang::sandbox::{self, Sandbox, policy};
 use kuang::service::Service;
-use kuang::signals::stop_on_signal;
+use kuang::signals::{Hangup, stop_on_signal};
 use kuang::{Error, app, beside_service, client, db, eval};
 use oc_kit::OcError;
 use oc_kit::config::OcConfig;
@@ -115,7 +115,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::CheckConfig => check_config(config).map(|()| ExitCode::SUCCESS),
         Command::Serve => {
             // First, because a signal that comes before this ends the process as if it had crashed.
-            let stopping = stop_on_signal()?;
+            let stopping = stop_on_signal(Hangup::Ends)?;
             tokio::select! {
                 biased;
                 () = stopping.cancelled() => Ok(ExitCode::SUCCESS),

@@ -11,6 +11,10 @@ pub struct Cost {
     pub tokens: u64,
     /// How many answers and results of workers were corrected.
     pub corrections: u32,
+    /// How many of them a check still says something against once nothing more is corrected.
+    pub flagged: u32,
+    /// How many of them no judge has given a usable verdict on.
+    pub unknown: u32,
 }
 
 impl Store {
@@ -40,11 +44,19 @@ impl Store {
     pub async fn cost(&self) -> Result<Cost, Error> {
         let row = sqlx::query!(
             r#"SELECT (SELECT COALESCE(SUM(tokens), 0) FROM runs) AS "tokens!: i64",
-                      (SELECT COUNT(*) FROM steps WHERE corrected) AS "corrections!: u32""#
+                      (SELECT COUNT(*) FROM steps WHERE corrected) AS "corrections!: u32",
+                      (SELECT COUNT(DISTINCT c.message_id) FROM checks c JOIN steps s ON s.id = c.step_id
+                       WHERE c.answer IN ('yes','not_met') AND NOT s.corrected) AS "flagged!: u32",
+                      (SELECT COUNT(DISTINCT message_id) FROM checks WHERE answer = 'unknown') AS "unknown!: u32""#
         )
         .fetch_one(&self.pool)
         .await?;
-        Ok(Cost { tokens: row.tokens.unsigned_abs(), corrections: row.corrections })
+        Ok(Cost {
+            tokens: row.tokens.unsigned_abs(),
+            corrections: row.corrections,
+            flagged: row.flagged,
+            unknown: row.unknown,
+        })
     }
 
     /// The calls of tools by the chat and by all workers, the oldest first.

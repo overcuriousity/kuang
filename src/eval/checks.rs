@@ -11,6 +11,7 @@ use clap::{Args, ValueEnum};
 use oc_kit::identity::users;
 use serde::{Deserialize, Serialize};
 
+use super::{median, millis};
 use crate::beside_service;
 use crate::checks::{Evidence, Judges, Wordings, likeliest};
 use crate::config::{APP, Settings, secrets};
@@ -488,18 +489,11 @@ fn counted(examples: &[Example], said: &[Said], judge: Judged, wordings: &Wordin
             wrong_no: count(&|answer, right| !is_yes(answer) && is_yes(right)),
             mixed_up: count(&|answer, right| answer != right && !is_yes(answer) && !is_yes(right)),
             unusable: pairs.iter().filter(|(_, said)| said.answer.is_none()).count(),
-            median_ms: median(pairs.iter().map(|(_, said)| said.took).collect()),
+            median_ms: median(pairs.iter().map(|(_, said)| millis(said.took)).collect()),
             threshold: None,
         }
     };
     pairs.chunk_by(|(one, _), (next, _)| one.question == next.question).map(row).collect()
-}
-
-fn median(mut times: Vec<Duration>) -> u64 {
-    times.sort_unstable();
-    let middle = |index: usize| times.get(index).copied().unwrap_or_default();
-    let median = (middle(times.len().saturating_sub(1) / 2) + middle(times.len() / 2)) / 2;
-    u64::try_from(median.as_millis()).unwrap_or(u64::MAX)
 }
 
 async fn threshold(

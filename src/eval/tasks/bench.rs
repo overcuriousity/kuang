@@ -1,7 +1,7 @@
 //! Lets the model do one task in a server of its own: a fresh data directory, no port, and nobody but this to talk to.
 
-use std::fs::{self, DirBuilder};
-use std::os::unix::fs::DirBuilderExt;
+use std::fs::{self, DirBuilder, Permissions};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,8 +41,9 @@ pub struct Bench {
     protected: Vec<PathBuf>,
     exe: PathBuf,
     redactor: Redactor,
-    /// What a run says that has failed because no model will answer the others either.
-    hopeless: Vec<String>,
+    /// What a run says that has failed because a backend may answer none of the others either, and the name of that
+    /// backend if it has refused the key.
+    hopeless: Vec<(String, Option<String>)>,
     /// How long a task may take.
     pub limit: Duration,
     /// Leave the directories where they are.
@@ -77,6 +78,7 @@ impl Bench {
         // Commands that could reach the web would be another way there.
         settings.sandbox.network = false;
         // Those are folders of the owner, and no task needs them.
+        settings.sandbox.read_paths.clear();
         settings.sandbox.write_paths.clear();
         // Its thresholds are in the configured database, and without one it changes nothing.
         settings.decision = None;
@@ -86,8 +88,12 @@ impl Bench {
         let hopeless = pool(&settings, &settings.roles.base)?
             .hosts()
             .flat_map(|(name, host)| {
-                [LlmError::Unreachable, LlmError::Unauthorized]
-                    .map(|error| PoolError { error, backend: name.to_owned(), host: host.clone() }.to_string())
+                [(LlmError::Unreachable, None), (LlmError::Unauthorized, Some(name.to_owned()))].map(
+                    |(error, refused)| {
+                        let error = PoolError { error, backend: name.to_owned(), host: host.clone() };
+                        (error.to_string(), refused)
+                    },
+                )
             })
             .collect();
         let limit = Duration::from_secs(super::SECONDS.into());
@@ -104,22 +110,24 @@ impl Bench {
         let sandbox = Sandbox::new(self.exe.clone(), self.policy(&place)?, place.clone());
         sandbox.shell_available().map_err(|reason| Error::Config(reason.to_string()))?;
         for role in roles {
-            let mut failure = None;
-            let mut is_there = false;
-            for named in backends(&self.settings, role)? {
-                is_there |= named.backend.reachable().await;
-                if is_there {
-                    break;
-                }
-                let name = named.config.name.clone();
-                let host = Pool::new(vec![named]).hosts().map(|(_, host)| host).collect();
-                failure = Some(PoolError { error: LlmError::Unreachable, backend: name, host });
-            }
-            if let Some(failure) = failure.filter(|_| !is_there) {
+            if !self.answers(role, &[]).await?
+                && let Some((name, host)) = pool(&self.settings, role)?.hosts().last()
+            {
+                let failure = PoolError { error: LlmError::Unreachable, backend: name.to_owned(), host };
                 return Err(Error::Config(failure.to_string()));
             }
         }
         Ok(())
+    }
+
+    /// Whether a backend of the role can be reached, besides those that have refused the key.
+    async fn answers(&self, role: &[String], refused: &[&str]) -> Result<bool, Error> {
+        for named in backends(&self.settings, role)? {
+            if !refused.contains(&named.config.name.as_str()) && named.backend.reachable().await {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The rules of the server, with this data directory.
@@ -195,8 +203,13 @@ impl Bench {
         // Before anything is read: a command that still runs could change it.
         server.stop_all().await?;
         let errors = server.store.run_errors().await?;
-        if let Some(error) = errors.iter().find(|error| self.hopeless.contains(error)) {
-            return Ok(Outcome::Hopeless(error.clone()));
+        let hopeless: Vec<_> = self.hopeless.iter().filter(|(error, _)| errors.contains(error)).collect();
+        if let Some((error, _)) = hopeless.first() {
+            let refused: Vec<&str> = hopeless.iter().filter_map(|(_, refused)| refused.as_deref()).collect();
+            // It can have been one failure of one backend while another one is off.
+            if !self.answers(&self.settings.roles.base, &refused).await? {
+                return Ok(Outcome::Hopeless(error.clone()));
+            }
         }
         let mut failures = Vec::new();
         if in_time {
@@ -335,9 +348,27 @@ impl Drop for Place {
         if self.keep {
             return;
         }
-        if let Err(error) = fs::remove_dir_all(&self.path) {
+        // Commands can have locked their own folders.
+        let removed = fs::remove_dir_all(&self.path).or_else(|_| {
+            unlock(&self.path);
+            fs::remove_dir_all(&self.path)
+        });
+        if let Err(error) = removed {
             eprintln!("The directory {} cannot be removed: {error}. Remove it yourself.", self.path.display());
         }
+    }
+}
+
+/// Lets the owner into every folder below this one, but follows no link.
+fn unlock(folder: &Path) {
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        // What does not work here shows when the folder is removed.
+        let _ = fs::set_permissions(&folder, Permissions::from_mode(0o700));
+        let entries = fs::read_dir(&folder).into_iter().flatten().flatten();
+        folders.extend(
+            entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()),
+        );
     }
 }
 

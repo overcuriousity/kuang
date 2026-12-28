@@ -1,0 +1,42 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT (SELECT COALESCE(SUM(tokens), 0) FROM runs) AS \"tokens!: i64\",\n                      (SELECT COUNT(*) FROM steps WHERE corrected) AS \"corrections!: u32\",\n                      (SELECT COUNT(DISTINCT c.message_id) FROM checks c JOIN steps s ON s.id = c.step_id\n                       WHERE c.answer IN ('yes','not_met') AND NOT s.corrected) AS \"flagged!: u32\",\n                      (SELECT COUNT(DISTINCT message_id) FROM checks WHERE answer = 'unknown') AS \"unknown!: u32\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "tokens!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "corrections!: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "flagged!: u32",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "unknown!: u32",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "4dc36254f5368333a6246ff12dd542fadf146973b893e011f21238a167e2d711"
+}
