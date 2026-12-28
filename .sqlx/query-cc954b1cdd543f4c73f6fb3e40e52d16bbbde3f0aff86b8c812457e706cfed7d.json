@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE memories SET compared = 1 WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "cc954b1cdd543f4c73f6fb3e40e52d16bbbde3f0aff86b8c812457e706cfed7d"
+}

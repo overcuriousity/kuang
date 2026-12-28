@@ -104,7 +104,7 @@ passkeys = true
 # enabled = true                 # false: no memory tools, nothing in prompts, no harvest
 # shown = 10                     # memories in a prompt at most, in a tenth of context_size; 0: none, only a search finds them
 # harvest = true                 # look for facts in finished conversations, also all from before; asks the model of roles.memory
-# merge = true                   # make one of two memories that say nearly the same; needs embeddings
+# merge = true                   # make one of two memories that say nearly the same; needs embeddings, asks the model of roles.memory
 
 # An embeddings model finds memories by their meaning. It is sent memories, skills and what is searched for.
 # [app.memory.embeddings]

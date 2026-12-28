@@ -22,7 +22,7 @@ const SOME: i64 = 5;
 const SHORT_QUIET: Duration = Duration::minutes(15);
 /// After which a single one is enough.
 const LONG_QUIET: Duration = Duration::DAY;
-/// How often a model may fail with the same stretch before that is passed over.
+/// How often a model may fail with the same text before that is passed over.
 const MOST_TRIES: i64 = 3;
 
 /// Messages of a thread that are read together.
@@ -254,8 +254,8 @@ impl Store {
         }
         let Unusable { counts, sentence, backend, usage } = why;
         let tries = tries(&mut tx, stretch.thread).await? + i64::from(counts);
-        let (status, again_at) =
-            if tries < MOST_TRIES { ("trying", Some(now + Duration::minutes(1 << tries))) } else { ("failed", None) };
+        let again_at = again_at(tries, now);
+        let status = if again_at.is_some() { "trying" } else { "failed" };
         let end = End { status, found: 0, saved: 0, error: Some(sentence), backend, again_at };
         write(&mut tx, stretch, tries, end, usage, now).await?;
         tx.commit().await?;
@@ -270,6 +270,11 @@ impl Stretch {
         self.messages.truncate(count);
         self.chars_read = chars_read;
     }
+}
+
+/// When a model is asked again that has failed with the same text so often, or nothing if that was the last time.
+pub(super) fn again_at(tries: i64, now: OffsetDateTime) -> Option<OffsetDateTime> {
+    (tries < MOST_TRIES).then(|| now + Duration::minutes(1 << tries))
 }
 
 struct End {

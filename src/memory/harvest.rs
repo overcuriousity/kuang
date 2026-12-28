@@ -12,9 +12,9 @@ use regex::Regex;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
-use crate::engine::question;
 use crate::error::Error;
-use crate::llm::{Finish, LlmError, Pool, PoolError, Request, estimate, object_in};
+use crate::llm::{LlmError, Pool, estimate};
+use crate::memory::asking::{Answer, Asker, Failure, NO_ANSWER, Question, is_an_example};
 use crate::memory::librarian::{Did, Job};
 use crate::memory::valid;
 use crate::store::harvests::{Harvested, Stretch, Unusable};
@@ -39,8 +39,6 @@ const LEFT_OUT: &str = "[an answer that is left out]";
 const ATTACHED: &str = "[an attachment that is left out]";
 /// Last, because a small model has forgotten the form after a long conversation.
 const END: &str = "\n\n[END]\nThe conversation ends here. Now answer with JSON only.";
-const NO_ANSWER: &str = "The model gave no answer that can be used.";
-/// The sentence of the error itself is about a chat.
 const TOO_LONG: &str = "This part of the conversation does not fit the model. Check context_size of its backend.";
 
 pub struct HarvestParts {
@@ -105,34 +103,23 @@ impl Harvest {
             store.end_harvest(&stretch, Vec::new(), Harvested::default(), now).await?;
             return Ok(());
         }
-        // Before the stretch, because that may end the server, and then nobody could say whose fault it was.
-        if stretch.tried {
-            self.probe().await.map_err(|error| Error::Endpoint(self.sentence(&error)))?;
-        }
-        let messages = [question(format!("{transcript}{END}"))];
-        let request = Request { system: prompt, messages: &messages, tools: &[], max_tokens, schema: Some(&schema) };
-        let answered = backends.call(&request, &mut |_| {}).await;
-        let (completion, backend) = match answered {
-            Ok(answered) => answered,
-            Err(error) => {
-                let is_its_fault = stretch.tried || self.is_about_the_text(&error).await;
+        let asker = Asker { backends, redactor, too_long: TOO_LONG };
+        let text = format!("{transcript}{END}");
+        let asked = Question { system: prompt, text, schema: &schema, max_tokens, tried: stretch.tried };
+        let Answer { object, backend, usage } = match asker.ask(asked).await? {
+            Ok(answer) => answer,
+            Err(Failure { error, is_about_the_text, sentence, backend }) => {
                 // Some providers limit the tokens of each minute, and a small request still has room in that.
-                let is_too_much = matches!(
-                    error.error,
-                    LlmError::TimedOut | LlmError::ContextTooLarge | LlmError::RateLimited { .. }
-                );
-                let counts = is_its_fault && !(is_too_much && self.shorten(&mut stretch, room, &transcript));
-                let sentence = self.sentence(&error);
-                let backend = Some(error.backend).filter(|name| !name.is_empty());
+                let is_too_much =
+                    matches!(error, LlmError::TimedOut | LlmError::ContextTooLarge | LlmError::RateLimited { .. });
+                let counts = is_about_the_text && !(is_too_much && self.shorten(&mut stretch, room, &transcript));
                 let why = Unusable { counts, sentence: sentence.clone(), backend, usage: Default::default() };
                 self.give_up(&stretch, why, now + started.elapsed()).await?;
-                return if is_its_fault { Ok(()) } else { Err(Error::Endpoint(sentence)) };
+                return if is_about_the_text { Ok(()) } else { Err(Error::Endpoint(sentence)) };
             }
         };
-        let (usage, backend) = (completion.usage, Some(backend));
-        // One that was cut off can end within a fact.
-        let is_whole = completion.finish != Finish::Length;
-        let Some(facts) = facts(&redactor.clean(&completion.content)).filter(|_| is_whole) else {
+        let backend = Some(backend);
+        let Some(facts) = object.as_ref().and_then(facts) else {
             let why = Unusable { counts: true, sentence: NO_ANSWER.to_owned(), backend, usage };
             return self.give_up(&stretch, why, now + started.elapsed()).await;
         };
@@ -148,13 +135,6 @@ impl Harvest {
         Ok(())
     }
 
-    fn sentence(&self, error: &PoolError) -> String {
-        match error.error {
-            LlmError::ContextTooLarge => TOO_LONG.to_owned(),
-            _ => self.parts.redactor.clean(&error.to_string()),
-        }
-    }
-
     /// Makes the stretch half as long, and those after it no longer than that. False if it is as short as it can be.
     fn shorten(&self, stretch: &mut Stretch, room: Room, before: &str) -> bool {
         let bytes = (before.len() / 2).max(FEWEST_BYTES);
@@ -165,30 +145,13 @@ impl Harvest {
         is_shorter
     }
 
-    /// A small request that every model can answer.
-    async fn probe(&self) -> Result<(), PoolError> {
-        let messages = [question("Answer with the word yes.".to_owned())];
-        let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 16, schema: None };
-        self.parts.backends.call(&request, &mut |_| {}).await.map(|_| ())
-    }
-
-    /// Whether the model would have answered to something else. One that is away or takes nothing says nothing about the
-    /// conversation, which would otherwise be passed over.
-    async fn is_about_the_text(&self, error: &PoolError) -> bool {
-        match error.error {
-            LlmError::ContextTooLarge => true,
-            LlmError::Unreachable | LlmError::Unauthorized | LlmError::RateLimited { .. } => false,
-            LlmError::TimedOut | LlmError::BadResponse(_) | LlmError::Status(_) => self.probe().await.is_ok(),
-        }
-    }
-
     /// `said` is what the owner has said in the stretch, the last first. Nothing if the fact is not fit to be a memory
     /// or is not in the owner's words: a small model also gives what only Kuang has said.
     fn memory(&self, fact: Fact, said: &[Message]) -> Option<NewMemory> {
         // Reading the JSON can have uncovered a secret that was written with escapes.
         let content = valid::memory(&self.parts.redactor.clean(&fact.fact));
         let content = content.inspect_err(|why| tracing::debug!(why, "a harvested fact is not saved")).ok()?;
-        if self.is_an_example(&content) {
+        if is_an_example(&self.parts.prompt, &content) {
             return None;
         }
         let quote = valid::quoted_in(&self.parts.redactor.clean(&fact.quote), said)?;
@@ -201,12 +164,6 @@ impl Harvest {
             quote: Some(quote),
             asked: None,
         })
-    }
-
-    /// A small model repeats the examples of the prompt when it finds nothing.
-    fn is_an_example(&self, fact: &str) -> bool {
-        let (prompt, fact) = (valid::sameness(&self.parts.prompt), valid::sameness(fact));
-        ["", "."].iter().any(|end| prompt.contains(&format!("\"{fact}{end}\"")))
     }
 }
 
@@ -366,8 +323,7 @@ fn schema() -> Value {
 }
 
 /// Nothing if the answer has not the form that was asked for. A single entry that has not is left out.
-fn facts(answer: &str) -> Option<Vec<Fact>> {
-    let object = object_in(answer)?;
+fn facts(object: &Value) -> Option<Vec<Fact>> {
     let given = object["facts"].as_array()?;
     let read = |entry: &Value| {
         let fact = entry["fact"].as_str()?;

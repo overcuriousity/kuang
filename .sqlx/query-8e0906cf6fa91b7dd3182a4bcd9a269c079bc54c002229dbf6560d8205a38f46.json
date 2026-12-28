@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE memories SET compared = 1\n         WHERE (id = ?1 OR (?2 AND id = ?3))\n           AND 2 = (SELECT COUNT(*) FROM memories WHERE id IN (?1, ?3) AND state = 'active')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "8e0906cf6fa91b7dd3182a4bcd9a269c079bc54c002229dbf6560d8205a38f46"
+}

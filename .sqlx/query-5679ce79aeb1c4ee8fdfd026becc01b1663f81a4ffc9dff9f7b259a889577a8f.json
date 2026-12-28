@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT tries FROM memories WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "tries",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "tries"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5679ce79aeb1c4ee8fdfd026becc01b1663f81a4ffc9dff9f7b259a889577a8f"
+}

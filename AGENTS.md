@@ -45,7 +45,7 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 
 ## The librarian
 
-`src/memory/librarian.rs` does what nobody waits for: the index of earlier messages, the vectors and the harvest. It is a loop of its own, because a request to a model must never hold up the keeper.
+`src/memory/librarian.rs` does what nobody waits for: the index of earlier messages, the vectors, the harvest and the merging of memories. It is a loop of its own, because a request to a model must never hold up the keeper.
 
 - Something new to do is a `Job`, added in `jobs` in the same file. It finds out from the tables what there is to do, does one step for each call of `next`, and saves it in one transaction, because it can be dropped anywhere. No transaction is open while a model is asked.
 - A job that fails pauses, from one minute up to an hour, and the others go on. `Store::nudge_librarian` wakes the loop; whatever makes a memory or a skill active or ends a run calls it after the commit.
@@ -54,6 +54,8 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 - What it finds is saved without the owner's yes, because nothing from outside is in what it reads. So whatever is added to its transcript must have no outside mark, and must not be able to look like a line of somebody else (`without_labels`).
 - A fact is saved only with a quotation that is in the owner's words of the stretch. The memory keeps it as `quote` but is not `stated`, because the sentence is the model's. A fact that is an example of `prompts/harvest.txt` is dropped, so an example there stands in quotation marks.
 - A failure is counted against a stretch only when the model would have answered to something else. A stretch that has failed is tried again after a pause and after the other threads, and a small request goes before it: once that is answered, any failure counts. One that takes too long, does not fit or is too much for a rate limit is halved first, and only the shortest counts. All of that is in `harvests`, in the row that is `trying`. The third failure passes the stretch over.
+- Merging (`src/memory/merge.rs`) compares each active memory once, when it has its vector, with the one that is nearest to it, and asks a model whether both are needed. `memories.compared` stays when a merge is undone or the vectors are made anew, so the same two are not asked about again; an edited or a merged memory is a new row and is compared. `Store::merge` checks in its transaction that both are still active and that nothing the owner has stated goes. The originals stay as `replaced` with their quotations. A memory that stays in place of another one is part of the change too, so the merge cannot be undone once that is gone.
+- `src/memory/asking.rs` asks the question of a job and says whether a failure was the fault of the text; `harvests::again_at` says when it is tried again. A new job that asks for JSON uses both.
 - A job that asks a language model says so with `Job::wants_model`. The librarian then calls its `next` only while no run works (`Store::is_working`), because both may share the hardware, and drops it when a run wants to start. That is no failure, and the job is asked again in the next quiet moment. After an hour it has its turn beside the runs. The job has no code for this, but whatever it does before its transaction can be done twice.
 - `tests/support` and `kuang eval tasks` switch off the jobs that ask a model.
 

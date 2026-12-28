@@ -60,6 +60,10 @@ impl Embedder {
         self.settings.min_similarity
     }
 
+    pub(super) fn merge_similarity(&self) -> f32 {
+        self.settings.merge_similarity
+    }
+
     /// One vector of length 1 for each text, in the same order. If one text is refused, there are none.
     pub async fn documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
         let mut vectors = Vec::with_capacity(texts.len());

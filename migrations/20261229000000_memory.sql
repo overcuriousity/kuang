@@ -7,6 +7,8 @@ CREATE TABLE memories (
   replaced_by INTEGER REFERENCES memories(id),
   run_id INTEGER REFERENCES runs(id), asked_message INTEGER, asked_call TEXT, quote TEXT,
   compared INTEGER NOT NULL DEFAULT 0,   -- looked at for near duplicates
+  tries INTEGER NOT NULL DEFAULT 0,      -- how often a model could not say how it and the nearest one relate
+  again_at TEXT,                         -- of one that a model has failed with: not compared before
   created_at TEXT NOT NULL, UNIQUE (run_id, asked_message, asked_call));
 CREATE INDEX memories_state ON memories(state, id);
 

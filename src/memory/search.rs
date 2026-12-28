@@ -175,7 +175,7 @@ impl Search {
 }
 
 /// Of two vectors of length 1.
-fn similarity(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn similarity(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 

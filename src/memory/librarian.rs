@@ -13,6 +13,7 @@ use tokio::time::Instant;
 
 use super::embed::{Embedder, sentence};
 use super::harvest::{Harvest, HarvestParts};
+use super::merge::{MergeParts, Merges};
 use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
 use crate::error::Error;
@@ -123,6 +124,15 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             owner: settings.owner.trim().to_owned(),
             backends: parts.remembering.clone(),
             prompt: parts.prompts.harvest.clone(),
+            redactor: parts.redactor.clone(),
+        })));
+    }
+    if let Some(embedder) = embedder.as_ref().filter(|_| settings.memory.enabled && settings.memory.merge) {
+        jobs.push(boxed(Merges::new(MergeParts {
+            store: store.clone(),
+            embedder: embedder.clone(),
+            backends: parts.remembering.clone(),
+            prompt: parts.prompts.merge.clone(),
             redactor: parts.redactor.clone(),
         })));
     }
