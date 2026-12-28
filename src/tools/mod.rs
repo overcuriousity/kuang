@@ -100,7 +100,7 @@ impl Toolbox {
         let delegation_of_workers = workers::name_profiles(&mut defs, settings);
         // After it, because it can take a tool away.
         tasks::name_profiles(&mut defs, settings);
-        let texts = WorkerTexts::new(settings);
+        let texts = WorkerTexts::new(&settings.checks);
         let (timezone, worker_seconds) = (settings.timezone.clone(), settings.workers.seconds);
         Self { store, sandbox, web, defs, redactor, delegation_of_workers, timezone, texts, worker_seconds }
     }

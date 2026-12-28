@@ -105,7 +105,7 @@ impl Engine {
     }
 
     fn texts(&self) -> WorkerTexts {
-        WorkerTexts { checks: self.parts.checks.workers }
+        WorkerTexts::new(&self.parts.checks)
     }
 
     fn frame<'a>(&self, scope: &'a Scope, tasks: Option<TaskList>, time: OffsetDateTime) -> Frame<'a> {

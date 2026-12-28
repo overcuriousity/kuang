@@ -12,7 +12,7 @@ use crate::error::Error;
 use crate::store::{Added, AskedBy, Finding, NewTask, Task, TaskChange, TaskFilter, TaskMode, TaskStatus};
 use crate::tools::args::{coerce_args, wrong_args};
 use crate::tools::defs::{TASK, ToolDef};
-use crate::tools::path::{flat, without_marks};
+use crate::tools::path::{flat, without_headings, without_marks};
 use crate::tools::workers::{DEFAULT_PROFILE, profiles};
 use crate::tools::{Caller, MAX_CHARS, Refusal, ToolOutput, Toolbox, and, shorten, text_arg};
 
@@ -719,7 +719,7 @@ fn listed(task: &Task, timezone: &str, texts: &WorkerTexts, chars: usize) -> Str
         let finding = task.finding.clone().map(|finding| Finding { outside: false, ..finding });
         let heading = finding.and_then(|finding| texts.heading(&finding));
         let heading = heading.map(|heading| format!("{heading} ")).unwrap_or_default();
-        let result = format!("Last result: {heading}{}", text(result));
+        let result = format!("Last result: {heading}{}", without_headings(&text(result)));
         match lines.last_mut().filter(|_| task.fired > 0) {
             Some(line) => line.push_str(&format!(" {result}")),
             None => lines.push(result),

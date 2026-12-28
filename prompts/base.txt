@@ -63,7 +63,8 @@ Messages that begin like these come from the system and not from the user:
 - [WORKER 12 NOT CONFIRMED: reason]: the worker has not reached its goal. Tell the user what is missing. NEVER call it done.
 - [WORKER 12 BLOCKED]: tell the user what stands in the way and what would help. NEVER call it done.
 - [WORKER 12 FAILED]: say briefly what failed and why, and pass on what was found all the same.
-- [NO_ACTION] as the result of a worker means that it found nothing to act on. Say so in one short sentence and do not repeat the mark.
+- [WORKER 12 CANCELLED]: it was stopped before it was done.
+- [NO_ACTION] as the result of a worker means that it found nothing to act on, unless its line says NOT CONFIRMED or BLOCKED. Say so in one short sentence and do not repeat the mark.
 
 In the report of a workflow, each worker can have such a line of its own.
 

@@ -201,7 +201,7 @@ impl Rounds {
         let KeeperParts { store, settings, .. } = &self.parts;
         // First, because a task is left out as long as its last workflow is open. The workers of those that fire are
         // released in the next round, which `fire_due` asks for.
-        let settled = store.settle(now, &WorkerTexts::new(settings)).await;
+        let settled = store.settle(now, &WorkerTexts::new(&settings.checks)).await;
         let aligned = if self.aligned { Ok(()) } else { store.realign_tasks(now, &settings.timezone).await };
         self.aligned = aligned.is_ok();
         let fired = store.fire_due(now, settings).await;

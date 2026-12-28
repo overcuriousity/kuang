@@ -219,7 +219,7 @@ fn only_asks(answer: &str) -> bool {
 }
 
 /// What the model is told after these checks, or nothing if they have found nothing wrong. `facts` are those
-/// that they were made with, and `outside` is the mark of the run, because a judge can repeat what the evidence says.
+/// that they were made with, and `outside` is the mark of the run.
 pub fn correction(checks: &[NewCheck], facts: &Facts, outside: bool) -> Option<String> {
     let mut parts = Vec::new();
     for check in checks.iter().filter(|check| check.answer == CheckAnswer::Yes) {
@@ -231,7 +231,8 @@ pub fn correction(checks: &[NewCheck], facts: &Facts, outside: bool) -> Option<S
     for check in checks.iter().filter(|check| check.answer == CheckAnswer::NotMet) {
         parts.push(check.question.correction().to_owned());
         if let Some(reason) = &check.reason {
-            parts.push(format!("Reason: {}", if outside { marked("check", reason) } else { reason.clone() }));
+            let reason = if check.is_outside(outside) { marked("check", reason) } else { reason.clone() };
+            parts.push(format!("Reason: {reason}"));
         }
         parts.push(GO_ON.to_owned());
     }

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use time::OffsetDateTime;
 
-use crate::config::Settings;
+use crate::config::Checks;
 use crate::error::Error;
 use crate::store::{Finding, RunStatus, Summary, Task, Verdict, WorkerState};
 use crate::tools::defs::{TASK, TOOL_NAMES, ToolDef, WORKER_DELEGATION};
@@ -345,8 +345,8 @@ pub struct Opening<'a> {
 }
 
 impl WorkerTexts {
-    pub fn new(settings: &Settings) -> Self {
-        Self { checks: settings.checks.workers }
+    pub fn new(checks: &Checks) -> Self {
+        Self { checks: checks.workers }
     }
 
     /// The line before the result of a worker that is done. [`without_headings`] lets no result have one like it.
@@ -365,6 +365,16 @@ impl WorkerTexts {
         Some(format!("[WORKER {} {how}]", finding.worker))
     }
 
+    /// The heading for a worker that goes on from the result. It is told what stood in the way in a line of its own,
+    /// because the heading does not say it.
+    pub(crate) fn heading_with_reason(&self, finding: &Finding) -> Option<String> {
+        let heading = self.heading(finding)?;
+        Some(match said(finding).filter(|_| finding.verdict == Verdict::Blocked) {
+            Some(reason) => format!("{heading}\nReason: {reason}"),
+            None => heading,
+        })
+    }
+
     /// As [`WorkerTexts::heading`], for a worker that has ended in any way.
     fn heading_of(&self, worker: &WorkerState) -> Option<String> {
         let how = match worker.status {
@@ -381,7 +391,8 @@ impl WorkerTexts {
         parts.extend(opening.needs.iter().map(|need| match need.result() {
             Some(text) => {
                 let text = passed_on(need, &shorten(text, RESULT_CHARS));
-                let heading = self.heading_of(need).map(|heading| format!("{heading}\n")).unwrap_or_default();
+                let heading = self.heading_with_reason(&need.finding());
+                let heading = heading.map(|heading| format!("{heading}\n")).unwrap_or_default();
                 format!("{heading}Result of worker {} ({}):\n{text}", need.worker, quoted(&need.objective))
             }
             None => format!("Worker {} ended without a result: {}.", need.worker, reason(need)),

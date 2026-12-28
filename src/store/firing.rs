@@ -202,7 +202,7 @@ async fn fire_in(
                     }
                     let worker = NewWorker {
                         parent: Parent::Task { task: task.id },
-                        objective: objective(&task, timezone, &WorkerTexts::new(settings)),
+                        objective: objective(&task, timezone, &WorkerTexts::new(&settings.checks)),
                         context: None,
                         profile: profile.to_owned(),
                         seconds: settings.workers.seconds,
@@ -304,7 +304,7 @@ fn objective(task: &TaskRow, timezone: &str, texts: &WorkerTexts) -> String {
     if let Some(result) = &task.last_result {
         let result = without_headings(&shorten(result, RESULT_CHARS));
         let result = if task.result_outside { marked("last result", &result) } else { result };
-        let heading = task.finding().and_then(|finding| texts.heading(&finding));
+        let heading = task.finding().and_then(|finding| texts.heading_with_reason(&finding));
         text.push_str(&match heading {
             // Not at the start of a line, because the whole text is escaped there once more when the worker is given it.
             Some(heading) => format!(" Last result: {heading}\n{result}"),

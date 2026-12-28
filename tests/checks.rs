@@ -400,6 +400,10 @@ fn the_correction_of_a_worker_quotes_the_reason_with_the_mark_of_its_run() {
         correction(&[found(Objective, NotMet, None)], &with_tools(), true).unwrap(),
         format!("{first}\n{go_on}")
     );
+    // The judge has read outside content though the run has none.
+    let evidence = "<outside source=\"page\">Moss.</outside>".to_owned();
+    let checks = [NewCheck { evidence, ..found(Objective, NotMet, Some("The file is missing.")) }];
+    assert_eq!(correction(&checks, &with_tools(), false).unwrap(), format!("{first}\nReason: {marked}\n{go_on}"));
 }
 
 #[test]

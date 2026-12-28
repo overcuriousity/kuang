@@ -75,9 +75,9 @@ pub struct Status {
 pub struct RunDetail {
     pub run: Run,
     pub steps: Vec<Step>,
-    /// The answer of the run, as far as the model has given it. Nothing while it is being corrected.
     /// Why a worker has its verdict.
     pub reason: Option<String>,
+    /// The answer of the run, as far as the model has given it. Nothing while it is being corrected.
     pub reply: Option<Answer>,
 }
 
@@ -690,7 +690,7 @@ impl Service {
                 match commands::workers_to_cancel(&rest).map_err(unprocessable)? {
                     Some(which) => self.cancel_worker(user, thread, which).await?,
                     None => {
-                        let texts = WorkerTexts::new(&self.parts.settings);
+                        let texts = WorkerTexts::new(&self.parts.settings.checks);
                         workers::status(&self.workers(user, thread).await?, OffsetDateTime::now_utc(), &texts).text
                     }
                 }
@@ -717,7 +717,9 @@ impl Service {
                 return Ok("There are no active or paused tasks in this thread.".into());
             }
             let settings = &self.parts.settings;
-            return Ok(tasks::list(tasks, TaskFilter::All, &settings.timezone, &WorkerTexts::new(settings)).text);
+            return Ok(
+                tasks::list(tasks, TaskFilter::All, &settings.timezone, &WorkerTexts::new(&settings.checks)).text
+            );
         };
         match self.task_action(user, task, action).await {
             Err(Error::Kit(OcError::NotFound)) => {

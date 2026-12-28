@@ -225,6 +225,11 @@ impl NewCheck {
         judged && fits(&self.answer) && self.language_answer.as_ref().is_none_or(fits)
     }
 
+    /// Whether the reason can come from outside, in a run with this mark. A judge can repeat what the evidence says.
+    pub(crate) fn is_outside(&self, run: bool) -> bool {
+        run || has_marks(&self.evidence)
+    }
+
     /// Of the check of an objective.
     pub(crate) fn verdict(&self) -> Option<Verdict> {
         if self.question != Question::Objective {
@@ -288,8 +293,8 @@ impl Store {
         }
         for check in checks {
             let corrected = corrects && check.answer.is_flagged();
+            let outside = check.is_outside(judged.outside);
             let probabilities = check.probabilities.map(Json);
-            let outside = judged.outside || has_marks(&check.evidence);
             sqlx::query!(
                 "INSERT INTO checks (run_id, step_id, message_id, question, wording, evidence, outside, answer, judge,
                                      backend, language_answer, reason, decision_model, probabilities, corrected,

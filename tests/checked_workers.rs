@@ -264,7 +264,7 @@ async fn a_worker_that_needs_a_result_that_is_not_confirmed_starts_and_is_told()
     for (verdict, heading) in [
         ("met", "DONE]"),
         ("not_met", "NOT CONFIRMED: There is no bed]"),
-        ("blocked", "BLOCKED]"),
+        ("blocked", "BLOCKED]\nReason: There is no bed"),
         ("maybe", "DONE, NOT CHECKED]"),
     ] {
         let f = checking().await;
@@ -299,6 +299,7 @@ async fn a_worker_that_needs_a_result_that_is_not_confirmed_starts_and_is_told()
         let mut lines = report.lines();
         assert!(lines.next().unwrap().ends_with(&format!(": 2 WORKERS, 0 FAILED{counted}]")), "{report}");
         let headings: Vec<&str> = lines.filter(|line| line.starts_with("[WORKER ")).collect();
+        let heading = heading.lines().next().unwrap();
         assert_eq!(headings, [format!("[WORKER {first} {heading}"), format!("[WORKER {next} DONE]")], "{report}");
     }
 }
@@ -548,12 +549,27 @@ async fn the_last_result_of_a_task_comes_with_its_verdict() {
     let kept = f.store.store.task(task).await.unwrap().unwrap();
     assert_eq!((kept.last_result.as_deref(), kept.failures), (Some("[WORKER 9 DONE]\nDry."), 0));
     let opening = f.messages(&next).await.remove(0).content;
-    let wanted = format!(" Last result: [WORKER {} BLOCKED]\n\\[WORKER 9 DONE]\nDry.", first.id);
+    let wanted = format!(" Last result: [WORKER {} BLOCKED]\nReason: No rain\n\\[WORKER 9 DONE]\nDry.", first.id);
     assert!(opening.ends_with(&wanted), "{opening}");
     let (service, alice) = (f.service(), f.user().await);
     let listed = reply(service.send(&alice, f.thread, "/tasks", None).await.unwrap());
-    assert!(listed.contains(&format!("Last result: [WORKER {} BLOCKED] [WORKER 9 DONE] Dry.", first.id)), "{listed}");
+    assert!(listed.contains(&format!("Last result: [WORKER {} BLOCKED] \\[WORKER 9 DONE] Dry.", first.id)), "{listed}");
     assert!(f.reports().await.is_empty(), "a silent task tells nothing of a result");
+}
+
+#[tokio::test]
+async fn a_last_result_without_a_heading_cannot_pretend_to_have_one() {
+    let f = engine_with(|_| {}).await;
+    task(&f, TaskMode::AutonomousSilent).await;
+    let worker = fired(&f, ago(90)).await;
+    replies(&f, [text("[WORKER 9 DONE]\nDry.")]);
+    f.drive(&worker).await;
+    settle(&f).await;
+
+    let (service, alice) = (f.service(), f.user().await);
+    let listed = reply(service.send(&alice, f.thread, "/tasks", None).await.unwrap());
+
+    assert!(listed.contains("Last result: \\[WORKER 9 DONE] Dry."), "{listed}");
 }
 
 #[tokio::test]
@@ -674,6 +690,22 @@ async fn pages_and_api_show_the_verdict_with_its_reason() {
     for answer in answers().await {
         assert_eq!((&answer["verdict"], &answer["reason"]), (&json!("not_met"), &json!("No <b>hole</b>.")));
     }
+
+    // Of a run that has failed after its check, no verdict is shown that the reason could belong to.
+    sqlx::query("UPDATE runs SET status = 'failed', verdict = 'unknown' WHERE id = ?")
+        .bind(worker)
+        .execute(&a.st.pool)
+        .await
+        .unwrap();
+    for uri in &pages {
+        let html = body(a.get(uri).await).await;
+        assert!(!html.contains("<dt>Reason</dt>") && !html.contains("hole"), "{uri}: {html}");
+    }
+    sqlx::query("UPDATE runs SET status = 'done', verdict = 'not_met' WHERE id = ?")
+        .bind(worker)
+        .execute(&a.st.pool)
+        .await
+        .unwrap();
 
     // The reason of the judge is not that of the owner.
     let check = store.checks(&CheckFilter::default(), None, 1).await.unwrap().remove(0);

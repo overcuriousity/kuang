@@ -95,7 +95,12 @@ fn the_prompt_names_only_tools_that_exist() {
         // A task starts workers too, and their reports have to be understood.
         let has_workers = names.contains(&"worker_delegation") || names.contains(&"task");
         assert_eq!(text.to_lowercase().contains("worker"), has_workers, "{text}");
-        let findings = ["[WORKER 12 DONE, NOT CHECKED]", "[WORKER 12 NOT CONFIRMED: reason]", "[WORKER 12 BLOCKED]"];
+        let findings = [
+            "[WORKER 12 DONE, NOT CHECKED]",
+            "[WORKER 12 NOT CONFIRMED: reason]",
+            "[WORKER 12 BLOCKED]",
+            "[WORKER 12 CANCELLED]",
+        ];
         for part in ["# System events", "[WORKER 12 DONE]", "[NO_ACTION]"].into_iter().chain(findings) {
             assert_eq!(text.matches(part).count(), usize::from(has_workers), "{text}");
         }

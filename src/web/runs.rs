@@ -107,8 +107,10 @@ async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, O
         let workflow = worker.workflow;
         rows.push(Fact::new("Workflow", format!("Workflow {workflow}")).href(format!("/workflows/{workflow}")));
         rows.push(Fact::new("Profile", worker.profile.clone()));
-        rows.extend(finding(worker, st.settings.checks.workers).map(|finding| Fact::new("Objective", finding)));
-        rows.extend(worker.reason.clone().map(|reason| Fact::new("Reason", reason)));
+        if let Some(finding) = finding(worker, st.settings.checks.workers) {
+            rows.push(Fact::new("Objective", finding));
+            rows.extend(worker.reason.clone().map(|reason| Fact::new("Reason", reason)));
+        }
     }
     rows.push(Fact::new("Started", started(run.created_at, &st.settings.timezone)));
     if let Some(ended) = run.ended_at {
