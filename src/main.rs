@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -7,6 +8,7 @@ use std::time::Duration;
 use axum::Router;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
+use kuang::channels::signal;
 use kuang::config::{APP, GUESTS, Settings};
 use kuang::config_file::{deployment, read, settings};
 use kuang::sandbox::{self, Sandbox, policy};
@@ -57,6 +59,12 @@ enum Command {
     /// Confine this process, then do the operation.
     #[command(hide = true)]
     SandboxExec,
+    /// Become a program that ends with this one's parent.
+    #[command(hide = true)]
+    SignalRun {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -79,6 +87,7 @@ fn main() -> ExitCode {
     match cli.command {
         Some(Command::SandboxRun) => sandbox::child::supervise(),
         Some(Command::SandboxExec) => sandbox::child::confined(),
+        Some(Command::SignalRun { command }) => signal::become_program(&command),
         // Before the log is set up, so that nothing the client does ends up in one.
         Some(Command::Client(command)) => {
             if cli.config.is_some() {
@@ -122,7 +131,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 ready = prepare(config) => serve(ready?, stopping.clone()).await,
             }
         }
-        Command::SandboxRun | Command::SandboxExec | Command::Client(_) => Err(Error::Impossible),
+        Command::SandboxRun | Command::SandboxExec | Command::SignalRun { .. } | Command::Client(_) => {
+            Err(Error::Impossible)
+        }
         Command::Eval(command) => eval::run(config, command).await.map(|()| ExitCode::SUCCESS),
         Command::User(UserCommand::Add { username, admin, display_name }) => {
             may_sign_in(&username)?;

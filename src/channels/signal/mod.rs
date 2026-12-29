@@ -1,0 +1,758 @@
+//! Signal, by way of the program `signal-cli`, which is a process of its own with the keys and an account for Kuang.
+//!
+//! It acknowledges a message to Signal's server before it prints it, and then forgets it. So a line that has been
+//! printed is there only once, and is saved before the next one is read. What it has not printed in full it gives again
+//! at its next start.
+
+mod rpc;
+mod wire;
+
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
+use std::fs::{DirBuilder, OpenOptions, Permissions};
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio_util::sync::CancellationToken;
+
+use super::format::{Styled, cut_for_signal, styled};
+use super::{Arrived, Channel, ChannelName, ChatKind, Media, Part, SendError, State};
+use crate::background::looping::Looping;
+use crate::beside_service::quoted;
+use crate::config::{self, TrustNewIdentities};
+use crate::error::Error;
+use crate::service::Service;
+use crate::store::Chat;
+use rpc::{Complaint, End, NoResult, Process, Rpc, Said};
+use wire::{Envelope, Failure, Given, Incoming, People, Refusal, Status};
+
+pub use rpc::become_program;
+
+const SIGNAL: ChannelName = ChannelName::Signal;
+/// Below the data directory.
+const FOLDER: &str = "signal";
+/// Below the folder of `signal-cli`, which puts there what has come with messages.
+const ATTACHMENTS: &str = "attachments";
+/// How long the program may take until it answers for the first time. Java starts slowly on a small machine.
+pub const START_LIMIT: Duration = Duration::from_secs(90);
+const OLDEST: [u32; 2] = [0, 14];
+/// Before it, nothing says which recording is a voice message.
+const KNOWS_VOICE: [u32; 3] = [0, 14, 8];
+/// For what the program answers from Signal's servers before it is of use.
+const SETUP_LIMIT: Duration = Duration::from_secs(60);
+const SHORTEST_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE: Duration = Duration::from_secs(5 * 60);
+/// A program that ran for so long has not failed at its start.
+const RAN_WELL: Duration = Duration::from_secs(60);
+/// How often the directory is asked before messages are taken without it.
+const DIRECTORY_ATTEMPTS: u32 = 5;
+const DIRECTORY_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// How long the program has to end once its input is closed. It gives what is under way before that.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// How long the last lines of a program that has ended may take.
+const LAST_LINES: Duration = Duration::from_secs(1);
+/// An answer that has not come by then will not come any more.
+const SEND_LIMIT: Duration = Duration::from_secs(10 * 60);
+const LONGEST_SAVE_PAUSE: Duration = Duration::from_secs(30);
+
+pub struct SignalParts {
+    pub service: Service,
+    /// The data directory of Kuang.
+    pub data: PathBuf,
+    /// Kuang itself, which starts the program.
+    pub exe: PathBuf,
+    /// [`START_LIMIT`], except in tests.
+    pub start_limit: Duration,
+}
+
+pub struct Signal {
+    inner: Arc<Inner>,
+    looping: Looping,
+}
+
+struct Inner {
+    parts: SignalParts,
+    config: config::Signal,
+    folder: PathBuf,
+    people: Mutex<People>,
+    /// Whether the directory has answered.
+    is_asked: Mutex<bool>,
+    health: Mutex<Health>,
+    /// There once messages are taken.
+    link: Mutex<Option<Rpc>>,
+    /// When saving is given up, once there is a shutdown.
+    last_save: Mutex<Option<Instant>>,
+    /// What is being sent, by its key. An attempt that was given up goes on, and the next one with this key gets what
+    /// comes of it.
+    sending: Mutex<HashMap<String, Sending>>,
+}
+
+type Sending = Shared<BoxFuture<'static, Result<(), SendError>>>;
+
+#[derive(Default)]
+struct Health {
+    phase: Phase,
+    is_unreachable: bool,
+    is_store_full: bool,
+    /// Who has another key than before, so that nothing they write can be read.
+    changed: BTreeSet<String>,
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Starting,
+    Connected(OffsetDateTime),
+    /// It stays until the next start has worked, or the page would mostly say that it is starting.
+    Down(String),
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Why the program has to be started again.
+enum Broken {
+    Said(String),
+    /// It has ended by itself, and how says more.
+    Ended,
+    /// It has had the time to end, and has not.
+    Stuck,
+}
+
+impl Signal {
+    /// Nothing if it is not configured. Whatever is wrong with the program is only said by [`Signal::state`].
+    pub fn start(parts: SignalParts) -> Option<Arc<Self>> {
+        let config = parts.service.parts().settings.signal.clone()?;
+        let people = People {
+            account: config.account.clone(),
+            owners: config.owners.clone(),
+            guests: config.guests.clone(),
+            own_aci: None,
+            numbers: HashMap::new(),
+        };
+        let inner = Arc::new(Inner {
+            folder: parts.data.join(FOLDER),
+            parts,
+            config,
+            people: Mutex::new(people),
+            is_asked: Mutex::new(false),
+            health: Mutex::default(),
+            link: Mutex::default(),
+            last_save: Mutex::default(),
+            sending: Mutex::default(),
+        });
+        let running = Arc::clone(&inner);
+        let looping =
+            Looping::start_until("connection to Signal", |stopping| async move { running.run(stopping).await });
+        Some(Arc::new(Self { inner, looping }))
+    }
+
+    pub fn state(&self) -> State {
+        self.inner.state()
+    }
+
+    /// Saves what the program still gives, and ends it.
+    pub async fn shutdown(&self) {
+        self.looping.shutdown().await;
+    }
+}
+
+impl Inner {
+    fn state(&self) -> State {
+        let health = lock(&self.health);
+        let since = match &health.phase {
+            Phase::Starting => return State::Starting,
+            Phase::Down(sentence) => return State::Failing(sentence.clone()),
+            Phase::Connected(since) => *since,
+        };
+        if health.is_store_full {
+            let sentence = "Messages from Signal cannot be saved; look at the log and at the free space of the disk.";
+            return State::Failing(sentence.to_owned());
+        }
+        if let Some(person) = health.changed.first() {
+            return State::Failing(self.changed_key(person));
+        }
+        if health.is_unreachable {
+            let sentence =
+                "Signal's servers cannot be reached; check the connection to the internet. Kuang tries again.";
+            return State::Failing(sentence.to_owned());
+        }
+        State::Connected { since }
+    }
+
+    /// A command for `signal-cli` that the owner can copy.
+    fn command(&self, rest: &str) -> String {
+        let (program, folder) = (self.config.command.display().to_string(), self.folder.display().to_string());
+        format!("{} --config {} -a {} {rest}", quoted(&program), quoted(&folder), self.config.account)
+    }
+
+    fn changed_key(&self, person: &str) -> String {
+        format!(
+            "{person} has a new identity key, as after a new phone, so nothing goes there or comes from there. Compare \
+             the safety number in Signal, stop Kuang, run `{}` and start Kuang again. Or set trust_new_identities = \
+             \"always\" in app.signal.",
+            self.command(&format!("trust -v SAFETY_NUMBER {person}"))
+        )
+    }
+
+    async fn run(self: Arc<Self>, stopping: CancellationToken) {
+        let mut failures: u32 = 0;
+        while !stopping.is_cancelled() {
+            let began = Instant::now();
+            let sentence = self.session(&stopping).await;
+            *lock(&self.link) = None;
+            if stopping.is_cancelled() {
+                break;
+            }
+            failures = if began.elapsed() >= RAN_WELL { 0 } else { failures };
+            let pause = SHORTEST_PAUSE.saturating_mul(2_u32.saturating_pow(failures)).min(LONGEST_PAUSE);
+            failures = failures.saturating_add(1);
+            tracing::warn!("signal-cli has ended and is started again in {} s", pause.as_secs());
+            tracing::debug!(sentence, "why signal-cli has ended");
+            lock(&self.health).phase = Phase::Down(sentence);
+            _ = timeout(pause, stopping.cancelled()).await;
+        }
+    }
+
+    /// From the start of the program to its end. Gives what was wrong.
+    async fn session(&self, stopping: &CancellationToken) -> String {
+        let started = keep_private(&self.folder)
+            .and_then(|()| Process::start(&self.parts.exe, &self.config.command, &self.arguments(), &self.folder));
+        let mut process = match started {
+            Ok(process) => process,
+            Err(error) => return format!("signal-cli could not be started: {error}."),
+        };
+        let mut broken = self.talk(&mut process, stopping).await;
+        let patience = if matches!(broken, Broken::Ended) { PATIENCE } else { Duration::ZERO };
+        *lock(&self.link) = None;
+        let end = process.end(patience).await;
+        if process.complaint() == Some(Complaint::InUse) {
+            broken = Broken::Said(
+                "Another signal-cli is using the account of Kuang; end it, because only one can at a time.".to_owned(),
+            );
+        }
+        match broken {
+            Broken::Said(sentence) => sentence,
+            Broken::Ended | Broken::Stuck => self.why(end, process.complaint()),
+        }
+    }
+
+    fn why(&self, end: End, complaint: Option<Complaint>) -> String {
+        let program = self.config.command.display();
+        match (complaint, end) {
+            (_, End::NotFound) => format!(
+                "The program {program} was not found; install signal-cli 0.14 or later, or set app.signal.command to \
+                 its path."
+            ),
+            (_, End::NotRunnable) => {
+                format!("The program {program} may not be run; check app.signal.command and its permissions.")
+            }
+            (Some(Complaint::NotRegistered), _) => format!(
+                "The number {} is not registered with signal-cli; stop Kuang, register it with `{}` and `{}`, and start \
+                 Kuang again.",
+                self.config.account,
+                self.command("register"),
+                self.command("verify CODE")
+            ),
+            (Some(Complaint::Java), _) => {
+                "signal-cli needs Java 25 or later; install it, or take the build of signal-cli that needs none."
+                    .to_owned()
+            }
+            (_, End::Code(Some(code))) => {
+                format!(
+                    "signal-cli has ended with code {code} and is started again; with RUST_LOG=debug the log has why."
+                )
+            }
+            (_, End::Code(None)) => "signal-cli was killed and is started again.".to_owned(),
+        }
+    }
+
+    fn arguments(&self) -> Vec<OsString> {
+        let trust = match self.config.trust_new_identities {
+            TrustNewIdentities::OnFirstUse => "on-first-use",
+            TrustNewIdentities::Always => "always",
+        };
+        let mut args: Vec<OsString> = vec!["--config".into(), self.folder.clone().into()];
+        args.extend(["-a", &self.config.account, "--trust-new-identities", trust, "--scrub-log"].map(Into::into));
+        // With `on-start`, messages would come before it is known who is who, and there is no second time.
+        args.extend(["jsonRpc", "--receive-mode", "manual", "--ignore-stories"].map(Into::into));
+        args
+    }
+
+    /// Reads what the program says until it ends, does not answer at its start or has to stop.
+    async fn talk(&self, process: &mut Process, stopping: &CancellationToken) -> Broken {
+        let (rpc, complaints) = (process.rpc.clone(), Arc::clone(&process.complaints));
+        let (lines, program) = process.parts();
+        let mut setup = std::pin::pin!(self.set_up(&rpc));
+        let mut upkeep = std::pin::pin!(self.keep_asking(&rpc));
+        let (mut is_ready, mut is_closed) = (false, false);
+        // Set once nothing more is expected than what is under way.
+        let mut deadline: Option<Instant> = None;
+        loop {
+            tokio::select! {
+                biased;
+                () = stopping.cancelled(), if !is_closed => {
+                    is_closed = true;
+                    *lock(&self.link) = None;
+                    rpc.close();
+                    deadline = Some(Instant::now() + PATIENCE);
+                }
+                done = &mut setup, if !is_ready && !is_closed => match done {
+                    Ok(()) => {
+                        is_ready = true;
+                        Process::forgive(&complaints);
+                        *lock(&self.link) = Some(rpc.clone());
+                        lock(&self.health).phase = Phase::Connected(OffsetDateTime::now_utc());
+                        tracing::info!("connected to Signal");
+                    }
+                    // What it has said is read to the end all the same.
+                    Err(Broken::Ended) => {
+                        is_closed = true;
+                        deadline = Some(Instant::now() + PATIENCE);
+                    }
+                    Err(broken) => return broken,
+                },
+                line = lines.next() => match line {
+                    Ok(Some(line)) => self.hear(&rpc, &line, stopping).await,
+                    Ok(None) => return Broken::Ended,
+                    Err(error) => return Broken::Said(format!("signal-cli cannot be understood: {error}.")),
+                },
+                () = &mut upkeep, if is_ready && !is_closed => {}
+                // Something that it has started may hold the pipe open.
+                _ = program.wait(), if deadline.is_none() => {
+                    is_closed = true;
+                    deadline = Some(Instant::now() + LAST_LINES);
+                }
+                () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => return Broken::Stuck,
+            }
+        }
+    }
+
+    async fn set_up(&self, rpc: &Rpc) -> Result<(), Broken> {
+        let version = match timeout(self.parts.start_limit, rpc.call("version", json!({}))).await {
+            Ok(Ok(answer)) => answer["version"].as_str().unwrap_or_default().to_owned(),
+            Ok(Err(NoResult::Gone)) => return Err(Broken::Ended),
+            Ok(Err(NoResult::Refused(_))) => String::new(),
+            Err(_) => {
+                let sentence = "signal-cli has started but does not answer; it is started again.";
+                return Err(Broken::Said(sentence.to_owned()));
+            }
+        };
+        let numbers: Vec<u32> = version.split('.').map_while(|part| part.parse().ok()).collect();
+        if !numbers.is_empty() && numbers[..] < OLDEST[..] {
+            return Err(Broken::Said(format!("signal-cli {version} is too old; install version 0.14 or later.")));
+        }
+        if !numbers.is_empty() && numbers[..] < KNOWS_VOICE[..] {
+            tracing::warn!(
+                version,
+                "voice messages come as files, because signal-cli says which they are since 0.14.8"
+            );
+        }
+        self.ask_directory(rpc).await;
+        match timeout(SETUP_LIMIT, rpc.call("subscribeReceive", json!({}))).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(NoResult::Gone)) => Err(Broken::Ended),
+            Ok(Err(NoResult::Refused(_))) | Err(_) => {
+                Err(Broken::Said("signal-cli gives no messages; it is started again.".to_owned()))
+            }
+        }
+    }
+
+    /// Finds out the ACI of Kuang, for mentions, and those of the numbers in the lists, whose owners mostly hide them.
+    async fn ask_directory(&self, rpc: &Rpc) {
+        for attempt in 0..DIRECTORY_ATTEMPTS {
+            if *lock(&self.is_asked) {
+                return;
+            }
+            if attempt > 0 {
+                sleep(SHORTEST_PAUSE * 2_u32.pow(attempt - 1)).await;
+            }
+            match timeout(SETUP_LIMIT, rpc.call("getUserStatus", json!({"recipient": self.numbers()}))).await {
+                Ok(Ok(answer)) => return self.learn(answer),
+                // Without the network no message comes either, so waiting costs nothing.
+                Ok(Err(NoResult::Refused(refusal))) if refusal.failure() == Failure::Network => {}
+                Ok(Err(NoResult::Gone)) => return,
+                Ok(Err(NoResult::Refused(_))) | Err(_) => break,
+            }
+        }
+        tracing::warn!("Signal's directory gives no answer, so whoever hides a listed number is not known yet");
+    }
+
+    async fn keep_asking(&self, rpc: &Rpc) {
+        while !*lock(&self.is_asked) {
+            sleep(DIRECTORY_AGAIN).await;
+            self.ask_directory(rpc).await;
+        }
+        std::future::pending().await
+    }
+
+    /// The own one and those in the lists.
+    fn numbers(&self) -> Vec<String> {
+        let listed = self.config.owners.iter().chain(&self.config.guests).filter(|person| person.starts_with('+'));
+        std::iter::once(&self.config.account).chain(listed).cloned().collect()
+    }
+
+    fn learn(&self, answer: Value) {
+        let Ok(found) = serde_json::from_value::<Vec<Status>>(answer) else { return };
+        let mut unknown = 0;
+        let mut people = lock(&self.people);
+        for Status { recipient, uuid } in found {
+            match uuid {
+                Some(aci) if recipient == people.account => people.own_aci = Some(aci),
+                Some(aci) => _ = people.numbers.insert(aci, recipient),
+                None => unknown += 1,
+            }
+        }
+        drop(people);
+        *lock(&self.is_asked) = true;
+        if unknown > 0 {
+            tracing::warn!(
+                unknown,
+                "some numbers in app.signal are not in Signal's directory; whoever hides such a number is only known by \
+                 the ACI"
+            );
+        }
+    }
+
+    async fn hear(&self, rpc: &Rpc, line: &[u8], stopping: &CancellationToken) {
+        let params = match rpc.hear(line) {
+            Said::Answer => return,
+            Said::Unknown => {
+                tracing::debug!(bytes = line.len(), "a line of signal-cli was left out");
+                return;
+            }
+            Said::Received(params) => params,
+        };
+        lock(&self.health).is_unreachable = false;
+        match serde_json::from_value::<Given>(params) {
+            Ok(given) => self.take(given.incoming(), stopping).await,
+            Err(_) => tracing::warn!("a message from Signal has a form that Kuang does not know, and was left out"),
+        }
+    }
+
+    /// Returns once the message is saved or is none for Kuang, because it does not come again.
+    async fn take(&self, incoming: Incoming, stopping: &CancellationToken) {
+        let envelope = &incoming.envelope;
+        let sender = envelope.sender();
+        let (arrived, is_listed) = {
+            let people = lock(&self.people);
+            (envelope.message(&people), people.listed(&sender).is_some())
+        };
+        if let Some(id) = sender.id().filter(|_| is_listed) {
+            let mut health = lock(&self.health);
+            if incoming.has_changed_key() {
+                tracing::warn!("somebody in the lists has a new identity key, so their messages cannot be read");
+                health.changed.insert(id.to_owned());
+            } else if arrived.is_some() {
+                health.changed.remove(id);
+            }
+        }
+        let settings = &self.parts.service.parts().settings;
+        let arrived = match arrived {
+            Some(arrived) if settings.admits(SIGNAL, &arrived) => arrived,
+            other => {
+                // The service names who it was.
+                if let Some(stranger) = other {
+                    _ = self.parts.service.arrived(SIGNAL, vec![stranger], None).await;
+                }
+                return self.forget_files(envelope).await;
+            }
+        };
+        let old = match (&sender.aci, &sender.number) {
+            (Some(_), Some(number)) if envelope.is_direct() => Some(format!("user:{number}")),
+            _ => None,
+        };
+        self.save(arrived, old.as_deref(), stopping).await;
+    }
+
+    /// Tries until it has worked, or until the program would be killed at a shutdown.
+    async fn save(&self, arrived: Arrived, old_address: Option<&str>, stopping: &CancellationToken) {
+        let save = async || -> Result<(), Error> {
+            if let Some(old) = old_address {
+                self.parts.service.parts().store.readdress(SIGNAL, old, &arrived.address).await?;
+            }
+            self.parts.service.arrived(SIGNAL, vec![arrived.clone()], None).await.map(|_| ())
+        };
+        let keep_trying = async {
+            let mut pause = Duration::from_millis(100);
+            while let Err(error) = save().await {
+                tracing::error!(%error, "a message from Signal could not be saved and is tried again");
+                lock(&self.health).is_store_full = true;
+                sleep(pause).await;
+                pause = (pause * 2).min(LONGEST_SAVE_PAUSE);
+            }
+            lock(&self.health).is_store_full = false;
+        };
+        let too_long = async {
+            stopping.cancelled().await;
+            // The same for all that are left, or each of them would hold up the shutdown.
+            let until = *lock(&self.last_save).get_or_insert_with(|| Instant::now() + PATIENCE);
+            sleep_until(until).await;
+        };
+        tokio::select! {
+            biased;
+            () = keep_trying => {}
+            () = too_long => tracing::error!("a message from Signal is lost, because it could not be saved"),
+        }
+    }
+
+    /// Anybody can send files to the number of Kuang, and `signal-cli` keeps all of them.
+    async fn forget_files(&self, envelope: &Envelope) {
+        for id in envelope.files() {
+            if let Some(path) = self.attachment(id) {
+                _ = tokio::fs::remove_file(path).await;
+            }
+        }
+    }
+
+    /// Nothing if the id is no name of a file in the folder.
+    fn attachment(&self, id: &str) -> Option<PathBuf> {
+        let mut parts = Path::new(id).components();
+        let is_name = matches!((parts.next(), parts.next()), (Some(Component::Normal(name)), None) if name == id);
+        (is_name && !id.contains('\0')).then(|| self.folder.join(ATTACHMENTS).join(id))
+    }
+
+    fn rpc(&self) -> Result<Rpc, SendError> {
+        lock(&self.link).clone().ok_or_else(|| {
+            let reason = match self.state() {
+                State::Failing(sentence) => sentence,
+                _ => "Signal is not connected yet.".to_owned(),
+            };
+            SendError::Later { after: None, reason }
+        })
+    }
+
+    async fn deliver(&self, params: Value, person: &str) -> Result<(), SendError> {
+        let gone = "signal-cli has ended before it was known whether the message has gone.";
+        let later = |reason: &str| SendError::Later { after: None, reason: reason.to_owned() };
+        let answer = timeout(SEND_LIMIT, self.rpc()?.call("send", params)).await;
+        match answer.map_err(|_| later("signal-cli does not answer."))? {
+            Ok(_) => {
+                lock(&self.health).is_unreachable = false;
+                Ok(())
+            }
+            Err(NoResult::Gone) => Err(later(gone)),
+            Err(NoResult::Refused(refusal)) => Err(self.why_not_sent(&refusal, person)),
+        }
+    }
+
+    /// What `signal-cli` says itself is not passed on, because it has numbers in it.
+    fn why_not_sent(&self, refusal: &Refusal, person: &str) -> SendError {
+        let failure = refusal.failure();
+        tracing::debug!(code = refusal.code, ?failure, "signal-cli has not sent a message");
+        let later = |reason: &str| SendError::Later { after: None, reason: reason.to_owned() };
+        let never = |reason: &str| SendError::Never(reason.to_owned());
+        lock(&self.health).is_unreachable = failure == Failure::Network;
+        match failure {
+            Failure::Network => later("Signal's servers cannot be reached."),
+            Failure::RateLimit { after, token: None } => {
+                SendError::Later { after, reason: "Signal takes no more messages for a while.".to_owned() }
+            }
+            Failure::RateLimit { after, token: Some(token) } => {
+                let command =
+                    self.command(&format!("submitRateLimitChallenge --challenge {} --captcha CAPTCHA", quoted(&token)));
+                let reason = format!(
+                    "Signal wants to know whether a person is sending. Solve the CAPTCHA at \
+                     https://signalcaptchas.org/challenge/generate.html, stop Kuang, run `{command}` and start Kuang \
+                     again, or wait."
+                );
+                SendError::Later { after, reason }
+            }
+            Failure::NotReady => later("The keys of a device there could not be fetched."),
+            Failure::Broken => later("signal-cli has failed to send it."),
+            Failure::Identity => SendError::Never(self.changed_key(person)),
+            Failure::Unregistered => never("This person is no longer registered with Signal."),
+            Failure::NotInGroup => never("Kuang cannot write in this group, or is no longer in it."),
+            Failure::Unsuited => never("signal-cli refuses this message."),
+        }
+    }
+
+    /// For what is only a courtesy.
+    async fn mention(&self, method: &str, params: Value) {
+        let Ok(rpc) = self.rpc() else { return };
+        if rpc.call(method, params).await.is_err() {
+            tracing::debug!(method, "signal-cli has not done this");
+        }
+    }
+}
+
+/// The person of a chat, or the group.
+enum To<'a> {
+    Person(&'a str),
+    Group(&'a str),
+}
+
+impl<'a> To<'a> {
+    fn of(chat: &'a Chat) -> Self {
+        let address = chat.address.as_str();
+        match address.strip_prefix("group:") {
+            Some(group) => Self::Group(group),
+            None => Self::Person(address.strip_prefix("user:").unwrap_or(address)),
+        }
+    }
+
+    fn params(&self) -> Value {
+        match self {
+            Self::Person(person) => json!({ "recipient": [person] }),
+            Self::Group(group) => json!({ "groupId": group }),
+        }
+    }
+}
+
+/// Also when it was there before with other permissions.
+fn keep_private(folder: &Path) -> io::Result<()> {
+    match DirBuilder::new().mode(0o700).create(folder) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(error),
+        _ => std::fs::set_permissions(folder, Permissions::from_mode(0o700)),
+    }
+}
+
+fn add_text(params: &mut Value, markdown: &str) {
+    let Styled { text, styles } = styled(markdown);
+    if text.is_empty() {
+        return;
+    }
+    params["message"] = text.into();
+    if !styles.is_empty() {
+        params["textStyle"] = styles.iter().map(ToString::to_string).collect();
+    }
+}
+
+fn data_uri(name: &str, mime: &str, bytes: &[u8]) -> String {
+    // Its parameters would be taken for those of the address.
+    let mime = mime.split(';').next().unwrap_or_default().trim();
+    let name = utf8_percent_encode(name, NON_ALPHANUMERIC);
+    format!("data:{mime};filename={name};base64,{}", STANDARD.encode(bytes))
+}
+
+/// No more than one byte beyond `most`.
+fn read_file(path: &Path, most: u64) -> io::Result<Vec<u8>> {
+    // A link or a pipe is nothing that `signal-cli` has put there.
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(most.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+impl Channel for Signal {
+    fn name(&self) -> ChannelName {
+        SIGNAL
+    }
+
+    fn parts(&self, markdown: &str) -> Vec<String> {
+        cut_for_signal(markdown)
+    }
+
+    /// A chat with a person has no other readers, so it goes by the list that the person is in.
+    fn readers<'a>(&'a self, chat: &'a Chat) -> BoxFuture<'a, Result<ChatKind, SendError>> {
+        async move {
+            let parts = self.inner.parts.service.parts();
+            let lists = |kind, sender: &str| parts.settings.lists(SIGNAL, kind, &chat.address, sender);
+            if let To::Group(_) = To::of(chat) {
+                let unlisted = || SendError::Never("This group is no longer in app.signal.groups.".to_owned());
+                return lists(ChatKind::Group, "").then_some(ChatKind::Group).ok_or_else(unlisted);
+            }
+            let sender = parts.store.last_sender(chat.id).await.map_err(|error| {
+                tracing::error!(%error, "it is not known who is in a chat");
+                SendError::Later { after: None, reason: "It could not be looked up who is in this chat.".to_owned() }
+            })?;
+            let sender = sender.unwrap_or_default();
+            [ChatKind::Owner, ChatKind::Guest]
+                .into_iter()
+                .find(|kind| lists(*kind, &sender))
+                .ok_or_else(|| SendError::Never("This person is no longer in the lists of app.signal.".to_owned()))
+        }
+        .boxed()
+    }
+
+    fn send<'a>(&'a self, chat: &'a Chat, key: &'a str, what: Part<'a>) -> BoxFuture<'a, Result<(), SendError>> {
+        async move {
+            let to = To::of(chat);
+            let mut params = to.params();
+            match what {
+                Part::Text(markdown) => add_text(&mut params, markdown),
+                Part::File { bytes: [], .. } => {
+                    return Err(SendError::Never("Signal takes no empty file.".to_owned()));
+                }
+                Part::File { name, mime, bytes, caption } => {
+                    add_text(&mut params, caption);
+                    params["attachment"] = json!([data_uri(name, mime, bytes)]);
+                }
+            }
+            let (To::Person(name) | To::Group(name)) = to;
+            let sending = {
+                let mut all = lock(&self.inner.sending);
+                // One that has failed is over, and this is the next attempt.
+                all.retain(|_, sending| !matches!(sending.peek(), Some(Err(_))));
+                all.entry(key.to_owned())
+                    .or_insert_with(|| {
+                        let (inner, name) = (Arc::clone(&self.inner), name.to_owned());
+                        let task = tokio::spawn(async move { inner.deliver(params, &name).await });
+                        let broken_off =
+                            |_| Err(SendError::Later { after: None, reason: "Sending was broken off.".to_owned() });
+                        task.map(move |sent| sent.unwrap_or_else(broken_off)).boxed().shared()
+                    })
+                    .clone()
+            };
+            let sent = sending.await;
+            lock(&self.inner.sending).remove(key);
+            sent
+        }
+        .boxed()
+    }
+
+    fn fetch<'a>(&'a self, media: &'a Media, most: u64) -> BoxFuture<'a, Result<Vec<u8>, SendError>> {
+        async move {
+            let path = media.source["id"].as_str().and_then(|id| self.inner.attachment(id));
+            let missing = || SendError::Never("signal-cli has not downloaded it.".to_owned());
+            let path = path.ok_or_else(missing)?;
+            let read = tokio::task::spawn_blocking(move || read_file(&path, most)).await;
+            let bytes = read.map_err(io::Error::other).flatten().map_err(|error| {
+                tracing::debug!(%error, "a file from Signal could not be read");
+                missing()
+            })?;
+            if bytes.len() as u64 > most {
+                return Err(SendError::Never("It is too large.".to_owned()));
+            }
+            Ok(bytes)
+        }
+        .boxed()
+    }
+
+    fn typing<'a>(&'a self, chat: &'a Chat, on: bool) -> BoxFuture<'a, ()> {
+        async move {
+            let mut params = To::of(chat).params();
+            if !on {
+                params["stop"] = true.into();
+            }
+            self.inner.mention("sendTyping", params).await;
+        }
+        .boxed()
+    }
+
+    fn read<'a>(&'a self, _: &'a Chat, event: &'a str, _: &'a str) -> BoxFuture<'a, ()> {
+        async move {
+            // The event has the sender as Signal knows them, and `sender` has them as the lists do.
+            let Some((person, at)) = event.rsplit_once(':') else { return };
+            let Ok(at) = at.parse::<i64>() else { return };
+            let params = json!({ "recipient": person, "targetTimestamp": at, "type": "read" });
+            self.inner.mention("sendReceipt", params).await;
+        }
+        .boxed()
+    }
+}

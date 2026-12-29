@@ -3,6 +3,7 @@
 pub mod courier;
 pub mod format;
 pub mod inbox;
+pub mod signal;
 mod typing;
 
 use std::sync::Arc;
@@ -78,6 +79,17 @@ pub enum SendError {
         reason: String,
     },
     Never(String),
+}
+
+/// How a messenger is, for the owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    Starting,
+    Connected {
+        since: OffsetDateTime,
+    },
+    /// What is wrong and what helps.
+    Failing(String),
 }
 
 fn too_slow<T>() -> Result<T, SendError> {

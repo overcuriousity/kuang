@@ -45,6 +45,17 @@ impl Store {
             .await?)
     }
 
+    /// Finds the chats that had an address by which the messenger does not go any more. One that is there under the new
+    /// one already stays as it is, and so does the old one then.
+    pub(crate) async fn readdress(&self, channel: ChannelName, old: &str, new: &str) -> Result<(), Error> {
+        let mut tx = self.write().await?;
+        sqlx::query!("UPDATE OR IGNORE chats SET address = ? WHERE channel = ? AND address = ?", new, channel, old)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// The account that has the chats of everyone but the owner. It is made when there is none.
     pub async fn guests_account(&self) -> Result<i64, Error> {
         let mut tx = self.write().await?;

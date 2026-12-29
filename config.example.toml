@@ -141,7 +141,8 @@ passkeys = true
 # [app.signal]
 # account = "+4915112345678"
 # command = "signal-cli"         # or its whole path
-# owners = ["+4915187654321"]    # your own numbers, or ACIs in small letters; needed, or Kuang does not start
+# owners = ["+4915187654321"]    # your own numbers, or ACIs in small letters; needed, or Kuang does not start. If you
+#                                # hide your number and cannot be found by it either, only the ACI works; the log names it
 # guests = []                    # as for Matrix
 # groups = []                    # IDs of groups, as signal-cli lists them
 # trust_new_identities = "on-first-use"  # nothing is sent to someone with a changed key until you confirm it; "always": it is

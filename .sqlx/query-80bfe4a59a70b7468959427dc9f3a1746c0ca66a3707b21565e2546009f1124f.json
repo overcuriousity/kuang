@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE OR IGNORE chats SET address = ? WHERE channel = ? AND address = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "80bfe4a59a70b7468959427dc9f3a1746c0ca66a3707b21565e2546009f1124f"
+}

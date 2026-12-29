@@ -1,0 +1,970 @@
+//! Signal, with a stand-in for `signal-cli` that speaks its JSON-RPC over real pipes.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kuang::channels::courier::Courier;
+use kuang::channels::inbox::Inbox;
+use kuang::channels::signal::{START_LIMIT, Signal, SignalParts};
+use kuang::channels::{
+    Arrived, Author, Channel, ChannelName, ChannelParts, ChatKind, Media, MediaKind, Part, Quoted, SendError, State,
+};
+use kuang::config::Settings;
+use kuang::service::Service;
+use kuang::store::Chat;
+use serde_json::{Value, json};
+use support::engine::{Fixture, engine_with, until};
+use support::llm::Waits;
+use support::model_server::Reply;
+use support::sandbox::text;
+
+const KUANG: &str = "+4915100000000";
+const KUANG_ACI: &str = "00000000-0000-4000-8000-000000000000";
+/// Listed by her number.
+const ALICE: &str = "+4915111111111";
+const ALICE_ACI: &str = "11111111-1111-4111-8111-111111111111";
+/// Listed by her ACI.
+const ALICE_AT_WORK: &str = "33333333-3333-4333-8333-333333333333";
+const BOB: &str = "+4915122222222";
+const BOB_ACI: &str = "22222222-2222-4222-8222-222222222222";
+const EVE_ACI: &str = "66666666-6666-4666-8666-666666666666";
+const GARDEN: &str = "Z2FyZGVu";
+const SENT_AT: i64 = 1_798_000_000_123;
+
+struct World {
+    f: Fixture,
+    service: Service,
+    /// Where the stand-in finds what it is to do.
+    dir: tempfile::TempDir,
+    signal: Option<Arc<Signal>>,
+    start_limit: Duration,
+}
+
+fn configured(command: &Path) -> kuang::config::Signal {
+    toml::from_str(&format!(
+        "account = '{KUANG}'\ncommand = '{}'\nowners = ['{ALICE}', '{ALICE_AT_WORK}']\nguests = ['{BOB}']\n\
+         groups = ['{GARDEN}']",
+        command.display()
+    ))
+    .unwrap()
+}
+
+/// Before the program is started.
+async fn quiet_with(change: impl FnOnce(&mut Settings)) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake_signal_cli.py");
+    symlink(program, dir.path().join("signal-cli")).unwrap();
+    let f = engine_with(|s| {
+        s.signal = Some(configured(&dir.path().join("signal-cli")));
+        change(s);
+    })
+    .await;
+    let world = World { service: f.service(), f, dir, signal: None, start_limit: START_LIMIT };
+    world.write("numbers", &json!({KUANG: KUANG_ACI, ALICE: ALICE_ACI, BOB: BOB_ACI}).to_string());
+    world
+}
+
+async fn quiet() -> World {
+    quiet_with(|_| {}).await
+}
+
+async fn world() -> World {
+    let mut world = quiet().await;
+    world.start();
+    world.connected().await;
+    world
+}
+
+/// As the stand-in gives a message of this person.
+fn envelope(aci: Option<&str>, number: Option<&str>, at: i64, data: Value) -> Value {
+    let mut data = data;
+    data["timestamp"] = at.into();
+    json!({"source": number.or(aci), "sourceNumber": number, "sourceUuid": aci, "sourceName": "Some One",
+           "sourceDevice": 1, "timestamp": at, "isUnidentifiedSender": true, "dataMessage": data})
+}
+
+fn alice(at: i64, data: Value) -> Value {
+    envelope(Some(ALICE_ACI), Some(ALICE), at, data)
+}
+
+fn bob(at: i64, data: Value) -> Value {
+    envelope(Some(BOB_ACI), Some(BOB), at, data)
+}
+
+fn garden() -> Value {
+    json!({"groupId": GARDEN, "groupName": "Garden", "revision": 3, "type": "DELIVER"})
+}
+
+fn mention(aci: &str, start: usize) -> Value {
+    json!({"name": aci, "number": null, "uuid": aci, "start": start, "length": 1})
+}
+
+fn attachment(id: &str, mime: &str, name: Option<&str>) -> Value {
+    json!({"contentType": mime, "filename": name, "id": id, "size": 5, "width": null, "height": null,
+           "caption": null, "uploadTimestamp": 1, "isVoiceNote": false})
+}
+
+fn line(envelope: &Value) -> String {
+    let params = json!({"subscription": 0, "result": {"envelope": envelope, "account": KUANG}});
+    json!({"jsonrpc": "2.0", "method": "receive", "params": params}).to_string()
+}
+
+fn chat(address: &str, kind: ChatKind) -> Chat {
+    Chat { id: 1, channel: ChannelName::Signal, address: address.into(), kind, thread: 1 }
+}
+
+fn alices() -> Chat {
+    chat(&format!("user:{ALICE_ACI}"), ChatKind::Owner)
+}
+
+fn alive(pid: u64) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| !line.is_empty())
+}
+
+fn never(result: Result<(), SendError>) -> String {
+    match result {
+        Err(SendError::Never(reason)) => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn later(result: Result<(), SendError>) -> (Option<Duration>, String) {
+    match result {
+        Err(SendError::Later { after, reason }) => (after, reason),
+        other => panic!("{other:?}"),
+    }
+}
+
+impl World {
+    fn start(&mut self) {
+        self.signal = Signal::start(SignalParts {
+            service: self.service.clone(),
+            data: self.data(),
+            exe: env!("CARGO_BIN_EXE_kuang").into(),
+            start_limit: self.start_limit,
+        });
+        assert!(self.signal.is_some());
+    }
+
+    fn signal(&self) -> &Arc<Signal> {
+        self.signal.as_ref().unwrap()
+    }
+
+    fn data(&self) -> PathBuf {
+        self.f.place.workspace.parent().unwrap().to_owned()
+    }
+
+    fn attachments(&self) -> PathBuf {
+        self.data().join("signal/attachments")
+    }
+
+    fn keep(&self, id: &str, bytes: &[u8]) {
+        fs::create_dir_all(self.attachments()).unwrap();
+        fs::write(self.attachments().join(id), bytes).unwrap();
+    }
+
+    fn write(&self, name: &str, content: &str) {
+        fs::write(self.dir.path().join(name), content).unwrap();
+    }
+
+    fn add(&self, name: &str, line: &str) {
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(self.dir.path().join(name)).unwrap();
+        file.write_all(format!("{line}\n").as_bytes()).unwrap();
+    }
+
+    fn say(&self, envelope: &Value) {
+        self.add("say", &line(envelope));
+    }
+
+    fn answer(&self, answer: &Value) {
+        self.add("answers", &answer.to_string());
+    }
+
+    fn log(&self) -> Vec<Value> {
+        let log = fs::read_to_string(self.dir.path().join("log")).unwrap_or_default();
+        let whole = log.rfind('\n').map_or("", |end| &log[..end]);
+        whole.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    fn starts(&self) -> Vec<Value> {
+        self.log().iter().filter_map(|entry| entry.get("start").cloned()).collect()
+    }
+
+    /// The parameters of each request for this method.
+    fn asked(&self, method: &str) -> Vec<Value> {
+        let requests = self.log().into_iter().filter(|entry| entry["request"]["method"] == method);
+        requests.map(|entry| entry["request"]["params"].clone()).collect()
+    }
+
+    async fn state(&self, reached: impl Fn(&State) -> bool) -> State {
+        let start = Instant::now();
+        loop {
+            let state = self.signal().state();
+            if reached(&state) {
+                return state;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "{state:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn connected(&self) {
+        self.state(|state| matches!(state, State::Connected { .. })).await;
+    }
+
+    async fn failing(&self) -> String {
+        match self.state(|state| matches!(state, State::Failing(_))).await {
+            State::Failing(sentence) => sentence,
+            _ => unreachable!(),
+        }
+    }
+
+    async fn saved(&self) -> Vec<Arrived> {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT content FROM received ORDER BY id").fetch_all(&self.f.store.pool).await.unwrap();
+        rows.iter().map(|row| serde_json::from_str(row).unwrap()).collect()
+    }
+
+    async fn arrived(&self, count: usize) -> Vec<Arrived> {
+        let start = Instant::now();
+        loop {
+            let saved = self.saved().await;
+            if saved.len() >= count {
+                return saved;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "only {saved:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// What was saved of these messages. One more comes after them, so that nothing is still on its way.
+    async fn made_of(&self, envelopes: &[Value]) -> Vec<Arrived> {
+        let before = self.saved().await.len();
+        for envelope in envelopes {
+            self.say(envelope);
+        }
+        let last = SENT_AT + 1_000_000 + i64::try_from(before).unwrap();
+        self.say(&alice(last, json!({"message": "last"})));
+        let start = Instant::now();
+        loop {
+            let mut saved = self.saved().await.split_off(before);
+            if saved.last().is_some_and(|last| last.text == "last") {
+                saved.pop();
+                return saved;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "only {saved:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn chats(&self) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT address, kind FROM chats ORDER BY id").fetch_all(&self.f.store.pool).await.unwrap()
+    }
+
+    async fn sql(&self, statement: &'static str) {
+        sqlx::query(statement).execute(&self.f.store.pool).await.unwrap();
+    }
+
+    async fn send(&self, chat: &Chat, key: &str, text: &str) -> Result<(), SendError> {
+        self.signal().send(chat, key, Part::Text(text)).await
+    }
+}
+
+#[tokio::test]
+async fn a_direct_message_of_the_owner_is_saved() {
+    let w = world().await;
+    let made = w.made_of(&[alice(SENT_AT, json!({"message": "Hello 😀", "expiresInSeconds": 0}))]).await;
+    let [message] = &made[..] else { panic!("{made:?}") };
+    assert_eq!(message.event, format!("{ALICE_ACI}:{SENT_AT}"));
+    assert_eq!(message.address, format!("user:{ALICE_ACI}"));
+    assert_eq!((message.sender.as_str(), message.chat_name.as_str()), (ALICE, "Some One"));
+    assert_eq!((message.kind, message.text.as_str()), (ChatKind::Owner, "Hello 😀"));
+    assert_eq!((&message.quoted, message.forwarded, message.media.len()), (&None, false, 0));
+    assert_eq!(message.sent_at.unix_timestamp_nanos(), i128::from(SENT_AT) * 1_000_000);
+
+    // Without a wrapper, as it comes with `--receive-mode on-start`.
+    let params = json!({"envelope": bob(SENT_AT, json!({"message": "Hi"})), "account": KUANG});
+    w.add("say", &json!({"jsonrpc": "2.0", "method": "receive", "params": params}).to_string());
+    let of_bob = &w.arrived(3).await[2];
+    assert_eq!((of_bob.kind, of_bob.sender.as_str()), (ChatKind::Guest, BOB));
+}
+
+#[tokio::test]
+async fn in_a_group_only_a_mention_counts_and_it_is_cut_out() {
+    let w = world().await;
+    let of_kuang_by_number = json!({"name": KUANG, "number": KUANG, "uuid": null, "start": 0, "length": 1});
+    let made = w
+        .made_of(&[
+            bob(SENT_AT, json!({"message": "Nobody is meant.", "groupInfo": garden()})),
+            bob(
+                SENT_AT + 1,
+                json!({"message": "😀 \u{fffc} what does \u{fffc} say?", "groupInfo": garden(),
+                       "mentions": [mention(EVE_ACI, 15), mention(KUANG_ACI, 3)]}),
+            ),
+            alice(
+                SENT_AT + 2,
+                json!({"message": "\u{fffc} /tasks", "groupInfo": garden(),
+                                      "mentions": [of_kuang_by_number]}),
+            ),
+            bob(
+                SENT_AT + 3,
+                json!({"message": "\u{fffc} you?", "groupInfo": garden(), "mentions": [mention(EVE_ACI, 0)]}),
+            ),
+            bob(
+                SENT_AT + 4,
+                json!({"message": "\u{fffc} there?", "mentions": [mention(KUANG_ACI, 0)],
+                                    "groupInfo": {"groupId": "b3RoZXI=", "groupName": "Other", "type": "DELIVER"}}),
+            ),
+            // Places that the text does not have.
+            bob(
+                SENT_AT + 5,
+                json!({"message": "Hm \u{fffc}", "groupInfo": garden(),
+                                    "mentions": [mention(KUANG_ACI, 3), mention(EVE_ACI, 900),
+                                                 {"uuid": EVE_ACI, "start": -4, "length": 9}]}),
+            ),
+        ])
+        .await;
+    let texts: Vec<_> = made.iter().map(|message| message.text.as_str()).collect();
+    assert_eq!(texts, ["😀 what does @somebody say?", "/tasks", "Hm"]);
+    for message in &made {
+        assert_eq!((message.address.as_str(), message.kind), (&*format!("group:{GARDEN}"), ChatKind::Group));
+        assert_eq!(message.chat_name, "Garden");
+    }
+}
+
+#[tokio::test]
+async fn nobody_in_a_list_gets_nothing_and_leaves_nothing() {
+    let w = world().await;
+    let before = w.log().len();
+    w.keep("eve.jpg", b"image");
+    w.keep("group.jpg", b"image");
+    w.keep("mine.jpg", b"image");
+    let image = |id: &str| json!([attachment(id, "image/jpeg", None)]);
+    let made = w
+        .made_of(&[
+            envelope(Some(EVE_ACI), None, SENT_AT, json!({"message": "Hi", "attachments": image("eve.jpg")})),
+            bob(SENT_AT, json!({"message": "x", "groupInfo": garden(), "attachments": image("group.jpg")})),
+            alice(SENT_AT, json!({"message": null, "attachments": image("mine.jpg")})),
+        ])
+        .await;
+    assert_eq!(made.len(), 1);
+    assert_eq!(w.log().len(), before);
+    let left: Vec<_> = fs::read_dir(w.attachments()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["mine.jpg"]);
+}
+
+#[tokio::test]
+async fn what_is_no_new_message_is_passed_over() {
+    let w = world().await;
+    let head = |kind: &str, content: Value| {
+        let mut head = alice(SENT_AT, json!({}));
+        head.as_object_mut().unwrap().remove("dataMessage");
+        head[kind] = content;
+        head
+    };
+    let data = |data: Value| alice(SENT_AT, data);
+    let made = w
+        .made_of(&[
+            head("syncMessage", json!({"sentMessage": {"destination": ALICE, "timestamp": 1, "message": "synced"}})),
+            head("storyMessage", json!({"allowsReplies": true, "textAttachment": {"text": "story"}})),
+            head(
+                "editMessage",
+                json!({"targetSentTimestamp": 1, "dataMessage": {"timestamp": 2, "message": "edited"}}),
+            ),
+            head("receiptMessage", json!({"when": 1, "isRead": true, "timestamps": [1]})),
+            head("typingMessage", json!({"action": "STARTED", "timestamp": 1})),
+            head("callMessage", json!({"offerMessage": {"id": 1, "type": "AUDIO_CALL"}})),
+            data(json!({"message": null, "reaction": {"emoji": "👍", "targetSentTimestamp": 1, "isRemove": false}})),
+            data(json!({"message": "👍", "reaction": {"emoji": "👍", "targetSentTimestamp": 1, "isRemove": false}})),
+            data(json!({"message": null, "expiresInSeconds": 60, "isExpirationUpdate": true})),
+            data(json!({"message": "To a story.", "storyContext": {"authorUuid": KUANG_ACI, "sentTimestamp": 1}})),
+            data(json!({"message": null, "remoteDelete": {"timestamp": 1}})),
+            data(json!({"message": null, "sticker": {"packId": "a", "stickerId": 1}})),
+            data(json!({"message": null, "groupInfo": {"groupId": GARDEN, "type": "UPDATE"}})),
+            data(json!({"message": "  "})),
+            envelope(None, None, SENT_AT, json!({"message": "from nobody"})),
+        ])
+        .await;
+    assert_eq!(made, []);
+    w.add("say", "this is no JSON");
+    w.add("say", r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":7}}"#);
+    w.add("say", r#"{"jsonrpc":"2.0","method":"callEvent","params":{}}"#);
+    assert_eq!(w.made_of(&[alice(SENT_AT, json!({"message": "real"}))]).await.len(), 1);
+    assert_eq!(w.starts().len(), 1);
+}
+
+#[tokio::test]
+async fn a_quote_says_whose_words_it_has() {
+    let w = world().await;
+    let quote = |aci: &str, text: &str| json!({"id": 1, "author": aci, "authorNumber": null, "authorUuid": aci, "text": text, "attachments": []});
+    let direct = |at: i64, quote: Value| alice(at, json!({"message": "Why?", "quote": quote}));
+    let mut from_group = quote(EVE_ACI, "A secret of Eve.");
+    from_group["groupId"] = GARDEN.into();
+    let mut with_mention = quote(ALICE_ACI, "Ask \u{fffc}.");
+    with_mention["mentions"] = json!([mention(EVE_ACI, 4)]);
+    let made = w
+        .made_of(&[
+            direct(SENT_AT, quote(KUANG_ACI, "I think so.")),
+            direct(SENT_AT + 1, with_mention),
+            direct(SENT_AT + 2, quote(ALICE_AT_WORK, "From my other phone.")),
+            direct(SENT_AT + 3, from_group),
+            direct(SENT_AT + 4, quote(KUANG_ACI, "")),
+        ])
+        .await;
+    let quoted: Vec<_> = made.iter().map(|message| message.quoted.clone()).collect();
+    let of = |text: &str, by| Some(Quoted { text: text.into(), by });
+    let expected = [
+        of("I think so.", Author::Kuang),
+        of("Ask @somebody.", Author::User),
+        of("From my other phone.", Author::User),
+        of("A secret of Eve.", Author::Other),
+        None,
+    ];
+    assert_eq!(quoted, expected);
+
+    let in_group = |at: i64, quote: Value| {
+        bob(
+            at,
+            json!({"message": "\u{fffc} why?", "groupInfo": garden(), "mentions": [mention(KUANG_ACI, 0)],
+                       "quote": quote}),
+        )
+    };
+    let made = w
+        .made_of(&[
+            in_group(SENT_AT, quote(KUANG_ACI, "I think so.")),
+            in_group(SENT_AT + 1, quote(BOB_ACI, "Mine.")),
+            in_group(SENT_AT + 2, quote(ALICE_ACI, "Of the owner.")),
+        ])
+        .await;
+    let quoted: Vec<_> = made.iter().map(|message| message.quoted.clone()).collect();
+    assert_eq!(quoted, [of("I think so.", Author::Kuang), of("Mine.", Author::User), None]);
+}
+
+#[tokio::test]
+async fn attachments_are_read_from_their_folder_and_nothing_else_is() {
+    let w = world().await;
+    let mut voice = attachment("v1.aac", "audio/aac", None);
+    voice["isVoiceNote"] = true.into();
+    let made = w
+        .made_of(&[alice(
+            SENT_AT,
+            json!({"message": null, "attachments": [
+                attachment("a1.pdf", "application/pdf", Some("plan.pdf")), attachment("b2.png", "image/png", None),
+                voice, attachment("c3.mp3", "audio/mpeg", Some("song.mp3")),
+                attachment("d4.txt", "text/x-signal-plain", None), attachment("e5", "application/zip", None)]}),
+        )])
+        .await;
+    let media = &made[0].media;
+    let known: Vec<_> = media.iter().map(|m| (m.kind, m.name.as_str(), m.mime.as_str())).collect();
+    let expected = [
+        (MediaKind::File, "plan.pdf", "application/pdf"),
+        (MediaKind::Image, "image.png", "image/png"),
+        (MediaKind::Voice, "voice.aac", "audio/aac"),
+        (MediaKind::File, "song.mp3", "audio/mpeg"),
+        (MediaKind::File, "file", "application/zip"),
+    ];
+    assert_eq!(known, expected);
+    assert_eq!((media[0].bytes, media[0].seconds), (5, None));
+
+    w.keep("a1.pdf", b"%PDF-");
+    assert_eq!(w.signal().fetch(&media[0], 5).await.unwrap(), b"%PDF-");
+    assert!(matches!(w.signal().fetch(&media[0], 4).await, Err(SendError::Never(_))));
+    // It was not downloaded, and nobody tries that again.
+    assert!(matches!(w.signal().fetch(&media[1], 5).await, Err(SendError::Never(_))));
+
+    fs::write(w.data().join("signal/secret"), "key").unwrap();
+    symlink(w.data().join("signal/secret"), w.attachments().join("link")).unwrap();
+    fs::create_dir(w.attachments().join("folder")).unwrap();
+    for id in ["../secret", "/etc/passwd", "..", ".", "", "link", "folder", "a/../a1.pdf", "a\0b"] {
+        let media = Media { source: json!({"id": id}), ..media[0].clone() };
+        let refused = w.signal().fetch(&media, 100).await;
+        assert!(matches!(refused, Err(SendError::Never(_))), "{id:?}: {refused:?}");
+    }
+    let nothing = Media { source: json!({}), ..media[0].clone() };
+    assert!(matches!(w.signal().fetch(&nothing, 100).await, Err(SendError::Never(_))));
+}
+
+#[tokio::test]
+async fn whoever_hides_the_number_is_found_by_the_directory() {
+    let w = world().await;
+    let asked: BTreeSet<_> = w.asked("getUserStatus")[0]["recipient"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(asked, BTreeSet::from([KUANG, ALICE, BOB].map(str::to_owned)));
+    let hidden = |at: i64| envelope(Some(ALICE_ACI), None, at, json!({"message": "It is me."}));
+    let made = w
+        .made_of(&[hidden(SENT_AT), envelope(Some(ALICE_AT_WORK), None, SENT_AT, json!({"message": "Me too."}))])
+        .await;
+    let known: Vec<_> = made.iter().map(|m| (m.sender.as_str(), m.kind)).collect();
+    assert_eq!(known, [(ALICE, ChatKind::Owner), (ALICE_AT_WORK, ChatKind::Owner)]);
+    // Nothing is taken from the server before it is known who is who.
+    let methods: Vec<_> =
+        w.log().iter().filter_map(|entry| Some(entry["request"]["method"].as_str()?.to_owned())).collect();
+    assert_eq!(methods, ["version", "getUserStatus", "subscribeReceive"]);
+}
+
+#[tokio::test]
+async fn a_chat_keeps_its_address_when_a_number_appears_and_one_by_number_is_found_again() {
+    let mut w = quiet().await;
+    // Nobody can be found by the number.
+    w.write("numbers", &json!({KUANG: KUANG_ACI}).to_string());
+    w.start();
+    w.connected().await;
+    w.say(&envelope(None, Some(BOB), SENT_AT, json!({"message": "one"})));
+    w.arrived(1).await;
+    assert_eq!(w.chats().await, [(format!("user:{BOB}"), "guest".to_owned())]);
+    w.say(&bob(SENT_AT + 1, json!({"message": "two"})));
+    w.arrived(2).await;
+    assert_eq!(w.chats().await, [(format!("user:{BOB_ACI}"), "guest".to_owned())]);
+    w.say(&envelope(Some(ALICE_AT_WORK), None, SENT_AT, json!({"message": "three"})));
+    w.say(&envelope(Some(ALICE_AT_WORK), Some("+4915133333333"), SENT_AT + 1, json!({"message": "four"})));
+    w.arrived(4).await;
+    assert_eq!(w.chats().await.len(), 2);
+}
+
+#[tokio::test]
+async fn texts_files_and_signs_go_out_as_signal_cli_wants_them() {
+    let w = world().await;
+    let parts = w.signal().parts("**Hi** 😀 `x`");
+    assert_eq!(parts.len(), 1);
+    w.send(&alices(), "kuang-1-0", &parts[0]).await.unwrap();
+    let group = chat(&format!("group:{GARDEN}"), ChatKind::Group);
+    w.send(&group, "kuang-2-0", "plain").await.unwrap();
+    let file = |bytes: &'static [u8], caption: &'static str| Part::File {
+        name: "a b;,ü.txt",
+        mime: "text/plain; charset=utf-8",
+        bytes,
+        caption,
+    };
+    w.signal().send(&alices(), "kuang-3-0", file(b"hello", "*Look*")).await.unwrap();
+    w.signal().send(&alices(), "kuang-4-0", file(b"hello", "")).await.unwrap();
+    assert!(never(w.signal().send(&alices(), "kuang-5-0", file(b"", "")).await).contains("empty"));
+    let data = "data:text/plain;filename=a%20b%3B%2C%C3%BC%2Etxt;base64,aGVsbG8=";
+    let expected = [
+        json!({"recipient": [ALICE_ACI], "message": "Hi 😀 x", "textStyle": ["0:2:BOLD", "6:1:MONOSPACE"]}),
+        json!({"groupId": GARDEN, "message": "plain"}),
+        json!({"recipient": [ALICE_ACI], "message": "Look", "textStyle": ["0:4:ITALIC"], "attachment": [data]}),
+        json!({"recipient": [ALICE_ACI], "attachment": [data]}),
+    ];
+    assert_eq!(w.asked("send"), expected);
+
+    w.signal().typing(&alices(), true).await;
+    w.signal().typing(&group, false).await;
+    let expected = [json!({"recipient": [ALICE_ACI]}), json!({"groupId": GARDEN, "stop": true})];
+    assert_eq!(w.asked("sendTyping"), expected);
+    w.signal().read(&group, &format!("{BOB_ACI}:{SENT_AT}"), BOB).await;
+    let receipt = json!({"recipient": BOB_ACI, "targetTimestamp": SENT_AT, "type": "read"});
+    assert_eq!(w.asked("sendReceipt"), [receipt]);
+}
+
+fn refusal(code: i32, message: &str, results: &[Value]) -> Value {
+    let data = (!results.is_empty()).then(|| json!({"response": {"timestamp": 1, "results": results}}));
+    json!({"method": "send", "error": {"code": code, "message": message, "data": data}})
+}
+
+fn failure(kind: &str) -> Value {
+    json!({"recipientAddress": {"uuid": ALICE_ACI, "number": ALICE, "username": null}, "type": kind})
+}
+
+#[tokio::test]
+async fn it_is_known_what_may_work_later_and_what_never_will() {
+    let w = world().await;
+    let failed = "Failed to send message";
+    let mut limited = failure("RATE_LIMIT_FAILURE");
+    limited["retryAfterSeconds"] = 90.into();
+    let mut proof = limited.clone();
+    proof["token"] = "a-token".into();
+
+    let mut number = 0;
+    let mut outcome = async |answer: Value| {
+        w.answer(&answer);
+        number += 1;
+        w.send(&alices(), &format!("kuang-{number}-0"), "x").await
+    };
+    assert!(
+        outcome(refusal(-1, failed, &[failure("UNREGISTERED_FAILURE")]))
+            .await
+            .is_err_and(|e| never(Err(e)).contains("no longer"))
+    );
+    let reason = never(outcome(refusal(-1, &format!("The user {ALICE} is not registered."), &[])).await);
+    assert!(reason.contains("no longer") && !reason.contains(ALICE), "{reason}");
+    let reason = never(
+        outcome(refusal(-4, "Failed to send message due to untrusted identities", &[failure("IDENTITY_FAILURE")]))
+            .await,
+    );
+    let command = format!("--config {} -a {KUANG} trust", w.data().join("signal").display());
+    assert!(
+        reason.contains(&command) && reason.contains(ALICE_ACI) && reason.contains("trust_new_identities"),
+        "{reason}"
+    );
+    for message in [
+        "Group not found: x",
+        "User is not a member in group: x (y)",
+        "User is not allowed to send message to group: x (y)",
+    ] {
+        never(outcome(refusal(-1, message, &[])).await);
+    }
+    never(outcome(refusal(-32601, "Method not implemented", &[])).await);
+    never(outcome(refusal(-32603, "Failed to send message: x (AttachmentInvalidException)", &[])).await);
+
+    let (after, _) =
+        later(outcome(refusal(-5, "Failed to send message due to rate limiting", &[limited.clone()])).await);
+    assert_eq!(after, Some(Duration::from_secs(90)));
+    let (after, _) = later(outcome(refusal(-5, "Failed to send message due to rate limiting", &[])).await);
+    assert_eq!(after, None);
+    let (after, reason) = later(outcome(refusal(-5, "Failed to send message due to rate limiting", &[proof])).await);
+    assert_eq!(after, Some(Duration::from_secs(90)));
+    assert!(reason.contains("submitRateLimitChallenge --challenge a-token"), "{reason}");
+    later(outcome(refusal(-1, failed, &[failure("INVALID_PRE_KEY_FAILURE")])).await);
+    // Of a group, some may be reached another time.
+    let (after, _) = later(outcome(refusal(-1, failed, &[failure("UNREGISTERED_FAILURE"), limited])).await);
+    assert_eq!(after, Some(Duration::from_secs(90)));
+
+    assert!(matches!(w.signal().state(), State::Connected { .. }));
+    let (after, _) = later(outcome(refusal(-1, failed, &[failure("NETWORK_FAILURE")])).await);
+    assert_eq!(after, None);
+    assert!(matches!(w.signal().state(), State::Failing(_)));
+    later(outcome(refusal(-3, "x", &[])).await);
+    later(outcome(refusal(-32603, "Failed to send message: x (IOException)", &[])).await);
+    // One of a group has got it.
+    let some = json!({"timestamp": 1, "results": [failure("NETWORK_FAILURE"), failure("SUCCESS")]});
+    outcome(json!({"method": "send", "result": some})).await.unwrap();
+    assert!(matches!(w.signal().state(), State::Connected { .. }));
+}
+
+#[tokio::test]
+async fn an_answer_that_comes_after_it_was_given_up_still_counts() {
+    let w = world().await;
+    let sent = json!({"timestamp": 1, "results": [failure("SUCCESS")]});
+    w.answer(&json!({"method": "send", "after": 0.6, "result": sent}));
+    let chat = alices();
+    let given_up = tokio::time::timeout(Duration::from_millis(200), w.send(&chat, "kuang-1-0", "x")).await;
+    assert!(given_up.is_err());
+    // The second attempt waits for the answer to the first, and nothing goes twice.
+    w.send(&chat, "kuang-1-0", "x").await.unwrap();
+    assert_eq!(w.asked("send").len(), 1);
+
+    w.answer(&json!({"method": "send", "after": 0.3, "result": sent}));
+    _ = tokio::time::timeout(Duration::from_millis(100), w.send(&chat, "kuang-2-0", "y")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.send(&chat, "kuang-2-0", "y").await.unwrap();
+    assert_eq!(w.asked("send").len(), 2);
+
+    // A courtesy that was given up leaves nothing behind either.
+    w.answer(&json!({"method": "sendTyping", "after": 0.2, "result": {}}));
+    _ = tokio::time::timeout(Duration::from_millis(50), w.signal().typing(&chat, true)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.send(&chat, "kuang-3-0", "z").await.unwrap();
+    assert_eq!(w.starts().len(), 1);
+}
+
+#[tokio::test]
+async fn a_program_that_ends_is_started_again() {
+    let w = world().await;
+    w.answer(&json!({"method": "send", "exit": 3}));
+    let ended = Instant::now();
+    let (after, _) = later(w.send(&alices(), "kuang-1-0", "x").await);
+    assert_eq!(after, None);
+    w.failing().await;
+    later(w.send(&alices(), "kuang-1-0", "x").await);
+    w.connected().await;
+    assert!(ended.elapsed() >= Duration::from_millis(900), "{:?}", ended.elapsed());
+    w.send(&alices(), "kuang-1-0", "x").await.unwrap();
+    assert_eq!((w.starts().len(), w.asked("send").len()), (2, 2));
+    // Who is who is still known.
+    assert_eq!(w.asked("getUserStatus").len(), 1);
+
+    let whole = line(&alice(SENT_AT, json!({"message": "Cut in the middle."})));
+    w.add("say", &format!("!half {}", &whole[..whole.len() / 2]));
+    until(|| w.starts().len() == 3).await;
+    let made = w.made_of(&[alice(SENT_AT, json!({"message": "Whole."}))]).await;
+    assert_eq!(made.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["Whole."]);
+}
+
+#[tokio::test]
+async fn what_keeps_it_from_starting_is_said_in_a_sentence() {
+    let mut w = quiet_with(|s| s.signal = Some(configured(Path::new("/no/such/signal-cli")))).await;
+    w.start();
+    let sentence = w.failing().await;
+    assert!(sentence.contains("app.signal.command") && sentence.contains("0.14"), "{sentence}");
+    later(w.send(&alices(), "kuang-1-0", "x").await);
+    // Nothing else is hurt.
+    w.f.server.reply(Reply::Text("Hello.".into()));
+    assert_eq!(w.f.ask("Hi").await.error, None);
+
+    for (mode, expected) in [
+        (format!("exit 1 User {KUANG} is not registered."), "register"),
+        ("exit 1 java.lang.UnsupportedClassVersionError: org/asamk/signal/Main".to_owned(), "Java 25"),
+        ("exit 1 ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH.".to_owned(), "Java 25"),
+        ("exit 3 something else".to_owned(), "code 3"),
+        ("version 0.13.24".to_owned(), "0.13.24"),
+    ] {
+        let mut w = quiet().await;
+        w.write("mode", &mode);
+        w.start();
+        let sentence = w.failing().await;
+        assert!(sentence.contains(expected), "{mode}: {sentence}");
+        assert_eq!(w.asked("subscribeReceive").len(), 0);
+        w.write("mode", "");
+        w.connected().await;
+    }
+}
+
+#[tokio::test]
+async fn a_program_that_hangs_at_the_start_is_killed_and_started_again() {
+    let mut w = quiet().await;
+    w.start_limit = Duration::from_millis(1500);
+    w.write("mode", "hang");
+    w.start();
+    let sentence = w.failing().await;
+    assert!(sentence.contains("does not answer"), "{sentence}");
+    let first = w.starts()[0]["pid"].as_u64().unwrap();
+    w.write("mode", "");
+    w.connected().await;
+    assert!(!alive(first));
+}
+
+#[tokio::test]
+async fn a_directory_that_does_not_answer_holds_nothing_up_for_good() {
+    let mut w = quiet().await;
+    let refused = json!({"code": -5, "message": "Rate limited"});
+    w.answer(&json!({"method": "getUserStatus", "error": refused}));
+    w.start();
+    w.connected().await;
+    // By her number she is known all the same, and Kuang by its own.
+    let own = json!([{"name": KUANG, "number": KUANG, "uuid": KUANG_ACI, "start": 0, "length": 1}]);
+    let made = w
+        .made_of(&[
+            alice(SENT_AT, json!({"message": "Hi"})),
+            alice(SENT_AT + 1, json!({"message": "\u{fffc} hi", "groupInfo": garden(), "mentions": own})),
+        ])
+        .await;
+    assert_eq!(made.len(), 2);
+
+    let mut w = quiet().await;
+    w.answer(&json!({"method": "getUserStatus", "error": {"code": -3, "message": "No network"}}));
+    w.start();
+    w.connected().await;
+    assert_eq!(w.asked("getUserStatus").len(), 2);
+}
+
+#[tokio::test]
+async fn what_the_store_refuses_is_tried_again_before_the_next_line_is_read() {
+    let w = world().await;
+    w.sql("CREATE TRIGGER full BEFORE INSERT ON received BEGIN SELECT RAISE(ABORT, 'full'); END").await;
+    for n in 0..3 {
+        w.say(&alice(SENT_AT + n, json!({"message": format!("{n}")})));
+    }
+    let sentence = w.failing().await;
+    assert!(sentence.contains("saved"), "{sentence}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(w.saved().await, []);
+    w.sql("DROP TRIGGER full").await;
+    let texts: Vec<_> = w.arrived(3).await.into_iter().map(|m| m.text).collect();
+    assert_eq!(texts, ["0", "1", "2"]);
+    w.connected().await;
+    assert_eq!(w.starts().len(), 1);
+}
+
+#[tokio::test]
+async fn at_a_shutdown_what_is_under_way_is_still_saved() {
+    let w = world().await;
+    let last: String = (0..50).map(|n| line(&alice(SENT_AT + n, json!({"message": "last"}))) + "\n").collect();
+    w.write("last", &last);
+    w.signal().shutdown().await;
+    assert_eq!(w.saved().await.len(), 50);
+    assert!(w.log().last().unwrap()["end"].as_bool().unwrap());
+    let pid = w.starts()[0]["pid"].as_u64().unwrap();
+    assert!(!alive(pid));
+    later(w.send(&alices(), "kuang-1-0", "x").await);
+}
+
+#[tokio::test]
+async fn a_changed_key_is_said_until_the_person_can_be_read_again() {
+    let mut w = quiet_with(|_| {}).await;
+    w.start();
+    w.connected().await;
+    let mut unread = alice(SENT_AT, json!({}));
+    unread.as_object_mut().unwrap().remove("dataMessage");
+    let params = json!({"subscription": 0, "result": {"envelope": unread, "account": KUANG,
+        "exception": {"message": "x", "type": "UntrustedIdentityException"}}});
+    let line = json!({"jsonrpc": "2.0", "method": "receive", "params": params}).to_string();
+    // Of somebody who is in no list, it is nothing to the owner.
+    w.add("say", &line.replace(ALICE_ACI, EVE_ACI).replace(ALICE, "+4915166666666"));
+    w.made_of(&[]).await;
+    assert!(matches!(w.signal().state(), State::Connected { .. }));
+    w.add("say", &line);
+    let sentence = w.failing().await;
+    assert!(sentence.contains(&format!("trust {ALICE_ACI}")) || sentence.contains(ALICE_ACI), "{sentence}");
+    w.made_of(&[]).await;
+    w.connected().await;
+}
+
+#[tokio::test]
+async fn who_can_read_goes_by_the_lists_of_now() {
+    let w = world().await;
+    let mut messages = vec![
+        alice(SENT_AT, json!({"message": "a"})),
+        bob(SENT_AT, json!({"message": "b"})),
+        bob(SENT_AT + 1, json!({"message": "\u{fffc} c", "groupInfo": garden(), "mentions": [mention(KUANG_ACI, 0)]})),
+    ];
+    messages.push(envelope(Some(ALICE_AT_WORK), None, SENT_AT, json!({"message": "d"})));
+    w.made_of(&messages).await;
+    let mut readers = Vec::new();
+    for id in 1..=4 {
+        let chat = w.f.store.store.chat(id).await.unwrap();
+        readers.push(w.signal().readers(&chat).await.unwrap());
+    }
+    assert_eq!(readers, [ChatKind::Owner, ChatKind::Guest, ChatKind::Group, ChatKind::Owner]);
+    for chat in [chat("group:b3RoZXI=", ChatKind::Group), Chat { id: 99, ..alices() }] {
+        assert!(matches!(w.signal().readers(&chat).await, Err(SendError::Never(_))));
+    }
+}
+
+#[tokio::test]
+async fn a_question_is_answered_from_end_to_end() {
+    let w = world().await;
+    w.service.resume().await.unwrap();
+    let parts = ChannelParts { service: w.service.clone(), channels: vec![w.signal().clone()] };
+    let (inbox, courier) = (Inbox::start(parts.clone()), Courier::start(parts));
+    w.f.server.reply(Reply::Text("**Four.**".into()));
+    w.say(&alice(SENT_AT, json!({"message": "What is two and two?"})));
+    until(|| w.asked("send").len() == 1).await;
+    let sent = json!({"recipient": [ALICE_ACI], "message": "Four.", "textStyle": ["0:5:BOLD"]});
+    assert_eq!(w.asked("send"), [sent]);
+    assert_eq!(w.asked("sendReceipt")[0]["recipient"], ALICE_ACI);
+    tokio::join!(inbox.shutdown(), courier.shutdown());
+}
+
+#[tokio::test]
+async fn a_command_in_the_sandbox_cannot_read_the_data_of_signal() {
+    let w = world().await;
+    let secret = w.data().join("signal/account");
+    fs::write(&secret, "the key").unwrap();
+    let mode = fs::metadata(w.data().join("signal")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let command = format!("cat '{}'", secret.display());
+    assert!(w.f.place.unconfined(&command));
+    let done = w.f.place.shell(&command).await;
+    assert_ne!(done.code, Some(0));
+    assert!(!text(&done.stdout).contains("the key"));
+}
+
+#[tokio::test]
+async fn neither_the_program_nor_a_message_is_seen_in_the_usual_log() {
+    let log = Waits::record();
+    let mut w = quiet().await;
+    w.write("mode", "exit 1 A line about +4915199999999.");
+    w.start();
+    w.failing().await;
+    w.write("mode", "");
+    w.connected().await;
+    w.answer(&refusal(-1, "The user +4915199999999 is not registered.", &[]));
+    never(w.send(&alices(), "kuang-1-0", "A secret answer.").await);
+    w.made_of(&[alice(SENT_AT, json!({"message": "A secret question."}))]).await;
+    let logged = log.text();
+    assert!(logged.contains("signal-cli has ended and is started again in 1 s"), "{logged}");
+    for hidden in ["A line about", "+49", "secret", ALICE_ACI] {
+        assert!(!logged.contains(hidden), "{hidden}: {logged}");
+    }
+}
+
+#[tokio::test]
+async fn a_shutdown_does_not_wait_for_a_store_that_stays_full() {
+    let w = world().await;
+    w.sql("CREATE TRIGGER full BEFORE INSERT ON received BEGIN SELECT RAISE(ABORT, 'full'); END").await;
+    let last: String = (0..4).map(|n| line(&alice(SENT_AT + n, json!({"message": "last"}))) + "\n").collect();
+    w.write("last", &last);
+    let start = Instant::now();
+    w.signal().shutdown().await;
+    assert!(start.elapsed() < Duration::from_secs(9), "{:?}", start.elapsed());
+}
+
+/// What `the_program_has_a_clean_environment_and_dies_with_the_server` starts as a process of its own.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "waits to be killed"]
+async fn a_server_with_signal() {
+    let mut w = quiet().await;
+    fs::write(std::env::var("KUANG__TEST__TELL").unwrap(), w.dir.path().to_str().unwrap()).unwrap();
+    w.write("mode", &std::env::var("KUANG__TEST__MODE").unwrap());
+    w.start();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+}
+
+#[tokio::test]
+async fn the_program_has_a_clean_environment_and_dies_with_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let tell = dir.path().join("tell");
+    let mut server = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_server_with_signal", "--ignored"])
+        .env("KUANG__TEST__TELL", &tell)
+        .env("KUANG__TEST__MODE", "hang")
+        .env("KUANG__APP__MATRIX__PASSWORD", "secret")
+        .env("OPENAI_API_KEY", "secret")
+        .env("JAVA_HOME", "/opt/java")
+        .env("TMPDIR", dir.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let place = || PathBuf::from(fs::read_to_string(&tell).unwrap_or_default());
+    until(|| fs::read_to_string(place().join("log")).is_ok_and(|log| log.contains("\"request\""))).await;
+    let log = fs::read_to_string(place().join("log")).unwrap();
+    let start: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    server.kill().unwrap();
+    server.wait().unwrap();
+    // The stand-in stays when its input closes.
+    let pid = start["start"]["pid"].as_u64().unwrap();
+    let killed = Instant::now();
+    while alive(pid) {
+        assert!(killed.elapsed() < Duration::from_secs(2));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let env = start["start"]["env"].as_object().unwrap();
+    let names: BTreeSet<_> = env.keys().map(String::as_str).filter(|name| *name != "LC_CTYPE").collect();
+    assert_eq!(names, BTreeSet::from(["HOME", "JAVA_HOME", "LANG", "PATH", "TMPDIR"]));
+    assert_eq!((&env["JAVA_HOME"], &env["LANG"]), (&json!("/opt/java"), &json!("C.UTF-8")));
+    let args: Vec<_> = start["start"]["args"].as_array().unwrap().iter().map(|arg| arg.as_str().unwrap()).collect();
+    let config = args[1];
+    assert!(config.ends_with("/data/signal"), "{args:?}");
+    let expected = [
+        "--config",
+        config,
+        "-a",
+        KUANG,
+        "--trust-new-identities",
+        "on-first-use",
+        "--scrub-log",
+        "jsonRpc",
+        "--receive-mode",
+        "manual",
+        "--ignore-stories",
+    ];
+    assert_eq!(args, expected);
+}
+
+#[tokio::test]
+async fn without_a_section_there_is_no_channel() {
+    let w = quiet_with(|s| s.signal = None).await;
+    let parts = SignalParts {
+        service: w.service.clone(),
+        data: w.data(),
+        exe: env!("CARGO_BIN_EXE_kuang").into(),
+        start_limit: START_LIMIT,
+    };
+    assert!(Signal::start(parts).is_none());
+    assert!(!w.data().join("signal").exists());
+}
