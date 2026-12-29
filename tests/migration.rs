@@ -15,6 +15,7 @@ use support::add_user;
 const STAGE_ONE: [&str; 6] = ["threads", "runs", "steps", "messages", "summaries", "clean_files"];
 const FIRST_OF_STAGE_TWO: i64 = 20_261_227_000_000;
 const FIRST_OF_STAGE_THREE: i64 = 20_261_228_000_000;
+const FIRST_OF_STAGE_FOUR: i64 = 20_261_229_000_000;
 
 /// The database as the server left it that had only the migrations before `first`, which are `count`.
 async fn before(dir: &std::path::Path, first: i64, count: usize) -> SqlitePool {
@@ -215,6 +216,103 @@ async fn a_stage_two_database_keeps_everything() {
 }
 
 #[tokio::test]
+async fn a_stage_three_database_keeps_everything() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = before(dir.path(), FIRST_OF_STAGE_FOUR, 4).await;
+    let alice = add_user(&pool, "alice").await;
+    let statements = format!(
+        r#"
+        INSERT INTO threads VALUES
+          (3, {alice}, 'garden', 'web', 22, '2026-12-28T10:00:00Z', '2026-12-28T10:05:00.5Z'),
+          (4, {alice}, 'Worker', 'worker', 0, '2026-12-28T10:01:00Z', '2026-12-28T10:04:00Z');
+        INSERT INTO runs (id, thread_id, kind, status, verdict, created_at, ended_at) VALUES
+          (5, 3, 'chat', 'done', 'met', '2026-12-28T10:00:00Z', '2026-12-28T10:01:00Z'),
+          (6, 4, 'worker', 'done', 'not_met', '2026-12-28T10:01:00Z', '2026-12-28T10:04:00Z');
+        INSERT INTO steps (id, run_id, seq, kind, status, name, input, corrected, started_at) VALUES
+          (11, 5, 1, 'check', 'done', 'check', '{{}}', 1, '2026-12-28T10:00:00Z');
+        INSERT INTO messages (id, thread_id, run_id, role, content, hidden, correction, created_at) VALUES
+          (21, 3, 5, 'user', 'What grows?', 0, 0, '2026-12-28T10:00:00Z'),
+          (22, 3, 5, 'assistant', 'Moss.', 0, 0, '2026-12-28T10:01:00Z'),
+          (23, 3, 5, 'user', 'Look again.', 1, 1, '2026-12-28T10:01:01Z');
+        INSERT INTO summaries VALUES (31, 3, 'Moss grows.', 1, 1, '2026-12-28T10:03:00Z');
+        INSERT INTO evidence VALUES (41, 11, 'Moss.');
+        INSERT INTO checks (id, user_id, run_id, step_id, message_id, question, wording, evidence_id, outside, answer,
+                            judge, created_at) VALUES
+          (51, {alice}, 5, 11, 22, 'claimed_task', 'w', 41, 0, 'yes', 'language', '2026-12-28T10:01:00Z');
+        INSERT INTO thresholds VALUES ('m', 'objective', 'w', 0.7, 40, '2026-12-28T10:00:00Z');
+        INSERT INTO workflows (id, thread_id, parent_run, status, created_at) VALUES
+          (7, 3, 5, 'ended', '2026-12-28T10:01:00Z');
+        INSERT INTO workers (run_id, workflow_id, parent_run, depth, profile, objective, seconds, reason) VALUES
+          (6, 7, 5, 1, 'full_worker', 'Count the moss.', 300, 'It did not count.');
+        INSERT INTO tasks (id, thread_id, content, mode, result_worker, created_at) VALUES
+          (8, 3, 'Water it', 'reminder', 6, '2026-12-28T10:00:00Z');
+        "#
+    );
+    sqlx::raw_sql(AssertSqlSafe(statements)).execute(&pool).await.unwrap();
+    let mut old = Vec::new();
+    for table in [
+        "threads",
+        "runs",
+        "steps",
+        "messages",
+        "summaries",
+        "evidence",
+        "checks",
+        "thresholds",
+        "workflows",
+        "workers",
+        "tasks",
+    ] {
+        let columns = columns(&pool, table).await;
+        let rows = rows(&pool, table, &columns).await;
+        assert!(!rows.is_empty(), "{table}");
+        old.push((table, columns, rows));
+    }
+    let old_indexes = indexes(&pool).await;
+    pool.close().await;
+
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+
+    for (table, columns, old) in old {
+        assert_eq!(rows(&pool, table, &columns).await, old, "{table}");
+    }
+    assert!(old_indexes.is_subset(&indexes(&pool).await));
+    let looked_up: Vec<bool> = sqlx::query_scalar("SELECT looked_up FROM runs").fetch_all(&pool).await.unwrap();
+    assert_eq!(looked_up, [false, false]);
+    // From the first message on, so that earlier conversations are indexed too.
+    let indexed: Vec<(i64, i64, Option<String>)> =
+        sqlx::query_as("SELECT * FROM index_state").fetch_all(&pool).await.unwrap();
+    assert_eq!(indexed, [(1, 0, None)]);
+    assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&pool).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn words_can_be_replaced_and_removed_without_their_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    let run = async |statement: &'static str| {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    };
+    let found = async |query: &str| -> Vec<i64> {
+        let found =
+            "SELECT rowid FROM words_memories WHERE words_memories MATCH ? ORDER BY bm25(words_memories), rowid";
+        sqlx::query_scalar(found).bind(query).fetch_all(&pool).await.unwrap()
+    };
+    run("INSERT INTO words_memories (rowid, text) VALUES (4, 'grüner Tee'), (8, 'Tee mit Milch'), (9, 'Kaffee')").await;
+    assert_eq!(found("\"grun\"*").await, [4]);
+    assert_eq!(found("\"tee\"").await.len(), 2);
+
+    run("DELETE FROM words_memories WHERE rowid = 4").await;
+    assert_eq!(found("\"tee\"").await, [8]);
+    run("INSERT OR REPLACE INTO words_memories (rowid, text) VALUES (8, 'Kakao')").await;
+    assert_eq!(found("\"tee\"").await, [0; 0]);
+    assert_eq!(found("\"kakao\"").await, [8]);
+    let kept: Option<String> =
+        sqlx::query_scalar("SELECT text FROM words_memories WHERE rowid = 8").fetch_one(&pool).await.unwrap();
+    assert_eq!(kept, None);
+}
+
+#[tokio::test]
 async fn every_reference_names_a_table_that_is_there() {
     let dir = tempfile::tempdir().unwrap();
     let pool = kuang::db::open(dir.path()).await.unwrap();
@@ -229,15 +327,32 @@ async fn every_reference_names_a_table_that_is_there() {
 
     let found: BTreeSet<_> = found.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())).collect();
     let expected = [
+        ("changed", "change_id", "changes"),
+        ("changes", "run_id", "runs"),
+        ("changes", "undoes", "changes"),
         ("checks", "evidence_id", "evidence"),
         ("checks", "message_id", "messages"),
         ("checks", "run_id", "runs"),
         ("checks", "step_id", "steps"),
         ("checks", "user_id", "oc_users"),
+        ("draft_runs", "draft_id", "drafts"),
+        ("draft_runs", "run_id", "runs"),
+        ("drafts", "version_id", "skill_versions"),
         ("evidence", "step_id", "steps"),
+        ("harvests", "thread_id", "threads"),
+        ("memories", "replaced_by", "memories"),
+        ("memories", "run_id", "runs"),
         ("messages", "run_id", "runs"),
         ("messages", "thread_id", "threads"),
         ("runs", "thread_id", "threads"),
+        ("runs_to_index", "run_id", "runs"),
+        ("shown", "run_id", "runs"),
+        ("shown", "version_id", "skill_versions"),
+        ("skill_reads", "run_id", "runs"),
+        ("skill_reads", "version_id", "skill_versions"),
+        ("skill_versions", "run_id", "runs"),
+        ("skill_versions", "skill_id", "skills"),
+        ("skills", "version_id", "skill_versions"),
         ("steps", "run_id", "runs"),
         ("summaries", "thread_id", "threads"),
         ("tasks", "asked_run", "runs"),

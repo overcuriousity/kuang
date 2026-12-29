@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO draft_runs (run_id, draft_id) SELECT value, ?2 FROM json_each(?1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "ea955635e83705d46e16f60a197c1957ffa83f00d51543d776be33e199b05595"
+}

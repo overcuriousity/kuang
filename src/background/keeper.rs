@@ -1,18 +1,15 @@
 //! The loop that compares what is saved with the clock and does what is due.
 
 use std::collections::{BTreeSet, HashSet};
-use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::FutureExt;
-use oc_kit::OcError;
 use time::OffsetDateTime;
 use tokio::sync::Notify;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
+use super::looping::{Looping, guarded};
 use crate::config::Settings;
 use crate::engine::prompt::WorkerTexts;
 use crate::engine::{Engine, Runner};
@@ -23,12 +20,12 @@ use crate::store::{Changes, Standing, Store};
 const LONGEST: Duration = Duration::from_secs(60);
 const AFTER_AN_ERROR: Duration = Duration::from_secs(5);
 
-/// Wakes the keeper. One that comes while it is busy is not lost.
+/// Wakes a loop. One that comes while it is busy is not lost.
 #[derive(Debug, Clone, Default)]
 pub struct Nudge(Arc<Notify>);
 
 impl Nudge {
-    /// To be called after anything the keeper has to look at.
+    /// To be called after anything the loop has to look at.
     pub fn nudge(&self) {
         self.0.notify_one();
     }
@@ -48,15 +45,11 @@ pub struct KeeperParts {
 }
 
 /// The only caller of `Store::settle` and `Store::fire_due`.
-pub struct Keeper {
-    stopping: CancellationToken,
-    task: Mutex<Option<JoinHandle<()>>>,
-}
+pub struct Keeper(Looping);
 
 impl Keeper {
     /// Must come after `recover`.
     pub fn start(parts: KeeperParts) -> Self {
-        let stopping = CancellationToken::new();
         let rounds = Rounds {
             parts,
             stops: JoinSet::new(),
@@ -65,25 +58,12 @@ impl Keeper {
             next_look: Instant::now() + LONGEST,
             aligned: false,
         };
-        let task = tokio::spawn({
-            let stopping = stopping.clone();
-            // It can be dropped anywhere: what is saved is found again at the next start.
-            async move {
-                stopping.run_until_cancelled_owned(rounds.go_on()).await;
-            }
-        });
-        Self { stopping, task: Mutex::new(Some(task)) }
+        Self(Looping::start("keeper", rounds.go_on()))
     }
 
     /// Once this returns, nothing new is started.
     pub async fn shutdown(&self) {
-        self.stopping.cancel();
-        let task = self.task.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(task) = task
-            && let Err(error) = task.await
-        {
-            tracing::error!(%error, "the keeper had stopped before");
-        }
+        self.0.shutdown().await;
     }
 }
 
@@ -99,12 +79,6 @@ struct Rounds {
     next_look: Instant,
     /// The times of the tasks are those of the present time zone.
     aligned: bool,
-}
-
-/// With a panic as an error, so that it does not end the loop.
-async fn guarded<T>(work: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
-    let done = AssertUnwindSafe(work).catch_unwind().await;
-    done.unwrap_or_else(|_| Err(OcError::internal("a round of the keeper panicked").into()))
 }
 
 impl Rounds {
@@ -257,21 +231,5 @@ impl Rounds {
         }
         self.standings = standings?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_panic_counts_as_an_error() {
-        let panics = async {
-            assert!(std::hint::black_box(false), "this panic is part of the test");
-            Ok(())
-        };
-        assert!(guarded(panics).await.is_err());
-        assert!(matches!(guarded(async { Err::<(), _>(Error::Impossible) }).await, Err(Error::Impossible)));
-        assert!(matches!(guarded(async { Ok(1) }).await, Ok(1)));
     }
 }

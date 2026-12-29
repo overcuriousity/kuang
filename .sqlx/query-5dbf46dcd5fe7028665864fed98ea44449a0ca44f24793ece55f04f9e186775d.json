@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT MIN(id) AS \"id: i64\" FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting')",
+  "describe": {
+    "columns": [
+      {
+        "name": "id: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "5dbf46dcd5fe7028665864fed98ea44449a0ca44f24793ece55f04f9e186775d"
+}

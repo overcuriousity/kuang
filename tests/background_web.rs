@@ -244,10 +244,10 @@ async fn the_task_page_shows_every_task_under_its_state() {
         assert!(group.contains(shown), "no {shown} in {group}");
     }
     assert!(!group.contains("/resume\"") && !group.contains("Cut the hedge"), "{group}");
-    assert!(!group.contains("From outside text"), "{group}");
+    assert!(!group.contains("With text from a web page, a file or a command"), "{group}");
     let group = between(&html, "id=\"paused\"", "</section>");
     assert!(group.contains("Cut the hedge") && group.contains("/resume\"") && !group.contains("/pause\""), "{group}");
-    assert!(!group.contains("Next") && group.contains("From outside text"), "{group}");
+    assert!(!group.contains("Next") && group.contains("With text from a web page, a file or a command"), "{group}");
     let group = between(&html, "id=\"completed\"", "</section>");
     assert!(group.contains("Buy seeds") && group.contains("They are here.") && !group.contains("/resume\""), "{group}");
     let group = between(&html, "id=\"deleted\"", "</section>");

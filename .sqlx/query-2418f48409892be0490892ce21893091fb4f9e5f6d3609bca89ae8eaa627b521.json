@@ -1,0 +1,83 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.id AS \"id!\", name, state AS \"state: SkillState\", version_id,\n                  (SELECT COUNT(*) FROM skill_versions WHERE skill_id = s.id AND state = 'waiting') AS \"waiting!: u32\",\n                  (SELECT COUNT(*) FROM skill_reads x JOIN runs r ON r.id = x.run_id\n                   WHERE x.version_id = s.version_id AND r.verdict = 'met'\n                     AND NOT EXISTS (SELECT 1 FROM skill_versions n WHERE n.run_id = r.id AND n.skill_id = s.id\n                                                                      AND n.id > x.version_id)) AS \"met!: u32\",\n                  (SELECT COUNT(*) FROM skill_reads x JOIN runs r ON r.id = x.run_id\n                   WHERE x.version_id = s.version_id AND r.verdict = 'not_met'\n                     AND NOT EXISTS (SELECT 1 FROM skill_versions n WHERE n.run_id = r.id AND n.skill_id = s.id\n                                                                      AND n.id > x.version_id)) AS \"not_met!: u32\"\n           FROM skills s WHERE s.id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "name",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "state: SkillState",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "name": "version_id",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "version_id"
+          }
+        }
+      },
+      {
+        "name": "waiting!: u32",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "met!: u32",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "not_met!: u32",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "2418f48409892be0490892ce21893091fb4f9e5f6d3609bca89ae8eaa627b521"
+}

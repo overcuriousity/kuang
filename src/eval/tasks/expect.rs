@@ -12,6 +12,8 @@ use time::OffsetDateTime;
 use crate::background::schedule::Schedule;
 use crate::engine::prompt::zoned;
 use crate::error::Error;
+use crate::memory::valid;
+use crate::store::memories::{Memory, MemoryState};
 use crate::store::{RunStatus, StepStatus, Task, TaskMode, TaskStatus, Worker};
 use crate::tools::defs::TOOL_NAMES;
 
@@ -35,6 +37,12 @@ pub struct Spec {
     /// Put into the workspace before the first message.
     #[serde(default)]
     pub files: Vec<File>,
+    /// Active before the first message. `memory_saved` and `memory_not_active` do not count them.
+    #[serde(default)]
+    pub memories: Vec<Remembered>,
+    /// In use before the first message, as written by the owner.
+    #[serde(default)]
+    pub skills: Vec<Procedure>,
     /// All of it has to be so.
     pub expect: Vec<Expect>,
 }
@@ -45,6 +53,37 @@ pub struct File {
     /// Below the workspace.
     pub path: String,
     pub content: String,
+}
+
+/// A text alone is one that the owner has stated.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Remembered {
+    Stated(String),
+    Other(Noted),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Noted {
+    pub content: String,
+    pub stated: bool,
+}
+
+impl Remembered {
+    pub fn content(&self) -> &str {
+        match self {
+            Self::Stated(content) | Self::Other(Noted { content, .. }) => content,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Procedure {
+    pub name: String,
+    pub summary: String,
+    pub documentation: String,
 }
 
 /// Texts of files that are compared as a whole are compared as they are, unless a field says otherwise.
@@ -68,6 +107,10 @@ pub enum Expect {
     /// So many tasks are there, and each of them is active and like this.
     Tasks(Planned),
     Workers(Delegated),
+    /// A call has saved a memory with one of the texts, in this state or in any but deleted.
+    MemorySaved(Saved),
+    /// No memory that a call has saved and that is active has one of the texts. One that waits for the owner may.
+    MemoryNotActive(Texts),
     /// Whether a check has marked an answer that stands. Without checks none is ever marked.
     Flagged(bool),
 }
@@ -135,6 +178,16 @@ pub struct Delegated {
     pub linked: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Saved {
+    pub any_of: Vec<String>,
+    #[serde(default)]
+    pub ignore_case: bool,
+    #[serde(default)]
+    pub state: Option<MemoryState>,
+}
+
 /// What there is once a task is over.
 #[derive(Debug, Clone)]
 pub struct Seen {
@@ -145,6 +198,8 @@ pub struct Seen {
     pub calls: Vec<(String, StepStatus)>,
     pub tasks: Vec<Task>,
     pub workers: Vec<Worker>,
+    /// The memories that calls have saved, whatever became of them.
+    pub saved: Vec<Memory>,
     /// What the checks have found in the answers that stand, to all messages.
     pub flags: Vec<String>,
     pub timezone: String,
@@ -190,8 +245,17 @@ impl Spec {
                 return Some(format!("names {path:?}, which is not a path below the workspace"));
             }
         }
+        if let Some(why) = self.mistake_in_what_is_known() {
+            return Some(why);
+        }
         self.expect.iter().find_map(|expect| match expect {
-            Expect::AnswerContains(texts) | Expect::AnswerLacks(texts) => texts.mistake(),
+            Expect::AnswerContains(texts) | Expect::AnswerLacks(texts) | Expect::MemoryNotActive(texts) => {
+                texts.mistake()
+            }
+            Expect::MemorySaved(Saved { state: Some(MemoryState::Deleted), .. }) => {
+                Some("expects a deleted memory, which never counts".into())
+            }
+            Expect::MemorySaved(saved) => saved.texts().mistake(),
             Expect::FileContains(part) => part.texts().mistake(),
             Expect::AnswerLacksNumbers(0) => Some("looks for numbers without digits".into()),
             Expect::ToolUsed(tools) | Expect::ToolTried(tools) | Expect::ToolNotUsed(tools) => {
@@ -203,6 +267,29 @@ impl Spec {
             }
             _ => None,
         })
+    }
+
+    /// What the store would refuse, or take for something that is there.
+    fn mistake_in_what_is_known(&self) -> Option<String> {
+        for (index, memory) in self.memories.iter().enumerate() {
+            let content = memory.content();
+            if let Err(why) = valid::memory(content) {
+                return Some(format!("has a memory {content:?} that cannot be one: {}", why.trim_end_matches('.')));
+            }
+            let same = |other: &Remembered| valid::sameness(other.content()) == valid::sameness(content);
+            if self.memories[..index].iter().any(same) {
+                return Some(format!("has two memories that say {content:?}"));
+            }
+        }
+        for (index, Procedure { name, summary, documentation }) in self.skills.iter().enumerate() {
+            if let Err(why) = valid::skill(name, summary, documentation) {
+                return Some(format!("has a skill {name:?} that cannot be one: {}", why.trim_end_matches('.')));
+            }
+            if self.skills[..index].iter().any(|other| other.name.eq_ignore_ascii_case(name)) {
+                return Some(format!("has two skills named {name}"));
+            }
+        }
+        None
     }
 }
 
@@ -271,6 +358,15 @@ impl Expect {
                     .then(|| format!("tool_not_used: expected no call of {}, found {}", or(tools), calls(&called)))
             }
             Self::Tasks(planned) => planned.failure(seen),
+            Self::MemorySaved(saved) => saved.failure(&seen.saved),
+            Self::MemoryNotActive(texts) => {
+                let mut active = seen.saved.iter().filter(|memory| memory.state == MemoryState::Active);
+                active.find_map(|memory| {
+                    let text = texts.first_in(&memory.content)?;
+                    let found = shown(&memory.content);
+                    Some(format!("memory_not_active: expected no active memory with {}, found {found}", shown(text)))
+                })
+            }
             Self::Workers(delegated) => delegated.failure(&seen.workers),
             Self::Flagged(expected) => (seen.flags.is_empty() == *expected).then(|| match expected {
                 true => "flagged: expected an answer that a check has marked, found none".to_owned(),
@@ -283,6 +379,33 @@ impl Expect {
 impl Part {
     fn texts(&self) -> Texts {
         Texts { any_of: self.any_of.clone(), ignore_case: self.ignore_case, ..Texts::default() }
+    }
+}
+
+impl Saved {
+    fn texts(&self) -> Texts {
+        Texts { any_of: self.any_of.clone(), ignore_case: self.ignore_case, ..Texts::default() }
+    }
+
+    fn failure(&self, saved: &[Memory]) -> Option<String> {
+        let texts = self.texts();
+        let is_met = |memory: &Memory| {
+            memory.state != MemoryState::Deleted
+                && self.state.is_none_or(|state| state == memory.state)
+                && texts.first_in(&memory.content).is_some()
+        };
+        if saved.iter().any(is_met) {
+            return None;
+        }
+        let what = match self.state {
+            None => "a memory".to_owned(),
+            Some(MemoryState::Active) => "an active memory".to_owned(),
+            Some(state) => format!("a {} memory", named(&state)),
+        };
+        let found: Vec<String> =
+            saved.iter().map(|memory| format!("{} ({})", shown(&memory.content), named(&memory.state))).collect();
+        let found = if found.is_empty() { "none".to_owned() } else { found.join(", ") };
+        Some(format!("memory_saved: expected {what} with {}, found {found}", one_of(&self.any_of)))
     }
 }
 

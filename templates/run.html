@@ -7,6 +7,18 @@
   {%- if let Some(text) = error %}
   <p class="oc-notice oc-notice--danger">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
   {%- endif %}
+  {%- if let Some(given) = given %}
+  <details id="given"><summary>What it was given: {{ given.count }}</summary>
+    <ul class="kg-given" role="list">
+    {%- for (id, text, place, state) in given.memories %}
+      <li class="kg-item"><a class="oc-link--data" href="{{ place }}">Memory {{ id }}</a><span class="kg-text">{{ text }}</span>{% if let Some(state) = state %}<span class="oc-secondary">{{ state }}</span>{% endif %}</li>
+    {%- endfor %}
+    {%- for (name, version) in given.skills %}
+      <li class="kg-item"><a class="oc-link--data" href="/skills/{{ name }}">Skill {{ name }}</a><span class="oc-secondary">Version {{ version }}</span></li>
+    {%- endfor %}
+    </ul>
+  </details>
+  {%- endif %}
   {%- if steps.is_empty() %}
   <p class="oc-empty">No steps yet. Load the page again once the run has begun.</p>
   {%- else %}

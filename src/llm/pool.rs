@@ -86,6 +86,24 @@ impl Pool {
         self.backends.iter().map(|named| (named.config.name.as_str(), named.backend.host()))
     }
 
+    /// How many tokens an answer may take for which `enough` are enough. A reasoning model needs all it has, also when it
+    /// only takes over from another one.
+    pub fn longest_answer(&self, enough: u32) -> u32 {
+        let reasoning = self.configs().filter(|config| config.reasoning).map(|config| config.max_tokens);
+        reasoning.max().map_or(enough, |most| most.max(enough))
+    }
+
+    /// In bytes, how much text a request has room for beside the `taken` tokens and an answer of `max_tokens`, whichever
+    /// of the backends it goes to. Never more than half of a context, because an estimate can be wrong.
+    pub fn room(&self, taken: u32, max_tokens: u32) -> usize {
+        let tokens = self.configs().map(|config| {
+            let left = config.context_size.saturating_sub(max_tokens.min(config.max_tokens)).saturating_sub(taken);
+            left.min(config.context_size / 2)
+        });
+        // The reverse of `estimate`.
+        tokens.min().unwrap_or_default() as usize * 3
+    }
+
     /// Must not be called on an empty pool.
     pub fn primary(&self) -> &BackendConfig {
         &self.backends[0].config

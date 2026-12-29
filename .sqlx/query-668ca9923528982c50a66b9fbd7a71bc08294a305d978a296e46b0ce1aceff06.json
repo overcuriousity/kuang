@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT last_message, (SELECT COALESCE(MAX(id), 0) FROM messages) AS \"newest!: i64\" FROM index_state",
+  "describe": {
+    "columns": [
+      {
+        "name": "last_message",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "index_state",
+            "name": "last_message"
+          }
+        }
+      },
+      {
+        "name": "newest!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "668ca9923528982c50a66b9fbd7a71bc08294a305d978a296e46b0ce1aceff06"
+}

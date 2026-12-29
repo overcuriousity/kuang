@@ -1,0 +1,131 @@
+//! What the prompt of each run was given of memories and skills, so that it is the same after a restart.
+
+use time::OffsetDateTime;
+
+use super::Store;
+use super::changes::Source;
+use super::memories::{Memory, MemoryState};
+use super::skills::{Rate, Skill, find, find_version};
+use crate::error::Error;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Given {
+    pub memories: Vec<Memory>,
+    /// Their names and the versions that were in use then.
+    pub skills: Vec<(String, u32)>,
+}
+
+impl Store {
+    /// Whether it was decided what the prompt of the run is given, which may be nothing.
+    pub async fn has_looked_up(&self, run: i64) -> Result<bool, Error> {
+        Ok(sqlx::query_scalar!(r#"SELECT looked_up AS "looked_up: bool" FROM runs WHERE id = ?"#, run)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    /// Saves what the prompt of the run is given, in this order. What was decided before stays.
+    pub async fn look_up(&self, run: i64, memories: &[i64], skills: &[i64]) -> Result<(), Error> {
+        let mut tx = self.write().await?;
+        let first =
+            sqlx::query!("UPDATE runs SET looked_up = 1 WHERE id = ? AND NOT looked_up", run).execute(&mut *tx).await?;
+        if first.rows_affected() == 0 {
+            return Ok(());
+        }
+        for (item, place) in memories.iter().zip(0_i64..) {
+            sqlx::query!("INSERT INTO shown (run_id, kind, item, place) VALUES (?, 'memory', ?, ?)", run, item, place)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for (item, place) in skills.iter().zip(0_i64..) {
+            let Some(Skill { current: Some(version), rate, .. }) = find(&mut tx, *item).await? else { continue };
+            sqlx::query!(
+                "INSERT INTO shown (run_id, kind, item, place, version_id, met, not_met)
+                 VALUES (?, 'skill', ?, ?, ?, ?, ?)",
+                run,
+                item,
+                place,
+                version.id,
+                rate.met,
+                rate.not_met
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The memories that the run was given, in their order, without those that are no longer active.
+    pub async fn shown_memories(&self, run: i64) -> Result<Vec<Memory>, Error> {
+        Ok(sqlx::query_as!(
+            Memory,
+            r#"SELECT m.id AS "id!", content, state AS "state: MemoryState", source AS "source: Source",
+                      stated AS "stated: bool", outside AS "outside: bool", replaced_by, m.run_id, quote,
+                      created_at AS "created_at: OffsetDateTime"
+               FROM shown s JOIN memories m ON m.id = s.item
+               WHERE s.run_id = ? AND s.kind = 'memory' AND m.state = 'active' ORDER BY s.place"#,
+            run
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The skills that the run was given, in their order, each with the version and the rate that it had then. What
+    /// happens while a run works must not change its prompt. Without those that are no longer in use, and those whose
+    /// version was taken back.
+    pub(crate) async fn shown_skills(&self, run: i64) -> Result<Vec<Skill>, Error> {
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query!(
+            r#"SELECT s.id AS "id!", v.id AS "version!", x.met AS "met!: u32", x.not_met AS "not_met!: u32"
+               FROM shown x JOIN skills s ON s.id = x.item JOIN skill_versions v ON v.id = x.version_id
+               WHERE x.run_id = ? AND x.kind = 'skill' AND s.state = 'active' AND s.version_id IS NOT NULL
+                 AND v.state = 'approved' ORDER BY x.place"#,
+            run
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut skills = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(skill) = find(&mut tx, row.id).await? {
+                let current = find_version(&mut tx, row.version).await?;
+                skills.push(Skill { current, rate: Rate { met: row.met, not_met: row.not_met }, ..skill });
+            }
+        }
+        Ok(skills)
+    }
+
+    /// What the prompt of the run was given at first, as it is now, whatever has become of it.
+    pub async fn given_to(&self, run: i64) -> Result<Given, Error> {
+        let mut tx = self.pool.begin().await?;
+        let memories = sqlx::query_as!(
+            Memory,
+            r#"SELECT m.id AS "id!", content, state AS "state: MemoryState", source AS "source: Source",
+                      stated AS "stated: bool", outside AS "outside: bool", replaced_by, m.run_id, quote,
+                      created_at AS "created_at: OffsetDateTime"
+               FROM shown s JOIN memories m ON m.id = s.item
+               WHERE s.run_id = ? AND s.kind = 'memory' ORDER BY s.place"#,
+            run
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let skills = sqlx::query!(
+            r#"SELECT s.name, v.version AS "version: u32" FROM shown x
+               JOIN skills s ON s.id = x.item JOIN skill_versions v ON v.id = x.version_id
+               WHERE x.run_id = ? AND x.kind = 'skill' ORDER BY x.place"#,
+            run
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        Ok(Given { memories, skills: skills.into_iter().map(|row| (row.name, row.version)).collect() })
+    }
+
+    /// The last run of the thread for which [`Store::look_up`] was called.
+    pub async fn last_looked_up(&self, thread: i64) -> Result<Option<i64>, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM runs WHERE thread_id = ? AND looked_up ORDER BY id DESC LIMIT 1"#,
+            thread
+        )
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+}

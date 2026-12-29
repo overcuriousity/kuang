@@ -19,7 +19,7 @@ use crate::store::{
     ToolCall, Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
-use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, RECALL, SKILL, TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::workers::{MOST_HOPS, MOST_OPEN};
 use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox, translate};
@@ -29,8 +29,10 @@ const DECLINED: &str = "The owner declined this call.";
 const ASKED_ANEW: &str = "The task has changed since you were asked, so you are asked again.";
 const NO_OWNER: &str =
     "This call needs the approval of the owner, who is not part of this conversation; go on without it.";
-/// The others would open the workspace of the owner.
+/// The others would open the workspace, the tasks, the memories and the skills of the owner.
 const GUEST_TOOLS: [&str; 2] = ["search_web", "fetch_url"];
+/// Calls of these are the business of the chat itself, however many rounds it has made.
+const NOT_FOR_WORKERS: [&str; 5] = [WORKER_DELEGATION, TASK, APPEND_MEMORY, RECALL, SKILL];
 const LINE_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +148,8 @@ impl ToolPath {
         (scope.owner || GUEST_TOOLS.contains(&tool))
             && scope.profile.as_ref().is_none_or(of_profile)
             && (tool != WORKER_DELEGATION || scope.can_start_workers())
+            // One that reads pages is better off without what the owner has said.
+            && (tool != RECALL || scope.kind != RunKind::Worker)
             && self.permission(tool) != Permission::Deny
     }
 
@@ -153,12 +157,12 @@ impl ToolPath {
     async fn limited(&self, run: &Run, scope: &Scope, tool: &str) -> Result<Option<String>, Error> {
         let limit = scope.inline_rounds;
         let counts = limit > 0
-            && ![WORKER_DELEGATION, TASK].contains(&tool)
+            && !NOT_FOR_WORKERS.contains(&tool)
             && scope.kind != RunKind::Worker
             && scope.hops < MOST_HOPS
             && self.defs(scope).any(|def| def.name == WORKER_DELEGATION);
         if !counts
-            || self.store.rounds_of_calls(run.id, [WORKER_DELEGATION, TASK]).await? < limit
+            || self.store.rounds_of_calls(run.id, NOT_FOR_WORKERS).await? < limit
             || self.store.open_worker_count(run.thread_id).await? >= MOST_OPEN
         {
             return Ok(None);
@@ -258,7 +262,7 @@ impl ToolPath {
             }
             let args = parsed.as_ref().map_err(Clone::clone)?;
             if scope.plain_calls && translate::describes(&def.name, args) {
-                return Err(translate::NOT_ALONE.into());
+                return Err(translate::not_alone(&def.name).into());
             }
             check_args(def, args)?;
             Ok((def, coerce_args(def, args)))
@@ -350,7 +354,8 @@ impl ToolPath {
         // Read now, because an earlier call of the same answer may have brought outside content in.
         let caller = {
             let outside = self.store.run(run.id).await?.outside;
-            Caller { scope, outside, said_at, run: run.id, message, call: &id }
+            let context_size = self.settings.context_size(scope.backend.as_deref());
+            Caller { scope, outside, said_at, run: run.id, message, call: &id, context_size }
         };
         let began = Instant::now();
         let output = self.tools.run(&def.name, &args, caller, cancel).await;
@@ -464,6 +469,9 @@ impl ToolPath {
     }
 }
 
+/// What [`marked`] puts around an attachment. In a message of a user, that follows what was typed.
+pub(crate) const ATTACHMENT: (&str, &str) = ("<outside source=\"attachment\">", "</outside>");
+
 /// Wraps content from elsewhere so that the model can tell it apart; the text cannot end the wrapping itself.
 pub fn marked(source: &str, text: &str) -> String {
     static CLOSING: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r"(?i)<([\s{UNSEEN}]*/[\s{UNSEEN}]*outside)")));
@@ -512,7 +520,7 @@ pub(crate) fn escaped(text: &str) -> String {
 }
 
 #[expect(clippy::expect_used, reason = "the patterns are constants, and every one of them is used by a test")]
-fn pattern(pattern: &str) -> Regex {
+pub(crate) fn pattern(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a valid pattern")
 }
 
@@ -520,6 +528,14 @@ fn pattern(pattern: &str) -> Regex {
 pub(crate) fn line(name: &str, args: &Value) -> String {
     if name == TASK {
         return one_line(&task_line(args));
+    }
+    if name == APPEND_MEMORY {
+        let quote = args["quote"].as_str().map(|quote| format!("; quote: {quote}"));
+        let entry = args["entry"].as_str().unwrap_or_default();
+        return one_line(&format!("{name}: {entry}{}", quote.unwrap_or_default()));
+    }
+    if name == SKILL {
+        return one_line(&skill_line(args));
     }
     let main = ["command", "path", "url", "query", "objective", "action", "description"]
         .iter()
@@ -551,6 +567,18 @@ fn task_line(args: &Value) -> String {
     text
 }
 
+fn skill_line(args: &Value) -> String {
+    let given = |key: &str| args[key].as_str();
+    let about: Vec<&str> = ["action", "skill_name", "query", "description"].into_iter().filter_map(given).collect();
+    let mut text = format!("{SKILL}: {}", about.join(" "));
+    for key in ["summary", "documentation"] {
+        if let Some(value) = given(key) {
+            text.push_str(&format!("; {key}: {value}"));
+        }
+    }
+    text
+}
+
 /// A text without line breaks, with every hidden character shown.
 pub(crate) fn flat(text: &str) -> String {
     let words: Vec<&str> =
@@ -558,9 +586,61 @@ pub(crate) fn flat(text: &str) -> String {
     escaped(&words.join(" "))
 }
 
+/// A text on one line for a model to read: as [`flat`], but without the hidden characters, except those that say how the
+/// character before them is written.
+pub(crate) fn readable(text: &str) -> String {
+    let text = seen(text);
+    text.split([' ', '\t']).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// As [`readable`], for a text of several lines whose blanks mean something, such as one with code in it.
+pub(crate) fn readable_lines(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    let lines = text.split(['\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}']);
+    lines.map(|line| seen(line).trim_end().to_owned()).collect::<Vec<_>>().join("\n")
+}
+
+/// With a plain blank for every other one but a tab, and without the hidden characters.
+fn seen(text: &str) -> String {
+    static BLANK: LazyLock<Regex> = LazyLock::new(|| pattern(r"[\p{Z}\p{Cc}\x{2800}\x{3164}\x{FFA0}]"));
+    // Signs before numbers in Arabic and other scripts count as format characters, but are seen.
+    static LEFT_OUT: LazyLock<Regex> =
+        LazyLock::new(|| pattern(&format!(r"[{UNSEEN}--\p{{Prepended_Concatenation_Mark}}]")));
+    let is = |class: &Regex, c: char| class.is_match(c.encode_utf8(&mut [0; 4]));
+    let mut line = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is(&BLANK, c) {
+            line.push(if c == '\t' { c } else { ' ' });
+        } else if !is(&LEFT_OUT, c) || line.chars().next_back().is_some_and(|before| belongs_to(before, c)) {
+            line.push(c);
+        }
+    }
+    line
+}
+
+/// Whether this joiner or variation selector says something about the character before it. At most one of a kind does,
+/// because whole texts can be hidden in such characters. For the same reason a selector stays only where most readers
+/// would miss it: behind what can be an emoji or a plain sign, and behind Mongolian letters. The variants of Chinese
+/// characters go, and so do the tags that make a flag of a black one, which is then left.
+fn belongs_to(before: char, c: char) -> bool {
+    static EMOJI: LazyLock<Regex> = LazyLock::new(|| pattern(r"\p{Emoji}"));
+    static MONGOLIAN: LazyLock<Regex> = LazyLock::new(|| pattern(r"[\p{Mongolian}&&\p{L}]"));
+    let follows = |class: &Regex| class.is_match(before.encode_utf8(&mut [0; 4]));
+    let is_joiner = |c: char| matches!(c, '\u{200c}' | '\u{200d}');
+    match c {
+        '\u{fe0e}' | '\u{fe0f}' => follows(&EMOJI),
+        '\u{180b}'..='\u{180d}' | '\u{180f}' => follows(&MONGOLIAN),
+        c => is_joiner(c) && !before.is_ascii() && !is_joiner(before),
+    }
+}
+
 /// The start of what [`flat`] gives.
 pub(crate) fn one_line(text: &str) -> String {
-    let mut line = flat(text);
+    start_of(flat(text))
+}
+
+/// Of a text on one line, as much as a short line has room for.
+pub(crate) fn start_of(mut line: String) -> String {
     if line.chars().count() > LINE_CHARS {
         line = line.chars().take(LINE_CHARS - 1).collect();
         line.push('…');

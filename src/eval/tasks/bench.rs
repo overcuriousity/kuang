@@ -3,7 +3,7 @@
 use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use oc_kit::OcError;
@@ -15,12 +15,16 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::Switch;
-use super::expect::{Seen, Spec, escaped};
+use super::expect::{Procedure, Remembered, Seen, Spec, escaped};
 use crate::config::{APP, Permission, Settings, secrets};
 use crate::error::Error;
 use crate::llm::{LlmError, NamedBackend, Pool, PoolError};
+use crate::memory::embed::{Embedder, sentence};
 use crate::sandbox::{Sandbox, policy};
 use crate::service::{Sent, Service};
+use crate::store::index::Indexed;
+use crate::store::memories::{Added, MemoryFilter, NewMemory, Source};
+use crate::store::skills::{AddedVersion, NewVersion};
 use crate::store::{Cost, Origin, RunKind, RunStatus, StepStatus, Store, TaskFilter};
 use crate::tools::redact::Redactor;
 use crate::{app, db};
@@ -41,6 +45,10 @@ pub struct Bench {
     protected: Vec<PathBuf>,
     exe: PathBuf,
     redactor: Redactor,
+    embedder: Option<Embedder>,
+    /// Why the vectors of what is known could not be made. From then on words alone have to do, so that an endpoint that
+    /// does not answer holds up one run only.
+    by_words: OnceLock<String>,
     /// What a run says that has failed because a backend may answer none of the others either, and the name of that
     /// backend if it has refused the key.
     hopeless: Vec<(String, Option<String>)>,
@@ -56,6 +64,8 @@ pub struct Measured {
     pub cost: Cost,
     /// How many calls the owner would have been asked about. They were declined.
     pub declined: u32,
+    /// Why words alone had to do in a search for what is known, or in all of them.
+    pub embeddings_error: Option<String>,
     /// Nothing if the task was done as expected.
     pub failures: Vec<String>,
 }
@@ -82,9 +92,13 @@ impl Bench {
         settings.sandbox.write_paths.clear();
         // Its thresholds are in the configured database, and without one it changes nothing.
         settings.decision = None;
+        // Work beside the tasks would count as theirs, and nothing of them is worth keeping.
+        (settings.memory.harvest, settings.memory.merge, settings.skills.draft) = (false, false, false);
         let mut protected = policy::protected(&cfg.data_dir(APP), config);
         protected.extend(policy::secret_files(config)?);
         let redactor = Redactor::new(secrets(&cfg, &settings));
+        let embedder =
+            settings.memory.embeddings.as_ref().map(|one| Embedder::new(one, redactor.clone())).transpose()?;
         let hopeless = pool(&settings, &settings.roles.base)?
             .hosts()
             .flat_map(|(name, host)| {
@@ -97,14 +111,29 @@ impl Bench {
             })
             .collect();
         let limit = Duration::from_secs(super::SECONDS.into());
-        Ok(Self { cfg, settings, protected, exe, redactor, hopeless, limit, keep: false })
+        Ok(Self {
+            cfg,
+            settings,
+            protected,
+            exe,
+            redactor,
+            embedder,
+            by_words: OnceLock::new(),
+            hopeless,
+            limit,
+            keep: false,
+        })
     }
 
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
 
-    /// An error if no backend of the role answers, or if commands cannot be run here.
+    pub fn embedder(&self) -> Option<&Embedder> {
+        self.embedder.as_ref()
+    }
+
+    /// An error if no backend of a role answers, or if commands cannot be run here.
     pub async fn check(&self, roles: &[&[String]]) -> Result<(), Error> {
         let place = Path::new(PLACE).join(APP);
         let sandbox = Sandbox::new(self.exe.clone(), self.policy(&place)?, place.clone());
@@ -157,14 +186,59 @@ impl Bench {
         let user = users::create(&db, owner, owner, true, None, OffsetDateTime::now_utc()).await?;
         let sandbox = Sandbox::new(self.exe.clone(), self.policy(&place.path)?, workspace.clone());
         let timezone = settings.timezone.clone();
+        let store = Store::new(db.clone());
+        teach(&store, spec).await?;
+        if settings.memory.enabled {
+            let indexed = tokio::select! {
+                biased;
+                () = stopping.cancelled() => None,
+                indexed = self.index(&store) => Some(indexed),
+            };
+            let Some(indexed) = indexed else {
+                db.close().await;
+                return Ok(Outcome::Stopped);
+            };
+            indexed?;
+            if self.by_words.get().is_some() {
+                settings.memory.embeddings = None;
+            }
+        }
+        let with_memory = settings.memory.enabled;
         let service = app::service(&self.cfg, Arc::new(settings), &place.path, db.clone(), sandbox)?;
         service.resume().await?;
-        let mut server = Server { service, store: Store::new(db.clone()), user, thread: 0, declined: 0 };
-        let done = self.work(&mut server, spec, workspace, timezone, stopping).await;
+        let mut server = Server { service, store, user, thread: 0, declined: 0 };
+        let mut done = self.work(&mut server, spec, workspace, timezone, stopping).await;
+        if let Ok(Outcome::Measured(measured)) = &mut done
+            && with_memory
+        {
+            measured.embeddings_error = self.by_words.get().cloned().or_else(|| server.service.embeddings_failure());
+        }
         // Also after an error, so that nothing of it still runs beside the next one.
         server.end().await;
         db.close().await;
         done
+    }
+
+    /// Makes the vectors of what is known, which the librarian would do beside the first message. An endpoint that fails
+    /// is not asked again.
+    async fn index(&self, store: &Store) -> Result<(), Error> {
+        let Some(embedder) = self.embedder.as_ref().filter(|_| self.by_words.get().is_none()) else { return Ok(()) };
+        for kind in [Indexed::Memory, Indexed::Skill] {
+            let missing = store.missing_vectors(kind, embedder.model(), u32::MAX).await?;
+            let (items, texts): (Vec<i64>, Vec<String>) = missing.into_iter().unzip();
+            let vectors = match embedder.documents(&texts).await {
+                Ok(vectors) => vectors,
+                Err(error) => {
+                    let why = self.by_words.get_or_init(|| sentence(&error));
+                    eprintln!("{why} From here on, memories and skills are searched for by words alone.");
+                    return Ok(());
+                }
+            };
+            for (item, vector) in items.into_iter().zip(vectors) {
+                store.set_vector(kind, item, embedder.model(), &vector).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn work(
@@ -222,7 +296,7 @@ impl Bench {
         // A server can repeat its key in an answer.
         let failures = failures.iter().map(|failure| self.redactor.clean(failure)).collect();
         let cost = server.store.cost().await?;
-        Ok(Outcome::Measured(Measured { took, cost, declined: server.declined, failures }))
+        Ok(Outcome::Measured(Measured { took, cost, declined: server.declined, embeddings_error: None, failures }))
     }
 }
 
@@ -308,12 +382,17 @@ impl Server {
                 failed.push(format!("expected an answer, found a run that failed: {}", escaped(&why)));
             }
         }
+        let all = MemoryFilter { state: None, source: None, before: None, limit: u32::MAX };
+        let mut saved = self.store.memories(&all).await?;
+        // Those of the task itself come from no run.
+        saved.retain(|memory| memory.run_id.is_some());
         let seen = Seen {
             answers,
             workspace,
             calls: self.store.all_calls().await?,
             tasks: self.store.tasks_in(self.thread, TaskFilter::All).await?,
             workers: self.store.workers_in(self.thread, false).await?,
+            saved,
             flags,
             timezone,
             began,
@@ -370,6 +449,43 @@ fn unlock(folder: &Path) {
             entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()),
         );
     }
+}
+
+/// Saves what is known before the first message.
+async fn teach(store: &Store, spec: &Spec) -> Result<(), Error> {
+    let now = OffsetDateTime::now_utc();
+    let there = |what: &str| Error::Config(format!("The task {} has {what} twice.", spec.name));
+    for memory in &spec.memories {
+        let stated = match memory {
+            Remembered::Stated(_) => true,
+            Remembered::Other(noted) => noted.stated,
+        };
+        let memory = NewMemory {
+            content: memory.content().to_owned(),
+            source: if stated { Source::Owner } else { Source::Harvest },
+            stated,
+            outside: false,
+            quote: None,
+            asked: None,
+        };
+        if let Added::Known(memory) = store.add_memory(memory, now).await? {
+            return Err(there(&format!("the memory {:?}", memory.content)));
+        }
+    }
+    for Procedure { name, summary, documentation } in &spec.skills {
+        let version = NewVersion {
+            name: name.clone(),
+            summary: Some(summary.clone()),
+            documentation: documentation.trim().to_owned(),
+            source: Source::Owner,
+            outside: false,
+            asked: None,
+        };
+        if let AddedVersion::Known(_) = store.add_version(version, now).await? {
+            return Err(there(&format!("the skill {name}")));
+        }
+    }
+    Ok(())
 }
 
 fn put_files(spec: &Spec, workspace: &Path) -> std::io::Result<()> {

@@ -1,0 +1,352 @@
+//! Which runs were for the same kind of work: those of one task, and else those whose aims are near to each other by
+//! their vectors, or by their words where there are none.
+
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use super::search::similarity;
+use super::words::{start_of, words_at};
+use crate::store::drafts::{Comparable, Confirmed};
+
+pub(super) const FEWEST_RUNS: usize = 3;
+const MOST_RUNS: usize = 5;
+/// From here on two aims are alike by their vectors.
+const SIMILAR: f32 = 0.75;
+
+/// Shorter ones say little.
+const FEWEST_LETTERS: usize = 3;
+/// Of two words, one is often only what is done, and with something else.
+const FEWEST_SHARED: usize = 2;
+/// By how many letters two forms of a word differ at most. `report` also begins `repository`.
+const LONGEST_ENDING: usize = 3;
+
+/// Words that a request in English or German has whatever it is about, in the form in which the index compares them.
+/// Two short requests would otherwise be alike by their politeness, or by asking for something at all. The parts of web
+/// addresses are here for the same reason. The last ones are pairs of characters of requests to go on in Japanese and
+/// Chinese.
+const COMMON: &str = "\
+    about after again ahead all also and another any anything are back because been before being but can carry come \
+    could did didn does doesn doing don done down each else every everything find finding fix for from fine get \
+    getting give go going good great had has have help her here him his how into isn its just keep kindly know let \
+    like look looking made make makes making many may more most much must need new next nice not nothing now off okay \
+    once one only other others our out over own perhaps please proceed right same search searching shall she should \
+    show some something soon start starting step still stop stopping such sure take tell than thank thanks that the \
+    their them then there these they thing things this those through too try trying two under until use very via want \
+    was well were what when where which while who why will with without won work would write writing yes yet you your \
+    create creating continue resume com de http https net org www \
+    aber alle allem allen aller alles als also anderen auch auf aus bei beginne beim bereits bis bitte brauche \
+    brauchst dabei damit danach dann danke dankeschon das dass dazu daran darauf daraus davon dein deine deinen dem \
+    den denn der deren des dich die dies diese diesem diesen dieser dieses dir doch dort durch eben ein eine einem \
+    einen einer eines einfach einmal erstell erstelle erstellen erstellst etwas fahr fahre finde finden findest fort \
+    fortfahren fortsetzen fur ganz geh gehe gern gerne gib gibt gut habe haben hast hat hatte hatten hier hilf hin \
+    hinter ich ihm ihn ihnen ihr ihre ihren immer ist jede jeden jeder jedes jetzt kann kannst kein keine keinen \
+    klar konnen konntest lass los mach mache machen machst mal man mehr mein meine meinem meinen meiner mich mir mit \
+    mochte muss musst nach nachste nachsten nachster nein neu neue neuen neuer neues nicht nichts noch nochmal \
+    nochmals nun nur ob oder ohne okay probier probiere sag sage sagen schau schaue schon schreib schreibe schreiben \
+    schritt sehr sein seine seinen sich sie sind soll sollen sollst sollte starte starten stopp stoppe stoppen such \
+    suche suchen suchst super tun uber um und uns unser unsere unserem unseren unserer unter versuch versuche viel \
+    viele vielen vielleicht vom von vor wann war warum was weil weiter weitere weiteren weitermachen welche welchen \
+    welcher wenn wer werde werden wie wieder will willst wir wird wirst wollen worum wurde wurden zeig zeige zeigen \
+    zum zur zwei zwischen \
+    続け 続き 進め 願い お願 う一 一度 度お 継続 继续 繼續 请继 請繼 好的 谢谢 謝謝";
+
+struct Word {
+    text: String,
+    /// Its first four bytes. Only words that are equal in these can be alike, and most pairs are not.
+    key: [u8; 4],
+    letters: usize,
+    /// In bytes, how much of it another form begins with, if it has any.
+    start: Option<usize>,
+}
+
+impl Word {
+    fn new(text: String) -> Self {
+        let mut key = [0; 4];
+        for (to, from) in key.iter_mut().zip(text.bytes()) {
+            *to = from;
+        }
+        Self { key, letters: text.chars().count(), start: start_of(&text).map(|start| start.len()), text }
+    }
+
+    fn is_like(&self, other: &Self) -> bool {
+        let begins = |one: &Self, other: &Self| {
+            one.start.is_some_and(|start| other.text.as_bytes().starts_with(&one.text.as_bytes()[..start]))
+        };
+        self.key == other.key
+            && self.letters.abs_diff(other.letters) <= LONGEST_ENDING
+            && (self.text == other.text || begins(self, other) || begins(other, self))
+    }
+}
+
+/// What a run was for, made ready to be compared.
+struct Aim {
+    /// All words as the index compares them.
+    whole: String,
+    /// The words that say what it is about, once each.
+    telling: Vec<Word>,
+}
+
+impl Aim {
+    fn of(text: &str) -> Self {
+        static COMMONS: LazyLock<HashSet<&str>> = LazyLock::new(|| COMMON.split_whitespace().collect());
+        let chars: Vec<char> = text.chars().collect();
+        let words = words_at(&chars);
+        let is_unspaced = |at: usize| super::valid::is_without_spaces(chars[at]);
+        let is_hiragana = |word: &str| word.chars().all(|c| matches!(c, '\u{3041}'..='\u{309f}'));
+        // Nothing says where a word ends in a script without spaces, so two characters stand for one. Hiragana alone is
+        // mostly grammar.
+        let pairs = words.windows(2).filter_map(|pair| {
+            let [(before, one), (after, other)] = pair else { return None };
+            let is_pair = before.end == after.start && is_unspaced(before.start) && is_unspaced(after.start);
+            (is_pair && !(is_hiragana(one) && is_hiragana(other))).then(|| format!("{one}{other}"))
+        });
+        let long = words.iter().filter(|(place, word)| {
+            // A number is most often what changes from run to run.
+            !is_unspaced(place.start) && word.chars().count() >= FEWEST_LETTERS && !word.chars().any(char::is_numeric)
+        });
+        let mut telling: Vec<String> = long.map(|(_, word)| word.clone()).chain(pairs).collect();
+        telling.retain(|word| !COMMONS.contains(word.as_str()));
+        telling.sort_unstable();
+        telling.dedup();
+        let whole = words.iter().map(|(_, word)| word.as_str()).collect::<Vec<_>>().join(" ");
+        Self { whole, telling: telling.into_iter().map(Word::new).collect() }
+    }
+
+    /// Whether at least half of the words of the longer one are in the other one too, in whatever form.
+    fn shares_words_with(&self, other: &Self) -> bool {
+        let (longer, shorter) = if self.telling.len() >= other.telling.len() { (self, other) } else { (other, self) };
+        let (most, fewest) = (longer.telling.len(), shorter.telling.len());
+        if fewest * 2 < most {
+            return false;
+        }
+        let is_shared = |word: &&Word| shorter.telling.iter().any(|other| word.is_like(other));
+        // Two forms of one word can both be like the only one of the other aim.
+        let shared = longer.telling.iter().filter(is_shared).count().min(fewest);
+        shared >= FEWEST_SHARED.min(most) && shared * 2 >= most
+    }
+}
+
+/// A run that was compared with all others that were there.
+struct Known {
+    task: Option<i64>,
+    aim: Aim,
+    has_vector: bool,
+    is_used: bool,
+    /// One that is used and that this one is like.
+    used_one: Option<i64>,
+    /// Earlier ones that this one is like and that can be drafted from too, the newest first, as many as are needed.
+    earlier: Vec<i64>,
+}
+
+impl Known {
+    fn new(run: &Comparable) -> Self {
+        let Comparable { task, has_vector, is_used, .. } = *run;
+        let aim = Aim::of(&run.confirmed.aim);
+        Self { task, aim, has_vector, is_used, used_one: None, earlier: Vec::new() }
+    }
+
+    fn is_as_before(&self, run: &Comparable) -> bool {
+        (self.has_vector, self.is_used) == (run.has_vector, run.is_used)
+    }
+
+    fn is_like(&self, vector: Option<&[f32]>, other: &Self, other_vector: Option<&[f32]>) -> bool {
+        if self.task.is_some() && self.task == other.task {
+            return true;
+        }
+        // One that is about anything is like nothing, whatever its vector says.
+        if self.aim.telling.is_empty() || other.aim.telling.is_empty() {
+            return false;
+        }
+        if self.aim.whole == other.aim.whole {
+            return true;
+        }
+        match vector.zip(other_vector).filter(|(one, other)| one.len() == other.len()) {
+            Some((one, other)) => similarity(one, other) >= SIMILAR,
+            None => self.aim.shares_words_with(&other.aim),
+        }
+    }
+}
+
+/// What was found when runs were compared. Only what is new is compared the next time, because there can be thousands of
+/// them, and each time that something wakes the librarian it is asked again.
+#[derive(Default)]
+pub(super) struct Compared(HashMap<i64, Known>);
+
+impl Compared {
+    /// Whether nothing has changed since [`Compared::compare`].
+    pub(super) fn is_up_to_date(&self, runs: &[Comparable]) -> bool {
+        self.0.len() == runs.len()
+            && runs.iter().all(|run| self.0.get(&run.confirmed.run).is_some_and(|known| known.is_as_before(run)))
+    }
+
+    /// `runs` are all that there are, the newest first. This takes seconds when thousands of them are new.
+    pub(super) fn compare(&mut self, runs: &[Comparable], vectors: &HashMap<i64, Vec<f32>>) {
+        let ids: Vec<i64> = runs.iter().map(|run| run.confirmed.run).collect();
+        let mut known: Vec<Known> = Vec::with_capacity(runs.len());
+        let mut is_new = Vec::with_capacity(runs.len());
+        for run in runs {
+            // The vectors can have changed since `runs` were read.
+            let run = &Comparable { has_vector: vectors.contains_key(&run.confirmed.run), ..run.clone() };
+            let before = self.0.remove(&run.confirmed.run).filter(|known| known.is_as_before(run));
+            is_new.push(before.is_none());
+            known.push(before.unwrap_or_else(|| Known::new(run)));
+        }
+        self.0.clear();
+        let same: HashSet<i64> = ids.iter().zip(&is_new).filter(|(_, is_new)| !**is_new).map(|(id, _)| *id).collect();
+        let vectors: Vec<Option<&[f32]>> = ids.iter().map(|id| vectors.get(id).map(Vec::as_slice)).collect();
+        let are_alike =
+            |known: &[Known], one: usize, other: usize| known[one].is_like(vectors[one], &known[other], vectors[other]);
+        let (used, free): (Vec<usize>, Vec<usize>) = (0..runs.len()).partition(|at| runs[*at].is_used);
+
+        for &one in &free {
+            if known[one].used_one.is_some_and(|used| !same.contains(&used)) {
+                known[one].used_one = None;
+                is_new[one] = true;
+            }
+            if known[one].used_one.is_none() {
+                let mut others = used.iter().filter(|other| is_new[one] || is_new[**other]);
+                known[one].used_one = others.find(|other| are_alike(&known, one, **other)).map(|other| ids[*other]);
+            }
+        }
+
+        let free: Vec<usize> = free.into_iter().filter(|at| known[*at].used_one.is_none()).collect();
+        let stay: HashSet<i64> = free.iter().filter(|at| !is_new[**at]).map(|at| ids[*at]).collect();
+        for (place, &one) in free.iter().enumerate() {
+            let mut earlier = std::mem::take(&mut known[one].earlier);
+            let was_full = earlier.len() == MOST_RUNS - 1;
+            earlier.retain(|run| stay.contains(run));
+            // There can be more of them than were kept.
+            let all = is_new[one] || was_full && earlier.len() < MOST_RUNS - 1;
+            if all {
+                earlier.clear();
+            }
+            let others = free[place + 1..].iter().filter(|other| all || is_new[**other]);
+            let others = others.filter(|other| are_alike(&known, one, **other)).map(|other| ids[*other]);
+            earlier.extend(others.take(MOST_RUNS - 1));
+            earlier.sort_unstable_by_key(|run| Reverse(*run));
+            earlier.truncate(MOST_RUNS - 1);
+            known[one].earlier = earlier;
+        }
+        self.0 = ids.into_iter().zip(known).collect();
+    }
+
+    /// The newest run that enough earlier ones are like, and the newest of these.
+    pub(super) fn group(&self, runs: &[Comparable]) -> Option<Vec<Confirmed>> {
+        let wanted = runs.iter().find_map(|run| {
+            let id = run.confirmed.run;
+            let known = self.0.get(&id).filter(|known| known.used_one.is_none())?;
+            (known.earlier.len() + 1 >= FEWEST_RUNS).then_some((id, &known.earlier))
+        });
+        let (newest, earlier) = wanted?;
+        let is_wanted = |run: &&Comparable| run.confirmed.run == newest || earlier.contains(&run.confirmed.run);
+        Some(runs.iter().filter(is_wanted).map(|run| run.confirmed.clone()).collect())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use time::OffsetDateTime;
+
+    use super::*;
+
+    /// Always the same numbers.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % sides
+        }
+    }
+
+    #[test]
+    fn the_vectors_that_were_read_say_who_has_one() {
+        let run = |run: i64, aim: &str, has_vector| Comparable {
+            confirmed: Confirmed { run, aim: aim.to_owned() },
+            task: None,
+            ended_at: OffsetDateTime::UNIX_EPOCH,
+            has_vector,
+            is_used: false,
+        };
+        let runs = |has_vector| {
+            let aims = [(3, "Water the tomatoes"), (2, "Prune the roses"), (1, "Feed the giraffes")];
+            aims.map(|(id, aim)| run(id, aim, has_vector))
+        };
+        let vectors: HashMap<i64, Vec<f32>> = (1..=3).map(|run| (run, vec![1.0, 0.0])).collect();
+        // They were made between the query for the runs and that for the vectors, or dropped.
+        for (vectors, has_vector) in [(vectors, true), (HashMap::new(), false)] {
+            let mut compared = Compared::default();
+            compared.compare(&runs(!has_vector), &vectors);
+            assert!(compared.is_up_to_date(&runs(has_vector)));
+            assert!(!compared.is_up_to_date(&runs(!has_vector)));
+            assert_eq!(compared.group(&runs(has_vector)).is_some(), has_vector);
+        }
+    }
+
+    #[test]
+    fn comparing_only_what_is_new_finds_what_comparing_all_finds() {
+        const AIMS: [&str; 7] = [
+            "Water the tomatoes",
+            "Water the tomatoes and roses",
+            "Prune the roses and water them",
+            "Prune the roses",
+            "Continue",
+            "Feed the giraffes",
+            "Feed the giraffes and prune the roses",
+        ];
+        let mut dice = Dice(7);
+        let (mut found, mut nothing) = (0, 0);
+        for _ in 0..200 {
+            let mut compared = Compared::default();
+            let mut runs: Vec<Comparable> = Vec::new();
+            let mut vectors: HashMap<i64, Vec<f32>> = HashMap::new();
+            for _ in 0..40 {
+                for _ in 0..=dice.roll(2) {
+                    let run = i64::try_from(dice.roll(16)).unwrap();
+                    let at = runs.iter().position(|known| known.confirmed.run == run);
+                    match (at, dice.roll(3)) {
+                        (Some(at), 0) => {
+                            runs.remove(at);
+                            vectors.remove(&run);
+                        }
+                        (Some(at), 1) => runs[at].is_used = !runs[at].is_used,
+                        (Some(at), _) => {
+                            runs[at].has_vector = !runs[at].has_vector;
+                            let vector = [vec![1.0, 0.0], vec![0.0, 1.0], vec![0.6, 0.8]];
+                            vectors.remove(&run);
+                            if runs[at].has_vector {
+                                vectors.insert(run, vector[usize::try_from(run % 3).unwrap()].clone());
+                            }
+                        }
+                        (None, _) => {
+                            // The same run is always for the same.
+                            let aim = AIMS[usize::try_from(run % 7).unwrap()].to_owned();
+                            let task = (run % 5 == 0).then_some(1);
+                            let confirmed = Confirmed { run, aim };
+                            runs.push(Comparable {
+                                confirmed,
+                                task,
+                                ended_at: OffsetDateTime::UNIX_EPOCH,
+                                has_vector: false,
+                                is_used: false,
+                            });
+                        }
+                    }
+                }
+                runs.sort_by_key(|run| Reverse(run.confirmed.run));
+                if !compared.is_up_to_date(&runs) {
+                    compared.compare(&runs, &vectors);
+                }
+                assert!(compared.is_up_to_date(&runs));
+                let mut anew = Compared::default();
+                anew.compare(&runs, &vectors);
+                let group = compared.group(&runs);
+                assert_eq!(group, anew.group(&runs));
+                if group.is_some() { found += 1 } else { nothing += 1 }
+            }
+        }
+        assert!(found > 1000 && nothing > 1000, "{found} and {nothing}");
+    }
+}

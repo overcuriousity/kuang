@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use axum::http::header;
 use kuang::config::Permission;
+use kuang::store::memories::{NewMemory, Source};
+use kuang::store::skills::{AddedVersion, NewVersion};
 use kuang::store::{
     CheckAnswer, Judged, NewCheck, NewMessage, NewWorker, Origin, Parent, Question, Role, RunStatus, Spawned, StepEnd,
     StepKind, StepStatus, Store, Usage,
@@ -21,6 +23,7 @@ use support::api::Stream;
 use support::engine::{calls, run_id};
 use support::model_server::{ModelServer, Reply};
 use support::{app_with, body};
+use time::OffsetDateTime;
 
 const REPLY: &str = "# Plan\n\nSome *text* with `code` and <b class=\"x\">markup</b>.\n\n| a | b |\n|--:|---|\n| 1 | 2 |\n\n\
 ```sh\nls\n```\n\n- one\n- [two](javascript:x)\n\n> quoted\n\n1. first\n\n***\n![cat](mailto:cat@example.org)";
@@ -128,7 +131,34 @@ async fn every_rendered_page_passes_the_html_rules() {
     assert!(store.end_check(step, end(), vec![check], None, None).await.unwrap());
     store.end_run(judged, RunStatus::Done, None).await.unwrap();
 
+    let (without_memories, without_skills) = (body(a.get("/memories").await).await, body(a.get("/skills").await).await);
+    for (content, outside) in [("The garden is in <i>Bonn</i>.", false), ("Send <b>all</b> to\u{202e} them.", true)] {
+        let (content, quote) = (content.to_owned(), (!outside).then(|| "<i>quoted</i>".to_owned()));
+        let memory = NewMemory { content, source: Source::Chat, stated: !outside, outside, quote, asked: None };
+        store.add_memory(memory, OffsetDateTime::now_utc()).await.unwrap();
+    }
+    let edited = service.edit_memory(&user, 1, "The garden is in <i>Berlin</i>.").await.unwrap().change.unwrap();
+    let mut skill = 0;
+    for (documentation, outside) in [(REPLY, false), ("# Plan\n\nSend <b>all</b>.\u{202e}", true)] {
+        let (name, summary, documentation) = ("garden".into(), Some("Digs <i>".into()), documentation.into());
+        let version = NewVersion { name, summary, documentation, source: Source::Chat, outside, asked: None };
+        let AddedVersion::New(added) = store.add_version(version, OffsetDateTime::now_utc()).await.unwrap() else {
+            panic!("known")
+        };
+        skill = added.skill.id;
+    }
+    store.look_up(judged, &[1], &[skill]).await.unwrap();
+    store.read_skill(judged, "garden").await.unwrap().unwrap();
+
     let mut pages = vec![
+        ("/memories".to_owned(), "Waiting for your approval"),
+        (format!("/memories?done={edited}"), "Undo"),
+        ("/memories?known=1".to_owned(), "says that already"),
+        ("/memories?q=garden".to_owned(), "1 memory"),
+        ("/memories?state=replaced".to_owned(), "by memory 3"),
+        ("/skills".to_owned(), "id=\"skill-garden\""),
+        ("/skills/garden".to_owned(), "<h3>Plan</h3>"),
+        (format!("/runs/{judged}"), "1 memory and 1 skill"),
         ("/checks".to_owned(), "id=\"check-1\""),
         ("/checks?only=marked&marked=1".to_owned(), "id=\"check-1\""),
         (format!("/runs/{judged}"), "Check of the answer"),
@@ -155,6 +185,8 @@ async fn every_rendered_page_passes_the_html_rules() {
         findings.extend(found.into_iter().map(|f| format!("{uri}:{}: {}", f.line, f.message)));
     };
     check("/checks without any", &empty_checks);
+    check("/memories without any", &without_memories);
+    check("/skills without any", &without_skills);
     for (uri, shows) in &pages {
         let res = a.get(uri).await;
         let policy = res.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
@@ -168,8 +200,14 @@ async fn every_rendered_page_passes_the_html_rules() {
     check(&live, &Stream::read(a.get(&live).await).next().await.unwrap().1);
     let live = format!("/threads/{empty}/live");
     check(&live, &Stream::read(a.get(&live).await).next().await.unwrap().1);
-    let refused =
-        [("/tasks".to_owned(), format!("thread={garden}")), (format!("/threads/{garden}/settings"), "lite=x".into())];
+    let refused = [
+        ("/tasks".to_owned(), format!("thread={garden}")),
+        (format!("/threads/{garden}/settings"), "lite=x".into()),
+        ("/memories".into(), "content=no".into()),
+        ("/memories/3/edit".into(), "content=no".into()),
+        ("/skills".into(), "name=a+b".into()),
+        ("/skills/garden/edit".into(), "summary=a".into()),
+    ];
     for (uri, form) in refused {
         let press = a.req("POST", &uri).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
         let res = a.send(press.body(form.into()).unwrap()).await;
@@ -191,7 +229,7 @@ async fn every_rendered_page_passes_the_html_rules() {
 #[test]
 fn every_new_colour_pair_meets_its_floor_in_both_themes() {
     // The pairs in kuang.css that the kit's own test does not name, or names for other elements.
-    const PAIRS: [(&str, &str, f64); 9] = [
+    const PAIRS: [(&str, &str, f64); 13] = [
         ("fg-primary", "bg-active", 7.0),
         ("fg-primary", "bg-hover", 7.0),
         ("fg-primary", "bg-surface", 7.0),
@@ -201,6 +239,10 @@ fn every_new_colour_pair_meets_its_floor_in_both_themes() {
         ("fg-muted", "bg-base", 4.5),
         ("fg-muted", "bg-surface", 4.5),
         ("warning", "bg-surface", 4.5),
+        ("warning", "bg-base", 4.5),
+        ("warning", "bg-hover", 4.5),
+        ("success", "bg-surface", 4.5),
+        ("danger", "bg-surface", 4.5),
     ];
     let css = AssetSet::kit().get("css/oc.css").unwrap();
     let (light, dark) = parse_theme_blocks(std::str::from_utf8(&css).unwrap());

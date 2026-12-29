@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT rowid AS \"item!: i64\" FROM words_memories w\n               WHERE words_memories MATCH ?\n                 AND EXISTS (SELECT 1 FROM memories WHERE id = w.rowid AND state = 'active')\n               ORDER BY bm25(words_memories), rowid DESC LIMIT ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "item!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "words_memories",
+            "name": "rowid"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "26cee4b37539f92618f32a361ac89aad878c6100ee545b761a0ea57d75c65b97"
+}

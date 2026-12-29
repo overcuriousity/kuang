@@ -14,11 +14,13 @@ use time::{Duration, OffsetDateTime};
 use super::checks::{self, in_words, label, marked};
 use super::turn::{input, is_checking, step_state, visible, waits};
 use super::workflows::finding;
-use super::{Ctx, Fields, Hx, Id, workbench};
+use super::{Ctx, Fields, Hx, Id, memories, workbench};
 use crate::engine::REPEATED_FINDING;
 use crate::engine::prompt::zoned;
 use crate::service::RunDetail;
 use crate::state::AppState;
+use crate::store::memories::{Memory, MemoryState};
+use crate::store::shown::Given;
 use crate::store::{Found, Run, RunKind, RunStatus, Step, StepKind};
 
 pub fn routes() -> Router<AppState> {
@@ -36,7 +38,39 @@ struct RunPage {
     error: Option<String>,
     /// Of a worker.
     objective: Option<String>,
+    given: Option<GivenView>,
     steps: Vec<StepView>,
+}
+
+/// What the prompt had of memories and skills.
+struct GivenView {
+    /// Such as `1 memory and 2 skills`.
+    count: String,
+    /// The number and the text of each, where it stands, and its state if it is not in use now.
+    memories: Vec<(i64, Html, String, Option<&'static str>)>,
+    skills: Vec<(String, u32)>,
+}
+
+impl GivenView {
+    /// Nothing when there was neither.
+    fn new(Given { memories, skills }: Given) -> Option<Self> {
+        let some = |count: usize, one: &str, many: &str| match count {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            count => Some(format!("{count} {many}")),
+        };
+        let counts = [some(memories.len(), "memory", "memories"), some(skills.len(), "skill", "skills")];
+        let counts: Vec<String> = counts.into_iter().flatten().collect();
+        let view = |memory: Memory| {
+            let state = (memory.state != MemoryState::Active).then(|| memories::state_name(memory.state));
+            (memory.id, visible(&memory.content), memories::place_of(memory.id), state)
+        };
+        (!counts.is_empty()).then(|| Self {
+            count: counts.join(" and "),
+            memories: memories.into_iter().map(view).collect(),
+            skills,
+        })
+    }
 }
 
 struct StepView {
@@ -163,7 +197,9 @@ async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, O
         _ => StepView::from(step),
     });
     let steps = steps.collect();
+    let given = if owner { GivenView::new(st.service.given_to(&ctx.user, id).await?) } else { None };
     let body = Html::render(&RunPage {
+        given,
         id,
         facts: Facts { rows },
         error: run.error,

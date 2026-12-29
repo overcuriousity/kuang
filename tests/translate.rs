@@ -8,19 +8,24 @@ use std::time::Duration;
 
 use kuang::config::{BackendConfig, Permission, Provider, Settings};
 use kuang::engine::Advance;
+use kuang::store::changes::Source;
+use kuang::store::skills::NewVersion;
 use kuang::store::{Role, Run, RunStatus, Step, StepKind, StepStatus, Task, TaskFilter, TaskMode, TaskStatus, Worker};
 use kuang::tools::args::{check_args, coerce_args};
 use kuang::tools::defs::defs;
+use kuang::tools::invented::invented;
 use kuang::tools::translate::{Translated, read};
-use kuang::tools::{tasks, workers};
+use kuang::tools::{skills, tasks, workers};
 use serde_json::{Map, Value, json};
 use support::engine::{Fixture, calls, engine_with, failed, until};
 use support::model_server::{ModelServer, Reply};
 use support::path::KEY;
+use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 const TASK: &str = "task";
 const WORKER: &str = "worker_delegation";
+const SKILL: &str = "skill";
 const NOT_TRANSLATED: &str = "This call could not be understood; make it again in simpler words, with one thing in \
 each call.";
 const ALONE: &str = "Give description and nothing else, as a text that says what is to be done.";
@@ -346,7 +351,11 @@ async fn the_translator_is_given_what_it_needs_and_nothing_of_the_conversation()
     asked(&f, WORKER, "Find secret {now} moss", &json!({"objective": "Find moss"})).await;
     let text = prompt(&f, 4);
     assert!(text.contains("There are no open workers.") && text.ends_with("Find secret {now} moss"), "{text}");
-    assert!(text.contains("orchestrator: worker_delegation, task;") && !text.contains("Water the moss"), "{text}");
+    assert!(
+        text.contains("orchestrator: worker_delegation, task, append_memory, skill;")
+            && !text.contains("Water the moss"),
+        "{text}"
+    );
     for left in ["{arguments}", "{numbers}", "{description}"] {
         assert!(!text.contains(left), "{left}: {text}");
     }
@@ -436,6 +445,18 @@ fn the_tools_take_every_example_of_the_prompts() {
     assert!(calls.len() > 12 && updates.contains(&&weekly), "{calls:?}");
     assert!(updates.iter().all(|args| args["execution_mode"].is_null()), "{updates:?}");
 
+    let skill = include_str!("../prompts/translate_skill.txt");
+    let calls = taken(SKILL, skill, |args| skills::Asked::read(args).map(drop));
+    for (description, answers) in examples(skill) {
+        for answer in answers {
+            let Translated::Calls(calls) = answer else { continue };
+            assert_eq!(calls.iter().find_map(|args| invented(args, description)), None, "{description}");
+        }
+    }
+    let action = |wanted: &str| calls.iter().filter(|args| args["action"] == wanted).count();
+    assert!(action("add") > 2 && action("read") > 0 && action("search") > 0, "{calls:?}");
+    assert!(examples(skill).iter().any(|(_, answers)| matches!(&answers[..], [Translated::Refused(_)])));
+
     let calls = taken(WORKER, worker, |args| workers::Asked::read(args, now, "UTC").map(drop));
     assert!(calls.len() > 9 && calls.iter().any(|args| args["context"].is_array()), "{calls:?}");
     let asks = |(_, answers): &(&str, Vec<Translated>)| {
@@ -476,6 +497,12 @@ async fn the_model_is_shown_one_argument_and_may_copy_the_form_it_sees_later() {
     for tool in request["tools"].as_array().unwrap() {
         let (name, parameters) = (&tool["function"]["name"], &tool["function"]["parameters"]);
         let names: Vec<&String> = parameters["properties"].as_object().unwrap().keys().collect();
+        if name == SKILL {
+            // Reading and searching need no more words than the arguments.
+            assert_eq!(names, ["action", "description", "skill_name", "query"]);
+            assert_eq!(parameters["required"], json!(["action"]));
+            continue;
+        }
         let is_plain = [TASK, WORKER].contains(&name.as_str().unwrap());
         assert_eq!(names == ["description"], is_plain, "{name}: {names:?}");
         assert_eq!(parameters["required"] == json!(["description"]), is_plain);
@@ -494,6 +521,189 @@ async fn the_model_is_shown_one_argument_and_may_copy_the_form_it_sees_later() {
     let run = f.ask("go").await;
     assert_eq!(f.steps(&run).await, ["model done", "tool done", "model done"]);
     assert_eq!(contents(&f).await, ["Water the moss", "Rest"]);
+}
+
+#[tokio::test]
+async fn a_skill_is_described_only_when_it_is_saved() {
+    let f = plain().await;
+    let saved = json!({"action": "add", "skill_name": "backup", "summary": "Saves a database",
+                       "documentation": "1. Run it\n2. Look"});
+    let refused = "For add give description, with skill_name and summary beside it at most. For read give only \
+                   skill_name, for search only query.";
+    // With the action or without it.
+    for asked in [json!({"action": "add", "description": "Run it, then look"}), json!({"description": "Run it"})] {
+        f.server.reply(calls(&[(SKILL, asked)]));
+        f.server.reply(answer(&saved));
+        f.server.reply(Reply::Text("Done.".into()));
+        let run = f.ask("go").await;
+        assert_eq!(f.steps(&run).await, ["model done", "translation done", "tool done", "model done"]);
+    }
+    let documentation = f.store.store.skill("backup").await.unwrap().unwrap().current.unwrap().documentation;
+    assert_eq!(documentation, "1. Run it\n2. Look");
+    let text = prompt(&f, 1);
+    assert!(text.contains("There are no skills yet.") && text.ends_with("Run it, then look"), "{text}");
+    assert!(text.contains("- documentation (text): "), "{text}");
+    // So that a change gets the name that is there.
+    assert!(prompt(&f, 4).contains("Names of the skills there are: backup."), "{}", prompt(&f, 4));
+
+    f.server.reply(calls(&[(SKILL, json!({"action": "read", "skill_name": "backup"}))]));
+    f.server.reply(Reply::Text("Done.".into()));
+    let run = f.ask("go").await;
+    assert_eq!(f.steps(&run).await, ["model done", "tool done", "model done"]);
+    f.server.reply(calls(&[(SKILL, json!({"action": "read", "description": "How to save it"}))]));
+    f.server.reply(Reply::Text("Done.".into()));
+    let run = f.ask("go").await;
+    assert_eq!(f.steps(&run).await, ["model done", "tool failed", "model done"]);
+    assert_eq!(results(&f, &run).await, [refused]);
+}
+
+#[tokio::test]
+async fn the_name_and_the_summary_can_stand_beside_the_description_of_a_skill() {
+    let f = plain().await;
+    let asked = json!({"action": "add", "skill_name": "shop-backup", "summary": "Saves the shop", "query": "",
+                       "description": "Run it"});
+    f.server.reply(calls(&[(SKILL, asked)]));
+    // The model that translates has no say in what was given.
+    f.server.reply(answer(&json!({"action": "add", "skill_name": "backup", "documentation": "Run it"})));
+    f.server.reply(Reply::Text("Done.".into()));
+    f.ask("go").await;
+    let text = prompt(&f, 1);
+    assert!(text.ends_with("Name of the skill: shop-backup\nSummary: Saves the shop\nRun it"), "{text}");
+    let saved = f.store.store.skill("shop-backup").await.unwrap().unwrap().current.unwrap();
+    assert_eq!((saved.summary.as_str(), saved.documentation.as_str()), ("Saves the shop", "Run it"));
+    assert_eq!(f.store.store.skill("backup").await.unwrap(), None);
+}
+
+#[test]
+fn what_the_description_of_a_skill_does_not_name_is_found() {
+    let said = "Run pg_dump -Fc shop > /backup/shop.dump at 03:30, keep 14 of them, then look with `docker ps`. \
+                See https://example.org/a?b=1 and config.yaml, not --force.";
+    let found = |documentation: &str| {
+        let Value::Object(args) = json!({"action": "add", "documentation": documentation}) else { unreachable!() };
+        invented(&args, said)
+    };
+    for fine in [
+        "1. Run `pg_dump -Fc shop > /backup/shop.dump`\n2. Keep 14\n10) Look: `docker  ps`",
+        "```sh\npg_dump -Fc shop > /backup/shop.dump\n\ndocker ps\n```",
+        "At 03:30 (see https://example.org/a?b=1), with config.yaml, never --force.",
+        "- Look into /backup/shop.dump.\n- That is all - really.",
+        "Nothing of that kind; e.g. words.",
+        "**Look** into **/backup/shop.dump**, *then* see *config.yaml*. ***Keep 14***",
+        "* Look into **the file /backup/shop.dump**",
+    ] {
+        assert_eq!(found(fine), None, "{fine}");
+    }
+    for (wrong, piece) in [
+        ("Run `pg_dump shop`.", "pg_dump shop"),
+        ("```\ndocker ps\ndocker rm shop\n```", "docker rm shop"),
+        ("Keep 15.", "15"),
+        ("Keep 4.", "4"),
+        ("At 3:30.", "3:30"),
+        ("Look into /backup/shop.", "/backup/shop"),
+        ("Look into /etc/shop.dump.", "/etc/shop.dump"),
+        ("Copy ~/shop.", "~/shop"),
+        ("Use -F.", "-F"),
+        ("Use --force-all.", "--force-all"),
+        ("See compose.yaml.", "compose.yaml"),
+        ("See https://example.org/b.", "https://example.org/b"),
+        ("Empty /backup/*.", "/backup/*"),
+        ("Empty /backup/* and look.", "/backup/*"),
+        ("**Empty /backup/***", "/backup/*"),
+        ("* Empty /backup/shop*", "/backup/shop*"),
+        ("Empty *.dump", "*.dump"),
+        ("Run `rm /backup/*`", "rm /backup/*"),
+    ] {
+        assert_eq!(found(wrong).as_deref(), Some(piece), "{wrong}");
+    }
+    let Value::Object(args) = json!({"action": "add", "documentation": "Empty /backup/*."}) else { unreachable!() };
+    assert_eq!(invented(&args, "Empty /backup/* daily"), None);
+    let of = |documentation: &str, said: &str| {
+        let Value::Object(args) = json!({"action": "add", "documentation": documentation}) else { unreachable!() };
+        invented(&args, said)
+    };
+    let said = "Run ./run.sh with .env and ../conf/a.toml, then empty /backup/*.dump and shop*.sql";
+    for fine in [
+        "Run **./run.sh** now",
+        "Run *./run.sh* now",
+        "***./run.sh*** it is",
+        "**./run.sh with .env**",
+        "Read *.env* and **.env**, then *../conf/a.toml*.",
+        "Empty /backup/*.dump",
+        "Empty shop*.sql",
+    ] {
+        assert_eq!(of(fine, said), None, "{fine}");
+    }
+    for (wrong, piece) in [
+        ("Run **./other.sh** now", "./other.sh"),
+        ("Read *.envrc*", "*.envrc*"),
+        ("Empty /backup/*", "/backup/*"),
+        ("Empty **/backup/***", "/backup/*"),
+        ("Run `rm /backup/*`", "rm /backup/*"),
+        ("Empty *.sql", "*.sql"),
+        ("Read `*.env*`", "*.env*"),
+        ("Empty *.dump*", "*.dump*"),
+    ] {
+        assert_eq!(of(wrong, said).as_deref(), Some(piece), "{wrong}");
+    }
+    // Only what is saved is looked at.
+    let Value::Object(args) = json!({"action": "search", "query": "15"}) else { unreachable!() };
+    assert_eq!(invented(&args, said), None);
+}
+
+#[tokio::test]
+async fn a_translation_that_adds_to_a_skill_is_asked_for_again() {
+    let f = plain().await;
+    let made =
+        |documentation: &str| answer(&json!({"action": "add", "skill_name": "backup", "documentation": documentation}));
+    f.server.reply(calls(&[(SKILL, json!({"description": "Run pg_dump shop"}))]));
+    f.server.reply(made("Run `pg_dump -Fc shop`"));
+    f.server.reply(made("Run `pg_dump shop`"));
+    f.server.reply(Reply::Text("Done.".into()));
+    f.ask("go").await;
+    let again = f.server.requests()[2]["messages"].as_array().unwrap().last().unwrap()["content"].clone();
+    assert!(again.as_str().unwrap().contains("The description does not have this: pg_dump -Fc shop"), "{again}");
+    let saved = f.store.store.skill("backup").await.unwrap().unwrap().current.unwrap();
+    assert_eq!(saved.documentation, "Run `pg_dump shop`");
+
+    f.server.reply(calls(&[(SKILL, json!({"description": "Run pg_restore shop"}))]));
+    for _ in 0..2 {
+        f.server.reply(made("Run `pg_restore -c shop`"));
+    }
+    f.server.reply(Reply::Text("Then not.".into()));
+    let run = f.ask("go").await;
+    assert_eq!(f.steps(&run).await, ["model done", "translation failed", "model done"]);
+    let told = results(&f, &run).await.remove(0);
+    assert!(told.contains("pg_restore -c shop") && told.contains("describe it again"), "{told}");
+    assert_eq!(f.store.store.versions(saved.skill_id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn with_many_skills_the_translator_is_given_the_names_that_fit_the_description() {
+    // A twentieth of it is 1,200 bytes.
+    let f = plain_with(|s| s.backends[0].context_size = 8_000).await;
+    let put = async |name: &str, summary: &str| {
+        let version = NewVersion {
+            name: name.into(),
+            summary: Some(summary.into()),
+            documentation: "Look.".into(),
+            source: Source::Chat,
+            outside: false,
+            asked: None,
+        };
+        f.store.store.add_version(version, OffsetDateTime::now_utc()).await.unwrap();
+    };
+    for number in 10..50 {
+        put(&format!("a-skill-with-a-very-long-name-that-says-nothing-{number}"), "Nothing").await;
+    }
+    put("zebra", "Feed the animals").await;
+    f.server.reply(calls(&[(SKILL, json!({"description": "Feed animals hay"}))]));
+    f.server.reply(answer(&json!({"action": "add", "skill_name": "zebra", "documentation": "Feed hay"})));
+    f.server.reply(Reply::Text("Done.".into()));
+    f.ask("go").await;
+    let text = prompt(&f, 1);
+    let line = text.lines().find(|line| line.starts_with("Names of")).unwrap();
+    assert!(line.starts_with("Names of some of the skills there are: zebra, a-skill"), "{line}");
+    assert!(line.len() <= 1_300 && line.len() > 1_000, "{}", line.len());
 }
 
 #[tokio::test]
@@ -715,7 +925,10 @@ async fn a_worker_describes_its_calls_in_plain_words_too() {
     assert_eq!(workers(&f).await[1].parent_run, Some(lead.id));
     let text = prompt(&f, before + 1);
     // It knows only those that it has started, and these have fewer tools.
-    assert!(text.contains("There are no open workers.") && text.contains("orchestrator: task;"), "{text}");
+    assert!(
+        text.contains("There are no open workers.") && text.contains("orchestrator: task, append_memory, skill;"),
+        "{text}"
+    );
     let system = f.server.requests()[before]["messages"][0]["content"].as_str().unwrap().to_owned();
     assert!(!system.contains("objective and context"), "{system}");
     assert_eq!(translations(&f, &lead).await[0].status, StepStatus::Done);

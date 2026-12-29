@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT kind AS \"kind: Kind\", item, before AS \"before: Json<Value>\", after AS \"after: Json<Value>\"\n           FROM changed WHERE change_id = ? ORDER BY kind, item",
+  "describe": {
+    "columns": [
+      {
+        "name": "kind: Kind",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "item",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "item"
+          }
+        }
+      },
+      {
+        "name": "before: Json<Value>",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "before"
+          }
+        }
+      },
+      {
+        "name": "after: Json<Value>",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "after"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "321418dcdf3450864fac7b05897d7c3631828b7bf8169dcd539e13e42a32acb4"
+}

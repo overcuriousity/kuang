@@ -189,8 +189,8 @@ pub(super) fn in_words(answer: CheckAnswer) -> &'static str {
     match answer {
         CheckAnswer::Yes => "Yes",
         CheckAnswer::No => "No",
-        CheckAnswer::Met => "Reached",
-        CheckAnswer::NotMet => "Not reached",
+        CheckAnswer::Met => "Goal reached",
+        CheckAnswer::NotMet => "Goal not reached",
         CheckAnswer::Blocked => "Blocked",
         CheckAnswer::Unknown => "No usable answer",
     }

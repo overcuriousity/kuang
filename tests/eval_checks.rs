@@ -628,7 +628,7 @@ impl Home {
         let config = format!(
             "data_dir = \"{}\"\n[app]\nowner = \"Alice\"\n\
              [[app.backends]]\nname = \"local\"\nprovider = \"openai\"\nbase_url = \"{language}\"\nmodel = \"m\"\n\
-             [app.roles]\nbase = [\"local\"]\n{}",
+             [app.roles]\nbase = [\"local\"]\n[app.memory]\nharvest = false\n[app.skills]\ndraft = false\n{}",
             self.data().display(),
             decision.unwrap_or_default()
         );
@@ -1139,7 +1139,8 @@ async fn a_judge_or_a_threshold_that_is_not_there_is_refused_before_anything_is_
 async fn a_database_of_another_version_or_none_is_refused_and_left_alone() {
     let home = Home::new().await;
     let versions = "SELECT COUNT(*) FROM _sqlx_migrations";
-    let count: i64 = sqlx::query_scalar(versions).fetch_one(&home.pool).await.unwrap();
+    let older = "SELECT COUNT(*) FROM _sqlx_migrations WHERE version < 20261228000000";
+    let older: i64 = sqlx::query_scalar(older).fetch_one(&home.pool).await.unwrap();
     for (change, sentence) in [
         (
             "INSERT INTO _sqlx_migrations SELECT 29990101000000, description, installed_on, success, checksum, \
@@ -1155,7 +1156,7 @@ async fn a_database_of_another_version_or_none_is_refused_and_left_alone() {
         let out = home.eval(&[]).await;
         assert!(out.status.code() == Some(1) && stderr(&out).contains(sentence), "{}", stderr(&out));
     }
-    assert_eq!(sqlx::query_scalar::<_, i64>(versions).fetch_one(&home.pool).await.unwrap(), count - 1);
+    assert_eq!(sqlx::query_scalar::<_, i64>(versions).fetch_one(&home.pool).await.unwrap(), older);
 
     home.pool.close().await;
     std::fs::remove_dir_all(home.data()).unwrap();

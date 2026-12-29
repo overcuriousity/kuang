@@ -8,6 +8,7 @@ use axum::Router;
 use axum::routing::get;
 use kuang::config::Permission;
 use kuang::engine::Advance;
+use kuang::store::memories::{NewMemory, Source};
 use kuang::store::{Role, Run, RunStatus, StepEnd, StepKind, StepStatus, Usage};
 use kuang::tools::path::Event;
 use serde_json::{Value, json};
@@ -530,6 +531,13 @@ async fn a_quoted_call_keeps_its_tags_when_another_one_is_run() {
 #[tokio::test]
 async fn the_system_prompt_stays_the_same_while_a_run_goes_on() {
     let mut f = engine().await;
+    let store = f.store.store.clone();
+    let remember = async |content: &str| {
+        let (content, source) = (content.to_owned(), Source::Owner);
+        let memory = NewMemory { content, source, stated: true, outside: false, quote: None, asked: None };
+        store.add_memory(memory, time::OffsetDateTime::now_utc()).await.unwrap();
+    };
+    remember("The user has a bike.").await;
     let run = f.send("go").await;
     // The run began long ago, so the clock shows another time than its beginning in every round.
     let began = time::OffsetDateTime::from_unix_timestamp(1_767_323_045).unwrap();
@@ -546,12 +554,14 @@ async fn the_system_prompt_stays_the_same_while_a_run_goes_on() {
 
     assert_eq!(f.advance(&run).await, Advance::Again);
     f.restart(|_| {});
+    remember("The user has a dog.").await;
     assert_eq!(f.drive(&run).await.status, RunStatus::Done);
 
     let requests = f.server.requests();
     let prompts: Vec<_> = requests.iter().map(|request| request["messages"][0]["content"].as_str().unwrap()).collect();
     assert_eq!(prompts.len(), 3);
     assert!(prompts[0].ends_with("Current date and time: Friday, 2026-01-02 03:04 (UTC, UTC+00:00)"), "{}", prompts[0]);
+    assert!(prompts[0].contains("now.\n\n- The user has a bike.\n\n"), "{}", prompts[0]);
     assert!(prompts.iter().all(|prompt| *prompt == prompts[0]), "{prompts:?}");
 }
 

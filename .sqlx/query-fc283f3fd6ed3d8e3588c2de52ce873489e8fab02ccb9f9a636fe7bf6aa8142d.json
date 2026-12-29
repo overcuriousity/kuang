@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE drafts SET status = ?, version_id = ?, backend = COALESCE(?, backend), tokens = tokens + ?,\n                               tries = ?, again_at = ?, created_at = ?\n             WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 8
+    },
+    "nullable": []
+  },
+  "hash": "fc283f3fd6ed3d8e3588c2de52ce873489e8fab02ccb9f9a636fe7bf6aa8142d"
+}

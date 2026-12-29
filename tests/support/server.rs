@@ -40,8 +40,9 @@ impl DerefMut for Running {
 }
 
 /// For the tests that count what the model is asked, or that queue its replies one by one. Without
-/// it the checks are on.
-pub const UNCHECKED: &str = "[app.checks]\nanswers = false\nworkers = false\n";
+/// it the checks are on, and so are the jobs of the librarian that ask a model.
+pub const UNCHECKED: &str = "[app.checks]\nanswers = false\nworkers = false\n\
+    [app.memory]\nharvest = false\nmerge = false\n[app.skills]\ndraft = false\n";
 
 pub struct Server {
     pub address: String,
@@ -144,6 +145,7 @@ base = ["local"]
         let log = std::fs::File::options().create(true).append(true).open(self.dir.path().join("log")).unwrap();
         let server = server
             .env_remove("RUST_LOG")
+            .env("NO_COLOR", "1")
             .env("KUANG__DATA_DIR", self.dir.path().join("data"))
             .arg("--config")
             .arg(self.dir.path().join("etc/config.toml"))
@@ -191,8 +193,8 @@ impl Server {
     /// The database as a kill has left it. A copy, so that the next start finds it untouched. Only a server that was
     /// killed before it had `opened` the database can have left no `-wal`.
     pub async fn left_behind(&self, opened: bool) -> SqlitePool {
-        let copy = self.dir.path().join("copy");
-        std::fs::create_dir(&copy).unwrap();
+        // Another one for each kill. It goes with the directory of the server.
+        let copy = tempfile::tempdir_in(self.dir.path()).unwrap().keep();
         for suffix in ["", "-wal"] {
             let name = format!("kuang.sqlite{suffix}");
             let file = self.dir.path().join("data").join(&name);
@@ -210,6 +212,15 @@ impl Server {
         while numbers(&pool, sql).await != [1] {
             assert!(start.elapsed() < Duration::from_secs(30), "not yet: {sql}\n{}", self.log());
             tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+    }
+
+    /// Until a server has written this to its log.
+    pub async fn until_logged(&self, text: &str) {
+        let start = Instant::now();
+        while !self.log().contains(text) {
+            assert!(start.elapsed() < Duration::from_secs(30), "not yet: {text}\n{}", self.log());
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 

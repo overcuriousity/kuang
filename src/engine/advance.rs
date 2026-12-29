@@ -8,12 +8,13 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::checks::{DecisionModel, Judges};
-use crate::config::{BackendConfig, Checks, ContextSettings, Limits, Workers};
+use crate::config::{self, BackendConfig, Checks, ContextSettings, Limits, Workers};
 use crate::engine::answer::{CONTINUE, TEXT_CUT_OFF, asks_to_go_on};
-use crate::engine::prompt::{Prompts, TaskList, WorkerTexts, is_report};
+use crate::engine::prompt::{Lists, Prompts, TaskList, WorkerTexts, is_report};
 use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::llm::{NamedBackend, Pool, Request, estimate_input};
+use crate::memory::search::Search;
 use crate::store::{
     Conversation, Message, Notice, Question, Role, Run, RunKind, RunStatus, Step, StepStatus, Store, Summary,
     TaskFilter, TaskStatus, ToolCall, Worker,
@@ -56,6 +57,9 @@ pub struct EngineParts {
     pub limits: Limits,
     pub workers: Workers,
     pub context: ContextSettings,
+    pub memory: config::Memory,
+    pub skills: config::Skills,
+    pub search: Arc<Search>,
     pub events: Events,
     /// The same one that `path` and its tools have, or saved calls no longer match their results.
     pub redactor: Redactor,
@@ -108,12 +112,12 @@ impl Engine {
         WorkerTexts::new(&self.parts.checks)
     }
 
-    fn frame<'a>(&self, scope: &'a Scope, tasks: Option<TaskList>, time: OffsetDateTime) -> Frame<'a> {
-        Frame { scope, base: self.base(scope), tools: self.parts.path.shown(scope), tasks, time }
+    fn frame<'a>(&self, scope: &'a Scope, lists: Lists, time: OffsetDateTime) -> Frame<'a> {
+        Frame { scope, base: self.base(scope), tools: self.parts.path.shown(scope), lists, time }
     }
 
     /// The backends that answer in a run. One that is no longer configured is left out.
-    fn base(&self, scope: &Scope) -> Pool {
+    pub(super) fn base(&self, scope: &Scope) -> Pool {
         let EngineParts { base, backends, .. } = &self.parts;
         let own = scope.backend.as_ref().and_then(|name| backends.iter().find(|named| named.config.name == *name));
         own.map_or_else(|| base.clone(), |own| base.led_by(own))
@@ -126,7 +130,12 @@ impl Engine {
 
     /// As the next run of a chat thread would have it.
     pub(super) async fn chat_frame<'a>(&self, scope: &'a Scope, thread: i64) -> Result<Frame<'a>, Error> {
-        Ok(self.frame(scope, self.active_tasks(scope, thread).await?, OffsetDateTime::now_utc()))
+        let lists = Lists {
+            memories: self.expected_memories(scope, thread).await?,
+            skills: self.expected_skills(scope, thread).await?,
+            tasks: self.active_tasks(scope, thread).await?,
+        };
+        Ok(self.frame(scope, lists, OffsetDateTime::now_utc()))
     }
 
     fn lists_tasks(&self, scope: &Scope) -> bool {
@@ -280,8 +289,14 @@ impl Engine {
         // Not the time of this round: a changed system prompt makes a model server read the whole conversation again. A
         // worker may have been held for days, so for one it is the time when it was given its message.
         let opening = own().next().filter(|_| scope.kind == RunKind::Worker);
-        let tasks = self.tasks_of(&run, &scope).await?;
-        let frame = self.frame(&scope, tasks, opening.map_or(run.created_at, |message| message.created_at));
+        // The search can ask an embeddings model, and nothing is lost if it is not waited for.
+        let (memories, skills) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(Advance::Again),
+            known = self.known_in(&run, &scope) => known?,
+        };
+        let lists = Lists { memories, skills, tasks: self.tasks_of(&run, &scope).await? };
+        let frame = self.frame(&scope, lists, opening.map_or(run.created_at, |message| message.created_at));
         if let Some(part) = self.to_summarise(&run, &frame, &conversation).await? {
             return self.shorten(&run, &scope, &conversation, part, cancel).await;
         }
@@ -368,9 +383,9 @@ impl Engine {
     pub(super) fn system(&self, frame: &Frame<'_>, summary: Option<&Summary>) -> String {
         let EngineParts { prompts, timezone, .. } = &self.parts;
         match frame.scope.kind {
-            RunKind::Worker => prompts.worker(&frame.tools, frame.time, timezone, summary),
+            RunKind::Worker => prompts.worker(&frame.tools, frame.time, timezone, summary, &frame.lists),
             RunKind::Chat | RunKind::Notice | RunKind::Nightly => {
-                prompts.system(&frame.tools, frame.time, timezone, summary, frame.tasks.as_ref())
+                prompts.system(&frame.tools, frame.time, timezone, summary, &frame.lists)
             }
         }
     }
@@ -465,7 +480,7 @@ pub(super) struct Frame<'a> {
     pub(super) scope: &'a Scope,
     pub(super) base: Pool,
     pub(super) tools: Vec<ToolDef>,
-    pub(super) tasks: Option<TaskList>,
+    pub(super) lists: Lists,
     /// What the model is told the time is.
     time: OffsetDateTime,
 }

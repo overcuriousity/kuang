@@ -29,7 +29,102 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 - Clones of a `Store` share the nudge that wakes the keeper. Clone the one there is; what a second `Store::new` changes is only seen up to a minute later.
 - What becomes due by itself needs its time in `Rounds::next_time`. Functions that depend on the time take `now`.
 - `src/tools/consent.rs` says which changes of tasks need the owner's yes whatever the settings say. A new way to have a worker act again and again, or after `/new`, belongs there too. `worker_delegation` with `not_before` does not ask: it runs once, keeps the outside mark, ends with `/new`, and can do no more than a worker that starts at once.
-- `prompts/` holds the prompts; the sentences around reports and results are in `src/engine/prompt.rs`. A change of the arguments of `task` or `worker_delegation` also concerns `prompts/translate_*.txt`, whose examples the tests carry out.
+- `prompts/` holds the prompts; the sentences around reports and results are in `src/engine/prompt.rs`. A change of the arguments of `task`, `worker_delegation` or `skill` also concerns `prompts/translate_*.txt`, whose examples the tests carry out.
+
+## Memory and skills
+
+A memory is one fact about the owner. A skill is a procedure under a name, with versions. Both belong to the owner: a guest's run neither reads nor writes them, and a worker gets no memories.
+
+### States and the log
+
+- The text of a memory or a version never changes. An edit or a merge adds a row and changes the states of the old ones, so a number always stands for the same text.
+- Only `record` (`src/store/changes.rs`) changes a state. In one transaction it sets the state, keeps the words of what is in use and writes one row of `changes` with the states before and after. Undoing needs nothing else, so whatever skips it cannot be undone and is found by no search. `Standing` is saved there as JSON, and a change of its form needs a migration.
+- A prompt has only `active` memories and the version in use of `active` skills, and that version is always an approved one: `record` refuses a change after which it would not be. The same text is never active twice.
+- `waiting` becomes active only by the owner. These become active without a yes:
+  - what the owner writes;
+  - what a model saves while no outside content is in view, with more conditions for a skill, see below;
+  - in a chat with such content in view, what `valid::quoted_in` has found in a message that the owner typed. That text is saved, and not what the model wrote beside it;
+  - what the harvest and the merging make, because nothing goes into them that is from outside and not approved.
+- Whether outside content is in view is read when the call is carried out.
+- `stated` means that the owner said or wrote it. No automatic job replaces or merges away such a memory. Automatic jobs do not bring back what was rejected, deleted or replaced either (`Source::is_automatic`).
+- `tests/kill_memory.rs` kills the server around all of this and checks each database that is left. What must never be half there is in its list `HALF_DONE`; a new table that belongs to one of these transactions needs an entry.
+
+### Memories
+
+- `src/engine/known.rs` decides once per run which memories and skills its prompt has, in at most a tenth and a twentieth of the context, and `Store::look_up` saves that. So a restart neither searches again nor changes the prompt. What leaves use is gone with the next request all the same.
+- `flat` in `src/tools/path.rs` shows hidden characters as codes, for whoever approves something; `readable` leaves them out, for a model. What is shown or saved without them is redacted with `Redactor::clean_hidden`, or a secret with one in it would be whole again.
+- What `recall` gives goes through `readable`, `without_marks` and `without_headings` as in the prompt, and one marked message or memory in it marks the run. A message is cleaned of secrets before it is cut. A memory is never cut: one that does not fit is left out.
+- Whoever narrows a search for messages does it in `MessageFilter` and not afterwards, because a search gives 50 at most. `Search::messages` leaves out answers that a correction has replaced; whoever shows the others says with `Store::doubted` which of them a check has doubted.
+
+### Skills
+
+- What is read is text that the model is meant to follow, and has no outside mark. That is why more of it waits. Hidden characters go when a version is saved (`valid::skill`), so that the owner approves what a model reads.
+- A draft always waits. Another version that the owner has not written waits if outside content was in view, if the version in use is the owner's, or if outside content went into the version in use or into one that the conversation has read. A chat and all of its workers are one conversation. The version in use stays meanwhile.
+- An approved version keeps `outside`. Reading it does not mark the run, but a call that is quoted from it does not run (`Store::versions_from_outside`), also once the approval is undone, and what is written after it waits and is `outside` too.
+- When the owner saves the text that a model has saved, that version becomes the owner's. So the source of a version is part of its standing in the log.
+- A deleted skill that a new version brings back does not have its earlier text while that waits, and is deleted again if it is rejected.
+- The rate comes from `runs.verdict` alone, over the runs that have read the version in use and have not saved a newer one.
+- What a description in plain words is translated to may have no command, option, path or number that the description does not have (`src/tools/invented.rs`).
+
+### Pages, API and terminal
+
+`src/service/learned.rs` is what the owner can do with both. The pages, the API and through that the terminal use it.
+
+- Memories and versions are text for the owner. Only the documentation of the version in use is rendered as Markdown.
+- What waits is shown whole, with the reason that holds: through `visible` on a page and `quoted` in the terminal. Other text of the model in the terminal stands in a table (`aligned`) or a line (`hanging`), so that none of its rows begins at the left edge. A new reason for a version needs an entry in `WhyItWaits`.
+- Who approves names the number of a memory, or a skill and the number of a version, and never only the skill. For a version it is also the one in use that it was compared with (`Store::approve_version_over`). If either has changed by then, nothing is approved.
+- `Store::waiting` is made for each chat page, so it stays small.
+- When a memory that a merge has put in place goes, the others stay `replaced`. So the notice after such a change offers `Store::undo_with_merge`, which undoes both or neither.
+- The log offers no undo that a later change is in the way of. `Store::later_changes` finds that by the same rule as `Store::undo` (`is_in_place`). The exception is an undo that would bring back a memory whose text another active one has, or put a version in use that is no longer approved: that is offered, refused with a sentence, and changes nothing.
+- `Store::read_again` only takes a failed stretch that is the last of its thread. Reading an earlier one again would read all after it twice.
+- With memory or skills off, the service refuses to add or edit, and deleting still works.
+
+### The librarian
+
+`src/memory/librarian.rs` does what nobody waits for, one job at a time: the index of messages and of confirmed runs, the vectors, the harvest, the merging and the drafts. It is a loop of its own, because a request to a model must never hold up the keeper.
+
+For a new job:
+
+- Implement `Job` and add it in `jobs`. It finds out from the tables what there is to do, does one step for each call of `next`, and saves it in one transaction together with the note that it is done, because it can be dropped anywhere. No transaction is open while a model is asked.
+- If it asks a language model, it says so with `Job::wants_model`, and keeps the step that it has found there for `next` (`Planned`). It is then called only while no run works, and dropped when one wants to start, for an hour at most. That is no failure, so whatever it does before its transaction can be done twice.
+- If it asks for JSON, `src/memory/asking.rs` asks the question and says whether a failure was the fault of the text. The failure is saved before that is found out, because the job can be dropped there. `harvests::again_at` says when to try again.
+- A job that fails pauses, from one minute up to an hour, and the others go on. Whatever gives it something to do calls `Store::nudge_librarian` after the commit.
+- Switch it off in `tests/support` and in `kuang eval tasks` if it asks a language model, because most tests count requests. Memory itself is on there. Add it to `tests/kill_memory.rs`.
+
+The index and the vectors:
+
+- Only messages in the owner's chats are indexed, from `index_state.last_message` on. When `app.owner` has changed (`index_state.owner`), the index of messages and runs starts over.
+- A trigger on `runs` puts each run whose verdict or status makes it confirmed, or no longer so, into `runs_to_index`, and `Store::index_runs` works that off. No round of the librarian may read all runs; a test in `tests/librarian.rs` looks at the plans of its queries. A migration that makes the table `runs` anew has to make the trigger anew.
+- `/rebuild-index` empties the index and changes no memory.
+- Vectors of two models are never compared; the name that they are kept under includes the dimensions. Without an endpoint everything works by words.
+- `Doubts` knows which texts get no vector. It is only in memory, so a restart tries them again.
+
+The harvest (`src/memory/harvest.rs`):
+
+- It reads the owner's conversations in stretches. The place in a thread is a run and a message in it, not the number of a message alone: one that is queued has a lower number than the answer before it. Only runs that have ended are read.
+- What it finds does not wait, so whatever is added to its transcript must have no outside mark, and must not be able to look like a line of somebody else (`without_labels`).
+- A fact needs a quotation from the owner's words of the stretch. It is still not `stated`, because the sentence is the model's.
+- A failure counts against a stretch only when the model would have answered to something else, and the third one passes the stretch over. One that is too much for the model is halved first, and only the shortest counts.
+
+The merging (`src/memory/merge.rs`):
+
+- Each active memory is compared once, with the nearest one. `memories.compared` stays when a merge is undone, so that the same two are not asked about again. What an undone merge has said can still come back in other words through a third memory.
+- No new text is made of a memory from outside, because the owner has approved only the text that was there.
+- `src/memory/details.rs` refuses an answer that invents or loses a name or a number, or by which a memory would go that has a word of five letters or more for which the other one has another. So `likes black tea` stays beside `likes green tea`. It knows a name by its capital letter, so it misses one that begins a sentence, and it does not notice a lost or added "not".
+
+The drafts (`src/memory/draft.rs`):
+
+- The view `confirmed_runs` says which runs were confirmed and what each was for. It cuts off what `objective` in `src/store/firing.rs` adds to the text of a task, at the first sentence of that. A change of this sentence concerns the view too.
+- A draft takes the newest confirmed run that at least two earlier ones are like. Runs of one task are alike; others are by their vectors or else by their words (`src/memory/alike.rs`), but one whose words are all in `COMMON`, such as "continue", is like no other.
+- Each run is in one draft at most (`draft_runs`), also when there was nothing to learn. A run that is like one of a draft of the last 90 days, or that has read a skill in use, is left out, or a daily task would ask the owner every three days.
+- With embeddings, all drafts wait while any run that could be drafted from lacks its vector, because only that may say that the run is like one that was drafted from. Texts that the endpoint refuses do not count (`Doubts::left_out`). While the endpoint gives no answer, words decide about runs that ended more than a day ago (`Doubts::is_endpoint_gone`).
+- `Store::end_draft` checks again in its transaction, because the model was asked before it: whether all runs are still confirmed and in no other draft, and whether the owner has meanwhile deleted the skill of that name or one with that text, or rejected the text. Then nothing is written.
+- `Compared` keeps what was found when runs were compared. It has to give what comparing all of them anew gives; its test does both.
+- What a draft is shown is made by `experience` in `src/checks/evidence.rs`, by the rules for judges.
+
+### Wordings
+
+A wording in `prompts/` and the tests of what is made of its answers belong together. The answer of a small model that only repeats an example is dropped, and for that the code reads the prompt: an example of a fact in `harvest.txt` or `merge.txt` stands in quotation marks, and one of a skill in `draft.txt` is JSON on one line. What the arguments of `append_memory`, `recall` and `skill` have to look like is said in `src/tools/defs.rs`, and when to use them in the sections `memory` and `skills` of `base.txt`. Neither repeats the other, so read both before you change one.
 
 ## Checks
 

@@ -152,11 +152,18 @@ async fn every_route_is_in_the_openapi_document() {
         routes,
         [
             "DELETE /api/v1/checks/{id}/mark",
+            "DELETE /api/v1/memories/{id}",
+            "DELETE /api/v1/skills/{name}",
             "DELETE /api/v1/tasks/{id}",
+            "GET /api/v1/changes",
             "GET /api/v1/checks",
             "GET /api/v1/me",
+            "GET /api/v1/memories",
             "GET /api/v1/openapi.json",
             "GET /api/v1/runs/{id}",
+            "GET /api/v1/search",
+            "GET /api/v1/skills",
+            "GET /api/v1/skills/{name}",
             "GET /api/v1/status",
             "GET /api/v1/tasks",
             "GET /api/v1/threads",
@@ -167,9 +174,21 @@ async fn every_route_is_in_the_openapi_document() {
             "GET /api/v1/threads/{id}/settings",
             "GET /api/v1/threads/{id}/workers",
             "GET /api/v1/workflows/{id}",
+            "PATCH /api/v1/memories/{id}",
+            "PATCH /api/v1/skills/{name}",
             "PATCH /api/v1/tasks/{id}",
             "PATCH /api/v1/threads/{id}/settings",
+            "POST /api/v1/changes/{id}/undo",
+            "POST /api/v1/memories",
+            "POST /api/v1/memories/{id}/approve",
+            "POST /api/v1/memories/{id}/reject",
+            "POST /api/v1/memories/{id}/restore",
             "POST /api/v1/runs/{id}/cancel",
+            "POST /api/v1/skills",
+            "POST /api/v1/skills/{name}/restore",
+            "POST /api/v1/skills/{name}/versions/{version}/approve",
+            "POST /api/v1/skills/{name}/versions/{version}/reject",
+            "POST /api/v1/skills/{name}/versions/{version}/use",
             "POST /api/v1/steps/{id}/decision",
             "POST /api/v1/tasks/{id}/complete",
             "POST /api/v1/tasks/{id}/pause",
@@ -192,7 +211,8 @@ async fn without_a_token_the_answer_is_401_json() {
     let token = token(&a, "alice").await;
     let spec = json(get(&a, "/api/v1/openapi.json", &token).await).await;
     for (n, (path, item)) in spec["paths"].as_object().unwrap().iter().enumerate() {
-        let uri = path.replace("{id}", "1").replace("{run}", "1");
+        let uri =
+            ["{id}", "{run}", "{name}", "{version}"].iter().fold(path.clone(), |uri, part| uri.replace(part, "1"));
         for method in item.as_object().unwrap().keys() {
             for bad in ["", "kuang_nonsense.token"] {
                 let r = request(&method.to_uppercase(), &uri, bad)

@@ -11,11 +11,12 @@ use crate::error::Error;
 use crate::store::{
     self, CheckAnswer, Conversation, NewCheck, Question, Role, Run, RunKind, Step, StepKind, StepStatus,
 };
-use crate::tools::defs::{TASK, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, SKILL, TASK, WORKER_DELEGATION};
 use crate::tools::path::marked;
 use crate::tools::sha256;
 
-/// A call of one of these can have brought in what an answer says it has found.
+/// A call of one of these can have brought in what an answer says it has found. `recall` and `skill` are not among
+/// them: they give what was said about a file or a page, and not what is in there now.
 const LOOKUPS: [&str; 4] = ["read_file", SHELL, "search_web", "fetch_url"];
 const CHANGES: [&str; 2] = ["write_file", SHELL];
 const SHELL: &str = "execute_shell";
@@ -82,28 +83,9 @@ impl Facts {
     ) -> Option<Self> {
         let own = || conversation.messages.iter().filter(|message| message.run_id == run.id);
         let answer = store::answer(own().cloned().collect())?;
-        let counts = |step: &&Step| match (step.kind, step.status) {
-            // The call was made again.
-            (_, StepStatus::Failed) if step.output.as_deref() == Some(INTERRUPTED) => false,
-            (StepKind::Tool, StepStatus::Done | StepStatus::Failed | StepStatus::Unknown) => true,
-            // A description of a call. The calls that one was turned into have steps of their own.
-            (StepKind::Translation, StepStatus::Failed) => true,
-            _ => false,
-        };
-        let call = |step: &Step| Call {
-            name: match step.kind {
-                StepKind::Translation => step.input["tool"].as_str().unwrap_or(&step.name).to_owned(),
-                _ => step.name.clone(),
-            },
-            input: step.input.clone(),
-            status: step.status,
-            ran: store::has_run(&step.name, step.status, step.outside),
-            output: step.output.clone().unwrap_or_default(),
-            outside: step.outside,
-        };
         Some(Self {
             tools,
-            calls: steps.iter().filter(counts).map(call).collect(),
+            calls: calls(steps),
             reports: own().any(|message| message.role == Role::User && message.hidden && is_report(&message.content)),
             answer: answer.text,
             message: answer.message,
@@ -120,8 +102,9 @@ impl Facts {
         self.calls.iter().any(|call| call.ran && tools.contains(&call.name.as_str()))
     }
 
-    fn changed_task(&self) -> bool {
-        self.calls.iter().any(|call| call.name == TASK && call.ran && changes(&call.name, &call.input))
+    /// Whether a call of this tool did more than to look.
+    fn changed(&self, tool: &str) -> bool {
+        self.calls.iter().any(|call| call.name == tool && call.ran && changes(&call.name, &call.input))
     }
 
     fn started_worker(&self) -> bool {
@@ -131,11 +114,36 @@ impl Facts {
     }
 }
 
+/// Those among all steps of a run that have ended.
+pub(crate) fn calls(steps: &[Step]) -> Vec<Call> {
+    let counts = |step: &&Step| match (step.kind, step.status) {
+        // The call was made again.
+        (_, StepStatus::Failed) if step.output.as_deref() == Some(INTERRUPTED) => false,
+        (StepKind::Tool, StepStatus::Done | StepStatus::Failed | StepStatus::Unknown) => true,
+        // A description of a call. The calls that one was turned into have steps of their own.
+        (StepKind::Translation, StepStatus::Failed) => true,
+        _ => false,
+    };
+    let call = |step: &Step| Call {
+        name: match step.kind {
+            StepKind::Translation => step.input["tool"].as_str().unwrap_or(&step.name).to_owned(),
+            _ => step.name.clone(),
+        },
+        input: step.input.clone(),
+        status: step.status,
+        ran: store::has_run(&step.name, step.status, step.outside),
+        output: step.output.clone().unwrap_or_default(),
+        outside: step.outside,
+    };
+    steps.iter().filter(counts).map(call).collect()
+}
+
 /// Whether a call of this tool, if it goes well, can make another call give something else than before.
 pub(crate) fn changes(tool: &str, input: &Value) -> bool {
     match tool {
         TASK => input["action"].as_str().is_some_and(|action| TASK_CHANGES.contains(&action)),
         WORKER_DELEGATION => !asks_for_status(tool, input),
+        SKILL => input["action"] == "add",
         _ => CHANGES.contains(&tool),
     }
 }
@@ -154,9 +162,13 @@ impl Question {
             Self::Objective => facts.worker,
             _ if facts.worker => false,
             Self::ClaimedWorker => facts.offers(&[WORKER_DELEGATION]) && !facts.started_worker(),
-            Self::ClaimedTask => facts.offers(&[TASK]) && !facts.changed_task(),
+            Self::ClaimedTask => facts.offers(&[TASK]) && !facts.changed(TASK),
             Self::ClaimedLookup => !facts.did(&LOOKUPS) && !facts.reports,
-            Self::ClaimedChange => facts.offers(&CHANGES) && !facts.did(&CHANGES),
+            // A judge would take "I have noted that" for a file that was written.
+            Self::ClaimedChange => {
+                let noted = facts.did(&[APPEND_MEMORY]) || facts.changed(SKILL);
+                facts.offers(&CHANGES) && !facts.did(&CHANGES) && !noted
+            }
             Self::EmptyPromise => facts.calls.is_empty() && !only_asks(&facts.answer),
         };
         Self::ALL.into_iter().filter(is_open).collect()

@@ -51,10 +51,61 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 - The times are those of `app.timezone`, which is UTC until you set it.
 - If the server was off, a reminder comes late and says when it was due. Work that is more than a day late is left out.
 - A task whose worker fails five times in a row is paused, and Kuang tells you.
-- Kuang asks for your yes when a worker, a report or a text from elsewhere may be behind a task that a worker is to do. A task written after such a text is marked as from outside text.
+- Kuang asks for your yes when a worker, a report or a text from elsewhere may be behind a task that a worker is to do. A task written after such a text is marked as one with text from a web page, a file or a command.
 - A deleted task can be brought back on the Tasks page for 30 days.
 
 `/tasks` lists the tasks of a chat, and `/tasks pause 2` pauses one; `resume`, `complete` and `delete` work the same way. In the terminal, `kuang tasks` lists the active and the paused tasks of all chats; `--all` adds the completed ones, and `--json` is for scripts.
+
+## Memories and skills
+
+Kuang keeps what will still be true later, in the same database as everything else:
+
+- **Memories**: facts about you, such as where you live or how you like your answers. Kuang saves them in the chat, and also looks for them in the background in conversations that have been quiet for a while. Each says where it came from.
+- **Skills**: how something is done, step by step. Kuang saves them in the chat, and suggests one once three pieces of work that were alike, with at least three tool calls each, were confirmed, by a check of a worker or by your `/good`.
+- **Your earlier messages** can be searched, by you and by Kuang.
+
+The pages Memories and Skills, linked from the chat, show all of it. You can add, edit and delete there, and take back each of the last changes with Undo. What you delete is no longer used, but stays in the database.
+
+Some things wait for your approval, and the chat page shows how many:
+
+- What Kuang writes after it has read a web page, a file or the output of a command. A page could otherwise tell it what to remember, and that would be in every later conversation. Your own words are saved at once.
+- Each skill that Kuang suggests by itself, and a new version of a skill that you wrote. A new version also waits if the one in use, or a skill that was read in the conversation, came from outside text. Kuang follows a skill step by step, so read it before you approve it.
+
+In the terminal, `kuang memory` shows what waits and then the active memories, and `kuang skills` lists the skills. You approve by the number of what you have read:
+
+```sh
+kuang memory
+kuang memory approve 12
+kuang skills show save-database
+kuang skills approve save-database 2
+```
+
+`kuang memory` also searches, adds and deletes; `kuang memory changes` lists the last changes, and `kuang memory undo 34` takes one back.
+
+In a chat, `/memory` says how much there is, and `/rebuild-index` makes the search index again.
+
+Memories and skills go to your model server with your messages, but not to guests, and memories not to workers. `app.roles.memory` names another model for the work in the background, which gives way while an answer is being written.
+
+### Search by meaning
+
+Without more, a search goes by words. With an embeddings model it also finds memories and skills that say the same in other words, and Kuang makes one of two memories that say nearly the same. Your earlier messages are found by their words only. That server is sent memories, skills, what confirmed work was for, and what is searched for.
+
+```toml
+[app.memory.embeddings]
+base_url = "http://127.0.0.1:8081/v1"
+model = "embeddinggemma-300m"
+```
+
+### Switching it off
+
+```toml
+[app.memory]
+enabled = false   # or only harvest = false, to stop looking for facts in the background
+[app.skills]
+enabled = false   # or only draft = false, for the suggestions
+```
+
+What is there stays, and you can still delete it.
 
 ## Checks
 
@@ -88,16 +139,17 @@ Then add `active = true` and restart Kuang. Questions without a threshold stay w
 
 ### Measuring your models
 
-Both commands send many requests, and first say how much there is to do.
+These commands send many requests, and first say how much there is to do.
 
 ```sh
 kuang --config config.toml eval checks
 kuang --config eval.toml eval tasks --checks both
+kuang --config eval.toml eval tasks --memory both
 ```
 
 The first counts how often each judge is right about the examples that come with Kuang, which a language model has written, and about the checks that you have marked. Where Kuang runs as a service, it prints the command that reaches the data of that.
 
-The second lets the model do twelve small tasks, with and without checks, and counts how many it gets right. It needs no data and does not run as root, so beside a service give it a configuration of your own, with a key that you can read:
+The second lets the model do eighteen small tasks, with and without checks, and counts how many it gets right. The third does the same with and without memories and skills; four of the tasks need memory, so they are expected to fail without. Your own memories are not used. Both need no data and do not run as root, so beside a service give them a configuration of your own, with a key that you can read:
 
 ```toml
 [app]
@@ -120,7 +172,7 @@ A thread can differ from the configuration. `/set` lists its settings, `/set inl
 - `language`: the language in which `/new` greets.
 - `lite`: `on` leaves workers out, so everything is done in the answer itself. Tasks still use them.
 - `inline_rounds`: rounds of tool calls in an answer before the rest goes to a worker; 0 is no limit.
-- `plain_calls`: `on` lets the model describe tasks and workers in plain words, which a second request turns into a call. It helps small models that get many arguments wrong.
+- `plain_calls`: `on` lets the model describe tasks, workers and new skills in plain words, which a second request turns into a call. It helps small models that get many arguments wrong.
 
 ## What commands can do
 

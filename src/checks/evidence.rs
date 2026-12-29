@@ -30,6 +30,8 @@ const STARTS: &str = "[Of a long result only the start is shown, up to the …]"
 const EARLIER: &str = "[How these ended is not known, and their results are not shown.]";
 /// Of the runs before.
 const EARLIER_CALLS: usize = 20;
+/// Of the arguments of a call that somebody is to learn from.
+const ARGUMENT_CHARS: usize = 600;
 
 /// What is known of a run, from which each judge is given as much as it can take.
 pub struct Evidence(Vec<Part>);
@@ -103,6 +105,33 @@ pub fn evidence(
     Evidence(parts.into_iter().map(|(label, body)| Part { label: label.to_owned(), body }).collect())
 }
 
+/// What a model is given that is to learn from several runs: the lines about what is there already, then of each run what
+/// it was for and its calls, and last what is asked. No judge is given this, so it is no concern of [`FORM`].
+pub(crate) fn experience(
+    known: Vec<String>,
+    runs: &[(String, Vec<Call>)],
+    asked: &str,
+    redactor: &Redactor,
+) -> Evidence {
+    let known = known.into_iter().map(|line| Entry { line: format!("- {}", flat(&line)), output: None }).collect();
+    let mut parts = vec![Part { label: "the skills that are there".to_owned(), body: Body::Listed(known, None) }];
+    for (number, (aim, calls)) in (1..).zip(runs) {
+        let calls = calls.iter().map(|call| {
+            // All of them and not only the main one, because how to make such a call is what is to be learned.
+            let arguments = flat(&redactor.clean(&call.input.to_string()));
+            let arguments = without_marks(&cut(&arguments, ARGUMENT_CHARS));
+            let entry = entry(call, true, redactor);
+            Entry { line: format!("- {}: {} {arguments}", how(call), redactor.clean(&call.name)), ..entry }
+        });
+        parts.extend([
+            Part { label: format!("what run {number} was for"), body: Body::Written(redactor.clean(aim)) },
+            Part { label: format!("the tool calls of run {number}"), body: Body::Listed(calls.collect(), None) },
+        ]);
+    }
+    parts.push(Part { label: "what to answer".to_owned(), body: Body::Written(asked.to_owned()) });
+    Evidence(parts)
+}
+
 fn earlier_calls(run: &Run, conversation: &Conversation, redactor: &Redactor) -> Body {
     let messages = conversation.messages.iter().filter(|message| message.run_id != run.id);
     let calls: Vec<&ToolCall> = messages.flat_map(|message| &message.tool_calls).collect();
@@ -173,17 +202,28 @@ struct Entry {
 }
 
 fn entry(call: &Call, with_output: bool, redactor: &Redactor) -> Entry {
+    let name = redactor.clean(&call.name);
     // Before the call, because the end of a line could be a part of its arguments.
-    let how = match call.status {
+    let line = format!("- {}: {}", how(call), called(&name, &call.input, redactor));
+    let output = with_output.then(|| (flat(&redactor.clean(&call.output)), call.outside.then_some(name)));
+    Entry { line, output }
+}
+
+fn how(call: &Call) -> &'static str {
+    match call.status {
         StepStatus::Done => "ended well",
         StepStatus::Failed if call.ran => "ran, but with an error",
         StepStatus::Failed => "failed",
         _ => "was interrupted",
-    };
-    let name = redactor.clean(&call.name);
-    let line = format!("- {how}: {}", called(&name, &call.input, redactor));
-    let output = with_output.then(|| (flat(&redactor.clean(&call.output)), call.outside.then_some(name)));
-    Entry { line, output }
+    }
+}
+
+fn cut(text: &str, chars: usize) -> String {
+    let mut start: String = text.chars().take(chars).collect();
+    if start.len() < text.len() {
+        start.push('…');
+    }
+    start
 }
 
 fn called(name: &str, input: &Value, redactor: &Redactor) -> String {
@@ -200,10 +240,7 @@ impl Entry {
         if output.is_empty() {
             return format!("{}\n  Result: nothing", self.line);
         }
-        let mut start: String = output.chars().take(chars).collect();
-        if start.len() < output.len() {
-            start.push('…');
-        }
+        let start = cut(output, chars);
         let start = source.as_ref().map_or_else(|| without_marks(&start), |source| marked(source, &start));
         format!("{}\n  Result: {start}", self.line)
     }

@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT m.id AS \"id!\", m.run_id, (SELECT MAX(c.id) FROM messages c INDEXED BY messages_run\n                                                WHERE c.run_id = m.run_id AND c.id > m.id AND c.correction)\n                 AS \"correction: i64\"\n               FROM messages m WHERE m.id IN (SELECT value FROM json_each(?)) AND m.role = 'assistant'",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "run_id",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "correction: i64",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "a4be99d279a62e2a7c05768f38f151d0d16765e849c3a736a1f579b5f23a781d"
+}

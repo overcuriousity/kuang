@@ -1,6 +1,7 @@
 //! The JSON API under /api/v1, for the terminal client and for scripts. Every handler is registered through
 //! utoipa-axum, so the description cannot drift from the routes.
 
+mod learned;
 mod types;
 
 use std::sync::Arc;
@@ -29,6 +30,7 @@ use crate::commands::TaskAction;
 use crate::error::Error;
 use crate::service::Sent;
 use crate::state::AppState;
+use crate::store::changes::Area;
 use crate::store::{OnlyChecks, TaskFilter, TaskStatus};
 use crate::streams;
 pub use crate::streams::Recheck;
@@ -55,7 +57,7 @@ carries a cookie has to carry this server's `Origin` too. That also holds beside
 a token should send no cookie, or the write is refused with 403."
     ),
     // Types that only parameters have are not found by themselves.
-    components(schemas(OnlyChecks, StatusOfTasks)),
+    components(schemas(Area, OnlyChecks, learned::StateOfMemories, StatusOfTasks)),
     security(("bearer" = []), ("session" = []))
 )]
 struct Doc;
@@ -86,6 +88,7 @@ pub fn router() -> Router<AppState> {
         .routes(routes!(decide))
         .routes(routes!(status))
         .routes(routes!(openapi))
+        .merge(learned::routes())
         .fallback(unknown)
         .layer(rate_limit(PER_MINUTE, BURST));
     let (router, mut spec) = OpenApiRouter::with_openapi(Doc::openapi()).nest("/api/v1", api).split_for_parts();

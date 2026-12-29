@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE memories SET quote = COALESCE(quote, ?) WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "f5f5bfb33c52d9277763067226ff1dfa951d3a5e8b8841dcd8d84c53e0c17574"
+}

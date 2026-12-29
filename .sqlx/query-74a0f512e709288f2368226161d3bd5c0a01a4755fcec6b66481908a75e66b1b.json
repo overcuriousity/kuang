@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO skills (name, state, created_at) VALUES (?, 'active', ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "74a0f512e709288f2368226161d3bd5c0a01a4755fcec6b66481908a75e66b1b"
+}

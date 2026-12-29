@@ -470,7 +470,7 @@ async fn a_worker_goes_on_after_a_restart_as_what_it_was() {
     assert_eq!(f.drive(&worker).await.status, RunStatus::Done);
 
     let requests = f.server.requests();
-    assert_eq!(names(&requests[0]), ["execute_shell", "read_file", "write_file"]);
+    assert_eq!(names(&requests[0]), ["execute_shell", "read_file", "write_file", "skill"]);
     assert_eq!((names(&requests[0]), system(&requests[0])), (names(&requests[1]), system(&requests[1])));
     assert_eq!((extensions(&f, &worker).await, hidden(&f, &worker).await.len()), (1, 1));
 }

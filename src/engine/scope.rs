@@ -24,7 +24,7 @@ pub struct Scope {
     pub lite: bool,
     /// After how many rounds of calls a chat has to give the rest to workers; 0 is no limit.
     pub inline_rounds: u32,
-    /// The model describes its calls about tasks and workers in plain words.
+    /// The model describes its calls about tasks and workers, and the skills it saves, in plain words.
     pub plain_calls: bool,
 }
 

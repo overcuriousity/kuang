@@ -9,6 +9,7 @@ use axum::extract::Request;
 use axum::middleware::{Next, from_fn};
 use kuang::config::{Limits, Settings};
 use kuang::engine::scope::Scope;
+use kuang::memory::search::Search;
 use kuang::tools::redact::Redactor;
 use kuang::tools::{Caller, ToolOutput, Toolbox};
 use serde_json::Value;
@@ -31,7 +32,8 @@ pub async fn tools() -> Tools {
 
 pub async fn tools_with(settings: &Settings) -> Tools {
     let (place, store) = (place(), super::store().await);
-    let toolbox = Toolbox::new(store.store.clone(), place.sandbox.clone(), settings, Redactor::new([]));
+    let search = Arc::new(Search::new(store.store.clone(), &settings.owner, None));
+    let toolbox = Toolbox::new(store.store.clone(), search, place.sandbox.clone(), settings, Redactor::new([]));
     Tools { toolbox, place, store, scope: Scope::chat(true, Limits::default()) }
 }
 
@@ -55,7 +57,15 @@ impl Tools {
 
     /// A call of the owner's chat.
     pub fn owner(&self) -> Caller<'_> {
-        Caller { scope: &self.scope, outside: false, said_at: OffsetDateTime::now_utc(), run: 1, message: 1, call: "c" }
+        Caller {
+            scope: &self.scope,
+            outside: false,
+            said_at: OffsetDateTime::now_utc(),
+            run: 1,
+            message: 1,
+            call: "c",
+            context_size: 32768,
+        }
     }
 
     pub fn names(&self) -> Vec<&str> {

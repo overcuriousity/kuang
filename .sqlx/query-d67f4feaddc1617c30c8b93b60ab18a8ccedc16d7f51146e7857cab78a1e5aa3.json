@@ -1,0 +1,64 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) OVER () AS \"count!: u32\", h.thread_id AS thread, t.name AS thread_name, h.error,\n                      SUM(h.id = (SELECT MAX(id) FROM harvests WHERE thread_id = h.thread_id)) OVER () AS \"again!: u32\"\n               FROM harvests h JOIN threads t ON t.id = h.thread_id JOIN oc_users u ON u.id = t.user_id\n               WHERE h.status = 'failed' AND u.username = ? COLLATE NOCASE\n                 AND julianday(h.created_at) >= julianday(?) ORDER BY h.id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "count!: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "thread",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "harvests",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "thread_name",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "threads",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "error",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "harvests",
+            "name": "error"
+          }
+        }
+      },
+      {
+        "name": "again!: u32",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "d67f4feaddc1617c30c8b93b60ab18a8ccedc16d7f51146e7857cab78a1e5aa3"
+}

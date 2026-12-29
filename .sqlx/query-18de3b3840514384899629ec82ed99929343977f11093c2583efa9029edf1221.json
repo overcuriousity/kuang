@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM vectors WHERE kind = 'run' AND item = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "18de3b3840514384899629ec82ed99929343977f11093c2583efa9029edf1221"
+}

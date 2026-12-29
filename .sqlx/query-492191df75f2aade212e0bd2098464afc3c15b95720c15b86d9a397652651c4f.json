@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO words_runs (words_runs) VALUES ('delete-all')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "492191df75f2aade212e0bd2098464afc3c15b95720c15b86d9a397652651c4f"
+}

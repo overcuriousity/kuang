@@ -5,10 +5,13 @@
 mod support;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use kuang::Error;
 use kuang::engine::recover;
+use kuang::memory::librarian::{Did, Job, Librarian, LibrarianParts, boxed};
 use kuang::store::{
     CheckAnswer, CheckFilter, Judged, NewCheck, NewMessage, NewWorker, OnlyChecks, Origin, Parent, Question, Role, Run,
     RunStatus, Spawned, StepEnd, StepKind, StepStatus, Usage, Verdict,
@@ -16,6 +19,7 @@ use kuang::store::{
 use oc_kit::OcError;
 use serde_json::json;
 use support::{TestStore, store};
+use time::OffsetDateTime;
 
 struct Fixture {
     t: TestStore,
@@ -337,6 +341,44 @@ async fn a_worker_that_ends_without_a_result_has_no_verdict() {
             assert_eq!(f.verdict(run).await, Verdict::Unknown);
         }
     }
+}
+
+/// Counts how often the librarian comes by.
+struct Visits(Arc<AtomicUsize>);
+
+impl Job for Visits {
+    fn name(&self) -> &'static str {
+        "visits"
+    }
+
+    async fn next(&self, _now: OffsetDateTime) -> Result<Did, Error> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(Did::Nothing)
+    }
+}
+
+#[tokio::test]
+async fn a_verdict_of_the_owner_wakes_the_librarian() {
+    let f = fixture().await;
+    let run = f.worker().await;
+    f.judged(run, CheckAnswer::NotMet, Verdict::NotMet, "Nothing was counted.", false).await;
+    let id = f.listed(None, OnlyChecks::All).await[0];
+    let visits = Arc::new(AtomicUsize::new(0));
+    let jobs = vec![boxed(Visits(visits.clone()))];
+    let librarian = Librarian::start(LibrarianParts { store: f.t.store.clone(), jobs });
+    // Until everything from before has been seen.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = visits.load(Ordering::SeqCst);
+    assert!(before > 0);
+
+    assert!(f.t.store.mark_check(f.t.user, id, Some(CheckAnswer::Met)).await.unwrap());
+
+    let start = std::time::Instant::now();
+    while visits.load(Ordering::SeqCst) == before {
+        assert!(start.elapsed().as_secs() < 5, "nothing has woken it");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    librarian.shutdown().await;
 }
 
 #[tokio::test]

@@ -5,13 +5,19 @@ use serde_json::{Map, Value, json};
 
 use crate::store::ToolCall;
 use crate::tools::args::{parse_args, read_json, without_fences};
-use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
+use crate::tools::defs::{SKILL, TASK, ToolDef, WORKER_DELEGATION};
 
 const DESCRIPTION: &str = "description";
+/// None has an argument of the name [`DESCRIPTION`].
+const DESCRIBED: [&str; 3] = [TASK, WORKER_DELEGATION, SKILL];
 /// In one description.
 const MOST_CALLS: usize = 20;
 
-pub(crate) const NOT_ALONE: &str = "Give description and nothing else, as a text that says what is to be done.";
+const NOT_ALONE: &str = "Give description and nothing else, as a text that says what is to be done.";
+const NOT_ALONE_FOR_SKILLS: &str = "For add give description, with skill_name and summary beside it at most. For read \
+give only skill_name, for search only query.";
+/// What a model may give beside the description of a skill, and what the translator is told of it.
+const GIVEN: [(&str, &str); 2] = [("skill_name", "Name of the skill"), ("summary", "Summary")];
 const UNCLEAR: &str = "The description is not clear; say exactly what is to be done.";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +45,7 @@ pub(crate) fn plain(def: &ToolDef) -> Option<ToolDef> {
             "What is to be done, with every path, address, name and number that is needed. Put steps that need each \
              other into one description and say so. Name existing workers by their numbers.",
         ),
+        SKILL => return Some(plain_skill(def)),
         _ => return None,
     };
     let parameters = json!({
@@ -49,21 +56,85 @@ pub(crate) fn plain(def: &ToolDef) -> Option<ToolDef> {
     Some(ToolDef { description: what.into(), parameters, ..def.clone() })
 }
 
+/// Only the text of a skill is hard to write as an argument. To read or to find one, a name or some words are enough.
+fn plain_skill(def: &ToolDef) -> ToolDef {
+    let argument = |name: &str| def.parameters["properties"][name].clone();
+    let parameters = json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["add", "read", "search"],
+                "description": "add saves a skill, read gives the whole text of one, search finds some.",
+            },
+            DESCRIPTION: {
+                "type": "string",
+                "description": "For add: the name of the skill and, in plain words, how it is done, with every step, \
+                                command, path and number, and what to watch out for.",
+            },
+            "skill_name": {"type": "string", "description": "Only for read: the name of the skill."},
+            "query": argument("query"),
+        },
+        "required": ["action"],
+    });
+    ToolDef { parameters, ..def.clone() }
+}
+
 /// Whether this is what [`plain`] gives.
 pub(crate) fn is_plain(def: &ToolDef) -> bool {
-    [TASK, WORKER_DELEGATION].contains(&def.name.as_str()) && !def.parameters["properties"][DESCRIPTION].is_null()
+    DESCRIBED.contains(&def.name.as_str()) && !def.parameters["properties"][DESCRIPTION].is_null()
 }
 
-/// Whether the arguments are meant to describe the call. No tool that can be described has an argument of this name.
+/// Whether the arguments are meant to describe the call.
 pub(crate) fn describes(tool: &str, args: &Map<String, Value>) -> bool {
-    [TASK, WORKER_DELEGATION].contains(&tool) && args.contains_key(DESCRIPTION)
+    DESCRIBED.contains(&tool) && args.contains_key(DESCRIPTION)
 }
 
-/// What a call says in plain words, if it says nothing else.
+/// The answer to a call that has more than its description.
+pub(crate) fn not_alone(tool: &str) -> &'static str {
+    if tool == SKILL { NOT_ALONE_FOR_SKILLS } else { NOT_ALONE }
+}
+
+/// What a call says in plain words, if it says nothing else. A skill is only described when it is saved, so that action
+/// can be there too, and small models give its name where the other actions have it.
 pub(crate) fn description(call: &ToolCall) -> Option<String> {
-    let args = parse_args(&call.arguments).ok().filter(|args| args.len() == 1 && describes(&call.name, args))?;
+    let mut args = parse_args(&call.arguments).ok()?;
+    let mut before = String::new();
+    if call.name == SKILL {
+        args.retain(|name, value| name == DESCRIPTION || !value.is_null() && value != "");
+        if args.get("action").is_some_and(|action| action == "add") {
+            args.remove("action");
+        }
+        let given = given(call);
+        for (name, told) in GIVEN {
+            if let Some(text) = given.get(name).and_then(Value::as_str) {
+                args.remove(name);
+                before.push_str(&format!("{told}: {text}\n"));
+            }
+        }
+    }
+    let args = Some(args).filter(|args| args.len() == 1 && describes(&call.name, args))?;
     let text = args.get(DESCRIPTION)?.as_str()?.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    (!text.is_empty()).then(|| before + text)
+}
+
+/// The arguments that the model has given itself beside the description of a skill.
+fn given(call: &ToolCall) -> Map<String, Value> {
+    let args = parse_args(&call.arguments).unwrap_or_default();
+    let text = |name: &str| args.get(name)?.as_str().map(str::trim).filter(|text| !text.is_empty());
+    let given = GIVEN.iter().filter_map(|(name, _)| Some(((*name).to_owned(), text(name)?.into())));
+    if call.name == SKILL { given.collect() } else { Map::new() }
+}
+
+/// What a translation has made of `call`, with what the model has given itself. In several calls it is not clear to which
+/// that belongs.
+pub(crate) fn with_given(call: &ToolCall, mut made: Vec<Map<String, Value>>) -> Vec<Map<String, Value>> {
+    if let [args] = &mut made[..]
+        && args.get("action").is_some_and(|action| action == "add")
+    {
+        args.extend(given(call));
+    }
+    made
 }
 
 /// The arguments for a description that only asks for a list of tasks, which needs no model.

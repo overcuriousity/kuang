@@ -4,6 +4,8 @@ mod chat;
 mod config;
 mod follow;
 mod http;
+mod memory;
+mod skills;
 mod status;
 mod tasks;
 pub mod terminal;
@@ -49,6 +51,22 @@ pub enum Command {
         all: bool,
         /// Print the answer of the server as JSON.
         #[arg(long)]
+        json: bool,
+    },
+    /// List the memories that wait for your approval and the active ones, or change them. For the owner only.
+    Memory {
+        #[command(subcommand)]
+        action: Option<memory::Action>,
+        /// Print the answer of the server as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// List the skills, or show and change one. For the owner only.
+    Skills {
+        #[command(subcommand)]
+        action: Option<skills::Action>,
+        /// Print the answer of the server as JSON.
+        #[arg(long, global = true)]
         json: bool,
     },
     /// Show the version, the model servers and the context of the last terminal thread.
@@ -134,6 +152,8 @@ async fn carry_out(command: Command) -> Result<Outcome, Error> {
         }
         Command::Logout => logout()?,
         Command::Tasks { all, json } => interrupts.guard(tasks::tasks(all, json)).await?,
+        Command::Memory { action, json } => interrupts.guard(memory::memory(action, json)).await?,
+        Command::Skills { action, json } => interrupts.guard(skills::skills(action, json)).await?,
         Command::Status { json } => interrupts.guard(status::status(json)).await?,
     }
     Ok(Outcome::Done)

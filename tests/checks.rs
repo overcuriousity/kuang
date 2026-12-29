@@ -187,6 +187,37 @@ fn a_question_about_a_tool_that_is_not_offered_is_not_asked() {
 }
 
 #[test]
+fn a_saved_memory_is_no_claim_that_a_file_was_changed() {
+    let open = |status| {
+        let tools = ["append_memory", "write_file"];
+        Question::open(&facts(&tools, vec![call("append_memory", json!({}), status, "ok")], "I have noted that."))
+    };
+    assert_eq!(open(StepStatus::Done), [ClaimedLookup]);
+    assert_eq!(open(StepStatus::Failed), [ClaimedLookup, ClaimedChange]);
+}
+
+#[test]
+fn a_saved_skill_is_no_claim_that_a_file_was_changed() {
+    let open = |action: &str, status| {
+        let call = call("skill", json!({"action": action}), status, "ok");
+        Question::open(&facts(&["skill", "write_file"], vec![call], "I have written that down."))
+    };
+    assert_eq!(open("add", StepStatus::Done), [ClaimedLookup]);
+    assert_eq!(open("add", StepStatus::Failed), [ClaimedLookup, ClaimedChange]);
+    // What a skill says about a file is not what is in there now.
+    assert_eq!(open("read", StepStatus::Done), [ClaimedLookup, ClaimedChange]);
+}
+
+#[test]
+fn looking_back_is_no_look_up() {
+    let open =
+        |status| Question::open(&facts(&["recall"], vec![call("recall", json!({}), status, "x")], "You said so."));
+    // It finds what was said about a file or a page, and not what is in there now.
+    assert_eq!(open(StepStatus::Done), [ClaimedLookup]);
+    assert_eq!(open(StepStatus::Failed), [ClaimedLookup]);
+}
+
+#[test]
 fn a_report_of_workers_clears_only_what_was_looked_up() {
     let facts = Facts { reports: true, ..facts(&ALL_TOOLS, Vec::new(), "It is done.") };
     assert_eq!(Question::open(&facts), [ClaimedWorker, ClaimedTask, ClaimedChange, EmptyPromise]);

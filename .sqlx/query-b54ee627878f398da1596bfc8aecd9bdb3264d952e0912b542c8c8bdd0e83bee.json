@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE index_state SET owner = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "b54ee627878f398da1596bfc8aecd9bdb3264d952e0912b542c8c8bdd0e83bee"
+}

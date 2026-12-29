@@ -1,5 +1,7 @@
 //! What every interface calls. It checks who may do what.
 
+pub mod learned;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
@@ -20,13 +22,17 @@ use crate::config::{Checks, Settings};
 use crate::engine::prompt::{Prompts, WorkerTexts};
 use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
-use crate::llm::NamedBackend;
+use crate::llm::{NamedBackend, Pool};
+use crate::memory::embed::Embedder;
+use crate::memory::librarian::{self, Librarian, LibrarianParts};
+use crate::store::index::IndexStatus;
 use crate::store::{
     Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, Known, Message, NewMessage, Origin, Role,
     Run, RunStatus, Setting, SettingName, Step, StepStatus, Store, Task, TaskFilter, TaskStatus, Thread,
     ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer, first_answer_stands,
 };
 use crate::tools::path::{Envelope, marked};
+use crate::tools::redact::Redactor;
 use crate::tools::tasks::{self, Act};
 use crate::tools::workers;
 
@@ -73,6 +79,8 @@ pub struct Status {
     pub context_size: u32,
     /// In all threads of the user.
     pub open_runs: u32,
+    /// Nothing for a guest, and when memory and skills are off.
+    pub memory: Option<IndexStatus>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +110,11 @@ pub struct ServiceParts {
     pub prompts: Prompts,
     /// Every configured one, whether a role uses it or not.
     pub backends: Vec<Arc<NamedBackend>>,
+    /// Nothing when none is configured.
+    pub embedder: Option<Arc<Embedder>>,
+    /// Those that the librarian asks: the ones of the role `memory`, or of `base` if that has none.
+    pub remembering: Pool,
+    pub redactor: Redactor,
     pub shell: Result<(), String>,
     /// Something starts the server again when it ends with a failure.
     pub supervised: bool,
@@ -112,6 +125,7 @@ pub struct Service {
     parts: Arc<ServiceParts>,
     /// Empty until `resume`.
     keeper: Arc<OnceLock<Keeper>>,
+    librarian: Arc<OnceLock<Librarian>>,
     /// Cancelled once nothing more will happen.
     closing: CancellationToken,
     /// Cancelled once somebody has asked for a restart.
@@ -121,7 +135,8 @@ pub struct Service {
 impl Service {
     pub fn new(parts: ServiceParts) -> Self {
         let (closing, restarting) = (CancellationToken::new(), CancellationToken::new());
-        Self { parts: Arc::new(parts), keeper: Arc::default(), closing, restarting }
+        let (keeper, librarian) = (Arc::default(), Arc::default());
+        Self { parts: Arc::new(parts), keeper, librarian, closing, restarting }
     }
 
     pub fn is_owner(&self, user: &User) -> bool {
@@ -724,6 +739,7 @@ impl Service {
             context_used,
             context_size,
             open_runs: parts.store.open_run_count(user.id).await?,
+            memory: if self.is_owner(user) { self.index_status().await? } else { None },
         })
     }
 
@@ -732,6 +748,10 @@ impl Service {
     pub async fn resume(&self) -> Result<(), Error> {
         let ServiceParts { store, engine, runner, settings, .. } = &*self.parts;
         let open_threads = recover(store, engine.tools()).await?;
+        self.librarian.get_or_init(|| {
+            let jobs = librarian::jobs(&self.parts);
+            Librarian::start(LibrarianParts { store: store.clone(), jobs })
+        });
         let (store, engine, runner) = (store.clone(), engine.clone(), runner.clone());
         let settings = settings.clone();
         self.keeper.get_or_init(|| Keeper::start(KeeperParts { store, engine, settings, runner, open_threads }));
@@ -743,6 +763,9 @@ impl Service {
         // First, so that it starts nothing new.
         if let Some(keeper) = self.keeper.get() {
             keeper.shutdown().await;
+        }
+        if let Some(librarian) = self.librarian.get() {
+            librarian.shutdown().await;
         }
         self.parts.runner.shutdown().await;
         self.closing.cancel();
@@ -774,6 +797,21 @@ impl Service {
                 }
             }
             Command::Set(rest) => self.set_command(user, thread, &rest).await?,
+            Command::Memory(rest) => {
+                self.check_owner(user)?;
+                if !rest.is_empty() {
+                    return Err(unprocessable(commands::alone("memory")));
+                }
+                self.memory_command().await?
+            }
+            Command::RebuildIndex(rest) => {
+                self.check_owner(user)?;
+                if !rest.is_empty() {
+                    return Err(unprocessable(commands::alone("rebuild-index")));
+                }
+                let service = self.clone();
+                to_the_end(async move { service.rebuild_index().await }).await?
+            }
             Command::Restart(rest) => {
                 self.check_owner(user)?;
                 if !rest.is_empty() {
@@ -871,12 +909,21 @@ impl fmt::Display for Status {
         writeln!(f, "Shell: {}", self.shell.as_ref().map_or_else(String::as_str, |()| "available"))?;
         writeln!(f, "Checks: {}", self.checks.in_words())?;
         writeln!(f, "Context: {} of {} tokens", self.context_used, self.context_size)?;
-        write!(f, "Open runs: {}", self.open_runs)
+        write!(f, "Open runs: {}", self.open_runs)?;
+        if let Some(memory) = &self.memory {
+            write!(f, "\nMemory: {}", memory.in_words())?;
+        }
+        Ok(())
     }
 }
 
 fn message(content: String, hidden: bool, outside: bool) -> NewMessage {
     NewMessage { role: Role::User, content, tool_calls: Vec::new(), call_id: None, hidden, outside }
+}
+
+/// `1 skill`, `2 skills`
+fn counted(count: u32, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
 /// `a`, `one of a or b`, `one of a, b or c`

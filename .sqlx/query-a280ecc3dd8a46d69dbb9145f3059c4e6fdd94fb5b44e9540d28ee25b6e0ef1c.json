@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT before AS \"before: Json<Value>\" FROM changed WHERE kind = ? AND item = ?\n           ORDER BY change_id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "before: Json<Value>",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "before"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "a280ecc3dd8a46d69dbb9145f3059c4e6fdd94fb5b44e9540d28ee25b6e0ef1c"
+}

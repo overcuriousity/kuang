@@ -1,7 +1,11 @@
 //! Keeps configured secrets out of replies and logs.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+use regex::Regex;
+
+use crate::tools::path::{UNSEEN, pattern};
 
 const PLACEHOLDER: &str = "[API-KEY-REDACTED]";
 const MIN_SECRET_CHARS: usize = 8;
@@ -33,6 +37,29 @@ impl Redactor {
 
     pub fn clean(&self, text: &str) -> String {
         replaced(text, &self.found(text, 0), 0)
+    }
+
+    /// As [`Redactor::clean`], and a secret is also found with characters in it that nobody sees. For a text that is
+    /// shown or saved without these, because then the secret would be whole again.
+    pub fn clean_hidden(&self, text: &str) -> String {
+        static HIDDEN: LazyLock<Regex> = LazyLock::new(|| pattern(&format!("[{UNSEEN}]")));
+        let text = self.clean(text);
+        let mut seen = String::with_capacity(text.len());
+        // For each byte that is seen, where its character is in the text.
+        let mut places: Vec<Range<usize>> = Vec::with_capacity(text.len());
+        let mut from = 0;
+        for hidden in
+            HIDDEN.find_iter(&text).map(|hidden| hidden.range()).chain(std::iter::once(text.len()..text.len()))
+        {
+            for (at, c) in text[from..hidden.start].char_indices() {
+                let start = from + at;
+                places.extend(std::iter::repeat_n(start..start + c.len_utf8(), c.len_utf8()));
+            }
+            seen.push_str(&text[from..hidden.start]);
+            from = hidden.end;
+        }
+        let found = self.found(&seen, 0).into_iter().map(|range| places[range.start].start..places[range.end - 1].end);
+        replaced(&text, &found.collect::<Vec<_>>(), 0)
     }
 
     /// Without what could be the first part of a secret, for a text whose end was cut off.

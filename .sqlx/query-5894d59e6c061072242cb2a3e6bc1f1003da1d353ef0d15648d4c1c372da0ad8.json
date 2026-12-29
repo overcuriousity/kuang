@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT x.run_id AS \"run!\" FROM drafts d JOIN draft_runs x ON x.draft_id = d.id\n               WHERE d.version_id = ? ORDER BY x.run_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "draft_runs",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5894d59e6c061072242cb2a3e6bc1f1003da1d353ef0d15648d4c1c372da0ad8"
+}

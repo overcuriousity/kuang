@@ -733,7 +733,7 @@ async fn pages_and_api_show_the_verdict_with_its_reason() {
     let pages = [format!("/workflows/{workflow}"), format!("/runs/{worker}")];
     for uri in &pages {
         let html = body(a.get(uri).await).await;
-        assert!(html.contains("Not reached") && html.contains("No &#60;b&#62;hole&#60;/b&#62;."), "{uri}: {html}");
+        assert!(html.contains("Goal not reached") && html.contains("No &#60;b&#62;hole&#60;/b&#62;."), "{uri}: {html}");
         assert!(!html.contains("<b>hole"), "{uri}");
     }
     let api = async |uri: String| support::api::json(support::api::get(&a, &uri, &token).await).await;
@@ -767,7 +767,7 @@ async fn pages_and_api_show_the_verdict_with_its_reason() {
     store.mark_check(alice, check.id, Some(CheckAnswer::Met)).await.unwrap();
     for uri in &pages {
         let html = body(a.get(uri).await).await;
-        assert!(html.contains("Reached") && !html.contains("hole"), "{uri}: {html}");
+        assert!(html.contains("Goal reached") && !html.contains("hole"), "{uri}: {html}");
     }
     for answer in answers().await {
         assert_eq!((&answer["verdict"], &answer["reason"]), (&json!("met"), &Value::Null));

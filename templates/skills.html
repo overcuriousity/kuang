@@ -1,0 +1,67 @@
+<div class="kg-page oc-stack">
+  <div class="oc-page-head"><h1 class="oc-text-page">Skills</h1></div>
+  {%- if is_off %}
+  <p class="oc-notice oc-notice--info">{{ Icon::Info }}<span class="oc-notice__text">Skills are off, so Kuang neither reads nor writes any. Turn them on in the configuration, with enabled = true under app.skills.</span></p>
+  {%- endif %}
+  {{ refused }}
+  {%- if !waiting.is_empty() %}
+  <section aria-labelledby="waiting">
+    <h2 class="oc-text-section" id="waiting">Waiting for your approval <span class="oc-muted">{{ waiting.len() }}</span></h2>
+    <ul class="kg-tasks" role="list">
+    {%- for version in waiting %}
+{{ version }}
+    {%- endfor %}
+    </ul>
+  </section>
+  {%- endif %}
+  {%- if let Some((is_open, form)) = add %}
+  <details class="kg-add" id="add-skill"{% if *is_open %} open{% endif %}>
+    <summary>Add a skill</summary>
+    <form class="oc-form" method="post" action="/skills">
+      {%- if let Some(text) = form.refused %}
+      <p class="oc-notice oc-notice--danger" role="alert">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
+      {%- endif %}
+      <div class="oc-field"><label for="skill-name">Name</label><input class="oc-input oc-mono" id="skill-name" name="name" value="{{ form.name }}" maxlength="64" autocomplete="off" spellcheck="false" aria-describedby="skill-name-help" required><p class="oc-field__help" id="skill-name-help">Letters without accents, digits, - and _.</p></div>
+      <div class="oc-field"><label for="skill-summary">What it is for</label><input class="oc-input" id="skill-summary" name="summary" value="{{ form.summary }}" autocomplete="off" aria-describedby="skill-summary-help"><p class="oc-field__help" id="skill-summary-help">Kuang chooses by this when it reads the skill. Without it, the first line of the documentation is used.</p></div>
+      <div class="oc-field"><label for="skill-documentation">How it is done, in Markdown</label><textarea class="oc-input" id="skill-documentation" name="documentation" rows="8" required>{{ form.documentation }}</textarea></div>
+      <div><button type="submit" class="oc-btn oc-btn--primary">Add skill</button></div>
+    </form>
+  </details>
+  {%- endif %}
+  <section aria-labelledby="skills">
+    <h2 class="oc-text-section" id="skills">All skills</h2>
+    {%- if skills.is_empty() %}
+    <p class="oc-empty">{% if is_off %}No skills.{% else %}No skills yet. Add one above, or let Kuang save how something is done once it has done it.{% endif %}</p>
+    {%- else %}
+    <ul class="kg-tasks" role="list">
+    {%- for skill in skills %}
+      <li id="skill-{{ skill.name }}">
+        <p class="kg-facts"><a class="kg-task__content" href="/skills/{{ skill.name }}">{{ skill.name }}</a>
+          {%- if !skill.is_active %}
+          <span class="oc-secondary">Deleted</span>
+          {%- endif %}
+        </p>
+        {%- if let Some((summary, version, origin)) = skill.current %}
+        <p class="kg-text">{{ summary }}</p>
+        <p class="kg-facts oc-secondary"><span>{{ skill.rate }}</span><span>Version {{ version }}</span><span>{{ origin }}</span>
+          {%- if skill.outside %}
+          <span>With text from a web page, a file or a command</span>
+          {%- endif %}
+        </p>
+        {%- else %}
+        <p class="oc-secondary">No version is in use.</p>
+        {%- endif %}
+        <div>
+        {%- if skill.is_active %}
+          <form method="post" action="/skills/{{ skill.name }}/delete"><button type="submit" class="oc-btn">Delete<span class="oc-sr-only"> {{ skill.name }}</span></button></form>
+        {%- else %}
+          <form method="post" action="/skills/{{ skill.name }}/restore"><button type="submit" class="oc-btn">Bring back<span class="oc-sr-only"> {{ skill.name }}</span></button></form>
+        {%- endif %}
+        </div>
+      </li>
+    {%- endfor %}
+    </ul>
+    {%- endif %}
+  </section>
+  {{ log }}
+</div>

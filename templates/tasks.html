@@ -71,7 +71,7 @@
           <span>{{ mode }}, with {{ task.profile }}</span>
           {%- endif %}
           {%- if task.outside %}
-          <span>From outside text</span>
+          <span>With text from a web page, a file or a command</span>
           {%- endif %}
           {%- if let Some(worker) = task.worker %}
           <a class="oc-link--data" href="/runs/{{ worker }}">Worker {{ worker }} is at it</a>

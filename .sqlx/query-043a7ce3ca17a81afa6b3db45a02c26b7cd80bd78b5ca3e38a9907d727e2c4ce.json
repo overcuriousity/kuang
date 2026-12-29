@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", again_at IS NOT NULL AS \"tried!: bool\" FROM memories m\n               WHERE state = 'active' AND NOT compared\n                 AND (again_at IS NULL OR julianday(again_at) <= julianday(?))\n                 AND EXISTS (SELECT 1 FROM vectors WHERE kind = 'memory' AND item = m.id AND model = ?)\n               ORDER BY again_at IS NOT NULL, id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "tried!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "043a7ce3ca17a81afa6b3db45a02c26b7cd80bd78b5ca3e38a9907d727e2c4ce"
+}

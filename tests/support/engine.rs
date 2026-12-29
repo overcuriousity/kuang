@@ -8,6 +8,8 @@ use kuang::config::Settings;
 use kuang::engine::prompt::Prompts;
 use kuang::engine::{Advance, Engine, EngineParts, Runner, recover};
 use kuang::llm::{NamedBackend, Pool};
+use kuang::memory::embed::Embedder;
+use kuang::memory::search::Search;
 use kuang::service::{Sent, Service, ServiceParts};
 use kuang::store::{Message, NewMessage, Origin, Role, Run, RunStatus};
 use kuang::tools::Toolbox;
@@ -59,7 +61,8 @@ pub async fn engine_with(change: impl FnOnce(&mut Settings)) -> Fixture {
 fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events) -> Engine {
     let store = store.store.clone();
     let redactor = Redactor::new([KEY.to_owned()]);
-    let tools = Toolbox::new(store.clone(), place.sandbox.clone(), settings, redactor.clone());
+    let search = Arc::new(Search::new(store.clone(), &settings.owner, embedder(settings)));
+    let tools = Toolbox::new(store.clone(), search.clone(), place.sandbox.clone(), settings, redactor.clone());
     let path = ToolPath::new(store.clone(), tools, settings.clone().into(), redactor.clone(), events.clone());
     let backends: Vec<_> = settings.backends.iter().map(|b| Arc::new(NamedBackend::new(b).unwrap())).collect();
     let pool = |names: &[String]| {
@@ -82,10 +85,18 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
         limits: settings.limits.clone(),
         workers: settings.workers.clone(),
         context: settings.context.clone(),
+        memory: settings.memory.clone(),
+        skills: settings.skills.clone(),
+        search,
         events: events.clone(),
         redactor,
         timezone: settings.timezone.clone(),
     })
+}
+
+fn embedder(settings: &Settings) -> Option<Arc<Embedder>> {
+    let redactor = Redactor::new([KEY.to_owned()]);
+    settings.memory.embeddings.as_ref().map(|settings| Arc::new(Embedder::new(settings, redactor).unwrap()))
 }
 
 impl Fixture {
@@ -101,7 +112,9 @@ impl Fixture {
     }
 
     pub fn service_for(&self, open_threads: Vec<i64>) -> Service {
-        let backends = self.settings.backends.iter().map(|b| Arc::new(NamedBackend::new(b).unwrap())).collect();
+        let backends: Vec<_> = self.settings.backends.iter().map(|b| Arc::new(NamedBackend::new(b).unwrap())).collect();
+        let asked = self.settings.roles.for_memory();
+        let remembering = backends.iter().filter(|backend| asked.contains(&backend.config.name)).cloned().collect();
         Service::new(ServiceParts {
             store: self.store.store.clone(),
             engine: self.engine.clone(),
@@ -109,6 +122,9 @@ impl Fixture {
             settings: Arc::new(self.settings.clone()),
             prompts: Prompts::load(self.place.workspace.parent().unwrap()).unwrap(),
             backends,
+            embedder: embedder(&self.settings),
+            remembering: Pool::new(remembering),
+            redactor: Redactor::new([KEY.to_owned()]),
             shell: self.place.sandbox.shell_available().map_err(|reason| reason.to_string()),
             supervised: self.supervised,
         })

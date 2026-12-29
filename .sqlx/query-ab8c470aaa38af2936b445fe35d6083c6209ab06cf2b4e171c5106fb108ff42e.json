@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT q.id AS \"id!\", q.run_id,\n                      (SELECT aim FROM confirmed_runs WHERE id = q.run_id AND username = ? COLLATE NOCASE) AS \"aim: String\"\n               FROM runs_to_index q ORDER BY q.id LIMIT ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs_to_index",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "run_id",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs_to_index",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "aim: String",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "ab8c470aaa38af2936b445fe35d6083c6209ab06cf2b4e171c5106fb108ff42e"
+}

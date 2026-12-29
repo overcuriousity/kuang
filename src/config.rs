@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer};
 use url::Url;
 
 use crate::error::Error;
-use crate::tools::defs::TOOL_NAMES;
+use crate::tools::defs::{RECALL, TOOL_NAMES};
 
 /// Also the API token prefix.
 pub const APP: &str = "kuang";
@@ -30,6 +30,8 @@ pub struct Settings {
     pub plain_calls: PlainCalls,
     pub checks: Checks,
     pub decision: Option<DecisionSettings>,
+    pub memory: Memory,
+    pub skills: Skills,
     /// With the built-in ones.
     #[serde(deserialize_with = "profiles")]
     pub profiles: BTreeMap<String, Profile>,
@@ -53,6 +55,8 @@ impl Default for Settings {
             plain_calls: PlainCalls::default(),
             checks: Checks::default(),
             decision: None,
+            memory: Memory::default(),
+            skills: Skills::default(),
             profiles: built_in_profiles(),
         }
     }
@@ -81,6 +85,10 @@ fn base_url<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Url>, D::Error>
 
 fn decision_url<'de, D: Deserializer<'de>>(from: D) -> Result<Url, D::Error> {
     parsed_address("app.decision.base_url", &String::deserialize(from)?)
+}
+
+fn embeddings_url<'de, D: Deserializer<'de>>(from: D) -> Result<Url, D::Error> {
+    parsed_address("app.memory.embeddings.base_url", &String::deserialize(from)?)
 }
 
 fn searxng_url<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Url>, D::Error> {
@@ -121,6 +129,15 @@ pub struct Roles {
     pub translation: Vec<String>,
     /// Empty means the same as `base`.
     pub checks: Vec<String>,
+    /// Harvest, merging and drafts of skills. Empty means the same as `base`.
+    pub memory: Vec<String>,
+}
+
+impl Roles {
+    /// Those that the librarian asks.
+    pub fn for_memory(&self) -> &[String] {
+        if self.memory.is_empty() { &self.base } else { &self.memory }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -267,6 +284,88 @@ pub enum DecisionFormat {
     Decisions,
 }
 
+/// What Kuang keeps of what it learns about its owner.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Memory {
+    /// Without it there are no tools for memories, none are in a prompt, and none are harvested.
+    pub enabled: bool,
+    /// In a prompt at most. With 0 they are only found by a search.
+    pub shown: u32,
+    /// Whether facts are looked for in earlier conversations.
+    pub harvest: bool,
+    /// Whether two memories that say nearly the same become one. That needs embeddings.
+    pub merge: bool,
+    pub embeddings: Option<Embeddings>,
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Self { enabled: true, shown: 10, harvest: true, merge: true, embeddings: None }
+    }
+}
+
+/// The model that finds texts by their meaning.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Embeddings {
+    #[serde(deserialize_with = "embeddings_url")]
+    pub base_url: Url,
+    pub api_key: Option<Secret>,
+    pub model: String,
+    /// Sent only if it is set.
+    pub dimensions: Option<u32>,
+    /// How many texts one request has at most.
+    #[serde(default = "default_batch")]
+    pub batch: usize,
+    /// Longer texts are cut.
+    #[serde(default = "default_max_chars")]
+    pub max_chars: usize,
+    /// What is less similar to a query is not found by its meaning.
+    #[serde(default = "default_min_similarity")]
+    pub min_similarity: f32,
+    /// From here on two memories may say the same.
+    #[serde(default = "default_merge_similarity")]
+    pub merge_similarity: f32,
+    #[serde(default)]
+    pub query_prefix: String,
+    #[serde(default)]
+    pub document_prefix: String,
+}
+
+fn default_batch() -> usize {
+    32
+}
+
+fn default_max_chars() -> usize {
+    2000
+}
+
+fn default_min_similarity() -> f32 {
+    0.3
+}
+
+fn default_merge_similarity() -> f32 {
+    0.8
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Skills {
+    /// Without it there is no tool for skills, and none are in a prompt.
+    pub enabled: bool,
+    /// Listed in a prompt at most. With 0 they are only found by a search.
+    pub shown: u32,
+    /// Whether skills are drafted from confirmed runs.
+    pub draft: bool,
+}
+
+impl Default for Skills {
+    fn default() -> Self {
+        Self { enabled: true, shown: 20, draft: true }
+    }
+}
+
 /// What a worker is for, as far as its tools say so.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -277,9 +376,9 @@ pub struct Profile {
 fn built_in_profiles() -> BTreeMap<String, Profile> {
     let profiles: [(&str, &[&str]); 4] = [
         ("researcher", &["search_web", "fetch_url"]),
-        ("file_worker", &["execute_shell", "read_file", "write_file"]),
-        ("full_worker", &["execute_shell", "read_file", "write_file", "search_web", "fetch_url"]),
-        ("orchestrator", &["worker_delegation", "task"]),
+        ("file_worker", &["execute_shell", "read_file", "write_file", "skill"]),
+        ("full_worker", &["execute_shell", "read_file", "write_file", "search_web", "fetch_url", "skill"]),
+        ("orchestrator", &["worker_delegation", "task", "append_memory", "skill"]),
     ];
     let owned = |tools: &[&str]| Profile { tools: tools.iter().map(|tool| (*tool).to_owned()).collect() };
     profiles.into_iter().map(|(name, tools)| (name.to_owned(), owned(tools))).collect()
@@ -325,6 +424,9 @@ impl Settings {
         if let Some(decision) = &self.decision {
             decision.validate()?;
         }
+        if let Some(embeddings) = &self.memory.embeddings {
+            embeddings.validate()?;
+        }
         let Limits { rounds, minutes, tokens } = self.limits;
         for (name, value) in [("rounds", u64::from(rounds)), ("minutes", u64::from(minutes)), ("tokens", tokens)] {
             if value == 0 {
@@ -356,6 +458,9 @@ impl Settings {
             if profile.tools.is_empty() {
                 return refuse(format!("Give app.profiles.{name} at least one tool."));
             }
+            if profile.tools.iter().any(|tool| tool == RECALL) {
+                return refuse(format!("app.profiles.{name} names {RECALL}, which no worker can use; leave it out."));
+            }
             if let Some(tool) = profile.tools.iter().find(|tool| !TOOL_NAMES.contains(&tool.as_str())) {
                 return refuse(format!(
                     "app.profiles.{name} names {tool}, which is not a tool; use one of {}.",
@@ -368,6 +473,13 @@ impl Settings {
 
     pub fn profile(&self, name: &str) -> Option<&Profile> {
         self.profiles.get(name)
+    }
+
+    /// That of the model asked first in a thread, which may have a backend of its own.
+    pub(crate) fn context_size(&self, own: Option<&str>) -> u32 {
+        let named = |name: &str| self.backends.iter().find(|backend| backend.name == name);
+        let first = own.and_then(named).or_else(|| self.roles.base.first().and_then(|name| named(name)));
+        first.map_or(0, |backend| backend.context_size)
     }
 
     pub fn profile_names(&self) -> Vec<&str> {
@@ -402,10 +514,14 @@ impl Settings {
         if self.roles.base.is_empty() {
             return refuse("Set app.roles.base to the name of a backend.");
         }
-        let Roles { base, compaction, translation, checks } = &self.roles;
-        for (role, used) in
-            [("base", base), ("compaction", compaction), ("translation", translation), ("checks", checks)]
-        {
+        let Roles { base, compaction, translation, checks, memory } = &self.roles;
+        for (role, used) in [
+            ("base", base),
+            ("compaction", compaction),
+            ("translation", translation),
+            ("checks", checks),
+            ("memory", memory),
+        ] {
             if let Some(name) = used.iter().find(|n| !names.contains(n.as_str())) {
                 return refuse(format!("app.roles.{role} names {name}, which is not in app.backends."));
             }
@@ -456,6 +572,35 @@ impl DecisionSettings {
     }
 }
 
+impl Embeddings {
+    fn validate(&self) -> Result<(), Error> {
+        if !is_http(&self.base_url) {
+            return refuse("app.memory.embeddings.base_url must start with http:// or https://.");
+        }
+        if has_login(&self.base_url) {
+            return refuse(
+                "app.memory.embeddings.base_url must not have a user name or password in it; use api_key for a key.",
+            );
+        }
+        if self.model.trim().is_empty() {
+            return refuse("Set app.memory.embeddings.model to the name of a model.");
+        }
+        for (name, is_zero) in
+            [("dimensions", self.dimensions == Some(0)), ("batch", self.batch == 0), ("max_chars", self.max_chars == 0)]
+        {
+            if is_zero {
+                return refuse(format!("Set app.memory.embeddings.{name} to a number above zero."));
+            }
+        }
+        for (name, value) in [("min_similarity", self.min_similarity), ("merge_similarity", self.merge_similarity)] {
+            if !(0.0..=1.0).contains(&value) {
+                return refuse(format!("Set app.memory.embeddings.{name} to a number from 0 to 1."));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn is_http(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
 }
@@ -476,6 +621,7 @@ pub fn secrets(cfg: &OcConfig, settings: &Settings) -> Vec<String> {
         .iter()
         .map(|b| &b.api_key)
         .chain(settings.decision.as_ref().map(|d| &d.api_key))
+        .chain(settings.memory.embeddings.as_ref().map(|e| &e.api_key))
         .flatten()
         .chain(oidc)
         // Trimmed, as they are sent.
@@ -513,6 +659,10 @@ mod tests {
                 active: false,
                 context_chars: default_context_chars(),
             }),
+            memory: toml::from_str(
+                "[embeddings]\nbase_url = \"http://127.0.0.1:8081/v1\"\nmodel = \"m\"\napi_key = \" key-e \"",
+            )
+            .unwrap(),
             ..Settings::default()
         };
         let mut cfg = OcConfig::default();
@@ -524,7 +674,7 @@ mod tests {
             auto_provision: false,
             display_name: "SSO".into(),
         });
-        assert_eq!(secrets(&cfg, &settings), ["key-a", "key-d", "oidc-secret"]);
+        assert_eq!(secrets(&cfg, &settings), ["key-a", "key-d", "key-e", "oidc-secret"]);
     }
 
     #[test]
@@ -533,7 +683,7 @@ mod tests {
         let settings: Settings = toml::from_str(given).unwrap();
         assert_eq!(settings.profile_names(), ["file_worker", "full_worker", "orchestrator", "reader", "researcher"]);
         assert_eq!(settings.profile("researcher").unwrap().tools, ["fetch_url"]);
-        assert_eq!(settings.profile("full_worker").unwrap().tools.len(), 5);
+        assert_eq!(settings.profile("full_worker").unwrap().tools.len(), 6);
         assert!(settings.profile("painter").is_none());
         assert_eq!(toml::from_str::<Settings>("").unwrap().profiles, Settings::default().profiles);
     }

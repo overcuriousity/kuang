@@ -395,7 +395,7 @@ impl Toolbox {
     }
 
     async fn manage(&self, args: &Map<String, Value>, caller: Caller<'_>) -> Result<ToolOutput, Refusal> {
-        let asked = Asked::read(args, caller.said_at, &self.timezone)?;
+        let asked = Asked::read(&self.cleaned(args), caller.said_at, &self.timezone)?;
         let thread = self.chat_thread(caller).await?;
         match asked {
             Asked::Add(draft) => self.add_task(draft, thread, caller).await,
@@ -478,7 +478,7 @@ impl Toolbox {
         {
             return Err(not_away(name, if value.is_null() { "null" } else { "empty" }).into());
         }
-        Ok(Asked::read(&coerce_args(def, &args), now, &self.timezone)?)
+        Ok(Asked::read(&self.cleaned(&coerce_args(def, &args)), now, &self.timezone)?)
     }
 
     /// The answer to a call that has added this task, also when it is made again.
@@ -729,7 +729,7 @@ fn listed(task: &Task, timezone: &str, texts: &WorkerTexts, chars: usize) -> Str
     lines.join("\n  ")
 }
 
-fn local(time: OffsetDateTime, timezone: &str) -> String {
+pub(super) fn local(time: OffsetDateTime, timezone: &str) -> String {
     shown(time, timezone, "%A %Y-%m-%d %H:%M")
 }
 

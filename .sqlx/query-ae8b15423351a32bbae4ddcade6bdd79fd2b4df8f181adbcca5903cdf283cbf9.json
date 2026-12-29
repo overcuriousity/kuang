@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM runs_to_index WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "ae8b15423351a32bbae4ddcade6bdd79fd2b4df8f181adbcca5903cdf283cbf9"
+}

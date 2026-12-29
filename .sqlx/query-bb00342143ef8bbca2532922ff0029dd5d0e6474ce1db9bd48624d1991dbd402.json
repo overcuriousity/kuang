@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT item, vector FROM vectors v\n             WHERE kind = 'run' AND model = ?\n               AND EXISTS (SELECT 1 FROM runs r JOIN threads t ON t.id = r.thread_id JOIN oc_users u ON u.id = t.user_id\n                           WHERE r.id = v.item AND u.username = ? COLLATE NOCASE)\n             ORDER BY item",
+  "describe": {
+    "columns": [
+      {
+        "name": "item",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "vectors",
+            "name": "item"
+          }
+        }
+      },
+      {
+        "name": "vector",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "vectors",
+            "name": "vector"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "bb00342143ef8bbca2532922ff0029dd5d0e6474ce1db9bd48624d1991dbd402"
+}

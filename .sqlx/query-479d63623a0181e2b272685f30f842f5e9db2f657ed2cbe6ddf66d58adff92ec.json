@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO words_skills (words_skills) VALUES ('delete-all')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "479d63623a0181e2b272685f30f842f5e9db2f657ed2cbe6ddf66d58adff92ec"
+}

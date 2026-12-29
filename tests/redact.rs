@@ -181,3 +181,16 @@ fn streamed_text_equals_text_cleaned_in_one_piece() {
         assert_eq!(streamed(&redactor, &deltas).concat(), redactor.clean(&text), "case {case}: {deltas:?}");
     }
 }
+
+#[test]
+fn a_secret_is_found_through_the_characters_that_nobody_sees() {
+    let redactor = redactor(&["sk-test-12345678", "größe-geheim"]);
+    let clean = |text: &str| redactor.clean_hidden(text);
+    assert_eq!(clean("a sk-te\u{200b}st-123\u{fe0f}45678 b"), "a [API-KEY-REDACTED] b");
+    assert_eq!(clean("\u{202e}grö\u{2060}\u{ad}ße-geheim\u{200b}!"), "\u{202e}[API-KEY-REDACTED]\u{200b}!");
+    assert_eq!(clean("sk-test-12345678, sk-\u{200b}test-12345678"), "[API-KEY-REDACTED], [API-KEY-REDACTED]");
+    // Nothing else is changed.
+    for same in ["", "a\u{200b}b", "sk-te st-12345678", "\u{200b}"] {
+        assert_eq!(clean(same), same);
+    }
+}

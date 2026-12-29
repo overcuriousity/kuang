@@ -47,6 +47,7 @@ passkeys = true
 # compaction = []                # empty: the same as base
 # translation = []               # empty: the same as base; only used with app.plain_calls
 # checks = []                    # who judges answers and workers; empty: the same as base
+# memory = []                    # harvest, merging and drafts of skills; empty: the same as base
 
 # [app.limits]
 # rounds = 30
@@ -82,7 +83,7 @@ passkeys = true
 # inline_rounds = 3              # rounds of tool calls in an answer before the rest goes to a worker; 0: no limit
 
 # [app.plain_calls]
-# enabled = false                # small models describe tasks and workers in words; a second request makes the call
+# enabled = false                # small models describe tasks, workers and new skills in words; a second request makes the call
 
 # [app.checks]                   # each costs one more request to a model
 # answers = true                 # ask after an answer whether it claims what did not happen
@@ -98,12 +99,38 @@ passkeys = true
 # active = false                 # false: its answers are only saved beside the language model's
 # context_chars = 24000          # evidence is shortened in the middle to this, at least 2000
 
+# What Kuang remembers about you.
+# [app.memory]
+# enabled = true                 # false: no memory tools, nothing in prompts, no harvest, no merging, and new messages are not indexed
+# shown = 10                     # memories in a prompt at most, in a tenth of context_size; 0: none, only a search finds them
+# harvest = true                 # look for facts in finished conversations, also all from before; asks the model of roles.memory
+# merge = true                   # make one of two memories that say nearly the same; needs embeddings, asks the model of roles.memory
+
+# An embeddings model finds memories by their meaning. It is sent memories, skills, what confirmed runs were for and what is searched for.
+# [app.memory.embeddings]
+# base_url = "http://127.0.0.1:8081/v1"  # no user name or password in it
+# api_key = "file:///run/secrets/embeddings-key"  # one under 8 characters is not hidden in replies and logs
+# model = "embeddinggemma-300m"
+# dimensions = 768               # optional; sent only if it is set
+# batch = 32                     # texts in one request at most
+# max_chars = 2000               # longer texts are cut
+# min_similarity = 0.3           # from 0 to 1; what is less similar is not found by its meaning
+# merge_similarity = 0.8         # from 0 to 1; what is less similar is not merged
+# query_prefix = "search_query: "  # optional, as the model wants it
+# document_prefix = "search_document: "
+
+# Procedures that Kuang has learned. The tool skill saves, reads and finds them.
+# [app.skills]
+# enabled = true                 # false: no tool skill, no list in prompts, and no drafts
+# shown = 20                     # skills listed in a prompt at most, in a twentieth of context_size; 0: none, only a search finds them
+# draft = true                   # suggest a skill once three confirmed runs were for nearly the same; asks the model of roles.memory
+
 # The tools of each kind of worker. These four are built in; one of the same name replaces it, and others can be added.
 # [app.profiles.researcher]
 # tools = ["search_web", "fetch_url"]
 # [app.profiles.file_worker]
-# tools = ["execute_shell", "read_file", "write_file"]
+# tools = ["execute_shell", "read_file", "write_file", "skill"]
 # [app.profiles.full_worker]
-# tools = ["execute_shell", "read_file", "write_file", "search_web", "fetch_url"]
+# tools = ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", "skill"]
 # [app.profiles.orchestrator]
-# tools = ["worker_delegation", "task"]
+# tools = ["worker_delegation", "task", "append_memory", "skill"]

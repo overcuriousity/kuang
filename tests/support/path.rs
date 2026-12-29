@@ -1,7 +1,10 @@
 //! A tool path with one run to make calls in.
 
+use std::sync::Arc;
+
 use kuang::config::Permission;
 use kuang::engine::scope::Scope;
+use kuang::memory::search::Search;
 use kuang::store::{NewMessage, Origin, Role, Run, StepStatus, ToolCall};
 use kuang::tools::Toolbox;
 use kuang::tools::path::{Envelope, Event, Events, Outcome, ToolPath};
@@ -30,7 +33,8 @@ pub async fn fixture(permissions: &[(&str, Permission)]) -> Fixture {
     let (place, store) = (place(), super::store().await);
     let mut settings = allowing(&["127.0.0.0/8"]);
     let redactor = Redactor::new([KEY.to_owned()]);
-    let toolbox = Toolbox::new(store.store.clone(), place.sandbox.clone(), &settings, redactor.clone());
+    let search = Arc::new(Search::new(store.store.clone(), &settings.owner, None));
+    let toolbox = Toolbox::new(store.store.clone(), search, place.sandbox.clone(), &settings, redactor.clone());
     // After the toolbox, so that a call of a denied tool gets this far.
     settings.tools = permissions.iter().map(|(name, permission)| ((*name).to_owned(), *permission)).collect();
     let scope = Scope::chat(true, settings.limits.clone());

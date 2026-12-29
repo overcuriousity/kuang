@@ -5,6 +5,7 @@ pub mod compaction;
 pub mod engine;
 pub mod llm;
 pub mod model_server;
+pub mod pages;
 pub mod path;
 pub mod sandbox;
 pub mod server;
@@ -32,7 +33,8 @@ pub struct App {
     _place: sandbox::Place,
 }
 
-/// Without checks, which are on otherwise: their requests would take the replies that a test has queued for others.
+/// Without checks and without the jobs of the librarian that ask a model, which are on otherwise: their requests would
+/// take the replies that a test has queued for others.
 pub fn settings() -> Settings {
     let checks = Checks { answers: false, workers: false, ..Checks::default() };
     let mut s = Settings { owner: "alice".into(), checks, ..Settings::default() };
@@ -47,6 +49,7 @@ pub fn settings() -> Settings {
         reasoning: false,
     });
     s.roles.base.push("local".into());
+    (s.memory.harvest, s.memory.merge, s.skills.draft) = (false, false, false);
     s
 }
 
@@ -183,4 +186,12 @@ pub async fn worker_run(pool: &sqlx::SqlitePool, user: i64, name: &str, status: 
         .await
         .unwrap()
         .last_insert_rowid()
+}
+
+/// Writes the words of one item into the table `words_<kind>` as the index has them, for items that nothing else would
+/// put there.
+pub async fn index_words(pool: &sqlx::SqlitePool, kind: &str, item: i64, text: &str) {
+    let sql = format!("INSERT OR REPLACE INTO words_{kind} (rowid, text) VALUES (?, ?)");
+    let words = kuang::memory::words::indexed(text);
+    sqlx::query(sqlx::AssertSqlSafe(sql)).bind(item).bind(words).execute(pool).await.unwrap();
 }

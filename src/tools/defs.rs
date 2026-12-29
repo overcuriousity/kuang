@@ -2,10 +2,23 @@ use serde_json::{Value, json};
 
 use crate::background::schedule::{LONGEST_INTERVAL, SHORTEST_INTERVAL};
 
-pub const TOOL_NAMES: [&str; 7] =
-    ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", WORKER_DELEGATION, TASK];
+pub const TOOL_NAMES: [&str; 10] = [
+    "execute_shell",
+    "read_file",
+    "write_file",
+    "search_web",
+    "fetch_url",
+    WORKER_DELEGATION,
+    TASK,
+    APPEND_MEMORY,
+    RECALL,
+    SKILL,
+];
 pub(crate) const WORKER_DELEGATION: &str = "worker_delegation";
 pub(crate) const TASK: &str = "task";
+pub(crate) const APPEND_MEMORY: &str = "append_memory";
+pub(crate) const RECALL: &str = "recall";
+pub(crate) const SKILL: &str = "skill";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDef {
@@ -219,6 +232,77 @@ pub fn defs() -> Vec<ToolDef> {
             read_only: false,
             repeatable: true,
             outside: true,
+        },
+        ToolDef {
+            name: APPEND_MEMORY.into(),
+            description: "Save one lasting fact about the user, which later conversations are given. Example: \
+                          {\"entry\": \"The user is allergic to nuts.\", \"quote\": \"I'm allergic to nuts\"}"
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "entry": text("One fact as a whole sentence that is understood without this conversation."),
+                    "quote": text(
+                        "The words of the user that say so, copied exactly from a message of theirs. Leave it out if \
+                         they did not say it.",
+                    ),
+                },
+                "required": ["entry"],
+            }),
+            read_only: false,
+            repeatable: true,
+            outside: false,
+        },
+        ToolDef {
+            name: RECALL.into(),
+            description: "Search what you know about the user and what was said earlier, in this conversation and in \
+                          all others. Example: {\"query\": \"tulips garden\", \"days\": 30}"
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": text("Words that were probably used, not a question."),
+                    "days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Only messages of the last so many days. Leave it out to search all.",
+                    },
+                },
+                "required": ["query"],
+            }),
+            read_only: true,
+            repeatable: true,
+            outside: true,
+        },
+        ToolDef {
+            name: SKILL.into(),
+            description: "Save, read or find a skill, which says how something is done. Example: {\"action\": \
+                          \"read\", \"skill_name\": \"backup-postgres\"}"
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "read", "search"],
+                        "description": "add saves a skill, or a new version of the one with this name. read gives the \
+                                        whole text of one. search finds some by what they are for.",
+                    },
+                    "skill_name": text(
+                        "For add and read: letters, digits, - and _, such as backup-postgres. At most 64.",
+                    ),
+                    "summary": text("For add: what it is for, in at most 80 characters."),
+                    "documentation": text(
+                        "Required for add: the steps, each with its command or path, and what to watch out for. At most \
+                         2000 characters. It replaces the whole text of the version before.",
+                    ),
+                    "query": text("Required for search: what the skill is to be for."),
+                },
+                "required": ["action"],
+            }),
+            read_only: false,
+            repeatable: true,
+            outside: false,
         },
     ]
 }

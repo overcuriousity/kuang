@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE memories SET tries = ?1, again_at = ?2 WHERE id = ?3 OR (?4 AND id = ?5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "d6928176612066ef9445385472a0a4e92d1277e39f253338c0bef828757b5d43"
+}

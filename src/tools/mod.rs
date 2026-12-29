@@ -3,17 +3,20 @@ mod consent;
 pub mod defs;
 mod files;
 mod html;
+pub mod invented;
+pub mod memory;
 pub mod path;
 pub mod redact;
 pub mod rescue;
 mod shell;
+pub mod skills;
 pub mod tasks;
 pub mod translate;
 mod web;
 pub mod workers;
 
 use std::borrow::Cow;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use oc_kit::OcError;
 use regex::Regex;
@@ -25,9 +28,10 @@ use crate::config::{Permission, Settings};
 use crate::engine::prompt::WorkerTexts;
 use crate::engine::scope::Scope;
 use crate::error::Error;
+use crate::memory::search::Search;
 use crate::sandbox::Sandbox;
 use crate::store::{Made, Store};
-use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, RECALL, SKILL, TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::web::Web;
 
@@ -47,6 +51,7 @@ pub struct ToolOutput {
 
 pub struct Toolbox {
     store: Store,
+    search: Arc<Search>,
     sandbox: Sandbox,
     web: Option<Web>,
     defs: Vec<ToolDef>,
@@ -73,10 +78,12 @@ pub struct Caller<'a> {
     pub message: i64,
     /// The id of the call as it is saved.
     pub call: &'a str,
+    /// That of the model which is asked first in the run.
+    pub context_size: u32,
 }
 
 impl Toolbox {
-    pub fn new(store: Store, sandbox: Sandbox, settings: &Settings, redactor: Redactor) -> Self {
+    pub fn new(store: Store, search: Arc<Search>, sandbox: Sandbox, settings: &Settings, redactor: Redactor) -> Self {
         let web = Web::new(settings, redactor.clone())
             .inspect_err(|error| tracing::error!(%error, "the web tools are off because no connection can be set up"))
             .ok();
@@ -93,6 +100,8 @@ impl Toolbox {
                 "read_file" | "write_file" => files,
                 "search_web" => web.as_ref().is_some_and(Web::can_search),
                 "fetch_url" => web.is_some(),
+                APPEND_MEMORY | RECALL => settings.memory.enabled,
+                SKILL => settings.skills.enabled,
                 _ => true,
             };
             usable && settings.tools.get(&def.name) != Some(&Permission::Deny)
@@ -102,7 +111,7 @@ impl Toolbox {
         tasks::name_profiles(&mut defs, settings);
         let texts = WorkerTexts::new(&settings.checks);
         let (timezone, worker_seconds) = (settings.timezone.clone(), settings.workers.seconds);
-        Self { store, sandbox, web, defs, redactor, delegation_of_workers, timezone, texts, worker_seconds }
+        Self { store, search, sandbox, web, defs, redactor, delegation_of_workers, timezone, texts, worker_seconds }
     }
 
     pub fn defs(&self) -> &[ToolDef] {
@@ -138,6 +147,18 @@ impl Toolbox {
             ("fetch_url", Some(web)) => web.fetch_url(&args, caller.scope.owner, cancel).await,
             (WORKER_DELEGATION, _) => self.worker_delegation(&args, caller).await,
             (TASK, _) => self.task(&args, caller).await,
+            (APPEND_MEMORY, _) => self.append_memory(&args, caller).await,
+            // A search can ask an embeddings model.
+            (SKILL, _) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => ToolOutput::failed(CANCELLED),
+                output = self.skill(&args, caller) => output,
+            },
+            (RECALL, _) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => ToolOutput::failed(CANCELLED),
+                output = self.recall(&args, caller) => output,
+            },
             _ => ToolOutput::failed(format!("The tool {name} cannot be used; choose another one.")),
         }
     }
@@ -147,7 +168,20 @@ impl Toolbox {
         match made {
             Made::Worker(worker) => Ok(ToolOutput::done(workers::started(worker))),
             Made::Task(task) => self.added(task).await,
+            Made::Memory(memory) => Ok(ToolOutput::done(memory::saved(&memory))),
+            Made::Skill(version) => Ok(ToolOutput::done(self.saved_skill(&version).await?)),
         }
+    }
+
+    /// The arguments without secrets, also without those that have characters in them that nobody sees.
+    fn cleaned(&self, args: &Map<String, Value>) -> Map<String, Value> {
+        let mut args = args.clone();
+        for value in args.values_mut() {
+            if let Value::String(text) = value {
+                *text = self.redactor.clean_hidden(text);
+            }
+        }
+        args
     }
 
     /// Where the workers and tasks of the caller belong.
@@ -159,7 +193,7 @@ impl Toolbox {
     }
 }
 
-/// Why a call about workers or tasks did nothing.
+/// Why a call about workers, tasks, memories or skills did nothing.
 pub(crate) enum Refusal {
     Told(Cow<'static, str>),
     /// It could be done if the task were in another state.
@@ -175,7 +209,7 @@ impl Refusal {
             Self::State(sentence) => ToolOutput::failed(sentence),
             Self::Failed(error) => {
                 if !matches!(error, Error::RunEnded) {
-                    tracing::error!(run, %error, "a call about workers or tasks failed");
+                    tracing::error!(run, %error, "a call about workers, tasks, memories or skills failed");
                 }
                 ToolOutput::failed(not_possible)
             }

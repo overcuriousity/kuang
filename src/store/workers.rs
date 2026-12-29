@@ -4,7 +4,9 @@ use oc_kit::OcError;
 use sqlx::SqliteConnection;
 use time::{OffsetDateTime, UtcOffset};
 
+use super::memories::{Memory, saved_by};
 use super::messages::insert;
+use super::skills::{self, Versioned};
 use super::tasks::added_by;
 use super::threads::touch;
 use super::{NewMessage, Role, Run, RunKind, RunStatus, StepKind, Store, Verdict, runs};
@@ -161,10 +163,14 @@ pub enum Spawned {
 }
 
 /// What a call has made that outlives it. Making the call again would not make it a second time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Made {
     Worker(i64),
     Task(i64),
+    /// As it is now.
+    Memory(Box<Memory>),
+    /// As it is now.
+    Skill(Box<Versioned>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,7 +207,13 @@ impl Store {
         if let Some(worker) = spawned_by(&mut db, run, message, call).await? {
             return Ok(Some(Made::Worker(worker)));
         }
-        Ok(added_by(&mut db, run, message, call).await?.map(Made::Task))
+        if let Some(task) = added_by(&mut db, run, message, call).await? {
+            return Ok(Some(Made::Task(task)));
+        }
+        if let Some(memory) = saved_by(&mut db, run, message, call).await? {
+            return Ok(Some(Made::Memory(Box::new(memory))));
+        }
+        Ok(skills::saved_by(&mut db, run, message, call).await?.map(|version| Made::Skill(Box::new(version))))
     }
 
     /// The ids of all the calls that were made of the same description as this one of the last answer, in a list as

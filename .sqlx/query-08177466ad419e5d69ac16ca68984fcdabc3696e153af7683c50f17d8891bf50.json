@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT owner IS ? COLLATE NOCASE AS \"is_theirs!: bool\" FROM index_state",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_theirs!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "08177466ad419e5d69ac16ca68984fcdabc3696e153af7683c50f17d8891bf50"
+}

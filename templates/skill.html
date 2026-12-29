@@ -1,0 +1,107 @@
+<div class="kg-page oc-stack">
+  <div class="oc-page-head"><h1 class="oc-text-page">{{ skill.name }}</h1></div>
+  {%- if is_off %}
+  <p class="oc-notice oc-notice--info">{{ Icon::Info }}<span class="oc-notice__text">Skills are off, so Kuang neither reads nor writes any. Turn them on in the configuration, with enabled = true under app.skills.</span></p>
+  {%- endif %}
+  {{ refused }}
+  {%- if let Some((summary, version, origin)) = skill.current %}
+  <p class="kg-text">{{ summary }}</p>
+  <p class="kg-facts oc-secondary">
+    {%- if !skill.is_active %}
+    <span>Deleted</span>
+    {%- endif %}
+    <span>{{ skill.rate }}</span><span>Version {{ version }}</span><span>{{ origin }}</span>
+    {%- if skill.outside %}
+    <span>With text from a web page, a file or a command</span>
+    {%- endif %}
+  </p>
+  {%- else %}
+  <p class="oc-secondary">{% if skill.is_active %}No version is in use.{% else %}Deleted{% endif %}</p>
+  {%- endif %}
+  {%- if !waiting.is_empty() %}
+  <section aria-labelledby="waiting">
+    <h2 class="oc-text-section" id="waiting">Waiting for your approval <span class="oc-muted">{{ waiting.len() }}</span></h2>
+    <ul class="kg-tasks" role="list">
+    {%- for version in waiting %}
+{{ version }}
+    {%- endfor %}
+    </ul>
+  </section>
+  {%- endif %}
+  {%- if let Some((text, copy)) = documentation %}
+  <section aria-labelledby="documentation">
+    <div class="oc-row"><h2 class="oc-text-section" id="documentation">Documentation</h2>{{ copy }}</div>
+    <div class="kg-reply">{{ text }}</div>
+  </section>
+  {%- endif %}
+  {%- if let Some(form) = edit %}
+  <details class="kg-add" id="edit-skill"{% if form.refused.is_some() %} open{% endif %}>
+    <summary>Edit</summary>
+    <form class="oc-form" method="post" action="/skills/{{ skill.name }}/edit">
+      {%- if let Some(text) = form.refused %}
+      <p class="oc-notice oc-notice--danger" role="alert">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
+      {%- endif %}
+      <div class="oc-field"><label for="skill-summary">What it is for</label><input class="oc-input" id="skill-summary" name="summary" value="{{ form.summary }}" autocomplete="off"></div>
+      <div class="oc-field"><label for="skill-documentation">How it is done, in Markdown</label><textarea class="oc-input" id="skill-documentation" name="documentation" rows="12" required>{{ form.documentation }}</textarea></div>
+      <div><button type="submit" class="oc-btn oc-btn--primary">Save as a new version</button></div>
+    </form>
+  </details>
+  {%- endif %}
+  <div>
+  {%- if skill.is_active %}
+    <form method="post" action="/skills/{{ skill.name }}/delete"><button type="submit" class="oc-btn">Delete<span class="oc-sr-only"> {{ skill.name }}</span></button></form>
+  {%- else %}
+    <form method="post" action="/skills/{{ skill.name }}/restore"><button type="submit" class="oc-btn">Bring back<span class="oc-sr-only"> {{ skill.name }}</span></button></form>
+  {%- endif %}
+  </div>
+  {%- if !versions.is_empty() %}
+  <section aria-labelledby="versions">
+    <h2 class="oc-text-section" id="versions">Versions</h2>
+    <ul class="kg-tasks" role="list">
+    {%- for version in versions %}
+      <li id="version-{{ version.id }}">
+        <p class="kg-facts"><span class="kg-task__content">Version {{ version.number }}</span>
+          {%- if version.in_use %}
+          <span>In use</span>
+          {%- endif %}
+          {%- if version.waits %}
+          <span>Waiting</span>
+          {%- endif %}
+          {%- if version.is_rejected %}
+          <span>Rejected</span>
+          {%- endif %}
+          <span class="oc-secondary">{{ version.created }}</span>
+          <span class="oc-secondary">{{ version.origin }}</span>
+          {%- if version.outside %}
+          <span class="oc-secondary">With text from a web page, a file or a command</span>
+          {%- endif %}
+          {%- if let Some(run) = version.run %}
+          <a class="oc-link--data" href="/runs/{{ run }}">Run {{ run }}</a>
+          {%- endif %}
+        </p>
+        <p class="kg-text">{{ version.summary }}</p>
+        <details>
+          <summary>Text<span class="oc-sr-only"> of version {{ version.number }}</span></summary>
+          <pre class="kg-block" tabindex="0">{{ version.documentation }}</pre>
+        </details>
+        {%- if version.can_use %}
+        <form method="post" action="/skills/{{ skill.name }}/versions/{{ version.number }}/use"><button type="submit" class="oc-btn">Use this version<span class="oc-sr-only">, {{ version.number }}</span></button></form>
+        {%- endif %}
+      </li>
+    {%- endfor %}
+    </ul>
+  </section>
+  {%- endif %}
+  <section id="runs" aria-labelledby="runs-title">
+    <h2 class="oc-text-section" id="runs-title">Runs that have read it</h2>
+    {%- if readers.is_empty() %}
+    <p class="oc-empty">None yet.</p>
+    {%- else %}
+    <ul class="kg-given" role="list">
+    {%- for (run, version, verdict, at) in readers %}
+      <li class="kg-item"><a class="oc-link--data" href="/runs/{{ run }}">Run {{ run }}</a><span>{{ verdict }}</span><span class="oc-secondary">Read version {{ version }}</span><span class="oc-secondary">{{ at }}</span></li>
+    {%- endfor %}
+    </ul>
+    {%- endif %}
+  </section>
+</div>

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.id AS \"id!\" FROM skills s JOIN skill_versions v ON v.id = s.version_id\n               WHERE s.state = 'active' AND v.source = 'owner' ORDER BY v.id DESC LIMIT ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d55230a18bfa4fa301715b5bc00fbae1b9d54252c8c0e957478518d8516d7b08"
+}

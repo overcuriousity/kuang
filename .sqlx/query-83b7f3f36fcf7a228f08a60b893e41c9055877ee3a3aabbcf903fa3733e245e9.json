@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO changed (change_id, kind, item, before, after) VALUES (?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "83b7f3f36fcf7a228f08a60b893e41c9055877ee3a3aabbcf903fa3733e245e9"
+}
