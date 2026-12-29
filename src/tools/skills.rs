@@ -50,13 +50,7 @@ impl Asked {
 
 impl Toolbox {
     pub(super) async fn skill(&self, args: &Map<String, Value>, caller: Caller<'_>) -> ToolOutput {
-        let mut args = args.clone();
-        for value in args.values_mut() {
-            if let Value::String(text) = value {
-                *text = self.redactor.clean_hidden(text);
-            }
-        }
-        let done = match Asked::read(&args) {
+        let done = match Asked::read(&self.cleaned(args)) {
             Ok(Asked::Add(text)) => self.save_skill(text, caller).await,
             Ok(Asked::Read(name)) => self.read_skill(&name, caller.run).await,
             Ok(Asked::Search(query)) => self.find_skills(&query).await,

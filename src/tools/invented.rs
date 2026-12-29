@@ -17,9 +17,11 @@ static LITERAL: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"^--?[\p{L}\d]|.[/\\]|^[/\\~].|[\w-]\.\p{L}[\p{L}\d]+$|^\*\.\w"));
 /// Markdown around words. What is left of the stars then stands for any name, so it is a part of a path.
 static EMPHASIS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
-    [r"\*\*\*", r"\*\*", r"\*"].map(|star| {
+    // A star before a dot can be a wildcard. Two are none, and neither is one before a path.
+    let (any, no_ending) = (r"[^\s*]", r"(?:[^\s*.]|\.[^\s*/]*/)");
+    [(r"\*\*\*", any), (r"\*\*", any), (r"\*", no_ending)].map(|(star, first)| {
         let around = r#"\s.,;:!?()\[\]"'“”„"#;
-        pattern(&format!(r"(?m)(^|[{around}]){star}([^\s*.](?:[^*\n]*[^\s*])?){star}(\*?(?:$|[{around}]))"))
+        pattern(&format!(r"(?m)(^|[{around}]){star}({first}(?:[^*\n]*[^\s*])?){star}(\*?(?:$|[{around}]))"))
     })
 });
 
@@ -56,7 +58,12 @@ pub fn invented(args: &Map<String, Value>, description: &str) -> Option<String> 
     let words = rest.split_whitespace().map(bare).filter(|word| LITERAL.is_match(word));
     let numbers = NUMBER.find_iter(&rest).map(|number| number.as_str().to_owned());
     let mut pieces = code.into_iter().chain(words).chain(numbers).filter(|piece| !piece.is_empty());
-    pieces.find(|piece| !stands_in(piece, &said)).map(start_of)
+    // The name of a file such as `.env` in italics looks like a wildcard.
+    let in_italics = |piece: &str| {
+        let inner = piece.strip_prefix('*').and_then(|piece| piece.strip_suffix('*'));
+        inner.is_some_and(|inner| inner.starts_with('.') && stands_in(inner, &said))
+    };
+    pieces.find(|piece| !stands_in(piece, &said) && !in_italics(piece)).map(start_of)
 }
 
 fn on_one_line(text: &str) -> String {
@@ -68,14 +75,16 @@ fn stands_in(piece: &str, text: &str) -> bool {
     let is_number = NUMBER.find(piece).is_some_and(|number| number.len() == piece.len());
     let goes_on = if is_number { number_goes_on } else { word_goes_on };
     // Behind a bracket or a quotation mark a piece ends whatever follows.
-    let is_open = |edge: Option<char>| edge.is_some_and(|c| c.is_alphanumeric() || "-_/~\\".contains(c));
+    let is_open = |edge: Option<char>| edge.is_some_and(|c| c.is_alphanumeric() || "-_/~\\.*".contains(c));
     let (opens, ends) = (is_open(piece.chars().next()), is_open(piece.chars().next_back()));
     text.match_indices(piece).any(|(at, _)| {
         let mut before = text[..at].chars().rev();
         let mut after = text[at + piece.len()..].chars();
         // The last part of a path that is named is named too.
         let before = [before.next().filter(|c| *c != '/'), before.next()];
-        !(opens && goes_on(before) || ends && goes_on([after.next(), after.next()]))
+        // What is an ending there is not the name of a file.
+        let is_ending = piece.starts_with('.') && before[0] == Some('*');
+        !(is_ending || opens && goes_on(before) || ends && goes_on([after.next(), after.next()]))
     })
 }
 

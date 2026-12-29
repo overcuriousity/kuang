@@ -419,17 +419,20 @@ async fn taken_over(
     versioned(db, version.id).await
 }
 
-/// Whether the conversation of one of these runs has read a version from outside. What a worker was told comes from the
-/// chat it belongs to and from the worker that has started it, so theirs count for it.
+/// Whether the conversation of one of these runs has read a version from outside. A chat and all of its workers are one
+/// conversation, because what the chat knows is told to them, and what they answer comes back into it.
 pub(super) async fn has_read_outside(db: &mut SqliteConnection, runs: &[i64]) -> Result<bool, Error> {
     let runs = Json(runs);
     Ok(sqlx::query_scalar!(
         r#"WITH these(id) AS (SELECT value FROM json_each(?)),
-                conversations(id) AS (
+                chats(id) AS (
                   SELECT thread_id FROM runs WHERE id IN these
                   UNION SELECT f.thread_id FROM workers w JOIN workflows f ON f.id = w.workflow_id
-                        WHERE w.run_id IN these
-                  UNION SELECT p.thread_id FROM workers w JOIN runs p ON p.id = w.parent_run WHERE w.run_id IN these)
+                        WHERE w.run_id IN these),
+                conversations(id) AS (
+                  SELECT id FROM chats
+                  UNION SELECT r.thread_id FROM workflows f JOIN workers w ON w.workflow_id = f.id
+                        JOIN runs r ON r.id = w.run_id WHERE f.thread_id IN chats)
            SELECT EXISTS (SELECT 1 FROM skill_versions v JOIN skill_reads x ON x.version_id = v.id
                           JOIN runs r ON r.id = x.run_id
                           WHERE v.outside AND r.thread_id IN conversations) AS "read!: bool""#,

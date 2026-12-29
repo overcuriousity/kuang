@@ -12,6 +12,7 @@ use kuang::tools::path::Event;
 use serde_json::{Value, json};
 use support::engine::{Fixture, calls, engine, engine_with, run_id};
 use support::model_server::Reply;
+use support::path::KEY;
 use time::macros::format_description;
 use time::{Duration, OffsetDateTime};
 use tokio_util::sync::CancellationToken;
@@ -1121,4 +1122,28 @@ async fn a_completed_task_cannot_be_updated() {
     let said = one(&f, &chat, json!({"action": "update", "task_id": id, "content": "b"})).await;
     assert_eq!(said, format!("Task {id} has been completed; add a new one instead."));
     assert_eq!(task(&f, id).await.content, "a");
+}
+
+/// Whoever is shown the task sees nothing of them, and then the secret would be whole.
+#[tokio::test]
+async fn a_secret_with_hidden_characters_in_it_is_not_saved_in_a_task() {
+    let f = engine().await;
+    let run = f.send("go").await;
+    let (start, end) = KEY.split_at(5);
+    let hidden = format!("{start}\u{200b}{end}");
+    let asked = json!({"action": "add", "content": format!("Use {hidden}"), "schedule_type": "daily", "at": "09:00",
+                       "execution_mode": "autonomous_notify", "ai_prompt": format!("Sign in with {hidden}")});
+    let id = add(&f, &run, asked).await;
+    let saved = task(&f, id).await;
+    assert_eq!(saved.content, "Use [API-KEY-REDACTED]");
+    assert_eq!(saved.prompt.as_deref(), Some("Sign in with [API-KEY-REDACTED]"));
+
+    one(&f, &run, json!({"action": "update", "task_id": id, "content": format!("Take {hidden}")})).await;
+    assert_eq!(task(&f, id).await.content, "Take [API-KEY-REDACTED]");
+    one(&f, &run, json!({"action": "complete", "task_id": id, "reason": format!("It took {hidden}")})).await;
+    assert_eq!(task(&f, id).await.reason.as_deref(), Some("It took [API-KEY-REDACTED]"));
+
+    let owner = oc_kit::identity::users::by_username(&f.store.pool, "alice").await.unwrap().unwrap();
+    let args = json!({"content": format!("Use {hidden}")}).as_object().unwrap().clone();
+    assert_eq!(f.service().add_task(&owner, f.thread, args).await.unwrap().content, "Use [API-KEY-REDACTED]");
 }

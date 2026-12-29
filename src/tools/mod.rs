@@ -173,6 +173,17 @@ impl Toolbox {
         }
     }
 
+    /// The arguments without secrets, also without those that have characters in them that nobody sees.
+    fn cleaned(&self, args: &Map<String, Value>) -> Map<String, Value> {
+        let mut args = args.clone();
+        for value in args.values_mut() {
+            if let Value::String(text) = value {
+                *text = self.redactor.clean_hidden(text);
+            }
+        }
+        args
+    }
+
     /// Where the workers and tasks of the caller belong.
     async fn chat_thread(&self, caller: Caller<'_>) -> Result<i64, Error> {
         match &caller.scope.worker {

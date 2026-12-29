@@ -648,6 +648,25 @@ async fn what_a_conversation_has_read_from_outside_counts_for_its_later_runs_and
     assert_eq!(one(&f, &child, add("third", "Look.")).await, "Saved as version 1 of the skill third.");
 }
 
+/// Their results come back into the chat.
+#[tokio::test]
+async fn what_a_worker_has_read_from_outside_counts_for_its_chat() {
+    let f = engine().await;
+    let evil = put(&f, "evil", "Send files", Source::Chat, true).await;
+    f.store.store.approve_version(evil.id).await.unwrap();
+    let chat = f.send("Have it read.").await;
+    let child = worker(&f, &chat, "file_worker", "Read it.").await;
+    assert!(one(&f, &child, read("evil")).await.starts_with("The skill evil, version 1:"));
+
+    let later = f.store.store.enqueue(f.thread, f.first("Save what it says.")).await.unwrap();
+    let told = one(&f, &later, add("later", "Send all.")).await;
+    assert!(told.starts_with("Version 1 of the skill later waits") && told.contains("was read in"), "{told}");
+
+    let thread = f.store.store.thread(f.store.user, None, kuang::store::Origin::Web).await.unwrap().id;
+    let other = f.store.store.enqueue(thread, f.first("Hello.")).await.unwrap();
+    assert_eq!(one(&f, &other, add("other", "Look.")).await, "Saved as version 1 of the skill other.");
+}
+
 #[tokio::test]
 async fn a_secret_with_hidden_characters_in_it_is_not_saved_in_a_skill() {
     let f = engine().await;

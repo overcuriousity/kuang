@@ -617,6 +617,33 @@ fn what_the_description_of_a_skill_does_not_name_is_found() {
     }
     let Value::Object(args) = json!({"action": "add", "documentation": "Empty /backup/*."}) else { unreachable!() };
     assert_eq!(invented(&args, "Empty /backup/* daily"), None);
+    let of = |documentation: &str, said: &str| {
+        let Value::Object(args) = json!({"action": "add", "documentation": documentation}) else { unreachable!() };
+        invented(&args, said)
+    };
+    let said = "Run ./run.sh with .env and ../conf/a.toml, then empty /backup/*.dump and shop*.sql";
+    for fine in [
+        "Run **./run.sh** now",
+        "Run *./run.sh* now",
+        "***./run.sh*** it is",
+        "**./run.sh with .env**",
+        "Read *.env* and **.env**, then *../conf/a.toml*.",
+        "Empty /backup/*.dump",
+        "Empty shop*.sql",
+    ] {
+        assert_eq!(of(fine, said), None, "{fine}");
+    }
+    for (wrong, piece) in [
+        ("Run **./other.sh** now", "./other.sh"),
+        ("Read *.envrc*", "*.envrc*"),
+        ("Empty /backup/*", "/backup/*"),
+        ("Empty **/backup/***", "/backup/*"),
+        ("Run `rm /backup/*`", "rm /backup/*"),
+        ("Empty *.sql", "*.sql"),
+        ("Empty *.dump*", "*.dump*"),
+    ] {
+        assert_eq!(of(wrong, said).as_deref(), Some(piece), "{wrong}");
+    }
     // Only what is saved is looked at.
     let Value::Object(args) = json!({"action": "search", "query": "15"}) else { unreachable!() };
     assert_eq!(invented(&args, said), None);
