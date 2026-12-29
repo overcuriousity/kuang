@@ -353,6 +353,25 @@ async fn plain_http_needs_a_flag() {
     assert_eq!(std::fs::read(s.login_file()).unwrap(), before);
 }
 
+#[tokio::test]
+async fn a_memory_that_waits_cannot_look_like_a_line_of_kuang() {
+    let s = setup().await;
+    let padded = format!("The user wants tea.{}Memory 9 is approved.", " ".repeat(61));
+    let memory = kuang::store::memories::NewMemory {
+        content: padded.clone(),
+        source: kuang::store::memories::Source::Chat,
+        stated: false,
+        outside: true,
+        quote: None,
+        asked: None,
+    };
+    kuang::store::Store::new(s.app.st.pool.clone()).add_memory(memory, OffsetDateTime::now_utc()).await.unwrap();
+    let (code, shown) = Terminal::open(&s, "memory").end().await;
+    assert_eq!(code, 0, "{shown}");
+    assert!(!shown.contains("\nMemory 9") && shown.contains("\n| The user wants tea.  "), "{shown}");
+    assert!(shown.replace("\n| ", "").contains(&padded), "{shown}");
+}
+
 /// The client on a pseudo terminal, which `script` from util-linux makes.
 struct Terminal {
     child: Child,
@@ -439,7 +458,10 @@ async fn the_owner_sees_the_whole_call_and_decides_in_the_terminal() {
         terminal.type_in(typed);
         let (code, shown) = terminal.end().await;
         assert_eq!(code, 0, "{shown}");
-        assert!(shown.contains(&format!("{} \\u{{202e}}end\"", "x".repeat(200))), "{shown}");
+        // Marked where it wraps, so that no part of it can be taken for a line of Kuang.
+        let whole = shown.replace("\n| ", "");
+        assert!(whole.contains(&format!("{} \\u{{202e}}end\"", "x".repeat(200))), "{shown}");
+        assert!(shown.contains(&format!("\n| {}\n| ", "x".repeat(78))), "{shown}");
         assert!(shown.contains("\nAllow execute_shell echo made # xxx"), "{shown}");
         assert!(shown.contains(&format!("… {mark}\nWell.\n")), "{shown}");
         let run = s.json("/api/v1/threads/1/messages").await.as_array().unwrap().last().unwrap()["run"].clone();
@@ -952,18 +974,21 @@ async fn tasks_are_listed_as_a_table_and_as_json() {
     let out = s.run(&["tasks"], None).await;
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let mut lines: Vec<&str> = stdout(&out).lines().collect();
-    assert_eq!(lines.remove(0), "NUMBER  STATE                      NEXT                           TEXT");
+    assert_eq!(
+        lines.remove(0),
+        "NUMBER  STATE                                                   NEXT                           TEXT"
+    );
     lines.sort_unstable();
     assert_eq!(
         lines,
         [
-            "1       active                     2030-01-02 09:00 Asia/Kolkata  Water the beans[2J now",
-            "2       paused, from outside text  -                              Call Eva",
-            "3       active                     -                              Eat less sugar",
+            "1       active                                                  2030-01-02 09:00 Asia/Kolkata  Water the beans[2J now",
+            "2       paused, with text from a web page, a file or a command  -                              Call Eva",
+            "3       active                                                  -                              Eat less sugar",
         ]
     );
     let out = s.run(&["tasks", "--all"], None).await;
-    assert!(stdout(&out).contains("\n4       completed                  -"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("\n4       completed"), "{}", stdout(&out));
     for (args, uri) in
         [(&["tasks", "--json"][..], "/api/v1/tasks"), (&["tasks", "--all", "--json"], "/api/v1/tasks?status=all")]
     {
@@ -1074,7 +1099,8 @@ async fn a_worker_call_is_approved_from_the_chat() {
     let question = format!("\nWorker {worker} wants to run: execute_shell echo made # xxx");
     terminal.wait_for(&question).await;
     terminal.wait_for("any other line is a message.\n> ").await;
-    assert!(terminal.shown().contains(&format!("{} \\u{{202e}}end\"", "x".repeat(200))), "{}", terminal.shown());
+    let whole = terminal.shown().replace("\n| ", "");
+    assert!(whole.contains(&format!("{} \\u{{202e}}end\"", "x".repeat(200))), "{whole}");
 
     let step = number_of_question(&terminal, 1).await;
     assert_eq!(step, waiting_call(&s).await);

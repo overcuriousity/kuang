@@ -54,7 +54,7 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 - When a memory that a merge has put in place goes, the others stay `replaced`. So the notice after such a change offers `Store::undo_with_merge`, which undoes both or neither. A new way to take a memory out of use is covered if it goes through the log.
 - The log offers no undo that would be refused. `Store::later_changes` says for a whole page which later change is in the way, by the same rule as `Store::undo` (`is_in_place` in `src/store/changes.rs`).
 - `Store::read_again` only takes a failed stretch that is the last of its thread. Reading an earlier one again would read all after it twice. The page names failed stretches for 30 days.
-- With memory or skills off, the service refuses to add or edit, and the pages do not offer it, but to delete.
+- With memory or skills off, the service refuses to add or edit. Deleting still works, and the pages offer only that.
 
 ## Skills
 

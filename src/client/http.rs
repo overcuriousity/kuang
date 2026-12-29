@@ -121,6 +121,25 @@ pub(super) struct Step {
     pub(super) why: Option<String>,
 }
 
+/// What a request is about, to say that there is none.
+#[derive(Clone, Copy)]
+pub(super) enum About<'a> {
+    All,
+    Memory(i64),
+    Change(i64),
+    Skill(&'a str),
+    Version(&'a str, u32),
+}
+
+#[derive(Deserialize)]
+struct Named {
+    name: String,
+}
+
+pub(super) fn no_skill(name: &str) -> Error {
+    Error::Failed(format!("There is no skill named {}.", one_line(name)))
+}
+
 #[derive(Deserialize)]
 pub(super) struct Reply {
     pub(super) message: i64,
@@ -289,7 +308,7 @@ impl Server {
         path: &str,
         query: &[(&str, &str)],
         body: Option<&Value>,
-        about: Option<&str>,
+        about: About<'_>,
     ) -> Result<Value, Error> {
         let answered = match self.call(method, path, query, body, Some(ANSWER)).await {
             Ok(response) => self.json(response).await,
@@ -297,11 +316,23 @@ impl Server {
         };
         let Err(Error::Refused { status: 404, .. }) = answered else { return answered };
         // An older server does not know the address itself.
-        match (about, self.read::<Value>("/skills", &[]).await) {
-            (_, Err(Error::Refused { status: 404, .. })) | (None, _) => Err(self.other_version()),
-            (Some(about), Ok(_)) => Err(Error::Failed(format!("There is no {about}."))),
-            (_, Err(error)) => Err(error),
-        }
+        let skills: Vec<Named> = match self.read("/skills", &[]).await {
+            Err(Error::Refused { status: 404, .. }) => {
+                let sentence =
+                    format!("{} runs an older version of Kuang, which has no memories or skills.", self.name());
+                return Err(Error::Failed(sentence));
+            }
+            skills => skills?,
+        };
+        Err(match about {
+            About::All => self.other_version(),
+            About::Memory(id) => Error::Failed(format!("There is no memory {id}.")),
+            About::Change(id) => Error::Failed(format!("There is no change {id}.")),
+            About::Version(name, version) if skills.iter().any(|skill| skill.name.eq_ignore_ascii_case(name)) => {
+                Error::Failed(format!("There is no version {version} of {name}."))
+            }
+            About::Skill(name) | About::Version(name, _) => no_skill(name),
+        })
     }
 
     fn other_version(&self) -> Error {

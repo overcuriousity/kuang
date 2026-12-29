@@ -121,6 +121,8 @@ impl From<Memory> for MemoryView {
 
 #[derive(Serialize, ToSchema)]
 struct MemoriesView {
+    /// Memory is off in the configuration: nothing is added, and Kuang is given none of these.
+    off: bool,
     /// Those that wait for your approval, at most 20. Only without parameters.
     waiting: Vec<MemoryView>,
     /// There are more that wait.
@@ -151,7 +153,8 @@ async fn memories(
     let state = state.unwrap_or(StateOfMemories::Active).into();
     let (memories, older) =
         st.service.memories(&user, &MemoryQuery { text: String::new(), state, source, before }).await?;
-    Ok(Json(MemoriesView { waiting: views(waiting), more_waiting, memories: views(memories), older }))
+    let off = !st.settings.memory.enabled;
+    Ok(Json(MemoriesView { off, waiting: views(waiting), more_waiting, memories: views(memories), older }))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -471,7 +474,7 @@ impl From<&Skill> for SkillView {
             outside: current.is_some_and(|version| version.outside),
             met: skill.rate.met,
             not_met: skill.rate.not_met,
-            waiting: skill.waiting,
+            waiting: if skill.is_active() { skill.waiting } else { 0 },
         }
     }
 }

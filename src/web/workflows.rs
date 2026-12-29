@@ -120,9 +120,9 @@ pub(super) fn state(detail: &WorkerDetail, others: &[WorkerDetail], timezone: &s
 /// not checked.
 pub(super) fn finding(st: &AppState, status: RunStatus, verdict: Verdict) -> Option<&'static str> {
     st.service.tells(status, verdict).then_some(match verdict {
-        Verdict::Met => "Reached",
-        Verdict::NotMet => "Not reached",
-        Verdict::Blocked => "Not reached, because something stood in the way",
+        Verdict::Met => "Goal reached",
+        Verdict::NotMet => "Goal not reached",
+        Verdict::Blocked => "Goal not reached, because something stood in the way",
         Verdict::Unknown => "Not checked",
     })
 }

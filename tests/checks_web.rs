@@ -487,7 +487,7 @@ async fn an_unknown_answer_and_an_objective_are_marked_with_the_right_one() {
     assert!(unknown.contains("No usable answer"), "{unknown}");
     assert!(unknown.contains("value=\"yes\">Yes<") && unknown.contains("value=\"no\">No<"), "{unknown}");
     let of_worker = item(&page, objective);
-    for button in ["value=\"met\">Reached<", "value=\"not_met\">Not reached<", "value=\"blocked\">Blocked<"] {
+    for button in ["value=\"met\">Goal reached<", "value=\"not_met\">Goal not reached<", "value=\"blocked\">Blocked<"] {
         assert!(of_worker.contains(button), "no {button} in {of_worker}");
     }
     g.mark(objective, "answer=blocked").await;
@@ -515,7 +515,7 @@ async fn a_mark_on_an_objective_changes_what_the_pages_say_of_the_worker() {
     let pages = [format!("/runs/{worker}"), format!("/workflows/{workflow}"), "/tasks".into()];
     for uri in &pages {
         let page = g.page(uri).await;
-        assert!(page.contains("Not reached") && page.contains("There is no hole."), "{uri}: {page}");
+        assert!(page.contains("Goal not reached") && page.contains("There is no hole."), "{uri}: {page}");
     }
     let mut live = g.live().await;
 
@@ -524,7 +524,7 @@ async fn a_mark_on_an_objective_changes_what_the_pages_say_of_the_worker() {
     for uri in &pages {
         let page = g.page(uri).await;
         // The reason belongs to a verdict that no longer holds.
-        assert!(page.contains("Reached") && !page.contains("There is no hole."), "{uri}: {page}");
+        assert!(page.contains("Goal reached") && !page.contains("There is no hole."), "{uri}: {page}");
     }
     assert!(g.page("/checks").await.contains("There is no hole."));
     // The chat has no answer of the worker, and nothing to change.

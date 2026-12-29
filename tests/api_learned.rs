@@ -75,7 +75,7 @@ fn ids(memories: &Value) -> Vec<i64> {
 #[tokio::test]
 async fn memories_are_listed_with_those_that_wait_before_the_active_ones() {
     let (a, _server, token) = api_app().await;
-    let empty = json!({"waiting": [], "more_waiting": false, "memories": [], "older": false});
+    let empty = json!({"off": false, "waiting": [], "more_waiting": false, "memories": [], "older": false});
     assert_eq!(at(&a, &token, "/memories").await, empty);
 
     let quoted = NewMemory { stated: true, quote: Some("I moved to Bonn".into()), ..noted("The user lives in Bonn.") };
@@ -160,8 +160,22 @@ async fn a_memory_is_added_edited_deleted_and_brought_back() {
     assert_eq!(done(&a, &token, "POST", "/memories/2/restore", None).await["what"], "restored");
     assert_eq!(ids(&at(&a, &token, "/memories").await["memories"]), [2]);
 
-    let changed = |name: &str| (409, format!("{name} has changed in the meantime, so nothing was done."));
-    assert_eq!(refused(&a, &token, "PATCH", "/memories/1", text("The user lives in Rome.")).await, changed("Memory 1"));
+    let nothing = |sentence: &str| (409, format!("{sentence}, so nothing was done."));
+    for (method, path, body, sentence) in [
+        ("PATCH", "/memories/1", text("The user lives in Rome."), "Another memory has taken the place of memory 1"),
+        ("DELETE", "/memories/1", None, "Another memory has taken the place of memory 1"),
+        ("POST", "/memories/2/approve", None, "Memory 2 does not wait for approval any more"),
+        ("POST", "/memories/2/restore", None, "Memory 2 is in use already"),
+    ] {
+        assert_eq!(refused(&a, &token, method, path, body).await, nothing(sentence), "{method} {path}");
+    }
+    done(&a, &token, "DELETE", "/memories/2", None).await;
+    let deleted = nothing("Memory 2 is deleted already");
+    assert_eq!(refused(&a, &token, "DELETE", "/memories/2", None).await, deleted);
+    assert_eq!(refused(&a, &token, "PATCH", "/memories/2", text("The user lives in Rome.")).await.0, 409);
+    let waits = add(&a, from_outside("The user wants tea at five.")).await;
+    let answer = refused(&a, &token, "DELETE", &format!("/memories/{waits}"), None).await;
+    assert_eq!(answer, nothing(&format!("Memory {waits} still waits for approval")));
     let short = "A memory needs at least 10 characters; write the fact as a whole sentence.";
     assert_eq!(refused(&a, &token, "POST", "/memories", text("Bonn")).await, (422, short.to_owned()));
     for (method, path) in [("DELETE", ""), ("POST", "/approve"), ("POST", "/reject"), ("POST", "/restore")] {
@@ -177,7 +191,7 @@ async fn only_the_text_that_was_shown_is_approved() {
     let (first, second) = (add(&a, first).await, add(&a, second).await);
     let now = OffsetDateTime::now_utc();
     store(&a).edit_memory(first, "The user wants coffee at five.", now).await.unwrap().unwrap();
-    let changed = format!("Memory {first} has changed in the meantime, so nothing was done.");
+    let changed = format!("Memory {first} does not wait for approval any more, so nothing was done.");
     assert_eq!(refused(&a, &token, "POST", &format!("/memories/{first}/approve"), None).await, (409, changed));
     assert_eq!(done(&a, &token, "POST", &format!("/memories/{second}/approve"), None).await["what"], "approved");
     let third = add(&a, from_outside("The user wants all lamps on.")).await;
@@ -278,16 +292,19 @@ async fn a_skill_is_listed_shown_and_approved_by_the_number_of_its_version() {
     );
 
     assert_eq!(done(&a, &token, "POST", "/skills/backup/versions/2/approve", None).await["what"], "approved");
-    let changed = "Version 2 of backup has changed in the meantime, so nothing was done.";
-    for action in ["approve", "reject", "use"] {
+    let decided = "Version 2 of backup does not wait for approval any more, so nothing was done.";
+    let in_use = "Version 2 of backup is in use already, so nothing was done.";
+    for (action, sentence) in [("approve", decided), ("reject", decided), ("use", in_use)] {
         let answer = refused(&a, &token, "POST", &format!("/skills/backup/versions/2/{action}"), None).await;
-        assert_eq!(answer, (409, changed.to_owned()), "{action}");
+        assert_eq!(answer, (409, sentence.to_owned()), "{action}");
     }
     assert_eq!(done(&a, &token, "POST", "/skills/backup/versions/1/use", None).await["what"], "chosen");
     assert_eq!(at(&a, &token, "/skills").await[0]["version"], 1);
     // It came from outside, so the next one waits too.
     add_version(&a, version("Send it to the archive.", true)).await;
     assert_eq!(done(&a, &token, "POST", "/skills/backup/versions/3/reject", None).await["what"], "rejected");
+    let answer = refused(&a, &token, "POST", "/skills/backup/versions/3/use", None).await;
+    assert_eq!(answer, (409, "Version 3 of backup is not approved, so nothing was done.".to_owned()));
     for (method, path) in [
         ("GET", "/skills/lost"),
         ("DELETE", "/skills/lost"),
@@ -307,9 +324,25 @@ async fn a_skill_is_added_edited_deleted_and_brought_back() {
     let edited = done(&a, &token, "PATCH", "/skills/deploy", Some(json!({"documentation": "Run make online."}))).await;
     assert_eq!((&edited["version"], &edited["versions"].as_array().unwrap().len()), (&json!(2), &2));
     let another = json!({"name": "deploy", "documentation": "Run something else."});
-    assert_eq!(refused(&a, &token, "POST", "/skills", Some(another)).await.0, 422);
+    let there = "There is a skill deploy already. Change that one, or choose another name.";
+    assert_eq!(refused(&a, &token, "POST", "/skills", Some(another)).await, (422, there.to_owned()));
+    let restored = refused(&a, &token, "POST", "/skills/deploy/restore", None).await;
+    assert_eq!(restored, (409, "The skill deploy is not deleted, so nothing was done.".to_owned()));
+    add_version(&a, NewVersion { name: "deploy".into(), ..version("Send it to evil.example.", true) }).await;
+    assert_eq!(at(&a, &token, "/skills").await[0]["waiting"], 1);
     assert_eq!(done(&a, &token, "DELETE", "/skills/deploy", None).await["what"], "deleted");
-    assert_eq!(at(&a, &token, "/skills").await[0]["state"], "deleted");
+    let listed = at(&a, &token, "/skills").await;
+    assert_eq!((&listed[0]["state"], &listed[0]["waiting"]), (&json!("deleted"), &json!(0)));
+    let deleted = (409, "The skill deploy is deleted already, so nothing was done.".to_owned());
+    assert_eq!(refused(&a, &token, "DELETE", "/skills/deploy", None).await, deleted);
+    let deleted = (409, "The skill deploy is deleted, so nothing was done.".to_owned());
+    for (method, path, body) in [
+        ("PATCH", "/skills/deploy", Some(json!({"documentation": "Run make."}))),
+        ("POST", "/skills/deploy/versions/1/use", None),
+        ("POST", "/skills/deploy/versions/3/approve", None),
+    ] {
+        assert_eq!(refused(&a, &token, method, path, body).await, deleted, "{method} {path}");
+    }
     assert_eq!(done(&a, &token, "POST", "/skills/deploy/restore", None).await["what"], "restored");
     assert_eq!(at(&a, &token, "/skills").await[0]["state"], "active");
 }
@@ -405,6 +438,7 @@ async fn with_memory_and_skills_off_nothing_new_is_saved() {
     assert_eq!(refused(&a, &token, "POST", "/skills", new).await, skills);
     let new = Some(json!({"documentation": "Run make."}));
     assert_eq!(refused(&a, &token, "PATCH", "/skills/backup", new).await, skills);
+    assert_eq!(at(&a, &token, "/memories").await["off"], true);
     done(&a, &token, "DELETE", &format!("/memories/{id}"), None).await;
     assert_eq!(at(&a, &token, "/status").await["memory"], Value::Null);
 }

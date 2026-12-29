@@ -2,7 +2,7 @@
 //! Both can be made again from the rows they are of.
 
 use futures_util::TryStreamExt;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::SqliteConnection;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
@@ -30,7 +30,7 @@ const COMMON: i64 = 4;
 const MOST_BYTES: usize = 1_000_000;
 
 /// What there is to find, and what is still to be done for that.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 pub struct IndexStatus {
     /// Active ones. Nothing when memory is off.
     pub memories: Option<u32>,
@@ -45,15 +45,19 @@ pub struct IndexStatus {
 }
 
 impl IndexStatus {
-    /// `2 memories, 1 skill, 0 waiting for your approval`
     pub fn in_words(&self) -> String {
-        let count = |count: Option<u32>, one: &str, many: &str| {
-            count.map(|count| format!("{count} {}", if count == 1 { one } else { many }))
-        };
-        let there = [count(self.memories, "memory", "memories"), count(self.skills, "skill", "skills")];
-        let waiting = Some(format!("{} waiting for your approval", self.waiting));
-        there.into_iter().chain([waiting]).flatten().collect::<Vec<_>>().join(", ")
+        in_words(self.memories, self.skills, Some(self.waiting))
     }
+}
+
+/// `2 memories, 1 skill, 0 waiting for your approval`
+pub(crate) fn in_words(memories: Option<u32>, skills: Option<u32>, waiting: Option<u32>) -> String {
+    let count = |count: Option<u32>, one: &str, many: &str| {
+        count.map(|count| format!("{count} {}", if count == 1 { one } else { many }))
+    };
+    let waiting = waiting.map(|waiting| format!("{waiting} waiting for your approval"));
+    let there = [count(memories, "memory", "memories"), count(skills, "skill", "skills"), waiting];
+    there.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
 /// Which messages are looked through.

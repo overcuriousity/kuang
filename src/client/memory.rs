@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 
 use super::Error;
 use super::config::Login;
-use super::http::Server;
+use super::http::{About, Server};
 use super::terminal::{Screen, aligned, local, one_line, quoted, safe_json};
 
 #[derive(Subcommand)]
@@ -44,6 +44,7 @@ pub enum Action {
 
 #[derive(Deserialize)]
 struct Memories {
+    off: bool,
     waiting: Vec<Memory>,
     more_waiting: bool,
     memories: Vec<Memory>,
@@ -136,7 +137,7 @@ pub(super) async fn memory(action: Option<Action>, json: bool) -> Result<(), Err
         Action::Approve { number } => server.understood::<Change>(answer)?.done(&format!("Approved memory {number}.")),
         Action::Reject { number } => server.understood::<Change>(answer)?.done(&format!("Rejected memory {number}.")),
         Action::Delete { number } => server.understood::<Change>(answer)?.done(&format!("Deleted memory {number}.")),
-        Action::Changes { .. } => changed(&server.understood(answer)?),
+        Action::Changes { before } => changed(&server.understood(answer)?, before),
         Action::Undo { number } => server.understood::<Change>(answer)?.done(&format!("Change {number} is undone.")),
     })
 }
@@ -145,31 +146,31 @@ async fn ask(server: &Server, action: &Action) -> Result<Value, Error> {
     let list = async |path: &str, before: Option<i64>| {
         let before = before.map(|before| before.to_string());
         let query: Vec<(&str, &str)> = before.iter().map(|before| ("before", before.as_str())).collect();
-        server.learned(Method::GET, path, &query, None, None).await
+        server.learned(Method::GET, path, &query, None, About::All).await
     };
     let act = async |method: Method, number: i64, what: &str| {
-        let (path, about) = (format!("/memories/{number}{what}"), format!("memory {number}"));
-        server.learned(method, &path, &[], None, Some(&about)).await
+        server.learned(method, &format!("/memories/{number}{what}"), &[], None, About::Memory(number)).await
     };
     match action {
         Action::List { before } => list("/memories", *before).await,
         Action::Changes { before } => list("/changes", *before).await,
-        Action::Search { text } => server.learned(Method::GET, "/search", &[("q", text)], None, None).await,
+        Action::Search { text } => server.learned(Method::GET, "/search", &[("q", text)], None, About::All).await,
         Action::Add { text } => {
-            server.learned(Method::POST, "/memories", &[], Some(&json!({"content": text})), None).await
+            server.learned(Method::POST, "/memories", &[], Some(&json!({"content": text})), About::All).await
         }
         Action::Approve { number } => act(Method::POST, *number, "/approve").await,
         Action::Reject { number } => act(Method::POST, *number, "/reject").await,
         Action::Delete { number } => act(Method::DELETE, *number, "").await,
         Action::Undo { number } => {
-            let (path, about) = (format!("/changes/{number}/undo"), format!("change {number}"));
-            server.learned(Method::POST, &path, &[], None, Some(&about)).await
+            let path = format!("/changes/{number}/undo");
+            server.learned(Method::POST, &path, &[], None, About::Change(*number)).await
         }
     }
 }
 
-fn listed(Memories { waiting, more_waiting, memories, older }: &Memories, before: Option<i64>) -> String {
-    let mut text: String = waiting.iter().map(|memory| format!("{}\n", memory.whole())).collect();
+fn listed(Memories { off, waiting, more_waiting, memories, older }: &Memories, before: Option<i64>) -> String {
+    let mut text = if *off { "Memory is off in the configuration.\n\n".to_owned() } else { String::new() };
+    text.extend(waiting.iter().map(|memory| format!("{}\n", memory.whole())));
     if *more_waiting {
         text.push_str("More wait for your approval; they are shown once you have decided about these.\n\n");
     }
@@ -199,7 +200,7 @@ fn table(memories: &[Memory]) -> String {
 }
 
 pub(super) fn origin(source: &str, outside: bool) -> String {
-    format!("{}{}", one_line(source), if outside { ", from outside text" } else { "" })
+    format!("{}{}", one_line(source), if outside { ", with text from a web page, a file or a command" } else { "" })
 }
 
 /// Why something waits, with a comma before it.
@@ -300,8 +301,10 @@ impl Item {
     }
 }
 
-fn changed(Changes { changes, older, timezone }: &Changes) -> String {
-    let Some(last) = changes.last() else { return "There are no changes.\n".to_owned() };
+fn changed(Changes { changes, older, timezone }: &Changes, before: Option<i64>) -> String {
+    let Some(last) = changes.last() else {
+        return if before.is_some() { "There are no older changes.\n" } else { "There are no changes.\n" }.to_owned();
+    };
     let mut rows = vec![["NUMBER", "WHEN", "WHAT", "BY", "TEXT"].map(str::to_owned)];
     rows.extend(changes.iter().map(|change| change.row(timezone)));
     let mut text = aligned(&rows);

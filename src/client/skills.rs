@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::Error;
 use super::config::Login;
-use super::http::Server;
+use super::http::{About, Server, no_skill};
 use super::memory::{Change, origin, reason};
 use super::terminal::{Screen, aligned, one_line, quoted, safe_json};
 
@@ -85,30 +85,29 @@ pub(super) async fn skills(action: Option<Action>, json: bool) -> Result<(), Err
 
 async fn ask(server: &Server, action: &Action) -> Result<Value, Error> {
     let (name, version, what) = match action {
-        Action::List => return server.learned(Method::GET, "/skills", &[], None, None).await,
+        Action::List => return server.learned(Method::GET, "/skills", &[], None, About::All).await,
         Action::Show { name } => {
-            let about = known(name)?;
-            return server.learned(Method::GET, &format!("/skills/{name}"), &[], None, Some(&about)).await;
+            check_name(name)?;
+            return server.learned(Method::GET, &format!("/skills/{name}"), &[], None, About::Skill(name)).await;
         }
         Action::Approve { name, version, .. } => (name, version, "approve"),
         Action::Reject { name, version } => (name, version, "reject"),
         Action::Use { name, version } => (name, version, "use"),
     };
-    known(name)?;
-    let (path, about) = (format!("/skills/{name}/versions/{version}/{what}"), format!("version {version} of {name}"));
+    check_name(name)?;
+    let path = format!("/skills/{name}/versions/{version}/{what}");
     let in_use = match action {
         Action::Approve { in_use: Some(in_use), .. } => Some(in_use.to_string()),
         _ => None,
     };
     let query: Vec<(&str, &str)> = in_use.iter().map(|in_use| ("in_use", in_use.as_str())).collect();
-    server.learned(Method::POST, &path, &query, None, Some(&about)).await
+    server.learned(Method::POST, &path, &query, None, About::Version(name, *version)).await
 }
 
-/// What to call the skill, unless no skill can have this name and it would lead to another address.
-fn known(name: &str) -> Result<String, Error> {
-    let about = format!("skill {name}");
+/// A name that no skill can have would lead to another address.
+fn check_name(name: &str) -> Result<(), Error> {
     let is_name = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
-    if is_name { Ok(about) } else { Err(Error::Failed(format!("There is no {}.", one_line(&about)))) }
+    if is_name { Ok(()) } else { Err(no_skill(name)) }
 }
 
 fn listed(skills: &[Skill]) -> String {
@@ -116,7 +115,7 @@ fn listed(skills: &[Skill]) -> String {
         return "There are no skills.\n".to_owned();
     }
     let mut text = String::new();
-    for Skill { name, waiting, .. } in skills.iter().filter(|skill| skill.waiting > 0 && skill.state == "active") {
+    for Skill { name, waiting, .. } in skills.iter().filter(|skill| skill.waiting > 0) {
         let versions = if *waiting == 1 { "1 version" } else { &format!("{waiting} versions") };
         let wait = if *waiting == 1 { "waits" } else { "wait" };
         let line = format!("{versions} of {name} {wait} for your approval; read with `kuang skills show {name}`.");

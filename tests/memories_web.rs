@@ -437,7 +437,7 @@ async fn an_action_that_comes_too_late_says_so() {
     let id = add(&g, from_outside("The user lives in Bonn.")).await;
     act(&g, id, "approve").await;
     let page = g.refused(&format!("/memories/{id}/approve"), "", StatusCode::CONFLICT).await;
-    has(&page, &["has changed in the meantime, so nothing was done"]);
+    has(&page, &["does not wait for approval any more, so nothing was done"]);
     for (uri, form) in
         [("/memories/99/approve", ""), ("/memories/1/burn", ""), ("/memories/99/edit", "content=The+user+is+old.")]
     {

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read, Write};
+use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -61,10 +62,44 @@ pub(super) fn aligned<const COLUMNS: usize>(rows: &[[String; COLUMNS]]) -> Strin
     rows.iter().map(line).collect()
 }
 
-/// A text that the owner has to judge, with nothing hidden. It is indented, so that none of its lines can be taken for
-/// one of Kuang.
+/// A text that the owner has to judge, for stdout, with nothing hidden.
 pub(super) fn quoted(text: &str) -> String {
-    escaped(text).lines().map(|line| format!("  {line}\n")).collect()
+    barred(&escaped(text), columns(&io::stdout()))
+}
+
+/// With a mark before each row, so that none can be taken for a line of Kuang. The terminal would put none before what
+/// it wraps itself.
+fn barred(text: &str, columns: Option<usize>) -> String {
+    const MARK: &str = "| ";
+    let mut rows = String::new();
+    for line in text.lines() {
+        rows.push_str(MARK);
+        let mut at = MARK.len();
+        for c in line.chars() {
+            let after = |at: usize| match c {
+                '\t' => (at / 8 + 1) * 8,
+                // From here on there are characters that take two columns.
+                '\u{1100}'.. => at + 2,
+                _ => at + 1,
+            };
+            if at > MARK.len() && columns.is_some_and(|columns| after(at) > columns) {
+                rows.push('\n');
+                rows.push_str(MARK);
+                at = MARK.len();
+            }
+            rows.push(c);
+            at = after(at);
+        }
+        rows.push('\n');
+    }
+    rows
+}
+
+/// How wide the terminal is. Nothing when the output goes elsewhere.
+fn columns(output: &(impl IsTerminal + AsFd)) -> Option<usize> {
+    let told =
+        || termios::tcgetwinsize(output).ok().map(|size| usize::from(size.ws_col)).filter(|columns| *columns > 0);
+    output.is_terminal().then(|| told().unwrap_or(80))
 }
 
 /// The line of a call as it is typed at a prompt: `execute_shell: ls -la` without the colon.
@@ -73,9 +108,9 @@ fn call(line: &str) -> String {
 }
 
 /// The whole input of a call and why it is asked about, with nothing hidden, for whoever has to allow it.
-fn visible(input: &Value, why: Option<&str>) -> String {
+fn visible(input: &Value, why: Option<&str>, columns: Option<usize>) -> String {
     let why = why.map(|why| format!("{}\n", one_line(&escaped(why)))).unwrap_or_default();
-    format!("{}\n{why}", escaped(&format!("{input:#}")))
+    format!("{}{why}", barred(&escaped(&format!("{input:#}")), columns))
 }
 
 /// Still JSON, because the characters in question only occur inside its strings.
@@ -217,7 +252,7 @@ impl Screen {
         self.end_line();
         // Typed before the question was there, so not an answer to it.
         let _ = termios::tcflush(io::stdin(), QueueSelector::IFlush);
-        self.tell(&format!("{}Allow {}? [y/N] ", visible(input, why), call(line)));
+        self.tell(&format!("{}Allow {}? [y/N] ", visible(input, why, columns(&io::stderr())), call(line)));
         self.cursor = Cursor::InNotice;
     }
 
@@ -232,7 +267,7 @@ impl Screen {
         takes_messages: bool,
     ) {
         self.end_line();
-        let input = input.map(|(input, why)| visible(input, why)).unwrap_or_default();
+        let input = input.map(|(input, why)| visible(input, why, columns(&io::stderr()))).unwrap_or_default();
         let others = if takes_messages { "; any other line is a message" } else { "" };
         let how = format!("Answer y {step} or n {step}{others}.");
         self.tell(&format!("{input}{who} wants to run: {}\n{how}\n", call(line)));
@@ -400,9 +435,25 @@ mod tests {
 
     #[test]
     fn the_input_of_a_call_shows_every_character() {
-        let shown = visible(&json!({"command": HOSTILE}), None);
-        let expected = "{\n  \"command\": \"ls\\u{202e}\\u{200b}\\u{9b}2J\\u001b[2J\\nrm \\\\u{200b}\\u{a0}a\\u{2003}b\\u{3000}c\\u{2800}\\u{200d}\\u{fe0f} d\"\n}\n";
+        let shown = visible(&json!({"command": HOSTILE}), None, None);
+        let expected = "| {\n|   \"command\": \"ls\\u{202e}\\u{200b}\\u{9b}2J\\u001b[2J\\nrm \\\\u{200b}\\u{a0}a\\u{2003}b\\u{3000}c\\u{2800}\\u{200d}\\u{fe0f} d\"\n| }\n";
         assert_eq!(shown, expected);
+    }
+
+    #[test]
+    fn every_row_of_a_text_is_marked_also_where_it_wraps() {
+        for (text, columns, rows) in [
+            ("abcdefgh\n\nij", Some(6), "| abcd\n| efgh\n| \n| ij\n"),
+            ("abcdefgh\nij", None, "| abcdefgh\n| ij\n"),
+            ("a      Kuang", Some(9), "| a      \n| Kuang\n"),
+            // Two columns each, and up to the next stop.
+            ("漢字漢", Some(6), "| 漢字\n| 漢\n"),
+            ("a\tb", Some(8), "| a\t\n| b\n"),
+            // Narrower than anything fits.
+            ("ab", Some(1), "| a\n| b\n"),
+        ] {
+            assert_eq!(barred(text, columns), rows, "{text:?} in {columns:?}");
+        }
     }
 
     #[test]

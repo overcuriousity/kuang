@@ -238,7 +238,9 @@ impl Service {
         self.check_owner(user)?;
         let (toolbox, all) = (self.parts.engine.toolbox(), MessageFilter::default());
         let found = toolbox.find_messages(text, MOST_MESSAGES, all, flat).await?;
-        Ok((found, toolbox.search().missing_messages(all).await?))
+        // With memory off, none will be indexed.
+        let is_on = self.parts.settings.memory.enabled;
+        Ok((found, if is_on { toolbox.search().missing_messages(all).await? } else { 0 }))
     }
 
     /// Refused with a sentence when the text is no memory.
@@ -265,7 +267,9 @@ impl Service {
         let (store, now) = (&self.parts.store, OffsetDateTime::now_utc());
         let content = self.fit_for_memory(text)?;
         let before = store.newest_change().await?;
-        let added = store.edit_memory(id, &content, now).await?.ok_or_else(|| too_late(&format!("Memory {id}")))?;
+        let Some(added) = store.edit_memory(id, &content, now).await? else {
+            return Err(nothing_done(&state_of(&self.memory(user, id).await?)));
+        };
         let saved = self.saved(added, before).await?;
         // When another one says the text already, only the edited one may have changed.
         let change = match saved.change {
@@ -300,13 +304,16 @@ impl Service {
             MemoryAction::Delete => store.delete_memory(id).await?,
             MemoryAction::Restore => store.restore_memory(id).await?,
         };
-        self.change_made(done, Kind::Memory, id, before, &format!("Memory {id}")).await
+        if !done {
+            return Err(nothing_done(&match action {
+                MemoryAction::Approve | MemoryAction::Reject => decided(&format!("Memory {id}")),
+                MemoryAction::Delete | MemoryAction::Restore => state_of(&self.memory(user, id).await?),
+            }));
+        }
+        self.change_made(Kind::Memory, id, before).await
     }
 
-    async fn change_made(&self, done: bool, kind: Kind, item: i64, before: i64, name: &str) -> Result<i64, Error> {
-        if !done {
-            return Err(too_late(name));
-        }
+    async fn change_made(&self, kind: Kind, item: i64, before: i64) -> Result<i64, Error> {
         self.parts.store.changed_after(kind, item, before).await?.ok_or(Error::Impossible)
     }
 
@@ -459,7 +466,7 @@ impl Service {
             }
             let name = skill.name;
             return Err(unprocessable(format!(
-                "There is a skill {name} already; change it on its page, or choose another name."
+                "There is a skill {name} already. Change that one, or choose another name."
             )));
         }
         self.save_skill(new).await
@@ -476,7 +483,7 @@ impl Service {
         let skill = self.skill(user, name).await?;
         check_on(self.parts.settings.skills.enabled, SKILLS_OFF)?;
         if !skill.is_active() {
-            return Err(too_late(&format!("The skill {}", skill.name)));
+            return Err(nothing_done(&format!("The skill {} is deleted", skill.name)));
         }
         self.save_skill(self.fit_for_skill(&skill.name, summary, documentation)?).await
     }
@@ -514,7 +521,15 @@ impl Service {
             SkillAction::Delete => store.delete_skill(skill.id).await?,
             SkillAction::Restore => store.restore_skill(skill.id).await?,
         };
-        self.change_made(done, Kind::Skill, skill.id, before, &format!("The skill {}", skill.name)).await
+        if !done {
+            let skill = self.skill(user, name).await?;
+            return Err(nothing_done(&match action {
+                SkillAction::Delete => format!("The skill {} is deleted already", skill.name),
+                SkillAction::Restore if skill.is_active() => format!("The skill {} is not deleted", skill.name),
+                SkillAction::Restore => format!("All versions of {} are rejected", skill.name),
+            }));
+        }
+        self.change_made(Kind::Skill, skill.id, before).await
     }
 
     /// As [`Service::memory_action`], for a version by its number within the skill.
@@ -538,7 +553,19 @@ impl Service {
             }
             VersionAction::Reject => (store.reject_version(version).await?, Kind::Version, version),
         };
-        self.change_made(done, kind, item, before, &format!("Version {number} of {}", skill.name)).await
+        if !done {
+            let skill = self.skill(user, name).await?;
+            let version = format!("Version {number} of {}", skill.name);
+            let is_in_use = skill.current.as_ref().is_some_and(|current| current.version == number);
+            return Err(nothing_done(&match action {
+                VersionAction::Reject => decided(&version),
+                _ if !skill.is_active() => format!("The skill {} is deleted", skill.name),
+                VersionAction::Approve { .. } => decided(&version),
+                VersionAction::Use if is_in_use => format!("{version} is in use already"),
+                VersionAction::Use => format!("{version} is not approved"),
+            }));
+        }
+        self.change_made(kind, item, before).await
     }
 
     /// What the prompt of the run was given of memories and skills.
@@ -554,6 +581,20 @@ fn check_on(is_on: bool, sentence: &str) -> Result<(), Error> {
     if is_on { Ok(()) } else { Err(OcError::Conflict(sentence.to_owned()).into()) }
 }
 
-fn too_late(name: &str) -> Error {
-    OcError::Conflict(format!("{name} has changed in the meantime, so nothing was done.")).into()
+fn nothing_done(why: &str) -> Error {
+    OcError::Conflict(format!("{why}, so nothing was done.")).into()
+}
+
+fn decided(name: &str) -> String {
+    format!("{name} does not wait for approval any more")
+}
+
+fn state_of(Memory { id, state, .. }: &Memory) -> String {
+    match state {
+        MemoryState::Waiting => format!("Memory {id} still waits for approval"),
+        MemoryState::Active => format!("Memory {id} is in use already"),
+        MemoryState::Replaced => format!("Another memory has taken the place of memory {id}"),
+        MemoryState::Rejected => format!("Memory {id} is rejected already"),
+        MemoryState::Deleted => format!("Memory {id} is deleted already"),
+    }
 }

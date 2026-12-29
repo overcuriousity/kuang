@@ -254,7 +254,7 @@ async fn a_rejected_version_leaves_the_one_in_use() {
     let versions = g.store.versions(skill(&g).await.id).await.unwrap();
     assert_eq!(versions[0].state, VersionState::Rejected);
     let page = g.refused("/skills/backup/versions/2/approve", "", StatusCode::CONFLICT).await;
-    has(&page, &["has changed in the meantime, so nothing was done"]);
+    has(&page, &["does not wait for approval any more, so nothing was done"]);
 }
 
 #[tokio::test]
