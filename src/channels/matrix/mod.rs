@@ -4,11 +4,13 @@
 //! which is saved together with the messages before it, and starts each sync from there.
 
 mod media;
+mod message;
 mod rescue;
 mod rooms;
 mod session;
 mod sync;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -20,6 +22,7 @@ use matrix_sdk::ruma::api::client::typing::create_typing_event::v3::{Request as 
 use matrix_sdk::ruma::api::error::{Error as Said, ErrorKind, RetryAfter};
 use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::receipt::ReceiptThread;
+use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 use matrix_sdk::ruma::{EventId, RoomId};
 use matrix_sdk::{Client, HttpError, Room};
@@ -81,6 +84,8 @@ struct Inner {
     link: Mutex<Option<Client>>,
     /// For the start of the next session.
     unread: Mutex<Option<Unread>>,
+    /// The last files, by the transaction of their message, or each attempt to send it would upload the file again.
+    uploaded: Mutex<VecDeque<(String, MediaSource)>>,
 }
 
 #[derive(Default)]
@@ -146,6 +151,7 @@ impl Matrix {
             health: Mutex::default(),
             link: Mutex::default(),
             unread: Mutex::default(),
+            uploaded: Mutex::default(),
         });
         let running = Arc::clone(&inner);
         let looping = Looping::start("connection to Matrix", async move { running.run().await });
@@ -279,19 +285,16 @@ impl Inner {
         self.client()?.get_room(&id).ok_or_else(gone)
     }
 
-    async fn post(
-        &self,
-        room: &Room,
-        key: &str,
-        what: &str,
-        content: RoomMessageEventContent,
-    ) -> Result<(), SendError> {
-        // With what is sent in it, because a new or restored database gives the numbers in the keys a second time, and
-        // the server would take the new message for the old one.
-        let transaction = format!("{key}-{:.16}", sha256(what.as_bytes()));
+    async fn post(&self, room: &Room, transaction: String, content: RoomMessageEventContent) -> Result<(), SendError> {
         let sent = room.send(content).with_transaction_id(transaction.into()).await;
         sent.map(|_| ()).map_err(|error| Trouble::of(&error).into())
     }
+}
+
+/// With what is sent in it, because a new or restored database gives the numbers in the keys a second time, and the
+/// server would take the new message for the old one.
+fn transaction(key: &str, what: &str) -> String {
+    format!("{key}-{:.16}", sha256(what.as_bytes()))
 }
 
 impl Trouble {
@@ -412,7 +415,7 @@ impl Channel for Matrix {
             let mut content = RoomMessageEventContent::text_html(markdown, to_html(markdown));
             // Without it, some clients look for names in the text and notify whoever has one of them.
             content.mentions = Some(Mentions::new());
-            self.inner.post(&self.inner.room(chat)?, key, markdown, content).await
+            self.inner.post(&self.inner.room(chat)?, transaction(key, markdown), content).await
         }
         .boxed()
     }

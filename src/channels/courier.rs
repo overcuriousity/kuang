@@ -223,18 +223,14 @@ impl Delivery<'_> {
     async fn deliver(&self, parcel: &Outgoing) -> Result<Outcome, Error> {
         match &parcel.parcel {
             Parcel::Text { markdown } => {
-                let pieces = self.channel.parts(markdown);
-                for (number, piece) in pieces.iter().enumerate().skip(parcel.part as usize) {
-                    if self.stopping.is_cancelled() {
-                        return Ok(Outcome::Stopped);
-                    }
-                    if let Err(error) = self.send(parcel.id, number, Part::Text(piece), TEXT_TIMEOUT).await {
-                        return Ok(Outcome::Failed(error));
-                    }
-                    self.parts.store().sent_part(parcel.id).await?;
-                }
+                self.deliver_texts(parcel.id, parcel.part as usize, &self.channel.parts(markdown)).await
             }
-            Parcel::File { file, caption } if parcel.part == 0 => {
+            Parcel::File { file, caption } => {
+                // What is too long for one message goes on after the file.
+                let captions = self.channel.parts(caption);
+                if parcel.part > 0 {
+                    return self.deliver_texts(parcel.id, parcel.part as usize, &captions).await;
+                }
                 let gone =
                     |what: &str| Outcome::Failed(SendError::Never(format!("The file{what} is no longer there.")));
                 let saved = match self.parts.store().file_in(self.chat.thread, *file).await {
@@ -247,13 +243,30 @@ impl Delivery<'_> {
                     Err(Error::Kit(OcError::NotFound)) => return Ok(gone(&format!(" {}", saved.name))),
                     Err(error) => return Err(error),
                 };
-                let part = Part::File { name: &saved.name, mime: &saved.mime, bytes: &bytes, caption };
+                let part = Part::File {
+                    name: &saved.name,
+                    mime: &saved.mime,
+                    bytes: &bytes,
+                    caption: captions.first().map_or("", String::as_str),
+                };
                 if let Err(error) = self.send(parcel.id, 0, part, FILE_TIMEOUT).await {
                     return Ok(Outcome::Failed(error));
                 }
                 self.parts.store().sent_part(parcel.id).await?;
+                self.deliver_texts(parcel.id, 1, &captions).await
             }
-            Parcel::File { .. } => {}
+        }
+    }
+
+    async fn deliver_texts(&self, parcel: i64, from: usize, pieces: &[String]) -> Result<Outcome, Error> {
+        for (number, piece) in pieces.iter().enumerate().skip(from) {
+            if self.stopping.is_cancelled() {
+                return Ok(Outcome::Stopped);
+            }
+            if let Err(error) = self.send(parcel, number, Part::Text(piece), TEXT_TIMEOUT).await {
+                return Ok(Outcome::Failed(error));
+            }
+            self.parts.store().sent_part(parcel).await?;
         }
         Ok(Outcome::Gone)
     }

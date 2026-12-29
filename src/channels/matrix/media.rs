@@ -23,14 +23,17 @@ use tokio::time::timeout;
 use url::Url;
 
 use super::session::REQUEST;
-use super::{Inner, Trouble, UNREACHABLE};
+use super::{Inner, Trouble, UNREACHABLE, lock, transaction};
 use crate::channels::format::to_html;
 use crate::channels::{Media, MediaKind, SendError};
+use crate::files::IMAGES;
 use crate::store::Chat;
 use crate::tools::sha256;
 
 /// As long as the courier waits.
 const UPLOAD: Duration = Duration::from_secs(10 * 60);
+/// More than the chats that wait to be sent the same file again, as a rule.
+const MOST_UPLOADED: usize = 32;
 const ANYTHING: &str = "application/octet-stream";
 /// What says why there is no file is shorter.
 const MOST_OF_AN_ERROR: u64 = 64 * 1024;
@@ -175,7 +178,8 @@ fn message(name: &str, mime: &str, size: usize, caption: &str, source: MediaSour
     let formatted = has_caption.then(|| FormattedBody::html(to_html(caption)));
     let (mimetype, size) = (Some(mime.to_owned()), UInt::try_from(size).ok());
     let kind = match mime.split('/').next() {
-        Some("image") => {
+        // Not every client shows the others, and those show nothing then.
+        Some("image") if IMAGES.contains(&mime) => {
             let mut info = ImageInfo::new();
             (info.mimetype, info.size) = (mimetype, size);
             let mut image = ImageMessageEventContent::new(body, source).info(Box::new(info));
@@ -266,8 +270,23 @@ impl Inner {
     ) -> Result<(), SendError> {
         let (client, room) = (self.client()?, self.room(chat)?);
         let state = room.latest_encryption_state().await.map_err(|error| Trouble::of(&error))?;
-        let source = upload(&client, bytes, mime, state.is_encrypted()).await?;
-        let what = format!("{name}\n{caption}\n{}", sha256(bytes));
-        self.post(&room, key, &what, message(name, mime, bytes.len(), caption, source)).await
+        let transaction = transaction(key, &format!("{name}\n{caption}\n{}", sha256(bytes)));
+        let is_same = |(of, source): &&(String, MediaSource)| {
+            *of == transaction && matches!(source, MediaSource::Encrypted(_)) == state.is_encrypted()
+        };
+        let known = lock(&self.uploaded).iter().find(is_same).map(|(_, source)| source.clone());
+        let source = match known {
+            Some(source) => source,
+            None => {
+                let source = upload(&client, bytes, mime, state.is_encrypted()).await?;
+                let mut uploaded = lock(&self.uploaded);
+                uploaded.push_back((transaction.clone(), source.clone()));
+                if uploaded.len() > MOST_UPLOADED {
+                    uploaded.pop_front();
+                }
+                source
+            }
+        };
+        self.post(&room, transaction, message(name, mime, bytes.len(), caption, source)).await
     }
 }

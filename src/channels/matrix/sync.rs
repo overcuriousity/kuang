@@ -1,7 +1,7 @@
 //! What has come: from a sync to messages that are saved together with the position after them.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::sync::{Arc, LazyLock};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -11,25 +11,25 @@ use matrix_sdk::room::{Messages, MessagesOptions};
 use matrix_sdk::ruma::api::client::filter::{Filter, FilterDefinition, RoomEventFilter};
 use matrix_sdk::ruma::api::client::sync::sync_events::v3;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
-use matrix_sdk::ruma::events::room::message::sanitize::remove_plain_reply_fallback;
-use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation};
-use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent};
-use matrix_sdk::ruma::matrix_uri::MatrixId;
-use matrix_sdk::ruma::{EventId, MatrixToUri, MatrixUri, OwnedRoomId, RoomId, UInt, UserId};
+use matrix_sdk::ruma::events::room::message::OriginalSyncRoomMessageEvent;
+use matrix_sdk::ruma::{EventId, OwnedRoomId, UInt, UserId};
 use matrix_sdk::store::StateStoreDataKey;
 use matrix_sdk::sync::{JoinedRoomUpdate, RoomUpdates};
 use matrix_sdk::{Client, Room};
-use regex::Regex;
 use serde::Deserialize;
 use time::OffsetDateTime;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 use super::media::media;
+use super::message::{
+    Odd, is_edit, is_empty, is_forwarded, is_mentioned, is_odd_mention, message, quote_in, replied, text, without_quote,
+};
 use super::rescue::{Rescued, Unread, is_of_content};
 use super::rooms::Seen;
 use super::{Broken, Inner, LONGEST_PAUSE, MATRIX, Refused, Trouble, lock, pause};
 use crate::channels::{Arrived, Author, ChatKind, Quoted};
 use crate::error::Error;
+use crate::service::Why;
 
 /// How long the server holds a sync when there is nothing new.
 const HOLD: Duration = Duration::from_secs(30);
@@ -45,6 +45,10 @@ const UNREADABLE: &str = "[A message that could not be read]";
 /// While something waits for its key, a sync is not held for longer, so that the key is looked for in the backup again
 /// and the waiting ends in time.
 const HOLD_FOR_KEYS: Duration = Duration::from_secs(10);
+/// The most that one look into the backup takes.
+const LOOK: Duration = Duration::from_secs(10);
+/// So many times as long a message waits while the backup does not say whether it has the key.
+const IN_DOUBT: u32 = 5;
 
 /// An event that is not dealt with yet, because it or one before it in the room waits for its key.
 #[derive(Clone)]
@@ -81,8 +85,17 @@ impl Held {
 
 enum Found {
     Message(Arrived),
-    /// Its key has not come in time. Only from people in the lists.
-    Unread(Arrived),
+    /// Only from people in the lists.
+    Unread(Arrived, Why),
+}
+
+/// What has become of a message without its key.
+enum Unlocked {
+    Open(TimelineEvent),
+    /// The key is nowhere at this moment.
+    Locked,
+    /// The backup has not said whether it has the key.
+    InDoubt,
 }
 
 /// As much of an event as says whether somebody has come into the room.
@@ -124,120 +137,6 @@ fn is_locked(event: &TimelineEvent) -> bool {
     matches!(event.kind, TimelineEventKind::UnableToDecrypt { .. })
 }
 
-/// The relation is not encrypted. What is changed is not answered, so its key is of no interest.
-fn is_edit(event: &TimelineEvent) -> bool {
-    let content = event.raw().get_field::<serde_json::Value>("content").ok().flatten();
-    content.is_some_and(|content| content["m.relates_to"]["rel_type"] == "m.replace")
-}
-
-/// A message of somebody, whatever it holds. Nothing for what is changed, deleted or no message.
-fn message(room: &RoomId, event: &TimelineEvent) -> Option<OriginalSyncRoomMessageEvent> {
-    let read = event.raw().deserialize().inspect_err(|error| {
-        tracing::debug!(%room, event = ?event.event_id(), %error, "an event in Matrix cannot be read and is left out");
-    });
-    let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Original(
-        message,
-    ))) = read.ok()?
-    else {
-        return None;
-    };
-    (!matches!(message.content.relates_to, Some(Relation::Replacement(_)))).then_some(message)
-}
-
-/// What a person has written, also beside a file. A notice is what a program writes, which must not be answered.
-fn text(message: &OriginalSyncRoomMessageEvent) -> &str {
-    let body = match &message.content.msgtype {
-        MessageType::Text(content) => Some(content.body.as_str()),
-        MessageType::Emote(content) => Some(content.body.as_str()),
-        MessageType::Image(content) => content.caption(),
-        MessageType::File(content) => content.caption(),
-        MessageType::Audio(content) => content.caption(),
-        MessageType::Video(content) => content.caption(),
-        _ => None,
-    };
-    without_quote(message, body.unwrap_or_default())
-}
-
-/// Old clients put what they answer before the text, for those that cannot look it up.
-fn without_quote<'a>(message: &OriginalSyncRoomMessageEvent, body: &'a str) -> &'a str {
-    let is_answer = matches!(message.content.relates_to, Some(Relation::Reply(_) | Relation::Thread(_)));
-    if is_answer { remove_plain_reply_fallback(body) } else { body }.trim()
-}
-
-/// What stands before the text, if it is certain that the client has put it there.
-fn quote_in(message: &OriginalSyncRoomMessageEvent) -> Option<String> {
-    let body = message.content.body();
-    if without_quote(message, body) == body.trim() {
-        return None;
-    }
-    let mut lines = body.lines().map_while(|line| line.strip_prefix("> "));
-    let (_, first) = lines.next()?.trim_start_matches("* ").split_once('>')?;
-    let quote = std::iter::once(first.trim_start()).chain(lines).collect::<Vec<_>>().join("\n");
-    Some(quote.trim().to_owned()).filter(|quote| !quote.is_empty())
-}
-
-/// A client that knows `m.mentions` says all in it. Others only make a link of the name.
-fn is_mentioned(message: &OriginalSyncRoomMessageEvent, kuang: &UserId) -> bool {
-    if let Some(mentions) = &message.content.mentions {
-        return mentions.user_ids.contains(kuang);
-    }
-    let formatted = match &message.content.msgtype {
-        MessageType::Text(content) => content.formatted.as_ref(),
-        MessageType::Emote(content) => content.formatted.as_ref(),
-        MessageType::Image(content) => content.formatted_caption(),
-        MessageType::File(content) => content.formatted_caption(),
-        MessageType::Audio(content) => content.formatted_caption(),
-        MessageType::Video(content) => content.formatted_caption(),
-        _ => None,
-    };
-    formatted.is_some_and(|formatted| is_linked(&formatted.body, kuang))
-}
-
-/// Whether the HTML has a link to the person outside of all that is quoted.
-fn is_linked(html: &str, person: &UserId) -> bool {
-    #[expect(clippy::expect_used, reason = "the pattern is a constant that a test uses")]
-    static LINK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?is)^a\s(?:.*\s)?href\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("the pattern is valid")
-    });
-    let mut quotes = 0_usize;
-    for tag in html.split('<').skip(1).filter_map(|rest| Some(rest.split_once('>')?.0)) {
-        match tag.split_whitespace().next().unwrap_or_default().to_ascii_lowercase().as_str() {
-            "blockquote" | "mx-reply" => quotes += 1,
-            "/blockquote" | "/mx-reply" => quotes = quotes.saturating_sub(1),
-            "a" if quotes == 0 => {
-                let Some(link) = LINK.captures(tag).and_then(|found| found.get(1).or(found.get(2))) else { continue };
-                let link = html_escape::decode_html_entities(link.as_str());
-                let id = MatrixToUri::parse(&link).map(|uri| uri.id().clone());
-                let id = id.or_else(|_| MatrixUri::parse(&link).map(|uri| uri.id().clone()));
-                if matches!(id, Ok(MatrixId::User(id)) if id == person) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// By MSC2723, which was never finished. Element does not say it.
-fn is_forwarded(event: &TimelineEvent) -> bool {
-    let content = event.raw().get_field::<serde_json::Map<String, serde_json::Value>>("content");
-    content.ok().flatten().is_some_and(|content| content.keys().any(|key| key.ends_with(".forwarded")))
-}
-
-fn is_empty(message: &OriginalSyncRoomMessageEvent) -> bool {
-    text(message).is_empty() && media(&message.content.msgtype).is_none()
-}
-
-/// Which message this one answers. In a thread, every message names one for clients that know no threads.
-fn replied(message: &OriginalSyncRoomMessageEvent) -> Option<&EventId> {
-    match message.content.relates_to.as_ref()? {
-        Relation::Reply(reply) => Some(&reply.in_reply_to.event_id),
-        Relation::Thread(thread) if !thread.is_falling_back => Some(&thread.in_reply_to.as_ref()?.event_id),
-        _ => None,
-    }
-}
-
 /// Earlier messages, or nothing if the server refuses them for good. What is there already counts all the same.
 async fn page(room: &Room, options: MessagesOptions) -> Result<Option<Messages>, Trouble> {
     match room.messages(options).await.map_err(|error| Trouble::of(&error)) {
@@ -252,8 +151,8 @@ async fn page(room: &Room, options: MessagesOptions) -> Result<Option<Messages>,
 
 /// For a response that the SDK has saved, but for which it has not called all of its event handlers. It stops at the
 /// first event in a room whose type is no text, and with encryption any member can send one without the homeserver
-/// seeing it. The rooms are given out before that. For what it fails at earlier there is [`Unread`]. Returns the position after the response, or nothing if that is unknown
-/// and the sync has to be made again.
+/// seeing it. The rooms are given out before that. For what it fails at earlier there is [`Unread`]. Returns the
+/// position after the response, or nothing if that is unknown and the sync has to be made again.
 async fn finish(client: &Client, rooms: &RoomUpdates) -> Option<String> {
     for id in rooms.joined.keys() {
         // One of the handlers does it when somebody leaves, so that they cannot read what is sent later.
@@ -329,7 +228,6 @@ impl Inner {
             self.is_up();
             (failures, full_state, hold) = (0, false, HOLD);
             held.wait(answered.elapsed());
-            answered = Instant::now();
             let found = match self.take(client, &rooms, position.as_deref(), &mut held).await {
                 Ok(found) => found,
                 Err(broken) => return broken,
@@ -340,6 +238,8 @@ impl Inner {
                 self.save(found, &format!("{mark}{safe}")).await;
                 saved = Some(safe);
             }
+            // Without the time in which the disk was full, or it was not known who is in a room.
+            answered = Instant::now();
             position = Some(next);
             if is_idle {
                 sleep(BETWEEN.saturating_sub(began.elapsed())).await;
@@ -428,8 +328,8 @@ impl Inner {
         for found in found {
             match found {
                 Found::Message(message) => messages.push(message),
-                Found::Unread(unread) => {
-                    while let Err(error) = self.save_before(&mut messages, &unread).await {
+                Found::Unread(unread, why) => {
+                    while let Err(error) = self.save_before(&mut messages, &unread, why).await {
                         self.is_unsaved(&error, &mut failures).await;
                     }
                 }
@@ -441,12 +341,12 @@ impl Inner {
         lock(&self.health).unsaved = None;
     }
 
-    async fn save_before(&self, messages: &mut Vec<Arrived>, unread: &Arrived) -> Result<(), Error> {
+    async fn save_before(&self, messages: &mut Vec<Arrived>, unread: &Arrived, why: Why) -> Result<(), Error> {
         if !messages.is_empty() {
             self.service.arrived(MATRIX, messages.clone(), None).await?;
             messages.clear();
         }
-        self.service.arrived_unread(MATRIX, unread).await
+        self.service.arrived_unread(MATRIX, unread, why).await
     }
 
     /// Those in a room that are for Kuang, and those of strangers, whom the service names in the log. From the first one
@@ -472,12 +372,13 @@ impl Inner {
         }
         let mut found = Vec::new();
         let mut seen: Option<Seen> = None;
-        // The keys that the backup does not have at this moment.
-        let mut absent = HashSet::new();
+        let mut in_doubt = HashMap::new();
         let lists = [&self.config.owners, &self.config.guests];
-        while let Some(item) = items.pop_front() {
+        while let Some(mut item) = items.pop_front() {
             let is_locked = is_locked(&item.event);
-            if !is_locked && message(room.room_id(), &item.event).is_none_or(|message| is_empty(&message)) {
+            if !is_locked
+                && matches!(message(room.room_id(), &item.event), Ok(read) if read.as_ref().is_none_or(is_empty))
+            {
                 continue;
             }
             let Some(sender) = item.event.sender().filter(|sender| sender != room.own_user_id()) else { continue };
@@ -518,23 +419,41 @@ impl Inner {
                 if self.is_known(&item.event).await? {
                     continue;
                 }
-                match self.unlock(room, &item.event, &mut absent).await {
-                    Some(event) => event,
-                    None if item.waited < self.key_limit => {
+                let began = Instant::now();
+                let unlocked = self.unlock(room, &item.event, &mut in_doubt).await;
+                item.waited += began.elapsed();
+                let limit = match &unlocked {
+                    Unlocked::InDoubt => self.key_limit * IN_DOUBT,
+                    _ => self.key_limit,
+                };
+                match unlocked {
+                    Unlocked::Open(event) => event,
+                    _ if item.waited < limit => {
                         items.push_front(item);
                         break;
                     }
-                    None => {
+                    _ => {
                         tracing::warn!("a message in Matrix could not be decrypted, because its key has not arrived");
                         tracing::debug!(room = %room.room_id(), event = arrived.event, "which message that was");
-                        found.push(Found::Unread(arrived));
+                        found.push(Found::Unread(arrived, Why::NoKey));
                         continue;
                     }
                 }
             } else {
                 item.event
             };
-            if let Some(message) = message(room.room_id(), &event) {
+            let message = match message(room.room_id(), &event) {
+                Ok(message) => message,
+                Err(Odd) if !is_admitted => None,
+                Err(Odd) => {
+                    if kind != ChatKind::Group || is_odd_mention(&event, room.own_user_id()) {
+                        tracing::warn!("a message in Matrix has a form that cannot be read");
+                        found.push(Found::Unread(arrived, Why::OddForm));
+                    }
+                    continue;
+                }
+            };
+            if let Some(message) = message {
                 // The room of an owner that is missing from the list is named in the log all the same.
                 let is_for_kuang =
                     kind != ChatKind::Group || !is_admitted || is_mentioned(&message, room.own_user_id());
@@ -558,8 +477,10 @@ impl Inner {
     /// The event as it can be read, if its key is there by now or in the backup. The SDK looks in the backup too, but not
     /// for each sync, and seldom twice for the same key. Asking devices for it would be in vain: the SDK takes a key that
     /// it has asked for only from another device of the same account, and Kuang has one.
-    async fn unlock(&self, room: &Room, event: &TimelineEvent, absent: &mut HashSet<String>) -> Option<TimelineEvent> {
-        let TimelineEventKind::UnableToDecrypt { utd_info, .. } = &event.kind else { return None };
+    /// `in_doubt` has the keys that were looked for in the backup since the sync and are not there, each with whether the
+    /// backup has failed to say so.
+    async fn unlock(&self, room: &Room, event: &TimelineEvent, in_doubt: &mut HashMap<String, bool>) -> Unlocked {
+        let TimelineEventKind::UnableToDecrypt { utd_info, .. } = &event.kind else { return Unlocked::Locked };
         let raw = event.raw().cast_ref_unchecked::<OriginalSyncRoomEncryptedEvent>();
         let decrypted = async || match room.decrypt_event(raw, None).await {
             Ok(event) => Some(event).filter(|event| !is_locked(event)),
@@ -569,16 +490,31 @@ impl Inner {
             }
         };
         if let Some(event) = decrypted().await {
-            return Some(event);
+            return Unlocked::Open(event);
         }
-        let key = utd_info.session_id.as_ref().filter(|key| !absent.contains(*key))?;
-        match room.client().encryption().backups().download_room_key(room.room_id(), key).await {
-            Ok(true) => decrypted().await,
-            _ => {
-                absent.insert(key.clone());
-                None
+        let Some(key) = &utd_info.session_id else { return Unlocked::Locked };
+        let is_in_doubt = match in_doubt.get(key) {
+            Some(is_in_doubt) => *is_in_doubt,
+            None => {
+                let backups = room.client().encryption().backups();
+                let is_in_doubt = match timeout(LOOK, backups.download_room_key(room.room_id(), key)).await {
+                    Ok(Ok(true)) => match decrypted().await {
+                        Some(event) => return Unlocked::Open(event),
+                        None => false,
+                    },
+                    Ok(Ok(false)) => false,
+                    // The homeserver says "not found" if the key is not there.
+                    Ok(Err(error)) => !matches!(Trouble::of(&error), Trouble::Never(_)),
+                    Err(_) => {
+                        tracing::debug!("the backup of the keys in Matrix does not answer");
+                        true
+                    }
+                };
+                in_doubt.insert(key.clone(), is_in_doubt);
+                is_in_doubt
             }
-        }
+        };
+        if is_in_doubt { Unlocked::InDoubt } else { Unlocked::Locked }
     }
 
     /// The events of the room after the position, but none from before Kuang came into it, except those of
@@ -679,12 +615,12 @@ impl Inner {
         let mut found = room.event(event, None).await;
         // Of an old message, a new device has the key only in the backup.
         if let Ok(event) = &found
-            && let Some(event) = self.unlock(room, event, &mut HashSet::new()).await
+            && let Unlocked::Open(event) = self.unlock(room, event, &mut HashMap::new()).await
         {
             found = Ok(event);
         }
         let found = match found.map_err(|error| Trouble::of(&error)) {
-            Ok(event) => message(room.room_id(), &event),
+            Ok(event) => message(room.room_id(), &event).unwrap_or_default(),
             Err(Trouble::Never(_)) => None,
             Err(trouble) => return Err(trouble),
         };

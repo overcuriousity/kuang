@@ -41,6 +41,9 @@ use crate::tools::redact::Redactor;
 use crate::tools::tasks::{self, Act};
 use crate::tools::workers;
 
+#[cfg(feature = "matrix")]
+pub(crate) use self::channels::Why;
+
 const ATTACHMENT_CHARS: usize = 200_000;
 const NAME_CHARS: usize = 100;
 /// How many messages or runs one request for a thread gives.

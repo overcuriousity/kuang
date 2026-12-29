@@ -1025,6 +1025,23 @@ async fn a_file_that_kuang_sends_goes_with_its_caption() {
 }
 
 #[tokio::test]
+async fn a_caption_that_is_too_long_goes_on_after_the_file() {
+    let mut w = quiet(|_| {}).await;
+    let run = w.run_by_hand(OWN).await;
+    let files = kuang::files::Files::new(w.f.place.workspace.parent().unwrap());
+    let saved = files.save("moss.txt", b"soft".to_vec()).await.unwrap().at(None);
+    let (first, second) = ("a".repeat(5000), "b".repeat(5000));
+    support::sent_file(w.store(), run.id, "c1", &format!("{first}\n\n{second}"), saved).await;
+    w.store().collect(now(), None).await.unwrap();
+    w.channel.fail(SendError::Later { after: None, reason: "Not now.".into() });
+    w.courier_only();
+    assert_eq!(w.channel.told(OWN, 2).await, [format!("moss.txt text/plain 4: {first}"), second]);
+    w.until("SELECT COUNT(*) FROM outbox WHERE state = 'sent' AND part = 2").await;
+    let keys: Vec<_> = w.channel.gone().into_iter().map(|gone| gone.key).collect();
+    assert_eq!(keys, ["kuang-1-0", "kuang-1-1"]);
+}
+
+#[tokio::test]
 async fn what_was_being_sent_at_a_kill_is_sent_again_from_the_part_that_was_not_noted() {
     let mut w = quiet(|_| {}).await;
     let long = format!("{}\n\n{}", "a".repeat(5000), "b".repeat(5000));

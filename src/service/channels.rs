@@ -23,7 +23,19 @@ const UNREAD: &str = "I could not decrypt a message, because its key has not arr
 const UNREAD_IN_GROUP: &str = "I could not decrypt a message here, because its key has not arrived, so I do not know \
     whether it was for me. If it was, please send it again.";
 #[cfg(feature = "matrix")]
+const ODD: &str = "I could not read a message, because it is written in a form that I do not know. Please send it again in \
+    another way.";
+#[cfg(feature = "matrix")]
 const UNREAD_AGAIN: Duration = Duration::from_secs(60 * 60);
+
+/// Why nobody can read a message.
+#[cfg(feature = "matrix")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Why {
+    NoKey,
+    /// In a group, only what says that it is for Kuang.
+    OddForm,
+}
 
 impl Service {
     pub(crate) fn parts(&self) -> &ServiceParts {
@@ -50,12 +62,16 @@ impl Service {
         store.receive(channel, &arrived, position).await
     }
 
-    /// Saves that a message has come which nobody can read, because its key is missing, and tells the chat so, but not
-    /// more than once an hour.
+    /// Saves that a message has come which nobody can read, and tells the chat so, but not more than once an hour for
+    /// the same reason.
     #[cfg(feature = "matrix")]
-    pub(crate) async fn arrived_unread(&self, channel: ChannelName, message: &Arrived) -> Result<(), Error> {
-        // In a group most is not for Kuang, and it cannot see whether this was.
-        let sentence = if message.kind == ChatKind::Group { UNREAD_IN_GROUP } else { UNREAD };
+    pub(crate) async fn arrived_unread(&self, channel: ChannelName, message: &Arrived, why: Why) -> Result<(), Error> {
+        let sentence = match why {
+            // In a group most is not for Kuang, and it cannot see whether this was.
+            Why::NoKey if message.kind == ChatKind::Group => UNREAD_IN_GROUP,
+            Why::NoKey => UNREAD,
+            Why::OddForm => ODD,
+        };
         self.parts.store.receive_unread(channel, message, sentence, UNREAD_AGAIN).await
     }
 

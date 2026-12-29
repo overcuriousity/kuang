@@ -590,6 +590,13 @@ async fn files_and_recordings_go_both_ways_encrypted() {
         assert_eq!(&alice.opens(name).await, bytes);
     }
     assert_eq!(alice.count("For you"), 3);
+
+    // The longest caption with the longest name, which take most of what one event can hold when it is encrypted.
+    let long = "\"&\" ".repeat(10_000);
+    let (caption, name) = (&kuang.matrix().parts(&long)[0], "\"".repeat(200));
+    let what = Part::File { name: &name, mime: "text/plain", bytes: &file, caption };
+    kuang.matrix().send(&chat(&room), "k-4", what).await.unwrap();
+    assert_eq!(alice.opens(&name).await, file);
 }
 
 #[tokio::test(flavor = "multi_thread")]

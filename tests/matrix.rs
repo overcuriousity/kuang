@@ -810,6 +810,8 @@ async fn invitations_that_the_sdk_cannot_read_cost_nothing() {
     }
     assert_eq!(w.texts().await, ["one", "two"]);
     w.eventually(async || left("!odd:test") > 0).await;
+    // The SDK notes that Kuang has left once the answer is there, also over an invitation that is newer.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let mut answer = joined("s3", HOME, &[said("$3", ALICE, "three")], json!({"limited": false}));
     answer["rooms"]["invite"] = json!({"!alice:test": invite(ALICE, false), "!odd:test": invite(ALICE, false)});
     w.server.give("s2", answer);
@@ -964,6 +966,137 @@ async fn a_key_that_never_comes_is_said_once_an_hour() {
     w.server.give_events("s2", "s3", HOME, &[alice.says("$6", "f")]);
     w.up_to("s3").await;
     assert_eq!(w.replies().await.len(), 3);
+}
+
+const ODD: &str = "I could not read a message, because it is written in a form that I do not know. Please send it again \
+                   in another way.";
+
+#[tokio::test]
+async fn numbers_that_the_specification_does_not_allow_cost_no_file() {
+    let w = world().await;
+    let mut alice = Keys::new(HOME, ALICE);
+    alice.reach(&w).await;
+    let voice = json!({"msgtype": "m.audio", "body": "Voice message", "url": "mxc://test/a",
+                       "info": {"mimetype": "audio/ogg", "size": 14, "duration": 2999.5},
+                       "org.matrix.msc1767.audio": {"duration": 2999.5, "waveform": [0.5]},
+                       "org.matrix.msc3245.voice": {}});
+    let mut no_info = voice.clone();
+    no_info.as_object_mut().unwrap().remove("info");
+    let image = json!({"msgtype": "m.image", "body": "Look", "filename": "a.png", "url": "mxc://test/b",
+                       "info": {"mimetype": "image/png", "size": -1, "w": 100.5, "h": 100.5}});
+    let file = json!({"msgtype": "m.file", "body": "a.jpg", "url": "mxc://test/c",
+                      "info": {"mimetype": "image/jpeg", "size": 1e300, "thumbnail_info": 7}});
+    let none = json!({"msgtype": "m.file", "body": "b.txt", "url": "mxc://test/d", "info": "large"});
+    let events = [
+        event("$1", ALICE, voice.clone()),
+        alice.locked("$2", &json!("m.room.message"), &voice),
+        event("$3", ALICE, no_info),
+        event("$4", ALICE, image),
+        event("$5", ALICE, file),
+        event("$6", ALICE, none),
+    ];
+    w.server.give_events("s0", "s1", HOME, &events);
+    let made = w.up_to("s1").await;
+    let known: Vec<_> = made
+        .iter()
+        .map(|message| {
+            let [Media { kind, name, mime, bytes, seconds, .. }] = &message.media[..] else { panic!("{message:?}") };
+            (message.event.as_str(), *kind, name.as_str(), mime.as_str(), *bytes, *seconds)
+        })
+        .collect();
+    assert_eq!(
+        known,
+        [
+            ("$1", MediaKind::Voice, "Voice message", "audio/ogg", 14, Some(2)),
+            ("$2", MediaKind::Voice, "Voice message", "audio/ogg", 14, Some(2)),
+            ("$3", MediaKind::Voice, "Voice message", "application/octet-stream", 0, Some(2)),
+            ("$4", MediaKind::Image, "a.png", "image/png", 0, None),
+            ("$5", MediaKind::Image, "a.jpg", "image/jpeg", 0, None),
+            ("$6", MediaKind::File, "b.txt", "application/octet-stream", 0, None),
+        ]
+    );
+    assert_eq!(w.replies().await, []);
+}
+
+#[tokio::test]
+async fn a_message_that_cannot_be_read_is_said_once_an_hour() {
+    let (log, _guard) = logging();
+    let w = world().await;
+    let mut alice = Keys::new(HOME, ALICE);
+    alice.reach(&w).await;
+    let odd = json!({"msgtype": "m.file", "body": "secret.txt", "url": 7});
+    let mut edit = odd.clone();
+    edit["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": "$x"});
+    let events = [
+        said("$0", ALICE, "before"),
+        alice.locked("$1", &json!("m.room.message"), &odd),
+        event("$2", ALICE, odd.clone()),
+        event("$3", ALICE, edit),
+        event("$4", EVE, odd.clone()),
+        said("$5", ALICE, "after"),
+    ];
+    w.server.give_events("s0", "s1", HOME, &events);
+    w.up_to("s1").await;
+    let states = [("$0", "new"), ("$1", "declined"), ("$2", "declined"), ("$5", "new")].map(owned);
+    assert_eq!(w.states().await, states);
+    assert_eq!(w.replies().await, [owned((HOME, ODD))]);
+
+    // In a group, only if it says that it is for Kuang.
+    let mut meant = odd.clone();
+    meant["m.mentions"] = json!({"user_ids": [KUANG]});
+    w.server.give_events("s1", "s2", GARDEN, &[event("$6", BOB, odd)]);
+    w.up_to("s2").await;
+    assert_eq!((w.states().await, w.replies().await.len()), (states.to_vec(), 1));
+    w.server.give_events("s2", "s3", GARDEN, &[event("$7", BOB, meant)]);
+    w.up_to("s3").await;
+    assert_eq!(w.replies().await[1..], [owned((GARDEN, ODD))]);
+    let log = log.text();
+    assert!(log.contains("a message in Matrix has a form that cannot be read"), "{log}");
+    assert!(!log.contains("secret") && !log.contains(ALICE), "{log}");
+}
+
+#[tokio::test]
+async fn an_error_of_the_backup_does_not_say_that_the_key_is_missing() {
+    let mut w = quiet_with(|_| {}).await;
+    w.key_limit = Duration::from_secs(2);
+    w.start().await;
+    w.eventually(async || w.folder().join("recovery-key").exists()).await;
+    let (mut alice, mut other) = (Keys::new(HOME, ALICE), Keys::new(HOME, ALICE));
+    w.server.fail("room_keys/keys", 1000, 503, json!({"errcode": "M_UNKNOWN", "error": "secret"}));
+    w.server.give_events("s0", "s1", HOME, &[alice.says("$1", "one")]);
+    let begin = Instant::now();
+    w.eventually(async || begin.elapsed() > Duration::from_secs(5)).await;
+    assert_eq!((w.states().await, w.replies().await), (vec![], vec![]));
+    alice.reach(&w).await;
+    w.server.give_events("s1", "s2", HOME, &[]);
+    w.up_to("s2").await;
+    assert_eq!(w.texts().await, ["one"]);
+
+    // It does not wait for ever.
+    w.server.give_events("s2", "s3", HOME, &[other.says("$2", "two")]);
+    w.up_to("s3").await;
+    assert_eq!(w.replies().await, [owned((HOME, UNREAD))]);
+}
+
+#[tokio::test]
+async fn the_time_in_which_nothing_can_be_saved_is_not_time_for_the_key() {
+    let mut w = quiet_with(|_| {}).await;
+    w.key_limit = Duration::from_secs(4);
+    w.start().await;
+    let mut alice = Keys::new(HOME, ALICE);
+    w.sql("CREATE TRIGGER t BEFORE INSERT ON received BEGIN SELECT RAISE(ABORT, 'no'); END").await;
+    w.server.give_events("s0", "s1", HOME, &[said("$0", ALICE, "zero"), alice.says("$1", "one")]);
+    w.server.give_events("s1", "s2", HOME, &[said("$2", ALICE, "two")]);
+    w.failing().await;
+    let begin = Instant::now();
+    w.eventually(async || begin.elapsed() > Duration::from_secs(5)).await;
+    w.sql("DROP TRIGGER t").await;
+    w.eventually(async || w.server.synced_from().contains(&Some("s2".into()))).await;
+    assert_eq!((w.states().await, w.replies().await), (vec![owned(("$0", "new"))], vec![]));
+    alice.reach(&w).await;
+    w.server.give_events("s2", "s3", HOME, &[]);
+    w.up_to("s3").await;
+    assert_eq!(w.texts().await, ["zero", "one", "two"]);
 }
 
 /// The SDK then does not call its own handler that looks for the key.
@@ -1142,6 +1275,45 @@ async fn a_file_goes_with_its_kind_and_only_once_for_its_key() {
     let file = of("m.file");
     assert_eq!((&file["body"], &file["filename"]), (&json!("d.pdf"), &json!("d.pdf")));
     assert_eq!(w.server.uploads()[0], ("image/png".into(), b"bytes".to_vec()));
+}
+
+#[tokio::test]
+async fn an_image_that_not_every_client_shows_goes_as_a_file() {
+    let w = world().await;
+    w.server.give_events("s0", "s1", HOME, &[]);
+    w.up_to("s1").await;
+    for mime in ["image/svg+xml", "image/heic", "image/avif", "image/webp"] {
+        let what = Part::File { name: "a", mime, bytes: b"x", caption: "" };
+        w.matrix().send(&chat(HOME, ChatKind::Owner), &mime.replace('/', "-"), what).await.unwrap();
+    }
+    let sent = w.server.sent();
+    let kinds = sent.iter().map(|(_, content)| [&content["info"]["mimetype"], &content["msgtype"]]);
+    let mut kinds: Vec<_> = kinds.map(|both| both.map(|text| text.as_str().unwrap())).collect();
+    kinds.sort_unstable();
+    let file = |mime| [mime, "m.file"];
+    let files = [file("image/avif"), file("image/heic"), file("image/svg+xml")];
+    assert_eq!((&kinds[..3], kinds[3]), (&files[..], ["image/webp", "m.image"]));
+}
+
+#[tokio::test]
+async fn a_file_whose_message_has_failed_is_not_uploaded_again() {
+    let w = world().await;
+    w.server.give_events("s0", "s1", HOME, &[]);
+    w.up_to("s1").await;
+    let home = chat(HOME, ChatKind::Owner);
+    let send = async |key: &str, bytes: &[u8]| {
+        w.matrix().send(&home, key, Part::File { name: "a.txt", mime: "text/plain", bytes, caption: "" }).await
+    };
+    w.server.fail("send/", 2, 502, json!({"errcode": "M_UNKNOWN", "error": "x"}));
+    later(send("k-1", b"one").await);
+    later(send("k-1", b"one").await);
+    send("k-1", b"one").await.unwrap();
+    assert_eq!(w.server.uploads().len(), 1);
+    assert_eq!(w.server.sent()[0].1["url"], "mxc://test/upload1");
+    // Another file is not taken for it, also under the same key.
+    send("k-1", b"two").await.unwrap();
+    send("k-2", b"one").await.unwrap();
+    assert_eq!(w.server.uploads().len(), 3);
 }
 
 #[tokio::test]

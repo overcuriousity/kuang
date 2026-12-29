@@ -290,6 +290,7 @@ fn known(
         ["room_keys", "version", ..] => {
             inner.backup.as_ref().map_or_else(|| refused(404, "M_NOT_FOUND"), |backup| reply(200, backup))
         }
+        ["room_keys", "keys", ..] if method == Method::GET => missing(),
         _ => reply(200, &json!({})),
     }
 }
