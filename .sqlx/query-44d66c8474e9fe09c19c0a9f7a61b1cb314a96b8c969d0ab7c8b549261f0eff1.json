@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO oc_users (username, display_name, is_admin, created_at) VALUES (?, 'Guests', 0, ?)\n         ON CONFLICT (username) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "44d66c8474e9fe09c19c0a9f7a61b1cb314a96b8c969d0ab7c8b549261f0eff1"
+}

@@ -177,3 +177,16 @@ fn only_root_needs_the_service_to_create_a_database_where_none_was_named() {
     }
     assert!(data.join("kuang.sqlite").exists());
 }
+
+#[test]
+fn the_account_of_the_guests_cannot_be_created_or_given_a_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    for args in [["add", "(guests)"], ["add", "(Guests)"], ["set-password", "(guests)"]] {
+        let out = user(dir.path(), &data, &args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("nobody can sign in to it; use another name."), "{stderr}");
+        assert!(out.stdout.is_empty() && !data.exists());
+    }
+}

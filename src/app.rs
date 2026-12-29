@@ -53,7 +53,7 @@ pub fn service(
     pool: SqlitePool,
     sandbox: Sandbox,
 ) -> Result<Service, Error> {
-    let store = Store::new(pool);
+    let store = Store::new(pool).owned_by(&settings.owner);
     let redactor = Redactor::new(secrets(cfg, &settings));
     let events = Events::new(EVENTS);
     let prompts = Prompts::load(data)?;

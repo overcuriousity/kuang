@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT alone AS \"alone: bool\" FROM threads WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "alone: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "threads",
+            "name": "alone"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "34b9bddf6dc17fa1f30ae29bc4c0e2bfff622ae0afb0fdb079b52e8d2ff18ebe"
+}

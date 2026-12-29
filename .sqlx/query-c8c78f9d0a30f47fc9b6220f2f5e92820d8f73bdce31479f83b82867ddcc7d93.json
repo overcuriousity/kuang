@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE outbox SET state = 'waiting', tries = tries + 1, next_at = ?, error = ?\n             WHERE id = ? AND state IN ('waiting','sending')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "c8c78f9d0a30f47fc9b6220f2f5e92820d8f73bdce31479f83b82867ddcc7d93"
+}

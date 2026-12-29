@@ -12,7 +12,8 @@ use crate::engine::{TEXT_CUT_OFF, asks_to_go_on};
 use crate::error::Error;
 
 impl Store {
-    /// What the model sees in this run: a message queued behind it is left out.
+    /// What the model sees in this run: a message queued behind it is left out, and in a thread whose runs are alone all
+    /// that is not its own.
     pub async fn context(&self, run: &Run) -> Result<Conversation, Error> {
         self.conversation(run.thread_id, run.id).await
     }
@@ -93,10 +94,16 @@ impl Store {
         )
         .fetch_one(&mut *tx)
         .await?;
+        let alone = sqlx::query_scalar!(r#"SELECT alone AS "alone: bool" FROM threads WHERE id = ?"#, thread)
+            .fetch_one(&mut *tx)
+            .await?;
+        // Whoever writes in a group is not shown what others have asked there.
+        let first_run = if alone { last_run } else { 0 };
         let summary = sqlx::query_as!(
             Summary,
-            r#"SELECT content, outside AS "outside: bool" FROM summaries WHERE thread_id = ? AND active"#,
-            thread
+            r#"SELECT content, outside AS "outside: bool" FROM summaries WHERE thread_id = ? AND active AND NOT ?"#,
+            thread,
+            alone
         )
         .fetch_optional(&mut *tx)
         .await?;
@@ -105,8 +112,10 @@ impl Store {
             r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
                       tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
                       outside AS "outside: bool", correction AS "correction: bool", created_at AS "created_at: OffsetDateTime"
-               FROM messages WHERE thread_id = ? AND run_id <= ? AND archived_at IS NULL ORDER BY run_id, id"#,
+               FROM messages WHERE thread_id = ? AND run_id BETWEEN ? AND ? AND archived_at IS NULL
+               ORDER BY run_id, id"#,
             thread,
+            first_run,
             last_run
         )
         .fetch_all(&mut *tx)

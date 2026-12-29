@@ -123,7 +123,12 @@ async fn free_name(db: &mut SqliteConnection, user: i64, now: OffsetDateTime) ->
         now.hour(),
         now.minute()
     );
-    let mut name = base.clone();
+    unused_name(db, user, &base).await
+}
+
+/// This name, or with a number after it when the user has a thread of that name.
+pub(super) async fn unused_name(db: &mut SqliteConnection, user: i64, base: &str) -> Result<String, Error> {
+    let mut name = base.to_owned();
     let mut n = 1;
     while sqlx::query!("SELECT id FROM threads WHERE user_id = ? AND name = ? AND origin <> 'worker'", user, name)
         .fetch_optional(&mut *db)

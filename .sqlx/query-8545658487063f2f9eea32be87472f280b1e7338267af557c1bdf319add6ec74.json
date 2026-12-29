@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\",\n                  password_hash IS NOT NULL OR EXISTS (SELECT 1 FROM oc_oidc_identities WHERE user_id = oc_users.id)\n                  OR EXISTS (SELECT 1 FROM oc_passkeys WHERE user_id = oc_users.id) AS \"is_used!: bool\"\n           FROM oc_users WHERE username = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "oc_users",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "is_used!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "8545658487063f2f9eea32be87472f280b1e7338267af557c1bdf319add6ec74"
+}

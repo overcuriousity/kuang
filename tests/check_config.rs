@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use kuang::config::{Checks, DecisionSettings, Embeddings, Memory, Roles, Settings};
+use kuang::config::{Checks, DecisionSettings, Embeddings, Memory, Roles, Settings, TrustNewIdentities};
 
 const BACKEND: &str = r#"
 [[app.backends]]
@@ -467,4 +467,111 @@ fn the_example_shows_the_settings_of_memory_and_skills_with_their_defaults() {
     let shown = shown.memory.embeddings.unwrap();
     let defaults = |e: &Embeddings| (e.batch, e.max_chars, e.min_similarity, e.merge_similarity);
     assert_eq!(defaults(&shown), defaults(&least));
+}
+
+const MATRIX: &str = r#"
+[app.matrix]
+homeserver = "https://matrix.example.org"
+user_id = "@kuang:example.org"
+owners = ["@alice:example.org"]
+"#;
+
+const SIGNAL: &str = r#"
+[app.signal]
+account = "+4915112345678"
+owners = ["+4915187654321", "0a1b2c3d-0000-4000-8000-00000000000f"]
+"#;
+
+const TRANSCRIPTION: &str = r#"
+[app.transcription]
+base_url = "http://127.0.0.1:8082/v1"
+model = "whisper-1"
+"#;
+
+fn assert_each_refused(section: &str, cases: &[(&str, &str, &str)]) {
+    for (from, to, sentence) in cases {
+        assert!(section.contains(from), "{from}");
+        assert_refused(&config("owner = \"alice\"", &format!("{BACKEND}{}", section.replace(from, to))), sentence);
+    }
+}
+
+#[test]
+fn a_messenger_needs_only_its_account_and_an_owner() {
+    let dir = tempdir();
+    let out = run(dir.path(), &config("owner = \"alice\"", &format!("{BACKEND}{MATRIX}{SIGNAL}{TRANSCRIPTION}")));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn a_messenger_without_an_owner_is_refused() {
+    let nobody = "Add your own Matrix ID to app.matrix.owners, or nobody can write to Kuang there.";
+    let owners = "owners = [\"@alice:example.org\"]";
+    assert_each_refused(MATRIX, &[(owners, "owners = []", nobody), (owners, "", nobody)]);
+    let nobody = "Add your own number or ACI to app.signal.owners, or nobody can write to Kuang there.";
+    let owners = "owners = [\"+4915187654321\", \"0a1b2c3d-0000-4000-8000-00000000000f\"]";
+    assert_each_refused(SIGNAL, &[(owners, "owners = []", nobody), (owners, "", nobody)]);
+}
+
+#[test]
+fn a_messenger_that_cannot_be_used_is_refused() {
+    let no_id = "app.matrix.owners has alice, which is not a Matrix ID";
+    assert_each_refused(
+        MATRIX,
+        &[
+            ("https://", "ftp://", "app.matrix.homeserver must start with http:// or https://."),
+            ("https://", "https://me:hunter2@", "app.matrix.homeserver must not have a user name or password in it"),
+            ("@kuang:example.org", "kuang", "Set app.matrix.user_id to the Matrix ID of Kuang"),
+            ("@alice:example.org", "alice", no_id),
+            ("owners =", "guests = [\"@bob\"]\nowners =", "app.matrix.guests has @bob, which is not a Matrix ID"),
+            ("owners =", "groups = [\"#all:example.org\"]\nowners =", "app.matrix.groups has #all:example.org"),
+            ("owners =", "ownrs = []\nowners =", "ownrs"),
+        ],
+    );
+    assert_each_refused(
+        SIGNAL,
+        &[
+            ("+4915112345678", "015112345678", "Set app.signal.account to the number of Kuang"),
+            ("+4915187654321", "+49 151 87654321", "app.signal.owners has +49 151 87654321, which is neither"),
+            ("0a1b2c3d", "0A1B2C3D", "nor an ACI in small letters"),
+            ("owners =", "command = \"\"\nowners =", "Set app.signal.command to the program signal-cli."),
+            ("owners =", "groups = [\"\"]\nowners =", "app.signal.groups has an empty entry"),
+            ("owners =", "trust_new_identities = \"never\"\nowners =", "on-first-use"),
+        ],
+    );
+    assert_each_refused(
+        TRANSCRIPTION,
+        &[
+            ("http://", "ftp://", "app.transcription.base_url must start with http:// or https://."),
+            ("http://", "http://me:hunter2@", "app.transcription.base_url must not have a user name or password"),
+            ("whisper-1", " ", "Set app.transcription.model to the name of a model."),
+            ("model =", "max_minutes = 0\nmodel =", "Set app.transcription.max_minutes to a number above zero."),
+        ],
+    );
+}
+
+#[test]
+fn the_account_of_the_guests_cannot_be_the_owner() {
+    assert_refused(&config("owner = \"(Guests)\"", BACKEND), "app.owner cannot be (guests)");
+}
+
+#[test]
+fn the_example_shows_the_settings_of_the_messengers_with_their_defaults() {
+    let app = &example()["app"];
+    let keys = |name: &str| app[name].as_table().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys("matrix"), ["groups", "guests", "homeserver", "owners", "password", "user_id"]);
+    assert_eq!(keys("signal"), ["account", "command", "groups", "guests", "owners", "trust_new_identities"]);
+    assert_eq!(keys("transcription"), ["api_key", "base_url", "language", "max_minutes", "model"]);
+    let shown: Settings = app.clone().try_into().unwrap();
+    shown.validate().unwrap();
+    let least: Settings = toml::from_str(&format!("{MATRIX}{SIGNAL}{TRANSCRIPTION}").replace("[app.", "[")).unwrap();
+    let signal = |settings: &Settings| {
+        let signal = settings.signal.clone().unwrap();
+        (signal.command, signal.guests, signal.groups, signal.trust_new_identities)
+    };
+    assert_eq!(signal(&shown), signal(&least));
+    assert_eq!(signal(&least).3, TrustNewIdentities::OnFirstUse);
+    let matrix = |settings: &Settings| settings.matrix.clone().map(|matrix| (matrix.guests, matrix.groups));
+    assert_eq!(matrix(&shown), matrix(&least));
+    let minutes = |settings: &Settings| settings.transcription.as_ref().map(|t| t.max_minutes);
+    assert_eq!((minutes(&shown), minutes(&least)), (Some(30), Some(30)));
 }

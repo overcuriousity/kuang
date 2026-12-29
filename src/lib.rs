@@ -2,6 +2,7 @@ pub mod api;
 pub mod app;
 pub mod background;
 pub mod beside_service;
+pub mod channels;
 pub mod checks;
 pub mod client;
 pub mod commands;

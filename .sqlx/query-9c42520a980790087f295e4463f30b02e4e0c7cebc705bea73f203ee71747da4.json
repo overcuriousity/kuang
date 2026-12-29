@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM outbox\n           WHERE chat_id = ? AND kind = 'answer' AND item IN (SELECT id FROM messages WHERE run_id = ? AND id < ?)\n           AND (state IN ('sending','sent') OR part > 0) LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9c42520a980790087f295e4463f30b02e4e0c7cebc705bea73f203ee71747da4"
+}

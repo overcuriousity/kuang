@@ -139,6 +139,18 @@ A check is a step of the run whose answer it is about, made after the answer and
 - Evidence of a guest's run is not for the owner: whatever reads `checks` for a person names `user_id`.
 - `tests/support` switches the checks off, because most tests count requests or queue replies. Tests about checks switch them on.
 
+## Matrix and Signal
+
+Each chat of a messenger has a thread (`chats`). What arrives is saved in `received` before anything is done with it, and what goes out in `outbox` before it is sent. So neither has to be passed on in memory, and a kill between two steps loses nothing.
+
+- `Store::receive` saves messages and the position after them in one transaction. A chat whose readers have changed is another chat, with another thread.
+- The chats of the owner belong to `app.owner`, and `Store::owned_by` tells the store who that is. All others belong to the account `(guests)`, which nobody may be able to sign in to: a new way to sign in has to refuse it, and to be known to `guests_account` in `src/store/chats.rs`.
+- `Store::collect` finds what a chat is to be told, so nobody else puts answers, approvals or failures into `outbox`. It makes the whole text, with "Correction:" or the question from the web before it, because a retry has to send the same.
+- `chats.told_run` is the last run that needs no more looks, and only passes runs that have ended, because a reminder can have a higher number than a run under way. `chats.told_message` only saves looking at a run that has said nothing new. That nothing is told twice is up to the unique key of `outbox`.
+- `Arrived` and `Parcel` in `src/channels/mod.rs` are saved as JSON. A change of their form needs a migration.
+- In a thread with `threads.alone`, the thread of a group, the model sees only the messages of the present run.
+- No query of an idle round may read all messages or runs; a test in `tests/channels_store.rs` looks at the plans.
+
 ## Commands
 
 - `cargo test`
@@ -155,6 +167,6 @@ A check is a step of the run whose answer it is about, made after the answer and
 | INT-01 | Tasks deleted more than 30 days ago are no longer listed, but stay in the database. | Purging them comes with the nightly work of stage 6. | planned |
 | LAY-01 | The chat has a thread list and one column. Stage 1 has no rail, search, facets or inspector. | Nothing here would fill them yet. | planned |
 | OPS-22 | The unit does not set `MemoryDenyWriteExecute`. | Programs the agent runs, such as Node, need writable and executable memory. | accepted |
-| SEC-16 | `deny.toml` allows BSL-1.0 for the crate `xxhash-rust` only. | `matrix-sdk` depends on it, and only the optional feature `matrix` compiles it. The owner allowed it; the licence is permissive. | planned |
+| SEC-16 | `deny.toml` allows BSL-1.0 for the crate `xxhash-rust` only. | `matrix-sdk` depends on it, which the default feature `matrix` compiles. The owner allowed it; the licence is permissive. | planned |
 | SEC-20 | The OIDC client in `oc-kit` v2026.12.2 follows `HTTPS_PROXY` from the environment. Every client of this repo is built with `no_proxy()`. | The client is built inside the kit, so the fix belongs there. | planned |
 | STK-10 | `jsonschema` stays at 0.20. | Later releases depend on `borrow-or-share`, whose licence MIT-0 is not on the list of SEC-16. | accepted |

@@ -1,15 +1,19 @@
 //! All SQL lives here. Each change is saved before the engine acts on it.
 
 pub mod changes;
+mod chats;
 mod checks;
 mod clean_files;
 pub mod drafts;
+mod files;
 mod firing;
 pub mod harvests;
 pub mod index;
 mod measure;
 pub mod memories;
 mod messages;
+mod outbox;
+mod received;
 mod runs;
 mod settings;
 mod settle;
@@ -21,12 +25,18 @@ mod turns;
 mod types;
 mod workers;
 
+use std::sync::Arc;
+
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
+pub use chats::Chat;
 pub use checks::*;
+pub use files::NewFile;
 pub use firing::*;
 pub use measure::*;
 pub(crate) use messages::{answer, final_answer, first_answer_stands};
+pub use outbox::{Outgoing, ParcelKind};
+pub use received::Received;
 pub(crate) use runs::STOPPED_WHILE_RUNNING;
 pub use settings::*;
 pub use settle::*;
@@ -45,12 +55,19 @@ pub struct Store {
     nudge: Nudge,
     /// As `nudge`, for the librarian.
     librarian_nudge: Nudge,
+    /// The username of the owner, to whom their chats in a messenger belong. Empty where none can arrive.
+    owner: Arc<str>,
 }
 
 impl Store {
     /// Only clones of it reach the same keeper and librarian. What is changed through another one is noticed late.
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool, nudge: Nudge::default(), librarian_nudge: Nudge::default() }
+        Self { pool, nudge: Nudge::default(), librarian_nudge: Nudge::default(), owner: "".into() }
+    }
+
+    /// Needed before [`Store::receive`].
+    pub fn owned_by(self, owner: &str) -> Self {
+        Self { owner: owner.trim().into(), ..self }
     }
 
     /// Has the keeper look at the workers. Whatever changes them through the store does so itself.

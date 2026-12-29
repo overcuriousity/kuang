@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT thread_id, told_message, told_run FROM chats WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "thread_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "told_message",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "told_message"
+          }
+        }
+      },
+      {
+        "name": "told_run",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "told_run"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d48b0e308b9c186a01a801f82d925bc77e510d728ce1217af72c071aafdefabf"
+}

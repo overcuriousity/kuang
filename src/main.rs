@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::Router;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
-use kuang::config::{APP, Settings};
+use kuang::config::{APP, GUESTS, Settings};
 use kuang::config_file::{deployment, read, settings};
 use kuang::sandbox::{self, Sandbox, policy};
 use kuang::service::Service;
@@ -125,6 +125,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::SandboxRun | Command::SandboxExec | Command::Client(_) => Err(Error::Impossible),
         Command::Eval(command) => eval::run(config, command).await.map(|()| ExitCode::SUCCESS),
         Command::User(UserCommand::Add { username, admin, display_name }) => {
+            may_sign_in(&username)?;
             let (pool, data) = open(config).await?;
             let pw = password::generate(20);
             let name = display_name.unwrap_or_else(|| username.clone());
@@ -133,6 +134,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             Ok(ExitCode::SUCCESS)
         }
         Command::User(UserCommand::SetPassword { username }) => {
+            may_sign_in(&username)?;
             let (pool, data) = open(config).await?;
             let Some(user) = users::by_username(&pool, &username).await? else {
                 return Err(OcError::BadRequest(format!(
@@ -146,6 +148,17 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Whoever could sign in as the guests would read what all of them have written.
+fn may_sign_in(username: &str) -> Result<(), Error> {
+    if username.trim().eq_ignore_ascii_case(GUESTS) {
+        return Err(OcError::BadRequest(format!(
+            "{GUESTS} is the account of the guests in Matrix and Signal, and nobody can sign in to it; use another name."
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 fn confinement(cfg: &OcConfig, settings: &Settings, config: Option<&Path>) -> Result<policy::Policy, Error> {

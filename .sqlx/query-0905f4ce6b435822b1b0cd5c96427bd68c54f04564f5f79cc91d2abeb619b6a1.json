@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO outbox (chat_id, kind, item, content, state, created_at) VALUES (?, ?, ?, ?, 'waiting', ?)\n         ON CONFLICT (chat_id, kind, item) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "0905f4ce6b435822b1b0cd5c96427bd68c54f04564f5f79cc91d2abeb619b6a1"
+}

@@ -1,0 +1,148 @@
+//! The chats of the messengers, each with a thread of its own.
+
+use oc_kit::OcError;
+use sqlx::SqliteConnection;
+use time::OffsetDateTime;
+
+use super::threads::unused_name;
+use super::{Origin, Store};
+use crate::channels::{Arrived, ChannelName, ChatKind};
+use crate::config::GUESTS;
+use crate::error::Error;
+use crate::tools::path::readable;
+
+/// Of a chat, in the name of its thread.
+const NAME_CHARS: usize = 80;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chat {
+    pub id: i64,
+    pub channel: ChannelName,
+    pub address: String,
+    /// Who could read there when it was made. A chat that has others now is another one, with another thread.
+    pub kind: ChatKind,
+    pub thread: i64,
+}
+
+impl Store {
+    pub async fn chat(&self, id: i64) -> Result<Chat, Error> {
+        find(&mut *self.pool.acquire().await?, id).await
+    }
+
+    /// The account that has the chats of everyone but the owner. It is made when there is none.
+    pub async fn guests_account(&self) -> Result<i64, Error> {
+        let mut tx = self.write().await?;
+        let guests = guests_account(&mut tx).await?;
+        tx.commit().await?;
+        Ok(guests)
+    }
+
+    async fn owner_account(&self, db: &mut SqliteConnection) -> Result<i64, Error> {
+        let owner = &*self.owner;
+        sqlx::query_scalar!(r#"SELECT id AS "id!" FROM oc_users WHERE username = ? AND disabled_at IS NULL"#, owner)
+            .fetch_optional(db)
+            .await?
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "There is no account for app.owner; create it with `kuang user add {owner} --admin`."
+                ))
+            })
+    }
+
+    /// The chat that the message is from. The first message makes it, with its thread.
+    pub(super) async fn chat_of(
+        &self,
+        db: &mut SqliteConnection,
+        channel: ChannelName,
+        arrived: &Arrived,
+        now: OffsetDateTime,
+    ) -> Result<i64, Error> {
+        let known = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM chats WHERE channel = ? AND address = ? AND kind = ?"#,
+            channel,
+            arrived.address,
+            arrived.kind
+        )
+        .fetch_optional(&mut *db)
+        .await?;
+        if let Some(known) = known {
+            return Ok(known);
+        }
+        let user = match arrived.kind {
+            ChatKind::Owner => self.owner_account(db).await?,
+            ChatKind::Guest | ChatKind::Group => guests_account(db).await?,
+        };
+        let origin = match channel {
+            ChannelName::Matrix => Origin::Matrix,
+            ChannelName::Signal => Origin::Signal,
+        };
+        // Others can choose it, and it is shown among the names of the owner's threads.
+        let name = Some(readable(&arrived.chat_name)).filter(|name| !name.is_empty());
+        let name: String = name.unwrap_or_else(|| readable(&arrived.address)).chars().take(NAME_CHARS).collect();
+        let name = unused_name(db, user, &format!("{}: {name}", channel.title())).await?;
+        let alone = arrived.kind == ChatKind::Group;
+        let thread = sqlx::query!(
+            "INSERT INTO threads (user_id, name, origin, alone, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            user,
+            name,
+            origin,
+            alone,
+            now,
+            now
+        )
+        .execute(&mut *db)
+        .await?
+        .last_insert_rowid();
+        let chat = sqlx::query!(
+            "INSERT INTO chats (channel, address, kind, thread_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            channel,
+            arrived.address,
+            arrived.kind,
+            thread,
+            now
+        )
+        .execute(db)
+        .await?;
+        Ok(chat.last_insert_rowid())
+    }
+}
+
+pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Chat, Error> {
+    sqlx::query_as!(
+        Chat,
+        r#"SELECT id AS "id!", channel AS "channel: ChannelName", address, kind AS "kind: ChatKind", thread_id AS thread
+           FROM chats WHERE id = ?"#,
+        id
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or(Error::Kit(OcError::NotFound))
+}
+
+/// Refused when somebody has an account of this name who can sign in, because they would read what all guests write.
+async fn guests_account(db: &mut SqliteConnection) -> Result<i64, Error> {
+    let now = OffsetDateTime::now_utc();
+    sqlx::query!(
+        "INSERT INTO oc_users (username, display_name, is_admin, created_at) VALUES (?, 'Guests', 0, ?)
+         ON CONFLICT (username) DO NOTHING",
+        GUESTS,
+        now
+    )
+    .execute(&mut *db)
+    .await?;
+    let account = sqlx::query!(
+        r#"SELECT id AS "id!",
+                  password_hash IS NOT NULL OR EXISTS (SELECT 1 FROM oc_oidc_identities WHERE user_id = oc_users.id)
+                  OR EXISTS (SELECT 1 FROM oc_passkeys WHERE user_id = oc_users.id) AS "is_used!: bool"
+           FROM oc_users WHERE username = ?"#,
+        GUESTS
+    )
+    .fetch_one(db)
+    .await?;
+    if account.is_used {
+        return Err(Error::Config(format!(
+            "Somebody can sign in to the account {GUESTS}, which Kuang needs for its guests; give theirs another name."
+        )));
+    }
+    Ok(account.id)
+}

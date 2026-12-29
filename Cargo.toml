@@ -37,7 +37,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate", "time", "json"] }
 thiserror = "2"
-time = { version = "0.3", features = ["formatting", "serde"] }
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 toml = "0.8"
@@ -51,6 +51,7 @@ utoipa-axum = "0.3"
 uuid = { version = "1", features = ["v4"] }
 
 [features]
+default = ["matrix"]
 matrix = ["dep:matrix-sdk"]
 
 [dev-dependencies]
@@ -66,6 +67,10 @@ unsafe_code = "forbid"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# Every test links all of matrix-sdk, whose debug info would fill the disk.
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = "thin"

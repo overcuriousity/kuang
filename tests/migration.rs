@@ -16,6 +16,7 @@ const STAGE_ONE: [&str; 6] = ["threads", "runs", "steps", "messages", "summaries
 const FIRST_OF_STAGE_TWO: i64 = 20_261_227_000_000;
 const FIRST_OF_STAGE_THREE: i64 = 20_261_228_000_000;
 const FIRST_OF_STAGE_FOUR: i64 = 20_261_229_000_000;
+const FIRST_OF_STAGE_FIVE: i64 = 20_261_230_000_000;
 
 /// The database as the server left it that had only the migrations before `first`, which are `count`.
 async fn before(dir: &std::path::Path, first: i64, count: usize) -> SqlitePool {
@@ -287,6 +288,55 @@ async fn a_stage_three_database_keeps_everything() {
 }
 
 #[tokio::test]
+async fn a_stage_four_database_keeps_everything() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = before(dir.path(), FIRST_OF_STAGE_FIVE, 5).await;
+    let alice = add_user(&pool, "alice").await;
+    let statements = format!(
+        r#"
+        INSERT INTO threads VALUES
+          (3, {alice}, 'Matrix: Alice', 'web', 22, '2026-12-29T10:00:00Z', '2026-12-29T10:05:00.5Z');
+        INSERT INTO runs (id, thread_id, kind, status, verdict, created_at, ended_at, looked_up) VALUES
+          (5, 3, 'chat', 'done', 'met', '2026-12-29T10:00:00Z', '2026-12-29T10:01:00Z', 1),
+          (6, 3, 'chat', 'waiting', 'unknown', '2026-12-29T10:02:00Z', NULL, 0);
+        INSERT INTO steps (id, run_id, seq, kind, status, name, call_id, input, started_at) VALUES
+          (11, 6, 1, 'tool', 'waiting', 'execute_shell', 'c1', '{{"command":"ls"}}', '2026-12-29T10:02:00Z');
+        INSERT INTO messages (id, thread_id, run_id, role, content, created_at) VALUES
+          (21, 3, 5, 'user', 'What grows?', '2026-12-29T10:00:00Z'),
+          (22, 3, 5, 'assistant', 'Moss.', '2026-12-29T10:01:00Z'),
+          (23, 3, 6, 'user', 'Look.', '2026-12-29T10:02:00Z');
+        INSERT INTO memories (id, content, sameness, state, source, run_id, created_at) VALUES
+          (31, 'Alice likes moss.', 'alice likes moss.', 'active', 'chat', 5, '2026-12-29T10:01:00Z');
+        INSERT INTO skills VALUES (41, 'water', 'active', NULL, '2026-12-29T10:01:00Z');
+        INSERT INTO changes VALUES (51, 'added', 'chat', 5, NULL, '2026-12-29T10:01:00Z');
+        INSERT INTO shown VALUES (5, 'memory', 31, 0, NULL, NULL, NULL);
+        "#
+    );
+    sqlx::raw_sql(AssertSqlSafe(statements)).execute(&pool).await.unwrap();
+    let mut old = Vec::new();
+    for table in ["threads", "runs", "steps", "messages", "memories", "skills", "changes", "runs_to_index"] {
+        let columns = columns(&pool, table).await;
+        old.push((table, rows(&pool, table, &columns).await, columns));
+    }
+    let old_indexes = indexes(&pool).await;
+    pool.close().await;
+
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+
+    for (table, old, columns) in old {
+        assert_eq!(rows(&pool, table, &columns).await, old, "{table}");
+    }
+    assert!(old_indexes.is_subset(&indexes(&pool).await));
+    let alone: Vec<bool> = sqlx::query_scalar("SELECT alone FROM threads").fetch_all(&pool).await.unwrap();
+    assert_eq!(alone, [false]);
+    let store = kuang::store::Store::new(pool.clone()).owned_by("alice");
+    assert_eq!(store.context(&store.run(6).await.unwrap()).await.unwrap().messages.len(), 3);
+    // Nobody is told in a messenger of what was there before.
+    assert_eq!(store.collect(time::OffsetDateTime::now_utc(), None).await.unwrap(), 0);
+    assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&pool).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn words_can_be_replaced_and_removed_without_their_text() {
     let dir = tempfile::tempdir().unwrap();
     let pool = kuang::db::open(dir.path()).await.unwrap();
@@ -330,6 +380,7 @@ async fn every_reference_names_a_table_that_is_there() {
         ("changed", "change_id", "changes"),
         ("changes", "run_id", "runs"),
         ("changes", "undoes", "changes"),
+        ("chats", "thread_id", "threads"),
         ("checks", "evidence_id", "evidence"),
         ("checks", "message_id", "messages"),
         ("checks", "run_id", "runs"),
@@ -339,11 +390,17 @@ async fn every_reference_names_a_table_that_is_there() {
         ("draft_runs", "run_id", "runs"),
         ("drafts", "version_id", "skill_versions"),
         ("evidence", "step_id", "steps"),
+        ("files", "message_id", "messages"),
+        ("files", "step_id", "steps"),
+        ("files", "thread_id", "threads"),
         ("harvests", "thread_id", "threads"),
         ("memories", "replaced_by", "memories"),
         ("memories", "run_id", "runs"),
         ("messages", "run_id", "runs"),
         ("messages", "thread_id", "threads"),
+        ("outbox", "chat_id", "chats"),
+        ("received", "chat_id", "chats"),
+        ("received", "message_id", "messages"),
         ("runs", "thread_id", "threads"),
         ("runs_to_index", "run_id", "runs"),
         ("shown", "run_id", "runs"),

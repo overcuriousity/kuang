@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT content, outside AS \"outside: bool\" FROM summaries WHERE thread_id = ? AND active",
+  "query": "SELECT content, outside AS \"outside: bool\" FROM summaries WHERE thread_id = ? AND active AND NOT ?",
   "describe": {
     "columns": [
       {
@@ -27,12 +27,12 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 2
     },
     "nullable": [
       false,
       false
     ]
   },
-  "hash": "2360076f5ca2c37a7987a4c9d3cc3975875ebefb10ec8951f9488a2de01e382b"
+  "hash": "e7be03bfc116da952984c1e0f9ad3d7db25fd0ca7fde29fd79146c927fbe98e9"
 }
