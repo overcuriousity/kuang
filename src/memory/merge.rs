@@ -15,7 +15,7 @@ use crate::llm::Pool;
 use crate::memory::asking::{Answer, Asker, NO_ANSWER, Question, is_an_example};
 use crate::memory::details::Details;
 use crate::memory::embed::Embedder;
-use crate::memory::librarian::{Did, Job};
+use crate::memory::librarian::{Did, Job, Planned};
 use crate::memory::search::similarity;
 use crate::memory::valid;
 use crate::store::Store;
@@ -47,6 +47,7 @@ pub struct MergeParts {
 
 pub struct Merges {
     parts: MergeParts,
+    planned: Planned<Step>,
 }
 
 /// What is to be done about the next memory.
@@ -68,7 +69,7 @@ struct Pair {
 
 impl Merges {
     pub fn new(parts: MergeParts) -> Self {
-        Self { parts }
+        Self { parts, planned: Planned::default() }
     }
 
     async fn step(&self, now: OffsetDateTime) -> Result<Option<Step>, Error> {
@@ -145,8 +146,8 @@ impl Merges {
         let [first, second] = shown.each_ref().map(|text| Details::of(text));
         let or_different = |is_sound: bool, relation| if is_sound { relation } else { Relation::Different };
         Some(match object["relation"].as_str()? {
-            FIRST_SAYS_ALL => or_different(first.has_all_of(&second), Relation::FirstSaysAll),
-            SECOND_SAYS_ALL => or_different(second.has_all_of(&first), Relation::SecondSaysAll),
+            FIRST_SAYS_ALL => or_different(first.says_all_of(&second), Relation::FirstSaysAll),
+            SECOND_SAYS_ALL => or_different(second.says_all_of(&first), Relation::SecondSaysAll),
             DIFFERENT => Relation::Different,
             BOTH_NEEDED => {
                 let text = self.merged(object["text"].as_str()?, most_chars);
@@ -172,11 +173,18 @@ impl Job for Merges {
     }
 
     async fn wants_model(&self, now: OffsetDateTime) -> Result<bool, Error> {
-        Ok(matches!(self.step(now).await?, Some(Step::Ask(_))))
+        let step = self.step(now).await?;
+        let asks = matches!(step, Some(Step::Ask(_)));
+        self.planned.keep(now, step);
+        Ok(asks)
     }
 
     async fn next(&self, now: OffsetDateTime) -> Result<Did, Error> {
-        match self.step(now).await? {
+        let step = match self.planned.take(now) {
+            Some(step) => step,
+            None => self.step(now).await?,
+        };
+        match step {
             None => return Ok(Did::Nothing),
             Some(Step::Alone(memory)) => self.parts.store.set_alone(memory).await?,
             Some(Step::Settled(beside)) => self.parts.store.set_compared(beside).await?,

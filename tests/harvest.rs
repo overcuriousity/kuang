@@ -235,6 +235,22 @@ async fn facts_are_saved_with_the_stretch() {
 }
 
 #[tokio::test]
+async fn a_fact_names_the_run_in_which_it_was_said() {
+    let b = bench().await;
+    let thread = b.thread("a").await;
+    let mut runs = Vec::new();
+    for text in ["I live in Bonn, near the river.", "What time is it?", "I have two cats at home."] {
+        runs.push(b.say(thread, &[User(text), Kuang("Nice.")]).await);
+    }
+    b.answers(&[("The user has two cats.", "I have two cats"), ("The user lives in Bonn.", "I live in Bonn")]);
+    b.finish(LATER).await;
+    let of: Vec<_> = memories(&b.t.store).await.into_iter().map(|memory| (memory.content, memory.run_id)).collect();
+    let expected =
+        [("The user has two cats.".to_owned(), Some(runs[2])), ("The user lives in Bonn.".to_owned(), Some(runs[0]))];
+    assert_eq!(of, expected);
+}
+
+#[tokio::test]
 async fn every_message_is_read_once_also_in_a_long_conversation() {
     let mut b = bench().await;
     b.server.follow(nothing_found);

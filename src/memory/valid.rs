@@ -159,13 +159,18 @@ pub(crate) fn unmarked(content: &str) -> Cow<'_, str> {
 /// have too much around them. Messages of others and those that Kuang has written in the owner's place do not count,
 /// but whose thread it is has to be known by the caller.
 pub fn quoted_in(quote: &str, messages: &[Message]) -> Option<String> {
+    quoted_from(quote, messages).map(|(_, words)| words)
+}
+
+/// As [`quoted_in`], with the message that has them.
+pub(crate) fn quoted_from<'a>(quote: &str, messages: &'a [Message]) -> Option<(&'a Message, String)> {
     let quote: Vec<char> = Folded::new(quote.trim_matches(is_around_a_quote)).chars;
     let words = quote.split(|c| *c == ' ').filter(|word| word.iter().any(|c| c.is_alphanumeric())).count();
     if words == 0 || words < FEWEST_QUOTED_WORDS && quote.len() < SHORTEST_QUOTE {
         return None;
     }
     let own = messages.iter().filter(|message| message.role == Role::User && !message.hidden);
-    own.map(|message| typed(&message.content)).find_map(|text| around(&quote, text)).map(str::to_owned)
+    own.filter_map(|message| Some((message, around(&quote, typed(&message.content))?.to_owned()))).next()
 }
 
 fn is_around_a_quote(c: char) -> bool {

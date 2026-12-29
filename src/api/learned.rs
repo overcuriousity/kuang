@@ -88,7 +88,7 @@ struct MemoryView {
     why: Option<String>,
     /// Your own words for it.
     quote: Option<String>,
-    /// The run that has saved it.
+    /// The run that has saved it. Of one that was found later in a conversation, the run in which you said it.
     run: Option<i64>,
     replaced_by: Option<i64>,
     #[serde(with = "time::serde::rfc3339")]

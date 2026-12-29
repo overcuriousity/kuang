@@ -15,9 +15,9 @@ use time::OffsetDateTime;
 use crate::error::Error;
 use crate::llm::{LlmError, Pool, estimate};
 use crate::memory::asking::{Answer, Asker, NO_ANSWER, Question, is_an_example};
-use crate::memory::librarian::{Did, Job};
+use crate::memory::librarian::{Did, Job, Planned};
 use crate::memory::valid;
-use crate::store::harvests::{Harvested, Stretch, Unusable};
+use crate::store::harvests::{Harvested, HarvestedFact, Stretch, Unusable};
 use crate::store::memories::{NewMemory, Source};
 use crate::store::{Message, Role, Store};
 use crate::tools::path::readable;
@@ -56,6 +56,7 @@ pub struct Harvest {
     /// In bytes, what the model could read in time and within its limits. Only in memory, because it can be faster after
     /// a restart.
     most_bytes: AtomicUsize,
+    planned: Planned<Stretch>,
 }
 
 /// What a request has room for beside its other texts.
@@ -77,16 +78,11 @@ struct Line {
 
 impl Harvest {
     pub fn new(parts: HarvestParts) -> Self {
-        Self { parts, most_bytes: AtomicUsize::new(usize::MAX) }
+        Self { parts, most_bytes: AtomicUsize::new(usize::MAX), planned: Planned::default() }
     }
 
     fn room(&self, taken: u32, max_tokens: u32) -> Room {
-        let tokens = self.parts.backends.configs().map(|config| {
-            let left = config.context_size.saturating_sub(max_tokens.min(config.max_tokens)).saturating_sub(taken);
-            left.min(config.context_size / 2)
-        });
-        // The reverse of `estimate`.
-        let bytes = tokens.min().unwrap_or_default() as usize * 3;
+        let bytes = self.parts.backends.room(taken, max_tokens);
         Room { chars: MOST_CHARS, bytes: bytes.min(self.most_bytes.load(Ordering::Relaxed)).max(FEWEST_BYTES) }
     }
 
@@ -160,15 +156,15 @@ impl Harvest {
 
     /// `said` is what the owner has said in the stretch, the last first. Nothing if the fact is not fit to be a memory
     /// or is not in the owner's words: a small model also gives what only Kuang has said.
-    fn memory(&self, fact: Fact, said: &[Message]) -> Option<NewMemory> {
+    fn memory(&self, fact: Fact, said: &[Message]) -> Option<HarvestedFact> {
         // Reading the JSON can have uncovered a secret that was written with escapes.
         let content = valid::memory(&self.parts.redactor.clean_hidden(&fact.fact));
         let content = content.inspect_err(|why| tracing::debug!(why, "a harvested fact is not saved")).ok()?;
         if is_an_example(&self.parts.prompt, &content) {
             return None;
         }
-        let quote = valid::quoted_in(&self.parts.redactor.clean_hidden(&fact.quote), said)?;
-        Some(NewMemory {
+        let (message, quote) = valid::quoted_from(&self.parts.redactor.clean_hidden(&fact.quote), said)?;
+        let memory = NewMemory {
             content,
             source: Source::Harvest,
             // The words are the owner's, but the fact is what the model has made of them.
@@ -176,7 +172,8 @@ impl Harvest {
             outside: false,
             quote: Some(quote),
             asked: None,
-        })
+        };
+        Some(HarvestedFact { memory, run: message.run_id })
     }
 }
 
@@ -186,13 +183,18 @@ impl Job for Harvest {
     }
 
     async fn wants_model(&self, now: OffsetDateTime) -> Result<bool, Error> {
-        Ok(self.parts.store.harvest_due(&self.parts.owner, 1, now).await?.is_some())
+        let stretch = self.parts.store.harvest_due(&self.parts.owner, MOST_CHARS, now).await?;
+        let asks = stretch.is_some();
+        self.planned.keep(now, stretch);
+        Ok(asks)
     }
 
     async fn next(&self, now: OffsetDateTime) -> Result<Did, Error> {
-        let Some(stretch) = self.parts.store.harvest_due(&self.parts.owner, MOST_CHARS, now).await? else {
-            return Ok(Did::Nothing);
+        let stretch = match self.planned.take(now) {
+            Some(stretch) => stretch,
+            None => self.parts.store.harvest_due(&self.parts.owner, MOST_CHARS, now).await?,
         };
+        let Some(stretch) = stretch else { return Ok(Did::Nothing) };
         self.read(stretch, now).await?;
         Ok(Did::Something)
     }

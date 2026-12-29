@@ -53,6 +53,15 @@ pub struct Harvested {
     pub usage: Usage,
 }
 
+/// One of the facts.
+#[derive(Debug, Clone)]
+pub struct HarvestedFact {
+    /// As [`Store::add_memory`] wants it.
+    pub memory: NewMemory,
+    /// In which the owner has said it.
+    pub run: i64,
+}
+
 /// Why it has made nothing of it.
 #[derive(Debug, Clone)]
 pub struct Unusable {
@@ -229,11 +238,11 @@ impl Store {
     }
 
     /// Saves the facts and that the stretch was read, all at once. False, with nothing saved, when it was read in the
-    /// meantime. The facts are as [`Store::add_memory`] wants them.
+    /// meantime.
     pub async fn end_harvest(
         &self,
         stretch: &Stretch,
-        facts: Vec<NewMemory>,
+        facts: Vec<HarvestedFact>,
         harvested: Harvested,
         now: OffsetDateTime,
     ) -> Result<bool, Error> {
@@ -242,8 +251,11 @@ impl Store {
             return Ok(false);
         }
         let mut saved = 0;
-        for fact in facts {
-            saved += i64::from(matches!(add(&mut tx, fact, None, now).await?, Added::New(_)));
+        for HarvestedFact { memory, run } in facts {
+            if let Added::New(memory) = add(&mut tx, memory, None, now).await? {
+                sqlx::query!("UPDATE memories SET run_id = ? WHERE id = ?", run, memory.id).execute(&mut *tx).await?;
+                saved += 1;
+            }
         }
         let Harvested { found, backend, usage } = harvested;
         let found = i64::try_from(found).unwrap_or(i64::MAX);

@@ -38,8 +38,8 @@ const PROMPT: &str = include_str!("../prompts/merge.txt");
 
 const DOG: &str = "The user has a dog called Bello.";
 const BELLO: &str = "The dog of the user, Bello, is 7 years old.";
-/// Has no more names and numbers than the first one, so either can go.
-const OWNED: &str = "The user is the owner of the dog Bello.";
+/// Neither has a name, a number or another word that says something and that the other one lacks, so either can go.
+const OWNED: &str = "The user owns the dog Bello.";
 const BOTH: &str = "The user has a dog called Bello, who is 7 years old.";
 
 /// Directions of vectors. The first two are near each other, the third is near none of them.
@@ -591,6 +591,25 @@ async fn what_goes_has_no_name_or_number_that_would_be_lost() {
         ("The user has a doctor.", doctor, "first_says_all", "", false),
         ("Weber is the doctor of the user.", "The doctor is called Weber.", "first_says_all", "", true),
         ("The user moved in 2019.", "Moved on the 3. May 2019.", "first_says_all", "", false),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn what_goes_has_no_other_word_that_the_one_that_stays_has_another_for() {
+    let (green, black) = ("The user likes green tea.", "The user likes black tea.");
+    let nurse = "The user works as a nurse at a hospital in Bonn.";
+    assert_merges(&[
+        (green, black, "first_says_all", "", false),
+        (green, black, "second_says_all", "", false),
+        (nurse, "The user is a teacher.", "first_says_all", "", false),
+        ("The user likes black tea with milk.", black, "first_says_all", "", true),
+        // In whatever form.
+        ("The user often drinks black teas.", "The user drinking black tea.", "first_says_all", "", true),
+        // One that only holds the sentence together, but not two.
+        ("Weber is the doctor of the user.", "The doctor is called Weber.", "first_says_all", "", true),
+        ("Weber is the doctor of the user.", "The strict doctor is called Weber.", "first_says_all", "", false),
+        ("Die Nutzerin mag Tee.", "Die Nutzerin mag schwarzen, starken Tee.", "first_says_all", "", false),
     ])
     .await;
 }

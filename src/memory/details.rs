@@ -10,6 +10,8 @@ use crate::memory::valid::is_without_spaces;
 const SHORTEST_COUNTED: usize = 5;
 /// So many are needed to make one sentence of two.
 const MOST_NEW_WORDS: usize = 2;
+/// The same is often said with another verb.
+const MOST_MISSING_WORDS: usize = 1;
 /// Of the characters of a script without capitals, one of so many may be new.
 const NEW_CHARS: usize = 10;
 /// A short word with a capital before a full stop is more often a title or an initial than the end of a sentence.
@@ -74,12 +76,22 @@ impl Details {
         other.numbers.is_subset(&self.numbers) && other.names.is_subset(&self.words)
     }
 
+    /// Whether this text can take the place of the other one. No word that says something may be missing, except for one
+    /// that nothing stands here for: `called` may be, but not `black` where this text says `green`.
+    pub(super) fn says_all_of(&self, other: &Self) -> bool {
+        let missing = other.others.iter().filter(|word| !self.has_form_of(word)).count();
+        let has_others = || self.others.iter().any(|word| !other.has_form_of(word));
+        self.has_all_of(other) && (missing == 0 || missing <= MOST_MISSING_WORDS && !has_others())
+    }
+
+    fn has_form_of(&self, word: &str) -> bool {
+        self.words.iter().any(|other| is_start_of(word, other) || is_start_of(other, word))
+    }
+
     /// Whether this text can take the place of both of the others.
     pub(super) fn joins(&self, both: [&Self; 2]) -> bool {
         let is_known = |word: &String| both.iter().any(|one| one.words.contains(word));
-        let is_form = |word: &String| {
-            both.iter().any(|one| one.words.iter().any(|other| is_start_of(word, other) || is_start_of(other, word)))
-        };
+        let is_form = |word: &String| both.iter().any(|one| one.has_form_of(word));
         let is_new = |letter: &&String| !both.iter().any(|one| one.letters.contains(letter));
         both.iter().all(|one| self.has_all_of(one))
             && self.numbers.iter().all(|number| both.iter().any(|one| one.numbers.contains(number)))
