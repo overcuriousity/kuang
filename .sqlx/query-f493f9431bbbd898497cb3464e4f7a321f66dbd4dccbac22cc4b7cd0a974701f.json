@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE outbox SET state = 'failed' WHERE id = ? AND state = 'discarded' AND error IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "f493f9431bbbd898497cb3464e4f7a321f66dbd4dccbac22cc4b7cd0a974701f"
+}

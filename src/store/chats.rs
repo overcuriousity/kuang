@@ -24,6 +24,19 @@ pub struct Chat {
     pub thread: i64,
 }
 
+/// A chat as the owner is shown it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownChat {
+    pub chat: Chat,
+    /// Of its thread, which begins with that of the messenger.
+    pub name: String,
+    /// How many entries of the outbox wait.
+    pub waiting: u32,
+    /// Why the first of them has not gone, and when it is tried again.
+    pub error: Option<String>,
+    pub next_at: Option<OffsetDateTime>,
+}
+
 /// A chat for which something waits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Due {
@@ -37,6 +50,29 @@ pub struct Due {
 impl Store {
     pub async fn chat(&self, id: i64) -> Result<Chat, Error> {
         find(&mut *self.pool.acquire().await?, id).await
+    }
+
+    pub async fn known_chats(&self) -> Result<Vec<KnownChat>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT c.id AS "id!", c.channel AS "channel: ChannelName", c.address, c.kind AS "kind: ChatKind",
+                      c.thread_id AS thread, t.name, w.count AS "waiting: u32", o.error AS "error?",
+                      o.next_at AS "next_at?: OffsetDateTime"
+               FROM chats c JOIN threads t ON t.id = c.thread_id
+               LEFT JOIN (SELECT chat_id, MIN(id) AS first, COUNT(*) AS count FROM outbox
+                          WHERE state IN ('waiting','sending') GROUP BY chat_id) w ON w.chat_id = c.id
+               LEFT JOIN outbox o ON o.id = w.first
+               ORDER BY c.id"#
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let known = rows.into_iter().map(|row| KnownChat {
+            chat: Chat { id: row.id, channel: row.channel, address: row.address, kind: row.kind, thread: row.thread },
+            name: row.name,
+            waiting: row.waiting.unwrap_or_default(),
+            error: row.error,
+            next_at: row.next_at,
+        });
+        Ok(known.collect())
     }
 
     pub(crate) async fn last_sender(&self, chat: i64) -> Result<Option<String>, Error> {

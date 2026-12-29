@@ -1,0 +1,26 @@
+<div class="kg-verify{% if is_open() %} kg-verify--open{% endif %}" id="kg-verification"{% if is_swapped %} hx-swap-oob="true"{% endif %}>
+{%- for (person, trust) in people %}
+  <p class="kg-text">{{ person }}: {% match trust %}{% when Trust::Unverified %}Not verified yet, so Kuang answers every device of this account.{% when Trust::Verified %}Verified. Kuang only answers devices that you have signed.{% when Trust::Changed %}This account has other keys than those that you have verified, so Kuang does not answer its encrypted messages. If you have changed them yourself, verify Kuang again.{% endmatch %}</p>
+{%- endfor %}
+{%- for check in latest %}
+  <div class="kg-check">
+    {%- if !check.stage.is_over() %}
+    <p class="kg-text oc-secondary">{{ check.person }} has started a verification{% if let Some(device) = check.device %} on the device {{ device }}{% endif %}.</p>
+    {%- endif %}
+    {%- if let Some(emoji) = Self::emoji(check.stage) %}
+    <p class="kg-task__content" id="ask-{{ check.id }}">Does your client show the same emoji in the same order?</p>
+    <ol class="kg-emoji" role="list">
+    {%- for one in emoji %}
+      <li><span aria-hidden="true">{{ one.symbol }}</span>{{ one.name }}</li>
+    {%- endfor %}
+    </ol>
+    <form class="kg-buttons" method="post" action="/connections/verification/{{ check.id }}" aria-labelledby="ask-{{ check.id }}">
+      <button type="submit" class="oc-btn oc-btn--primary" id="same-{{ check.id }}" name="same" value="yes">They match</button>
+      <button type="submit" class="oc-btn" id="other-{{ check.id }}" name="same" value="no">They differ</button>
+    </form>
+    {%- else %}
+    <p>{% match check.stage %}{% when Stage::Agreeing %}The emoji are on their way.{% when Stage::Confirmed %}You have confirmed it here. Confirm it in your client too.{% when Stage::Verified %}Both sides have confirmed it.{% when Stage::Ended with (sentence) %}{{ sentence }}{% when _ %}{% endmatch %}</p>
+    {%- endif %}
+  </div>
+{%- endfor %}
+</div>

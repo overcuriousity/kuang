@@ -1,15 +1,18 @@
 //! What goes out to the chats of a messenger, from before it is sent until it has gone or was given up.
 
+use serde::Serialize;
 use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::OffsetDateTime;
+use utoipa::ToSchema;
 
 use super::{Due, Store, collect};
 use crate::channels::{ChannelName, ChatKind, Parcel};
 use crate::error::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum ParcelKind {
     Answer,
     /// Of an answer that was sent.
@@ -34,6 +37,19 @@ pub struct Outgoing {
     pub part: u32,
     pub tries: u32,
     pub created_at: OffsetDateTime,
+}
+
+/// An entry that was given up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedParcel {
+    pub id: i64,
+    pub chat: i64,
+    pub kind: ParcelKind,
+    pub parcel: Parcel,
+    /// Whether some of its parts have gone.
+    pub is_begun: bool,
+    pub error: String,
+    pub failed_at: Option<OffsetDateTime>,
 }
 
 impl Store {
@@ -193,6 +209,31 @@ impl Store {
         Ok(done.rows_affected() == 1)
     }
 
+    /// The newest ones that have failed, and how many there are in all.
+    pub async fn failed_parcels(&self, most: u32) -> Result<(Vec<FailedParcel>, u32), Error> {
+        let rows = sqlx::query!(
+            r#"SELECT id AS "id!", chat_id, kind AS "kind: ParcelKind", content AS "content: Json<Parcel>",
+                      part AS "part: u32", error, ended_at AS "ended_at: OffsetDateTime"
+               FROM outbox WHERE state = 'failed' ORDER BY id DESC LIMIT ?"#,
+            most
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let all = sqlx::query_scalar!(r#"SELECT COUNT(*) AS "count!: u32" FROM outbox WHERE state = 'failed'"#)
+            .fetch_one(&self.pool)
+            .await?;
+        let failed = rows.into_iter().map(|row| FailedParcel {
+            id: row.id,
+            chat: row.chat_id,
+            kind: row.kind,
+            parcel: row.content.0,
+            is_begun: row.part > 0,
+            error: row.error.unwrap_or_default(),
+            failed_at: row.ended_at,
+        });
+        Ok((failed.collect(), all))
+    }
+
     /// Has one that has failed sent after all. False when it has not failed.
     pub async fn retry(&self, parcel: i64) -> Result<bool, Error> {
         let now = OffsetDateTime::now_utc();
@@ -215,6 +256,18 @@ impl Store {
         let done = sqlx::query!("UPDATE outbox SET state = 'discarded' WHERE id = ? AND state = 'failed'", parcel)
             .execute(&self.pool)
             .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Undoes [`Store::discard`]. False when nothing with a failure was discarded.
+    pub async fn restore_parcel(&self, parcel: i64) -> Result<bool, Error> {
+        // One that was dropped because it is no longer true is dropped again before it is sent.
+        let done = sqlx::query!(
+            "UPDATE outbox SET state = 'failed' WHERE id = ? AND state = 'discarded' AND error IS NOT NULL",
+            parcel
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(done.rows_affected() == 1)
     }
 }

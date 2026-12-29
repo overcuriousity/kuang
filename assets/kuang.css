@@ -217,6 +217,14 @@ section > .kg-reply h3 { font-size: inherit; }
 .kg-item > * { min-width: 0; overflow-wrap: anywhere; }
 .kg-given { display: flex; flex-direction: column; gap: var(--space-2); }
 :is(section, details) > .kg-given { margin-top: var(--space-2); }
+.kg-verify { display: flex; flex-direction: column; gap: var(--space-3); margin-top: var(--space-2); }
+/* As high as with the emoji, so that nothing below moves when they come. */
+.kg-verify--open { min-height: 15rem; }
+@container app (max-width: 48rem) { .kg-verify--open { min-height: 22rem; } }
+.kg-check { display: flex; flex-direction: column; gap: var(--space-2); }
+.kg-emoji { display: grid; grid-template-columns: repeat(auto-fit, minmax(4.5rem, 1fr)); gap: var(--space-2); margin: 0; padding: 0; list-style: none; text-align: center; font-size: var(--text-micro); }
+.kg-emoji > li { display: flex; flex-direction: column; align-items: center; gap: var(--space-1); min-width: 0; overflow-wrap: anywhere; }
+.kg-emoji > li > span { font-size: 2rem; line-height: 1.25; }
 .kg-waits { float: right; color: var(--color-warning); font-weight: 500; }
 /* Each changed line also begins with a sign. */
 .kg-diff > :is(ins, del) { text-decoration: none; }

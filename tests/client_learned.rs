@@ -1,4 +1,4 @@
-//! `kuang memory`, `kuang skills` and the memory line of `kuang status`, as processes against the real server.
+//! `kuang memory`, `kuang skills`, `kuang connections` and the memory line of `kuang status`, as processes against the real server.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -11,6 +11,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
+#[cfg(feature = "matrix")]
+use kuang::channels::{Channel, ChannelName, Checking, Emoji, Stage, State, Trust, Verification};
 use kuang::config::Settings;
 use kuang::store::memories::{Added, Memory, MemoryState, NewMemory, Relation, Source};
 use kuang::store::skills::{AddedVersion, NewVersion};
@@ -18,6 +20,8 @@ use kuang::store::{NewMessage, Role, RunStatus, Store};
 use oc_kit::config::OcConfig;
 use serde_json::{Value, json};
 use support::api::token;
+#[cfg(feature = "matrix")]
+use support::fake_channel::FakeChannel;
 use support::{App, app_with};
 use time::OffsetDateTime;
 
@@ -447,4 +451,40 @@ async fn with_memory_off_the_list_says_so_and_no_message_is_waited_for() {
     let table = "NUMBER  FROM  TEXT\n1       chat  The user grows tomatoes.\n";
     assert_eq!(said, format!("Memory is off in the configuration.\n\n{table}"));
     assert_eq!(s.client.says(&["memory", "search", "beans"]).await, "Nothing found. Try other words.\n");
+}
+
+#[tokio::test]
+#[cfg(feature = "matrix")]
+async fn the_messengers_are_listed_with_what_the_owner_can_do() {
+    let config = "homeserver = 'https://example.org'\nuser_id = '@kuang:example.org'\nowners = ['@a:example.org']";
+    let s = setup_with(|settings| settings.matrix = Some(toml::from_str(config).unwrap())).await;
+    let said = s.client.says(&["connections"]).await;
+    let off = "Signal: off\n  Not set up. To write to Kuang from Signal, fill in [app.signal] in config.toml and start \
+               Kuang again.\n";
+    assert_eq!(said, format!("Matrix: starting\n{off}"));
+
+    let channel = FakeChannel::new(ChannelName::Matrix);
+    let since = time::macros::datetime!(2026-12-29 10:00 UTC);
+    channel.is(State::Connected { since, hint: Some("Look\u{1b}[2J at\nthis.".into()) }, None);
+    let person = "@a:example.org".to_owned();
+    let stage = Stage::Comparing(vec![Emoji { symbol: "🐶", name: "Dog" }, Emoji { symbol: "🔑", name: "Key" }]);
+    let latest = vec![Checking { id: 7, person: person.clone(), device: None, stage }];
+    channel.verifies(Verification { people: vec![(person, Trust::Unverified)], latest });
+    s.app.st.service.attach(vec![channel.clone() as std::sync::Arc<dyn Channel>]);
+    let said = s.client.says(&["connections"]).await;
+    let page = format!("http://{}/connections", s.client.host);
+    assert_eq!(
+        said,
+        format!(
+            "Matrix: connected since 2026-12-29 10:00 UTC\n  Look[2J at this.\n  @a:example.org: not verified, so \
+             every device is answered\n  Verification by @a:example.org: 🐶 Dog, 🔑 Key. Say whether they match at \
+             {page}\n{off}"
+        )
+    );
+    assert_eq!(channel.answers(), []);
+    let said = s.client.says(&["connections", "--json"]).await;
+    assert_eq!(serde_json::from_str::<Value>(&said).unwrap(), s.json("/connections").await);
+
+    s.client.login(&token(&s.app, "eve").await).await;
+    assert!(s.client.fails(&["connections"]).await.contains("do not have access"));
 }

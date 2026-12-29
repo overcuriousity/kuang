@@ -2,6 +2,7 @@
 
 mod chat;
 mod config;
+mod connections;
 mod file;
 mod follow;
 mod http;
@@ -59,6 +60,12 @@ pub enum Command {
         /// List the completed ones too.
         #[arg(long)]
         all: bool,
+        /// Print the answer of the server as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show how Matrix and Signal are, with their chats and what was not sent. For the owner only.
+    Connections {
         /// Print the answer of the server as JSON.
         #[arg(long)]
         json: bool,
@@ -163,6 +170,7 @@ async fn carry_out(command: Command) -> Result<Outcome, Error> {
         Command::Logout => logout()?,
         Command::File { id, output } => interrupts.guard(file::file(id, output)).await?,
         Command::Tasks { all, json } => interrupts.guard(tasks::tasks(all, json)).await?,
+        Command::Connections { json } => interrupts.guard(connections::connections(json)).await?,
         Command::Memory { action, json } => interrupts.guard(memory::memory(action, json)).await?,
         Command::Skills { action, json } => interrupts.guard(skills::skills(action, json)).await?,
         Command::Status { json } => interrupts.guard(status::status(json)).await?,

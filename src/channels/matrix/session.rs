@@ -20,11 +20,12 @@ use matrix_sdk::ruma::api::client::session::login::v3::{LoginInfo, Password, Req
 use matrix_sdk::ruma::api::client::uiaa::{MatrixUserIdentifier, UserIdentifier};
 use matrix_sdk::ruma::events::secret::request::SecretName;
 use matrix_sdk::store::{RoomLoadSettings, StateStoreDataKey};
-use matrix_sdk::{Client, ClientBuilder, SqliteCryptoStore};
+use matrix_sdk::{Client, ClientBuilder, SqliteCryptoStore, ThreadingSupport};
+use matrix_sdk_base::{BaseClient, DmRoomDefinition};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-use super::rescue::{Rescued, Unread, is_of_whole_sync};
+use super::rescue::{Rescued, Unread, is_of_whole_sync, stores};
 use super::{Broken, Inner, LONG_REST, Refused, Trouble, lock, pause};
 
 const SESSION: &str = "session.json";
@@ -44,6 +45,9 @@ const CONFIRMED: Duration = Duration::from_secs(10);
 
 pub(super) struct Opened {
     pub client: Client,
+    /// The part of the client that has its keys. The SDK gives it out only to its own tests, but by it alone a stranger
+    /// who wants to verify Kuang gets no answer.
+    pub base: BaseClient,
     /// The SDK has not synced with this store yet, so it needs the state of all rooms.
     pub is_new: bool,
     /// Not with a saved session.
@@ -312,7 +316,9 @@ impl Inner {
             }
             None => None,
         };
-        let client = self.builder()?.sqlite_store(&store, None).build().await.map_err(|error| self.unusable(&error))?;
+        let stores = stores(&store).boxed().await.map_err(|error| self.unusable(&error))?;
+        let base = BaseClient::new(stores, ThreadingSupport::Disabled, DmRoomDefinition::default());
+        let client = self.builder()?.base_client(base.clone()).build().await.map_err(|error| self.unusable(&error))?;
         // What the databases have beside them gets the permissions of the database.
         for entry in std::fs::read_dir(&store).map_err(|error| self.unusable(&error))? {
             let done = entry.and_then(|entry| std::fs::set_permissions(entry.path(), Permissions::from_mode(0o600)));
@@ -330,7 +336,7 @@ impl Inner {
         forgotten.map_err(|error| self.unusable(&error))?;
         let restored = client.matrix_auth().restore_session(session, RoomLoadSettings::default()).await;
         restored.map_err(|error| self.unusable(&error))?;
-        Ok(Opened { client, is_new, has_signed_in, rescued })
+        Ok(Opened { client, base, is_new, has_signed_in, rescued })
     }
 
     /// Goes on until cross-signing, the backup and the recovery key are there. `tried` is cancelled after the first

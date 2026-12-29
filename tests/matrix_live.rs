@@ -17,15 +17,20 @@ use kuang::channels::courier::Courier;
 use kuang::channels::inbox::Inbox;
 use kuang::channels::matrix::{KEY_LIMIT, Matrix, MatrixParts};
 use kuang::channels::{
-    Arrived, Author, Channel, ChannelName, ChannelParts, ChatKind, MediaKind, Part, SendError, State,
+    Arrived, Author, Channel, ChannelName, ChannelParts, ChatKind, Checking, MediaKind, Part, SendError, Stage, State,
+    Trust, Verification,
 };
 use kuang::service::Service;
 use kuang::store::Chat;
 use matrix_sdk::attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseFileInfo};
 use matrix_sdk::config::SyncSettings;
+use matrix_sdk::encryption::verification::{SasVerification, VerificationRequest};
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::ruma::api::client::room::create_room::v3::{Request, RoomPreset};
 use matrix_sdk::ruma::api::client::state::get_state_events;
+use matrix_sdk::ruma::api::client::uiaa::{AuthData, MatrixUserIdentifier, Password, UserIdentifier};
+use matrix_sdk::ruma::events::AnySyncMessageLikeEvent;
+use matrix_sdk::ruma::events::key::verification::VerificationMethod;
 use matrix_sdk::ruma::events::receipt::SyncReceiptEvent;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
@@ -38,6 +43,7 @@ use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedEventId, OwnedUserId, UserId};
 use matrix_sdk::{Client, Room, RoomMemberships, RoomState};
 use matrix_sdk_crypto::CollectStrategy;
+use oc_kit::identity::users;
 use serde_json::{Value, json};
 use support::engine::{Fixture, calls, engine_with};
 use support::model_server::Reply;
@@ -95,7 +101,15 @@ impl Person {
 
     /// Whose client gives its keys only to some devices.
     async fn sharing(name: &str, keys: CollectStrategy) -> Self {
-        let id = register(name);
+        Self::sign_in(register(name), keys).await
+    }
+
+    /// Another client of the same person, which knows nothing of the first one.
+    async fn again(&self) -> Self {
+        Self::sign_in(self.id.clone(), CollectStrategy::AllDevices).await
+    }
+
+    async fn sign_in(id: String, keys: CollectStrategy) -> Self {
         let http = matrix_sdk::reqwest::Client::builder().no_proxy().build().unwrap();
         let client = Client::builder().homeserver_url(homeserver()).http_client(http);
         let client = client.with_room_key_recipient_strategy(keys).build().await.unwrap();
@@ -136,6 +150,45 @@ impl Person {
             }
         });
         Self { client, id, read, unread, files, typing, receipts, task }
+    }
+
+    /// Gives the person new keys for cross-signing, with which this client signs itself.
+    async fn takes_new_keys(&self) {
+        let encryption = self.client.encryption();
+        encryption.wait_for_e2ee_initialization_tasks().await;
+        let Err(refused) = encryption.bootstrap_cross_signing(None).await else { return };
+        let session = refused.as_uiaa_response().expect("another way to confirm it").session.clone();
+        let user = UserIdentifier::Matrix(MatrixUserIdentifier::new(self.id.clone()));
+        let mut password = Password::new(user, PASSWORD.to_owned());
+        password.session = session;
+        encryption.bootstrap_cross_signing(Some(AuthData::Password(password))).await.unwrap();
+    }
+
+    /// Asks Kuang for a verification, in a room or from device to device.
+    async fn asks(&self, kuang: &str, in_a_room: bool) -> VerificationRequest {
+        let (id, encryption) = (UserId::parse(kuang).unwrap(), self.client.encryption());
+        let identity = encryption.request_user_identity(&id).await.unwrap().unwrap();
+        if in_a_room {
+            return identity.request_verification_with_methods(vec![VerificationMethod::SasV1]).await.unwrap();
+        }
+        let device = encryption.get_user_devices(&id).await.unwrap().devices().next().unwrap();
+        device.request_verification_with_methods(vec![VerificationMethod::SasV1]).await.unwrap()
+    }
+
+    /// Goes on until the client shows the emoji. Gives their names.
+    async fn compares(&self, request: &VerificationRequest) -> (SasVerification, Vec<String>) {
+        eventually("Kuang takes the request", async || request.is_ready()).await;
+        let sas = request.start_sas().await.unwrap().unwrap();
+        eventually("the client shows the emoji", async || sas.can_be_presented()).await;
+        let names = sas.emoji().unwrap().iter().map(|emoji| emoji.description.to_owned()).collect();
+        (sas, names)
+    }
+
+    async fn trusts(&self, kuang: &str) -> bool {
+        let id = UserId::parse(kuang).unwrap();
+        // Without a room with Kuang, no sync says that something has changed.
+        let identity = self.client.encryption().request_user_identity(&id).await.unwrap();
+        identity.is_some_and(|identity| identity.is_verified())
     }
 
     async fn room(&self, with: &[&str], is_direct: bool, is_encrypted: bool) -> Room {
@@ -250,6 +303,9 @@ impl Kuang {
     }
 
     async fn stop(&mut self) {
+        if let Some((inbox, courier)) = self.loops.take() {
+            tokio::join!(inbox.shutdown(), courier.shutdown());
+        }
         self.matrix.take().unwrap().shutdown().await;
     }
 
@@ -260,6 +316,55 @@ impl Kuang {
     async fn failing(&self, part: &str) {
         let is_said = async || matches!(self.matrix().state(), State::Failing(sentence) if sentence.contains(part));
         eventually(part, is_said).await;
+    }
+
+    /// The latest verification, and which of the owners are verified.
+    fn verification(&self) -> Verification {
+        self.matrix().verification().unwrap()
+    }
+
+    fn latest(&self) -> Option<Checking> {
+        self.verification().latest.pop()
+    }
+
+    async fn shows(&self) -> (i64, Vec<String>) {
+        eventually("Kuang shows the emoji", async || {
+            matches!(self.latest(), Some(Checking { stage: Stage::Comparing(_), .. }))
+        })
+        .await;
+        let Checking { id, stage: Stage::Comparing(emoji), .. } = self.latest().unwrap() else { panic!("no emoji") };
+        (id, emoji.into_iter().map(|emoji| emoji.name.to_owned()).collect())
+    }
+
+    async fn ended(&self, part: &str) {
+        let is_said = async || matches!(self.latest(), Some(Checking { stage: Stage::Ended(sentence), .. }) if sentence.contains(part));
+        let start = Instant::now();
+        while !is_said().await {
+            assert!(start.elapsed() < PATIENCE * 2, "{part}: {:?}", self.latest());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// As the owner does it with a button of the page.
+    async fn clicks(&self, id: i64, matches: bool) -> Result<(), String> {
+        self.service.attach(vec![self.matrix().clone()]);
+        let owner = &self.f.settings.owner;
+        let owner = users::by_username(&self.f.store.pool, owner).await.unwrap().unwrap();
+        self.service.answer_verification(&owner, id, matches).await.map_err(|error| error.to_string())
+    }
+
+    /// The person and Kuang verify each other.
+    async fn is_verified_by(&self, person: &Person) {
+        let request = person.asks(&self.id, false).await;
+        let (sas, _) = person.compares(&request).await;
+        self.clicks(self.shows().await.0, true).await.unwrap();
+        sas.confirm().await.unwrap();
+        eventually("Kuang knows the owner", async || self.trust(person) == Some(Trust::Verified)).await;
+    }
+
+    fn trust(&self, person: &Person) -> Option<Trust> {
+        let people = self.verification().people;
+        people.into_iter().find(|(address, _)| *address == person.id).map(|(_, trust)| trust)
     }
 
     fn matrix(&self) -> &Arc<Matrix> {
@@ -887,4 +992,207 @@ async fn an_invitation_that_names_a_room_of_kuang_costs_only_itself() {
     assert!(joined.iter().any(|member| member.user_id() == id));
     kuang.send(&room, "kuang-1-0", "Still here").await.unwrap();
     alice.reads("Still here").await;
+}
+
+const UNSIGNED: &str = "I only answer devices that you have verified. Verify this one in your Matrix client first.";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn the_same_emoji_and_a_click_verify_both_sides() {
+    for in_a_room in [false, true] {
+        let alice = Person::new("alice").await;
+        alice.takes_new_keys().await;
+        let kuang = Kuang::new(&[&alice], &[]).await;
+        eventually("it is known who is verified", async || kuang.trust(&alice) == Some(Trust::Unverified)).await;
+        let request = alice.asks(&kuang.id, in_a_room).await;
+        assert_eq!(request.room_id().is_some(), in_a_room);
+        let (sas, seen) = alice.compares(&request).await;
+        let (id, shown) = kuang.shows().await;
+        assert_eq!(shown, seen);
+        assert_eq!(shown.len(), 7);
+
+        // The client is first, and Kuang still waits for the click.
+        sas.confirm().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!sas.is_done() && !alice.trusts(&kuang.id).await);
+        assert_eq!((kuang.shows().await.0, kuang.trust(&alice)), (id, Some(Trust::Unverified)));
+        assert!(kuang.clicks(id + 1, true).await.unwrap_err().contains("no longer under way"));
+
+        kuang.clicks(id, true).await.unwrap();
+        eventually("the client knows Kuang", async || sas.is_done() && alice.trusts(&kuang.id).await).await;
+        eventually("Kuang knows the owner", async || kuang.trust(&alice) == Some(Trust::Verified)).await;
+        assert_eq!(kuang.latest().unwrap().stage, Stage::Verified);
+        assert!(kuang.clicks(id, false).await.is_err());
+        assert_eq!(kuang.saved().await.len(), 0, "a verification is no message");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn different_emoji_no_answer_and_a_client_that_leaves_off_verify_nothing() {
+    let alice = Person::new("alice").await;
+    alice.takes_new_keys().await;
+    let kuang = Kuang::new(&[&alice], &[]).await;
+
+    let request = alice.asks(&kuang.id, false).await;
+    let (sas, _) = alice.compares(&request).await;
+    sas.confirm().await.unwrap();
+    let (first, _) = kuang.shows().await;
+    kuang.clicks(first, false).await.unwrap();
+    kuang.ended("were not the same").await;
+    eventually("the client is told", async || sas.is_cancelled()).await;
+
+    let request = alice.asks(&kuang.id, true).await;
+    let (sas, _) = alice.compares(&request).await;
+    let (second, _) = kuang.shows().await;
+    assert_ne!(first, second);
+    assert!(kuang.clicks(first, true).await.is_err(), "the page of before");
+    sas.cancel().await.unwrap();
+    kuang.ended("cancelled in your client").await;
+    assert!(kuang.clicks(second, true).await.is_err());
+
+    let request = alice.asks(&kuang.id, false).await;
+    let (sas, _) = alice.compares(&request).await;
+    let (third, _) = kuang.shows().await;
+    kuang.ended("did not answer in time").await;
+    assert!(kuang.clicks(third, true).await.is_err());
+    eventually("the client leaves off", async || sas.is_cancelled()).await;
+    assert_eq!((kuang.trust(&alice), alice.trusts(&kuang.id).await), (Some(Trust::Unverified), false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn a_request_of_a_stranger_or_a_guest_gets_nothing_at_all() {
+    let (alice, bob, eve) = (Person::new("alice").await, Person::new("bob").await, Person::new("eve").await);
+    for person in [&alice, &bob, &eve] {
+        person.takes_new_keys().await;
+    }
+    let kuang = Kuang::new(&[&alice], &[&bob]).await;
+    let of_bob = bob.room(&[&kuang.id], true, true).await;
+    bob.joined_by(&of_bob, &kuang.id).await;
+    let mut requests = Vec::new();
+    for (person, in_a_room) in [(&bob, false), (&eve, false)] {
+        requests.push(person.asks(&kuang.id, in_a_room).await);
+    }
+    // In the room that they have with Kuang.
+    let request = json!({ "msgtype": "m.key.verification.request", "body": "x", "to": kuang.id,
+                          "from_device": bob.client.device_id().unwrap(), "methods": ["m.sas.v1"] });
+    of_bob.send_raw("m.room.message", request).await.unwrap();
+
+    // The owner comes after them and gets an answer.
+    kuang.is_verified_by(&alice).await;
+    let answers = Arc::<AtomicUsize>::default();
+    let counting = answers.clone();
+    of_bob.add_event_handler(move |event: AnySyncMessageLikeEvent| {
+        let is_answer = event.event_type().to_string().starts_with("m.key.verification");
+        counting.fetch_add(usize::from(is_answer), Ordering::SeqCst);
+        async {}
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for request in &requests {
+        assert!(!request.is_ready() && !request.is_cancelled(), "{:?}", request.state());
+    }
+    assert_eq!(answers.load(Ordering::SeqCst), 0);
+    let all = kuang.verification();
+    assert_eq!((all.latest.len(), all.people.len()), (1, 1));
+    assert_eq!(all.latest[0].person, alice.id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn after_the_verification_only_signed_devices_are_answered() {
+    let alice = Person::new("alice").await;
+    let mut kuang = Kuang::new(&[&alice], &[]).await;
+    let room = alice.room(&[&kuang.id], true, true).await;
+    alice.joined_by(&room, &kuang.id).await;
+    alice.say(&room, "Before I had any keys").await;
+    kuang.gets("Before I had any keys").await;
+    alice.takes_new_keys().await;
+    let phone = alice.again().await;
+    eventually("the phone knows the room", async || phone.client.get_room(room.room_id()).is_some()).await;
+    let of_phone = phone.client.get_room(room.room_id()).unwrap();
+    phone.say(&of_phone, "Unsigned, but nobody is verified").await;
+    kuang.gets("Unsigned, but nobody is verified").await;
+
+    kuang.is_verified_by(&alice).await;
+    kuang.answers().await;
+    alice.say(&room, "From the signed one").await;
+    kuang.gets("From the signed one").await;
+    phone.say(&of_phone, "From the phone").await;
+    alice.reads(UNSIGNED).await;
+    phone.say(&of_phone, "From the phone again").await;
+    eventually("both are declined", async || kuang.saved().await.iter().filter(|one| one.text.is_empty()).count() == 2)
+        .await;
+    assert_eq!(alice.count(UNSIGNED), 1);
+    let declined = "SELECT COUNT(*) FROM received WHERE state = 'declined'";
+    let declined: i64 = sqlx::query_scalar(declined).fetch_one(&kuang.f.store.pool).await.unwrap();
+    assert_eq!(declined, 2);
+
+    let id = UserId::parse(&alice.id).unwrap();
+    let encryption = alice.client.encryption();
+    encryption.request_user_identity(&id).await.unwrap();
+    encryption.get_device(&id, phone.client.device_id().unwrap()).await.unwrap().unwrap().verify().await.unwrap();
+    phone.say(&of_phone, "Signed now").await;
+    kuang.gets("Signed now").await;
+    kuang.stop().await;
+    kuang.start().await;
+    kuang.answers().await;
+    phone.say(&of_phone, "Signed after a restart").await;
+    kuang.gets("Signed after a restart").await;
+
+    // Whoever has the password of the owner can do this too.
+    phone.takes_new_keys().await;
+    phone.say(&of_phone, "With new keys").await;
+    alice
+        .reads(
+            "The keys of your account are not the ones that you have verified, so I do not answer. If you have changed \
+                 them yourself, verify me again in your Matrix client.",
+        )
+        .await;
+    eventually("the page says so", async || kuang.trust(&alice) == Some(Trust::Changed)).await;
+    kuang.is_verified_by(&phone).await;
+    phone.say(&of_phone, "Verified again").await;
+    kuang.gets("Verified again").await;
+    assert!(
+        kuang.saved().await.iter().all(|one| one.text != "With new keys" && !one.text.starts_with("From the phone"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn a_session_that_ends_and_a_second_request_end_the_verification() {
+    let alice = Person::new("alice").await;
+    alice.takes_new_keys().await;
+    let mut kuang = Kuang::new(&[&alice], &[]).await;
+
+    let first = alice.asks(&kuang.id, false).await;
+    eventually("Kuang takes the request", async || first.is_ready()).await;
+    let second = alice.asks(&kuang.id, true).await;
+    kuang.ended("").await;
+    eventually("both are over", async || first.is_cancelled() && second.is_cancelled()).await;
+
+    let request = alice.asks(&kuang.id, false).await;
+    alice.compares(&request).await;
+    let (id, _) = kuang.shows().await;
+    kuang.request(reqwest::Method::POST, "logout").await;
+    kuang.ended("connect to Matrix again").await;
+    assert!(kuang.clicks(id, true).await.is_err());
+    request.cancel().await.unwrap();
+    let old = kuang.session()["device_id"].clone();
+    eventually("a new device", async || kuang.session()["device_id"] != old).await;
+    kuang.connected().await;
+
+    let request = alice.asks(&kuang.id, true).await;
+    let (sas, _) = alice.compares(&request).await;
+    kuang.shows().await;
+    let stopped = kuang.matrix().clone();
+    kuang.stop().await;
+    let latest = stopped.verification().unwrap().latest.pop().unwrap();
+    assert!(matches!(latest.stage, Stage::Ended(sentence) if sentence.contains("connect to Matrix again")));
+    eventually("the client is told", async || sas.is_cancelled()).await;
+    // The request in the room was answered, so it does not begin anew.
+    kuang.sql("UPDATE channel_state SET position = NULL").await;
+    kuang.start().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(kuang.latest(), None);
 }

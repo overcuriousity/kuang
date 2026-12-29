@@ -1,6 +1,6 @@
 //! What every interface calls. It checks who may do what.
 
-mod channels;
+pub mod channels;
 pub mod learned;
 
 use std::collections::{HashMap, HashSet};
@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::background::keeper::{Keeper, KeeperParts};
-use crate::channels::ChannelName;
+use crate::channels::{Channel, ChannelName};
 use crate::checks::DecisionModel;
 use crate::commands::{self, Command, Input, TaskAction};
 use crate::config::{Checks, Settings};
@@ -146,13 +146,16 @@ pub struct Service {
     restarting: CancellationToken,
     /// Those that are in no list of a messenger and are in the log already.
     strangers: Arc<Mutex<HashSet<(ChannelName, String)>>>,
+    /// Those that run. They have the service too, so they are let go of before it ends.
+    channels: Arc<Mutex<Vec<Arc<dyn Channel>>>>,
 }
 
 impl Service {
     pub fn new(parts: ServiceParts) -> Self {
         let (closing, restarting) = (CancellationToken::new(), CancellationToken::new());
         let (keeper, librarian) = (Arc::default(), Arc::default());
-        Self { parts: Arc::new(parts), keeper, librarian, closing, restarting, strangers: Arc::default() }
+        let (strangers, channels) = (Arc::default(), Arc::default());
+        Self { parts: Arc::new(parts), keeper, librarian, closing, restarting, strangers, channels }
     }
 
     pub fn is_owner(&self, user: &User) -> bool {

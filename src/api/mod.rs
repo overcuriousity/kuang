@@ -1,6 +1,7 @@
 //! The JSON API under /api/v1, for the terminal client and for scripts. Every handler is registered through
 //! utoipa-axum, so the description cannot drift from the routes.
 
+mod connections;
 mod learned;
 mod types;
 
@@ -91,6 +92,7 @@ pub fn router() -> Router<AppState> {
         .routes(routes!(status))
         .routes(routes!(openapi))
         .merge(learned::routes())
+        .merge(connections::routes())
         .fallback(unknown)
         .layer(rate_limit(PER_MINUTE, BURST));
     let (router, mut spec) = OpenApiRouter::with_openapi(Doc::openapi()).nest("/api/v1", api).split_for_parts();

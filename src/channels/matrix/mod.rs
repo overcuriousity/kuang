@@ -9,6 +9,7 @@ mod rescue;
 mod rooms;
 mod session;
 mod sync;
+mod verify;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -32,8 +33,9 @@ use tokio_util::sync::CancellationToken;
 
 use self::rescue::Unread;
 use self::rooms::Doors;
+use self::verify::Verifying;
 use super::format::{cut_for_matrix, to_html};
-use super::{Channel, ChannelName, ChatKind, Media, Part, SendError, State};
+use super::{Channel, ChannelName, ChatKind, Media, Part, SendError, State, Verification};
 use crate::background::looping::{Looping, guarded};
 use crate::config;
 use crate::service::Service;
@@ -91,6 +93,9 @@ struct Inner {
     /// For how long the messages that have no key yet have waited for it, and when that was noted. A session can be
     /// ended again and again by what anybody sends, and each one gets these messages anew.
     waiting: Mutex<HashMap<OwnedEventId, (Duration, Instant)>>,
+    verifying: Mutex<Verifying>,
+    /// Whoever changes something in a verification has this until it is done.
+    turn: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -159,6 +164,8 @@ impl Matrix {
             uploaded: Mutex::default(),
             doors: Mutex::default(),
             waiting: Mutex::default(),
+            verifying: Mutex::default(),
+            turn: tokio::sync::Mutex::default(),
         });
         let running = Arc::clone(&inner);
         let looping = Looping::start("connection to Matrix", async move { running.run().await });
@@ -178,6 +185,7 @@ impl Matrix {
     /// What was under way is done again at the next start.
     pub async fn shutdown(&self) {
         self.looping.shutdown().await;
+        self.inner.end_verifications().await;
         *lock(&self.inner.link) = None;
     }
 }
@@ -214,6 +222,7 @@ impl Inner {
             // On the heap, as are the parts of a session: the futures of the SDK are so large that a debug build, which
             // copies them from frame to frame, has filled the stack of a worker with them.
             let ended = guarded(self.session(refused).boxed().map(Ok)).await;
+            self.end_verifications().await;
             *lock(&self.link) = None;
             if lock(&self.unread).is_some() {
                 // Nothing is broken, and no longer pause, or a stranger could make it as long as possible.
@@ -256,7 +265,8 @@ impl Inner {
             if opened.is_new && timeout(KEYS_FIRST, tried.cancelled()).await.is_err() {
                 tracing::warn!("the keys of Kuang in Matrix take long to set up, so messages are read before");
             }
-            self.listen(client, opened.is_new, opened.rescued).await
+            self.know_owners(&opened.base).await;
+            self.listen(client, &opened.base, opened.is_new, opened.rescued).await
         };
         let mut broken = tokio::select! {
             broken = listening.boxed() => broken,
@@ -387,6 +397,28 @@ impl From<Trouble> for SendError {
 impl Channel for Matrix {
     fn name(&self) -> ChannelName {
         MATRIX
+    }
+
+    fn state(&self) -> State {
+        self.inner.state()
+    }
+
+    fn confirm_at(&self) -> Option<String> {
+        lock(&self.inner.health).confirm_at.clone()
+    }
+
+    fn is_encrypted(&self, address: &str) -> Option<bool> {
+        let room = lock(&self.inner.link).as_ref()?.get_room(&RoomId::parse(address).ok()?)?;
+        let state = room.encryption_state();
+        (!state.is_unknown()).then(|| state.is_encrypted())
+    }
+
+    fn verification(&self) -> Option<Verification> {
+        Some(lock(&self.inner.verifying).view())
+    }
+
+    fn answer_verification(&self, id: i64, matches: bool) -> BoxFuture<'_, Result<(), String>> {
+        self.inner.answer(id, matches).boxed()
     }
 
     fn parts(&self, markdown: &str) -> Vec<String> {

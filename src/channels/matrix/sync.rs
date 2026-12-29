@@ -16,6 +16,7 @@ use matrix_sdk::ruma::{EventId, OwnedRoomId, UInt, UserId};
 use matrix_sdk::store::StateStoreDataKey;
 use matrix_sdk::sync::{JoinedRoomUpdate, RoomUpdates};
 use matrix_sdk::{Client, Room};
+use matrix_sdk_base::BaseClient;
 use serde::Deserialize;
 use time::OffsetDateTime;
 use tokio::time::{Instant, sleep, timeout};
@@ -174,7 +175,13 @@ async fn finish(client: &Client, rooms: &RoomUpdates) -> Option<String> {
 
 impl Inner {
     /// Syncs until the server no longer takes the token.
-    pub(super) async fn listen(&self, client: &Client, is_new: bool, mut rescued: Option<Rescued>) -> Broken {
+    pub(super) async fn listen(
+        &self,
+        client: &Client,
+        base: &BaseClient,
+        is_new: bool,
+        mut rescued: Option<Rescued>,
+    ) -> Broken {
         // Of another account it would be of no use.
         let mark = format!("{} ", client.user_id().map(UserId::as_str).unwrap_or_default());
         let mut failures = 0;
@@ -192,15 +199,18 @@ impl Inner {
             let token = position.clone().map_or(SyncToken::NoToken, SyncToken::Specific);
             let settings = SyncSettings::new()
                 .token(token)
-                .timeout(if held.rooms.is_empty() { hold } else { hold.min(HOLD_FOR_KEYS).min(self.key_limit) })
+                .timeout(self.hold(hold, &held))
                 .full_state(full_state)
                 .filter(filter());
             let mut heard = client.subscribe_to_all_room_updates();
             let synced = match rescued.take().filter(|rescued| rescued.since == position) {
-                Some(Rescued { rooms, next, .. }) => Ok((rooms, next)),
-                None => client.sync_once(settings).boxed().await.map(|response| (response.rooms, response.next_batch)),
+                Some(Rescued { rooms, next, .. }) => Ok((rooms, next, Vec::new())),
+                None => {
+                    let synced = client.sync_once(settings).boxed().await;
+                    synced.map(|response| (response.rooms, response.next_batch, response.to_device))
+                }
             };
-            let (rooms, next) = match synced {
+            let (rooms, next, to_device) = match synced {
                 Ok(synced) => synced,
                 // The SDK may have noted the position by then, and would give nothing for it a second time.
                 Err(error) if !matches!(error, matrix_sdk::Error::Http(_)) => {
@@ -209,7 +219,7 @@ impl Inner {
                         && let Some(next) = finish(client, &rooms).await
                     {
                         tracing::warn!("something from Matrix has a form that the SDK cannot read");
-                        (rooms, next)
+                        (rooms, next, Vec::new())
                     } else {
                         if is_of_content(&error) {
                             // From where the next session starts.
@@ -221,6 +231,7 @@ impl Inner {
                 Err(error) => {
                     // The next one answers at once, to find out when it works again.
                     hold = Duration::ZERO;
+                    self.verify(client, base, &[], &RoomUpdates::default()).boxed().await;
                     match self.is_troubled(Trouble::of(&error), &mut failures).await {
                         Some(broken) => return broken,
                         None => {
@@ -233,6 +244,7 @@ impl Inner {
             *lock(&self.link) = Some(client.clone());
             self.is_up();
             (failures, full_state, hold) = (0, false, HOLD);
+            self.verify(client, base, &to_device, &rooms).boxed().await;
             self.settle(client, &rooms).boxed().await;
             held.wait(answered.elapsed());
             let found = match self.take(client, &rooms, position.as_deref(), &mut held).await {
@@ -253,6 +265,13 @@ impl Inner {
                 sleep(BETWEEN.saturating_sub(began.elapsed())).await;
             }
         }
+    }
+
+    /// For how long the server may hold the next sync.
+    fn hold(&self, most: Duration, held: &Held) -> Duration {
+        let most = if held.rooms.is_empty() { most } else { most.min(HOLD_FOR_KEYS).min(self.key_limit) };
+        // The time of a verification is only looked at with a sync.
+        if lock(&self.verifying).is_under_way() { most.min(HOLD_FOR_KEYS) } else { most }
     }
 
     /// Keeps for the next session how long each message has waited for its key.
@@ -486,6 +505,16 @@ impl Inner {
                 arrived.forwarded = is_forwarded(&event);
                 if let Some(quoted) = replied(&message).filter(|_| is_admitted) {
                     arrived.quoted = self.quoted(room, quoted, &message, kind).await?;
+                }
+                if is_admitted
+                    && self.config.owners.contains(&arrived.sender)
+                    && let Some(why) = self.why_not(room, &sender, &event).await?
+                {
+                    tracing::warn!(?why, "a message in Matrix from an owner is not answered");
+                    arrived.text.clear();
+                    (arrived.media, arrived.quoted) = (Vec::new(), None);
+                    found.push(Found::Unread(arrived, why));
+                    continue;
                 }
             } else if is_locked && is_admitted {
                 continue;

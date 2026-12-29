@@ -11,10 +11,12 @@ mod typing;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
+use utoipa::ToSchema;
 
 use crate::error::Error;
 use crate::service::Service;
@@ -57,6 +59,86 @@ pub trait Channel: Send + Sync {
 
     /// Kuang has dealt with this message.
     fn read<'a>(&'a self, chat: &'a Chat, event: &'a str, sender: &'a str) -> BoxFuture<'a, ()>;
+
+    fn state(&self) -> State;
+
+    /// Where the owner has to confirm something in the browser. Kuang goes on by itself after that.
+    fn confirm_at(&self) -> Option<String> {
+        None
+    }
+
+    /// Nothing while it is not known.
+    fn is_encrypted(&self, _address: &str) -> Option<bool> {
+        None
+    }
+
+    /// Nothing for a messenger whose devices are not verified here.
+    fn verification(&self) -> Option<Verification> {
+        None
+    }
+
+    /// What the owner says of the emoji of [`Checking::id`]. The error is a sentence for the owner. It must not be
+    /// dropped before it is done.
+    fn answer_verification(&self, _id: i64, _matches: bool) -> BoxFuture<'_, Result<(), String>> {
+        std::future::ready(Err(NOT_UNDER_WAY.to_owned())).boxed()
+    }
+}
+
+pub(crate) const NOT_UNDER_WAY: &str =
+    "This verification is no longer under way. If you still want to verify Kuang, start it again in your client.";
+
+/// Which addresses of the owner are verified, and what is under way for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Verification {
+    pub people: Vec<(String, Trust)>,
+    /// The latest of each person, also once it has ended.
+    pub latest: Vec<Checking>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Trust {
+    /// Every device of the address is answered.
+    Unverified,
+    /// Only devices that the owner has signed are answered.
+    Verified,
+    /// The address has other keys than those that were verified, so its encrypted messages are declined.
+    Changed,
+}
+
+/// A verification that the owner's client has started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checking {
+    /// Another one for each row of emoji, so that nobody can confirm one that they have not seen.
+    pub id: i64,
+    pub person: String,
+    pub device: Option<String>,
+    pub stage: Stage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stage {
+    /// The two devices are still agreeing on the emoji.
+    Agreeing,
+    /// The owner has to say whether both sides show these.
+    Comparing(Vec<Emoji>),
+    /// The owner has confirmed it here, and the client has not yet.
+    Confirmed,
+    Verified,
+    /// Nothing was verified, for this reason.
+    Ended(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+pub struct Emoji {
+    pub symbol: &'static str,
+    pub name: &'static str,
+}
+
+impl Stage {
+    pub fn is_over(&self) -> bool {
+        matches!(self, Self::Verified | Self::Ended(_))
+    }
 }
 
 /// What one message holds.
@@ -116,8 +198,7 @@ impl ChannelParts {
     /// Whether somebody in the lists is still there, as far as the configuration says. The lists of a running server do
     /// not change, but what waits may be from before its start.
     async fn is_listed(&self, chat: &Chat) -> Result<bool, Error> {
-        let sender = self.store().last_sender(chat.id).await?.unwrap_or_default();
-        Ok(self.service.parts().settings.lists(chat.channel, chat.kind, &chat.address, &sender))
+        self.service.is_listed(chat).await
     }
 
     fn channel(&self, name: ChannelName) -> Option<&Arc<dyn Channel>> {
@@ -125,7 +206,7 @@ impl ChannelParts {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type, Serialize, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelName {
@@ -134,7 +215,7 @@ pub enum ChannelName {
 }
 
 /// Who can read in a chat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum ChatKind {

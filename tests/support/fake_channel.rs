@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use kuang::channels::format::cut_for_signal;
-use kuang::channels::{Channel, ChannelName, ChatKind, Media, Part, SendError};
+use kuang::channels::{Channel, ChannelName, ChatKind, Media, Part, SendError, State, Verification};
 use kuang::store::Chat;
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +33,11 @@ struct Inner {
     under_way: Vec<String>,
     most_under_way: usize,
     twice_at_once: bool,
+    state: Option<State>,
+    confirm_at: Option<String>,
+    unencrypted: Vec<String>,
+    verification: Option<Verification>,
+    answers: Vec<(i64, bool)>,
 }
 
 pub struct FakeChannel {
@@ -82,6 +87,26 @@ impl FakeChannel {
     /// The names of what was fetched, once for each attempt.
     pub fn fetched(&self) -> Vec<String> {
         self.inner.lock().unwrap().fetched.clone()
+    }
+
+    /// What it says of itself from now on, and where the owner has to confirm something.
+    pub fn is(&self, state: State, confirm_at: Option<&str>) {
+        let mut inner = self.inner.lock().unwrap();
+        (inner.state, inner.confirm_at) = (Some(state), confirm_at.map(str::to_owned));
+    }
+
+    /// Every other chat is encrypted.
+    pub fn is_open(&self, address: &str) {
+        self.inner.lock().unwrap().unencrypted.push(address.into());
+    }
+
+    pub fn verifies(&self, verification: Verification) {
+        self.inner.lock().unwrap().verification = Some(verification);
+    }
+
+    /// What the owner has said, by the id of the verification.
+    pub fn answers(&self) -> Vec<(i64, bool)> {
+        self.inner.lock().unwrap().answers.clone()
     }
 
     /// Nothing is sent or fetched before this is cancelled.
@@ -140,6 +165,27 @@ impl FakeChannel {
 impl Channel for FakeChannel {
     fn name(&self) -> ChannelName {
         self.name
+    }
+
+    fn state(&self) -> State {
+        self.inner.lock().unwrap().state.clone().unwrap_or(State::Starting)
+    }
+
+    fn confirm_at(&self) -> Option<String> {
+        self.inner.lock().unwrap().confirm_at.clone()
+    }
+
+    fn is_encrypted(&self, address: &str) -> Option<bool> {
+        Some(!self.inner.lock().unwrap().unencrypted.iter().any(|open| open == address))
+    }
+
+    fn verification(&self) -> Option<Verification> {
+        self.inner.lock().unwrap().verification.clone()
+    }
+
+    fn answer_verification(&self, id: i64, matches: bool) -> BoxFuture<'_, Result<(), String>> {
+        self.inner.lock().unwrap().answers.push((id, matches));
+        async { Ok(()) }.boxed()
     }
 
     fn parts(&self, markdown: &str) -> Vec<String> {

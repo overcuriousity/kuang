@@ -1,6 +1,7 @@
 pub mod account;
 mod chat;
 mod checks;
+mod connections;
 mod diff;
 pub mod errors;
 pub(crate) mod files;
@@ -44,6 +45,7 @@ pub fn routes() -> Router<AppState> {
         .merge(files::routes())
         .merge(tasks::routes())
         .merge(checks::routes())
+        .merge(connections::routes())
         .merge(memories::routes())
         .merge(skills::routes())
         .merge(learned::routes())

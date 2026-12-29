@@ -88,6 +88,13 @@ fn is_of_megolm(error: &MegolmError) -> bool {
     if let MegolmError::Store(error) = error { is_of_keys(error) } else { true }
 }
 
+/// What the SDK keeps on the disk. The rest, which Kuang does not use, is in memory.
+pub(super) async fn stores(folder: &Path) -> Result<StoreConfig, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+        .state_store(SqliteStateStore::open(folder, None).await?)
+        .crypto_store(SqliteCryptoStore::open(folder, None).await?))
+}
+
 impl Unread {
     /// The same sync again, but past everything of the SDK that could fail at it.
     pub(super) async fn fetch(client: &Client, since: Option<String>, full_state: bool) -> Option<Self> {
@@ -110,10 +117,7 @@ impl Unread {
         store: &Path,
         session: &SessionMeta,
     ) -> Result<Rescued, Box<dyn std::error::Error + Send + Sync>> {
-        let config = StoreConfig::new(CrossProcessLockConfig::SingleProcess)
-            .state_store(SqliteStateStore::open(store, None).await?)
-            .crypto_store(SqliteCryptoStore::open(store, None).await?);
-        let base = BaseClient::new(config, ThreadingSupport::Disabled, DmRoomDefinition::default());
+        let base = BaseClient::new(stores(store).await?, ThreadingSupport::Disabled, DmRoomDefinition::default());
         base.activate(session.clone(), RoomLoadSettings::default(), None).await?;
         let next = self.response.next_batch.clone();
         let mut stores = Stores { base, frame: frame(&self.response), left_out: 0 };

@@ -1,17 +1,18 @@
 //! What comes from the messengers.
 
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 #[cfg(feature = "matrix")]
 use std::time::Duration;
 
+use oc_kit::OcError;
 use oc_kit::identity::users::User;
 
 use super::{NO_ATTACHMENT, Sent, Service, ServiceParts, refusal_as_reply};
-use crate::channels::{Arrived, ChannelName, ChatKind};
+use crate::channels::{Arrived, Channel, ChannelName, ChatKind, NOT_UNDER_WAY, Parcel, State, Verification};
 use crate::commands::{self, Command, Input};
 use crate::engine::to_the_end;
 use crate::error::Error;
-use crate::store::{NewFile, NewMessage, Received};
+use crate::store::{Chat, FailedParcel, KnownChat, NewFile, NewMessage, Received};
 use crate::tools::path::flat;
 
 /// Whoever wants to fill the memory with new names stops being named in the log.
@@ -28,18 +29,215 @@ const ODD: &str = "I could not read a message, because it is written in a form t
 #[cfg(feature = "matrix")]
 const UNREAD_AGAIN: Duration = Duration::from_secs(60 * 60);
 
-/// Why nobody can read a message.
 #[cfg(feature = "matrix")]
-#[derive(Debug, Clone, Copy)]
+const UNSIGNED: &str = "I only answer devices that you have verified. Verify this one in your Matrix client first.";
+#[cfg(feature = "matrix")]
+const NEW_KEYS: &str = "The keys of your account are not the ones that you have verified, so I do not answer. If you \
+    have changed them yourself, verify me again in your Matrix client.";
+#[cfg(feature = "matrix")]
+const UNPROVEN: &str = "I cannot tell which device a message comes from, and I only answer devices that you have \
+    verified. Please send it again.";
+
+/// How many of those that were given up are shown.
+const MOST_FAILED: u32 = 50;
+const NOT_CONFIGURED: &str = "The messenger is not configured any more, so this waits.";
+const NOT_LISTED: &str = "Nobody there is in the lists of the configuration any more, so this waits.";
+const NOT_FAILED: &str = "This message is no longer among those that were not sent.";
+const NOT_DISCARDED: &str = "This message was not discarded, or it is back already.";
+
+/// Why a message is not answered.
+#[cfg(feature = "matrix")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Why {
     NoKey,
     /// In a group, only what says that it is for Kuang.
     OddForm,
+    /// It is from a device that the owner has not signed, although Kuang knows the keys of the owner.
+    Unsigned,
+    /// The owner has other keys than those that were verified.
+    NewKeys,
+    /// Its key is from where nobody says whose it is.
+    Unproven,
+}
+
+/// Everything about the messengers that the owner is shown.
+#[derive(Debug, Clone)]
+pub struct Connections {
+    pub messengers: Vec<Messenger>,
+    /// The newest ones.
+    pub failed: Vec<Failed>,
+    pub all_failed: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Messenger {
+    pub name: ChannelName,
+    pub setup: Setup,
+    pub confirm_at: Option<String>,
+    pub verification: Option<Verification>,
+    pub chats: Vec<ChatDetail>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Setup {
+    /// What to do to have it.
+    Missing(String),
+    Running(State),
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatDetail {
+    pub known: KnownChat,
+    /// Nothing while it is not known.
+    pub is_encrypted: Option<bool>,
+    /// Why what waits does so, if anything does.
+    pub waits_for: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Failed {
+    pub parcel: FailedParcel,
+    pub chat: Chat,
+    /// Of the chat.
+    pub name: String,
+    /// What was to be sent, but only of the owner's own chats.
+    pub text: Option<String>,
+}
+
+fn missing(name: ChannelName) -> String {
+    if name == ChannelName::Matrix && cfg!(not(feature = "matrix")) {
+        return "This build of Kuang has no Matrix; build it with the feature matrix to have it.".to_owned();
+    }
+    let section = match name {
+        ChannelName::Matrix => "[app.matrix]",
+        ChannelName::Signal => "[app.signal]",
+    };
+    format!(
+        "Not set up. To write to Kuang from {}, fill in {section} in config.toml and start Kuang again.",
+        name.title()
+    )
+}
+
+fn is_done(done: bool, otherwise: &str) -> Result<(), Error> {
+    if done { Ok(()) } else { Err(OcError::Conflict(otherwise.to_owned()).into()) }
 }
 
 impl Service {
     pub(crate) fn parts(&self) -> &ServiceParts {
         &self.parts
+    }
+
+    /// The messengers that run from now on, in the place of those before. None once they have stopped, because they
+    /// have the service themselves.
+    pub fn attach(&self, channels: Vec<Arc<dyn Channel>>) {
+        *self.channels.lock().unwrap_or_else(PoisonError::into_inner) = channels;
+    }
+
+    fn channel(&self, name: ChannelName) -> Option<Arc<dyn Channel>> {
+        let channels = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
+        channels.iter().find(|channel| channel.name() == name).cloned()
+    }
+
+    fn is_configured(&self, name: ChannelName) -> bool {
+        let settings = &self.parts.settings;
+        match name {
+            ChannelName::Matrix => cfg!(feature = "matrix") && settings.matrix.is_some(),
+            ChannelName::Signal => settings.signal.is_some(),
+        }
+    }
+
+    /// Whether somebody in the lists is still in the chat, as far as the configuration says. The lists of a running
+    /// server do not change, but what waits may be from before its start.
+    pub(crate) async fn is_listed(&self, chat: &Chat) -> Result<bool, Error> {
+        let sender = self.parts.store.last_sender(chat.id).await?.unwrap_or_default();
+        Ok(self.parts.settings.lists(chat.channel, chat.kind, &chat.address, &sender))
+    }
+
+    pub async fn connections(&self, user: &User) -> Result<Connections, Error> {
+        self.check_owner(user)?;
+        let known = self.parts.store.known_chats().await?;
+        let (parcels, all_failed) = self.parts.store.failed_parcels(MOST_FAILED).await?;
+        let mut failed = Vec::new();
+        for parcel in parcels {
+            let Some(chat) = known.iter().find(|known| known.chat.id == parcel.chat) else { continue };
+            let text = match &parcel.parcel {
+                _ if chat.chat.kind != ChatKind::Owner => None,
+                Parcel::Text { markdown } => Some(markdown.clone()),
+                Parcel::File { file, .. } => match self.parts.store.file_in(chat.chat.thread, *file).await {
+                    Ok(file) => Some(file.name),
+                    Err(Error::Kit(OcError::NotFound)) => None,
+                    Err(error) => return Err(error),
+                },
+            };
+            failed.push(Failed { chat: chat.chat.clone(), name: chat.name.clone(), text, parcel });
+        }
+        let mut messengers = Vec::new();
+        for name in [ChannelName::Matrix, ChannelName::Signal] {
+            let (is_configured, channel) = (self.is_configured(name), self.channel(name));
+            let mut chats = Vec::new();
+            for known in known.iter().filter(|known| known.chat.channel == name).cloned() {
+                let waits_for = if known.waiting == 0 {
+                    None
+                } else if !is_configured {
+                    Some(NOT_CONFIGURED.to_owned())
+                } else if !self.is_listed(&known.chat).await? {
+                    Some(NOT_LISTED.to_owned())
+                } else {
+                    known.error.clone()
+                };
+                let is_encrypted = channel.as_ref().and_then(|channel| channel.is_encrypted(&known.chat.address));
+                chats.push(ChatDetail { known, is_encrypted, waits_for });
+            }
+            let setup = match &channel {
+                Some(channel) => Setup::Running(channel.state()),
+                None if is_configured => Setup::Running(State::Starting),
+                None => Setup::Missing(missing(name)),
+            };
+            let confirm_at = channel.as_ref().and_then(|channel| channel.confirm_at());
+            let verification = channel.as_ref().and_then(|channel| channel.verification());
+            messengers.push(Messenger { name, setup, confirm_at, verification, chats });
+        }
+        Ok(Connections { messengers, failed, all_failed })
+    }
+
+    /// Without the chats and what was given up, for a page that asks again and again. Only what can be verified has one.
+    pub fn verification(&self, user: &User) -> Result<Vec<(ChannelName, Verification)>, Error> {
+        self.check_owner(user)?;
+        let channels = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(channels.iter().filter_map(|channel| Some((channel.name(), channel.verification()?))).collect())
+    }
+
+    /// The owner says whether both sides show the same emoji. Only this ever confirms a verification.
+    pub async fn answer_verification(&self, user: &User, id: i64, matches: bool) -> Result<(), Error> {
+        let of = |(name, verification): (ChannelName, Verification)| {
+            verification.latest.iter().any(|latest| latest.id == id).then_some(name)
+        };
+        let name = self.verification(user)?.into_iter().find_map(of);
+        let Some(channel) = name.and_then(|name| self.channel(name)) else {
+            return Err(OcError::Conflict(NOT_UNDER_WAY.to_owned()).into());
+        };
+        // Both sides would wait for the rest if it was broken off in the middle.
+        to_the_end(async move {
+            channel.answer_verification(id, matches).await.map_err(|sentence| OcError::Conflict(sentence).into())
+        })
+        .await
+    }
+
+    /// Has a message that was given up sent after all.
+    pub async fn retry_parcel(&self, user: &User, parcel: i64) -> Result<(), Error> {
+        self.check_owner(user)?;
+        is_done(self.parts.store.retry(parcel).await?, NOT_FAILED)
+    }
+
+    pub async fn discard_parcel(&self, user: &User, parcel: i64) -> Result<(), Error> {
+        self.check_owner(user)?;
+        is_done(self.parts.store.discard(parcel).await?, NOT_FAILED)
+    }
+
+    /// Undoes [`Service::discard_parcel`].
+    pub async fn restore_parcel(&self, user: &User, parcel: i64) -> Result<(), Error> {
+        self.check_owner(user)?;
+        is_done(self.parts.store.restore_parcel(parcel).await?, NOT_DISCARDED)
     }
 
     /// Saves what a messenger has brought, together with the position after it, and gives how many of the messages are
@@ -62,7 +260,7 @@ impl Service {
         store.receive(channel, &arrived, position).await
     }
 
-    /// Saves that a message has come which nobody can read, and tells the chat so, but not more than once an hour for
+    /// Saves that a message has come which is not answered, and tells the chat so, but not more than once an hour for
     /// the same reason.
     #[cfg(feature = "matrix")]
     pub(crate) async fn arrived_unread(&self, channel: ChannelName, message: &Arrived, why: Why) -> Result<(), Error> {
@@ -71,6 +269,9 @@ impl Service {
             Why::NoKey if message.kind == ChatKind::Group => UNREAD_IN_GROUP,
             Why::NoKey => UNREAD,
             Why::OddForm => ODD,
+            Why::Unsigned => UNSIGNED,
+            Why::NewKeys => NEW_KEYS,
+            Why::Unproven => UNPROVEN,
         };
         self.parts.store.receive_unread(channel, message, sentence, UNREAD_AGAIN).await
     }

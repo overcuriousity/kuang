@@ -928,6 +928,10 @@ impl Channel for Signal {
         SIGNAL
     }
 
+    fn state(&self) -> State {
+        self.inner.state()
+    }
+
     fn parts(&self, markdown: &str) -> Vec<String> {
         cut_for_signal(markdown)
     }

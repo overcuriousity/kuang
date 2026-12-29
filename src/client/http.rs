@@ -327,6 +327,17 @@ impl Server {
         self.read("/tasks", if all { &[("status", "all")] } else { &[] }).await
     }
 
+    pub(super) async fn connections(&self) -> Result<Value, Error> {
+        match self.read("/connections", &[]).await {
+            Err(Error::Refused { status: 404, .. }) => {
+                let sentence =
+                    format!("{} runs an older version of Kuang, which has no Matrix or Signal.", self.name());
+                Err(Error::Failed(sentence))
+            }
+            answer => answer,
+        }
+    }
+
     /// For what is about memories and skills. `about` names what the path is of, such as `memory 3`: only the server
     /// knows whether there is one.
     pub(super) async fn learned(

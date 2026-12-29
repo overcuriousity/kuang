@@ -1,0 +1,75 @@
+<div class="kg-page oc-stack">
+  <div class="oc-page-head"><h1 class="oc-text-page">Connections</h1></div>
+  {%- if let Some(refused) = refused %}
+  {{ refused }}
+  {%- endif %}
+  {{ messengers }}
+  {%- if let Some(verification) = verification %}
+  <section aria-labelledby="verification">
+    <h2 class="oc-text-section" id="verification">Verification in Matrix</h2>
+    <p class="oc-secondary">To verify Kuang, open the profile of Kuang in your Matrix client and choose to verify it. Keep this page open: seven emoji appear here, and both sides give you about a minute to compare them.</p>
+    <div aria-live="polite">{{ verification }}</div>
+  </section>
+  {%- endif %}
+  {%- if !failed.is_empty() %}
+  <section aria-labelledby="failed">
+    <h2 class="oc-text-section" id="failed">Not sent <span class="oc-muted">{{ all_failed }}</span></h2>
+    {%- if all_failed > failed.len() %}
+    <p class="oc-secondary">These are the newest {{ failed.len() }}. Send or discard them to see the ones before.</p>
+    {%- endif %}
+    <ul class="kg-tasks" role="list">
+    {%- for entry in failed %}
+      <li id="failed-{{ entry.id }}">
+        <p class="kg-facts oc-secondary">
+          <span class="kg-task__content">{{ entry.what }}</span>
+          {%- if let Some(thread) = entry.thread %}
+          <a class="oc-link--data" href="/threads/{{ thread }}">{{ entry.chat }}</a>
+          {%- else %}
+          <span>{{ entry.chat }}</span>
+          {%- endif %}
+          {%- if let Some(when) = entry.when %}
+          <span>Given up: {{ when }}</span>
+          {%- endif %}
+          {%- if entry.is_begun %}
+          <span>The first part of it was sent</span>
+          {%- endif %}
+        </p>
+        {%- if let Some(text) = entry.text %}
+        <p class="kg-text">{{ text }}</p>
+        {%- endif %}
+        <p class="kg-text oc-secondary">Reason: {{ entry.error }}</p>
+        <div class="kg-buttons">
+          <form method="post" action="/connections/outbox/{{ entry.id }}/retry"><button type="submit" class="oc-btn">Send again<span class="oc-sr-only">, message {{ entry.id }}</span></button></form>
+          <form method="post" action="/connections/outbox/{{ entry.id }}/discard"><button type="submit" class="oc-btn">Discard<span class="oc-sr-only"> message {{ entry.id }}</span></button></form>
+        </div>
+      </li>
+    {%- endfor %}
+    </ul>
+  </section>
+  {%- endif %}
+  {%- if !chats.is_empty() %}
+  <section aria-labelledby="chats">
+    <h2 class="oc-text-section" id="chats">Chats <span class="oc-muted">{{ chats.len() }}</span></h2>
+    <ul class="kg-tasks" role="list">
+    {%- for chat in chats %}
+      <li id="chat-{{ chat.id }}">
+        <p class="kg-facts oc-secondary">
+          {%- if let Some(thread) = chat.thread %}
+          <a class="kg-task__content" href="/threads/{{ thread }}">{{ chat.name }}</a>
+          {%- else %}
+          <span class="kg-task__content">{{ chat.name }}</span>
+          {%- endif %}
+          <span>{{ chat.kind }}</span>
+          {%- if chat.is_open %}
+          <span class="oc-status oc-status--warning">{{ Icon::Warning.sized(IconSize::Row) }}<span>Not encrypted</span></span>
+          {%- endif %}
+        </p>
+        {%- if chat.waiting > 0 %}
+        <p class="kg-text oc-secondary">{{ chat.waiting }} {% if chat.waiting == 1 %}message waits{% else %}messages wait{% endif %} to be sent.{% if let Some(reason) = chat.reason %} {{ reason }}{% endif %}{% if let Some(next) = chat.next %} Next attempt: {{ next }}.{% endif %}</p>
+        {%- endif %}
+      </li>
+    {%- endfor %}
+    </ul>
+  </section>
+  {%- endif %}
+</div>

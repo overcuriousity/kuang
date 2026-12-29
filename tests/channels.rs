@@ -485,6 +485,21 @@ async fn after_a_day_it_is_given_up() {
     assert_eq!(w.outbox().await[0], ("failed".into(), Some("The server does not answer.".into())));
 }
 
+/// As after months in which its messenger was not configured.
+#[tokio::test]
+async fn what_has_waited_for_more_than_a_week_goes_only_when_the_owner_says_so() {
+    let mut w = quiet(|_| {}).await;
+    w.replies(OWN, &["one", "two"]).await;
+    let old = now() - Duration::from_secs(7 * 24 * 60 * 60 + 1);
+    sqlx::query("UPDATE outbox SET created_at = ? WHERE id = 1").bind(old).execute(&w.f.store.pool).await.unwrap();
+    w.courier_only();
+    assert_eq!(w.channel.told(OWN, 1).await, ["two"]);
+    let reason = "This has waited for more than a week, so it was not sent by itself.";
+    assert_eq!(w.outbox().await[0], ("failed".into(), Some(reason.into())));
+    assert!(w.store().retry(1).await.unwrap());
+    assert_eq!(w.channel.told(OWN, 2).await, ["two", "one"]);
+}
+
 #[tokio::test]
 async fn an_answer_goes_at_once_and_its_correction_after_it() {
     let mut w = quiet(|s| s.checks.answers = true).await;

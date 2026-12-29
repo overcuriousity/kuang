@@ -30,14 +30,14 @@ use std::sync::Arc;
 
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
-pub use chats::{Chat, Due};
+pub use chats::{Chat, Due, KnownChat};
 pub use checks::*;
 pub use collect::Collected;
 pub use files::{KeptFile, NewFile};
 pub use firing::*;
 pub use measure::*;
 pub(crate) use messages::{answer, final_answer, first_answer_stands};
-pub use outbox::{Outgoing, ParcelKind};
+pub use outbox::{FailedParcel, Outgoing, ParcelKind};
 pub use received::{Heard, Received, Transcript};
 pub(crate) use runs::STOPPED_WHILE_RUNNING;
 pub use settings::*;

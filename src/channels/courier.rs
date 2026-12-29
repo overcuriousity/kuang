@@ -24,6 +24,9 @@ const TEXT_TIMEOUT: Duration = Duration::from_secs(60);
 const FILE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// What cannot be sent for as long is given up.
 const TOO_OLD: Duration = Duration::from_secs(24 * 60 * 60);
+/// What has waited for as long, because its messenger was away, is of no use to anybody without being looked at.
+const FORGOTTEN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const WAITED: &str = "This has waited for more than a week, so it was not sent by itself.";
 const SHORTEST_WAIT: Duration = Duration::from_secs(5);
 const OTHERS_READ: &str = "Others can read this chat by now, so this was not sent.";
 const BROKEN: &str = "Kuang could not send this because of an error of its own, which is in the log.";
@@ -167,14 +170,14 @@ async fn send_all(parts: ChannelParts, stopping: CancellationToken, chat: i64, m
     Ok(())
 }
 
-fn is_too_old(parcel: &Outgoing) -> bool {
-    OffsetDateTime::now_utc() - parcel.created_at >= TOO_OLD
+fn is_older(parcel: &Outgoing, than: Duration) -> bool {
+    OffsetDateTime::now_utc() - parcel.created_at >= than
 }
 
 async fn put_back(store: &Store, chat: &Chat, parcel: &Outgoing, error: SendError) -> Result<(), Error> {
     let channel = chat.channel.title();
     let reason = match error {
-        SendError::Later { after, reason } if !is_too_old(parcel) => {
+        SendError::Later { after, reason } if !is_older(parcel, TOO_OLD) => {
             let wait = after.map_or_else(|| pause(parcel.tries), |after| after.clamp(SHORTEST_WAIT, TOO_OLD));
             tracing::warn!(
                 channel,
@@ -209,6 +212,10 @@ impl Delivery<'_> {
         let Some(parcel) = next else { return Ok(false) };
         // Something may have been decided or said since it was looked at.
         if !store.begin_send(parcel.id).await? {
+            return Ok(true);
+        }
+        if is_older(&parcel, FORGOTTEN) {
+            store.fail(parcel.id, WAITED).await?;
             return Ok(true);
         }
         match self.deliver(&parcel).await? {
