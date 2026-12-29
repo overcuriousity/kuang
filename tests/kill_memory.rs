@@ -1,0 +1,630 @@
+//! The real server, ended by a real SIGKILL while a chat saves memories and skills and while the librarian harvests,
+//! merges and drafts.
+
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::BuildHasher;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use kuang::memory::words;
+use kuang::store::changes::Undone;
+use kuang::store::{Origin, Store};
+use serde_json::{Value, json};
+use sqlx::{Row, SqlitePool};
+use support::model_server::{ModelServer, Reply};
+use support::server::{ABREAST, Server, assert_at_rest, database, numbers, texts};
+use time::OffsetDateTime;
+
+// What the owner says while the server is killed.
+const HOME: &str = "Remember that I live in Bonn near the river, and that the heating is checked in May. Write down how to \
+                    bleed a radiator, and see what notes.txt says about it.";
+const CHOIR: &str = "Remember that I sing in a choir on Fridays, and how to tune a piano.";
+
+const DOG: &str = "The user has a dog called Bello.";
+const BELLO: &str = "The dog of the user, Bello, is 7 years old.";
+const BOTH: &str = "The user has a dog called Bello, who is 7 years old.";
+const NURSE_IN_BONN: &str = "The user works as a nurse at a hospital in Bonn.";
+const NURSE: &str = "The user is a nurse.";
+const CITY: &str = "The user lives in Bonn.";
+const RIVER: &str = "The user lives in Bonn near the river.";
+const GREEN: &str = "The user likes green tea.";
+const BLACK: &str = "The user likes black tea.";
+const HEATING: &str = "The heating of the user is checked in May.";
+const KEY_IN_BOX: &str = "The radiator key is in the blue box.";
+const SINGS: &str = "The user sings in a choir on Fridays.";
+
+/// The words of the owner in earlier conversations, and what a harvest makes of them.
+const FACTS: [(&str, &str); 7] = [
+    ("My dog is called Bello and sleeps a lot.", DOG),
+    ("I work as a nurse at a hospital in Bonn.", NURSE_IN_BONN),
+    ("I always drink green tea in the morning.", GREEN),
+    ("Bello, my dog, is 7 years old.", BELLO),
+    ("As I said, I am a nurse by profession.", NURSE),
+    ("In the evening I like black tea best.", BLACK),
+    ("I have lived in Bonn for years now.", CITY),
+];
+
+/// How two memories relate of which the first is given first. Of all others the model says that they are different.
+const RELATIONS: [(&str, &str, &str); 3] =
+    [(DOG, BELLO, "both_needed"), (NURSE_IN_BONN, NURSE, "first_says_all"), (RIVER, CITY, "first_says_all")];
+
+/// Every memory there is in the end.
+const MEMORIES: [&str; 12] = [
+    "active The heating of the user is checked in May.",
+    "active The user has a dog called Bello, who is 7 years old.",
+    "active The user likes black tea.",
+    "active The user likes green tea.",
+    "active The user lives in Bonn near the river.",
+    "active The user sings in a choir on Fridays.",
+    "active The user works as a nurse at a hospital in Bonn.",
+    "replaced The dog of the user, Bello, is 7 years old.",
+    "replaced The user has a dog called Bello.",
+    "replaced The user is a nurse.",
+    "replaced The user lives in Bonn.",
+    "waiting The radiator key is in the blue box.",
+];
+const VERSIONS: [&str; 4] = [
+    "bleed-radiator 1 approved 1",
+    "bleed-radiator 2 waiting 0",
+    "save-database 1 waiting 0",
+    "tune-piano 1 approved 1",
+];
+const CHANGES: [&str; 5] = ["added chat 6", "added draft 1", "added harvest 7", "edited chat 1", "merged merge 3"];
+
+/// The model, and the endpoint for embeddings too. It goes only by what it is asked, because it is asked again after a
+/// kill, and in another order.
+fn model(request: &Value) -> (Duration, Reply) {
+    if let Some(texts) = request["input"].as_array() {
+        let vector = |text: &Value| (0..12).map(|axis| f64::from(axis == direction(text.as_str().unwrap()))).collect();
+        let vectors = texts.iter().enumerate().map(|(index, text)| {
+            let vector: Vec<f64> = vector(text);
+            json!({"index": index, "embedding": vector})
+        });
+        let data: Vec<Value> = vectors.collect();
+        return (Duration::from_millis(20), Reply::Status(200, json!({"data": data}).to_string()));
+    }
+    let messages = request["messages"].as_array().unwrap();
+    let content = |message: &Value| message["content"].as_str().unwrap_or_default().to_owned();
+    let asked = content(messages.last().unwrap());
+    let form = &request["response_format"]["json_schema"]["schema"]["properties"];
+    let wait = Duration::from_millis(if form.is_null() { 50 } else { 120 });
+    let answer = if !form["facts"].is_null() {
+        json!({"facts": facts(&asked)})
+    } else if !form["relation"].is_null() {
+        relation(&asked)
+    } else if !form["documentation"].is_null() {
+        if asked.contains("database of the shop") {
+            let steps = "1. Run `dump <database>`.\n2. Look at the size of the file.";
+            json!({"skill": true, "name": "save-database", "summary": "Saves a database", "documentation": steps})
+        } else {
+            json!({"skill": false, "name": "", "summary": "", "documentation": ""})
+        }
+    } else {
+        let said = messages.iter().rposition(|message| message["role"] == "user").unwrap();
+        let rounds = messages[said..].iter().filter(|message| message["tool_calls"].is_array()).count();
+        return (wait, chat(&content(&messages[said]), rounds));
+    };
+    (wait, Reply::Text(answer.to_string()))
+}
+
+/// Two texts are near each other if they have the same direction, and only then.
+fn direction(text: &str) -> i32 {
+    let about = ["who is 7", "Bello", "nurse", " tea", "heating", "choir", "lives in Bonn", "database", "tomatoes"];
+    about.iter().position(|about| text.contains(about)).map_or(11, |at| i32::try_from(at).unwrap())
+}
+
+fn facts(transcript: &str) -> Vec<Value> {
+    let said = FACTS.iter().filter(|(words, _)| transcript.contains(words));
+    said.map(|(words, fact)| json!({"fact": fact, "quote": words})).collect()
+}
+
+fn relation(asked: &str) -> Value {
+    let given = |label: &str| -> String {
+        let line = asked.lines().find_map(|line| line.strip_prefix(label)).unwrap();
+        serde_json::from_str(line).unwrap()
+    };
+    let (first, second) = (given("First: "), given("Second: "));
+    let is = |(one, other, _): &&(&str, &str, &str)| {
+        [(one, other), (other, one)].iter().any(|(one, other)| (first.as_str(), second.as_str()) == (**one, **other))
+    };
+    match RELATIONS.iter().find(is) {
+        Some((_, _, "both_needed")) => json!({"relation": "both_needed", "text": BOTH}),
+        Some((one, ..)) if *one == first => json!({"relation": "first_says_all", "text": ""}),
+        Some(_) => json!({"relation": "second_says_all", "text": ""}),
+        None => json!({"relation": "different", "text": ""}),
+    }
+}
+
+/// `rounds` is how many answers with calls there were since this was said.
+fn chat(said: &str, rounds: usize) -> Reply {
+    let call = |name: &str, args: Value| (name.to_owned(), args.to_string());
+    let memory = |entry: &str, quote: &str| call("append_memory", json!({"entry": entry, "quote": quote}));
+    let skill = |name: &str, steps: &str| {
+        call("skill", json!({"action": "add", "skill_name": name, "summary": "How it is done", "documentation": steps}))
+    };
+    let calls = match (said, rounds) {
+        (HOME, 0) => vec![
+            memory(RIVER, "I live in Bonn near the river"),
+            memory(HEATING, ""),
+            skill("bleed-radiator", "1. Stop the pump.\n2. Open the valve."),
+        ],
+        // From here on there is outside content in view, so what is saved waits.
+        (HOME, 1) => vec![call("read_file", json!({"path": "notes.txt"}))],
+        (HOME, 2) => vec![
+            memory(KEY_IN_BOX, ""),
+            skill("bleed-radiator", "1. Stop the pump.\n2. Open the valve.\n3. Close it once water comes."),
+        ],
+        (CHOIR, 0) => vec![
+            memory(SINGS, "I sing in a choir on Fridays"),
+            skill("tune-piano", "1. Begin with the A.\n2. Go on in fifths."),
+        ],
+        _ => return Reply::Text("It is saved.".into()),
+    };
+    Reply::Calls(None, calls)
+}
+
+/// Earlier conversations and confirmed work, long enough ago that all of it is due.
+async fn earlier(server: &Server) {
+    let pool = database(&server.file(), false).await;
+    let store = Store::new(pool.clone());
+    let user = numbers(&pool, "SELECT id FROM oc_users").await[0];
+    let at = OffsetDateTime::now_utc() - Duration::from_secs(3 * 24 * 60 * 60);
+    let words = |fact: usize| FACTS[fact].0.to_owned();
+    // More than the model reads at once, so a stretch ends within it.
+    let long = format!("{}\n{}{}", words(3), "This line says nothing about anybody.\n".repeat(1500), words(4));
+    let saves = ["shop", "library", "museum"].map(|of| format!("Save the database of the {of} to the archive"));
+    let waters = ["garden", "yard", "greenhouse"].map(|of| format!("Water the tomatoes behind the {of}"));
+    let work = saves.into_iter().chain(waters).collect();
+    let threads: [(&str, Vec<String>, bool); 4] = [
+        ("old home", vec![words(0), words(1), words(2)], false),
+        ("old letter", vec![long, words(5)], false),
+        ("old city", vec![words(6)], false),
+        ("old work", work, true),
+    ];
+    for (name, said, is_confirmed) in threads {
+        let thread = store.thread(user, Some(name), Origin::Web).await.unwrap().id;
+        for text in said {
+            let verdict = if is_confirmed { "met" } else { "unknown" };
+            let run = "INSERT INTO runs (thread_id, kind, status, verdict, created_at, ended_at)
+                       VALUES (?1, 'chat', 'done', ?2, ?3, ?3)";
+            let run = sqlx::query(run).bind(thread).bind(verdict).bind(at).execute(&pool).await.unwrap();
+            let run = run.last_insert_rowid();
+            for (role, content) in [("user", text.as_str()), ("assistant", "I see.")] {
+                let message =
+                    "INSERT INTO messages (thread_id, run_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)";
+                let message = sqlx::query(message).bind(thread).bind(run).bind(role).bind(content).bind(at);
+                message.execute(&pool).await.unwrap();
+            }
+            for (seq, step) in ["dump", "copy", "list"].iter().enumerate().filter(|_| is_confirmed) {
+                let input = json!({"command": step}).to_string();
+                let sql =
+                    "INSERT INTO steps (run_id, seq, kind, status, name, call_id, input, output, started_at, ended_at)
+                           VALUES (?1, ?2, 'tool', 'done', 'execute_shell', 'c', ?3, 'ok', ?4, ?4)";
+                let step = sqlx::query(sql).bind(run).bind(i64::try_from(seq).unwrap()).bind(input).bind(at);
+                step.execute(&pool).await.unwrap();
+            }
+        }
+    }
+    for name in ["new home", "new choir"] {
+        store.thread(user, Some(name), Origin::Web).await.unwrap();
+    }
+    pool.close().await;
+    let workspace = server.dir.path().join("data/workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("notes.txt"), "Close the valve once water comes.\n").unwrap();
+}
+
+/// Nothing is left to do, for the chats and for the librarian.
+const SETTLED: &str = "SELECT
+    NOT EXISTS (SELECT 1 FROM runs WHERE status <> 'done')
+    AND 2 = (SELECT COUNT(DISTINCT m.thread_id) FROM messages m JOIN threads t ON t.id = m.thread_id
+             WHERE t.name LIKE 'new %')
+    AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.name LIKE 'old %' AND NOT EXISTS (
+        SELECT 1 FROM harvests WHERE thread_id = t.id AND status = 'done' AND chars_read IS NULL
+          AND last_message = (SELECT MAX(id) FROM messages WHERE thread_id = t.id)))
+    AND 2 = (SELECT COUNT(*) FROM drafts WHERE status IN ('done','nothing'))
+    AND NOT EXISTS (SELECT 1 FROM memories WHERE state = 'active' AND NOT compared)
+    AND NOT EXISTS (SELECT 1 FROM skills WHERE version_id IS NOT NULL
+                      AND id NOT IN (SELECT item FROM vectors WHERE kind = 'skill'))
+    AND (SELECT last_message FROM index_state) = (SELECT MAX(id) FROM messages)";
+
+const MEMORY_OF_CHAT: &str = "SELECT COUNT(*) >= 1 FROM memories WHERE source = 'chat'";
+const VERSION_OF_CHAT: &str = "SELECT COUNT(*) >= 1 FROM skill_versions WHERE source = 'chat'";
+const HARVESTED: &str = "SELECT COUNT(*) >= 1 FROM harvests WHERE status = 'done'";
+
+/// What there must never be, whenever the server is killed. Each gives the rows that are half there.
+const HALF_DONE: [(&str, &str); 9] = [
+    (
+        "a state that the last change has not left",
+        "WITH present(kind, item, standing) AS (
+           SELECT 'memory', id, json_array(state, stated, replaced_by) FROM memories
+           UNION ALL SELECT 'skill', id, json_array(state, version_id) FROM skills
+           UNION ALL SELECT 'version', id, json_array(state, source) FROM skill_versions),
+         logged(kind, item, standing) AS (
+           SELECT kind, item, CASE kind
+             WHEN 'memory' THEN json_array(after ->> 'state', after ->> 'stated', after ->> 'replaced_by')
+             WHEN 'skill' THEN json_array(after ->> 'state', after ->> 'version_id')
+             ELSE json_array(after ->> 'state', after ->> 'source') END
+           FROM changed c
+           WHERE change_id = (SELECT MAX(change_id) FROM changed WHERE kind = c.kind AND item = c.item))
+         SELECT p.kind || ' ' || p.item || ' is ' || p.standing || ', logged ' || COALESCE(l.standing, 'nothing')
+         FROM present p LEFT JOIN logged l USING (kind, item) WHERE p.standing IS NOT l.standing",
+    ),
+    (
+        "a change that does not follow the one before",
+        "SELECT kind || ' ' || item || ' in change ' || change_id FROM changed c
+         WHERE before IS NOT (SELECT after FROM changed WHERE kind = c.kind AND item = c.item
+                                AND change_id < c.change_id ORDER BY change_id DESC LIMIT 1)",
+    ),
+    ("a change of nothing", "SELECT what || ' ' || id FROM changes WHERE id NOT IN (SELECT change_id FROM changed)"),
+    (
+        "words of a memory",
+        "SELECT 'memory ' || id FROM (SELECT rowid AS id FROM words_memories UNION ALL
+                                      SELECT id FROM memories WHERE state = 'active')
+         GROUP BY id HAVING COUNT(*) <> 2",
+    ),
+    (
+        "words of a skill",
+        "SELECT 'skill ' || id FROM (SELECT rowid AS id FROM words_skills UNION ALL
+                                     SELECT id FROM skills WHERE state = 'active' AND version_id IS NOT NULL)
+         GROUP BY id HAVING COUNT(*) <> 2",
+    ),
+    (
+        "words of a message",
+        "SELECT 'message ' || id FROM (SELECT rowid AS id FROM words_messages UNION ALL
+                                       SELECT id FROM messages WHERE role IN ('user','assistant') AND NOT hidden
+                                         AND content <> '' AND id <= (SELECT last_message FROM index_state))
+         GROUP BY id HAVING COUNT(*) <> 2",
+    ),
+    (
+        "facts without their stretch",
+        "SELECT saved || ' saved, ' || there || ' there' FROM (
+           SELECT (SELECT COALESCE(SUM(saved), 0) FROM harvests) AS saved,
+                  (SELECT COUNT(*) FROM memories WHERE source = 'harvest') AS there)
+         WHERE saved <> there",
+    ),
+    (
+        "a draft without its version or its runs",
+        "SELECT 'draft ' || id FROM drafts d
+         WHERE (status = 'done') <> (version_id IS NOT NULL) OR 3 <> (SELECT COUNT(*) FROM draft_runs WHERE draft_id = d.id)
+         UNION ALL SELECT 'version ' || id FROM skill_versions v
+         WHERE source = 'draft' AND 1 <> (SELECT COUNT(*) FROM drafts WHERE version_id = v.id)",
+    ),
+    (
+        "a memory that was replaced by nothing",
+        "SELECT 'memory ' || id FROM memories WHERE (state = 'replaced') <> (replaced_by IS NOT NULL)",
+    ),
+];
+
+/// What holds at every moment.
+async fn assert_nothing_half_done(pool: &SqlitePool, about: &str) {
+    for (what, sql) in HALF_DONE {
+        assert_eq!(texts(pool, sql).await, Vec::<String>::new(), "{what}: {about}");
+    }
+    assert_read_in_order(pool, about).await;
+    assert_words(pool, about).await;
+}
+
+/// Each stretch begins where the one before has ended, so that no message is read twice or passed over.
+async fn assert_read_in_order(pool: &SqlitePool, about: &str) {
+    let messages = "SELECT thread_id, id FROM messages WHERE NOT hidden AND role <> 'tool' AND tool_calls IS NULL
+                    ORDER BY thread_id, run_id, id";
+    let mut unread: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for (thread, message) in sqlx::query_as::<_, (i64, i64)>(messages).fetch_all(pool).await.unwrap() {
+        unread.entry(thread).or_default().push(message);
+    }
+    let stretches = "SELECT thread_id, first_message, last_message, chars_read FROM harvests ORDER BY id";
+    let stretches: Vec<(i64, i64, i64, Option<i64>)> = sqlx::query_as(stretches).fetch_all(pool).await.unwrap();
+    let mut read_until: BTreeMap<i64, i64> = BTreeMap::new();
+    for (thread, first, last, chars_read) in stretches {
+        let unread = unread.get_mut(&thread).unwrap();
+        assert_eq!(unread.first(), Some(&first), "thread {thread}, a stretch from {first} to {last}: {about}");
+        let end = unread.iter().position(|message| *message == last).unwrap();
+        // The rest of a message is for the next stretch.
+        unread.drain(..end + usize::from(chars_read.is_none()));
+        let before = read_until.remove(&thread).filter(|_| first == last).unwrap_or(0);
+        if let Some(chars_read) = chars_read {
+            assert!(chars_read > before, "thread {thread} goes back within message {last}: {about}");
+            read_until.insert(thread, chars_read);
+        }
+    }
+}
+
+/// The index has the text that is in use, and not an earlier one.
+async fn assert_words(pool: &SqlitePool, about: &str) {
+    let mut db = pool.acquire().await.unwrap();
+    for (table, sql) in [
+        ("words_memories", "SELECT id, content FROM memories WHERE state = 'active'"),
+        (
+            "words_skills",
+            "SELECT s.id, s.name || ' ' || v.summary || ' ' || v.documentation FROM skills s
+             JOIN skill_versions v ON v.id = s.version_id WHERE s.state = 'active'",
+        ),
+    ] {
+        let vocabulary = format!("CREATE VIRTUAL TABLE temp.of_{table} USING fts5vocab(main, {table}, instance)");
+        sqlx::query(sqlx::AssertSqlSafe(vocabulary)).execute(&mut *db).await.unwrap();
+        let indexed = format!("SELECT doc, term FROM temp.of_{table} ORDER BY doc, offset");
+        let mut found: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        for row in sqlx::query(sqlx::AssertSqlSafe(indexed)).fetch_all(&mut *db).await.unwrap() {
+            found.entry(row.get(0)).or_default().push(row.get(1));
+        }
+        let expected = sqlx::query_as::<_, (i64, String)>(sql).fetch_all(&mut *db).await.unwrap();
+        let words = |text: &str| words::indexed(text).to_lowercase().split(' ').map(str::to_owned).collect();
+        let expected: BTreeMap<i64, Vec<String>> =
+            expected.into_iter().map(|(item, text)| (item, words(&text))).collect();
+        assert_eq!(found, expected, "{table}: {about}");
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE temp.of_{table}"))).execute(&mut *db).await.unwrap();
+    }
+}
+
+/// Everything was done once.
+async fn assert_done_once(pool: &SqlitePool, about: &str) {
+    assert_at_rest(pool, about).await;
+    assert_nothing_half_done(pool, about).await;
+    let memories = "SELECT state || ' ' || content FROM memories ORDER BY 1";
+    assert_eq!(texts(pool, memories).await, MEMORIES, "{about}");
+    let versions = "SELECT s.name || ' ' || v.version || ' ' || v.state || ' ' || (s.version_id IS v.id)
+                    FROM skill_versions v JOIN skills s ON s.id = v.skill_id ORDER BY 1";
+    assert_eq!(texts(pool, versions).await, VERSIONS, "{about}");
+    let changes = "SELECT what || ' ' || by || ' ' || COUNT(*) FROM changes GROUP BY what, by ORDER BY 1";
+    assert_eq!(texts(pool, changes).await, CHANGES, "{about}");
+    // Each call has saved one memory or one version.
+    let calls = "SELECT r.id || ' ' || json_extract(c.value, '$.id') FROM messages r, json_each(r.tool_calls) c
+                 WHERE json_extract(c.value, '$.name') IN ('append_memory','skill') ORDER BY 1";
+    let saved = "SELECT asked_message || ' ' || asked_call FROM memories WHERE asked_call IS NOT NULL
+                 UNION ALL SELECT asked_message || ' ' || asked_call FROM skill_versions WHERE asked_call IS NOT NULL
+                 ORDER BY 1";
+    let calls = texts(pool, calls).await;
+    assert_eq!((calls.len(), &calls), (7, &texts(pool, saved).await), "{about}");
+    // Also when it was made again after a kill: it then says what it has saved, and not that this is known.
+    let answers = "SELECT content FROM messages WHERE role = 'tool' AND content LIKE '%says that already%'";
+    assert_eq!(texts(pool, answers).await, Vec::<String>::new(), "{about}");
+    let drafts = "SELECT status FROM drafts ORDER BY 1";
+    assert_eq!(texts(pool, drafts).await, ["done", "nothing"], "{about}");
+    let runs = "SELECT 'run ' || id FROM (SELECT rowid AS id FROM words_runs UNION ALL SELECT id FROM confirmed_runs
+                                          UNION ALL SELECT item FROM vectors WHERE kind = 'run')
+                GROUP BY id HAVING COUNT(*) <> 3";
+    assert_eq!(texts(pool, runs).await, Vec::<String>::new(), "{about}");
+    // The letter was read in two parts.
+    let parts = "SELECT COUNT(*) FROM harvests WHERE chars_read IS NOT NULL";
+    assert_eq!(numbers(pool, parts).await, [1], "{about}");
+}
+
+/// What the log says is enough to take back all of it.
+async fn assert_all_can_be_undone(server: &Server, about: &str) {
+    let pool = database(&server.file(), false).await;
+    let store = Store::new(pool.clone());
+    for change in store.changes(100, None).await.unwrap() {
+        let undone = store.undo(change.id, OffsetDateTime::now_utc()).await.unwrap();
+        assert!(matches!(undone, Undone::Done(_)), "{change:?} gave {undone:?}: {about}");
+    }
+    assert_nothing_half_done(&pool, about).await;
+    let left = "SELECT content FROM memories WHERE state IN ('active','waiting') UNION ALL
+                SELECT name FROM skills WHERE state = 'active' OR version_id IS NOT NULL";
+    assert_eq!(texts(&pool, left).await, Vec::<String>::new(), "{about}");
+    pool.close().await;
+}
+
+/// When a server is killed, counted from its start.
+#[derive(Clone, Copy, Debug)]
+enum Kill {
+    After(Duration),
+    /// As soon as this query gives 1.
+    When(&'static str),
+    /// Once this job has failed because the database refuses the last part of what it saves. That is how a kill between
+    /// two parts would leave it if they were not one transaction.
+    Refused(&'static str, &'static str),
+    /// Once a call has saved something, while the database does not take that the call has ended.
+    Unanswered(&'static str, &'static str),
+}
+
+/// Neither that the call has ended nor that its run has failed because of that.
+const NO_ANSWER_OF_MEMORY: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF ended_at ON steps
+                                     WHEN NEW.name = 'append_memory' AND NEW.ended_at IS NOT NULL
+                                   BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_ANSWER_OF_SKILL: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF ended_at ON steps
+                                    WHEN NEW.name = 'skill' AND NEW.ended_at IS NOT NULL
+                                  BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_END: &str = "CREATE TRIGGER refuse_end BEFORE UPDATE OF ended_at ON runs WHEN NEW.ended_at IS NOT NULL
+                      BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+
+const NO_STRETCH: &str = "CREATE TRIGGER refuse BEFORE INSERT ON harvests WHEN NEW.status = 'done'
+                            AND EXISTS (SELECT 1 FROM threads WHERE id = NEW.thread_id AND name = 'old home')
+                          BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_LOG_OF_HARVEST: &str = "CREATE TRIGGER refuse BEFORE INSERT ON changed
+                                   WHEN (SELECT by FROM changes WHERE id = NEW.change_id) = 'harvest'
+                                 BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_LOG_OF_MERGE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON changed
+                                 WHEN (SELECT by FROM changes WHERE id = NEW.change_id) = 'merge'
+                               BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+// Such a table is where FTS5 keeps how long each entry is.
+const NO_WORDS_OF_HARVEST: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words_memories_docsize
+                                     WHEN (SELECT source FROM memories WHERE id = NEW.id) = 'harvest'
+                                   BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_WORDS_OF_MERGE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words_memories_docsize
+                                   WHEN (SELECT source FROM memories WHERE id = NEW.id) = 'merge'
+                                 BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_RUNS_OF_DRAFT: &str = "CREATE TRIGGER refuse BEFORE INSERT ON draft_runs
+                                BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_DRAFT: &str = "CREATE TRIGGER refuse BEFORE INSERT ON drafts WHEN NEW.status = 'done'
+                        BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_WORDS_OF_MESSAGES: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words_messages_docsize
+                                    BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const REFUSED: [(&str, &str); 8] = [
+    (NO_WORDS_OF_MESSAGES, "messages"),
+    (NO_STRETCH, "harvest"),
+    (NO_LOG_OF_HARVEST, "harvest"),
+    (NO_WORDS_OF_HARVEST, "harvest"),
+    (NO_LOG_OF_MERGE, "merges"),
+    (NO_WORDS_OF_MERGE, "merges"),
+    (NO_DRAFT, "drafts"),
+    (NO_RUNS_OF_DRAFT, "drafts"),
+];
+
+/// The first moment of each thing that is saved, which is what chance meets least.
+const SAVED: [&str; 10] = [
+    "SELECT COUNT(*) >= 1 FROM steps WHERE name = 'append_memory'",
+    MEMORY_OF_CHAT,
+    VERSION_OF_CHAT,
+    "SELECT COUNT(*) >= 1 FROM memories WHERE state = 'waiting'",
+    HARVESTED,
+    "SELECT COUNT(*) >= 1 FROM harvests WHERE chars_read IS NOT NULL",
+    "SELECT COUNT(*) >= 1 FROM changes WHERE what = 'merged'",
+    "SELECT COUNT(*) >= 2 FROM changes WHERE what = 'merged'",
+    "SELECT COUNT(*) >= 1 FROM drafts",
+    "SELECT COUNT(*) >= 1 FROM skill_versions WHERE source = 'draft'",
+];
+
+const STAGES: [&str; 6] =
+    ["nothing saved", "a chat at work", "some harvested", "some merged", "one draft", "a chat after a harvest"];
+
+/// What there is at one moment.
+async fn standing(pool: &SqlitePool) -> BTreeSet<&'static str> {
+    let count = async |sql: &'static str| numbers(pool, sql).await[0];
+    let harvests = count("SELECT COUNT(*) FROM harvests").await;
+    let merges = count("SELECT COUNT(*) FROM changes WHERE what = 'merged'").await;
+    let drafts = count("SELECT COUNT(*) FROM drafts").await;
+    let at_work = count("SELECT COUNT(*) FROM runs WHERE status <> 'done'").await > 0;
+    let states = [
+        ("nothing saved", count("SELECT COUNT(*) FROM changes").await == 0),
+        ("a chat at work", at_work),
+        ("some harvested", (1..5).contains(&harvests)),
+        ("some merged", (1..3).contains(&merges)),
+        ("one draft", drafts == 1),
+        ("a chat after a harvest", at_work && harvests > 0),
+    ];
+    states.into_iter().filter(|(_, is)| *is).map(|(name, _)| name).collect()
+}
+
+/// Sends the message unless the server has it from before a kill.
+async fn say(server: &Server, thread: &str, text: &str) {
+    let pool = database(&server.file(), true).await;
+    let sql = "SELECT t.id, EXISTS (SELECT 1 FROM messages WHERE thread_id = t.id) FROM threads t WHERE t.name = ?";
+    let (thread, was_said): (i64, bool) = sqlx::query_as(sql).bind(thread).fetch_one(&pool).await.unwrap();
+    pool.close().await;
+    if !was_said {
+        server.ask(&format!("threads/{thread}/messages"), Some(json!({"text": text}))).await;
+    }
+}
+
+/// What the owner does until nothing is left to do. The second message comes while the librarian is at work, which then
+/// gives way.
+async fn talk(server: &Server) {
+    say(server, "new home", HOME).await;
+    server.until(HARVESTED).await;
+    say(server, "new choir", CHOIR).await;
+    server.until(SETTLED).await;
+}
+
+/// The time that all took without a kill, and what the kills have found.
+async fn killed(kills: &[Kill]) -> (Duration, BTreeSet<&'static str>) {
+    let endpoint = ModelServer::start().await;
+    endpoint.follow(model);
+    let more = format!(
+        "[app.checks]\nanswers = false\nworkers = false\n[app.workers]\ninline_rounds = 0\n\
+         [app.memory.embeddings]\nbase_url = \"{}\"\nmodel = \"e\"\n",
+        endpoint.url()
+    );
+    let server = Server::with(&endpoint, &more).await;
+    earlier(&server).await;
+    let mut found = BTreeSet::new();
+    let mut about = format!("{kills:?}");
+    for kill in kills {
+        let refusing: &[&'static str] = match kill {
+            Kill::Refused(trigger, _) => &[trigger],
+            Kill::Unanswered(trigger, _) => &[trigger, NO_END],
+            Kill::After(_) | Kill::When(_) => &[],
+        };
+        for trigger in refusing {
+            server.change(trigger).await;
+        }
+        let mut running = server.start().await;
+        let started = Instant::now();
+        let moment = async {
+            match kill {
+                Kill::After(time) => tokio::time::sleep_until((started + *time).into()).await,
+                Kill::When(sql) => server.until(sql).await,
+                Kill::Unanswered(_, saved) => {
+                    server.until(saved).await;
+                    // Until the end of the call has been tried.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Kill::Refused(_, job) => {
+                    server.until_logged(&format!("the librarian failed and pauses job=\"{job}\"")).await
+                }
+            }
+        };
+        let is_over = tokio::select! {
+            biased;
+            () = moment => false,
+            () = talk(&server) => true,
+        };
+        running.kill().unwrap();
+        running.wait().unwrap();
+        let pool = server.left_behind(true).await;
+        let standing = standing(&pool).await;
+        about = format!("{about}, killed at {standing:?}");
+        assert_nothing_half_done(&pool, &about).await;
+        pool.close().await;
+        found.extend(standing);
+        if !refusing.is_empty() {
+            assert!(!is_over, "{about}");
+            server.change("DROP TRIGGER refuse").await;
+            server.change("DROP TRIGGER IF EXISTS refuse_end").await;
+        }
+    }
+
+    let mut last = server.start().await;
+    let started = Instant::now();
+    talk(&server).await;
+    let took = started.elapsed();
+    // Time for something to be done a second time.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    last.kill().unwrap();
+    last.wait().unwrap();
+    let pool = database(&server.file(), false).await;
+    assert_done_once(&pool, &about).await;
+    pool.close().await;
+    assert_eq!(endpoint.refused(), 0, "{about}");
+    assert_all_can_be_undone(&server, &about).await;
+    (took, found)
+}
+
+/// From 0 to 1, another one each time.
+fn chance() -> f64 {
+    let random = std::hash::RandomState::new().hash_one(0);
+    f64::from(u32::try_from(random >> 32).unwrap()) / f64::from(u32::MAX)
+}
+
+#[tokio::test]
+async fn memories_and_skills_survive_a_kill_at_any_moment() {
+    const ONCE: u32 = 14;
+    const THREE_TIMES: u32 = 6;
+    let whole = killed(&[]).await.0;
+    // One in each part of the time, so that all of it is covered in each run of this test.
+    let mut cases: Vec<Vec<Kill>> =
+        (0..ONCE).map(|n| vec![Kill::After(whole.mul_f64((f64::from(n) + chance()) / f64::from(ONCE)))]).collect();
+    cases.extend((0..THREE_TIMES).map(|_| (0..3).map(|_| Kill::After(whole.mul_f64(chance() / 2.0))).collect()));
+    cases.extend(SAVED.map(|sql| vec![Kill::When(sql)]));
+    let unanswered = [(NO_ANSWER_OF_MEMORY, MEMORY_OF_CHAT), (NO_ANSWER_OF_SKILL, VERSION_OF_CHAT)];
+    cases.extend(unanswered.map(|(trigger, saved)| vec![Kill::Unanswered(trigger, saved)]));
+    cases.extend(REFUSED.map(|(trigger, job)| vec![Kill::Refused(trigger, job)]));
+
+    let found: Vec<BTreeSet<&str>> = futures_util::stream::iter(cases)
+        .map(|kills| async move { killed(&kills).await.1 })
+        .buffer_unordered(ABREAST)
+        .collect()
+        .await;
+
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for state in found.iter().flatten() {
+        *counts.entry(state).or_default() += 1;
+    }
+    for state in STAGES {
+        assert!(counts.contains_key(state), "no kill has met {state}: {counts:?}");
+    }
+}
