@@ -2,7 +2,7 @@
 //!
 //! They are on the disk before the next line is read, because `signal-cli` has forgotten them.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 const FILE: &str = "waiting.jsonl";
-/// How often the directory is asked for one message, after 0 s, 1 s, 2 s and 4 s.
+/// How often the directory is asked for one ACI: 0 s, 1 s, 2 s and 4 s after its first message.
 const MOST_ASKS: u32 = 4;
 /// Anybody can write to Kuang, and the directory answers only so many questions.
 const MOST_ASKS_IN_A_WHILE: usize = 20;
@@ -24,7 +24,8 @@ const LONGEST_LINE: usize = 256 << 10;
 pub(super) struct Held {
     file: PathBuf,
     messages: Vec<Message>,
-    unknown: HashMap<String, Instant>,
+    /// By the ACI. As long as messages wait for it, and for a while once it has stayed unknown.
+    questions: HashMap<String, Questions>,
     /// When the directory was asked for messages that waited.
     asked: VecDeque<Instant>,
 }
@@ -32,32 +33,42 @@ pub(super) struct Held {
 pub(super) struct Message {
     pub line: Vec<u8>,
     pub chat: String,
-    /// Otherwise it waits only for one before it in its chat.
-    pub is_in_doubt: bool,
-    asks: u32,
-    next_ask: Instant,
-    /// The question that is under way is for this one too.
-    is_asked_for: bool,
+    /// The ACIs that the directory may know more of. Without any, it waits only for one before it in its chat.
+    pub unclear: Vec<String>,
+    came: Instant,
+}
+
+struct Questions {
+    count: u32,
+    /// The first of them, or when it is due.
+    first: Instant,
 }
 
 impl Message {
-    pub fn new(line: Vec<u8>, chat: String, is_in_doubt: bool) -> Self {
-        Self { line, chat, is_in_doubt, asks: 0, next_ask: Instant::now(), is_asked_for: false }
+    pub fn new(line: Vec<u8>, chat: String, unclear: Vec<String>) -> Self {
+        Self { line, chat, unclear, came: Instant::now() }
     }
 
-    pub fn is_due(&self) -> bool {
-        self.asks >= MOST_ASKS
+    /// When it has held up others for long enough. Nobody is held up in a chat with one person.
+    pub fn end(&self, group_limit: Duration) -> Option<Instant> {
+        (!self.unclear.is_empty() && self.chat.starts_with("group:")).then(|| self.came + group_limit)
+    }
+}
+
+impl Questions {
+    fn next(&self) -> Instant {
+        self.first + self.count.checked_sub(1).map_or(Duration::ZERO, |more| Duration::from_secs(1) * 2_u32.pow(more))
     }
 
-    fn needs_ask(&self) -> bool {
-        self.is_in_doubt && !self.is_due()
+    fn are_over(&self) -> bool {
+        self.count >= MOST_ASKS
     }
 }
 
 impl Held {
     pub fn new(folder: &Path) -> Self {
         let file = folder.join(FILE);
-        Self { file, messages: Vec::new(), unknown: HashMap::new(), asked: VecDeque::new() }
+        Self { file, messages: Vec::new(), questions: HashMap::new(), asked: VecDeque::new() }
     }
 
     pub fn file(&self) -> PathBuf {
@@ -78,6 +89,7 @@ impl Held {
 
     pub fn add(&mut self, message: Message) {
         self.messages.push(message);
+        self.arrange();
     }
 
     pub fn take(&mut self) -> Vec<Message> {
@@ -86,39 +98,56 @@ impl Held {
 
     pub fn put(&mut self, messages: Vec<Message>) {
         self.messages = messages;
+        self.arrange();
+    }
+
+    /// One schedule for each ACI, however many messages wait for it.
+    fn arrange(&mut self) {
+        let unclear: HashSet<&String> = self.messages.iter().flat_map(|message| &message.unclear).collect();
+        self.questions.retain(|aci, questions| match questions.are_over() {
+            true => questions.first.elapsed() < WHILE,
+            false => unclear.contains(aci),
+        });
+        for aci in unclear {
+            self.questions.entry(aci.clone()).or_insert_with(|| Questions { count: 0, first: Instant::now() });
+        }
+    }
+
+    /// When the first message in a group has held it up for long enough.
+    pub fn next_end(&self, group_limit: Duration) -> Option<Instant> {
+        self.messages.iter().filter_map(|message| message.end(group_limit)).min()
     }
 
     pub fn content(&self) -> Vec<u8> {
         self.messages.iter().flat_map(|message| message.line.iter().chain(b"\n")).copied().collect()
     }
 
-    /// The directory is asked now, for those whose time has come. An answer to an earlier question says nothing about
-    /// a message that has come since.
-    pub fn begin_ask(&mut self) {
+    /// For whom the directory is asked now. An answer to an earlier question says nothing about somebody who has
+    /// written since.
+    pub fn due(&self) -> Vec<String> {
         let now = Instant::now();
-        for message in &mut self.messages {
-            message.is_asked_for = message.needs_ask() && message.next_ask <= now;
-        }
+        let due = self.questions.iter().filter(|(_, questions)| !questions.are_over() && questions.next() <= now);
+        due.map(|(aci, _)| aci.clone()).collect()
     }
 
-    /// The question that was begun was answered or refused.
-    pub fn count_ask(&mut self) {
+    /// A question for these was answered or refused.
+    pub fn count(&mut self, due: &[String]) {
         let now = Instant::now();
-        let mut is_counted = false;
-        for message in self.messages.iter_mut().filter(|message| message.is_asked_for) {
-            message.is_asked_for = false;
-            message.next_ask = now + Duration::from_secs(1) * 2_u32.pow(message.asks);
-            message.asks += 1;
-            is_counted = true;
+        for aci in due {
+            if let Some(questions) = self.questions.get_mut(aci) {
+                // Without the network, the first one can be long ago.
+                questions.first = if questions.count == 0 { now } else { questions.first };
+                questions.count += 1;
+            }
         }
-        if is_counted {
+        if !due.is_empty() {
             self.asked.push_back(now);
         }
     }
 
     /// When the directory is to be asked. Nothing if no message needs it.
     pub fn next_ask(&self) -> Option<Instant> {
-        self.messages.iter().filter(|message| message.needs_ask()).map(|message| message.next_ask).min()
+        self.questions.values().filter(|questions| !questions.are_over()).map(Questions::next).min()
     }
 
     pub fn may_ask(&mut self) -> bool {
@@ -128,13 +157,9 @@ impl Held {
         self.asked.len() < MOST_ASKS_IN_A_WHILE
     }
 
-    /// False if it was unknown before.
-    pub fn give_up(&mut self, aci: &str) -> bool {
-        self.unknown.insert(aci.to_owned(), Instant::now()).is_none()
-    }
-
+    /// The directory was asked often enough.
     pub fn is_unknown(&self, aci: &str) -> bool {
-        self.unknown.get(aci).is_some_and(|at| at.elapsed() < WHILE)
+        self.questions.get(aci).is_some_and(|questions| questions.are_over() && questions.first.elapsed() < WHILE)
     }
 }
 
@@ -164,8 +189,8 @@ pub(super) fn write(file: &Path, content: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    fn message() -> Message {
-        Message::new(b"{}".to_vec(), "user:a".into(), true)
+    fn message(aci: &str) -> Message {
+        Message::new(b"{}".to_vec(), format!("user:{aci}"), vec![aci.to_owned()])
     }
 
     #[test]
@@ -173,35 +198,43 @@ mod tests {
         let mut held = Held::new(Path::new("signal"));
         for asked in 0..MOST_ASKS_IN_A_WHILE {
             assert!(held.may_ask(), "{asked}");
-            held.add(message());
-            held.begin_ask();
-            held.count_ask();
+            held.add(message(&asked.to_string()));
+            let due = held.due();
+            held.count(&due);
         }
         assert!(!held.may_ask());
-        held.put((0..MOST_HELD).map(|_| message()).collect());
+        held.put((0..MOST_HELD).map(|_| message("a")).collect());
         assert!(!held.has_room(b"{}"));
     }
 
     #[test]
-    fn those_that_come_later_do_not_shorten_the_wait_of_one() {
+    fn an_aci_has_one_schedule_that_others_do_not_change() {
         let mut held = Held::new(Path::new("signal"));
-        for _ in 0..10 {
-            held.add(message());
-            held.begin_ask();
-            // While it is under way, so it is not for this one.
-            held.add(message());
-            held.count_ask();
+        held.add(message("a"));
+        let due = held.due();
+        assert_eq!(due, ["a"]);
+        // While the question is under way, so it is not for this one.
+        held.add(message("b"));
+        held.add(message("a"));
+        held.count(&due);
+        assert_eq!(held.due(), ["b"]);
+        held.count(&["b".to_owned()]);
+        assert!(held.due().is_empty() && held.next_ask().is_some_and(|at| at > Instant::now()));
+        for _ in 1..MOST_ASKS {
+            assert!(!held.is_unknown("a"));
+            held.count(&due);
         }
-        let asks: Vec<u32> = held.take().iter().map(|message| message.asks).collect();
-        assert_eq!((asks[0], asks.iter().max()), (1, Some(&1)));
-        assert_eq!(asks.last(), Some(&0));
+        assert!(held.is_unknown("a") && !held.is_unknown("b"));
+        // The first is over, and nobody waits for the second any more.
+        held.put(Vec::new());
+        assert!(held.is_unknown("a") && held.next_ask().is_none());
     }
 
     #[test]
     fn what_waits_only_for_its_turn_asks_nothing() {
         let mut held = Held::new(Path::new("signal"));
-        held.add(Message::new(b"{}".to_vec(), "group:a".into(), false));
-        assert_eq!(held.next_ask(), None);
+        held.add(Message::new(b"{}".to_vec(), "group:a".into(), Vec::new()));
+        assert_eq!((held.next_ask(), held.next_end(Duration::ZERO)), (None, None));
         assert!(held.has_of("group:a"));
         assert_eq!(whole_lines(b"1\n2\nhal").collect::<Vec<_>>(), [b"1", b"2"]);
     }

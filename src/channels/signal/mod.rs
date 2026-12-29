@@ -50,6 +50,8 @@ const FOLDER: &str = "signal";
 const ATTACHMENTS: &str = "attachments";
 /// How long the program may take until it answers for the first time. Java starts slowly on a small machine.
 pub const START_LIMIT: Duration = Duration::from_secs(90);
+/// How long a message whose sender is not clear may hold up a group.
+pub const GROUP_LIMIT: Duration = Duration::from_secs(2 * 60);
 /// Those before it end when a file of more than about 15 MB is sent.
 const OLDEST: [u32; 3] = [0, 14, 9];
 /// For what the program answers from Signal's servers before it is of use.
@@ -79,6 +81,8 @@ pub struct SignalParts {
     pub exe: PathBuf,
     /// [`START_LIMIT`], except in tests.
     pub start_limit: Duration,
+    /// [`GROUP_LIMIT`], except in tests.
+    pub group_limit: Duration,
 }
 
 pub struct Signal {
@@ -112,6 +116,8 @@ type Sending = Shared<BoxFuture<'static, Result<(), SendError>>>;
 struct Health {
     phase: Phase,
     is_unreachable: bool,
+    /// The last question to the directory has not got there.
+    is_directory_unreachable: bool,
     /// Why messages cannot be saved.
     unsaved: Option<String>,
     /// Who has another key than before, so that nothing they write can be read.
@@ -214,13 +220,20 @@ impl Inner {
             let people = lock(&self.people);
             people.is_anybody_unseen() && people.listed(&person).is_none()
         };
-        let hint = health.unknown.as_ref().filter(is_in_doubt).map(|aci| {
+        let is_waited_for = !lock(&self.held).is_empty() || !*lock(&self.is_asked);
+        let of_directory = (health.is_directory_unreachable && is_waited_for).then(|| {
+            "Signal's directory cannot be reached, so messages of people who hide the number may have to wait. Kuang \
+             asks again."
+                .to_owned()
+        });
+        let of_stranger = health.unknown.as_ref().filter(is_in_doubt).map(|aci| {
             format!(
                 "Somebody who hides the number has written and was not answered. If it was you, add \"{aci}\" to \
                  app.signal.owners and start Kuang again."
             )
         });
-        State::Connected { since, hint }
+        let hints: Vec<String> = of_directory.into_iter().chain(of_stranger).collect();
+        State::Connected { since, hint: (!hints.is_empty()).then(|| hints.join(" ")) }
     }
 
     /// A command for `signal-cli` that the owner can copy.
@@ -279,7 +292,7 @@ impl Inner {
             Ok(process) => process,
             Err(error) => return format!("signal-cli could not be started: {error}."),
         };
-        self.restore_held().await;
+        self.restore_held(stopping).await;
         let mut broken = self.talk(&mut process, stopping).await;
         let patience = if matches!(broken, Broken::Ended) { PATIENCE } else { Duration::ZERO };
         *lock(&self.link) = None;
@@ -347,6 +360,7 @@ impl Inner {
         // Set once nothing more is expected than what is under way.
         let mut deadline: Option<Instant> = None;
         loop {
+            let end = lock(&self.held).next_end(self.parts.group_limit);
             tokio::select! {
                 biased;
                 () = stopping.cancelled(), if !is_closed => {
@@ -379,6 +393,9 @@ impl Inner {
                 () = &mut upkeep, if is_ready && !is_closed => {
                     self.settle(None, stopping).await;
                     upkeep.set(self.ask_again(&rpc));
+                }
+                () = sleep_until(end.unwrap_or_else(Instant::now)), if end.is_some() && is_ready && !is_closed => {
+                    self.settle(None, stopping).await;
                 }
                 // Something that it has started may hold the pipe open.
                 _ = program.wait(), if deadline.is_none() => {
@@ -418,16 +435,20 @@ impl Inner {
 
     /// Finds out the ACI of Kuang, for mentions, and those of the numbers in the lists, whose owners mostly hide them.
     async fn ask_directory(&self, rpc: &Rpc) {
+        let began = Instant::now();
         for attempt in 0..DIRECTORY_ATTEMPTS {
             if *lock(&self.is_asked) {
                 return;
+            }
+            if began.elapsed() >= SETUP_LIMIT {
+                break;
             }
             if attempt > 0 {
                 sleep(SHORTEST_PAUSE * 2_u32.pow(attempt - 1)).await;
             }
             match self.ask(rpc).await {
                 Asked::Answered | Asked::Gone => return,
-                // Without the network no message comes either, so waiting costs nothing.
+                // Messages are not subscribed to yet, so none of them is held up or dropped meanwhile.
                 Asked::Unreachable => {}
                 Asked::Refused => break,
             }
@@ -437,17 +458,21 @@ impl Inner {
 
     async fn ask(&self, rpc: &Rpc) -> Asked {
         let numbers = lock(&self.people).all_numbers();
-        lock(&self.held).begin_ask();
+        let due = lock(&self.held).due();
         let asked = match timeout(SETUP_LIMIT, rpc.call("getUserStatus", json!({ "recipient": numbers }))).await {
             Ok(Ok(answer)) => {
                 self.learn(answer);
                 Asked::Answered
             }
             Ok(Err(NoResult::Gone)) => return Asked::Gone,
-            Ok(Err(NoResult::Refused(refusal))) if refusal.failure() == Failure::Network => return Asked::Unreachable,
-            Ok(Err(NoResult::Refused(_))) | Err(_) => Asked::Refused,
+            Ok(Err(NoResult::Refused(refusal))) if refusal.failure() != Failure::Network => Asked::Refused,
+            Ok(Err(NoResult::Refused(_))) | Err(_) => Asked::Unreachable,
         };
-        lock(&self.held).count_ask();
+        let is_unreachable = matches!(asked, Asked::Unreachable);
+        lock(&self.health).is_directory_unreachable = is_unreachable;
+        if !is_unreachable {
+            lock(&self.held).count(&due);
+        }
         asked
     }
 
@@ -527,25 +552,36 @@ impl Inner {
         self.keep_trying(write, stopping).await;
     }
 
-    /// At each start of the program, because a panic loses what is in memory.
-    async fn restore_held(&self) {
+    /// Also after a panic, which loses what is in memory.
+    async fn restore_held(&self, stopping: &CancellationToken) {
+        if !lock(&self.held).is_empty() {
+            return;
+        }
         let file = lock(&self.held).file();
-        let content = match tokio::fs::read(file).await {
-            Ok(content) => content,
+        let content = match tokio::fs::read(&file).await {
+            Ok(content) => Some(content),
             Err(error) if error.kind() == ErrorKind::NotFound => return,
-            Err(error) => {
-                tracing::error!(%error, "messages from Signal that wait for the directory cannot be read");
-                return;
-            }
+            Err(_) => None,
         };
-        let messages = held::whole_lines(&content).filter_map(|line| {
-            let chat = received(line)?.envelope.chat()?;
-            Some(Message::new(line.to_vec(), chat, true))
-        });
-        lock(&self.held).put(messages.collect());
+        let restored = |line: &[u8]| Some(Message::new(line.to_vec(), received(line)?.envelope.chat()?, Vec::new()));
+        let messages: Vec<Option<Message>> =
+            held::whole_lines(content.as_deref().unwrap_or_default()).map(restored).collect();
+        let is_damaged = content.is_none() || messages.iter().any(Option::is_none);
+        lock(&self.held).put(messages.into_iter().flatten().collect());
+        if is_damaged {
+            let aside = file.with_extension(format!("unreadable-{}", OffsetDateTime::now_utc().unix_timestamp()));
+            let moved = tokio::fs::rename(&file, &aside).await;
+            tracing::error!(
+                aside = %aside.display(),
+                is_moved = moved.is_ok(),
+                "messages from Signal that wait for the directory cannot be read, so their file is put aside"
+            );
+            self.save_held(stopping).await;
+        }
     }
 
-    /// Takes the messages whose sender is known by now, those that have waited long enough, and all of the chat `now`.
+    /// Takes the messages whose sender is known by now, and leaves out those that have waited long enough and all of the
+    /// chat `now`.
     /// The others of a chat stay behind the first one that goes on waiting.
     async fn settle(&self, now: Option<&str>, stopping: &CancellationToken) {
         let waiting = lock(&self.held).take();
@@ -562,11 +598,14 @@ impl Inner {
                 left.push(message);
                 continue;
             }
-            if message.is_due() || now == Some(&*message.chat) || !lock(&self.held).may_ask() {
-                self.give_up(&incoming.envelope);
+            let has_held_up = message.end(self.parts.group_limit).is_some_and(|end| end <= Instant::now());
+            let is_over = has_held_up || now == Some(&*message.chat) || !lock(&self.held).may_ask();
+            let doubt = self.doubt(&incoming.envelope).filter(|_| !is_over);
+            if doubt.is_none() {
+                self.leave_out(&incoming.envelope);
             }
-            message.is_in_doubt = self.doubt(&incoming.envelope).is_some();
-            if message.is_in_doubt || !self.take(&incoming, stopping).await {
+            message.unclear = doubt.map(Doubt::acis).unwrap_or_default();
+            if !message.unclear.is_empty() || !self.take(&incoming, stopping).await {
                 chats.insert(message.chat.clone());
                 left.push(message);
             }
@@ -579,20 +618,25 @@ impl Inner {
         }
     }
 
-    fn give_up(&self, envelope: &Envelope) {
+    /// Says that nobody waits any longer to know whom the message is from and for, if that is not clear.
+    fn leave_out(&self, envelope: &Envelope) {
         let Some(doubt) = envelope.doubt(&lock(&self.people)) else { return };
-        for aci in &doubt.mentioned {
-            lock(&self.held).give_up(aci);
-        }
-        let Some(aci) = doubt.sender else { return };
-        if lock(&self.held).give_up(&aci) {
+        let Some(aci) = doubt.sender else {
+            tracing::info!(
+                "a message of somebody in the lists was left out, because it mentions somebody who may be Kuang, and the \
+                 ACI of Kuang is not known"
+            );
+            return;
+        };
+        let is_new = lock(&self.health).unknown.replace(aci.clone()).as_ref() != Some(&aci);
+        // Otherwise the service names who it was.
+        if is_new && lock(&self.held).is_unknown(&aci) {
             tracing::info!(
                 aci,
                 "somebody who hides the number has written and is in no list; add this ACI to app.signal.owners if it is \
                  you"
             );
         }
-        lock(&self.health).unknown = Some(aci);
     }
 
     async fn hear(&self, rpc: &Rpc, line: &[u8], stopping: &CancellationToken) {
@@ -622,20 +666,20 @@ impl Inner {
             self.settle(None, stopping).await;
         }
         if let Some(chat) = envelope.chat() {
-            let is_in_doubt = self.doubt(envelope).is_some();
+            let unclear = self.doubt(envelope).map(Doubt::acis).unwrap_or_default();
             let is_for_kuang = envelope.message(&lock(&self.people)).is_some();
             let (waits, has_room) = {
                 let mut held = lock(&self.held);
-                (is_in_doubt && held.may_ask() || is_for_kuang && held.has_of(&chat), held.has_room(line))
+                (!unclear.is_empty() && held.may_ask() || is_for_kuang && held.has_of(&chat), held.has_room(line))
             };
             if waits && has_room {
-                return self.hold(Message::new(line.to_vec(), chat, is_in_doubt), stopping).await;
+                return self.hold(Message::new(line.to_vec(), chat, unclear), stopping).await;
             }
             if waits {
                 self.settle(Some(&chat), stopping).await;
             }
-            if let Some(Doubt { sender: Some(aci), .. }) = self.doubt(envelope) {
-                lock(&self.health).unknown = Some(aci);
+            if self.doubt(envelope).is_some() {
+                self.leave_out(envelope);
             }
         }
         self.take(incoming, stopping).await;

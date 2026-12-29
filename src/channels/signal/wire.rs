@@ -242,6 +242,12 @@ pub(super) struct Doubt {
     pub mentioned: Vec<String>,
 }
 
+impl Doubt {
+    pub fn acis(self) -> Vec<String> {
+        self.sender.into_iter().chain(self.mentioned).collect()
+    }
+}
+
 impl Data {
     /// A reaction, a change or an answer to a story asks Kuang for nothing.
     fn is_message(&self) -> bool {

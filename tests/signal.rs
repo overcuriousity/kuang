@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use kuang::channels::courier::Courier;
 use kuang::channels::inbox::Inbox;
-use kuang::channels::signal::{START_LIMIT, Signal, SignalParts};
+use kuang::channels::signal::{GROUP_LIMIT, START_LIMIT, Signal, SignalParts};
 use kuang::channels::{
     Arrived, Author, Channel, ChannelName, ChannelParts, ChatKind, Media, MediaKind, Part, Quoted, SendError, State,
 };
@@ -48,6 +48,7 @@ struct World {
     dir: tempfile::TempDir,
     signal: Option<Arc<Signal>>,
     start_limit: Duration,
+    group_limit: Duration,
 }
 
 fn configured(command: &Path) -> kuang::config::Signal {
@@ -69,7 +70,8 @@ async fn quiet_with(change: impl FnOnce(&mut Settings)) -> World {
         change(s);
     })
     .await;
-    let world = World { service: f.service(), f, dir, signal: None, start_limit: START_LIMIT };
+    let world =
+        World { service: f.service(), f, dir, signal: None, start_limit: START_LIMIT, group_limit: GROUP_LIMIT };
     world.write("numbers", &json!({KUANG: KUANG_ACI, ALICE: ALICE_ACI, BOB: BOB_ACI}).to_string());
     world
 }
@@ -154,6 +156,7 @@ impl World {
             data: self.data(),
             exe: env!("CARGO_BIN_EXE_kuang").into(),
             start_limit: self.start_limit,
+            group_limit: self.group_limit,
         });
         assert!(self.signal.is_some());
     }
@@ -989,6 +992,7 @@ async fn without_a_section_there_is_no_channel() {
         data: w.data(),
         exe: env!("CARGO_BIN_EXE_kuang").into(),
         start_limit: START_LIMIT,
+        group_limit: GROUP_LIMIT,
     };
     assert!(Signal::start(parts).is_none());
     assert!(!w.data().join("signal").exists());
@@ -1271,4 +1275,112 @@ async fn a_version_between_two_releases_is_taken() {
     w.start();
     w.state(|state| !matches!(state, State::Starting)).await;
     assert!(matches!(w.signal().state(), State::Connected { .. }), "{:?}", w.signal().state());
+}
+
+#[tokio::test]
+async fn many_messages_of_one_stranger_cost_no_more_questions_than_one() {
+    let w = with_a_pni().await;
+    for n in 0..4 {
+        w.say(&hidden(SENT_AT + n, json!({"message": "Hi"})));
+    }
+    until(|| w.asked("getUserStatus").len() == 3).await;
+    for n in 4..8 {
+        w.say(&hidden(SENT_AT + n, json!({"message": "Hi"})));
+    }
+    assert!(w.hint().await.contains(ALICE_ACI));
+    assert_eq!(w.made_of(&[]).await, []);
+    assert_eq!(w.asked("getUserStatus").len(), 1 + 4);
+}
+
+/// Somebody who hides the number asks Kuang in the group.
+fn hidden_in_garden(at: i64, text: &str) -> Value {
+    let mut message = in_garden(at, text, &mention(KUANG_ACI, 0));
+    (message["sourceUuid"], message["sourceNumber"]) = (ALICE_ACI.into(), Value::Null);
+    message
+}
+
+#[tokio::test]
+async fn a_directory_that_cannot_be_asked_holds_a_group_up_only_for_a_while() {
+    let unreachable = json!({"method": "getUserStatus", "error": {"code": -3, "message": "No network"}});
+    let silent = json!({"method": "getUserStatus", "silent": true});
+    for (kind, answer) in [("unreachable", unreachable), ("silent", silent)] {
+        let mut w = quiet().await;
+        w.group_limit = Duration::from_millis(2500);
+        w.write("numbers", &json!({KUANG: KUANG_ACI, ALICE: HER_PNI, BOB: BOB_ACI}).to_string());
+        w.start();
+        w.connected().await;
+        for _ in 0..10 {
+            w.answer(&answer);
+        }
+        let start = Instant::now();
+        w.say(&hidden_in_garden(SENT_AT, "one"));
+        w.say(&in_garden(SENT_AT + 1, "two", &mention(KUANG_ACI, 0)));
+        w.say(&in_garden(SENT_AT + 2, "three", &mention(KUANG_ACI, 0)));
+        w.say(&bob(SENT_AT + 3, json!({"message": "direct"})));
+        assert_eq!(texts(&w.arrived(1).await), ["direct"], "{kind}");
+        if kind == "unreachable" {
+            let hint = w.hint().await;
+            assert!(hint.contains("directory cannot be reached") && !hint.contains(ALICE_ACI), "{hint}");
+        }
+        assert_eq!(texts(&w.arrived(3).await), ["direct", "two", "three"], "{kind}");
+        assert!(start.elapsed() >= w.group_limit, "{kind}");
+        let hint = w.hint().await;
+        assert!(hint.contains(ALICE_ACI) && !hint.contains("directory"), "{hint}");
+    }
+}
+
+#[tokio::test]
+async fn in_a_private_chat_a_message_waits_until_the_directory_can_be_asked() {
+    let mut w = quiet().await;
+    w.group_limit = Duration::from_millis(500);
+    w.write("numbers", &json!({KUANG: KUANG_ACI, ALICE: HER_PNI, BOB: BOB_ACI}).to_string());
+    w.start();
+    w.connected().await;
+    w.answer(&json!({"method": "getUserStatus", "error": {"code": -3, "message": "No network"}}));
+    w.say(&hidden(SENT_AT, json!({"message": "one"})));
+    w.say(&hidden_in_garden(SENT_AT + 1, "in the group"));
+    w.state(|state| matches!(state, State::Connected { hint: Some(hint), .. } if hint.contains(ALICE_ACI))).await;
+    // What was given up in the group says nothing about the private chat.
+    w.say(&hidden(SENT_AT + 2, json!({"message": "two"})));
+    directory(&w, ALICE_ACI);
+    assert_eq!(texts(&w.arrived(2).await), ["one", "two"]);
+    w.state(|state| matches!(state, State::Connected { hint: None, .. })).await;
+    assert_eq!(w.asked("getUserStatus").len(), 3);
+}
+
+#[tokio::test]
+async fn a_question_that_is_dropped_for_a_mention_is_in_the_log() {
+    let log = Waits::record();
+    let mut w = quiet().await;
+    w.write("numbers", &json!({KUANG: HER_PNI, ALICE: ALICE_ACI, BOB: BOB_ACI}).to_string());
+    w.start();
+    w.connected().await;
+    let mut question = in_garden(SENT_AT, "there?", &json!({"uuid": KUANG_ACI, "start": 0, "length": 1}));
+    (question["sourceUuid"], question["sourceNumber"]) = (ALICE_ACI.into(), ALICE.into());
+    w.say(&question);
+    until(|| log.text().contains("the ACI of Kuang is not known")).await;
+    assert_eq!(w.saved().await, []);
+}
+
+#[tokio::test]
+async fn what_waited_and_cannot_be_read_is_put_aside() {
+    let aside = |w: &World| {
+        let names = fs::read_dir(w.data().join("signal")).unwrap().map(|entry| entry.unwrap().file_name());
+        names.map(|name| name.into_string().unwrap()).find(|name| name.starts_with("waiting.unreadable-"))
+    };
+    let mut w = quiet().await;
+    let file = w.data().join("signal/waiting.jsonl");
+    fs::create_dir_all(&file).unwrap();
+    w.start();
+    w.connected().await;
+    assert!(w.data().join("signal").join(aside(&w).unwrap()).is_dir());
+
+    let mut w = quiet().await;
+    let file = w.data().join("signal/waiting.jsonl");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let content = format!("damaged\n{}\n", line(&hidden(SENT_AT, json!({"message": "one"}))));
+    fs::write(&file, &content).unwrap();
+    w.start();
+    assert_eq!(texts(&w.arrived(1).await), ["one"]);
+    assert_eq!(fs::read_to_string(w.data().join("signal").join(aside(&w).unwrap())).unwrap(), content);
 }
