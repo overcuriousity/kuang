@@ -60,8 +60,8 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 
 Kuang keeps what will still be true later, in the same database as everything else:
 
-- **Memories**: facts about you, such as where you live or how you like your answers. Kuang saves them in the chat, and also looks for them in the background in conversations that have been quiet for a while. Each says where it came from. The first start after the update reads all earlier conversations, which can take many requests to the model.
-- **Skills**: how something is done, step by step. Kuang saves them in the chat, and suggests one once three pieces of work that were alike were confirmed, by a check of a worker or by your `/good`.
+- **Memories**: facts about you, such as where you live or how you like your answers. Kuang saves them in the chat, and also looks for them in the background in conversations that have been quiet for a while. Each says where it came from.
+- **Skills**: how something is done, step by step. Kuang saves them in the chat, and suggests one once three pieces of work that were alike, with at least three tool calls each, were confirmed, by a check of a worker or by your `/good`.
 - **Your earlier messages** can be searched, by you and by Kuang.
 
 The pages Memories and Skills, linked from the chat, show all of it. You can add, edit and delete there, and take back each of the last changes with Undo. What you delete is no longer used, but stays in the database.
@@ -69,7 +69,7 @@ The pages Memories and Skills, linked from the chat, show all of it. You can add
 Some things wait for your approval, and the chat page shows how many:
 
 - What Kuang writes after it has read a web page, a file or the output of a command. A page could otherwise tell it what to remember, and that would be in every later conversation. Your own words are saved at once.
-- Each skill that Kuang suggests by itself, and a new version of a skill that you wrote. Kuang follows a skill step by step, so read it before you approve it.
+- Each skill that Kuang suggests by itself, and a new version of a skill that you wrote. A new version also waits if the one in use, or a skill that was read in the conversation, came from outside text. Kuang follows a skill step by step, so read it before you approve it.
 
 In the terminal, `kuang memory` shows what waits and then the active memories, and `kuang skills` lists the skills. You approve by the number of what you have read:
 
@@ -88,7 +88,7 @@ Memories and skills go to your model server with your messages, but not to guest
 
 ### Search by meaning
 
-Without more, a search goes by words. With an embeddings model it also finds what is said in other words, and Kuang makes one of two memories that say nearly the same. That server is sent memories, skills, what confirmed work was for, and what is searched for.
+Without more, a search goes by words. With an embeddings model it also finds memories and skills that say the same in other words, and Kuang makes one of two memories that say nearly the same. Your earlier messages are found by their words only. That server is sent memories, skills, what confirmed work was for, and what is searched for.
 
 ```toml
 [app.memory.embeddings]
@@ -100,7 +100,7 @@ model = "embeddinggemma-300m"
 
 ```toml
 [app.memory]
-enabled = false   # or only harvest = false, for the search in the background
+enabled = false   # or only harvest = false, to stop looking for facts in the background
 [app.skills]
 enabled = false   # or only draft = false, for the suggestions
 ```
