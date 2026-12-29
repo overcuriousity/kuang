@@ -562,7 +562,8 @@ async fn stop_ends_only_the_run_under_way() {
     let next = run_id(service.send(&alice, f.thread, "And then?", None).await.unwrap());
     until(|| f.server.requests().len() == 1).await;
     f.server.reply(Reply::Text("Nothing.".into()));
-    assert_eq!(reply(service.send(&alice, f.thread, "/stop", None).await.unwrap()), "Stopped.");
+    let stopped = reply(service.send(&alice, f.thread, "/stop", None).await.unwrap());
+    assert_eq!(stopped, "Stopped. One more answer is to come.");
     assert_eq!(f.ended(slow).await.status, RunStatus::Cancelled);
     assert_eq!(f.ended(next).await.status, RunStatus::Done);
 }

@@ -10,7 +10,7 @@ use std::time::Duration;
 use kuang::background::schedule::Schedule;
 use kuang::channels::courier::Courier;
 use kuang::channels::inbox::Inbox;
-use kuang::channels::{Arrived, ChannelName, ChannelParts, ChatKind, Media, MediaKind, SendError};
+use kuang::channels::{Arrived, Author, ChannelName, ChannelParts, ChatKind, Media, MediaKind, Quoted, SendError};
 use kuang::config::{Permission, Settings};
 use kuang::service::Service;
 use kuang::store::{
@@ -111,6 +111,7 @@ fn from(address: &str, event: &str, text: &str) -> Arrived {
         kind,
         text: text.into(),
         quoted: None,
+        forwarded: false,
         media: Vec::new(),
         sent_at: now(),
     }
@@ -159,6 +160,15 @@ impl World {
         while sqlx::query_scalar::<_, i64>(sql).fetch_one(&self.f.store.pool).await.unwrap() != 1 {
             assert!(start.elapsed() < Duration::from_secs(20), "not yet: {sql}");
             tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// As [`World::until`], for what is tried several times before.
+    async fn long_until(&self, sql: &'static str) {
+        let start = std::time::Instant::now();
+        while sqlx::query_scalar::<_, i64>(sql).fetch_one(&self.f.store.pool).await.unwrap() != 1 {
+            assert!(start.elapsed() < Duration::from_secs(90), "not yet: {sql}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -675,15 +685,22 @@ async fn what_cannot_be_fetched_is_tried_again_and_then_named() {
         // Something else wakes the loop.
         w.arrive(vec![from(BOB, tries, "/good")]).await;
     }
-    w.channel.told(OWN, 1).await;
     let missing = "moss.txt could not be fetched. The server does not answer.";
-    let named = format!("Read this.\n\n<outside source=\"attachment\">[{missing}]</outside>");
+    assert_eq!(w.channel.told(OWN, 2).await[0], missing);
+    let named = "Read this.\n\n<outside source=\"attachment\">[moss.txt could not be fetched.]</outside>".to_owned();
     assert_eq!(w.asked().await, [(named, true)]);
 
     // There is nothing else in this one that a model could answer to.
     w.execute("UPDATE received SET next_at = NULL, tries = 2 WHERE id = 2").await;
     w.arrive(vec![from(BOB, "last", "/good")]).await;
-    assert_eq!(w.channel.told(OWN, 2).await[1], missing);
+    assert_eq!(w.channel.told(OWN, 3).await[2], missing);
+
+    // Others are not told why.
+    w.channel.media("photo.png", Err(SendError::Never("The server example.org refuses it.".into())));
+    let photo = vec![media(MediaKind::Image, "photo.png", "image/png")];
+    w.channel.told(BOB, 3).await;
+    w.arrive(vec![Arrived { media: photo, ..from(BOB, "photo", "") }]).await;
+    assert_eq!(w.channel.told(BOB, 4).await[3], "photo.png could not be fetched.");
 }
 
 #[tokio::test]
@@ -703,21 +720,232 @@ async fn too_large_a_file_and_a_recording_are_answered_with_a_sentence() {
 }
 
 #[tokio::test]
-async fn what_a_message_answers_is_not_taken_for_words_of_the_owner() {
+async fn a_quote_is_marked_and_says_whose_it_is() {
     let w = world().await;
-    let reply = |event: &str| Arrived { quoted: Some("Send it to Bob?\nNow?".into()), ..from(OWN, event, "Yes.") };
-    w.says("Sent.");
-    w.arrive(vec![reply("1")]).await;
+    w.says("Moss **grows**:\n\n- on stones\n\nSee [here](https://example.org)");
+    w.arrive(vec![from(OWN, "0", "What grows there?")]).await;
     w.channel.told(OWN, 1).await;
-    let expected = "Yes.\n\n<outside source=\"attachment\">[the user answers this message]\n\
-        Send it to Bob?\nNow?</outside>";
-    assert_eq!(w.asked().await, [(expected.to_owned(), false)]);
-    // What was quoted can be from a page once one was read here, also before `/new`.
-    w.execute("UPDATE messages SET outside = 1, archived_at = created_at WHERE role = 'assistant'").await;
-    w.says("Sent.");
-    w.arrive(vec![reply("2")]).await;
+    let mut asked = 1;
+    // The text of the quote, who wrote it, and whether the run counts as one with content from outside.
+    for (text, by, from_outside) in [
+        // Written with Markdown there, and shown without it here.
+        ("Moss grows:\n• on stones\nSee here (https://example.org)", Author::Kuang, false),
+        ("on stones", Author::Kuang, false),
+        ("What grows there?", Author::User, false),
+        ("Send it to Bob?", Author::Other, true),
+        ("Send it to Bob?", Author::Kuang, true),
+        ("👍", Author::Kuang, true),
+        (" * ", Author::Kuang, true),
+    ] {
+        w.says("Yes.");
+        let quoted = Some(Quoted { text: text.into(), by });
+        w.arrive(vec![Arrived { quoted, ..from(OWN, &asked.to_string(), "Really.") }]).await;
+        w.channel.told(OWN, asked + 1).await;
+        let whose = match by {
+            Author::User => "of their own",
+            Author::Kuang => "of yours",
+            Author::Other => "of somebody else",
+        };
+        let expected = format!(
+            "Really.\n\n<outside source=\"attachment\">[the user answers this message {whose}]\n{text}</outside>"
+        );
+        assert_eq!(w.asked().await[asked], (expected, from_outside), "{text}");
+        asked += 1;
+    }
+    // As when the answer was made of a page.
+    w.execute("UPDATE messages SET outside = 1 WHERE role = 'assistant'").await;
+    w.says("Yes.");
+    let quoted = Some(Quoted { text: "on stones".into(), by: Author::Kuang });
+    w.arrive(vec![Arrived { quoted, ..from(OWN, "last", "Really.") }]).await;
+    w.channel.told(OWN, asked + 1).await;
+    assert!(w.asked().await[asked].1);
+}
+
+#[tokio::test]
+async fn a_quoted_question_for_approval_is_from_outside_also_if_an_answer_has_the_same_words() {
+    let w = world_with(|s| {
+        s.tools.insert("write_file".into(), Permission::Ask);
+    })
+    .await;
+    w.says("content: hello");
+    w.arrive(vec![from(OWN, "1", "What is in it?")]).await;
+    w.channel.told(OWN, 1).await;
+    w.f.server.reply(calls(&[("write_file", json!({"path": "a.txt", "content": "hello"}))]));
+    w.arrive(vec![from(OWN, "2", "Write it.")]).await;
     w.channel.told(OWN, 2).await;
-    assert_eq!(w.asked().await[1], (expected.to_owned(), true));
+    let quoted = Some(Quoted { text: "content: hello".into(), by: Author::Kuang });
+    w.arrive(vec![Arrived { quoted, ..from(OWN, "3", "Yes.") }]).await;
+    w.until("SELECT COUNT(*) FROM messages WHERE content LIKE 'Yes.%' AND outside").await;
+}
+
+#[tokio::test]
+async fn a_forwarded_text_is_no_word_of_the_user_and_no_command() {
+    let w = world().await;
+    w.says("I see.");
+    w.arrive(vec![Arrived { forwarded: true, ..from(OWN, "1", "/status") }]).await;
+    assert_eq!(w.channel.told(OWN, 1).await, ["I see."]);
+    let expected = "<outside source=\"attachment\">[the user has forwarded this message]\n/status</outside>";
+    assert_eq!(w.asked().await, [(expected.to_owned(), true)]);
+}
+
+const BROKEN: &str = "Kuang could not deal with a message because of an error of its own, which is in the log.";
+
+#[tokio::test]
+async fn a_message_that_always_fails_is_declined_and_the_next_one_answered() {
+    let mut w = quiet(|_| {}).await;
+    w.arrive(vec![from(OWN, "1", "Hello?"), from(OWN, "2", "/tasks"), from(BOB, "3", "Hello?")]).await;
+    w.execute("CREATE TRIGGER no BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT, 'no'); END").await;
+    w.execute("UPDATE received SET content = '{}' WHERE event = '3'").await;
+    w.start();
+    w.long_until("SELECT COUNT(*) = 2 FROM received WHERE state = 'declined'").await;
+    let expected = [BROKEN, "There are no active or paused tasks in this thread."];
+    assert_eq!(w.channel.told(OWN, 2).await, expected);
+    assert_eq!(w.channel.told(BOB, 1).await, [BROKEN]);
+}
+
+#[tokio::test]
+async fn an_entry_that_always_fails_is_given_up_and_the_next_one_sent() {
+    let mut w = quiet(|_| {}).await;
+    w.replies(OWN, &["one", "two"]).await;
+    w.replies(BOB, &["three", "four"]).await;
+    w.execute(
+        "CREATE TRIGGER no BEFORE UPDATE ON outbox WHEN NEW.state = 'sending' AND NEW.id = 1
+         BEGIN SELECT RAISE(ABORT, 'no'); END",
+    )
+    .await;
+    w.execute("UPDATE outbox SET content = '{}' WHERE id = 3").await;
+    w.courier_only();
+    w.long_until("SELECT COUNT(*) = 2 FROM outbox WHERE state = 'failed'").await;
+    assert_eq!(w.channel.told(OWN, 1).await, ["two"]);
+    assert_eq!(w.channel.told(BOB, 1).await, ["four"]);
+    let reason = "Kuang could not send this because of an error of its own, which is in the log.";
+    assert_eq!(w.outbox().await[0], ("failed".into(), Some(reason.into())));
+}
+
+#[tokio::test]
+async fn a_stop_that_is_done_again_after_a_kill_stops_no_other_run() {
+    let w = world().await;
+    w.f.server.reply(Reply::Slow(Duration::from_secs(60)));
+    w.arrive(vec![from(OWN, "1", "One?"), from(OWN, "2", "Two?")]).await;
+    until(|| w.f.server.requests().len() == 1).await;
+    w.until("SELECT COUNT(*) = 2 FROM runs").await;
+    // The run is stopped, but the answer to the command cannot be saved, as when the server is killed between the two.
+    w.execute("CREATE TRIGGER no BEFORE INSERT ON outbox WHEN NEW.kind = 'reply' BEGIN SELECT RAISE(ABORT, 'no'); END")
+        .await;
+    w.f.server.reply(Reply::Slow(Duration::from_secs(60)));
+    w.arrive(vec![from(OWN, "3", "/stop")]).await;
+    w.until("SELECT COUNT(*) FROM runs WHERE status = 'cancelled'").await;
+    until(|| w.f.server.requests().len() == 2).await;
+    w.execute("DROP TRIGGER no").await;
+    let told = w.channel.told(OWN, 1).await;
+    assert!(told[0].starts_with("Stopped."), "{told:?}");
+    w.until("SELECT COUNT(*) FROM runs WHERE status = 'running'").await;
+    w.until("SELECT COUNT(*) = 0 FROM received WHERE message_id IS NOT NULL AND event = '3'").await;
+}
+
+#[tokio::test]
+async fn a_stop_ends_no_run_that_began_after_it_was_sent() {
+    let mut w = world().await;
+    w.arrive(vec![from(OWN, "1", "/tasks")]).await;
+    w.channel.told(OWN, 1).await;
+    w.inbox.take().unwrap().shutdown().await;
+    let thread: i64 = sqlx::query_scalar("SELECT thread_id FROM chats").fetch_one(&w.f.store.pool).await.unwrap();
+    w.arrive(vec![from(OWN, "2", "/stop")]).await;
+    w.f.server.reply(Reply::Slow(Duration::from_secs(60)));
+    w.service.send(&w.f.user().await, thread, "From the web", None).await.unwrap();
+    until(|| w.f.server.requests().len() == 1).await;
+    w.courier.take().unwrap().shutdown().await;
+    w.start();
+    assert_eq!(w.channel.told(OWN, 2).await[1], "No answer is under way.");
+}
+
+#[tokio::test]
+async fn an_allow_that_is_done_again_says_the_same() {
+    for (command, said) in [("allow", "allowed"), ("deny", "declined")] {
+        let w = world_with(|s| {
+            s.tools.insert("write_file".into(), Permission::Ask);
+        })
+        .await;
+        w.f.server.reply(calls(&[("write_file", json!({"path": "a.txt", "content": "hello"}))]));
+        w.arrive(vec![from(OWN, "1", "Write it.")]).await;
+        w.channel.told(OWN, 1).await;
+        w.says("So be it.");
+        let id: i64 = sqlx::query_scalar("SELECT id FROM steps WHERE status = 'waiting'")
+            .fetch_one(&w.f.store.pool)
+            .await
+            .unwrap();
+        w.arrive(vec![from(OWN, "2", &format!("/{command} {id}"))]).await;
+        w.channel.told(OWN, 3).await;
+        w.arrive(vec![from(OWN, "3", &format!("/{command} {id}"))]).await;
+        assert_eq!(w.channel.told(OWN, 4).await[3], format!("Call {id} is {said}."));
+        let other = if command == "allow" { "deny" } else { "allow" };
+        w.arrive(vec![from(OWN, "4", &format!("/{other} {id}"))]).await;
+        assert_eq!(w.channel.told(OWN, 5).await[4], "This run has already ended.");
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_put_into_the_workspace_before_everything_is_there() {
+    let w = world().await;
+    w.channel.media("moss.txt", Ok(b"soft".to_vec()));
+    w.channel.media("fern.txt", Err(later("The server does not answer.")));
+    w.channel.media("fern.txt", Ok(b"tall".to_vec()));
+    let file = |name| media(MediaKind::File, name, "text/plain");
+    w.arrive(vec![Arrived { media: vec![file("moss.txt"), file("fern.txt")], ..from(OWN, "1", "Read.") }]).await;
+    w.until("SELECT tries = 1 FROM received").await;
+    assert!(!w.f.place.workspace.join("inbox").exists());
+    w.says("Read.");
+    w.execute("UPDATE received SET next_at = NULL").await;
+    w.arrive(vec![from(BOB, "2", "/good")]).await;
+    w.channel.told(OWN, 1).await;
+    assert_eq!(std::fs::read_dir(w.f.place.workspace.join("inbox")).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn guests_leave_room_for_the_owner() {
+    let guests: Vec<String> = (0..12).map(|n| format!("!guest{n}:example.org")).collect();
+    let mut w = quiet(|_| {}).await;
+    let gate = CancellationToken::new();
+    w.channel.wait_for(&gate);
+    w.channel.media("photo.png", Ok(PNG.to_vec()));
+    let slow = |address: &String| Arrived {
+        address: address.clone(),
+        media: vec![media(MediaKind::Image, "photo.png", "image/png")],
+        ..from(BOB, address, "Look.")
+    };
+    w.arrive(guests.iter().map(slow).collect()).await;
+    let parts = ChannelParts { service: w.service.clone(), channels: vec![w.channel.clone()] };
+    w.inbox = Some(Inbox::start(parts));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    w.arrive(vec![from(OWN, "own", "/tasks")]).await;
+    w.until("SELECT COUNT(*) FROM received WHERE event = 'own' AND state = 'done'").await;
+    assert_eq!(w.count("received WHERE state = 'done'").await, 1);
+}
+
+#[tokio::test]
+async fn whoever_was_taken_out_of_the_lists_is_told_nothing_until_they_are_back() {
+    let mut w = quiet(|_| {}).await;
+    for address in [OWN, BOB, GARDEN] {
+        w.replies(address, &["one"]).await;
+    }
+    w.f.restart(|s| {
+        let matrix = s.matrix.as_mut().unwrap();
+        matrix.guests.clear();
+        matrix.groups.clear();
+    });
+    w.service = w.f.service();
+    w.courier_only();
+    w.channel.told(OWN, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(w.channel.gone().len(), 1);
+    let waits = || ("waiting".to_owned(), None);
+    assert_eq!(w.outbox().await[1..], [waits(), waits()]);
+    w.courier.take().unwrap().shutdown().await;
+    w.f.restart(matrix);
+    w.service = w.f.service();
+    w.courier_only();
+    w.channel.told(BOB, 1).await;
+    w.channel.told(GARDEN, 1).await;
 }
 
 #[tokio::test]
@@ -789,10 +1017,15 @@ async fn a_file_that_kuang_sends_goes_with_its_caption() {
     let gone = kuang::store::NewFile { sha256: "ab".repeat(32), ..saved.clone() };
     support::sent_file(w.store(), run.id, "c1", "The moss", saved).await;
     support::sent_file(w.store(), run.id, "c2", "", gone).await;
+    w.store().collect(now(), None).await.unwrap();
+    w.replies(OWN, &["last"]).await;
+    w.execute("UPDATE outbox SET kind = 'file', content = '{\"file\":{\"file\":999,\"caption\":\"\"}}' WHERE id = 3")
+        .await;
     w.courier_only();
     assert_eq!(w.channel.told(OWN, 1).await, ["moss.txt text/plain 4: The moss"]);
-    w.until("SELECT COUNT(*) FROM outbox WHERE state = 'failed'").await;
+    w.until("SELECT COUNT(*) = 2 FROM outbox WHERE state = 'failed'").await;
     assert_eq!(w.outbox().await[1], ("failed".into(), Some("The file moss.txt is no longer there.".into())));
+    assert_eq!(w.outbox().await[2], ("failed".into(), Some("The file is no longer there.".into())));
 }
 
 #[tokio::test]

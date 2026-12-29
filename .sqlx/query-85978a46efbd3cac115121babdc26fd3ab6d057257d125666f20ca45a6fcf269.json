@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT content AS \"content: Json<Parcel>\" FROM outbox WHERE chat_id = ? AND kind = 'approval'",
+  "describe": {
+    "columns": [
+      {
+        "name": "content: Json<Parcel>",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "content"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "85978a46efbd3cac115121babdc26fd3ab6d057257d125666f20ca45a6fcf269"
+}

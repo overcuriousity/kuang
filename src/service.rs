@@ -31,10 +31,11 @@ use crate::memory::librarian::{self, Librarian, LibrarianParts};
 use crate::store::index::IndexStatus;
 use crate::store::{
     Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, KeptFile, Known, Message, NewMessage,
-    Origin, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus, Store, Task, TaskFilter, TaskStatus, Thread,
-    ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer, first_answer_stands,
+    Origin, Received, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus, Store, Task, TaskFilter,
+    TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer,
+    first_answer_stands,
 };
-use crate::tools::path::{Envelope, marked};
+use crate::tools::path::{DECLINED, Envelope, marked};
 use crate::tools::redact::Redactor;
 use crate::tools::tasks::{self, Act};
 use crate::tools::workers;
@@ -661,7 +662,7 @@ impl Service {
                 return Ok(Sent::Reply(NO_ATTACHMENT.to_owned()));
             }
             Input::Command(command) => {
-                return refusal_as_reply(self.command(user, thread, command).await);
+                return refusal_as_reply(self.command(user, thread, command, None).await);
             }
             Input::Message => {}
         }
@@ -792,21 +793,22 @@ impl Service {
         self.closing.cancel();
     }
 
-    async fn command(&self, user: &User, thread: i64, command: Command) -> Result<Sent, Error> {
+    /// `received` is the message with the command, if it has come from a messenger.
+    async fn command(
+        &self,
+        user: &User,
+        thread: i64,
+        command: Command,
+        received: Option<&Received>,
+    ) -> Result<Sent, Error> {
         let reply = match command {
             Command::New => {
                 let service = self.clone();
                 return to_the_end(async move { service.start_over(thread, None).await }).await;
             }
-            Command::Stop => match self.parts.store.next_run(thread).await? {
-                Some(run) => {
-                    self.parts.runner.cancel(run.id).await?;
-                    "Stopped.".to_owned()
-                }
-                None => "No answer is under way.".to_owned(),
-            },
-            Command::Allow(rest) => self.decide_command(user, "allow", &rest, true).await?,
-            Command::Deny(rest) => self.decide_command(user, "deny", &rest, false).await?,
+            Command::Stop => self.stop_command(thread, received).await?,
+            Command::Allow(rest) => self.decide_command(user, &rest, true, received.is_some()).await?,
+            Command::Deny(rest) => self.decide_command(user, &rest, false, received.is_some()).await?,
             Command::Compact => {
                 let service = self.clone();
                 // It takes as long as the model does, and a client may give up before that.
@@ -852,11 +854,37 @@ impl Service {
         Ok(Sent::Reply(reply))
     }
 
-    async fn decide_command(&self, user: &User, name: &str, rest: &str, allow: bool) -> Result<String, Error> {
+    async fn stop_command(&self, thread: i64, received: Option<&Received>) -> Result<String, Error> {
+        let ServiceParts { store, runner, .. } = &*self.parts;
+        let run = match received {
+            Some(received) => store.to_stop_for(received, thread).await?,
+            None => store.next_run(thread).await?.map(|run| run.id),
+        };
+        let Some(run) = run else { return Ok("No answer is under way.".to_owned()) };
+        let others = store.open_runs_in(thread).await?.into_iter().filter(|other| *other != run).count();
+        runner.cancel(run).await?;
+        Ok(match others {
+            0 => "Stopped.".to_owned(),
+            1 => "Stopped. One more answer is to come.".to_owned(),
+            others => format!("Stopped. {others} more answers are to come."),
+        })
+    }
+
+    /// With `may_repeat`, the same decision once more is answered as the first time, because a messenger's command is
+    /// done again after a kill.
+    async fn decide_command(&self, user: &User, rest: &str, allow: bool, may_repeat: bool) -> Result<String, Error> {
         self.check_owner(user)?;
+        let (name, decided) = if allow { ("allow", "allowed") } else { ("deny", "declined") };
         let call = commands::call(name, rest).map_err(unprocessable)?;
-        match self.decide(user, call, allow).await {
-            Ok(()) => Ok(format!("Call {call} is {}.", if allow { "allowed" } else { "declined" })),
+        let mut done = self.decide(user, call, allow).await;
+        if may_repeat
+            && matches!(done, Err(Error::RunEnded | Error::Kit(OcError::Conflict(_))))
+            && self.parts.store.decision(call, DECLINED).await? == Some(allow)
+        {
+            done = Ok(());
+        }
+        match done {
+            Ok(()) => Ok(format!("Call {call} is {decided}.")),
             Err(Error::Kit(OcError::NotFound)) => Ok(format!("There is no call {call} that waits for you.")),
             Err(error @ (Error::RunEnded | Error::Kit(OcError::Conflict(_)))) => Ok(error.to_string()),
             Err(error) => Err(error),

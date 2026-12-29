@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT content, role = 'user' AS \"is_user!: bool\" FROM messages INDEXED BY messages_spoken\n             WHERE thread_id = ? AND NOT hidden AND role <> 'tool' AND NOT outside",
+  "describe": {
+    "columns": [
+      {
+        "name": "content",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "content"
+          }
+        }
+      },
+      {
+        "name": "is_user!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "c63334afe1f49bb752282d65eb79da552925a8e5af2f1c9d28555ee9534f0265"
+}

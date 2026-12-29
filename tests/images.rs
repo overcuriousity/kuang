@@ -302,6 +302,7 @@ async fn send(f: &Fixture, kind: ChatKind, text: &str, images: &[(&str, Vec<u8>)
         kind,
         text: text.into(),
         quoted: None,
+        forwarded: false,
         media: Vec::new(),
         sent_at: support::now(),
     };

@@ -8,7 +8,9 @@ use time::OffsetDateTime;
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
-use super::{ABREAST, Channel, ChannelParts, PATIENCE, Parcel, Part, SendError, too_slow};
+use super::{
+    ABREAST, Channel, ChannelParts, ChatKind, FOR_OWNER, MOST_FAILURES, PATIENCE, Parcel, Part, SendError, too_slow,
+};
 use crate::background::looping::{Lanes, Looping, guarded, pause};
 use crate::error::Error;
 use crate::store::{Chat, Outgoing, Store};
@@ -36,8 +38,15 @@ impl Courier {
         let waits = settings.checks.answers && settings.decision.as_ref().is_some_and(|decision| decision.active);
         Self(Looping::start_until("courier", |stopping| {
             let hold = waits.then_some(HOLD);
-            Rounds { parts, hold, lanes: Lanes::new(ABREAST), failures: 0, collect_at: Instant::now(), stopping }
-                .go_on()
+            Rounds {
+                parts,
+                hold,
+                lanes: Lanes::new(ABREAST, FOR_OWNER),
+                failures: 0,
+                collect_at: Instant::now(),
+                stopping,
+            }
+            .go_on()
         }))
     }
 
@@ -85,10 +94,17 @@ impl Rounds {
             if self.parts.channel(due.channel).is_none() {
                 continue;
             }
-            match due.at.filter(|at| *at > now) {
-                Some(at) => next = next.min(Instant::now() + until(at, now)),
-                None => self.lanes.start(due.chat, send_all(self.parts.clone(), self.stopping.clone(), due.chat)),
+            if let Some(at) = due.at.filter(|at| *at > now) {
+                next = next.min(Instant::now() + until(at, now));
+                continue;
             }
+            // It waits as one of a messenger that is not configured does.
+            if !self.parts.is_listed(&self.parts.store().chat(due.chat).await?).await? {
+                continue;
+            }
+            self.lanes.start(due.chat, due.kind == ChatKind::Owner, |failures| {
+                send_all(self.parts.clone(), self.stopping.clone(), due.chat, failures)
+            });
         }
         Ok(self.lanes.next().map_or(next, |over| next.min(over)))
     }
@@ -129,29 +145,23 @@ enum Outcome {
 }
 
 /// Sends what waits for the chat until nothing does, or until it has to wait again.
-async fn send_all(parts: ChannelParts, stopping: CancellationToken, chat: i64) -> Result<(), Error> {
+async fn send_all(parts: ChannelParts, stopping: CancellationToken, chat: i64, mut failures: u32) -> Result<(), Error> {
     let store = parts.store();
     let chat = store.chat(chat).await?;
     let Some(channel) = parts.channel(chat.channel) else { return Ok(()) };
+    let delivery = Delivery { parts: &parts, channel, chat: &chat, stopping: &stopping };
     while !stopping.is_cancelled() {
-        let Some(parcel) = store.next_parcel(chat.id, OffsetDateTime::now_utc()).await? else { return Ok(()) };
-        // Something may have been decided or said since it was looked at.
-        if !store.begin_send(parcel.id).await? {
-            continue;
-        }
-        let delivery = Delivery { parts: &parts, channel, chat: &chat, stopping: &stopping };
-        let outcome = match guarded(delivery.deliver(&parcel)).await {
-            Ok(outcome) => outcome,
-            Err(error) if is_too_old(&parcel) => {
-                tracing::error!(parcel = parcel.id, %error, "this could not be sent to a chat");
-                Outcome::Failed(SendError::Never(BROKEN.to_owned()))
+        // Known before it is read, because reading it can be what fails.
+        let Some(first) = store.first_parcel(chat.id).await? else { return Ok(()) };
+        match guarded(delivery.send_next()).await {
+            Ok(true) => failures = 0,
+            Ok(false) => return Ok(()),
+            Err(error) if failures + 1 >= MOST_FAILURES => {
+                tracing::error!(parcel = first, %error, "this could not be sent to a chat and is given up");
+                store.fail(first, BROKEN).await?;
+                failures = 0;
             }
             Err(error) => return Err(error),
-        };
-        match outcome {
-            Outcome::Gone => _ = store.sent(parcel.id).await?,
-            Outcome::Stopped => return Ok(()),
-            Outcome::Failed(error) => put_back(store, &chat, &parcel, error).await?,
         }
     }
     Ok(())
@@ -192,6 +202,23 @@ struct Delivery<'a> {
 }
 
 impl Delivery<'_> {
+    /// False when nothing more is to be sent now.
+    async fn send_next(&self) -> Result<bool, Error> {
+        let store = self.parts.store();
+        let next = store.next_parcel(self.chat.id, OffsetDateTime::now_utc()).await?;
+        let Some(parcel) = next else { return Ok(false) };
+        // Something may have been decided or said since it was looked at.
+        if !store.begin_send(parcel.id).await? {
+            return Ok(true);
+        }
+        match self.deliver(&parcel).await? {
+            Outcome::Gone => _ = store.sent(parcel.id).await?,
+            Outcome::Stopped => return Ok(false),
+            Outcome::Failed(error) => put_back(store, self.chat, &parcel, error).await?,
+        }
+        Ok(true)
+    }
+
     /// Sends the parts that have not gone.
     async fn deliver(&self, parcel: &Outgoing) -> Result<Outcome, Error> {
         match &parcel.parcel {
@@ -208,13 +235,16 @@ impl Delivery<'_> {
                 }
             }
             Parcel::File { file, caption } if parcel.part == 0 => {
-                let saved = self.parts.store().file_in(self.chat.thread, *file).await?;
+                let gone =
+                    |what: &str| Outcome::Failed(SendError::Never(format!("The file{what} is no longer there.")));
+                let saved = match self.parts.store().file_in(self.chat.thread, *file).await {
+                    Ok(saved) => saved,
+                    Err(Error::Kit(OcError::NotFound)) => return Ok(gone("")),
+                    Err(error) => return Err(error),
+                };
                 let bytes = match self.parts.service.parts().files.read(&saved.sha256).await {
                     Ok(bytes) => bytes,
-                    Err(Error::Kit(OcError::NotFound)) => {
-                        let reason = format!("The file {} is no longer there.", saved.name);
-                        return Ok(Outcome::Failed(SendError::Never(reason)));
-                    }
+                    Err(Error::Kit(OcError::NotFound)) => return Ok(gone(&format!(" {}", saved.name))),
                     Err(error) => return Err(error),
                 };
                 let part = Part::File { name: &saved.name, mime: &saved.mime, bytes: &bytes, caption };

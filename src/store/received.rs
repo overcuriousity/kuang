@@ -1,13 +1,15 @@
 //! What has arrived from a messenger, from before anything is done with it until it is a run or has been answered.
 
+use futures_util::TryStreamExt;
 use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
 use super::threads::touch;
-use super::{Due, NewFile, NewMessage, Run, Store, files, messages, outbox, runs};
-use crate::channels::{Arrived, ChannelName};
+use super::{Chat, Due, NewFile, NewMessage, Run, Store, files, messages, outbox, runs};
+use crate::channels::{Arrived, ChannelName, ChatKind, Parcel};
 use crate::error::Error;
+use crate::tools::path::ATTACHMENT;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Received {
@@ -15,6 +17,14 @@ pub struct Received {
     pub chat: i64,
     pub arrived: Arrived,
     pub tries: u32,
+    pub created_at: OffsetDateTime,
+}
+
+/// What differs when the same text is shown with and without its Markdown.
+const SIGNS: &str = "*_~`#>|[]()\\•-";
+
+fn bare(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace() && !SIGNS.contains(*c)).collect()
 }
 
 impl Store {
@@ -85,7 +95,7 @@ impl Store {
     pub async fn chats_to_answer(&self) -> Result<Vec<Due>, Error> {
         Ok(sqlx::query_as!(
             Due,
-            r#"SELECT r.chat_id AS chat, c.channel AS "channel: ChannelName", r.next_at AS "at: OffsetDateTime"
+            r#"SELECT r.chat_id AS chat, c.channel AS "channel: ChannelName", c.kind AS "kind: ChatKind", r.next_at AS "at: OffsetDateTime"
                FROM received r JOIN chats c ON c.id = r.chat_id
                WHERE r.id IN (SELECT MIN(id) FROM received WHERE state = 'new' GROUP BY chat_id) ORDER BY r.id"#
         )
@@ -106,19 +116,36 @@ impl Store {
         Ok(due)
     }
 
+    /// The oldest message of the chat that nothing was done with yet, whether it is due or not. Unlike
+    /// [`Store::next_received`] it does not read it.
+    pub(crate) async fn first_received(&self, chat: i64) -> Result<Option<i64>, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM received INDEXED BY received_new WHERE chat_id = ? AND state = 'new' ORDER BY id LIMIT 1"#,
+            chat
+        )
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     /// The oldest message of the chat that nothing was done with yet. Nothing while that one waits for another try,
     /// because the later ones must not overtake it.
     pub async fn next_received(&self, chat: i64, now: OffsetDateTime) -> Result<Option<Received>, Error> {
         let first = sqlx::query!(
             r#"SELECT id AS "id!", content AS "content: Json<Arrived>", tries AS "tries: u32",
-                      next_at AS "next_at: OffsetDateTime"
-               FROM received WHERE chat_id = ? AND state = 'new' ORDER BY id LIMIT 1"#,
+                      next_at AS "next_at: OffsetDateTime", created_at AS "created_at: OffsetDateTime"
+               FROM received INDEXED BY received_new WHERE chat_id = ? AND state = 'new' ORDER BY id LIMIT 1"#,
             chat
         )
         .fetch_optional(&self.pool)
         .await?;
         let due = first.filter(|row| row.next_at.is_none_or(|time| time <= now));
-        Ok(due.map(|row| Received { id: row.id, chat, arrived: row.content.0, tries: row.tries }))
+        Ok(due.map(|row| Received {
+            id: row.id,
+            chat,
+            arrived: row.content.0,
+            tries: row.tries,
+            created_at: row.created_at,
+        }))
     }
 
     /// Has the message, and all after it in its chat, wait until `next`. False when something was done with it before.
@@ -131,6 +158,69 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    /// The run that a received `/stop` is for: the oldest one that is open, unless it began after the command. It is
+    /// noted before anything is stopped, so that after a kill the command does not stop the run after it.
+    pub(crate) async fn to_stop_for(&self, received: &Received, thread: i64) -> Result<Option<i64>, Error> {
+        let noted = sqlx::query_scalar!(
+            r#"SELECT m.run_id AS "run!" FROM received r JOIN messages m ON m.id = r.message_id WHERE r.id = ?"#,
+            received.id
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        if noted.is_some() {
+            return Ok(noted);
+        }
+        let Some(run) = self.next_run(thread).await? else { return Ok(None) };
+        let first = sqlx::query!(
+            r#"SELECT m.id AS "id!", EXISTS (SELECT 1 FROM received r WHERE r.message_id = m.id) AS "has_arrived!: bool"
+               FROM messages m WHERE m.run_id = ? ORDER BY m.id LIMIT 1"#,
+            run.id
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        // What has arrived before the command can have got its run after that.
+        if !first.has_arrived && run.created_at > received.created_at {
+            return Ok(None);
+        }
+        sqlx::query!("UPDATE received SET message_id = ? WHERE id = ? AND state = 'new'", first.id, received.id)
+            .execute(&self.pool)
+            .await?;
+        Ok(Some(run.id))
+    }
+
+    /// Whether the words are those of a message in the thread of the chat that has nothing from outside, whoever is
+    /// said to have written them. Those of a question for approval are not, because a page can have led to the call.
+    pub(crate) async fn is_said_here(&self, chat: &Chat, text: &str) -> Result<bool, Error> {
+        let text = bare(text);
+        if text.is_empty() {
+            return Ok(false);
+        }
+        let mut asked = sqlx::query_scalar!(
+            r#"SELECT content AS "content: Json<Parcel>" FROM outbox WHERE chat_id = ? AND kind = 'approval'"#,
+            chat.id
+        )
+        .fetch(&self.pool);
+        while let Some(Json(asked)) = asked.try_next().await? {
+            if matches!(asked, Parcel::Text { markdown } if bare(&markdown).contains(&text)) {
+                return Ok(false);
+            }
+        }
+        let mut said = sqlx::query!(
+            r#"SELECT content, role = 'user' AS "is_user!: bool" FROM messages INDEXED BY messages_spoken
+             WHERE thread_id = ? AND NOT hidden AND role <> 'tool' AND NOT outside"#,
+            chat.thread
+        )
+        .fetch(&self.pool);
+        while let Some(said) = said.try_next().await? {
+            // What the user has quoted there was not said there.
+            let own = said.content.split_once(ATTACHMENT.0).filter(|_| said.is_user).map(|(own, _)| own);
+            if bare(own.unwrap_or(&said.content)).contains(&text) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// As [`Store::start_over`], for a message that asks for it. Fails when something was done with that before.
@@ -151,18 +241,31 @@ impl Store {
     }
 
     /// Queues the run that answers the message. Fails when something was done with the message before.
-    pub async fn accept(&self, received: i64, mut message: NewMessage, files: Vec<NewFile>) -> Result<Run, Error> {
+    pub async fn accept(&self, received: i64, message: NewMessage, files: Vec<NewFile>) -> Result<Run, Error> {
+        self.accept_and_tell(received, message, files, None).await
+    }
+
+    /// As [`Store::accept`], and tells the chat something that the model is not told.
+    pub(crate) async fn accept_and_tell(
+        &self,
+        received: i64,
+        mut message: NewMessage,
+        files: Vec<NewFile>,
+        told: Option<&str>,
+    ) -> Result<Run, Error> {
         // Its model may read in an image what somebody else has written there.
         message.outside |= files.iter().any(|file| file.mime.starts_with("image/"));
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
-        let thread = sqlx::query_scalar!(
-            "SELECT c.thread_id FROM received r JOIN chats c ON c.id = r.chat_id WHERE r.id = ? AND r.state = 'new'",
+        let row = sqlx::query!(
+            "SELECT c.id, c.thread_id FROM received r JOIN chats c ON c.id = r.chat_id
+             WHERE r.id = ? AND r.state = 'new'",
             received
         )
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Impossible)?;
+        let (chat, thread) = (row.id, row.thread_id);
         let run = runs::queue(&mut tx, thread, &message, 0, now).await?;
         let message = sqlx::query_scalar!(r#"SELECT id AS "id!" FROM messages WHERE run_id = ?"#, run.id)
             .fetch_one(&mut *tx)
@@ -174,7 +277,11 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         touch(&mut tx, thread, now).await?;
+        if let Some(told) = told {
+            outbox::reply(&mut tx, chat, told).await?;
+        }
         tx.commit().await?;
+        self.courier_nudge.nudge();
         Ok(run)
     }
 
@@ -198,7 +305,7 @@ impl Store {
     pub async fn answer_command(&self, received: i64, reply: &str) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let chat = sqlx::query_scalar!(
-            "UPDATE received SET state = 'done' WHERE id = ? AND state = 'new' RETURNING chat_id",
+            "UPDATE received SET state = 'done', message_id = NULL WHERE id = ? AND state = 'new' RETURNING chat_id",
             received
         )
         .fetch_optional(&mut *tx)

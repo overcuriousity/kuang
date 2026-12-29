@@ -8,10 +8,13 @@ use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::typing::show_typing;
-use super::{ABREAST, COURTESY, Channel, ChannelParts, ChatKind, Media, MediaKind, PATIENCE, SendError, too_slow};
+use super::{
+    ABREAST, Author, COURTESY, Channel, ChannelParts, ChatKind, FOR_OWNER, MOST_FAILURES, Media, MediaKind, PATIENCE,
+    Quoted, SendError, too_slow,
+};
 use crate::background::looping::{Lanes, Looping, guarded};
 use crate::error::Error;
-use crate::files::{self, MAX_FILE, put_into_inbox, safe_name, too_large};
+use crate::files::{self, MAX_FILE, Saved, put_into_inbox, safe_name, too_large};
 use crate::store::{Chat, NewFile, NewMessage, Received, Role};
 use crate::tools::path::marked;
 
@@ -22,6 +25,7 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const FETCH_AGAIN: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(60)];
 /// The chat waits as long, so a server cannot ask for any time.
 const LONGEST_FETCH_PAUSE: Duration = Duration::from_secs(10 * 60);
+const BROKEN: &str = "Kuang could not deal with a message because of an error of its own, which is in the log.";
 const UNHEARD: &str = "This recording cannot be heard; write what you have said.";
 
 pub struct Inbox {
@@ -33,8 +37,9 @@ impl Inbox {
     /// Must come after `Service::resume`, which finds the runs that a stop has left behind.
     pub fn start(parts: ChannelParts) -> Self {
         let typing = Looping::start("typing display", show_typing(parts.clone()));
-        let answering =
-            Looping::start_until("inbox", |stopping| Rounds { parts, lanes: Lanes::new(ABREAST), stopping }.go_on());
+        let answering = Looping::start_until("inbox", |stopping| {
+            Rounds { parts, lanes: Lanes::new(ABREAST, FOR_OWNER), stopping }.go_on()
+        });
         Self { answering, typing }
     }
 
@@ -77,7 +82,9 @@ impl Rounds {
             }
             match due.at.filter(|at| *at > now) {
                 Some(at) => next = next.min(Instant::now() + Duration::try_from(at - now).unwrap_or_default()),
-                None => self.lanes.start(due.chat, answer_all(self.parts.clone(), self.stopping.clone(), due.chat)),
+                None => self.lanes.start(due.chat, due.kind == ChatKind::Owner, |failures| {
+                    answer_all(self.parts.clone(), self.stopping.clone(), due.chat, failures)
+                }),
             }
         }
         Ok(self.lanes.next().map_or(next, |over| next.min(over)))
@@ -85,18 +92,42 @@ impl Rounds {
 }
 
 /// Deals with the messages of the chat in their order until none is left, or until one has to wait.
-async fn answer_all(parts: ChannelParts, stopping: CancellationToken, chat: i64) -> Result<(), Error> {
+async fn answer_all(
+    parts: ChannelParts,
+    stopping: CancellationToken,
+    chat: i64,
+    mut failures: u32,
+) -> Result<(), Error> {
     let store = parts.store();
     let chat = store.chat(chat).await?;
     let Some(channel) = parts.channel(chat.channel) else { return Ok(()) };
     while !stopping.is_cancelled() {
-        let Some(received) = store.next_received(chat.id, OffsetDateTime::now_utc()).await? else { return Ok(()) };
-        if (Answering { parts: &parts, channel, chat: &chat, received: &received }).answer().await? {
-            let read = channel.read(&chat, &received.arrived.event, &received.arrived.sender);
-            _ = timeout(COURTESY, read).await;
+        // Known before it is read, because reading it can be what fails.
+        let Some(first) = store.first_received(chat.id).await? else { return Ok(()) };
+        match guarded(answer_next(&parts, channel, &chat)).await {
+            Ok(true) => failures = 0,
+            Ok(false) => return Ok(()),
+            // Or nothing after it is ever answered, not even a `/stop`.
+            Err(error) if failures + 1 >= MOST_FAILURES => {
+                tracing::error!(received = first, %error, "a message could not be answered and is given up");
+                store.decline(first, Some(BROKEN)).await?;
+                failures = 0;
+            }
+            Err(error) => return Err(error),
         }
     }
     Ok(())
+}
+
+/// False when nothing more is to be done now.
+async fn answer_next(parts: &ChannelParts, channel: &Arc<dyn Channel>, chat: &Chat) -> Result<bool, Error> {
+    let next = parts.store().next_received(chat.id, OffsetDateTime::now_utc()).await?;
+    let Some(received) = next else { return Ok(false) };
+    if (Answering { parts, channel, chat, received: &received }).answer().await? {
+        let read = channel.read(chat, &received.arrived.event, &received.arrived.sender);
+        _ = timeout(COURTESY, read).await;
+    }
+    Ok(true)
 }
 
 struct Answering<'a> {
@@ -106,26 +137,28 @@ struct Answering<'a> {
     received: &'a Received,
 }
 
-/// What has become of one thing that came with a message.
-enum Taken {
-    /// With what the text says of it, unless the model sees it.
-    File(NewFile, Option<String>),
-    Not(Reason),
-}
-
 /// Why something that came with a message is not taken.
 enum Reason {
-    /// In a sentence for the text of the message.
-    Missing(String),
+    Missing(Missing),
     Later(Duration),
 }
 
-/// What came with a message, once nothing of it has to be waited for.
-#[derive(Default)]
-struct Brought {
-    files: Vec<NewFile>,
-    /// For the text of the message.
-    notes: Vec<String>,
+/// Something that came with a message and is not there.
+struct Missing {
+    /// For the text of the message, and for whoever has sent it.
+    sentence: String,
+    /// Only for the owner, because it can say how Kuang reaches the messenger.
+    why: Option<String>,
+}
+
+impl Missing {
+    fn new(sentence: String) -> Self {
+        Self { sentence, why: None }
+    }
+
+    fn for_owner(&self) -> Option<String> {
+        self.why.as_ref().map(|why| format!("{} {why}", self.sentence))
+    }
 }
 
 impl Answering<'_> {
@@ -140,47 +173,72 @@ impl Answering<'_> {
             store.decline(received.id, None).await?;
             return Ok(false);
         };
-        let has_media = !arrived.media.is_empty();
-        if parts.service.obey(received.id, &user, chat.thread, &arrived.text, has_media).await? {
+        if parts.service.obey(received, &user, chat.thread).await? {
             return Ok(true);
         }
-        let Some(Brought { files, mut notes }) = self.fetch_all().await? else { return Ok(false) };
+        // In full before anything is made of it, or each try would leave a copy in the workspace.
+        let Some(brought) = self.fetch_all().await? else { return Ok(false) };
+        let missing: Vec<&Missing> = brought.iter().filter_map(|taken| taken.as_ref().err()).collect();
         let text = arrived.text.trim();
-        if text.is_empty() && files.is_empty() {
-            let reply = Some(notes.join("\n\n")).filter(|reply| !reply.is_empty());
-            store.decline(received.id, reply.as_deref()).await?;
+        if text.is_empty() && missing.len() == brought.len() {
+            let is_owner = chat.kind == ChatKind::Owner;
+            let sentence = |missing: &&Missing| match missing.for_owner() {
+                Some(sentence) if is_owner => sentence,
+                _ => missing.sentence.clone(),
+            };
+            let reply = missing.iter().map(sentence).collect::<Vec<_>>().join("\n\n");
+            store.decline(received.id, Some(reply.as_str()).filter(|reply| !reply.is_empty())).await?;
             return Ok(true);
         }
-        notes.iter_mut().for_each(|note| *note = format!("[{note}]"));
-        let mut outside = arrived.media.iter().any(|media| media.kind != MediaKind::Voice);
-        if let Some(quoted) = &arrived.quoted {
-            notes.push(format!("[the user answers this message]\n{quoted}"));
-            // It can be an answer that repeats what a page said.
-            outside |= store.has_seen_outside(chat.thread).await?;
+        let told: Vec<String> = missing.into_iter().filter_map(Missing::for_owner).collect();
+        let told = (chat.kind == ChatKind::Owner && !told.is_empty()).then(|| told.join("\n\n"));
+
+        let mut outside = arrived.forwarded || arrived.media.iter().any(|media| media.kind != MediaKind::Voice);
+        let mut notes = Vec::new();
+        let typed = if arrived.forwarded { "" } else { text };
+        if arrived.forwarded && !text.is_empty() {
+            notes.push(format!("[the user has forwarded this message]\n{text}"));
+        }
+        let mut files = Vec::new();
+        for taken in brought {
+            match taken {
+                Ok(saved) => {
+                    let (file, note) = self.place(saved).await?;
+                    files.push(file);
+                    notes.extend(note);
+                }
+                Err(missing) => notes.push(format!("[{}]", missing.sentence)),
+            }
+        }
+        if let Some(Quoted { text, by }) = &arrived.quoted {
+            let whose = match by {
+                Author::User => "of their own",
+                Author::Kuang => "of yours",
+                Author::Other => "of somebody else",
+            };
+            notes.push(format!("[the user answers this message {whose}]\n{text}"));
+            outside |= !store.is_said_here(chat, text).await?;
         }
         // At the end, because nothing from this mark on counts as words of the user.
-        let content = match (text, notes.join("\n")) {
-            (text, notes) if notes.is_empty() => text.to_owned(),
+        let content = match (typed, notes.join("\n")) {
+            (typed, notes) if notes.is_empty() => typed.to_owned(),
             ("", notes) => marked("attachment", &notes),
-            (text, notes) => format!("{text}\n\n{}", marked("attachment", &notes)),
+            (typed, notes) => format!("{typed}\n\n{}", marked("attachment", &notes)),
         };
         let message =
             NewMessage { role: Role::User, content, tool_calls: Vec::new(), call_id: None, hidden: false, outside };
-        parts.service.accept(received.id, message, files).await?;
+        parts.service.accept(received.id, message, files, told).await?;
         Ok(true)
     }
 
     /// Nothing if the message has to wait for one of them.
-    async fn fetch_all(&self) -> Result<Option<Brought>, Error> {
-        let mut brought = Brought::default();
+    async fn fetch_all(&self) -> Result<Option<Vec<Result<Saved, Missing>>>, Error> {
+        let mut brought = Vec::new();
         for media in &self.received.arrived.media {
             match self.take(media).await? {
-                Taken::File(file, note) => {
-                    brought.files.push(file);
-                    brought.notes.extend(note);
-                }
-                Taken::Not(Reason::Missing(sentence)) => brought.notes.push(sentence),
-                Taken::Not(Reason::Later(wait)) => {
+                Ok(saved) => brought.push(Ok(saved)),
+                Err(Reason::Missing(missing)) => brought.push(Err(missing)),
+                Err(Reason::Later(wait)) => {
                     self.parts.store().answer_later(self.received.id, OffsetDateTime::now_utc() + wait).await?;
                     return Ok(None);
                 }
@@ -189,7 +247,8 @@ impl Answering<'_> {
         Ok(Some(brought))
     }
 
-    async fn take(&self, media: &Media) -> Result<Taken, Error> {
+    /// Keeps the bytes, which are there only once however often they are fetched.
+    async fn take(&self, media: &Media) -> Result<Result<Saved, Reason>, Error> {
         if media.kind == MediaKind::Voice {
             return self.hear(media).await;
         }
@@ -197,44 +256,54 @@ impl Answering<'_> {
         let is_owner = self.chat.kind == ChatKind::Owner;
         let refused = || {
             let sentence = format!("{name} was not taken, because only the owner can send files here.");
-            Taken::Not(Reason::Missing(sentence))
+            Ok(Err(Reason::Missing(Missing::new(sentence))))
         };
         if !is_owner && media.kind != MediaKind::Image && !media.mime.starts_with("image/") {
-            return Ok(refused());
+            return refused();
         }
         let bytes = match self.fetch(media, &name).await {
             Ok(bytes) => bytes,
-            Err(reason) => return Ok(Taken::Not(reason)),
+            Err(reason) => return Ok(Err(reason)),
         };
         // What a messenger says of a file is only what its sender has said.
         if !is_owner && !files::is_image(&bytes) {
-            return Ok(refused());
+            return refused();
         }
-        let path = if is_owner { self.put_into_workspace(&name, &bytes).await } else { None };
-        let saved = self.parts.service.parts().files.save(&name, bytes).await?;
-        let is_image = saved.mime.starts_with("image/");
+        self.parts.service.parts().files.save(&name, bytes).await.map(Ok)
+    }
+
+    /// Puts a file of the owner into the workspace, and gives what the text says of it unless the model sees it.
+    async fn place(&self, saved: Saved) -> Result<(NewFile, Option<String>), Error> {
+        let path = if self.chat.kind == ChatKind::Owner {
+            let bytes = self.parts.service.parts().files.read(&saved.sha256).await?;
+            self.put_into_workspace(&saved.name, &bytes).await
+        } else {
+            None
+        };
         let place = match &path {
             Some(path) => format!("saved as {path}"),
             None => "which could not be put into the workspace".to_owned(),
         };
-        let note = format!("file {name} ({}, {} bytes), {place}", saved.mime, saved.bytes);
-        Ok(Taken::File(saved.at(path), (!is_image).then_some(note)))
+        let note = format!("[file {} ({}, {} bytes), {place}]", saved.name, saved.mime, saved.bytes);
+        let is_image = saved.mime.starts_with("image/");
+        Ok((saved.at(path), (!is_image).then_some(note)))
     }
 
     /// The one place for voice messages. Whoever makes a text of the recording has to put it before the notes, because
-    /// it is the user's own words.
+    /// it is the user's own words, unless the message was forwarded.
     #[allow(clippy::unused_async)]
-    async fn hear(&self, _recording: &Media) -> Result<Taken, Error> {
-        Ok(Taken::Not(Reason::Missing(UNHEARD.to_owned())))
+    async fn hear(&self, _recording: &Media) -> Result<Result<Saved, Reason>, Error> {
+        Ok(Err(Reason::Missing(Missing::new(UNHEARD.to_owned()))))
     }
 
     async fn fetch(&self, media: &Media, name: &str) -> Result<Vec<u8>, Reason> {
-        let larger = || Reason::Missing(format!("{}.", too_large(name)));
+        let larger = || Reason::Missing(Missing::new(format!("{}.", too_large(name))));
         if media.bytes > MAX_FILE {
             return Err(larger());
         }
         let fetched = timeout(FETCH_TIMEOUT, self.channel.fetch(media, MAX_FILE)).await;
-        let missing = |reason: String| Reason::Missing(format!("{name} could not be fetched. {reason}"));
+        let missing =
+            |why| Reason::Missing(Missing { sentence: format!("{name} could not be fetched."), why: Some(why) });
         match fetched.unwrap_or_else(|_| too_slow()) {
             Ok(bytes) if bytes.len() as u64 > MAX_FILE => Err(larger()),
             Ok(bytes) => Ok(bytes),

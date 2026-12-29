@@ -174,6 +174,10 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 - A messenger is a `Channel` and gives what it has received to `Service::arrived`, which drops what is from nobody in a list. After an error it has to give the same messages again.
 - `Inbox` (`src/channels/inbox.rs`) makes runs and answers to commands of `received`, `Courier` (`src/channels/courier.rs`) sends what is in `outbox`. Both work for 8 chats at once and for each chat in its order. Whoever adds something for them has to nudge them in the store.
 - `Channel::readers` is asked before each part that is sent and before typing is shown, because somebody can join at any time. The kind of a chat in the database only says who could read there at first.
+- What fails five times because of an error of Kuang itself is given up in both loops, or it would block its chat for good. The count is only in memory.
+- The courier sends only to chats that are still in the lists (`ChannelParts::is_listed`). What is for another one waits.
+- A quote counts as from outside unless `Store::is_said_here` finds its words in the thread. A forwarded text always does, and is never a command.
+- The reason in a `SendError` is only for the owner, not for guests or the model.
 - `Store::begin_send` comes right before sending. It drops what was decided or outdated meanwhile.
 - What came with a message stands at the end of its text in `<outside source="attachment">`, also what it quotes: nothing from there on counts as the user's words.
 - A command is noted as done together with its answer. `/new` and `/restart` need more care, see `Service::obey`.

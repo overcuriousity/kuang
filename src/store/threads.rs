@@ -96,21 +96,6 @@ impl Store {
         Ok(users::by_id(&self.pool, user).await?)
     }
 
-    /// Whether anything from outside was ever in the thread, also in a conversation that was ended.
-    pub(crate) async fn has_seen_outside(&self, thread: i64) -> Result<bool, Error> {
-        let seen = sqlx::query_scalar!(
-            r#"SELECT EXISTS (SELECT 1 FROM runs r JOIN messages m ON m.run_id = r.id
-                              WHERE r.thread_id = ?1 AND r.ended_at IS NOT NULL AND m.outside)
-                   OR EXISTS (SELECT 1 FROM runs r JOIN messages m ON m.run_id = r.id
-                              WHERE r.thread_id = ?1 AND r.status IN ('queued','running','waiting') AND m.outside)
-                   AS "seen!: bool""#,
-            thread
-        )
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(seen)
-    }
-
     /// The chat threads of the user in which there is something after the last message that they have seen.
     pub async fn unread_threads(&self, user: i64) -> Result<Vec<i64>, Error> {
         Ok(sqlx::query_scalar!(

@@ -74,7 +74,8 @@ async fn update(parts: &ChannelParts, mut before: Shown, refresh: bool) -> Resul
 
 async fn begin(parts: &ChannelParts, chat: &Chat) -> bool {
     let Some(channel) = parts.channel(chat.channel) else { return false };
-    let is_allowed = channel.readers(chat).await.is_ok_and(|readers| chat.kind.allows(readers));
+    let is_allowed = parts.is_listed(chat).await.unwrap_or(false)
+        && channel.readers(chat).await.is_ok_and(|readers| chat.kind.allows(readers));
     if is_allowed {
         channel.typing(chat, true).await;
     }

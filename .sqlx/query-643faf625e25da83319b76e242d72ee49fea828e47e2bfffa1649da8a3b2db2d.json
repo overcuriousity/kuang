@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", content AS \"content: Json<Arrived>\", tries AS \"tries: u32\",\n                      next_at AS \"next_at: OffsetDateTime\"\n               FROM received WHERE chat_id = ? AND state = 'new' ORDER BY id LIMIT 1",
+  "query": "SELECT id AS \"id!\", content AS \"content: Json<Arrived>\", tries AS \"tries: u32\",\n                      next_at AS \"next_at: OffsetDateTime\", created_at AS \"created_at: OffsetDateTime\"\n               FROM received INDEXED BY received_new WHERE chat_id = ? AND state = 'new' ORDER BY id LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -46,6 +46,17 @@
             "name": "next_at"
           }
         }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "created_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -55,8 +66,9 @@
       false,
       false,
       false,
-      true
+      true,
+      false
     ]
   },
-  "hash": "cec9c3e184771bff52bba7b029293b1e47d11138fe1d47f7fa5edd1a108cfdfd"
+  "hash": "643faf625e25da83319b76e242d72ee49fea828e47e2bfffa1649da8a3b2db2d"
 }

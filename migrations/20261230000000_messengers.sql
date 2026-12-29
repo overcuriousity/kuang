@@ -16,6 +16,8 @@ CREATE TABLE received (
   message_id INTEGER REFERENCES messages(id), sent_at TEXT NOT NULL, created_at TEXT NOT NULL,
   UNIQUE (channel, event));
 CREATE INDEX received_new ON received(chat_id, id) WHERE state = 'new';
+-- For who has written last in a chat.
+CREATE INDEX received_chat ON received(chat_id);
 CREATE INDEX received_message ON received(message_id) WHERE message_id IS NOT NULL;
 CREATE TABLE outbox (
   id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL REFERENCES chats(id),

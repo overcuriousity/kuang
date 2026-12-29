@@ -25,7 +25,7 @@ use crate::tools::workers::{MOST_HOPS, MOST_OPEN};
 use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox, translate};
 
 const SAME_RESULT: &str = "This call has given the same result twice; do something else or answer.";
-const DECLINED: &str = "The owner declined this call.";
+pub(crate) const DECLINED: &str = "The owner declined this call.";
 const ASKED_ANEW: &str = "The task has changed since you were asked, so you are asked again.";
 const NO_OWNER: &str =
     "This call needs the approval of the owner, who is not part of this conversation; go on without it.";

@@ -29,6 +29,7 @@ pub struct Chat {
 pub struct Due {
     pub chat: i64,
     pub channel: ChannelName,
+    pub kind: ChatKind,
     /// Not before this time, and at once without one.
     pub at: Option<OffsetDateTime>,
 }
@@ -36,6 +37,12 @@ pub struct Due {
 impl Store {
     pub async fn chat(&self, id: i64) -> Result<Chat, Error> {
         find(&mut *self.pool.acquire().await?, id).await
+    }
+
+    pub(crate) async fn last_sender(&self, chat: i64) -> Result<Option<String>, Error> {
+        Ok(sqlx::query_scalar!("SELECT sender FROM received WHERE chat_id = ? ORDER BY id DESC LIMIT 1", chat)
+            .fetch_optional(&self.pool)
+            .await?)
     }
 
     /// The account that has the chats of everyone but the owner. It is made when there is none.

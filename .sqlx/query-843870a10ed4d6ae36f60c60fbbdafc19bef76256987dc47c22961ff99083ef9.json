@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT m.id AS \"id!\", EXISTS (SELECT 1 FROM received r WHERE r.message_id = m.id) AS \"has_arrived!: bool\"\n               FROM messages m WHERE m.run_id = ? ORDER BY m.id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "has_arrived!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "843870a10ed4d6ae36f60c60fbbdafc19bef76256987dc47c22961ff99083ef9"
+}

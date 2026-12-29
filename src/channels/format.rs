@@ -110,7 +110,7 @@ fn cut(markdown: &str, reach: usize, fits: impl Fn(&str) -> bool) -> Vec<String>
     let fits = |part: &str| part.len() <= reach && fits(part);
     let mut rest = markdown.trim_end().trim_start_matches('\n').to_owned();
     let mut parts = Vec::new();
-    while !rest.is_empty() {
+    while !rest.trim().is_empty() {
         if fits(&rest) {
             parts.push(rest);
             break;
@@ -120,7 +120,7 @@ fn cut(markdown: &str, reach: usize, fits: impl Fn(&str) -> bool) -> Vec<String>
         let blocks = blocks(near);
         let (part, left) =
             between_blocks(&rest, &blocks, &fits).unwrap_or_else(|| within(&rest, &blocks, reach, &fits));
-        parts.push(part);
+        parts.extend(part);
         rest = left;
     }
     parts
@@ -182,36 +182,53 @@ fn blocks(text: &str) -> Vec<(usize, Block)> {
     blocks
 }
 
-fn between_blocks(rest: &str, blocks: &[(usize, Block)], fits: &impl Fn(&str) -> bool) -> Option<(String, String)> {
+fn between_blocks(
+    rest: &str,
+    blocks: &[(usize, Block)],
+    fits: &impl Fn(&str) -> bool,
+) -> Option<(Option<String>, String)> {
     let ends: Vec<usize> = blocks[1..].iter().map(|(start, _)| *start).collect();
     let (end, part) = last_fitting(&ends, |end| rest[..end].trim_end().to_owned(), fits)?;
     // Nothing but blank lines, or a part without anything in it.
-    (!part.is_empty()).then(|| (part, rest[end..].to_owned()))
+    (!part.is_empty()).then(|| (Some(part), rest[end..].to_owned()))
 }
 
-/// Cuts the first block, which is too long for one part.
-fn within(rest: &str, blocks: &[(usize, Block)], reach: usize, fits: &impl Fn(&str) -> bool) -> (String, String) {
+/// Cuts the first block, which is too long for one part. No part if there was nothing but blanks up to the cut.
+fn within(
+    rest: &str,
+    blocks: &[(usize, Block)],
+    reach: usize,
+    fits: &impl Fn(&str) -> bool,
+) -> (Option<String>, String) {
     let block = blocks[0].1;
     let end = floor(rest, blocks.get(1).map_or(rest.len(), |(start, _)| *start).min(reach));
     let text = &rest[..end];
+    let blanks = |from: usize| text[from..].len() - text[from..].trim_start().len();
     // Nothing is gained by a part that has only the first line of a code block.
-    let after = match text.find('\n') {
+    let head = match text.find('\n') {
         Some(line) if block == Block::Other && Fence::open_at_end(&text[..line]).is_some() => line + 1,
         _ => 0,
     };
+    let after = head + blanks(head);
+    if after == text.len() && after > head {
+        return (None, left(rest, after, block));
+    }
+    let ends_after = |after: usize, ends: &mut dyn Iterator<Item = usize>| ends.filter(|at| *at > after).collect();
+    let mut characters = text.char_indices().map(|(at, c)| at + c.len_utf8());
+    let lines: Vec<usize> = ends_after(after, &mut text.match_indices('\n').map(|(at, _)| at + 1));
+    let words: Vec<usize> = ends_after(after, &mut text.match_indices(' ').map(|(at, _)| at + 1));
+    let single: Vec<usize> = ends_after(after, &mut characters);
     let part = |end: usize| Fence::closed(&rest[..end], block);
-    let lines: Vec<usize> = text.match_indices('\n').map(|(at, _)| at + 1).filter(|at| *at > after).collect();
-    let words: Vec<usize> = text.match_indices(' ').map(|(at, _)| at + 1).filter(|at| *at > after).collect();
-    let characters: Vec<usize> =
-        text.char_indices().map(|(at, c)| at + c.len_utf8()).filter(|at| *at > after).collect();
-    let is_something = |part: &str| fits(part) && !part.trim().is_empty();
-    let found = [&lines, &words, &characters].into_iter().find_map(|ends| last_fitting(ends, part, &is_something));
-    let (end, part) = found.unwrap_or_else(|| {
-        // Of one character, whatever it is, or this would never end.
-        let end = characters.first().copied().unwrap_or(rest.len());
-        (end, part(end))
-    });
-    (part, left(rest, end, block))
+    let found = [&lines, &words, &single].into_iter().find_map(|ends| last_fitting(ends, part, fits));
+    if let Some((end, part)) = found {
+        return (Some(part), left(rest, end, block));
+    }
+    // Without regard to what it is, because a part that is too long could never be sent.
+    let ends: Vec<usize> = ends_after(blanks(0), &mut text.char_indices().map(|(at, c)| at + c.len_utf8()));
+    let plain = |end: usize| rest[..end].trim().to_owned();
+    let least = ends.first().copied().unwrap_or(rest.len());
+    let (end, part) = last_fitting(&ends, plain, fits).unwrap_or_else(|| (least, plain(least)));
+    (Some(part), rest[end..].trim_start_matches('\n').to_owned())
 }
 
 /// What is left once everything before `end` has gone, so that it is still what it was.
@@ -259,8 +276,8 @@ impl Fence {
             }
             let Some(found) = FENCE.captures(line) else { continue };
             let (before, marks, language) = (&found[1], &found[2], found[3].trim());
-            // A line of nothing but marks would be repeated in each part.
-            if marks.len() > LONGEST_HEAD || marks.starts_with('`') && language.contains('`') {
+            // It is repeated in each part, which has to have room for more.
+            if before.len() + marks.len() > LONGEST_HEAD || marks.starts_with('`') && language.contains('`') {
                 continue;
             }
             // The sign of a list is only before the first line.
@@ -885,5 +902,93 @@ mod tests {
             }
         }
         assert_eq!(cut_for_signal(" \n"), [""; 0]);
+    }
+
+    /// The same on every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, most: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % most as u64) as usize
+        }
+    }
+
+    /// What is repeated in several parts is in capitals here.
+    fn odd_text(dice: &mut Dice) -> String {
+        const PIECES: [&str; 34] = [
+            "moss ",
+            "fern",
+            "\n",
+            "\n\n",
+            "   ",
+            "      ",
+            "\t",
+            "> ",
+            ">",
+            "- ",
+            "1. ",
+            "```",
+            "```RUST\n",
+            "~~~\n",
+            "````",
+            "\n```\n",
+            "\n> ```X\n> a\n",
+            "| A | B |\n|---|---|\n",
+            "| a | b |\n",
+            "|",
+            "**",
+            "_",
+            "~~",
+            "`",
+            "[a](https://b.c/d)",
+            "![",
+            "](",
+            "<div>",
+            "&amp;",
+            "\\",
+            "😀",
+            "é",
+            "# ",
+            "\n---\n",
+        ];
+        let mut text = String::new();
+        for _ in 0..1 + dice.below(12) {
+            let piece = PIECES[dice.below(PIECES.len())];
+            let times = [1, 1, 3, 40, 700, 7_000, 31_000][dice.below(7)];
+            let longest = 70_000 / piece.len();
+            text.push_str(&piece.repeat(times.min(longest)));
+        }
+        text
+    }
+
+    #[test]
+    fn of_odd_texts_no_part_is_too_long_or_empty_and_nothing_is_lost() {
+        let words = |text: &str| text.chars().filter(|c| c.is_lowercase() || *c == '😀').collect::<String>();
+        let size = |text: &str| serde_json::to_string(text).unwrap().len();
+        let mut dice = Dice(0x5eed_1234_5678_9abc);
+        let mut texts: Vec<String> = (0..30).map(|_| odd_text(&mut dice)).collect();
+        texts.push(format!("{}```{}\n{}", "> ".repeat(4_000), "X".repeat(400), "a ".repeat(9_000)));
+        texts.push(format!("> ```{}\n> {}", "x".repeat(9_000), "a ".repeat(9_000)));
+        texts.push(format!("```\n{}a{}\n```", " ".repeat(40_000), "\n".repeat(40_000)));
+        texts.push(format!("{}a", " \n".repeat(40_000)));
+        for (number, text) in texts.iter().enumerate() {
+            let signal = cut_for_signal(text);
+            let matrix = cut_for_matrix(text);
+            for part in &signal {
+                let units = length(&styled(part).text);
+                assert!((1..=6_000).contains(&units), "{number}: {units}");
+            }
+            for part in &matrix {
+                assert!(!part.trim().is_empty() && part.len() <= 30_000, "{number}: {}", part.len());
+                assert!(size(part) + size(&to_html(part)) <= 45_000, "{number}");
+            }
+            assert!(signal.len().max(matrix.len()) < 400, "{number}");
+            for parts in [signal, matrix] {
+                assert!(words(&parts.concat()) == words(text), "{number}");
+            }
+        }
     }
 }

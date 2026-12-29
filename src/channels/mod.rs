@@ -13,11 +13,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 
+use crate::error::Error;
 use crate::service::Service;
 use crate::store::{Chat, Store};
 
 /// How many chats each loop works for at the same time.
 const ABREAST: usize = 8;
+/// How many of these only the owner's chats can take.
+const FOR_OWNER: usize = 2;
+/// What has failed as often because of an error of Kuang itself is given up, so that the chat goes on. With the pauses
+/// of [`Lanes`](crate::background::looping::Lanes) that takes half a minute.
+const MOST_FAILURES: u32 = 5;
 /// For what is only a courtesy, such as a receipt.
 const COURTESY: Duration = Duration::from_secs(5);
 /// How long a loop that has to stop lets go on what is under way.
@@ -32,7 +38,8 @@ pub trait Channel: Send + Sync {
     /// because after a stop only those that have not gone are sent.
     fn parts(&self, markdown: &str) -> Vec<String>;
 
-    /// Who can read in the chat now. An error if nobody there is in a list any more.
+    /// Who can read in the chat now. [`SendError::Never`] if nobody there is in a list any more, and for a room with
+    /// others that is missing from `groups`.
     fn readers<'a>(&'a self, chat: &'a Chat) -> BoxFuture<'a, Result<ChatKind, SendError>>;
 
     /// Once this is done, the part is with the server of the messenger. A `key` that comes a second time is the same
@@ -62,7 +69,7 @@ pub enum Part<'a> {
     },
 }
 
-/// Why something could not be sent or fetched. The reason is a whole sentence for the owner.
+/// Why something could not be sent or fetched. The reason is a whole sentence, which only the owner is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendError {
     /// It may work another time, but not before `after` if the server has said so.
@@ -88,6 +95,13 @@ pub struct ChannelParts {
 impl ChannelParts {
     fn store(&self) -> &Store {
         &self.service.parts().store
+    }
+
+    /// Whether somebody in the lists is still there, as far as the configuration says. The lists of a running server do
+    /// not change, but what waits may be from before its start.
+    async fn is_listed(&self, chat: &Chat) -> Result<bool, Error> {
+        let sender = self.store().last_sender(chat.id).await?.unwrap_or_default();
+        Ok(self.service.parts().settings.lists(chat.channel, chat.kind, &chat.address, &sender))
     }
 
     fn channel(&self, name: ChannelName) -> Option<&Arc<dyn Channel>> {
@@ -136,10 +150,30 @@ pub struct Arrived {
     pub sender: String,
     pub kind: ChatKind,
     pub text: String,
-    pub quoted: Option<String>,
+    /// What it answers.
+    pub quoted: Option<Quoted>,
+    /// The text is somebody else's, which the sender only passes on. What came with it is that anyway.
+    pub forwarded: bool,
     pub media: Vec<Media>,
     #[serde(with = "time::serde::rfc3339")]
     pub sent_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quoted {
+    /// Without the signs that a messenger puts before its lines.
+    pub text: String,
+    pub by: Author,
+}
+
+/// Who has written what is quoted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Author {
+    /// Whoever quotes it, and in the owner's chat every address of the owner.
+    User,
+    Kuang,
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

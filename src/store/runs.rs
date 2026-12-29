@@ -514,6 +514,21 @@ impl Store {
         Ok(self.changed(done.rows_affected() == 1))
     }
 
+    /// What was decided about a call that waited. Nothing when it cannot be told from what has become of it.
+    pub(crate) async fn decision(&self, step: i64, declined: &str) -> Result<Option<bool>, Error> {
+        let step = sqlx::query!(
+            r#"SELECT status AS "status: StepStatus", output FROM steps WHERE id = ? AND kind = 'tool'"#,
+            step
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(step.and_then(|step| match step.status {
+            StepStatus::Approved | StepStatus::Started | StepStatus::Done | StepStatus::Unknown => Some(true),
+            StepStatus::Failed if step.output.as_deref() == Some(declined) => Some(false),
+            StepStatus::Failed | StepStatus::Waiting => None,
+        }))
+    }
+
     /// False when the step is not approved or its run has ended, so that the call must not be run.
     pub async fn start_step(&self, step: i64) -> Result<bool, Error> {
         let done = sqlx::query!(

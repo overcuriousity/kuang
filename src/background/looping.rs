@@ -1,6 +1,6 @@
 //! What the loops beside the conversations have in common.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::Error;
 
+const FIRST_REST: Duration = Duration::from_secs(2);
 const SHORTEST_PAUSE: Duration = Duration::from_secs(5);
 const LONGEST_PAUSE: Duration = Duration::from_secs(10 * 60);
 
@@ -61,32 +62,48 @@ pub(crate) async fn guarded<T>(work: impl Future<Output = Result<T, Error>>) -> 
 
 /// How long to wait after this many failures and one more.
 pub(crate) fn pause(failures: u32) -> Duration {
-    SHORTEST_PAUSE.saturating_mul(2_u32.saturating_pow(failures)).min(LONGEST_PAUSE)
+    growing(SHORTEST_PAUSE, failures)
+}
+
+fn growing(first: Duration, failures: u32) -> Duration {
+    first.saturating_mul(2_u32.saturating_pow(failures)).min(LONGEST_PAUSE)
 }
 
 /// Work for several chats side by side, never twice at once for the same one. A chat whose work has failed rests for a
 /// while, longer each time.
 pub(crate) struct Lanes {
     most: usize,
+    /// How many of these only the owner's chats can take.
+    for_owner: usize,
     tasks: JoinSet<(i64, Result<(), Error>)>,
-    busy: HashSet<i64>,
+    /// The chats, and whether each is the owner's.
+    busy: HashMap<i64, bool>,
     /// The failures in a row, and when the rest after the last one is over.
     failed: HashMap<i64, (u32, Instant)>,
 }
 
 impl Lanes {
-    pub(crate) fn new(most: usize) -> Self {
-        Self { most, tasks: JoinSet::new(), busy: HashSet::new(), failed: HashMap::new() }
+    pub(crate) fn new(most: usize, for_owner: usize) -> Self {
+        Self { most, for_owner, tasks: JoinSet::new(), busy: HashMap::new(), failed: HashMap::new() }
     }
 
     /// Does nothing when the chat is busy or rests, or when no lane is free. All of these end with [`Lanes::ended`] or
-    /// at [`Lanes::next`], so whoever looks again then misses nothing.
-    pub(crate) fn start(&mut self, chat: i64, work: impl Future<Output = Result<(), Error>> + Send + 'static) {
-        let rests = self.failed.get(&chat).is_some_and(|(_, over)| *over > Instant::now());
-        if rests || self.busy.len() >= self.most || !self.busy.insert(chat) {
+    /// at [`Lanes::next`], so whoever looks again then misses nothing. `work` is given how often in a row it has failed
+    /// for this chat.
+    pub(crate) fn start<F>(&mut self, chat: i64, is_owner: bool, work: impl FnOnce(u32) -> F)
+    where
+        F: Future<Output = Result<(), Error>> + Send + 'static,
+    {
+        let failed = self.failed.get(&chat);
+        let rests = failed.is_some_and(|(_, over)| *over > Instant::now());
+        let others = self.busy.values().filter(|is_owner| !**is_owner).count();
+        let is_full = self.busy.len() >= self.most || !is_owner && others + self.for_owner >= self.most;
+        if rests || is_full || self.busy.contains_key(&chat) {
             return;
         }
-        self.tasks.spawn(async move { (chat, guarded(work).await) });
+        let work = guarded(work(failed.map_or(0, |(failures, _)| *failures)));
+        self.busy.insert(chat, is_owner);
+        self.tasks.spawn(async move { (chat, work.await) });
     }
 
     /// Returns once some work has ended, and never while there is none.
@@ -105,7 +122,7 @@ impl Lanes {
             return;
         };
         let failures = self.failed.get(&chat).map_or(0, |(failures, _)| *failures);
-        let pause = pause(failures);
+        let pause = growing(FIRST_REST, failures);
         tracing::error!(chat, %error, "the work for this chat has failed and is tried again in {} s", pause.as_secs());
         self.failed.insert(chat, (failures.saturating_add(1), Instant::now() + pause));
     }
@@ -153,35 +170,57 @@ mod tests {
                 if fails { Err(Error::Impossible) } else { Ok(()) }
             }
         };
-        let mut lanes = Lanes::new(2);
+        let mut lanes = Lanes::new(2, 0);
         for chat in [1, 1, 2, 3] {
-            lanes.start(chat, work(chat == 1));
+            lanes.start(chat, true, |_| work(chat == 1));
         }
         lanes.ended().await;
         lanes.ended().await;
         assert_eq!(runs.load(Ordering::SeqCst), 2);
 
-        lanes.start(1, work(true));
+        lanes.start(1, true, |_| work(true));
         assert!(lanes.tasks.is_empty());
-        assert_eq!(lanes.next(), Some(Instant::now() + Duration::from_secs(5)));
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(lanes.next(), Some(Instant::now() + Duration::from_secs(2)));
+        tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(lanes.next(), None);
-        lanes.start(1, work(true));
+        lanes.start(1, true, |failures| {
+            assert_eq!(failures, 1);
+            work(true)
+        });
         lanes.ended().await;
-        assert_eq!(lanes.next(), Some(Instant::now() + Duration::from_secs(10)));
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        lanes.start(1, work(false));
+        assert_eq!(lanes.next(), Some(Instant::now() + Duration::from_secs(4)));
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        lanes.start(1, true, |_| work(false));
         lanes.ended().await;
         assert_eq!((lanes.next(), lanes.failed.len()), (None, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn some_lanes_are_only_for_the_owner() {
+        let mut lanes = Lanes::new(3, 1);
+        for chat in 1..=4 {
+            lanes.start(chat, false, |_| async { Ok(()) });
+        }
+        assert_eq!(lanes.busy.len(), 2);
+        for chat in 5..=6 {
+            lanes.start(chat, true, |_| async { Ok(()) });
+        }
+        assert_eq!(lanes.busy.len(), 3);
+        // The owner can take all of them.
+        let mut lanes = Lanes::new(3, 1);
+        for chat in 1..=4 {
+            lanes.start(chat, true, |_| async { Ok(()) });
+        }
+        assert_eq!(lanes.busy.len(), 3);
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_end_waits_for_what_is_under_way_but_not_for_long() {
         for (takes, ends) in [(4, 1), (6, 0)] {
             let ended = Arc::new(AtomicUsize::new(0));
-            let mut lanes = Lanes::new(1);
+            let mut lanes = Lanes::new(1, 0);
             let counted = ended.clone();
-            lanes.start(1, async move {
+            lanes.start(1, true, |_| async move {
                 tokio::time::sleep(Duration::from_secs(takes)).await;
                 counted.fetch_add(1, Ordering::SeqCst);
                 Ok(())

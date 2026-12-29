@@ -6,7 +6,7 @@ mod support;
 
 use std::time::Duration;
 
-use kuang::channels::{Arrived, ChannelName, ChatKind, Media, MediaKind, Parcel};
+use kuang::channels::{Arrived, Author, ChannelName, ChatKind, Media, MediaKind, Parcel, Quoted};
 use kuang::store::{
     CheckAnswer, Collected, Due, Judged, NewCheck, NewFile, NewMessage, NewWorker, Origin, Outgoing, ParcelKind,
     Parent, Question, Role, Run, RunStatus, Spawned, StepEnd, StepKind, StepStatus, Store, ToolCall, Usage,
@@ -52,6 +52,7 @@ fn arrived(event: &str, kind: ChatKind) -> Arrived {
         kind,
         text: format!("text of {event}"),
         quoted: None,
+        forwarded: false,
         media: Vec::new(),
         sent_at: now(),
     }
@@ -240,7 +241,11 @@ async fn what_has_arrived_comes_back_as_it_was() {
     let f = fixture().await;
     let source = json!({"url": "mxc://example.org/a", "key": [1, 2]});
     let media = Media { kind: MediaKind::Voice, name: "a.ogg".into(), mime: "audio/ogg".into(), bytes: 9, source };
-    let sent = Arrived { quoted: Some("Hm?".into()), media: vec![media], ..arrived("1", ChatKind::Owner) };
+    let sent = Arrived {
+        quoted: Some(Quoted { text: "Hm?".into(), by: Author::Kuang }),
+        media: vec![media],
+        ..arrived("1", ChatKind::Owner)
+    };
     f.store.receive(MATRIX, std::slice::from_ref(&sent), None).await.unwrap();
     let chat = f.store.chats_with_received(now()).await.unwrap()[0];
     assert_eq!(f.store.next_received(chat, now()).await.unwrap().unwrap().arrived, sent);
@@ -1089,7 +1094,7 @@ async fn the_chats_with_something_to_send_are_listed_with_their_times() {
     assert_eq!(f.store.chats_to_send().await.unwrap(), []);
     let step = f.waiting_call(run.id, &json!({"command": "ls"}), None).await;
     f.collect().await;
-    let due = |at| Due { chat, channel: MATRIX, at };
+    let due = |at| Due { chat, channel: MATRIX, kind: ChatKind::Owner, at };
     assert_eq!(f.store.chats_to_send().await.unwrap(), [due(None)]);
     let soon = now() + seconds(60);
     f.store.send_later(f.next(chat).await.id, soon, "It is away.").await.unwrap();
@@ -1142,14 +1147,20 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
         ("chats_to_answer", "SELECT MIN(id) FROM received"),
         ("chats_to_send", "SELECT MIN(id) FROM outbox"),
         ("chats_at_work", "AS chat, r.id = (SELECT"),
-        ("next_received", "FROM received WHERE chat_id = ?"),
+        (
+            "next_received",
+            "tries AS \"tries: u32\",\n                      next_at AS \"next_at: OffsetDateTime\", created_at",
+        ),
+        ("first_received", "SELECT id AS \"id!\" FROM received INDEXED BY received_new"),
+        ("first_parcel", "SELECT id AS \"id!\" FROM outbox WHERE chat_id = ? AND state IN"),
         ("told_last", "r.ended_at IS NOT NULL AND r.id > c.told_run"),
         ("questions", "o.kind = 'approval'"),
         ("runs", "FROM messages m WHERE m.run_id = r.id AND m.id > ?3"),
-        ("next_parcel", "FROM outbox WHERE chat_id = ? AND state IN"),
+        ("next_parcel", "AS \"is_settled!: bool\""),
         ("is_told", "kind IN ('answer','correction')"),
         ("files", "files f ON f.step_id = s.id WHERE s.run_id"),
         ("asked_elsewhere", "FROM received WHERE message_id = ?"),
+        ("last_sender", "SELECT sender FROM received"),
         ("drop_unsent", "ended_at = ?\n         WHERE chat_id = ? AND kind = 'answer'"),
         ("was_sent", "OR part > 0"),
     ];
@@ -1169,6 +1180,8 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
             assert!(!step.starts_with("SCAN") || few, "{name}: {step}");
             // From some number on, which is most of the table when the chat has been quiet for long.
             assert!(!step.contains("rowid>"), "{name}: {step}");
+            // All that has ever come there, of which only the last is looked at.
+            assert!(!step.contains("received_chat") || name == &"last_sender", "{name}: {step}");
         }
     }
     found.sort_unstable();

@@ -595,18 +595,24 @@ impl Settings {
 
     /// Whether somebody in the lists of the messenger has written this, in a chat that Kuang answers in.
     pub fn admits(&self, channel: ChannelName, message: &Arrived) -> bool {
+        let person = if message.kind == ChatKind::Owner { ChatKind::Owner } else { ChatKind::Guest };
+        self.lists(channel, person, &message.address, &message.sender)
+            && (message.kind != ChatKind::Group || self.lists(channel, ChatKind::Group, &message.address, ""))
+    }
+
+    /// Whether a chat of this kind still belongs to somebody in the lists: a group by its address, any other one by the
+    /// `sender` who has written there.
+    pub(crate) fn lists(&self, channel: ChannelName, kind: ChatKind, address: &str, sender: &str) -> bool {
         let lists = match channel {
             ChannelName::Matrix => self.matrix.as_ref().map(|m| (&m.owners, &m.guests, &m.groups)),
             ChannelName::Signal => self.signal.as_ref().map(|s| (&s.owners, &s.guests, &s.groups)),
         };
         let Some((owners, guests, groups)) = lists else { return false };
-        let group = message.address.strip_prefix("group:").unwrap_or(&message.address);
         let is_in = |list: &[String], entry: &str| list.iter().any(|listed| listed == entry);
-        let is_owner = is_in(owners, &message.sender);
-        match message.kind {
-            ChatKind::Owner => is_owner,
-            ChatKind::Guest => is_owner || is_in(guests, &message.sender),
-            ChatKind::Group => (is_owner || is_in(guests, &message.sender)) && is_in(groups, group),
+        match kind {
+            ChatKind::Owner => is_in(owners, sender),
+            ChatKind::Guest => is_in(owners, sender) || is_in(guests, sender),
+            ChatKind::Group => is_in(groups, address.strip_prefix("group:").unwrap_or(address)),
         }
     }
 

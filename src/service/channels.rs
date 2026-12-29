@@ -9,7 +9,7 @@ use crate::channels::{Arrived, ChannelName, ChatKind};
 use crate::commands::{self, Command, Input};
 use crate::engine::to_the_end;
 use crate::error::Error;
-use crate::store::{NewFile, NewMessage};
+use crate::store::{NewFile, NewMessage, Received};
 use crate::tools::path::flat;
 
 /// Whoever wants to fill the memory with new names stops being named in the log.
@@ -56,19 +56,16 @@ impl Service {
 
     /// Does what the text of a received message asks for if it is a command, and saves the answer. False when it is
     /// none.
-    pub(crate) async fn obey(
-        &self,
-        received: i64,
-        user: &User,
-        thread: i64,
-        text: &str,
-        has_media: bool,
-    ) -> Result<bool, Error> {
+    pub(crate) async fn obey(&self, message: &Received, user: &User, thread: i64) -> Result<bool, Error> {
         let store = &self.parts.store;
-        let command = match commands::parse(text) {
+        let Received { id: received, arrived, .. } = message;
+        let received = *received;
+        // What somebody else has written asks for nothing.
+        let parsed = if arrived.forwarded { Input::Message } else { commands::parse(&arrived.text) };
+        let command = match parsed {
             Input::Message => return Ok(false),
             Input::Refused(sentence) => return store.answer_command(received, &sentence).await.map(|_| true),
-            Input::Command(_) if has_media => {
+            Input::Command(_) if !arrived.media.is_empty() => {
                 return store.answer_command(received, NO_ATTACHMENT).await.map(|_| true);
             }
             Input::Command(command) => command,
@@ -88,7 +85,7 @@ impl Service {
                 }
                 Err(error) => Err(error),
             },
-            command => self.command(user, thread, command).await,
+            command => self.command(user, thread, command, Some(message)).await,
         };
         let reply = match refusal_as_reply(done) {
             Ok(Sent::Run(_)) => return Ok(true),
@@ -104,11 +101,17 @@ impl Service {
         Ok(true)
     }
 
-    /// Queues the run that answers a received message.
-    pub(crate) async fn accept(&self, received: i64, message: NewMessage, files: Vec<NewFile>) -> Result<(), Error> {
+    /// Queues the run that answers a received message, and tells the chat what is in `told`.
+    pub(crate) async fn accept(
+        &self,
+        received: i64,
+        message: NewMessage,
+        files: Vec<NewFile>,
+        told: Option<String>,
+    ) -> Result<(), Error> {
         let parts = self.parts.clone();
         to_the_end(async move {
-            let run = parts.store.accept(received, message, files).await?;
+            let run = parts.store.accept_and_tell(received, message, files, told.as_deref()).await?;
             parts.engine.send_queued(&run);
             parts.runner.wake(run.thread_id);
             Ok(())

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT status AS \"status: StepStatus\", output FROM steps WHERE id = ? AND kind = 'tool'",
+  "describe": {
+    "columns": [
+      {
+        "name": "status: StepStatus",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "output",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "output"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "02213ebb9c87521eb3ade9e01fb744c1a04fca3d2b95036792076630fa049df4"
+}

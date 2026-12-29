@@ -5,7 +5,7 @@ use sqlx::types::Json;
 use time::OffsetDateTime;
 
 use super::{Due, Store, collect};
-use crate::channels::{ChannelName, Parcel};
+use crate::channels::{ChannelName, ChatKind, Parcel};
 use crate::error::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
@@ -42,7 +42,7 @@ impl Store {
         // A question that was answered elsewhere is not waited for, because only then the next entry can go.
         Ok(sqlx::query_as!(
             Due,
-            r#"SELECT o.chat_id AS chat, c.channel AS "channel: ChannelName",
+            r#"SELECT o.chat_id AS chat, c.channel AS "channel: ChannelName", c.kind AS "kind: ChatKind",
                       CASE WHEN o.kind = 'approval' AND NOT EXISTS
                              (SELECT 1 FROM steps s WHERE s.id = o.item AND s.status = 'waiting')
                            THEN NULL ELSE o.next_at END AS "at: OffsetDateTime"
@@ -51,6 +51,17 @@ impl Store {
                ORDER BY o.id"#
         )
         .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The oldest entry of the chat that has not gone, whether it is due or not. Unlike [`Store::next_parcel`] it does
+    /// not read it.
+    pub(crate) async fn first_parcel(&self, chat: i64) -> Result<Option<i64>, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM outbox WHERE chat_id = ? AND state IN ('waiting','sending') ORDER BY id LIMIT 1"#,
+            chat
+        )
+        .fetch_optional(&self.pool)
         .await?)
     }
 
