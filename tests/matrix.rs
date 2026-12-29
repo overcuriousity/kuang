@@ -877,26 +877,46 @@ async fn an_invitation_that_names_a_room_of_kuang_costs_only_itself() {
     w.send(&chat(HOME, ChatKind::Owner), "kuang-1-0", "still here").await.unwrap();
 }
 
-/// The SDK knows of a room before it has saved who has invited to it.
-#[tokio::test]
-async fn an_invitation_that_is_not_saved_yet_is_not_declined() {
-    let w = world().await;
+/// The SDK knows of a room before it has saved who has invited to it. Gives an invitation of Alice with the sync from
+/// `since`, while the SDK cannot save it.
+async fn invite_unsaved(w: &World, since: &str, next: &str) {
     // Nothing else writes there then.
     w.eventually(async || w.folder().join("recovery-key").exists()).await;
     let options = sqlx::sqlite::SqliteConnectOptions::new().filename(w.folder().join("store/matrix-sdk-state.sqlite3"));
     let state = sqlx::SqlitePool::connect_with(options).await.unwrap();
     let mut writing = state.acquire().await.unwrap();
     sqlx::query("BEGIN IMMEDIATE").execute(&mut *writing).await.unwrap();
+    let before = w.server.asked("!alice:test").len();
     let rooms = json!({"!alice:test": invite(ALICE, false)});
-    w.server.give("s0", json!({"next_batch": "s1", "rooms": {"invite": rooms}}));
+    w.server.give(since, json!({"next_batch": next, "rooms": {"invite": rooms}}));
     // A little less than the time for which the SDK waits for the database, so that Kuang looks at least once.
     let begin = Instant::now();
-    while begin.elapsed() < Duration::from_millis(1900) && w.server.asked("!alice:test").is_empty() {
+    while begin.elapsed() < Duration::from_millis(1900) && w.server.asked("!alice:test").len() == before {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     sqlx::query("COMMIT").execute(&mut *writing).await.unwrap();
-    w.eventually(async || !w.server.asked("!alice:test").is_empty()).await;
+    w.eventually(async || w.server.asked("!alice:test").len() > before).await;
+}
+
+#[tokio::test]
+async fn an_invitation_that_is_not_saved_yet_is_not_declined() {
+    let w = world().await;
+    invite_unsaved(&w, "s0", "s1").await;
     assert_eq!((w.asked_to("leave", "!alice:test"), w.asked_to("join", "!alice:test")), (0, 1));
+}
+
+/// The room is new to the SDK a second time then.
+#[tokio::test]
+async fn an_invitation_after_a_declined_one_is_not_declined_before_it_is_saved() {
+    let w = world().await;
+    let rooms = json!({"!alice:test": invite(EVE, false)});
+    w.server.give("s0", json!({"next_batch": "s1", "rooms": {"invite": rooms}}));
+    w.eventually(async || w.asked_to("leave", "!alice:test") == 1).await;
+    w.server.give_events("s1", "s2", HOME, &[said("$1", ALICE, "one")]);
+    w.eventually(async || w.asked_to("forget", "!alice:test") == 1).await;
+    w.up_to("s2").await;
+    invite_unsaved(&w, "s2", "s3").await;
+    assert_eq!((w.asked_to("leave", "!alice:test"), w.asked_to("join", "!alice:test")), (1, 1));
 }
 
 /// One that the homeserver does not let Kuang join is tried again later and later.

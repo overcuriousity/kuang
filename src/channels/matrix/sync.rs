@@ -222,6 +222,9 @@ impl Inner {
                         (rooms, next, Vec::new())
                     } else {
                         if is_of_content(&error) {
+                            // The homeserver has held this sync and answered it, so a key could have come.
+                            held.wait(answered.elapsed());
+                            self.note_waiting(&held);
                             // From where the next session starts.
                             *lock(&self.unread) = Unread::fetch(client, saved.clone(), full_state).await;
                         }
@@ -245,7 +248,7 @@ impl Inner {
             self.is_up();
             (failures, full_state, hold) = (0, false, HOLD);
             self.verify(client, base, &to_device, &rooms).boxed().await;
-            self.settle(client, &rooms).boxed().await;
+            self.count(client, &rooms);
             held.wait(answered.elapsed());
             let found = match self.take(client, &rooms, position.as_deref(), &mut held).await {
                 Ok(found) => found,
@@ -260,6 +263,8 @@ impl Inner {
             }
             // Without the time in which the disk was full, or it was not known who is in a room.
             answered = Instant::now();
+            // After what has come is saved, because it asks the homeserver.
+            self.settle(client).boxed().await;
             position = Some(next);
             if is_idle {
                 sleep(BETWEEN.saturating_sub(began.elapsed())).await;
