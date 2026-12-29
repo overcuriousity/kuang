@@ -101,7 +101,7 @@ passkeys = true
 
 # What Kuang remembers about you.
 # [app.memory]
-# enabled = true                 # false: no memory tools, nothing in prompts, no harvest
+# enabled = true                 # false: no memory tools, nothing in prompts, no harvest, no merging, and new messages are not indexed
 # shown = 10                     # memories in a prompt at most, in a tenth of context_size; 0: none, only a search finds them
 # harvest = true                 # look for facts in finished conversations, also all from before; asks the model of roles.memory
 # merge = true                   # make one of two memories that say nearly the same; needs embeddings, asks the model of roles.memory
@@ -121,7 +121,7 @@ passkeys = true
 
 # Procedures that Kuang has learned. The tool skill saves, reads and finds them.
 # [app.skills]
-# enabled = true                 # false: no tool skill, and no list in prompts
+# enabled = true                 # false: no tool skill, no list in prompts, and no drafts
 # shown = 20                     # skills listed in a prompt at most, in a twentieth of context_size; 0: none, only a search finds them
 # draft = true                   # suggest a skill once three confirmed runs were for nearly the same; asks the model of roles.memory
 

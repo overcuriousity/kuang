@@ -56,6 +56,57 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 
 `/tasks` lists the tasks of a chat, and `/tasks pause 2` pauses one; `resume`, `complete` and `delete` work the same way. In the terminal, `kuang tasks` lists the active and the paused tasks of all chats; `--all` adds the completed ones, and `--json` is for scripts.
 
+## Memories and skills
+
+Kuang keeps what will still be true later, in the same database as everything else:
+
+- **Memories**: facts about you, such as where you live or how you like your answers. Kuang saves them in the chat, and also looks for them in the background in conversations that have been quiet for a while. Each says where it came from. The first start after the update reads all earlier conversations, which can take many requests to the model.
+- **Skills**: how something is done, step by step. Kuang saves them in the chat, and suggests one once three pieces of work that were alike were confirmed, by a check of a worker or by your `/good`.
+- **Your earlier messages** can be searched, by you and by Kuang.
+
+The pages Memories and Skills, linked from the chat, show all of it. You can add, edit and delete there, and take back each of the last changes with Undo. What you delete is no longer used, but stays in the database.
+
+Some things wait for your approval, and the chat page shows how many:
+
+- What Kuang writes after it has read a web page, a file or the output of a command. A page could otherwise tell it what to remember, and that would be in every later conversation. Your own words are saved at once.
+- Each skill that Kuang suggests by itself, and a new version of a skill that you wrote. Kuang follows a skill step by step, so read it before you approve it.
+
+In the terminal, `kuang memory` shows what waits and then the active memories, and `kuang skills` lists the skills. You approve by the number of what you have read:
+
+```sh
+kuang memory
+kuang memory approve 12
+kuang skills show save-database
+kuang skills approve save-database 2
+```
+
+`kuang memory` also searches, adds and deletes; `kuang memory changes` lists the last changes, and `kuang memory undo 34` takes one back.
+
+In a chat, `/memory` says how much there is, and `/rebuild-index` makes the search index again.
+
+Memories and skills go to your model server with your messages, but not to guests, and memories not to workers. `app.roles.memory` names another model for the work in the background, which gives way while an answer is being written.
+
+### Search by meaning
+
+Without more, a search goes by words. With an embeddings model it also finds what is said in other words, and Kuang makes one of two memories that say nearly the same. That server is sent memories, skills, what confirmed work was for, and what is searched for.
+
+```toml
+[app.memory.embeddings]
+base_url = "http://127.0.0.1:8081/v1"
+model = "embeddinggemma-300m"
+```
+
+### Switching it off
+
+```toml
+[app.memory]
+enabled = false   # or only harvest = false, for the search in the background
+[app.skills]
+enabled = false   # or only draft = false, for the suggestions
+```
+
+What is there stays, and you can still delete it.
+
 ## Checks
 
 A model can say that it has done what it has not. So a judge is asked about each answer whether it claims a worker, a reminder, a lookup, a written file or a command although no such call ended well, or promises something and stops. The model then gets one chance to put it right, or to say that it was right, and an answer that stays wrong is marked in the chat. A worker is judged by its objective, and its report says when that was not reached or not checked.
