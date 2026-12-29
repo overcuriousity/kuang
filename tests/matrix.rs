@@ -777,6 +777,97 @@ async fn an_event_that_the_sdk_cannot_read_costs_no_other_message() {
     assert_eq!(from_s0(&w), before + 1);
 }
 
+/// A server passes on what the server of a stranger has sent to all devices of Kuang, whatever it is.
+#[tokio::test]
+async fn a_message_to_the_device_that_the_sdk_cannot_read_costs_nothing() {
+    let w = world().await;
+    let mut answer = joined("s1", HOME, &[said("$1", ALICE, "one")], json!({"limited": false}));
+    answer["to_device"]["events"] = json!([
+        {"type": 7, "sender": EVE, "content": {}}, {"sender": EVE}, {"type": "m.dummy", "sender": EVE, "content": {}}
+    ]);
+    w.server.give("s0", answer);
+    w.server.give_events("s1", "s2", HOME, &[said("$2", ALICE, "two")]);
+    w.up_to("s2").await;
+    assert_eq!(w.texts().await, ["one", "two"]);
+    w.state(|state| matches!(state, State::Connected { .. })).await;
+}
+
+/// The SDK keeps the first one, and fails at the next one because of it.
+#[tokio::test]
+async fn invitations_that_the_sdk_cannot_read_cost_nothing() {
+    let w = world().await;
+    let mut odd = invite(EVE, true);
+    odd["invite_state"]["events"][0]["content"]["is_direct"] = json!("yes");
+    let left = |room: &str| {
+        let asked = w.server.asked(room);
+        asked.iter().filter(|asked| asked.method == "POST" && asked.path.contains("leave")).count()
+    };
+    for (from, to, id, text) in [("s0", "s1", "$1", "one"), ("s1", "s2", "$2", "two")] {
+        let mut answer = joined(to, HOME, &[said(id, ALICE, text)], json!({"limited": false}));
+        answer["rooms"]["invite"] = json!({"!odd:test": odd});
+        w.server.give(from, answer);
+        w.up_to(to).await;
+    }
+    assert_eq!(w.texts().await, ["one", "two"]);
+    w.eventually(async || left("!odd:test") > 0).await;
+    let mut answer = joined("s3", HOME, &[said("$3", ALICE, "three")], json!({"limited": false}));
+    answer["rooms"]["invite"] = json!({"!alice:test": invite(ALICE, false), "!odd:test": invite(ALICE, false)});
+    w.server.give("s2", answer);
+    w.up_to("s3").await;
+    assert_eq!(w.texts().await, ["one", "two", "three"]);
+    let joined = |room: &str| w.server.asked(room).iter().any(|asked| asked.path.contains("join"));
+    w.eventually(async || joined("!alice:test") && joined("!odd:test")).await;
+}
+
+/// Old rooms may have numbers in their events with which the SDK cannot take out what is deleted.
+#[tokio::test]
+async fn a_room_that_the_sdk_cannot_read_is_read_all_the_same() {
+    let w = world().await;
+    let mention = |id: &str, text: &str| {
+        event(id, BOB, json!({"msgtype": "m.text", "body": text, "m.mentions": {"user_ids": [KUANG]}}))
+    };
+    let topic = json!({"type": "m.room.topic", "state_key": "", "event_id": "$topic", "sender": EVE,
+                       "origin_server_ts": 1, "content": {"topic": "Beans", "height": 1.5}});
+    w.server.give_events("s0", "s1", GARDEN, std::slice::from_ref(&topic));
+    w.up_to("s1").await;
+    let deleted = json!({"type": "m.room.redaction", "event_id": "$gone", "sender": EVE, "origin_server_ts": 1,
+                         "redacts": "$topic", "content": {"redacts": "$topic"}});
+    let garden = [mention("$1", "before it"), deleted, mention("$2", "after it")];
+    let mut answer = joined("s2", GARDEN, &garden, json!({"limited": true, "prev_batch": "p"}));
+    let home = joined("s2", HOME, &[said("$3", ALICE, "at home")], json!({"limited": false}));
+    answer["rooms"]["join"][HOME] = home["rooms"]["join"][HOME].clone();
+    w.server.give("s1", answer);
+    let chunk = [&garden[2], &garden[1], &garden[0], &mention("$0", "in the gap")];
+    w.server.page("s2", json!({"start": "s2", "chunk": chunk}));
+    w.server.give_events("s2", "s3", GARDEN, &[mention("$4", "later")]);
+    w.up_to("s3").await;
+    assert_eq!(w.texts().await, ["in the gap", "before it", "after it", "at home", "later"]);
+}
+
+/// Nothing is left out because the disk is full.
+#[tokio::test]
+async fn a_disk_that_fails_is_not_taken_for_something_unreadable() {
+    let w = world().await;
+    w.eventually(async || w.folder().join("recovery-key").exists()).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(w.folder().join("store/matrix-sdk-state.sqlite3"));
+    let state = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    // Not for the sync itself, but for what is done after it has failed because of its content.
+    let blocking = "CREATE TRIGGER t BEFORE INSERT ON kv_blob WHEN instr(NEW.value, CAST('piece' AS BLOB)) \
+                    BEGIN SELECT RAISE(ABORT, 'no'); END";
+    sqlx::query(blocking).execute(&state).await.unwrap();
+    let mut answer = joined("s1", HOME, &[said("$1", ALICE, "one")], json!({"limited": false}));
+    answer["to_device"]["events"] = json!([{"type": 7, "sender": EVE, "content": {}}]);
+    answer["rooms"]["invite"] = json!({"!alice:test": invite(ALICE, false)});
+    w.server.give("s0", answer);
+    let sentence = w.failing().await;
+    assert!(sentence.contains("free space"), "{sentence}");
+    assert_eq!(w.position().await, Some(format!("{KUANG} s0")));
+    sqlx::query("DROP TRIGGER t").execute(&state).await.unwrap();
+    w.up_to("s1").await;
+    assert_eq!(w.texts().await, ["one"]);
+    w.eventually(async || w.server.asked("!alice:test").iter().any(|asked| asked.path.contains("join"))).await;
+}
+
 const UNREAD: &str = "I could not decrypt a message, because its key has not arrived. Please send it again.";
 
 impl World {

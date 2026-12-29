@@ -25,6 +25,7 @@ use time::OffsetDateTime;
 use tokio::time::{Instant, sleep};
 
 use super::media::media;
+use super::rescue::{Rescued, Unread, is_of_content};
 use super::rooms::Seen;
 use super::{Broken, Inner, LONGEST_PAUSE, MATRIX, Refused, Trouble, lock, pause};
 use crate::channels::{Arrived, Author, ChatKind, Quoted};
@@ -250,8 +251,8 @@ async fn page(room: &Room, options: MessagesOptions) -> Result<Option<Messages>,
 }
 
 /// For a response that the SDK has saved, but for which it has not called all of its event handlers. It stops at the
-/// first event whose type is no text, and with encryption any member of a room can send one without the homeserver
-/// seeing it. The rooms are given out before that. Returns the position after the response, or nothing if that is unknown
+/// first event in a room whose type is no text, and with encryption any member can send one without the homeserver
+/// seeing it. The rooms are given out before that. For what it fails at earlier there is [`Unread`]. Returns the position after the response, or nothing if that is unknown
 /// and the sync has to be made again.
 async fn finish(client: &Client, rooms: &RoomUpdates) -> Option<String> {
     for id in rooms.joined.keys() {
@@ -268,7 +269,7 @@ async fn finish(client: &Client, rooms: &RoomUpdates) -> Option<String> {
 
 impl Inner {
     /// Syncs until the server no longer takes the token.
-    pub(super) async fn listen(&self, client: &Client, is_new: bool) -> Broken {
+    pub(super) async fn listen(&self, client: &Client, is_new: bool, mut rescued: Option<Rescued>) -> Broken {
         // Of another account it would be of no use.
         let mark = format!("{} ", client.user_id().map(UserId::as_str).unwrap_or_default());
         let mut failures = 0;
@@ -290,8 +291,12 @@ impl Inner {
                 .full_state(full_state)
                 .filter(filter());
             let mut heard = client.subscribe_to_all_room_updates();
-            let (rooms, next) = match client.sync_once(settings).boxed().await {
-                Ok(response) => (response.rooms, response.next_batch),
+            let synced = match rescued.take().filter(|rescued| rescued.since == position) {
+                Some(Rescued { rooms, next, .. }) => Ok((rooms, next)),
+                None => client.sync_once(settings).boxed().await.map(|response| (response.rooms, response.next_batch)),
+            };
+            let (rooms, next) = match synced {
+                Ok(synced) => synced,
                 // The SDK may have noted the position by then, and would give nothing for it a second time.
                 Err(error) if !matches!(error, matrix_sdk::Error::Http(_)) => {
                     let sentence = Trouble::of(&error).reason();
@@ -301,6 +306,10 @@ impl Inner {
                         tracing::warn!("something from Matrix has a form that the SDK cannot read");
                         (rooms, next)
                     } else {
+                        if is_of_content(&error) {
+                            // From where the next session starts.
+                            *lock(&self.unread) = Unread::fetch(client, saved.clone(), full_state).await;
+                        }
                         return Broken { sentence, rest: Duration::ZERO, refused: None };
                     }
                 }
@@ -702,7 +711,7 @@ impl Inner {
 
 /// Without what Kuang does nothing with. Events of all types stay in the timeline, because a server need not give the
 /// state that such an event changes a second time.
-fn filter() -> v3::Filter {
+pub(super) fn filter() -> v3::Filter {
     let mut filter = FilterDefinition::with_lazy_loading();
     filter.presence = Filter::ignore_all();
     filter.room.ephemeral = RoomEventFilter::ignore_all();

@@ -2823,6 +2823,7 @@ dependencies = [
  "landlock",
  "libc",
  "matrix-sdk",
+ "matrix-sdk-base",
  "matrix-sdk-crypto",
  "oc-check",
  "oc-kit",

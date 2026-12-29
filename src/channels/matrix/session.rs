@@ -7,6 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::encryption::recovery::RecoveryError;
@@ -23,6 +24,7 @@ use matrix_sdk::{Client, ClientBuilder, SqliteCryptoStore};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
+use super::rescue::{Rescued, Unread};
 use super::{Broken, Inner, LONG_REST, Refused, Trouble, lock, pause};
 
 const SESSION: &str = "session.json";
@@ -46,6 +48,8 @@ pub(super) struct Opened {
     pub is_new: bool,
     /// Not with a saved session.
     pub has_signed_in: bool,
+    /// What the session before this one has failed at.
+    pub rescued: Option<Rescued>,
 }
 
 /// Why the keys are not complete yet.
@@ -180,6 +184,7 @@ impl Inner {
 
     /// With the saved session, or by a new sign-in if there is none or the server has refused it.
     pub(super) async fn open(&self, refused: Option<Refused>) -> Result<Opened, Broken> {
+        let unread = lock(&self.unread).take();
         keep_private(&self.folder).map_err(|error| self.unusable(&error))?;
         let saved = read_if_there(&self.file(SESSION)).map_err(|error| self.unusable(&error))?;
         let saved: Option<MatrixSession> = saved.and_then(|saved| serde_json::from_str(&saved).ok());
@@ -200,7 +205,7 @@ impl Inner {
         // A session without its keys would go on with a device that others encrypt for in vain.
         let has_keys = self.file(STORE).join(CRYPTO).is_file();
         match (saved.filter(|_| has_keys), refused) {
-            (Some(saved), None) => self.restore(saved, false).await,
+            (Some(saved), None) => self.restore(saved, false, unread).await,
             (saved, refused) => self.sign_in(saved, refused).await,
         }
     }
@@ -260,7 +265,7 @@ impl Inner {
         let session = MatrixSession::from(&answer);
         let (token, is_kept) = (session.tokens.access_token.clone(), device.as_ref() == Some(&session.meta.device_id));
         let opened = match self.keep(&session, device.as_ref()) {
-            Ok(()) => self.restore(session, true).await,
+            Ok(()) => self.restore(session, true, None).await,
             Err(error) => Err(self.unusable(&error)),
         };
         match opened {
@@ -290,11 +295,23 @@ impl Inner {
         save_private(&self.file(SESSION), &serde_json::to_vec(session)?)
     }
 
-    async fn restore(&self, session: MatrixSession, has_signed_in: bool) -> Result<Opened, Broken> {
+    async fn restore(
+        &self,
+        session: MatrixSession,
+        has_signed_in: bool,
+        unread: Option<Unread>,
+    ) -> Result<Opened, Broken> {
         let store = self.file(STORE);
         keep_private(&store).map_err(|error| self.unusable(&error))?;
         // Made by itself first, because a session counts as one with keys as soon as this file is there.
         drop(SqliteCryptoStore::open(&store, None).await.map_err(|error| self.unusable(&error))?);
+        let rescued = match unread {
+            Some(unread) => {
+                let rescued = unread.rescue(&store, &session.meta).boxed().await;
+                Some(rescued.map_err(|error| self.unusable(&error))?)
+            }
+            None => None,
+        };
         let client = self.builder()?.sqlite_store(&store, None).build().await.map_err(|error| self.unusable(&error))?;
         // What the databases have beside them gets the permissions of the database.
         for entry in std::fs::read_dir(&store).map_err(|error| self.unusable(&error))? {
@@ -312,7 +329,7 @@ impl Inner {
         forgotten.map_err(|error| self.unusable(&error))?;
         let restored = client.matrix_auth().restore_session(session, RoomLoadSettings::default()).await;
         restored.map_err(|error| self.unusable(&error))?;
-        Ok(Opened { client, is_new, has_signed_in })
+        Ok(Opened { client, is_new, has_signed_in, rescued })
     }
 
     /// Goes on until cross-signing, the backup and the recovery key are there. `tried` is cancelled after the first

@@ -76,6 +76,21 @@ case \$1 in
     while kill -0 "\$pid" 2>/dev/null; do sleep 0.1; done ;;
   register)
     "$work/venv/bin/register_new_matrix_user" -c "$work/homeserver.yaml" --no-admin -u "\$2" -p "\$3" "$url" ;;
+  to-device)
+    # As from a federated server, whose messages to devices Synapse does not look into. Only while it is stopped.
+    "$work/venv/bin/python" - "$work/homeserver.db" "\$2" "\$3" <<'PYTHON'
+import sqlite3, sys
+path, user, message = sys.argv[1:]
+with sqlite3.connect(path) as db:
+    last = db.execute("SELECT max(stream_id) FROM (SELECT stream_id FROM device_inbox UNION ALL SELECT stream_id "
+                      "FROM stream_positions WHERE stream_name = 'to_device')").fetchone()[0] or 0
+    devices = db.execute("SELECT device_id FROM devices WHERE user_id = ? AND NOT hidden", (user,)).fetchall()
+    assert devices
+    for (device,) in devices:
+        db.execute("INSERT INTO device_inbox (user_id, device_id, stream_id, message_json, instance_name) "
+                   "VALUES (?, ?, ?, ?, 'master')", (user, device, last + 1000, message))
+PYTHON
+    ;;
 esac
 CONTROL
 chmod 700 "$control"
@@ -84,8 +99,8 @@ echo "Synapse $version runs after $(($(date +%s) - began)) s."
 
 cd "$here"
 export KUANG_TEST_HOMESERVER="$url" KUANG_TEST_SYNAPSE="$control"
-# The one that stops the homeserver runs by itself.
+# Those that stop the homeserver run one after the other.
 cargo test --locked --test matrix_live --no-run
 cargo test --locked --test matrix_live -- --ignored --skip the_homeserver_is_stopped "$@"
-cargo test --locked --test matrix_live -- --ignored the_homeserver_is_stopped
+cargo test --locked --test matrix_live -- --ignored --test-threads=1 the_homeserver_is_stopped
 echo "Finished after $(($(date +%s) - began)) s."

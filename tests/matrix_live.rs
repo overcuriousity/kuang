@@ -25,6 +25,7 @@ use matrix_sdk::attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo, Ba
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::ruma::api::client::room::create_room::v3::{Request, RoomPreset};
+use matrix_sdk::ruma::api::client::state::get_state_events;
 use matrix_sdk::ruma::events::receipt::SyncReceiptEvent;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
@@ -790,4 +791,59 @@ async fn the_homeserver_is_stopped_for_a_while() {
     alice.reads("Still here").await;
     alice.say(&room, "After").await;
     kuang.gets("After").await;
+}
+
+/// With a type that is no text, the SDK gives up the whole sync.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn the_homeserver_is_stopped_and_has_an_odd_message_for_the_device_then() {
+    let alice = Person::new("alice").await;
+    let mut kuang = Kuang::new(&[&alice], &[]).await;
+    let room = alice.room(&[&kuang.id], true, true).await;
+    alice.joined_by(&room, &kuang.id).await;
+    alice.say(&room, "Before").await;
+    kuang.gets("Before").await;
+    kuang.stop().await;
+    control(&["stop"]);
+    let odd = serde_json::json!({"type": 7, "sender": "@eve:elsewhere", "content": {}});
+    control(&["to-device", &kuang.id, &odd.to_string()]);
+    control(&["start"]);
+    let passed_on = kuang.request(reqwest::Method::GET, "sync").await["to_device"]["events"].clone();
+    assert!(passed_on.as_array().unwrap().contains(&odd), "{passed_on}");
+    // Its key comes in the same sync.
+    room.discard_room_key().await.unwrap();
+    alice.say(&room, "Together with it").await;
+    kuang.start().await;
+    kuang.gets("Together with it").await;
+    alice.say(&room, "After").await;
+    kuang.gets("After").await;
+    kuang.send(&room, "kuang-10-0", "Still here").await.unwrap();
+    alice.reads("Still here").await;
+}
+
+/// The SDK keeps the first one, and fails at the next one because of it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn odd_invitations_cost_no_message() {
+    let (alice, eve) = (Person::new("alice").await, Person::new("eve").await);
+    let kuang = Kuang::new(&[&alice], &[]).await;
+    let room = alice.room(&[&kuang.id], true, true).await;
+    alice.joined_by(&room, &kuang.id).await;
+    let trap = eve.room(&[], false, false).await;
+    for text in ["one", "two", "three"] {
+        // The second one mostly comes before the first one is declined.
+        for number in 0..2 {
+            let odd = serde_json::json!({"membership": "invite", "is_direct": "yes", "number": number});
+            trap.send_state_event_raw("m.room.member", &kuang.id, odd).await.unwrap();
+            alice.say(&room, &format!("{text} {number}")).await;
+            kuang.gets(&format!("{text} {number}")).await;
+        }
+        eventually("the invitation is declined", async || {
+            let state = eve.client.send(get_state_events::v3::Request::new(trap.room_id().to_owned())).await.unwrap();
+            let state: Vec<Value> =
+                state.room_state.iter().map(|event| event.deserialize_as_unchecked().unwrap()).collect();
+            state.iter().any(|event| event["state_key"] == *kuang.id && event["content"]["membership"] == "leave")
+        })
+        .await;
+    }
 }

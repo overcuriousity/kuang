@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::time::{Instant, sleep};
 
+use super::rescue::is_of_content;
 use super::{Inner, LONG_REST, NOT_THERE, Trouble, pause};
 use crate::channels::ChatKind;
 use crate::config;
@@ -211,6 +212,12 @@ impl Inner {
     ) -> Result<(), Trouble> {
         let invite = match room.invite_details().await {
             Err(matrix_sdk::Error::WrongRoomState(_)) => return Ok(()),
+            // Waiting would not make it better, and the other invitations would wait with it.
+            Err(error) if is_of_content(&error) => {
+                tracing::info!("an invitation to a room in Matrix that cannot be read is declined");
+                tracing::debug!(room = %room.room_id(), %error, "which invitation that was");
+                return room.leave().await.map_err(|error| Trouble::of(&error));
+            }
             invite => invite.map_err(|error| Trouble::of(&error))?,
         };
         let is_direct = match &**invite.invitee.event() {

@@ -26,6 +26,7 @@ jsonschema = { version = "0.20", default-features = false }
 landlock = "0.4"
 libc = "0.2"
 matrix-sdk = { version = "0.21", default-features = false, features = ["e2e-encryption", "bundled-sqlite", "rustls-aws-lc-rs"], optional = true }
+matrix-sdk-base = { version = "0.21", default-features = false, features = ["e2e-encryption"], optional = true }
 matrix-sdk-crypto = { version = "0.21", default-features = false, optional = true }
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -56,7 +57,7 @@ uuid = { version = "1", features = ["v4"] }
 
 [features]
 default = ["matrix"]
-matrix = ["dep:matrix-sdk", "dep:matrix-sdk-crypto"]
+matrix = ["dep:matrix-sdk", "dep:matrix-sdk-base", "dep:matrix-sdk-crypto"]
 
 [dev-dependencies]
 flate2 = "1"

@@ -4,6 +4,7 @@
 //! which is saved together with the messages before it, and starts each sync from there.
 
 mod media;
+mod rescue;
 mod rooms;
 mod session;
 mod sync;
@@ -26,6 +27,7 @@ use time::OffsetDateTime;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
+use self::rescue::Unread;
 use super::format::{cut_for_matrix, to_html};
 use super::{Channel, ChannelName, ChatKind, Media, Part, SendError, State};
 use crate::background::looping::{Looping, guarded};
@@ -77,6 +79,8 @@ struct Inner {
     health: Mutex<Health>,
     /// There from the first sync on, because before it the rooms are not known.
     link: Mutex<Option<Client>>,
+    /// For the start of the next session.
+    unread: Mutex<Option<Unread>>,
 }
 
 #[derive(Default)]
@@ -141,6 +145,7 @@ impl Matrix {
             key_limit: parts.key_limit,
             health: Mutex::default(),
             link: Mutex::default(),
+            unread: Mutex::default(),
         });
         let running = Arc::clone(&inner);
         let looping = Looping::start("connection to Matrix", async move { running.run().await });
@@ -197,6 +202,12 @@ impl Inner {
             // copies them from frame to frame, has filled the stack of a worker with them.
             let ended = guarded(self.session(refused).boxed().map(Ok)).await;
             *lock(&self.link) = None;
+            if lock(&self.unread).is_some() {
+                // Nothing is broken, and no longer pause, or a stranger could make it as long as possible.
+                refused = None;
+                sleep(SHORTEST_PAUSE).await;
+                continue;
+            }
             let broken = ended.unwrap_or_else(|error| {
                 tracing::error!(%error, "the connection to Matrix was broken off");
                 let sentence = "The connection to Matrix has failed because of a mistake in Kuang and is started again; \
@@ -229,7 +240,7 @@ impl Inner {
             if opened.is_new && timeout(KEYS_FIRST, tried.cancelled()).await.is_err() {
                 tracing::warn!("the keys of Kuang in Matrix take long to set up, so messages are read before");
             }
-            self.listen(client, opened.is_new).await
+            self.listen(client, opened.is_new, opened.rescued).await
         };
         let mut broken = tokio::select! {
             broken = listening.boxed() => broken,
