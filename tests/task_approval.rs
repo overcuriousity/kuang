@@ -401,6 +401,8 @@ async fn what_the_worker_of_a_task_has_read_does_not_mark_the_task() {
     f.server.reply(Reply::Text("Kuang is ready.".into()));
     let greeting = support::engine::run_id(service.send(&alice, f.thread, "/new", None).await.unwrap());
     assert!(!f.ended(greeting).await.outside);
+    // Its runner looks for the next run after that, and would work on the one below too.
+    service.shutdown().await;
 
     let chat = run_from(&f, From::Chat).await;
     assert!(call(&f, &chat, &autonomous("Mail")).await.is_some(), "the owner is asked about his own task");

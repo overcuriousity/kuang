@@ -28,7 +28,7 @@ const RESTART: u8 = 75;
 const LAST_REQUESTS: Duration = Duration::from_secs(2);
 
 #[derive(Parser)]
-#[command(name = "kuang", version, about = "A personal agent with a web chat and a terminal client")]
+#[command(name = "kuang", version, about = "况 Kuang, a cybernetically evolving inference harness")]
 struct Cli {
     /// TOML config file; KUANG__SECTION__KEY environment variables override it.
     #[arg(long, global = true)]

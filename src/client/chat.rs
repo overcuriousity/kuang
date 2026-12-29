@@ -50,7 +50,7 @@ pub(super) async fn chat(
     };
     let mut chat = Chat { server, screen, thread: thread.id, interrupts, watch, later: talk.then(VecDeque::new) };
     if talk {
-        chat.screen.notice(&format!("Thread {}. /commands lists the commands, and Ctrl-D leaves.", thread.name));
+        chat.screen.notice(&format!("况 Thread {}. /commands lists the commands, and Ctrl-D leaves.", thread.name));
         return chat.talk().await;
     }
     chat.turn(&text, attachment.as_deref()).await

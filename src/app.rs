@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::State;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use oc_kit::OcError;
 use oc_kit::assets::{AssetSet, app_assets, asset_router};
@@ -126,6 +128,8 @@ pub async fn build(
     let sessions = oc_kit::session::session_layer(&pool, APP, &dep).await?;
     let app = Router::new()
         .route("/healthz", get(health))
+        .route("/favicon.ico", get(|st: State<AppState>| icon(st, "favicon.ico", "image/x-icon")))
+        .route("/apple-touch-icon.png", get(|st: State<AppState>| icon(st, "apple-touch-icon.png", "image/png")))
         .merge(web::routes())
         .merge(api::router())
         .nest("/auth", oc_kit::auth::router(auth.clone()).with_state(auth.clone()))
@@ -150,6 +154,16 @@ pub async fn build(
 async fn health(State(st): State<AppState>) -> Result<&'static str, OcError> {
     sqlx::query!("SELECT 1 AS one").fetch_one(&st.pool).await?;
     Ok("ok")
+}
+
+/// Browsers ask for these addresses by themselves, so the pages of the kit, such as the one for signing in, have the
+/// icon too.
+async fn icon(State(st): State<AppState>, name: &str, kind: &'static str) -> Response {
+    let headers = [(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "public, max-age=86400")];
+    match st.assets.get(name) {
+        Some(data) => (headers, data.into_owned()).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 fn assets() -> &'static (&'static AssetSet, Router) {

@@ -30,6 +30,21 @@ async fn healthz_answers_without_signing_in() {
 }
 
 #[tokio::test]
+async fn browsers_get_the_icon_without_signing_in() {
+    let a = app().await;
+    for (uri, kind, start) in
+        [("/favicon.ico", "image/x-icon", &b"\0\0\x01\0"[..]), ("/apple-touch-icon.png", "image/png", b"\x89PNG")]
+    {
+        let res = a.get(uri).await;
+        assert_eq!(res.status(), StatusCode::OK, "{uri}");
+        assert_eq!(res.headers()[header::CONTENT_TYPE], kind);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "public, max-age=86400");
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert!(bytes.starts_with(start), "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn rendered_pages_pass_the_html_rules() {
     let a = signed_in().await;
     for uri in ["/", "/account", "/nope"] {

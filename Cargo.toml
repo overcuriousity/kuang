@@ -1,6 +1,6 @@
 [package]
 name = "kuang"
-description = "A personal agent with a web chat and a terminal client."
+description = "A cybernetically evolving inference harness."
 version = "2026.12.0"
 edition = "2024"
 rust-version = "1.97"
