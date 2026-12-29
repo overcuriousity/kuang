@@ -26,6 +26,7 @@ jsonschema = { version = "0.20", default-features = false }
 landlock = "0.4"
 libc = "0.2"
 matrix-sdk = { version = "0.21", default-features = false, features = ["e2e-encryption", "bundled-sqlite", "rustls-aws-lc-rs"], optional = true }
+matrix-sdk-crypto = { version = "0.21", default-features = false, optional = true }
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
@@ -55,11 +56,10 @@ uuid = { version = "1", features = ["v4"] }
 
 [features]
 default = ["matrix"]
-matrix = ["dep:matrix-sdk"]
+matrix = ["dep:matrix-sdk", "dep:matrix-sdk-crypto"]
 
 [dev-dependencies]
 flate2 = "1"
-matrix-sdk-crypto = { version = "0.21", default-features = false }
 oc-check = { git = "https://github.com/overcuriousity/overcuriousity-dev-manifest", tag = "v2026.12.2" }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }

@@ -13,20 +13,32 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kuang::channels::matrix::{Matrix, MatrixParts};
-use kuang::channels::{Arrived, Author, Channel, ChannelName, ChatKind, Part, SendError, State};
+use kuang::channels::courier::Courier;
+use kuang::channels::inbox::Inbox;
+use kuang::channels::matrix::{KEY_LIMIT, Matrix, MatrixParts};
+use kuang::channels::{
+    Arrived, Author, Channel, ChannelName, ChannelParts, ChatKind, MediaKind, Part, SendError, State,
+};
 use kuang::service::Service;
 use kuang::store::Chat;
+use matrix_sdk::attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseFileInfo};
 use matrix_sdk::config::SyncSettings;
+use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::ruma::api::client::room::create_room::v3::{Request, RoomPreset};
+use matrix_sdk::ruma::events::receipt::SyncReceiptEvent;
+use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::message::{
-    AddMentions, ForwardThread, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
+    AddMentions, ForwardThread, MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
+    TextMessageEventContent,
 };
+use matrix_sdk::ruma::events::typing::SyncTypingEvent;
 use matrix_sdk::ruma::{OwnedEventId, OwnedUserId, UserId};
 use matrix_sdk::{Client, Room, RoomMemberships, RoomState};
-use serde_json::Value;
-use support::engine::{Fixture, engine_with};
+use matrix_sdk_crypto::CollectStrategy;
+use serde_json::{Value, json};
+use support::engine::{Fixture, calls, engine_with};
+use support::model_server::Reply;
 use tokio::task::JoinHandle;
 
 const PASSWORD: &str = "pw-of-the-live-test";
@@ -66,18 +78,47 @@ struct Person {
     read: Arc<Mutex<Vec<(String, String)>>>,
     /// Messages that they could not decrypt.
     unread: Arc<AtomicUsize>,
+    /// The files that have come to them.
+    files: Arc<Mutex<Vec<MessageType>>>,
+    /// Who was seen writing, and the messages of which somebody has said that they were read.
+    typing: Arc<Mutex<Vec<String>>>,
+    receipts: Arc<Mutex<Vec<(String, String)>>>,
     task: JoinHandle<()>,
 }
 
 impl Person {
     async fn new(name: &str) -> Self {
+        Self::sharing(name, CollectStrategy::AllDevices).await
+    }
+
+    /// Whose client gives its keys only to some devices.
+    async fn sharing(name: &str, keys: CollectStrategy) -> Self {
         let id = register(name);
         let http = matrix_sdk::reqwest::Client::builder().no_proxy().build().unwrap();
-        let client = Client::builder().homeserver_url(homeserver()).http_client(http).build().await.unwrap();
+        let client = Client::builder().homeserver_url(homeserver()).http_client(http);
+        let client = client.with_room_key_recipient_strategy(keys).build().await.unwrap();
         client.matrix_auth().login_username(&id, PASSWORD).send().await.unwrap();
         let (read, unread) = (Arc::<Mutex<Vec<_>>>::default(), Arc::<AtomicUsize>::default());
         let (reading, failing) = (read.clone(), unread.clone());
+        let (files, typing, receipts) =
+            (Arc::<Mutex<Vec<_>>>::default(), Arc::<Mutex<Vec<_>>>::default(), Arc::<Mutex<Vec<_>>>::default());
+        let (filing, watching, noting) = (files.clone(), typing.clone(), receipts.clone());
+        client.add_event_handler(move |event: SyncTypingEvent| {
+            watching.lock().unwrap().extend(event.content.user_ids.iter().map(ToString::to_string));
+            async {}
+        });
+        client.add_event_handler(move |event: SyncReceiptEvent| {
+            for (event, receipts) in event.content.iter() {
+                let who = receipts.values().flat_map(|who| who.keys());
+                noting.lock().unwrap().extend(who.map(|who| (event.to_string(), who.to_string())));
+            }
+            async {}
+        });
         client.add_event_handler(move |event: OriginalSyncRoomMessageEvent| {
+            let kind = &event.content.msgtype;
+            if !matches!(kind, MessageType::Text(_)) {
+                filing.lock().unwrap().push(kind.clone());
+            }
             reading.lock().unwrap().push((event.sender.to_string(), event.content.body().to_owned()));
             async {}
         });
@@ -92,7 +133,7 @@ impl Person {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         });
-        Self { client, id, read, unread, task }
+        Self { client, id, read, unread, files, typing, receipts, task }
     }
 
     async fn room(&self, with: &[&str], is_direct: bool, is_encrypted: bool) -> Room {
@@ -120,6 +161,31 @@ impl Person {
         room.send(RoomMessageEventContent::text_plain(text)).await.unwrap().response.event_id
     }
 
+    async fn attach(&self, room: &Room, name: &str, mime: &str, bytes: &[u8], info: AttachmentInfo, caption: &str) {
+        let caption = Some(caption).filter(|text| !text.is_empty()).map(TextMessageEventContent::plain);
+        let config = AttachmentConfig::new().info(info).caption(caption);
+        room.send_attachment(name, &mime.parse().unwrap(), bytes.to_vec(), config).await.unwrap();
+    }
+
+    /// The bytes of a file that has come, by its name.
+    async fn opens(&self, name: &str) -> Vec<u8> {
+        let of = |kind: &MessageType| {
+            let (found, source) = match kind {
+                MessageType::Image(it) => (it.filename(), &it.source),
+                MessageType::File(it) => (it.filename(), &it.source),
+                MessageType::Audio(it) => (it.filename(), &it.source),
+                MessageType::Video(it) => (it.filename(), &it.source),
+                _ => return None,
+            };
+            (found == name).then(|| source.clone())
+        };
+        eventually(name, async || self.files.lock().unwrap().iter().any(|kind| of(kind).is_some())).await;
+        let source = self.files.lock().unwrap().iter().find_map(of).unwrap();
+        assert!(matches!(source, MediaSource::Encrypted(_)));
+        let request = MediaRequestParameters { source, format: MediaFormat::File };
+        self.client.media().get_media_content(&request, false).await.unwrap()
+    }
+
     fn count(&self, text: &str) -> usize {
         self.read.lock().unwrap().iter().filter(|(_, read)| read == text).count()
     }
@@ -140,18 +206,25 @@ struct Kuang {
     service: Service,
     id: String,
     matrix: Option<Arc<Matrix>>,
+    key_limit: Duration,
+    loops: Option<(Inbox, Courier)>,
 }
 
 impl Kuang {
     async fn new(owners: &[&Person], guests: &[&Person]) -> Self {
+        Self::with(owners, guests, &[], KEY_LIMIT).await
+    }
+
+    async fn with(owners: &[&Person], guests: &[&Person], groups: &[&Room], key_limit: Duration) -> Self {
         let id = register("kuang");
         let list = |people: &[&Person]| people.iter().map(|person| person.id.clone()).collect::<Vec<_>>();
         let mut config: kuang::config::Matrix =
             toml::from_str(&format!("homeserver = '{}'\nuser_id = '{id}'\npassword = '{PASSWORD}'", homeserver()))
                 .unwrap();
         (config.owners, config.guests) = (list(owners), list(guests));
+        config.groups = groups.iter().map(|room| room.room_id().to_string()).collect();
         let f = engine_with(|settings| settings.matrix = Some(config)).await;
-        let mut kuang = Self { service: f.service(), f, id, matrix: None };
+        let mut kuang = Self { service: f.service(), f, id, matrix: None, key_limit, loops: None };
         kuang.start().await;
         eventually("the recovery key", async || kuang.folder().join("recovery-key").exists()).await;
         kuang
@@ -159,7 +232,14 @@ impl Kuang {
 
     fn begin(&mut self) {
         let data = self.f.place.workspace.parent().unwrap().to_owned();
-        self.matrix = Matrix::start(MatrixParts { service: self.service.clone(), data });
+        self.matrix = Matrix::start(MatrixParts { service: self.service.clone(), data, key_limit: self.key_limit });
+    }
+
+    /// Answers from now on.
+    async fn answers(&mut self) {
+        self.service.resume().await.unwrap();
+        let parts = ChannelParts { service: self.service.clone(), channels: vec![self.matrix().clone()] };
+        self.loops = Some((Inbox::start(parts.clone()), Courier::start(parts)));
     }
 
     async fn start(&mut self) {
@@ -466,6 +546,208 @@ async fn a_third_member_ends_what_was_only_for_the_owner() {
     alice.say(&second, "Later").await;
     kuang.gets("Later").await;
     assert_eq!(kuang.saved().await.iter().filter(|message| message.text == "With Eve").count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn files_and_recordings_go_both_ways_encrypted() {
+    let alice = Person::new("alice").await;
+    let kuang = Kuang::new(&[&alice], &[]).await;
+    let room = alice.room(&[&kuang.id], true, true).await;
+    alice.joined_by(&room, &kuang.id).await;
+    let (image, file, voice) = (vec![1; 40_000], b"some text".to_vec(), vec![3; 5_000]);
+    let info = |bytes: &[u8]| AttachmentInfo::File(BaseFileInfo { size: Some((bytes.len() as u32).into()) });
+    alice.attach(&room, "cat.png", "image/png", &image, info(&image), "What is this?").await;
+    alice.attach(&room, "a.txt", "text/plain", &file, info(&file), "").await;
+    let length = BaseAudioInfo { duration: Some(Duration::from_millis(2_900)), size: None, waveform: Some(vec![0.5]) };
+    alice.attach(&room, "Voice message", "audio/ogg", &voice, AttachmentInfo::Voice(length), "").await;
+    eventually("all three", async || kuang.saved().await.len() == 3).await;
+    let saved = kuang.saved().await;
+    assert_eq!(saved[0].text, "What is this?");
+    let kinds: Vec<_> = saved.iter().map(|message| (message.media[0].kind, message.media[0].seconds)).collect();
+    assert_eq!(kinds, [(MediaKind::Image, None), (MediaKind::File, None), (MediaKind::Voice, Some(2))]);
+    assert_eq!(saved[1].media[0].bytes, 9);
+    for (message, bytes) in saved.iter().zip([&image, &file, &voice]) {
+        assert!(message.media[0].source["file"]["url"].is_string());
+        assert_eq!(&kuang.matrix().fetch(&message.media[0], 25_000_000).await.unwrap(), bytes);
+    }
+    // Exactly as much as there is, and one less.
+    kuang.matrix().fetch(&saved[1].media[0], 9).await.unwrap();
+    assert!(matches!(kuang.matrix().fetch(&saved[1].media[0], 8).await, Err(SendError::Never(_))));
+    let mut exchanged = saved[1].media[0].clone();
+    exchanged.source["file"]["url"] = saved[2].media[0].source["file"]["url"].clone();
+    let refused = kuang.matrix().fetch(&exchanged, 25_000_000).await;
+    assert!(matches!(&refused, Err(SendError::Never(reason)) if reason.contains("damaged")), "{refused:?}");
+
+    for (key, name, mime, bytes) in [
+        ("k-1", "b.png", "image/png", &image),
+        ("k-2", "b.txt", "text/plain", &file),
+        ("k-3", "b.ogg", "audio/ogg", &voice),
+    ] {
+        let what = Part::File { name, mime, bytes, caption: "For you" };
+        kuang.matrix().send(&chat(&room), key, what).await.unwrap();
+        assert_eq!(&alice.opens(name).await, bytes);
+    }
+    assert_eq!(alice.count("For you"), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn a_question_is_answered_with_a_file_while_it_shows_what_goes_on() {
+    let alice = Person::new("alice").await;
+    let mut kuang = Kuang::new(&[&alice], &[]).await;
+    let room = alice.room(&[&kuang.id], true, true).await;
+    alice.joined_by(&room, &kuang.id).await;
+    fs::write(kuang.f.place.workspace.join("report.txt"), "All is well.").unwrap();
+    kuang.f.server.reply(calls(&[("send_file", json!({"path": "report.txt", "caption": "The report"}))]));
+    kuang.f.server.reply(Reply::Slow(Duration::from_secs(3)));
+    kuang.answers().await;
+    let question = alice.say(&room, "Send me the report").await.to_string();
+    assert_eq!(alice.opens("report.txt").await, b"All is well.");
+    eventually("the answer", async || {
+        alice.read.lock().unwrap().iter().filter(|(who, _)| *who == kuang.id).count() == 2
+    })
+    .await;
+    assert_eq!(alice.count("The report"), 1);
+    assert!(alice.typing.lock().unwrap().contains(&kuang.id));
+    let read = (question, kuang.id.clone());
+    eventually("the receipt", async || alice.receipts.lock().unwrap().contains(&read)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn a_file_that_is_too_large_for_the_server_is_not_sent() {
+    let alice = Person::new("alice").await;
+    let kuang = Kuang::new(&[&alice], &[]).await;
+    let room = alice.room(&[&kuang.id], true, true).await;
+    alice.joined_by(&room, &kuang.id).await;
+    alice.say(&room, "Hello").await;
+    kuang.gets("Hello").await;
+    let large = vec![7; 2_000_001];
+    let what = |bytes| Part::File { name: "large.bin", mime: "application/octet-stream", bytes, caption: "" };
+    let refused = kuang.matrix().send(&chat(&room), "k-1", what(&large)).await;
+    assert!(matches!(&refused, Err(SendError::Never(reason)) if reason.contains("too large")), "{refused:?}");
+    kuang.matrix().send(&chat(&room), "k-1", what(&large[1..])).await.unwrap();
+    assert_eq!(alice.opens("large.bin").await.len(), 2_000_000);
+    assert_eq!(alice.files.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn an_upload_that_is_broken_off_is_sent_once() {
+    let alice = Person::new("alice").await;
+    let mut kuang = Kuang::new(&[&alice], &[]).await;
+    let room = alice.room(&[&kuang.id], true, true).await;
+    alice.joined_by(&room, &kuang.id).await;
+    alice.say(&room, "Hello").await;
+    kuang.gets("Hello").await;
+    let bytes = vec![7; 1_900_000];
+    let what = Part::File { name: "a.bin", mime: "application/octet-stream", bytes: &bytes, caption: "" };
+    let (home, mut broken_off) = (chat(&room), 0);
+    for pause in [1, 30, 100, 200, 400, 800] {
+        let sending = tokio::time::timeout(Duration::from_millis(pause), kuang.matrix().send(&home, "kuang-5-0", what));
+        broken_off += usize::from(sending.await.is_err());
+        kuang.stop().await;
+        kuang.start().await;
+        eventually("the room is known", async || kuang.matrix().readers(&home).await.is_ok()).await;
+    }
+    assert!(broken_off > 1);
+    kuang.matrix().send(&home, "kuang-5-0", what).await.unwrap();
+    assert_eq!(alice.opens("a.bin").await, bytes);
+    kuang.send(&room, "kuang-6-0", "The end").await.unwrap();
+    alice.reads("The end").await;
+    assert_eq!(alice.files.lock().unwrap().len(), 1);
+}
+
+/// It comes through the backup, where another device of the account has put it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn a_message_whose_key_comes_late_is_answered_once() {
+    let alice = Person::sharing("alice", CollectStrategy::OnlyTrustedDevices).await;
+    let mut kuang = Kuang::new(&[&alice], &[]).await;
+    let room = alice.room(&[&kuang.id], true, true).await;
+    alice.joined_by(&room, &kuang.id).await;
+    alice.say(&room, "one").await;
+    alice.say(&room, "two").await;
+    let other = alice.room(&[&kuang.id], true, false).await;
+    alice.joined_by(&other, &kuang.id).await;
+    alice.say(&other, "elsewhere").await;
+    kuang.gets("elsewhere").await;
+    assert_eq!(kuang.saved().await.len(), 1);
+    kuang.stop().await;
+    kuang.start().await;
+
+    let keys = tempfile::tempdir().unwrap();
+    let file = keys.path().join("keys");
+    alice.client.encryption().export_room_keys(file.clone(), "p", |_| true).await.unwrap();
+    let http = matrix_sdk::reqwest::Client::builder().no_proxy().build().unwrap();
+    let device = Client::builder().homeserver_url(homeserver()).http_client(http).build().await.unwrap();
+    device.matrix_auth().login_username(&kuang.id, PASSWORD).send().await.unwrap();
+    device.encryption().wait_for_e2ee_initialization_tasks().await;
+    let recovery_key = fs::read_to_string(kuang.folder().join("recovery-key")).unwrap();
+    device.encryption().recovery().recover(recovery_key.trim()).await.unwrap();
+    device.encryption().import_room_keys(file, "p").await.unwrap();
+    device.encryption().backups().wait_for_steady_state().await.unwrap();
+
+    kuang.gets("two").await;
+    let texts: Vec<_> = kuang.saved().await.into_iter().map(|message| message.text).collect();
+    assert_eq!(texts, ["elsewhere", "one", "two"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn a_message_whose_key_never_comes_is_named_to_its_sender_once() {
+    let alice = Person::sharing("alice", CollectStrategy::OnlyTrustedDevices).await;
+    let mut kuang = Kuang::with(&[&alice], &[], &[], Duration::from_secs(4)).await;
+    let room = alice.room(&[&kuang.id], true, true).await;
+    alice.joined_by(&room, &kuang.id).await;
+    kuang.answers().await;
+    let sentence = "I could not decrypt a message, because its key has not arrived. Please send it again.";
+    alice.say(&room, "one").await;
+    alice.reads(sentence).await;
+    alice.say(&room, "two").await;
+    eventually("both are given up", async || kuang.saved().await.len() == 2).await;
+    kuang.send(&room, "kuang-900-0", "The end").await.unwrap();
+    alice.reads("The end").await;
+    assert_eq!(alice.count(sentence), 1);
+    assert_eq!(kuang.f.server.requests().len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn in_a_group_only_a_mention_counts_and_others_are_not_quoted() {
+    let (alice, bob) = (Person::new("alice").await, Person::new("bob").await);
+    let room = alice.room(&[&bob.id], false, true).await;
+    eventually("the invitation", async || bob.client.get_room(room.room_id()).is_some()).await;
+    let of_bob = bob.client.get_room(room.room_id()).unwrap();
+    of_bob.join().await.unwrap();
+    let kuang = Kuang::with(&[&alice], &[&bob], &[&room], KEY_LIMIT).await;
+    room.invite_user_by_id(&UserId::parse(&kuang.id).unwrap()).await.unwrap();
+    alice.joined_by(&room, &kuang.id).await;
+    bob.joined_by(&of_bob, &kuang.id).await;
+    let secret = bob.say(&of_bob, "What only the others may know").await;
+    alice.reads("What only the others may know").await;
+    let pill = format!("<a href=\"https://matrix.to/#/{}\">Kuang</a>", kuang.id);
+    let say = async |room: &Room, content: Value| {
+        room.send_raw("m.room.message", content).await.unwrap();
+    };
+    let html = |body: &str, html: String| json!({"msgtype": "m.text", "body": body, "format": "org.matrix.custom.html", "formatted_body": html});
+    say(&of_bob, html("Kuang: by pill", format!("{pill}: by pill"))).await;
+    say(&of_bob, html("quoted", format!("<blockquote>{pill} old</blockquote>quoted"))).await;
+    let body = format!("> <{}> What only the others may know\n\nWhat do you say?", bob.id);
+    say(
+        &room,
+        json!({"msgtype": "m.text", "body": body, "m.mentions": {"user_ids": [kuang.id]},
+               "m.relates_to": {"m.in_reply_to": {"event_id": secret}}}),
+    )
+    .await;
+    kuang.gets("What do you say?").await;
+    let saved = kuang.saved().await;
+    let texts: Vec<_> = saved.iter().map(|message| message.text.as_str()).collect();
+    assert_eq!(texts, ["Kuang: by pill", "What do you say?"]);
+    assert!(saved.iter().all(|message| message.kind == ChatKind::Group && message.quoted.is_none()));
+    let elsewhere = Chat { address: "!elsewhere:test".into(), kind: ChatKind::Group, ..chat(&room) };
+    assert!(matches!(kuang.matrix().readers(&elsewhere).await, Err(SendError::Never(_))));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,6 +1,8 @@
 //! What has arrived from a messenger, from before anything is done with it until it is a run or has been answered.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "matrix")]
+use std::time::Duration;
 
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
@@ -105,6 +107,50 @@ impl Store {
         tx.commit().await?;
         self.inbox_nudge.nudge();
         Ok(new)
+    }
+
+    /// Saves a message that nobody can read as one that is declined, and has the `sentence` sent unless the chat was told
+    /// it less than `apart` ago.
+    #[cfg(feature = "matrix")]
+    pub(crate) async fn receive_unread(
+        &self,
+        channel: ChannelName,
+        message: &Arrived,
+        sentence: &str,
+        apart: Duration,
+    ) -> Result<(), Error> {
+        let now = OffsetDateTime::now_utc();
+        let mut tx = self.write().await?;
+        let chat = self.chat_of(&mut tx, channel, message, now).await?;
+        let content = Json(message);
+        let done = sqlx::query!(
+            "INSERT INTO received (channel, event, chat_id, sender, content, state, sent_at, created_at)
+             VALUES (?, ?, ?, ?, ?, 'declined', ?, ?) ON CONFLICT (channel, event) DO NOTHING",
+            channel,
+            message.event,
+            chat,
+            message.sender,
+            content,
+            message.sent_at,
+            now
+        )
+        .execute(&mut *tx)
+        .await?;
+        let parcel = Json(Parcel::Text { markdown: sentence.to_owned() });
+        let told = sqlx::query_scalar!(
+            r#"SELECT created_at AS "created_at: OffsetDateTime" FROM outbox
+               WHERE chat_id = ? AND kind = 'reply' AND content = ? ORDER BY id DESC LIMIT 1"#,
+            chat,
+            parcel
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if done.rows_affected() == 1 && told.is_none_or(|told| now - told >= apart) {
+            outbox::reply(&mut tx, chat, sentence).await?;
+        }
+        tx.commit().await?;
+        self.courier_nudge.nudge();
+        Ok(())
     }
 
     #[cfg(feature = "matrix")]

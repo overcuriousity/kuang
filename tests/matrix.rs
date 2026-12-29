@@ -13,8 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kuang::app::log_filter;
-use kuang::channels::matrix::{Matrix, MatrixParts};
-use kuang::channels::{Arrived, Author, Channel, ChannelName, ChatKind, Part, Quoted, SendError, State};
+use kuang::channels::matrix::{KEY_LIMIT, Matrix, MatrixParts};
+use kuang::channels::{
+    Arrived, Author, Channel, ChannelName, ChatKind, Media, MediaKind, Part, Quoted, SendError, State,
+};
 use kuang::config::Settings;
 use kuang::service::Service;
 use kuang::store::Chat;
@@ -25,7 +27,7 @@ use matrix_sdk_crypto::olm::ExportedRoomKey;
 use matrix_sdk_crypto::vodozemac::megolm::{GroupSession, InboundGroupSession, SessionConfig};
 use serde_json::json;
 use support::engine::{Fixture, engine_with};
-use support::homeserver::{Confirm, Homeserver, KUANG, PASSWORD, event, joined, member, said};
+use support::homeserver::{Confirm, Download, Homeserver, KUANG, PASSWORD, event, joined, member, said};
 use tracing_subscriber::EnvFilter;
 
 const ALICE: &str = "@alice:test";
@@ -34,12 +36,14 @@ const BOB: &str = "@bob:test";
 const EVE: &str = "@eve:test";
 const HOME: &str = "!home:test";
 const GARDEN: &str = "!garden:test";
+const SENDER_KEY: &str = "hS0hbiTDPl5Xu7bVYwrkS1nzPSvxlT3TOcbYIfvyT0A";
 
 struct World {
     server: Homeserver,
     f: Fixture,
     service: Service,
     matrix: Option<Arc<Matrix>>,
+    key_limit: Duration,
 }
 
 async fn quiet_with(change: impl FnOnce(&mut Settings)) -> World {
@@ -56,7 +60,7 @@ async fn quiet_with(change: impl FnOnce(&mut Settings)) -> World {
     .await;
     server.room(HOME, &[(KUANG, "join"), (ALICE, "join")]);
     server.room(GARDEN, &[(KUANG, "join"), (ALICE, "join"), (BOB, "join"), (EVE, "join")]);
-    World { server, service: f.service(), f, matrix: None }
+    World { server, service: f.service(), f, matrix: None, key_limit: Duration::ZERO }
 }
 
 /// Signed in, and synced up to `s0`.
@@ -92,7 +96,7 @@ fn later(result: Result<impl std::fmt::Debug, SendError>) -> (Option<Duration>, 
 
 impl World {
     fn begin(&mut self) {
-        let parts = MatrixParts { service: self.service.clone(), data: self.data() };
+        let parts = MatrixParts { service: self.service.clone(), data: self.data(), key_limit: self.key_limit };
         self.matrix = Matrix::start(parts);
         assert!(self.matrix.is_some());
     }
@@ -139,7 +143,10 @@ impl World {
 
     async fn saved(&self) -> Vec<Arrived> {
         let rows: Vec<String> =
-            sqlx::query_scalar("SELECT content FROM received ORDER BY id").fetch_all(&self.f.store.pool).await.unwrap();
+            sqlx::query_scalar("SELECT content FROM received WHERE state <> 'declined' ORDER BY id")
+                .fetch_all(&self.f.store.pool)
+                .await
+                .unwrap();
         rows.iter().map(|row| serde_json::from_str(row).unwrap()).collect()
     }
 
@@ -166,6 +173,12 @@ impl World {
         }
     }
 
+    /// The events that are saved, with what was done with them.
+    async fn states(&self) -> Vec<(String, String)> {
+        let states = sqlx::query_as("SELECT event, state FROM received ORDER BY event");
+        states.fetch_all(&self.f.store.pool).await.unwrap()
+    }
+
     async fn sql(&self, statement: &'static str) {
         sqlx::query(statement).execute(&self.f.store.pool).await.unwrap();
     }
@@ -173,6 +186,55 @@ impl World {
     async fn send(&self, chat: &Chat, key: &str, text: &str) -> Result<(), SendError> {
         self.matrix().send(chat, key, Part::Text(text)).await
     }
+}
+
+/// The session with which somebody encrypts in a room.
+struct Keys {
+    room: &'static str,
+    sender: &'static str,
+    session: GroupSession,
+    key: serde_json::Value,
+}
+
+impl Keys {
+    fn new(room: &'static str, sender: &'static str) -> Self {
+        let session = GroupSession::new(SessionConfig::version_1());
+        let reading = InboundGroupSession::new(&session.session_key(), SessionConfig::version_1());
+        let key = json!({
+            "algorithm": "m.megolm.v1.aes-sha2", "room_id": room, "session_id": session.session_id(),
+            "session_key": reading.export_at_first_known_index().to_base64(), "sender_key": SENDER_KEY,
+            "sender_claimed_keys": {}, "forwarding_curve25519_key_chain": []
+        });
+        Self { room, sender, session, key }
+    }
+
+    /// Puts the key into the store of Kuang, which may be running.
+    async fn reach(&self, w: &World) {
+        let saved = fs::read_to_string(w.folder().join("session.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        let store = SqliteCryptoStore::open(w.folder().join("store"), None).await.unwrap();
+        let device = saved["device_id"].as_str().unwrap();
+        let machine = OlmMachineBuilder::new(<&UserId>::try_from(KUANG).unwrap(), device.into());
+        let machine = machine.with_crypto_store(store).build().await.unwrap();
+        let key: ExportedRoomKey = serde_json::from_value(self.key.clone()).unwrap();
+        machine.store().import_exported_room_keys(vec![key], |_, _| {}).await.unwrap();
+    }
+
+    fn locked(&mut self, id: &str, kind: &serde_json::Value, content: &serde_json::Value) -> serde_json::Value {
+        let plain = json!({"type": kind, "room_id": self.room, "content": content}).to_string();
+        json!({"type": "m.room.encrypted", "event_id": id, "sender": self.sender, "origin_server_ts": 1,
+               "content": {"algorithm": "m.megolm.v1.aes-sha2", "session_id": self.session.session_id(),
+                           "sender_key": SENDER_KEY, "device_id": "B",
+                           "ciphertext": self.session.encrypt(plain).to_base64()}})
+    }
+
+    fn says(&mut self, id: &str, text: &str) -> serde_json::Value {
+        self.locked(id, &json!("m.room.message"), &json!({"msgtype": "m.text", "body": text}))
+    }
+}
+
+fn owned((event, state): (&str, &str)) -> (String, String) {
+    (event.to_owned(), state.to_owned())
 }
 
 fn mode(path: &Path) -> u32 {
@@ -522,6 +584,9 @@ async fn a_part_goes_as_markdown_and_html_and_only_once_for_its_key() {
     w.matrix().typing(&home, true).await;
     w.matrix().read(&home, "$1", ALICE).await;
     assert_eq!(w.server.asked(&format!("rooms/{HOME}/typing/{KUANG}"))[0].body["typing"], true);
+    // It is said again every eight seconds.
+    let shown = w.server.asked("/typing/")[0].body["timeout"].as_u64().unwrap();
+    assert!((10_000..=30_000).contains(&shown), "{shown}");
     assert_eq!(w.server.asked(&format!("rooms/{HOME}/receipt/m.read/$1")).len(), 1);
 }
 
@@ -687,29 +752,10 @@ async fn a_backup_that_is_gone_is_made_again() {
 async fn an_event_that_the_sdk_cannot_read_costs_no_other_message() {
     let mut w = world().await;
     w.stop().await;
-    let mut session = GroupSession::new(SessionConfig::version_1());
-    let reading = InboundGroupSession::new(&session.session_key(), SessionConfig::version_1());
-    let key: ExportedRoomKey = serde_json::from_value(json!({
-        "algorithm": "m.megolm.v1.aes-sha2", "room_id": GARDEN, "session_id": session.session_id(),
-        "session_key": reading.export_at_first_known_index().to_base64(),
-        "sender_key": "hS0hbiTDPl5Xu7bVYwrkS1nzPSvxlT3TOcbYIfvyT0A", "sender_claimed_keys": {},
-        "forwarding_curve25519_key_chain": []
-    }))
-    .unwrap();
-    let saved = fs::read_to_string(w.folder().join("session.json")).unwrap();
-    let device = serde_json::from_str::<serde_json::Value>(&saved).unwrap()["device_id"].as_str().unwrap().to_owned();
-    let store = SqliteCryptoStore::open(w.folder().join("store"), None).await.unwrap();
-    let machine = OlmMachineBuilder::new(<&UserId>::try_from(KUANG).unwrap(), device.as_str().into());
-    let machine = machine.with_crypto_store(store).build().await.unwrap();
-    machine.store().import_exported_room_keys(vec![key], |_, _| {}).await.unwrap();
-    drop(machine);
+    let mut bob = Keys::new(GARDEN, BOB);
+    bob.reach(&w).await;
     let mut encrypted = |id: &str, kind: serde_json::Value, text: &str| {
-        let content = json!({"msgtype": "m.text", "body": text, "m.mentions": {"user_ids": [KUANG]}});
-        let plain = json!({"type": kind, "room_id": GARDEN, "content": content}).to_string();
-        json!({"type": "m.room.encrypted", "event_id": id, "sender": BOB, "origin_server_ts": 1,
-               "content": {"algorithm": "m.megolm.v1.aes-sha2", "session_id": session.session_id(),
-                           "sender_key": "hS0hbiTDPl5Xu7bVYwrkS1nzPSvxlT3TOcbYIfvyT0A", "device_id": "B",
-                           "ciphertext": session.encrypt(plain).to_base64()}})
+        bob.locked(id, &kind, &json!({"msgtype": "m.text", "body": text, "m.mentions": {"user_ids": [KUANG]}}))
     };
     let garden = [encrypted("$bad", json!(7), "bad"), encrypted("$2", json!("m.room.message"), "after it")];
     let mut answer = joined("s1", GARDEN, &garden, json!({"limited": false}));
@@ -729,6 +775,365 @@ async fn an_event_that_the_sdk_cannot_read_costs_no_other_message() {
     w.up_to("s2").await;
     assert_eq!(w.texts().await, ["after it", "at home", "later"]);
     assert_eq!(from_s0(&w), before + 1);
+}
+
+const UNREAD: &str = "I could not decrypt a message, because its key has not arrived. Please send it again.";
+
+impl World {
+    /// What is to be sent, with the address of its chat.
+    async fn replies(&self) -> Vec<(String, String)> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT c.address, json_extract(o.content, '$.text.markdown') FROM outbox o JOIN chats c ON c.id = o.chat_id \
+             WHERE o.kind = 'reply' ORDER BY o.id",
+        )
+        .fetch_all(&self.f.store.pool)
+        .await
+        .unwrap();
+        rows
+    }
+}
+
+#[tokio::test]
+async fn a_message_whose_key_comes_late_is_answered_once_and_in_its_place() {
+    let mut w = quiet_with(|_| {}).await;
+    w.key_limit = Duration::from_secs(60);
+    w.start().await;
+    let mut alice = Keys::new(HOME, ALICE);
+    w.server.give_events("s0", "s1", HOME, &[said("$0", ALICE, "zero"), alice.says("$1", "one")]);
+    let mut answer = joined("s2", HOME, &[said("$2", ALICE, "two")], json!({"limited": false}));
+    let garden = event("$3", BOB, json!({"msgtype": "m.text", "body": "three", "m.mentions": {"user_ids": [KUANG]}}));
+    answer["rooms"]["join"][GARDEN] =
+        joined("", GARDEN, &[garden], json!({"limited": false}))["rooms"]["join"][GARDEN].clone();
+    w.server.give("s1", answer);
+    // Other rooms do not wait.
+    w.eventually(async || w.texts().await == ["zero", "three"]).await;
+    // Whoever is killed now has to get the locked one again.
+    assert_eq!(w.position().await, Some(format!("{KUANG} s0")));
+    assert!(!w.server.asked(&format!("room_keys/keys/{HOME}/{}", alice.session.session_id())).is_empty());
+
+    alice.reach(&w).await;
+    w.server.give_events("s2", "s3", HOME, &[said("$4", ALICE, "four")]);
+    w.up_to("s3").await;
+    assert_eq!(w.texts().await, ["zero", "three", "one", "two", "four"]);
+    assert_eq!(w.replies().await, []);
+}
+
+#[tokio::test]
+async fn a_kill_while_a_message_waits_for_its_key_loses_nothing() {
+    let mut w = quiet_with(|_| {}).await;
+    w.key_limit = Duration::from_secs(60);
+    w.start().await;
+    let mut alice = Keys::new(HOME, ALICE);
+    w.server.give_events("s0", "s1", HOME, &[said("$0", ALICE, "zero"), alice.says("$1", "one")]);
+    w.server.give_events("s1", "s2", HOME, &[said("$2", ALICE, "two")]);
+    w.eventually(async || w.server.synced_from().contains(&Some("s2".into()))).await;
+    w.stop().await;
+    assert_eq!(w.texts().await, ["zero"]);
+    alice.reach(&w).await;
+    w.start().await;
+    w.up_to("s2").await;
+    assert_eq!(w.texts().await, ["zero", "one", "two"]);
+}
+
+#[tokio::test]
+async fn a_key_that_never_comes_is_said_once_an_hour() {
+    let (log, _guard) = logging();
+    let mut w = quiet_with(|_| {}).await;
+    w.key_limit = Duration::from_secs(2);
+    w.start().await;
+    let (mut alice, mut bob, mut eve) = (Keys::new(HOME, ALICE), Keys::new(GARDEN, BOB), Keys::new(GARDEN, EVE));
+    let mut edit = alice.says("$0", "* a");
+    edit["content"]["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": "$x"});
+    let events = [edit, alice.says("$1", "a"), said("$2", ALICE, "b")];
+    let mut answer = joined("s1", HOME, &events, json!({"limited": false}));
+    let garden = joined("", GARDEN, &[eve.says("$3", "c"), bob.says("$4", "d")], json!({"limited": false}));
+    answer["rooms"]["join"][GARDEN] = garden["rooms"]["join"][GARDEN].clone();
+    let begin = Instant::now();
+    w.server.give("s0", answer);
+    w.up_to("s1").await;
+    assert!(begin.elapsed() >= Duration::from_secs(2));
+    let mut replies = w.replies().await;
+    replies.sort();
+    let [(garden, of_garden), (home, of_home)] = &replies[..] else { panic!("{replies:?}") };
+    assert_eq!((garden.as_str(), home.as_str(), of_home.as_str()), (GARDEN, HOME, UNREAD));
+    assert!(of_garden.contains("whether it was for me"), "{of_garden}");
+    assert_eq!(w.states().await, [("$1", "declined"), ("$2", "new"), ("$4", "declined")].map(owned));
+    assert!(log.text().contains("a message in Matrix could not be decrypted"), "{}", log.text());
+
+    // The hour is over in one of the chats, and a repeated sync says nothing again.
+    w.server.give_events("s1", "s2", HOME, &[alice.says("$5", "e")]);
+    w.up_to("s2").await;
+    assert_eq!(w.replies().await.len(), 2);
+    w.sql("UPDATE outbox SET created_at = '2026-01-01T00:00:00Z'").await;
+    w.stop().await;
+    w.sql("UPDATE channel_state SET position = replace(position, 's2', 's1')").await;
+    w.start().await;
+    w.up_to("s2").await;
+    assert_eq!(w.replies().await.len(), 2);
+    w.server.give_events("s2", "s3", HOME, &[alice.says("$6", "f")]);
+    w.up_to("s3").await;
+    assert_eq!(w.replies().await.len(), 3);
+}
+
+/// The SDK then does not call its own handler that looks for the key.
+#[tokio::test]
+async fn a_key_is_looked_for_although_the_sdk_has_failed_at_the_sync() {
+    let mut w = quiet_with(|_| {}).await;
+    w.key_limit = Duration::from_secs(60);
+    w.start().await;
+    w.eventually(async || w.folder().join("recovery-key").exists()).await;
+    let (mut bob, mut alice) = (Keys::new(GARDEN, BOB), Keys::new(HOME, ALICE));
+    bob.reach(&w).await;
+    let bad = bob.locked("$bad", &json!(7), &json!({}));
+    let mut answer = joined("s1", HOME, &[alice.says("$1", "one")], json!({"limited": false}));
+    answer["rooms"]["join"][GARDEN] =
+        joined("", GARDEN, &[bad], json!({"limited": false}))["rooms"]["join"][GARDEN].clone();
+    w.server.give("s0", answer);
+    let path = format!("room_keys/keys/{HOME}/{}", alice.session.session_id());
+    w.eventually(async || !w.server.asked(&path).is_empty()).await;
+    alice.reach(&w).await;
+    w.server.give_events("s1", "s2", HOME, &[]);
+    w.up_to("s2").await;
+    assert_eq!(w.texts().await, ["one"]);
+}
+
+#[tokio::test]
+async fn files_and_recordings_come_with_what_is_known_of_them() {
+    let w = world().await;
+    let events = [
+        event(
+            "$1",
+            ALICE,
+            json!({"msgtype": "m.image", "body": "cat.png", "url": "mxc://test/a",
+                                  "info": {"mimetype": "image/png", "size": 12, "w": 3, "h": 4}}),
+        ),
+        event(
+            "$2",
+            ALICE,
+            json!({"msgtype": "m.file", "body": "Please **read**", "filename": "../../x.pdf",
+                                  "url": "mxc://test/b", "info": {"mimetype": "application/pdf", "size": 13}}),
+        ),
+        event(
+            "$3",
+            ALICE,
+            json!({"msgtype": "m.audio", "body": "Voice message", "url": "mxc://test/c",
+                                  "info": {"mimetype": "audio/ogg", "size": 14, "duration": 2999},
+                                  "org.matrix.msc3245.voice": {}}),
+        ),
+        event(
+            "$4",
+            ALICE,
+            json!({"msgtype": "m.audio", "body": "Voice message", "url": "mxc://test/c",
+                                  "org.matrix.msc1767.audio": {"duration": 61000}, "org.matrix.msc3245.voice": {}}),
+        ),
+        event(
+            "$5",
+            ALICE,
+            json!({"msgtype": "m.audio", "body": "song.mp3", "url": "mxc://test/d",
+                                  "info": {"mimetype": "audio/mpeg"}}),
+        ),
+        event("$6", ALICE, json!({"msgtype": "m.video", "body": "film.mp4", "url": "mxc://test/e"})),
+        event(
+            "$7",
+            ALICE,
+            json!({"msgtype": "m.file", "body": "photo.jpg", "url": "mxc://test/f",
+                                  "info": {"mimetype": "image/jpeg"}}),
+        ),
+    ];
+    w.server.give_events("s0", "s1", HOME, &events);
+    let made = w.up_to("s1").await;
+    let known: Vec<_> = made
+        .iter()
+        .map(|message| {
+            let [Media { kind, name, mime, bytes, seconds, .. }] = &message.media[..] else { panic!("{message:?}") };
+            (message.text.as_str(), *kind, name.as_str(), mime.as_str(), *bytes, *seconds)
+        })
+        .collect();
+    assert_eq!(
+        known,
+        [
+            ("", MediaKind::Image, "cat.png", "image/png", 12, None),
+            ("Please **read**", MediaKind::File, "../../x.pdf", "application/pdf", 13, None),
+            ("", MediaKind::Voice, "Voice message", "audio/ogg", 14, Some(2)),
+            ("", MediaKind::Voice, "Voice message", "application/octet-stream", 0, Some(61)),
+            ("", MediaKind::File, "song.mp3", "audio/mpeg", 0, None),
+            ("", MediaKind::File, "film.mp4", "application/octet-stream", 0, None),
+            ("", MediaKind::Image, "photo.jpg", "image/jpeg", 0, None),
+        ]
+    );
+
+    // In a group, a file is for Kuang only if it is mentioned.
+    let image = json!({"msgtype": "m.image", "body": "What is this?", "filename": "a.png", "url": "mxc://test/a"});
+    let mut meant = image.clone();
+    meant["m.mentions"] = json!({"user_ids": [KUANG]});
+    w.server.give_events("s1", "s2", GARDEN, &[event("$8", BOB, image), event("$9", BOB, meant)]);
+    let made = w.up_to("s2").await.split_off(7);
+    let [message] = &made[..] else { panic!("{made:?}") };
+    assert_eq!((message.event.as_str(), message.text.as_str(), message.media.len()), ("$9", "What is this?", 1));
+}
+
+fn media(source: serde_json::Value) -> Media {
+    Media { kind: MediaKind::File, name: "a.txt".into(), mime: "text/plain".into(), bytes: 1, seconds: None, source }
+}
+
+#[tokio::test]
+async fn a_file_is_fetched_from_the_homeserver_alone_and_no_more_of_it_than_wanted() {
+    let w = world().await;
+    let fetch =
+        async |id: &str, most: u64| w.matrix().fetch(&media(json!({"url": format!("mxc://test/{id}")})), most).await;
+    w.server.media("a", Download::Bytes(b"0123456789".to_vec()));
+    assert_eq!(fetch("a", 10).await.unwrap(), b"0123456789");
+    assert_eq!(w.server.asked("media/download/test/a").len(), 1);
+    // Whatever the event has said.
+    assert_eq!(never(fetch("a", 9).await), "It is too large.");
+    w.server.media("endless", Download::Endless);
+    assert_eq!(never(fetch("endless", 5_000).await), "It is too large.");
+
+    let elsewhere = Homeserver::start().await;
+    w.server.media("moved", Download::Elsewhere(format!("{}/x", elsewhere.url())));
+    let mut reasons = vec![never(fetch("moved", 10).await)];
+    assert!(reasons[0].contains("another address"), "{reasons:?}");
+    assert!(elsewhere.asked("").is_empty());
+
+    reasons.push(never(fetch("gone", 10).await));
+    w.server.fail("download/", 1, 404, json!("<html>secret page of the proxy</html>"));
+    reasons.push(later(fetch("a", 10).await).1);
+    let limit = json!({"errcode": "M_LIMIT_EXCEEDED", "error": "secret words", "retry_after_ms": 7000});
+    w.server.fail("download/", 1, 429, limit);
+    let (after, reason) = later(fetch("a", 10).await);
+    assert_eq!(after, Some(Duration::from_secs(7)));
+    reasons.push(reason);
+    for source in [json!({"url": "https://example.org/x"}), json!({"url": "mxc://test/../../x"}), json!({"id": 7})] {
+        reasons.push(never(w.matrix().fetch(&media(source), 10).await));
+    }
+    w.server.stop().await;
+    reasons.push(later(fetch("a", 10).await).1);
+    for reason in reasons {
+        assert!(!["127.0.0.1", "secret", "mxc", ":test", "test/"].iter().any(|part| reason.contains(part)), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn an_old_homeserver_gives_files_at_the_old_address() {
+    let mut w = quiet_with(|_| {}).await;
+    w.server.is_old();
+    w.start().await;
+    w.server.media("a", Download::Bytes(b"old".to_vec()));
+    assert_eq!(w.matrix().fetch(&media(json!({"url": "mxc://test/a"})), 10).await.unwrap(), b"old");
+}
+
+#[tokio::test]
+async fn a_file_goes_with_its_kind_and_only_once_for_its_key() {
+    let w = world().await;
+    w.server.give_events("s0", "s1", HOME, &[]);
+    w.up_to("s1").await;
+    let home = chat(HOME, ChatKind::Owner);
+    let send = async |key: &str, name: &str, mime: &str, caption: &str| {
+        w.matrix().send(&home, key, Part::File { name, mime, bytes: b"bytes", caption }).await
+    };
+    // A server need not say how much it takes.
+    send("kuang-1-0", "a.png", "image/png", "A **cat**").await.unwrap();
+    send("kuang-1-0", "a.png", "image/png", "A **cat**").await.unwrap();
+    for (key, name, mime) in [("k-2", "b.mp3", "audio/mpeg"), ("k-3", "c.mp4", "video/mp4"), ("k-4", "d.pdf", "a/b")] {
+        send(key, name, mime, "").await.unwrap();
+    }
+    let sent: Vec<_> = w.server.sent().into_iter().map(|(_, content)| content).collect();
+    let kinds: Vec<_> = sent.iter().map(|content| content["msgtype"].as_str().unwrap()).collect();
+    assert_eq!(kinds.len(), 4, "{sent:?}");
+    let of = |kind: &str| sent.iter().find(|content| content["msgtype"] == kind).unwrap();
+    let image = of("m.image");
+    assert_eq!((&image["body"], &image["filename"]), (&json!("A **cat**"), &json!("a.png")));
+    assert!(image["formatted_body"].as_str().unwrap().contains("<strong>cat</strong>"));
+    assert_eq!((&image["info"]["size"], &image["info"]["mimetype"]), (&json!(5), &json!("image/png")));
+    assert!(image["url"].as_str().unwrap().starts_with("mxc://test/"));
+    assert_eq!(image["m.mentions"], json!({}));
+    assert_eq!((&of("m.audio")["body"], &of("m.video")["body"]), (&json!("b.mp3"), &json!("c.mp4")));
+    let file = of("m.file");
+    assert_eq!((&file["body"], &file["filename"]), (&json!("d.pdf"), &json!("d.pdf")));
+    assert_eq!(w.server.uploads()[0], ("image/png".into(), b"bytes".to_vec()));
+}
+
+#[tokio::test]
+async fn a_file_that_is_too_large_for_the_server_is_not_sent() {
+    let w = world().await;
+    w.server.give_events("s0", "s1", HOME, &[]);
+    w.up_to("s1").await;
+    let home = chat(HOME, ChatKind::Owner);
+    let send = async |bytes: &[u8]| {
+        let what = Part::File { name: "a.txt", mime: "text/plain", bytes, caption: "" };
+        w.matrix().send(&home, "k", what).await
+    };
+    // The proxy before it can take less than the homeserver says.
+    for body in [json!("<html>nginx</html>"), json!({"errcode": "M_TOO_LARGE", "error": "secret"})] {
+        w.server.fail("upload", 1, 413, body);
+        let reason = never(send(b"x").await);
+        assert!(reason.contains("too large") && !reason.contains("secret"), "{reason}");
+    }
+    w.server.takes_at_most(4);
+    let reason = never(send(b"12345").await);
+    assert!(reason.contains("too large"), "{reason}");
+    assert_eq!((w.server.uploads(), w.server.sent()), (vec![], vec![]));
+    send(b"1234").await.unwrap();
+    assert_eq!(w.server.uploads().len(), 1);
+}
+
+#[tokio::test]
+async fn a_pill_is_a_mention_unless_it_is_quoted() {
+    let w = world().await;
+    let html = |id: &str, html: &str| {
+        event(
+            id,
+            BOB,
+            json!({"msgtype": "m.text", "body": id, "format": "org.matrix.custom.html",
+                              "formatted_body": html}),
+        )
+    };
+    let pill = r#"<a href="https://matrix.to/#/@kuang:test">Kuang</a>"#;
+    let mut with_mentions = html("$8", pill);
+    with_mentions["content"]["m.mentions"] = json!({});
+    let events = [
+        html("$1", &format!("{pill}: hello")),
+        html("$2", "<A class='x' HREF='https://matrix.to/#/%40kuang%3Atest'>K</A>"),
+        html("$3", r#"<a href="matrix:u/kuang:test">K</a>"#),
+        html("$4", &format!("<mx-reply><blockquote>{pill} old</blockquote></mx-reply>new")),
+        html("$5", &format!("<blockquote>a<blockquote>b</blockquote>{pill}</blockquote>new")),
+        html("$6", r#"<a href="https://matrix.to/#/@kuang2:test">K</a> <a href="https://x.org/@kuang:test">K</a>"#),
+        html("$7", &format!("<blockquote>a</blockquote>{pill}")),
+        // A client that says whom it mentions says so of everybody.
+        with_mentions,
+        html("$9", "&lt;a href=\"https://matrix.to/#/@kuang:test\"&gt; Kuang @kuang:test"),
+    ];
+    w.server.give_events("s0", "s1", GARDEN, &events);
+    let made: Vec<_> = w.up_to("s1").await.into_iter().map(|message| message.event).collect();
+    assert_eq!(made, ["$1", "$2", "$3", "$7"]);
+}
+
+#[tokio::test]
+async fn the_quote_in_the_text_is_cut_out_and_used_if_nothing_else_is_there() {
+    let w = world().await;
+    let body = "> <@eve:test> first line\n> second line\n\nWhy?";
+    let answer = |body: &str| {
+        json!({"msgtype": "m.text", "body": body, "m.mentions": {"user_ids": [KUANG]},
+               "m.relates_to": {"m.in_reply_to": {"event_id": "$gone"}}})
+    };
+    let emote = answer("> * <@eve:test> waves\n\nWho?");
+    w.server.give_events("s0", "s1", HOME, &[event("$1", ALICE, answer(body)), event("$2", ALICE, emote)]);
+    let made = w.up_to("s1").await;
+    let quoted = |text: &str| Some(Quoted { text: text.into(), by: Author::Other });
+    assert_eq!((made[0].text.as_str(), &made[0].quoted), ("Why?", &quoted("first line\nsecond line")));
+    assert_eq!((made[1].text.as_str(), &made[1].quoted), ("Who?", &quoted("waves")));
+    w.server.give_events("s1", "s2", GARDEN, &[event("$3", BOB, answer(body))]);
+    let made = w.up_to("s2").await.split_off(2);
+    assert_eq!((made[0].text.as_str(), &made[0].quoted), ("Why?", &None));
+}
+
+#[tokio::test]
+async fn a_text_that_is_marked_as_forwarded_is_not_the_senders_own() {
+    let w = world().await;
+    let marked = json!({"msgtype": "m.text", "body": "a", "m.forwarded": {"sender": EVE}});
+    w.server.give_events("s0", "s1", HOME, &[event("$1", ALICE, marked), said("$2", ALICE, "b")]);
+    let forwarded: Vec<_> = w.up_to("s1").await.iter().map(|message| message.forwarded).collect();
+    assert_eq!(forwarded, [true, false]);
 }
 
 #[tokio::test]
@@ -1052,5 +1457,5 @@ fn the_sdk_is_only_heard_when_it_is_asked_for() {
 async fn nothing_starts_without_the_section() {
     let f = engine_with(|_| {}).await;
     let data = f.place.workspace.parent().unwrap().to_owned();
-    assert!(Matrix::start(MatrixParts { service: f.service(), data }).is_none());
+    assert!(Matrix::start(MatrixParts { service: f.service(), data, key_limit: KEY_LIMIT }).is_none());
 }

@@ -1,6 +1,8 @@
 //! What comes from the messengers.
 
 use std::sync::PoisonError;
+#[cfg(feature = "matrix")]
+use std::time::Duration;
 
 use oc_kit::identity::users::User;
 
@@ -14,6 +16,14 @@ use crate::tools::path::flat;
 
 /// Whoever wants to fill the memory with new names stops being named in the log.
 const MOST_STRANGERS: usize = 1_000;
+
+#[cfg(feature = "matrix")]
+const UNREAD: &str = "I could not decrypt a message, because its key has not arrived. Please send it again.";
+#[cfg(feature = "matrix")]
+const UNREAD_IN_GROUP: &str = "I could not decrypt a message here, because its key has not arrived, so I do not know \
+    whether it was for me. If it was, please send it again.";
+#[cfg(feature = "matrix")]
+const UNREAD_AGAIN: Duration = Duration::from_secs(60 * 60);
 
 impl Service {
     pub(crate) fn parts(&self) -> &ServiceParts {
@@ -38,6 +48,15 @@ impl Service {
             is_admitted
         });
         store.receive(channel, &arrived, position).await
+    }
+
+    /// Saves that a message has come which nobody can read, because its key is missing, and tells the chat so, but not
+    /// more than once an hour.
+    #[cfg(feature = "matrix")]
+    pub(crate) async fn arrived_unread(&self, channel: ChannelName, message: &Arrived) -> Result<(), Error> {
+        // In a group most is not for Kuang, and it cannot see whether this was.
+        let sentence = if message.kind == ChatKind::Group { UNREAD_IN_GROUP } else { UNREAD };
+        self.parts.store.receive_unread(channel, message, sentence, UNREAD_AGAIN).await
     }
 
     fn name_stranger(&self, channel: ChannelName, message: &Arrived) {

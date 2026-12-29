@@ -58,6 +58,21 @@ struct Inner {
     confirm: Confirm,
     backup: Option<Value>,
     at_login: Option<Box<dyn Fn() + Send>>,
+    /// Of a homeserver from before media needed a token.
+    is_old: bool,
+    /// What a download gives, by the id of the media.
+    media: HashMap<String, Download>,
+    most_upload: Option<u64>,
+    /// The type and the bytes of what was uploaded.
+    uploads: Vec<(String, Vec<u8>)>,
+}
+
+#[derive(Clone)]
+pub enum Download {
+    Bytes(Vec<u8>),
+    /// Does not say how much it is, and never ends.
+    Endless,
+    Elsewhere(String),
 }
 
 pub struct Homeserver {
@@ -89,11 +104,13 @@ async fn answer(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<axum::body::Body> {
-    let path = decoded(uri.path()).replace("/_matrix/client/", "");
+    // A plus is a blank only behind the question mark.
+    let path = percent_decode_str(uri.path()).decode_utf8().unwrap().replace("/_matrix/client/", "");
     let path = ["v3/", "r0/", "v1/"].iter().find_map(|v| path.strip_prefix(v)).unwrap_or(&path).to_owned();
     let pairs = uri.query().unwrap_or_default().split('&').filter_map(|pair| pair.split_once('='));
     let query: HashMap<String, String> = pairs.map(|(key, value)| (key.to_owned(), decoded(value))).collect();
-    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let raw = body;
+    let body: Value = serde_json::from_slice(&raw).unwrap_or_default();
     let token = headers.get("authorization").and_then(|v| v.to_str().ok()?.strip_prefix("Bearer ")).map(str::to_owned);
     {
         let mut inner = inner.lock().unwrap();
@@ -109,7 +126,8 @@ async fn answer(
             return reply(*status, body);
         }
         if path == "versions" {
-            return reply(200, &json!({"versions": ["v1.1", "v1.11"], "unstable_features": {}}));
+            let versions = if inner.is_old { json!(["v1.1"]) } else { json!(["v1.1", "v1.11"]) };
+            return reply(200, &json!({"versions": versions, "unstable_features": {}}));
         }
         if path == "login" {
             if body["password"] != PASSWORD {
@@ -139,6 +157,25 @@ async fn answer(
         return sync(&inner, &news, &query).await;
     }
     let mut inner = inner.lock().unwrap();
+    if path == "/_matrix/media/v3/upload" {
+        let kind = headers["content-type"].to_str().unwrap().to_owned();
+        inner.uploads.push((kind, raw.to_vec()));
+        return reply(200, &json!({"content_uri": format!("mxc://test/upload{}", inner.uploads.len())}));
+    }
+    let download = if inner.is_old { "/_matrix/media/v3/download/test/" } else { "media/download/test/" };
+    if let Some(id) = path.strip_prefix(download) {
+        return match inner.media.get(id).cloned() {
+            None => refused(404, "M_NOT_FOUND"),
+            Some(Download::Bytes(bytes)) => Response::new(bytes.into()),
+            Some(Download::Endless) => {
+                let chunks = futures_util::stream::repeat_with(|| Ok::<_, std::io::Error>(vec![7; 1000]));
+                Response::new(axum::body::Body::from_stream(chunks))
+            }
+            Some(Download::Elsewhere(address)) => {
+                Response::builder().status(307).header("location", address).body("".into()).unwrap()
+            }
+        };
+    }
     known(&mut inner, &method, &path, &query, body)
 }
 
@@ -177,6 +214,11 @@ fn known(
             Some(state) => reply(200, &json!(state)),
             None => refused(403, "M_FORBIDDEN"),
         },
+        ["rooms", room, "state", "m.room.encryption", ..] => {
+            let mut state = inner.rooms.get(room).into_iter().flatten();
+            let found = state.find(|event| event["type"] == "m.room.encryption");
+            found.map_or_else(missing, |event| reply(200, &event["content"]))
+        }
         ["rooms", _, "state", ..] => missing(),
         ["rooms", room, "members"] => {
             let state = inner.rooms.get(room).cloned().unwrap_or_default();
@@ -193,6 +235,9 @@ fn known(
             let entry = inner.sent.entry(transaction.to_owned());
             let sent = entry.or_insert_with(|| json!({"room": room, "content": body, "id": format!("$sent{at}")}));
             reply(200, &json!({"event_id": sent["id"]}))
+        }
+        ["media", "config"] => {
+            reply(200, &inner.most_upload.map_or_else(|| json!({}), |most| json!({"m.upload.size": most})))
         }
         ["join", room] | ["rooms", room, "join"] => reply(200, &json!({"room_id": room})),
         ["user", _, "account_data", kind] => {
@@ -307,6 +352,12 @@ impl Homeserver {
         self.inner.lock().unwrap().events.insert(event["event_id"].as_str().unwrap().to_owned(), event);
     }
 
+    pub fn is_encrypted(&self, room: &str) {
+        let state = json!({"type": "m.room.encryption", "state_key": "", "sender": KUANG, "event_id": "$encryption",
+                           "origin_server_ts": 1, "content": {"algorithm": "m.megolm.v1.aes-sha2"}});
+        self.inner.lock().unwrap().rooms.get_mut(room).unwrap().push(state);
+    }
+
     pub fn room(&self, room: &str, members: &[(&str, &str)]) {
         let state = members.iter().map(|(who, membership)| member(who, membership)).collect();
         self.inner.lock().unwrap().rooms.insert(room.to_owned(), state);
@@ -343,6 +394,22 @@ impl Homeserver {
     pub fn sent(&self) -> Vec<(String, Value)> {
         let inner = self.inner.lock().unwrap();
         inner.sent.values().map(|sent| (sent["room"].as_str().unwrap().to_owned(), sent["content"].clone())).collect()
+    }
+
+    pub fn is_old(&self) {
+        self.inner.lock().unwrap().is_old = true;
+    }
+
+    pub fn media(&self, id: &str, download: Download) {
+        self.inner.lock().unwrap().media.insert(id.to_owned(), download);
+    }
+
+    pub fn takes_at_most(&self, bytes: u64) {
+        self.inner.lock().unwrap().most_upload = Some(bytes);
+    }
+
+    pub fn uploads(&self) -> Vec<(String, Vec<u8>)> {
+        self.inner.lock().unwrap().uploads.clone()
     }
 
     pub fn has_backup(&self) -> bool {

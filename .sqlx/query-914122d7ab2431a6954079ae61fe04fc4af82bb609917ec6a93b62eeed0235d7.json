@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO received (channel, event, chat_id, sender, content, state, sent_at, created_at)\n             VALUES (?, ?, ?, ?, ?, 'declined', ?, ?) ON CONFLICT (channel, event) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "914122d7ab2431a6954079ae61fe04fc4af82bb609917ec6a93b62eeed0235d7"
+}

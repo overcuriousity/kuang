@@ -25,6 +25,7 @@ public_baseurl: $url/
 pid_file: $work/pid
 signing_key_path: $work/signing.key
 media_store_path: $work/media
+max_upload_size: 2000000
 log_config: $work/log.yaml
 registration_shared_secret: $secret
 macaroon_secret_key: $secret

@@ -156,7 +156,7 @@ impl Inner {
         }
     }
 
-    fn http(&self) -> Result<reqwest::Client, Broken> {
+    pub(super) fn http(&self) -> Result<reqwest::Client, Broken> {
         // The one of the SDK takes a proxy from the environment and follows the server to other addresses.
         let http = reqwest::Client::builder().no_proxy().redirect(redirect::Policy::none()).connect_timeout(CONNECT);
         http.build().map_err(|error| self.unusable(&error))

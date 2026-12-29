@@ -3,6 +3,7 @@
 //! The SDK notes how far it has read before anybody else has seen what it read. So Kuang keeps a position of its own,
 //! which is saved together with the messages before it, and starts each sync from there.
 
+mod media;
 mod rooms;
 mod session;
 mod sync;
@@ -14,7 +15,8 @@ use std::time::{Duration, SystemTime};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
-use matrix_sdk::ruma::api::error::{ErrorKind, RetryAfter};
+use matrix_sdk::ruma::api::client::typing::create_typing_event::v3::{Request as ShowTyping, Typing, TypingInfo};
+use matrix_sdk::ruma::api::error::{Error as Said, ErrorKind, RetryAfter};
 use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::receipt::ReceiptThread;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
@@ -44,6 +46,12 @@ const KEYS_FIRST: Duration = Duration::from_secs(60);
 /// A session that went on for so long has not failed at its start.
 const RAN_WELL: Duration = Duration::from_secs(60);
 
+/// A key that has not come by then mostly never comes.
+pub const KEY_LIMIT: Duration = Duration::from_secs(60);
+
+/// More than the time until it is said again.
+const TYPING: Duration = Duration::from_secs(20);
+
 const UNREACHABLE: &str = "The homeserver cannot be reached; check app.matrix.homeserver and the connection to it. \
                            Kuang tries again.";
 const NOT_THERE: &str = "Kuang is no longer in this room.";
@@ -52,6 +60,8 @@ pub struct MatrixParts {
     pub service: Service,
     /// The data directory of Kuang.
     pub data: PathBuf,
+    /// How long a message waits for its key. [`KEY_LIMIT`] but for tests.
+    pub key_limit: Duration,
 }
 
 pub struct Matrix {
@@ -63,6 +73,7 @@ struct Inner {
     service: Service,
     config: config::Matrix,
     folder: PathBuf,
+    key_limit: Duration,
     health: Mutex<Health>,
     /// There from the first sync on, because before it the rooms are not known.
     link: Mutex<Option<Client>>,
@@ -127,6 +138,7 @@ impl Matrix {
             service: parts.service,
             config,
             folder: parts.data.join(FOLDER),
+            key_limit: parts.key_limit,
             health: Mutex::default(),
             link: Mutex::default(),
         });
@@ -255,6 +267,20 @@ impl Inner {
         let id = RoomId::parse(&chat.address).map_err(|_| gone())?;
         self.client()?.get_room(&id).ok_or_else(gone)
     }
+
+    async fn post(
+        &self,
+        room: &Room,
+        key: &str,
+        what: &str,
+        content: RoomMessageEventContent,
+    ) -> Result<(), SendError> {
+        // With what is sent in it, because a new or restored database gives the numbers in the keys a second time, and
+        // the server would take the new message for the old one.
+        let transaction = format!("{key}-{:.16}", sha256(what.as_bytes()));
+        let sent = room.send(content).with_transaction_id(transaction.into()).await;
+        sent.map(|_| ()).map_err(|error| Trouble::of(&error).into())
+    }
 }
 
 impl Trouble {
@@ -291,6 +317,11 @@ impl Trouble {
                 _ => later(None, "The answer of the homeserver cannot be understood."),
             };
         };
+        Self::of_answer(said)
+    }
+
+    fn of_answer(said: &Said) -> Self {
+        let later = |after, reason: &str| Self::Later { after, reason: reason.to_owned() };
         match said.error_kind() {
             Some(ErrorKind::UnknownToken(data)) => return Self::Refused(Refused { keeps_device: data.soft_logout }),
             Some(ErrorKind::LimitExceeded(data)) => {
@@ -358,32 +389,34 @@ impl Channel for Matrix {
         .boxed()
     }
 
-    /// The server knows the key and the text as the transaction, so a part that comes again is not shown twice.
+    /// The server knows the key and what is sent as the transaction, so a part that comes again is not shown twice.
     fn send<'a>(&'a self, chat: &'a Chat, key: &'a str, what: Part<'a>) -> BoxFuture<'a, Result<(), SendError>> {
         async move {
-            let Part::Text(markdown) = what else {
-                return Err(SendError::Never("Kuang cannot send files in Matrix yet.".to_owned()));
+            let markdown = match what {
+                Part::Text(markdown) => markdown,
+                Part::File { name, mime, bytes, caption } => {
+                    return self.inner.send_file(chat, key, (name, mime), bytes, caption).await;
+                }
             };
             let mut content = RoomMessageEventContent::text_html(markdown, to_html(markdown));
             // Without it, some clients look for names in the text and notify whoever has one of them.
             content.mentions = Some(Mentions::new());
-            // With the text in it, because a new or restored database gives the numbers in the keys a second time, and
-            // the server would take the new message for the old one.
-            let transaction = format!("{key}-{:.16}", sha256(markdown.as_bytes()));
-            let sent = self.inner.room(chat)?.send(content).with_transaction_id(transaction.into()).await;
-            sent.map(|_| ()).map_err(|error| Trouble::of(&error).into())
+            self.inner.post(&self.inner.room(chat)?, key, markdown, content).await
         }
         .boxed()
     }
 
-    fn fetch<'a>(&'a self, _: &'a Media, _: u64) -> BoxFuture<'a, Result<Vec<u8>, SendError>> {
-        async { Err(SendError::Never("Kuang cannot fetch files from Matrix yet.".to_owned())) }.boxed()
+    fn fetch<'a>(&'a self, media: &'a Media, most: u64) -> BoxFuture<'a, Result<Vec<u8>, SendError>> {
+        self.inner.fetch(media, most).boxed()
     }
 
     fn typing<'a>(&'a self, chat: &'a Chat, on: bool) -> BoxFuture<'a, ()> {
         async move {
-            let Ok(room) = self.inner.room(chat) else { return };
-            if let Err(error) = room.typing_notice(on).await {
+            let (Ok(client), Ok(room)) = (self.inner.client(), self.inner.room(chat)) else { return };
+            // Not by the SDK, whose notices end after four seconds.
+            let typing = if on { Typing::Yes(TypingInfo::new(TYPING)) } else { Typing::No };
+            let request = ShowTyping::new(room.own_user_id().to_owned(), room.room_id().to_owned(), typing);
+            if let Err(error) = client.send(request).await {
                 tracing::debug!(%error, "it could not be shown in Matrix that Kuang is writing");
             }
         }
