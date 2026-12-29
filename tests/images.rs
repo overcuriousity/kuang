@@ -206,9 +206,6 @@ fn a_small_file_cannot_make_the_decoder_take_much_memory() {
     // The pixels alone are within the limit; the coefficients that the decoder keeps of the whole image are not.
     assert_eq!(refusal(&frame(0xc2, 9000, 3)), TOO_LARGE);
     assert_eq!(refusal(&frame(0xc0, 9000, 1)), TOO_LARGE);
-    // As the first, with something between two segments that a decoder skips.
-    let odd = frame(0xc2, 9000, 3);
-    assert_eq!(refusal(&[&odd[..20], &[1, 1], &odd[20..]].concat()), TOO_LARGE);
     for (kind, scan) in [(0xc2, 3), (0xc0, 1)] {
         let small = scaled(&frame(kind, 16, scan)).map_err(|error| error.to_string());
         assert_ne!(small, Err(TOO_LARGE.to_owned()));
@@ -218,6 +215,63 @@ fn a_small_file_cannot_make_the_decoder_take_much_memory() {
     let sof = open.windows(2).position(|pair| pair == [0xff, 0xc0]).unwrap();
     open[sof + 5..sof + 7].copy_from_slice(&[0, 0]);
     assert_eq!(refusal(&open), DAMAGED);
+}
+
+/// The segment at the marker, with the marker.
+fn segment(bytes: &[u8], marker: u8) -> &[u8] {
+    let at = bytes.windows(2).position(|pair| pair == [0xff, marker]).unwrap();
+    &bytes[at..at + 2 + usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]))]
+}
+
+fn comment(body: &[u8]) -> Vec<u8> {
+    [&[0xff, 0xfe], &u16::try_from(body.len() + 2).unwrap().to_be_bytes()[..], body].concat()
+}
+
+#[test]
+fn a_filling_byte_does_not_hide_the_frame_that_counts() {
+    let real = frame(0xc2, 9000, 3);
+    let harmless = frame(0xc0, 9000, 3);
+    let sof = segment(&real, 0xc2);
+    // Whoever takes `ff 00` for a marker takes the `ff c2` after it for its length, and goes on here.
+    let jump = 2 + 2 + 0xffc2;
+    let mut start = [&[0xff, 0xd8, 0xff, 0x00][..], sof, &comment(&[0; 64_000])].concat();
+    let before = jump - start.len() - 4;
+    start.extend(comment(&[&vec![0; before][..], segment(&harmless, 0xc0), segment(&harmless, 0xda)].concat()));
+    assert_eq!(start[jump..jump + 2], [0xff, 0xc0]);
+    let after = real.windows(sof.len()).position(|part| part == sof).unwrap() + sof.len();
+    assert_eq!(refusal(&[&start[..], &real[after..]].concat()), TOO_LARGE);
+}
+
+#[test]
+fn a_jpeg_that_is_not_plain_counts_as_the_dearest() {
+    // Without them this one is within the limit.
+    let odd: [&[u8]; 10] = [
+        &[0xff, 0x00],
+        &[0xff, 0xff],
+        &[0xff],
+        &[1, 1],
+        &[0],
+        &[0xff, 0x02, 0, 2],
+        &[0xff, 0xbf, 0, 2],
+        &[0xff, 0xd0, 0, 2],
+        &[0xff, 0xd8, 0, 2],
+        &[0xff, 0xdc, 0, 4, 0, 16],
+    ];
+    for between in odd {
+        for marker in [0xdb, 0xc0, 0xc4, 0xda] {
+            let with = |side| {
+                let whole = frame(0xc0, side, 3);
+                let at = whole.windows(2).position(|pair| pair == [0xff, marker]).unwrap();
+                [&whole[..at], between, &whole[at..]].concat()
+            };
+            assert_eq!(refusal(&with(9000)), TOO_LARGE, "{between:x?} {marker:x}");
+            scaled(&with(16)).unwrap_or_else(|error| panic!("{between:x?} {marker:x}: {error}"));
+        }
+    }
+    let whole = frame(0xc0, 9000, 3);
+    let sof = segment(&whole, 0xc0);
+    let at = whole.windows(2).position(|pair| pair == [0xff, 0xda]).unwrap();
+    assert!(scaled(&[&whole[..at], sof, &whole[at..]].concat()).is_err());
 }
 
 // Requests

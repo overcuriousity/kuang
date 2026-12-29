@@ -20,6 +20,15 @@ pub struct Request<'a> {
     pub schema: Option<&'a Value>,
 }
 
+/// What several attempts at the same request share.
+#[derive(Debug, Default)]
+pub(super) struct Tries {
+    /// The server has refused its schema or its images.
+    pub refused: bool,
+    /// Another server that sees images can still be asked.
+    pub others_see: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completion {
     pub content: String,

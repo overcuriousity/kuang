@@ -12,6 +12,7 @@ pub use http::Timeouts;
 pub use object::object_in;
 pub use openai::OpenAi;
 pub use pool::{NamedBackend, Pool, PoolError, Progress};
+use types::Tries;
 pub use types::{Completion, Finish, LlmError, OnDelta, Request, estimate};
 pub(crate) use types::{UNSEEN, estimate_input, estimate_message, text_of, without_images};
 
@@ -32,19 +33,19 @@ impl Backend {
     }
 
     pub async fn complete(&self, req: &Request<'_>, on_delta: OnDelta<'_>) -> Result<Completion, LlmError> {
-        self.attempt(req, &mut false, on_delta).await
+        self.attempt(req, &mut Tries::default(), on_delta).await
     }
 
-    /// One of several attempts at the same request, which share `refused`: whether its schema or its images were refused.
+    /// One of several attempts at the same request.
     async fn attempt(
         &self,
         req: &Request<'_>,
-        refused: &mut bool,
+        tries: &mut Tries,
         on_delta: OnDelta<'_>,
     ) -> Result<Completion, LlmError> {
         match self {
-            Self::OpenAi(b) => b.attempt(req, refused, on_delta).await,
-            Self::Anthropic(b) => b.attempt(req, refused, on_delta).await,
+            Self::OpenAi(b) => b.attempt(req, tries, on_delta).await,
+            Self::Anthropic(b) => b.attempt(req, tries, on_delta).await,
         }
     }
 

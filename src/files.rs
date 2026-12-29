@@ -272,7 +272,7 @@ pub fn scaled(bytes: &[u8]) -> Result<(Vec<u8>, &'static str), ImageError> {
         return Err(ImageError::Damaged);
     }
     // The limits of the decoders leave out the pixels that they give, and that for JPEG has none at all.
-    let besides = if is_jpeg { u64::from(width) * u64::from(height) * kept_by_decoder(bytes) } else { 0 };
+    let besides = if is_jpeg { u64::from(width) * u64::from(height) * before_pixels(bytes).1 } else { 0 };
     if decoder.total_bytes().saturating_add(besides) > READABLE_BYTES {
         return Err(ImageError::TooLarge);
     }
@@ -315,45 +315,36 @@ fn on_white(image: &DynamicImage) -> RgbImage {
     })
 }
 
-/// How many bytes the decoder `zune-jpeg` keeps for each pixel until it has read the whole JPEG, besides the pixels
-/// themselves. It does so where the colours come one after the other: two bytes for each in a progressive JPEG, four in
-/// any other. Where some colours have fewer pixels it is less than this.
-fn kept_by_decoder(bytes: &[u8]) -> u64 {
-    const PROGRESSIVE: [u8; 2] = [0xc2, 0xca];
+/// From where the pixels of a JPEG begin, and how many bytes the decoder `zune-jpeg` keeps for each pixel until it has
+/// read the whole file, besides the pixels themselves. It does so where the colours come one after the other: two bytes
+/// for each in a progressive JPEG, four in any other. Where some colours have fewer pixels it is less than this.
+///
+/// The decoder passes over much that has no place in a JPEG, and whoever reads that otherwise can be led past the frame
+/// that counts. So only plain segments are followed. At anything else this ends and counts the most.
+fn before_pixels(bytes: &[u8]) -> (&[u8], u64) {
     // Four colours at four bytes each.
     const MOST: u64 = 16;
-    let (rest, frame) = before_pixels(bytes);
-    match (rest, frame) {
-        (_, Some((kind, colors))) if PROGRESSIVE.contains(&kind) => 2 * u64::from(colors),
-        ([0xff, 0xda, _, _, first, ..], Some((_, colors))) if *first == colors => 0,
-        ([0xff, 0xda, ..], Some((_, colors))) => 4 * u64::from(colors),
-        _ => MOST,
-    }
-}
-
-/// From where the pixels begin, or from where the segments before them can no longer be followed, and the kind of the
-/// frame with the number of its colours.
-fn before_pixels(bytes: &[u8]) -> (&[u8], Option<(u8, u8)>) {
-    const FILL: u8 = 0xff;
-    const PIXELS: u8 = 0xda;
-    // Between them are three that are something else.
-    const FRAMES: std::ops::RangeInclusive<u8> = 0xc0..=0xcf;
-    const NO_FRAMES: [u8; 3] = [0xc4, 0xc8, 0xcc];
     let mut rest = bytes.get(2..).unwrap_or_default();
     let mut frame = None;
-    while let [0xff, marker, high, low, ..] = rest {
-        rest = match *marker {
-            FILL => &rest[1..],
-            PIXELS => break,
-            marker => {
-                if FRAMES.contains(&marker) && !NO_FRAMES.contains(&marker) {
-                    frame = rest.get(9).map(|colors| (marker, *colors));
-                }
-                rest.get(2 + usize::from(u16::from_be_bytes([*high, *low]))..).unwrap_or_default()
-            }
+    loop {
+        let [0xff, marker, high, low, after @ ..] = rest else { return (rest, MOST) };
+        let length = usize::from(u16::from_be_bytes([*high, *low]));
+        let Some((body, next)) = length.checked_sub(2).and_then(|length| after.split_at_checked(length)) else {
+            return (rest, MOST);
         };
+        match (*marker, frame, body) {
+            // The start of the pixels, with how many colours the first part of them has.
+            (0xda, Some((0xc2, colors)), _) => return (rest, 2 * u64::from(colors)),
+            (0xda, Some((_, colors)), [first, ..]) => {
+                return (rest, if *first == colors { 0 } else { 4 * u64::from(colors) });
+            }
+            (kind @ 0xc0..=0xc2, None, [_, _, _, _, _, colors, ..]) => frame = Some((kind, *colors)),
+            // Tables, the restart interval, metadata and comments.
+            (0xc4 | 0xdb | 0xdd | 0xe0..=0xef | 0xfe, ..) => {}
+            _ => return (rest, MOST),
+        }
+        rest = next;
     }
-    (rest, frame)
 }
 
 /// Whether the end is there. It is looked for behind the metadata, which can have a whole small image in it, and not

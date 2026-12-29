@@ -9,7 +9,7 @@ use crate::config::BackendConfig;
 use crate::error::Error;
 use crate::llm::http::{Http, Reading, TIMEOUTS, Timeouts, bad, endpoint, field, take_lines};
 use crate::llm::types::{
-    Completion, Finish, LlmError, OnDelta, Request, completion, estimate, estimate_input, pictures, text_of,
+    Completion, Finish, LlmError, OnDelta, Request, Tries, completion, estimate, estimate_input, pictures, text_of,
 };
 use crate::store::{Message, Role, ToolCall, Usage};
 
@@ -46,14 +46,13 @@ impl Anthropic {
         self.http.reachable(1).await
     }
 
-    /// `refused` says whether the server has refused the schema or the images of this request before.
     pub(super) async fn attempt(
         &self,
         req: &Request<'_>,
-        refused: &mut bool,
+        tries: &mut Tries,
         on_delta: OnDelta<'_>,
     ) -> Result<Completion, LlmError> {
-        let reading = self.http.ask(req, self.images, refused, |req| self.body(req)).await?;
+        let reading = self.http.ask(req, self.images, tries, |req| self.body(req)).await?;
         let answer = self.read(reading, on_delta).await?;
         let ending = self.ending(answer.reason.as_deref())?;
         answer.finish(req, ending)

@@ -158,7 +158,7 @@ async fn a_server_that_refuses_an_image_is_asked_once_more_without_it() {
         assert_eq!(server.requests().len(), 2);
         // These say something else, and a model without eyes was sent no image.
         let long = r#"{"error":{"message":"prompt is too long: 9 tokens"}}"#;
-        for (images, status, body) in [(true, 500, "{}"), (true, 401, "{}"), (true, 400, long), (false, 400, "{}")] {
+        for (images, status, body) in [(true, 503, "{}"), (true, 401, "{}"), (true, 400, long), (false, 400, "{}")] {
             let server = start().await;
             server.reply(Reply::Status(status, body.into()));
             let named = if images { seeing("b", provider, server.url()) } else { backend("b", provider, server.url()) };
@@ -167,4 +167,36 @@ async fn a_server_that_refuses_an_image_is_asked_once_more_without_it() {
         }
     }
     assert!(log.text().contains("the model server refused the images"), "{}", log.text());
+}
+
+#[tokio::test]
+async fn a_server_without_eyes_may_also_say_404_or_500_and_then_the_next_one_that_sees_comes_first() {
+    let mut messages = [message(Role::User, "Hello")];
+    messages[0].images.push(picture("photo.jpg"));
+    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100, schema: None };
+    let with_image = |server: &ModelServer| -> Vec<bool> {
+        server.requests().iter().map(|sent| sent.to_string().contains("YWJj")).collect()
+    };
+    for status in [404, 500] {
+        let (first, second, blind) =
+            (ModelServer::start().await, ModelServer::anthropic().await, ModelServer::start().await);
+        first.reply(Reply::Status(status, "{}".into()));
+        second.reply(Reply::Status(status, "{}".into()));
+        second.reply(Reply::Text("ok".into()));
+        let pool = Pool::new(vec![
+            seeing("first", Provider::Openai, first.url()),
+            backend("blind", Provider::Openai, blind.url()),
+            seeing("second", Provider::Anthropic, second.url()),
+        ]);
+        assert_eq!(pool.call(&request, &mut |_| {}).await.unwrap().1, "second");
+        assert_eq!(with_image(&first), [true], "{status}");
+        assert_eq!(with_image(&second), [true, false], "{status}");
+        assert_eq!(blind.requests().len(), 0);
+        // One that has gone wrong for another reason is asked twice, not more.
+        let server = ModelServer::start().await;
+        (0..3).for_each(|_| server.reply(Reply::Status(status, "{}".into())));
+        let pool = Pool::new(vec![seeing("only", Provider::Openai, server.url())]);
+        assert_eq!(pool.call(&request, &mut |_| {}).await.unwrap_err().error, LlmError::Status(status));
+        assert_eq!(server.requests().len(), 2);
+    }
 }

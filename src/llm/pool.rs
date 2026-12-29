@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::config::BackendConfig;
 use crate::error::Error;
 use crate::llm::Backend;
-use crate::llm::types::{Completion, LlmError, Request, has_pictures};
+use crate::llm::types::{Completion, LlmError, Request, Tries, has_pictures};
 
 const RATE_LIMIT_WAITS: u32 = 5;
 const FIRST_WAIT: Duration = Duration::from_secs(2);
@@ -130,8 +130,9 @@ impl Pool {
         let ordered = if has_pictures(req.messages) { self.seeing() } else { self.clone() };
         for (position, named) in ordered.backends.iter().enumerate() {
             let name = &named.config.name;
-            let has_next = position + 1 < self.backends.len();
-            match ask(named, req, has_next, on).await {
+            let others = &ordered.backends[position + 1..];
+            let (has_next, others_see) = (!others.is_empty(), others.iter().any(|other| other.config.images));
+            match ask(named, req, has_next, others_see, on).await {
                 Ok(completion) => return Ok((completion, name.clone())),
                 Err(error) => {
                     tracing::warn!(backend = %name, %error, "the backend failed");
@@ -152,17 +153,18 @@ async fn ask(
     named: &NamedBackend,
     req: &Request<'_>,
     has_next: bool,
+    others_see: bool,
     on: &mut (dyn FnMut(Progress<'_>) + Send),
 ) -> Result<Completion, LlmError> {
     let req = Request { max_tokens: req.max_tokens.min(named.config.max_tokens), ..*req };
     let mut backoff = FIRST_WAIT;
     let mut waits = 0;
-    let mut refused = false;
+    let mut tries = Tries { others_see, ..Tries::default() };
     loop {
         let mut shown = false;
         let result = named
             .backend
-            .attempt(&req, &mut refused, &mut |text: &str| {
+            .attempt(&req, &mut tries, &mut |text: &str| {
                 shown = true;
                 on(Progress::Delta(text));
             })
