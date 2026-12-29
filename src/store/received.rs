@@ -123,7 +123,7 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?;
         for file in &files {
-            files::insert(&mut tx, thread, message, file, now).await?;
+            files::insert(&mut tx, thread, files::Of::Message(message), file, now).await?;
         }
         sqlx::query!("UPDATE received SET state = 'done', message_id = ? WHERE id = ?", message, received)
             .execute(&mut *tx)

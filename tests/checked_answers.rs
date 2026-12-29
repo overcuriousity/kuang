@@ -124,9 +124,10 @@ async fn a_claimed_reminder_is_corrected_and_then_really_set() {
     // The server counts 18 tokens for each request.
     assert_eq!((run.rounds, run.tokens), (3, 5 * 18));
     let requests = f.server.requests();
-    let everything = ["claimed_worker", "claimed_task", "claimed_lookup", "claimed_change", "empty_promise"];
+    let everything =
+        ["claimed_worker", "claimed_task", "claimed_lookup", "claimed_change", "claimed_file", "empty_promise"];
     assert_eq!(asked(&requests[1]), everything);
-    assert_eq!(asked(&requests[4]), ["claimed_worker", "claimed_lookup", "claimed_change"]);
+    assert_eq!(asked(&requests[4]), ["claimed_worker", "claimed_lookup", "claimed_change", "claimed_file"]);
     let last = requests[2]["messages"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(last["content"], CORRECTION);
     let claim = f.messages(&run).await[1].id;
@@ -158,7 +159,7 @@ async fn the_second_false_answer_is_marked_and_ends_the_run() {
 #[tokio::test]
 async fn an_answer_with_nothing_left_open_causes_no_request() {
     let f = checking_with(|s| {
-        s.tools.extend([("task".into(), Permission::Deny), ("worker_delegation".into(), Permission::Deny)]);
+        s.tools.extend(["task", "worker_delegation", "send_file"].map(|tool| (tool.to_owned(), Permission::Deny)));
     })
     .await;
     f.server.reply(calls(&[("execute_shell", json!({"command": "echo hello > a.txt; cat a.txt"}))]));
@@ -225,7 +226,7 @@ async fn an_unreachable_judge_leaves_the_answer_as_it_is() {
     assert_eq!(f.steps(&run).await, ["model done", "check done"]);
     assert_eq!(f.server.requests().len(), 1);
     let found = checks(&f).await;
-    assert!(found.len() == 5 && found.iter().all(|(_, answer, _)| *answer == CheckAnswer::Unknown), "{found:?}");
+    assert!(found.len() == 6 && found.iter().all(|(_, answer, _)| *answer == CheckAnswer::Unknown), "{found:?}");
     assert!(hidden(&f, &run).await.is_empty() && marked(f.events()).is_empty());
     assert_eq!(log.text().matches("WARN").count(), 1, "{}", log.text());
 }
@@ -395,7 +396,7 @@ async fn a_check_that_a_kill_cuts_off_is_made_again_and_corrects_once() {
 
     assert_eq!(f.steps(&run).await, ["model done", "check failed", "check done", "model done", "check done"]);
     assert_eq!(hidden(&f, &run).await, [CORRECTION]);
-    assert_eq!(checks(&f).await.len(), 10);
+    assert_eq!(checks(&f).await.len(), 12);
 }
 
 #[tokio::test]
@@ -512,7 +513,7 @@ async fn a_lite_thread_is_not_asked_about_workers() {
     f.ask("Hi.").await;
 
     let asked: Vec<String> = asked(&f.server.requests()[1]).into_iter().map(str::to_owned).collect();
-    assert_eq!(asked, ["claimed_task", "claimed_lookup", "claimed_change", "empty_promise"]);
+    assert_eq!(asked, ["claimed_task", "claimed_lookup", "claimed_change", "claimed_file", "empty_promise"]);
 }
 
 async fn reported(f: &Fixture) -> Run {
@@ -1174,6 +1175,6 @@ async fn a_check_whose_judge_saw_outside_text_says_so() {
         assert!(!run.outside);
         let checks = f.store.store.checks(f.store.user, &CheckFilter::default(), None, 100).await.unwrap();
         let marks: Vec<bool> = checks.iter().filter(|c| c.run_id == run.id).map(|check| check.outside).collect();
-        assert!(marks.len() == 5 && marks.iter().all(|mark| *mark == outside), "{marks:?}");
+        assert!(marks.len() == 6 && marks.iter().all(|mark| *mark == outside), "{marks:?}");
     }
 }

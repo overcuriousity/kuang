@@ -54,7 +54,7 @@ impl Sandbox {
         unconfinable(kernel_abi() as i32, self.policy.allow_weaker).map_or(Ok(()), Err)
     }
 
-    /// `stdin` is the content for `Op::Write`; other operations ignore it.
+    /// `stdin` is the content for `Op::Write` and `Op::Add`; other operations ignore it.
     /// Dropping the future stops the operation too.
     pub async fn run(
         &self,

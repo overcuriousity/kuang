@@ -281,7 +281,8 @@ async fn only_the_owner_is_offered_the_tools_that_open_the_workspace() {
             "task",
             "append_memory",
             "recall",
-            "skill"
+            "skill",
+            "send_file"
         ]
     );
     assert_eq!(offered(guest), ["search_web", "fetch_url"]);

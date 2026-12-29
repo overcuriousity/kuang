@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use crate::background::schedule::{LONGEST_INTERVAL, SHORTEST_INTERVAL};
 
-pub const TOOL_NAMES: [&str; 10] = [
+pub const TOOL_NAMES: [&str; 11] = [
     "execute_shell",
     "read_file",
     "write_file",
@@ -13,12 +13,14 @@ pub const TOOL_NAMES: [&str; 10] = [
     APPEND_MEMORY,
     RECALL,
     SKILL,
+    SEND_FILE,
 ];
 pub(crate) const WORKER_DELEGATION: &str = "worker_delegation";
 pub(crate) const TASK: &str = "task";
 pub(crate) const APPEND_MEMORY: &str = "append_memory";
 pub(crate) const RECALL: &str = "recall";
 pub(crate) const SKILL: &str = "skill";
+pub(crate) const SEND_FILE: &str = "send_file";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDef {
@@ -301,6 +303,23 @@ pub fn defs() -> Vec<ToolDef> {
                 "required": ["action"],
             }),
             read_only: false,
+            repeatable: true,
+            outside: false,
+        },
+        ToolDef {
+            name: SEND_FILE.into(),
+            description:
+                "Give the user a file, as it is now. They see it in the conversation and can save it. At most \
+                          25 MB."
+                    .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"path": path, "caption": text("One line about it that the user sees with it.")},
+                "required": ["path"],
+            }),
+            // The file is given only with the end of the step, in one change of the database. So a call that was
+            // cancelled or cut off has given none, and can be made again.
+            read_only: true,
             repeatable: true,
             outside: false,
         },

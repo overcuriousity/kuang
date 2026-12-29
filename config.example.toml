@@ -73,6 +73,7 @@ passkeys = true
 # allow_weaker = false
 
 # [app.tools]                    # allow (default), ask or deny
+# send_file = "ask"              # show me each file before it is put into the chat
 # execute_shell = "ask"          # some changes of tasks are asked about even with allow, such as those of a worker
 
 # [app.workers]

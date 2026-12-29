@@ -19,6 +19,7 @@ use crate::config::{APP, Settings, secrets};
 use crate::engine::prompt::Prompts;
 use crate::engine::{Engine, EngineParts, Runner};
 use crate::error::Error;
+use crate::files::Files;
 use crate::llm::{NamedBackend, Pool};
 use crate::memory::embed::Embedder;
 use crate::memory::search::Search;
@@ -36,7 +37,7 @@ use crate::web::SentKeys;
 #[derive(RustEmbed)]
 #[folder = "assets/"]
 #[exclude = "*.test.mjs"]
-struct Files;
+struct Assets;
 
 /// For the routes under a thread. A `/compact` is answered only once the model has, and a model server is given up
 /// after five minutes.
@@ -70,7 +71,8 @@ pub fn service(
     let embedder = settings.memory.embeddings.as_ref().map(|settings| Embedder::new(settings, redactor.clone()));
     let embedder = embedder.transpose()?.map(Arc::new);
     let search = Arc::new(Search::new(store.clone(), &settings.owner, embedder.clone()));
-    let tools = Toolbox::new(store.clone(), search.clone(), sandbox, &settings, redactor.clone());
+    let files = Files::new(data);
+    let tools = Toolbox::new(store.clone(), search.clone(), sandbox, files.clone(), &settings, redactor.clone());
     let engine = Arc::new(Engine::new(EngineParts {
         store: store.clone(),
         base: pool(&settings.roles.base),
@@ -99,6 +101,7 @@ pub fn service(
     let supervised = std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == std::process::id().to_string());
     Ok(Service::new(ServiceParts {
         store,
+        files,
         engine,
         runner,
         settings,
@@ -154,5 +157,5 @@ async fn health(State(st): State<AppState>) -> Result<&'static str, OcError> {
 
 fn assets() -> &'static (&'static AssetSet, Router) {
     static ASSETS: OnceLock<(&'static AssetSet, Router)> = OnceLock::new();
-    ASSETS.get_or_init(|| app_assets::<Files>("_kuang"))
+    ASSETS.get_or_init(|| app_assets::<Assets>("_kuang"))
 }

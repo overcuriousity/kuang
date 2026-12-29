@@ -43,7 +43,7 @@ impl Toolbox {
             None => "[ended by a signal]".to_owned(),
         };
         on_new_line(&mut text, &end);
-        ToolOutput { text, ok: done.code == Some(0), outside: true }
+        ToolOutput { text, ok: done.code == Some(0), outside: true, file: None }
     }
 }
 

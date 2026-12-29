@@ -278,6 +278,8 @@ fn a_profile_with_an_unknown_tool_is_refused_at_the_start() {
     assert_refused(&toml, "app.profiles.reader names reed, which is not a tool; use one of execute_shell,");
     let toml = with("[app.profiles.reader]\ntools = [\"read_file\", \"recall\"]");
     assert_refused(&toml, "app.profiles.reader names recall, which no worker can use; leave it out.");
+    let toml = with("[app.profiles.reader]\ntools = [\"send_file\", \"read_file\"]");
+    assert_refused(&toml, "app.profiles.reader names send_file, which no worker can use; leave it out.");
     let toml = with("[app.profiles.reader]\ntools = []");
     assert_refused(&toml, "Give app.profiles.reader at least one tool.");
     let toml = with("[app.profiles.reader]\ntools = [\"read_file\"]\nsecnds = 3");

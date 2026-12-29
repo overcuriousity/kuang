@@ -1620,3 +1620,68 @@ async fn the_terminal_says_why_it_asks_what_the_settings_do_not_ask() {
     terminal.type_in("\n");
     assert_eq!(terminal.end().await.0, 0);
 }
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+/// One answer with a file of this name and content, which the model has sent.
+async fn answer_with_file(s: &Setup, name: &str, content: &[u8]) -> Output {
+    std::fs::write(s.app.workspace().join(name), content).unwrap();
+    s.model.reply(calls(&[("send_file", json!({"path": name}))]));
+    s.model.reply(text("Here it is."));
+    s.run(&["chat", "Give me the file."], None).await
+}
+
+#[tokio::test]
+async fn a_file_of_an_answer_is_named_with_the_command_that_saves_it() {
+    let s = setup().await;
+    let out = answer_with_file(&s, "moss.png", PNG).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "Here it is.\n"));
+    let line = "File 1: moss.png (16 bytes). Save it with: kuang file 1\n";
+    assert!(stderr(&out).contains(line), "{}", stderr(&out));
+
+    let folder = tempfile::tempdir().unwrap();
+    let mut command = s.command();
+    command.args(["file", "1"]).current_dir(folder.path());
+    let out = finish(command, String::new()).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "Saved moss.png (16 bytes).\n"), "{}", stderr(&out));
+    assert_eq!(std::fs::read(folder.path().join("moss.png")).unwrap(), PNG);
+}
+
+#[tokio::test]
+async fn a_file_is_never_written_over_another_one() {
+    let s = setup().await;
+    answer_with_file(&s, "moss.png", PNG).await;
+    let folder = tempfile::tempdir().unwrap();
+    let at = |name: &str| folder.path().join(name);
+    std::fs::write(at("moss.png"), "mine").unwrap();
+    let save = async |args: &[&str]| {
+        let mut command = s.command();
+        command.arg("file").arg("1").args(args).current_dir(folder.path());
+        finish(command, String::new()).await
+    };
+    let out = save(&[]).await;
+    assert_eq!(code(&out), 1);
+    let sentence = "moss.png is already there, and nothing is written over it; name another place with --output.";
+    assert!(stderr(&out).contains(sentence), "{}", stderr(&out));
+    std::os::unix::fs::symlink(at("nowhere"), at("link")).unwrap();
+    assert_eq!(code(&save(&["--output", "link"]).await), 1);
+    assert_eq!(std::fs::read(at("moss.png")).unwrap(), b"mine");
+    assert!(!at("nowhere").exists());
+
+    assert_eq!(code(&save(&["--output", "fern.png"]).await), 0);
+    std::fs::create_dir(at("folder")).unwrap();
+    let out = save(&["--output", "folder"]).await;
+    assert_eq!(stdout(&out), "Saved folder/moss.png (16 bytes).\n");
+    assert_eq!(std::fs::read(at("fern.png")).unwrap(), PNG);
+    assert_eq!(std::fs::read(at("folder/moss.png")).unwrap(), PNG);
+    let out = save(&["--output", "missing/moss.png"]).await;
+    assert!(code(&out) == 1 && stderr(&out).contains("missing/moss.png cannot be written:"), "{}", stderr(&out));
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_there_is_said_not_to_be() {
+    let s = setup().await;
+    let out = s.run(&["file", "7"], None).await;
+    assert_eq!((code(&out), stderr(&out)), (1, "There is no file 7.\n"));
+    assert_eq!(code(&s.run(&["file", "moss.png"], None).await), 2);
+}

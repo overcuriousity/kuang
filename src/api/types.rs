@@ -12,8 +12,8 @@ use crate::config::Checks;
 use crate::service::{self, RunDetail, Service, WorkerDetail};
 use crate::store::index::IndexStatus;
 use crate::store::{
-    Check, CheckAnswer, CheckFilter, Judged, Message, OnlyChecks, Origin, Question, Role, Run, RunStatus, Setting,
-    Step, StepKind, StepStatus, Task, TaskFilter, TaskMode, TaskStatus, Thread, ToolCall, Verdict, Workflow,
+    Check, CheckAnswer, CheckFilter, Judged, KeptFile, Message, OnlyChecks, Origin, Question, Role, Run, RunStatus,
+    Setting, Step, StepKind, StepStatus, Task, TaskFilter, TaskMode, TaskStatus, Thread, ToolCall, Verdict, Workflow,
 };
 use crate::tools::defs::{TASK, defs};
 use crate::tools::path::{Event, line};
@@ -259,6 +259,29 @@ pub(super) struct RunView {
     pub(super) ended_at: Option<OffsetDateTime>,
     pub(super) steps: Vec<StepView>,
     pub(super) reply: Option<ReplyView>,
+    /// What came with the message and what the run has sent you. `/files/{id}` has the content.
+    pub(super) files: Vec<FileView>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct FileView {
+    pub(super) id: i64,
+    /// The message that it came with.
+    pub(super) message: Option<i64>,
+    /// The call that has sent it.
+    pub(super) step: Option<i64>,
+    pub(super) name: String,
+    pub(super) mime: String,
+    pub(super) bytes: u64,
+    /// What the model says about it.
+    pub(super) caption: Option<String>,
+}
+
+impl From<KeptFile> for FileView {
+    fn from(file: KeptFile) -> Self {
+        let KeptFile { id, message, step, name, mime, bytes, caption, .. } = file;
+        Self { id, message, step, name, mime, bytes, caption }
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -321,7 +344,7 @@ impl From<Step> for StepView {
 }
 
 impl From<RunDetail> for RunView {
-    fn from(RunDetail { run, steps, reason, reply, flags }: RunDetail) -> Self {
+    fn from(RunDetail { run, steps, files, reason, reply, flags }: RunDetail) -> Self {
         Self {
             id: run.id,
             thread: run.thread_id,
@@ -333,6 +356,7 @@ impl From<RunDetail> for RunView {
             created_at: run.created_at,
             ended_at: run.ended_at,
             steps: steps.into_iter().map(StepView::from).collect(),
+            files: files.into_iter().map(FileView::from).collect(),
             reply: reply.map(|answer| ReplyView {
                 message: answer.message,
                 text: answer.text,

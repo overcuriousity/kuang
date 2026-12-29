@@ -12,6 +12,7 @@ pub mod db;
 pub mod engine;
 pub mod error;
 pub mod eval;
+pub mod files;
 pub mod llm;
 #[cfg(feature = "matrix")]
 pub mod matrix;

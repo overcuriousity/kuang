@@ -157,6 +157,7 @@ async fn every_route_is_in_the_openapi_document() {
             "DELETE /api/v1/tasks/{id}",
             "GET /api/v1/changes",
             "GET /api/v1/checks",
+            "GET /api/v1/files/{id}",
             "GET /api/v1/me",
             "GET /api/v1/memories",
             "GET /api/v1/openapi.json",

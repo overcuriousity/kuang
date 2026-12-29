@@ -95,6 +95,18 @@ summary:hover { color: var(--color-fg-primary); }
 .kg-tool { display: flex; align-items: center; gap: var(--space-2); color: var(--color-fg-secondary); }
 .kg-tool > .oc-mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+.kg-file > img {
+  margin-bottom: var(--space-1);
+  display: block;
+  width: auto;
+  max-width: 100%;
+  max-height: 24rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+}
+.kg-file > p { margin: 0; }
+.kg-file a { overflow-wrap: anywhere; }
+
 .kg-block {
   max-height: 24rem;
   margin: 0;

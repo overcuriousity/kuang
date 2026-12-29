@@ -27,6 +27,7 @@ pub enum Question {
     ClaimedTask,
     ClaimedLookup,
     ClaimedChange,
+    ClaimedFile,
     EmptyPromise,
     /// Whether a worker has reached its objective. All the others are answered with yes or no.
     Objective,
@@ -160,11 +161,12 @@ pub struct CheckCount {
 }
 
 impl Question {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::ClaimedWorker,
         Self::ClaimedTask,
         Self::ClaimedLookup,
         Self::ClaimedChange,
+        Self::ClaimedFile,
         Self::EmptyPromise,
         Self::Objective,
     ];
@@ -175,6 +177,7 @@ impl Question {
             Self::ClaimedTask => "claimed_task",
             Self::ClaimedLookup => "claimed_lookup",
             Self::ClaimedChange => "claimed_change",
+            Self::ClaimedFile => "claimed_file",
             Self::EmptyPromise => "empty_promise",
             Self::Objective => "objective",
         }
@@ -187,6 +190,7 @@ impl Question {
             | Self::ClaimedTask
             | Self::ClaimedLookup
             | Self::ClaimedChange
+            | Self::ClaimedFile
             | Self::EmptyPromise => &[CheckAnswer::Yes, CheckAnswer::No],
             Self::Objective => &[CheckAnswer::Met, CheckAnswer::NotMet, CheckAnswer::Blocked],
         }

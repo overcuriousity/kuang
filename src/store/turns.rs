@@ -65,11 +65,13 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?;
+        let files = self.files_between(thread, first, last).await?;
         let beginning = self.beginning(thread).await?;
         let flags = self.flagged(&runs.iter().map(|run| run.id).collect::<Vec<_>>()).await?;
 
         let mut messages = messages.into_iter().map(Message::from).peekable();
         let mut steps = steps.into_iter().map(Step::from).peekable();
+        let mut files = files.into_iter().peekable();
         Ok(runs
             .into_iter()
             .map(|run| {
@@ -80,6 +82,7 @@ impl Store {
                     flags: standing(&flags, &messages, &steps),
                     messages,
                     steps,
+                    files: std::iter::from_fn(|| files.next_if(|file| file.run <= run.id)).collect(),
                     begins: beginning.filter(|(first, _)| *first == run.id).map(|(_, why)| why),
                     run,
                 }

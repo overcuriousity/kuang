@@ -19,7 +19,7 @@ use crate::store::{
     ToolCall, Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
-use crate::tools::defs::{APPEND_MEMORY, RECALL, SKILL, TASK, ToolDef, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, RECALL, SEND_FILE, SKILL, TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::workers::{MOST_HOPS, MOST_OPEN};
 use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox, translate};
@@ -32,7 +32,7 @@ const NO_OWNER: &str =
 /// The others would open the workspace, the tasks, the memories and the skills of the owner.
 const GUEST_TOOLS: [&str; 2] = ["search_web", "fetch_url"];
 /// Calls of these are the business of the chat itself, however many rounds it has made.
-const NOT_FOR_WORKERS: [&str; 5] = [WORKER_DELEGATION, TASK, APPEND_MEMORY, RECALL, SKILL];
+const NOT_FOR_WORKERS: [&str; 6] = [WORKER_DELEGATION, TASK, APPEND_MEMORY, RECALL, SKILL, SEND_FILE];
 const LINE_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +150,8 @@ impl ToolPath {
             && (tool != WORKER_DELEGATION || scope.can_start_workers())
             // One that reads pages is better off without what the owner has said.
             && (tool != RECALL || scope.kind != RunKind::Worker)
+            // The user reads what the chat says, and a worker has no place there to put a file.
+            && (tool != SEND_FILE || scope.kind != RunKind::Worker)
             && self.permission(tool) != Permission::Deny
     }
 
@@ -376,7 +378,12 @@ impl ToolPath {
         }
         let content = if outside { marked(&def.name, &text) } else { text.clone() };
         let end = ended(status, text, outside, elapsed);
-        if !self.store.end_step(step, end, vec![answer(&id, content, outside)]).await? {
+        let messages = vec![answer(&id, content, outside)];
+        let saved = match output.file.filter(|_| status == StepStatus::Done) {
+            Some(file) => self.store.end_step_with_file(step, end, messages, &file).await?,
+            None => self.store.end_step(step, end, messages).await?,
+        };
+        if !saved {
             return Ok(Outcome::Cancelled);
         }
         self.send(run, Event::ToolEnded { step, ok: status == StepStatus::Done });

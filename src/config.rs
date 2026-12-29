@@ -8,7 +8,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::error::Error;
-use crate::tools::defs::{RECALL, TOOL_NAMES};
+use crate::tools::defs::{RECALL, SEND_FILE, TOOL_NAMES};
 
 /// Also the API token prefix.
 pub const APP: &str = "kuang";
@@ -561,8 +561,8 @@ impl Settings {
             if profile.tools.is_empty() {
                 return refuse(format!("Give app.profiles.{name} at least one tool."));
             }
-            if profile.tools.iter().any(|tool| tool == RECALL) {
-                return refuse(format!("app.profiles.{name} names {RECALL}, which no worker can use; leave it out."));
+            if let Some(tool) = profile.tools.iter().find(|tool| [RECALL, SEND_FILE].contains(&tool.as_str())) {
+                return refuse(format!("app.profiles.{name} names {tool}, which no worker can use; leave it out."));
             }
             if let Some(tool) = profile.tools.iter().find(|tool| !TOOL_NAMES.contains(&tool.as_str())) {
                 return refuse(format!(

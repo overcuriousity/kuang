@@ -11,7 +11,8 @@ use super::checks::place_of;
 use super::markdown::to_html;
 use crate::checks::doubt;
 use crate::engine::TEXT_CUT_OFF;
-use crate::store::{Beginning, Flag, Message, Question, Role, RunStatus, Step, StepKind, StepStatus, Turn};
+use crate::files::{IMAGES, size};
+use crate::store::{Beginning, Flag, KeptFile, Message, Question, Role, RunStatus, Step, StepKind, StepStatus, Turn};
 use crate::tools::path::{ATTACHMENT, HIDDEN, line, one_line};
 
 #[derive(Template)]
@@ -37,6 +38,13 @@ struct Asked<'a> {
     id: i64,
     text: &'a str,
     attachment: Option<&'a str>,
+    files: Vec<Html>,
+}
+
+#[derive(Template)]
+#[template(path = "file.html")]
+struct FileView<'a> {
+    file: &'a KeptFile,
 }
 
 #[derive(Template)]
@@ -73,7 +81,7 @@ pub(super) fn turn(turn: &Turn, owner: bool, draft: &str) -> Html {
             Beginning::Summarised => "Earlier messages are summarised",
             Beginning::StartedOver => "New conversation",
         }),
-        asked: asked.map(Asked::from).collect(),
+        asked: asked.map(|message| Asked::new(message, &turn.files)).collect(),
         parts: parts(turn, owner),
         draft: writes.then_some(draft),
         waiting: match run.status {
@@ -142,11 +150,17 @@ fn parts(turn: &Turn, owner: bool) -> Vec<Html> {
         StepKind::Model | StepKind::Check => false,
     };
     for step in turn.steps.iter().filter(is_shown) {
-        parts.push((step.started_at, activity(step, owner)));
+        let mut html = activity(step, owner).as_str().to_owned();
+        html.extend(shown(&turn.files, |file| file.step == Some(step.id)).iter().map(Html::as_str));
+        parts.push((step.started_at, Html::raw(html)));
     }
     // Stable, so that an answer stays before the calls it asked for when the clock saw no time between them.
     parts.sort_by_key(|(at, _)| *at);
     parts.into_iter().map(|(_, html)| html).collect()
+}
+
+fn shown(files: &[KeptFile], fits: impl Fn(&KeptFile) -> bool) -> Vec<Html> {
+    files.iter().filter(|file| fits(file)).map(|file| Html::render(&FileView { file })).collect()
 }
 
 /// The first and the last message, the time and the text of each answer. One that was cut off and continued is a
@@ -219,8 +233,26 @@ pub(super) fn visible(text: &str) -> Html {
     Html::raw(named)
 }
 
-impl<'a> From<&'a Message> for Asked<'a> {
-    fn from(message: &'a Message) -> Self {
+impl FileView<'_> {
+    fn size(&self) -> String {
+        size(self.file.bytes)
+    }
+
+    fn is_image(&self) -> bool {
+        IMAGES.contains(&self.file.mime.as_str())
+    }
+
+    fn caption(&self) -> Option<&str> {
+        self.file.caption.as_deref().map(str::trim).filter(|caption| !caption.is_empty())
+    }
+
+    fn alt(&self) -> &str {
+        self.caption().unwrap_or(&self.file.name)
+    }
+}
+
+impl<'a> Asked<'a> {
+    fn new(message: &'a Message, files: &[KeptFile]) -> Self {
         let split = || {
             let (text, rest) = message.content.split_once(ATTACHMENT.0)?;
             Some((text.trim_end(), rest.strip_suffix(ATTACHMENT.1)?))
@@ -229,11 +261,10 @@ impl<'a> From<&'a Message> for Asked<'a> {
             Some((text, attachment)) => (text, Some(attachment)),
             None => (message.content.as_str(), None),
         };
-        Self { id: message.id, text, attachment }
+        let files = shown(files, |file| file.message == Some(message.id));
+        Self { id: message.id, text, attachment, files }
     }
-}
 
-impl Asked<'_> {
     fn attachment_size(&self) -> usize {
         self.attachment.map_or(0, |text| text.chars().count())
     }
@@ -285,7 +316,7 @@ mod tests {
                 correction: false,
                 created_at: OffsetDateTime::UNIX_EPOCH,
             };
-            let asked = Asked::from(&message);
+            let asked = Asked::new(&message, &[]);
             (asked.text.to_owned(), asked.attachment.map(str::to_owned))
         };
         let inner = marked("attachment", "Moss.");

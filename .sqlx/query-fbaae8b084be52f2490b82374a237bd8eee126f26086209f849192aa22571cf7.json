@@ -1,0 +1,112 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT f.id AS \"id!\", COALESCE(m.run_id, s.run_id) AS \"run!: i64\", f.message_id AS message,\n                      f.step_id AS step, f.name, f.mime, f.bytes AS \"bytes: u64\", f.sha256,\n                      json_extract(s.input, '$.caption') AS \"caption: String\"\n               FROM files f JOIN threads t ON t.id = f.thread_id\n               LEFT JOIN messages m ON m.id = f.message_id LEFT JOIN steps s ON s.id = f.step_id\n               WHERE f.id = ? AND t.user_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "run!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "message",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "message_id"
+          }
+        }
+      },
+      {
+        "name": "step",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "step_id"
+          }
+        }
+      },
+      {
+        "name": "name",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "mime",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "mime"
+          }
+        }
+      },
+      {
+        "name": "bytes: u64",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "bytes"
+          }
+        }
+      },
+      {
+        "name": "sha256",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "name": "caption: String",
+        "ordinal": 8,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "fbaae8b084be52f2490b82374a237bd8eee126f26086209f849192aa22571cf7"
+}

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, Router};
@@ -35,6 +35,7 @@ use crate::store::{OnlyChecks, TaskFilter, TaskStatus};
 use crate::streams;
 pub use crate::streams::Recheck;
 use crate::tools::path::Envelope;
+use crate::web::files::respond;
 use types::{
     After, AfterRun, CheckView, ChecksQuery, CommandReply, Decision, ErrorBody, EventData, EventKind, Latest,
     MarkCheck, Me, MessageView, OpenThread, Queued, RunLine, RunView, SendMessage, SettingChanges, SettingView,
@@ -85,6 +86,7 @@ pub fn router() -> Router<AppState> {
         .routes(routes!(cancel_worker))
         .routes(routes!(run))
         .routes(routes!(cancel))
+        .routes(routes!(file))
         .routes(routes!(decide))
         .routes(routes!(status))
         .routes(routes!(openapi))
@@ -540,6 +542,20 @@ async fn cancel(
 ) -> Result<StatusCode, ApiError> {
     st.service.cancel(&user, id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The content of a file. An image has its own type; anything else is sent as plain bytes, so take the type from the run.
+#[utoipa::path(get, path = "/files/{id}", params(("id" = i64, Path)),
+    responses((status = 200, body = Vec<u8>, content_type = "application/octet-stream"),
+        (status = 304, description = "`If-None-Match` has the `ETag` of the file."),
+        (status = 404, body = ErrorBody)))]
+async fn file(
+    ApiUser(user): ApiUser,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    asked: HeaderMap,
+) -> Result<Response, ApiError> {
+    Ok(respond(&st.service, &user, id, &asked).await?)
 }
 
 /// Allow or decline a call that waits.

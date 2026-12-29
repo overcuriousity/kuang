@@ -1,0 +1,9 @@
+<div class="kg-file" id="file-{{ file.id }}">
+{%- if self.is_image() %}
+<img src="/files/{{ file.id }}" alt="{{ self.alt() }}" loading="lazy">
+{%- endif %}
+<p><a class="oc-link--data" href="/files/{{ file.id }}">{{ file.name }}</a> <span class="oc-secondary">{{ self.size() }}</span></p>
+{%- if let Some(caption) = self.caption() %}
+<p class="kg-text">{{ caption }}</p>
+{%- endif %}
+</div>

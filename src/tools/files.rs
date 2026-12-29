@@ -9,7 +9,7 @@ use super::{CANCELLED, MAX_CHARS, ToolOutput, Toolbox, shorten, text_arg};
 use crate::sandbox::{Finished, Op, policy};
 
 const MAX_READ: u64 = 8 * 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Toolbox {
     pub(super) async fn read_file(&self, args: &Map<String, Value>, cancel: &CancellationToken) -> ToolOutput {
@@ -52,7 +52,7 @@ impl Toolbox {
         if text.is_empty() {
             text.push_str("[This file is empty.]");
         }
-        ToolOutput { text, ok: true, outside: !clean }
+        ToolOutput { text, ok: true, outside: !clean, file: None }
     }
 
     pub(super) async fn write_file(
@@ -84,7 +84,7 @@ impl Toolbox {
             // The file is written all the same; it only counts as outside content from now on.
             tracing::warn!(%error, "a written file could not be recorded as the agent's own");
         }
-        ToolOutput { text: format!("Wrote {} bytes to {path}.", content.len()), ok: true, outside: false }
+        ToolOutput { text: format!("Wrote {} bytes to {path}.", content.len()), ok: true, outside: false, file: None }
     }
 
     async fn is_clean(&self, path: &str, content: &[u8], cancel: &CancellationToken) -> bool {
@@ -119,7 +119,7 @@ enum Unresolved {
 }
 
 /// The shell's home folder is the workspace, so `~/` means the same here.
-fn in_workspace(path: &str) -> PathBuf {
+pub(super) fn in_workspace(path: &str) -> PathBuf {
     match path.strip_prefix('~') {
         Some("") => PathBuf::new(),
         Some(rest) if rest.starts_with('/') => rest.trim_start_matches('/').into(),
@@ -135,7 +135,7 @@ fn whole_characters(bytes: &[u8]) -> usize {
     }
 }
 
-fn failure(done: &Finished, tool: &str, cancel: &CancellationToken) -> String {
+pub(super) fn failure(done: &Finished, tool: &str, cancel: &CancellationToken) -> String {
     if done.timed_out {
         return too_slow(tool);
     }

@@ -2764,6 +2764,7 @@ dependencies = [
  "matrix-sdk",
  "oc-check",
  "oc-kit",
+ "percent-encoding",
  "pulldown-cmark",
  "regex",
  "reqwest 0.12.28",

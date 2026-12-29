@@ -3,7 +3,7 @@ use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -15,7 +15,7 @@ use landlock::{
     RulesetCreatedAttr, RulesetStatus, Scope,
 };
 use rustix::event::{PollFd, PollFlags, Timespec};
-use rustix::fs::{FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, WaitOptions};
 use seccompiler::{
@@ -25,9 +25,12 @@ use seccompiler::{
 use super::domain::Domain;
 use super::policy::{Policy, kernel_abi};
 use super::{Failure, LEFT_RUNNING, Op, Report, Request};
+use crate::files::numbered;
 
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const LISTING_ATTEMPTS: u32 = 1000;
+/// How many files of one name and one day are told apart.
+const NUMBERS: u32 = 1000;
 const X32: i64 = 0x4000_0000;
 const PRIO_USER: i32 = 2;
 const IOPRIO_WHO_USER: i32 = 3;
@@ -241,6 +244,9 @@ pub fn confined() -> ExitCode {
         Ok((Op::Shell { command }, workspace, _)) => shell(&command, &workspace),
         Ok((Op::Read { path, max_bytes }, workspace, _)) => return ended(read(&workspace.join(path), max_bytes)),
         Ok((Op::Write { path }, workspace, content)) => return ended(write(&workspace.join(path), &content)),
+        Ok((Op::Add { folder, name }, workspace, content)) => {
+            return ended(add(&workspace, &folder, &name, &content).map(|name| println!("{name}")));
+        }
         Err(sentence) => sentence,
     };
     let _ = control.write_all(sentence.as_bytes());
@@ -418,6 +424,51 @@ fn write(path: &Path, content: &[u8]) -> Result<(), String> {
         let _ = std::fs::remove_file(&part);
         sentence(path, &e)
     })
+}
+
+/// Every step starts from the opened folder, so a command that puts a link in its place meanwhile changes nothing.
+fn add(workspace: &Path, folder: &str, name: &str, content: &[u8]) -> Result<String, String> {
+    let failed = |e: Errno| sentence(&Path::new(folder).join(name), &e.into());
+    let workspace = File::open(workspace).map_err(|e| sentence(workspace, &e))?;
+    match rustix::fs::mkdirat(&workspace, folder, Mode::from_raw_mode(0o777)) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(e) => return Err(failed(e)),
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let within = rustix::fs::openat(&workspace, folder, flags, Mode::empty()).map_err(|e| match e {
+        Errno::NOTDIR | Errno::LOOP => {
+            format!("{folder} in the workspace is not a folder; move it away so that files can be put there.")
+        }
+        e => failed(e),
+    })?;
+    let part = format!(".kuang-{}.part", std::process::id());
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = rustix::fs::openat(&within, &part, flags, Mode::from_raw_mode(0o666)).map_err(failed)?;
+    let placed = File::from(file).write_all(content).map_err(|e| sentence(&Path::new(folder).join(name), &e));
+    let placed = placed.and_then(|()| {
+        for number in 1..=NUMBERS {
+            let name = numbered(name, number);
+            // Unlike a rename, this never replaces what is there.
+            match rustix::fs::linkat(&within, &part, &within, &name, AtFlags::empty()) {
+                Ok(()) => return Ok(name),
+                Err(Errno::EXIST) if holds(&within, &name, content) => return Ok(name),
+                Err(Errno::EXIST) => {}
+                Err(e) => return Err(failed(e)),
+            }
+        }
+        Err(format!("There are too many files named {name} in {folder}; remove some of them."))
+    });
+    let _ = rustix::fs::unlinkat(&within, &part, AtFlags::empty());
+    placed
+}
+
+/// Whether this is a file with exactly this content.
+fn holds(folder: &OwnedFd, name: &str, content: &[u8]) -> bool {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let Ok(file) = rustix::fs::openat(folder, name, flags, Mode::empty()).map(File::from) else { return false };
+    let is_as_long = file.metadata().is_ok_and(|meta| meta.is_file() && meta.len() == content.len() as u64);
+    let mut there = vec![0; if is_as_long { content.len() } else { 0 }];
+    is_as_long && file.read_exact_at(&mut there, 0).is_ok() && there == content
 }
 
 fn fill(mut file: File, content: &[u8], permissions: Option<Permissions>) -> io::Result<()> {

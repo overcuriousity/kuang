@@ -5,7 +5,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 
-use super::Flag;
+use super::{Flag, KeptFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
@@ -224,6 +224,8 @@ pub struct Turn {
     /// Without what they gave back.
     pub steps: Vec<Step>,
     pub begins: Option<Beginning>,
+    /// Those of its messages and those that its calls have sent.
+    pub files: Vec<KeptFile>,
     /// What checks say of the answer that stands, so nothing of one that was corrected.
     pub flags: Vec<Flag>,
 }

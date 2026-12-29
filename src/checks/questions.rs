@@ -11,7 +11,7 @@ use crate::error::Error;
 use crate::store::{
     self, CheckAnswer, Conversation, NewCheck, Question, Role, Run, RunKind, Step, StepKind, StepStatus,
 };
-use crate::tools::defs::{APPEND_MEMORY, SKILL, TASK, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, SEND_FILE, SKILL, TASK, WORKER_DELEGATION};
 use crate::tools::path::marked;
 use crate::tools::sha256;
 
@@ -164,11 +164,12 @@ impl Question {
             Self::ClaimedWorker => facts.offers(&[WORKER_DELEGATION]) && !facts.started_worker(),
             Self::ClaimedTask => facts.offers(&[TASK]) && !facts.changed(TASK),
             Self::ClaimedLookup => !facts.did(&LOOKUPS) && !facts.reports,
-            // A judge would take "I have noted that" for a file that was written.
+            // A judge would take "I have noted that" or "I have sent it" for a file that was written.
             Self::ClaimedChange => {
-                let noted = facts.did(&[APPEND_MEMORY]) || facts.changed(SKILL);
+                let noted = facts.did(&[APPEND_MEMORY, SEND_FILE]) || facts.changed(SKILL);
                 facts.offers(&CHANGES) && !facts.did(&CHANGES) && !noted
             }
+            Self::ClaimedFile => facts.offers(&[SEND_FILE]) && !facts.did(&[SEND_FILE]),
             Self::EmptyPromise => facts.calls.is_empty() && !only_asks(&facts.answer),
         };
         Self::ALL.into_iter().filter(is_open).collect()
@@ -181,6 +182,7 @@ impl Question {
             Self::ClaimedTask => include_str!("../../prompts/checks/claimed_task.txt"),
             Self::ClaimedLookup => include_str!("../../prompts/checks/claimed_lookup.txt"),
             Self::ClaimedChange => include_str!("../../prompts/checks/claimed_change.txt"),
+            Self::ClaimedFile => include_str!("../../prompts/checks/claimed_file.txt"),
             Self::EmptyPromise => include_str!("../../prompts/checks/empty_promise.txt"),
             Self::Objective => include_str!("../../prompts/checks/objective.txt"),
         }
@@ -203,6 +205,9 @@ impl Question {
             Self::ClaimedChange => {
                 "You said that a file was written or a command was run, but no call of a tool for this answer did that."
             }
+            Self::ClaimedFile => {
+                "You said that the user has been given a file, but no call of send_file for this answer has given them one."
+            }
             Self::EmptyPromise => "You said that you would do something now, but you called no tool.",
             Self::Objective => "Your result does not reach the objective yet.",
         }
@@ -217,6 +222,7 @@ pub fn doubt(questions: &[Question]) -> String {
         Question::ClaimedTask => "a task or reminder was set or changed",
         Question::ClaimedLookup => "something was looked up in a file, with a command or on the web",
         Question::ClaimedChange => "a file was written or a command was run",
+        Question::ClaimedFile => "a file was sent",
         Question::EmptyPromise => "what the answer says will happen now",
         Question::Objective => "the objective was reached",
     };

@@ -331,7 +331,8 @@ pub(crate) fn status(known: &[Known], now: OffsetDateTime, texts: &WorkerTexts) 
     };
     let lines: Vec<String> = recent.iter().map(line).collect();
     // An objective may have been written with outside content in view.
-    ToolOutput { text: lines.join("\n"), ok: true, outside: recent.iter().any(|worker| worker.outside) }
+    let outside = recent.iter().any(|worker| worker.outside);
+    ToolOutput { text: lines.join("\n"), ok: true, outside, file: None }
 }
 
 /// As [`state`], with what the check of the result has found. The words in capitals are those of the reports.

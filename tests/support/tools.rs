@@ -9,6 +9,7 @@ use axum::extract::Request;
 use axum::middleware::{Next, from_fn};
 use kuang::config::{Limits, Settings};
 use kuang::engine::scope::Scope;
+use kuang::files::Files;
 use kuang::memory::search::Search;
 use kuang::tools::redact::Redactor;
 use kuang::tools::{Caller, ToolOutput, Toolbox};
@@ -33,7 +34,8 @@ pub async fn tools() -> Tools {
 pub async fn tools_with(settings: &Settings) -> Tools {
     let (place, store) = (place(), super::store().await);
     let search = Arc::new(Search::new(store.store.clone(), &settings.owner, None));
-    let toolbox = Toolbox::new(store.store.clone(), search, place.sandbox.clone(), settings, Redactor::new([]));
+    let files = Files::new(place.workspace.parent().unwrap());
+    let toolbox = Toolbox::new(store.store.clone(), search, place.sandbox.clone(), files, settings, Redactor::new([]));
     Tools { toolbox, place, store, scope: Scope::chat(true, Limits::default()) }
 }
 

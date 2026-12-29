@@ -13,7 +13,7 @@ use kuang::store::{
 };
 use serde_json::json;
 use sqlx::SqlitePool;
-use support::{TestStore, store};
+use support::{TestStore, sent_file, store};
 use time::OffsetDateTime;
 
 const MATRIX: ChannelName = ChannelName::Matrix;
@@ -882,23 +882,45 @@ async fn others_are_told_of_no_approval_and_no_doubt() {
 async fn a_file_that_a_call_has_sent_is_told_before_the_answer_after_it() {
     let f = fixture().await;
     let (chat, run) = f.chat(ChatKind::Owner).await;
-    let step = f.call(run.id, "send_file", json!({"path": "moss.jpg", "caption": "Moss"})).await;
-    let file: i64 = sqlx::query_scalar(
-        "INSERT INTO files (thread_id, step_id, name, mime, bytes, sha256, created_at)
-         VALUES (?, ?, 'moss.jpg', 'image/jpeg', 3, 'ab', ?) RETURNING id",
-    )
-    .bind(run.thread_id)
-    .bind(step)
-    .bind(now())
-    .fetch_one(&f.t.pool)
-    .await
-    .unwrap();
-    f.answer(run.id, "Here it is.").await;
+    // Some servers give every call the same id.
+    let first = sent_file(&f.store, run.id, "c", "Moss", NewFile { workspace_path: None, ..file() }).await;
+    let second = sent_file(&f.store, run.id, "c", "", NewFile { name: "fern.jpg".into(), ..file() }).await;
+    f.answer(run.id, "Here they are.").await;
     f.end(run.id, RunStatus::Done, None).await;
-    assert_eq!((f.collect().await, f.collect().await), (2, 0));
-    assert_eq!(f.outbox(chat).await[0].1, Some(file));
-    assert_eq!(f.send_next(chat).await.parcel, Parcel::File { file, caption: "Moss".into() });
-    assert_eq!(f.next(chat).await.parcel, Parcel::Text { markdown: "Here it is.".into() });
+    assert_eq!((f.collect().await, f.collect().await), (3, 0));
+    assert_eq!(f.outbox(chat).await[0].1, Some(first));
+    assert_eq!(f.send_next(chat).await.parcel, Parcel::File { file: first, caption: "Moss".into() });
+    assert_eq!(f.send_next(chat).await.parcel, Parcel::File { file: second, caption: String::new() });
+    assert_eq!(f.next(chat).await.parcel, Parcel::Text { markdown: "Here they are.".into() });
+}
+
+#[tokio::test]
+async fn a_file_is_told_while_the_run_is_still_under_way_and_only_to_the_owner() {
+    for (kind, told) in [(ChatKind::Owner, 1), (ChatKind::Guest, 0)] {
+        let f = fixture().await;
+        let (_, run) = f.chat(kind).await;
+        sent_file(&f.store, run.id, "c", "Moss", file()).await;
+        assert_eq!((f.collect().await, f.collect().await), (told, 0), "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_goes_into_the_table_only_with_the_end_of_its_step() {
+    let f = fixture().await;
+    let (_, run) = f.chat(ChatKind::Owner).await;
+    let input = json!({"path": "moss.jpg"});
+    let begin = || f.store.begin_step(run.id, StepKind::Tool, StepStatus::Started, "send_file", Some("c"), &input);
+    let step = begin().await.unwrap().id;
+    let failed = StepEnd { status: StepStatus::Failed, ..done() };
+    f.store.end_step_with_file(step, failed, Vec::new(), &file()).await.unwrap_err();
+    assert_eq!(count(&f.t.pool, "files").await, 0);
+    assert!(f.store.end_step_with_file(step, done(), Vec::new(), &file()).await.unwrap());
+    // One whose step has ended already gives no second file.
+    assert!(!f.store.end_step_with_file(step, done(), Vec::new(), &file()).await.unwrap());
+    let step = begin().await.unwrap().id;
+    f.end(run.id, RunStatus::Cancelled, None).await;
+    assert!(!f.store.end_step_with_file(step, done(), Vec::new(), &file()).await.unwrap());
+    assert_eq!(count(&f.t.pool, "files").await, 1);
 }
 
 #[tokio::test]
@@ -999,7 +1021,7 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
         ("runs", "FROM messages m WHERE m.run_id = r.id AND m.id > ?3"),
         ("next_parcel", "FROM outbox WHERE chat_id = ? AND state IN"),
         ("is_told", "kind IN ('answer','correction')"),
-        ("files", "CROSS JOIN files f"),
+        ("files", "files f ON f.step_id = s.id WHERE s.run_id"),
         ("asked_elsewhere", "FROM received WHERE message_id = ?"),
         ("drop_unsent", "UPDATE outbox SET state = 'discarded', next_at"),
         ("was_sent", "OR part > 0"),

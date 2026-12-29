@@ -3,6 +3,7 @@ mod chat;
 mod checks;
 mod diff;
 pub mod errors;
+pub(crate) mod files;
 mod learned;
 mod live;
 pub mod markdown;
@@ -40,6 +41,7 @@ pub fn routes() -> Router<AppState> {
         .merge(chat::routes())
         .merge(live::routes())
         .merge(runs::routes())
+        .merge(files::routes())
         .merge(tasks::routes())
         .merge(checks::routes())
         .merge(memories::routes())

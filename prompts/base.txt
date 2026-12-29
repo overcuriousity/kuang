@@ -20,6 +20,8 @@ Your working directory is the workspace.
 - execute_shell cannot answer questions a command asks, so pass options that avoid them.
 <!-- section: guidelines requires: read_file,write_file -->
 - Before changing a file, read it with read_file; write_file replaces the whole file.
+<!-- section: guidelines requires: send_file -->
+- To give the user a file, call send_file with its path. A path in your answer gives them nothing.
 <!-- section: guidelines requires: search_web -->
 - Use search_web for facts that are recent or that you are unsure of.
 <!-- section: guidelines requires: fetch_url -->

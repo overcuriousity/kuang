@@ -139,6 +139,24 @@ A check is a step of the run whose answer it is about, made after the answer and
 - Evidence of a guest's run is not for the owner: whatever reads `checks` for a person names `user_id`.
 - `tests/support` switches the checks off, because most tests count requests or queue replies. Tests about checks switch them on.
 
+## Files
+
+`src/files.rs` names files and keeps their bytes under their hash in `<data_dir>/files`; the table `files` says which message or call each belongs to.
+
+- A name from elsewhere goes through `safe_name` wherever it is used for a file or shown, also in the terminal client, which does not trust the server with it. `mime_of` goes by the content; the name alone never makes something an image.
+- Bytes are saved first and the row later, in the transaction that needs it: `Store::accept` for a message, `Store::end_step_with_file` for a call. So a kill leaves at most bytes that nobody refers to, and a repeated call saves the same ones again.
+- Only `respond` in `src/web/files.rs` gives a file to a browser or a client. An image keeps its type; everything else is `application/octet-stream` and a download. Do not send a file as `text/html`: the kit then puts the policy of the pages in the place of the file's own, and a script in it would run as this server.
+- What goes into the workspace goes through the sandbox (`put_into_inbox`), because a command may have made a link of a folder.
+
+## A new tool
+
+- `src/tools/defs.rs`: its name in `TOOL_NAMES`, its definition and its flags. `read_only` also says that a cancelled call has certainly done nothing, `repeatable` that one can be made again after a restart.
+- `src/tools/mod.rs`: when it can be used, and the call itself.
+- `src/tools/path.rs`: `may_use` and `GUEST_TOOLS` for who has it, `NOT_FOR_WORKERS` if its calls are no work that a worker could do, `line` if its main argument has a new name. A tool that no worker has is refused in a profile by `src/config.rs`.
+- `src/checks/questions.rs`: whether a call clears or opens a question (`LOOKUPS`, `CHANGES`, `Question::open`), and `changes` if it can make another call give something else.
+- `prompts/base.txt` if the model has to be told when to use it, and `src/tools/translate.rs` if small models get its arguments wrong.
+- `src/eval/tasks.rs` and a task in `evals/tasks.toml`; `config.example.toml` and `README.md`.
+
 ## Matrix and Signal
 
 Each chat of a messenger has a thread (`chats`). What arrives is saved in `received` before anything is done with it, and what goes out in `outbox` before it is sent. So neither has to be passed on in memory, and a kill between two steps loses nothing.

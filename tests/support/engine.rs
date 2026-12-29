@@ -7,6 +7,7 @@ use kuang::checks::Judges;
 use kuang::config::Settings;
 use kuang::engine::prompt::Prompts;
 use kuang::engine::{Advance, Engine, EngineParts, Runner, recover};
+use kuang::files::Files;
 use kuang::llm::{NamedBackend, Pool};
 use kuang::memory::embed::Embedder;
 use kuang::memory::search::Search;
@@ -62,7 +63,8 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
     let store = store.store.clone();
     let redactor = Redactor::new([KEY.to_owned()]);
     let search = Arc::new(Search::new(store.clone(), &settings.owner, embedder(settings)));
-    let tools = Toolbox::new(store.clone(), search.clone(), place.sandbox.clone(), settings, redactor.clone());
+    let tools =
+        Toolbox::new(store.clone(), search.clone(), place.sandbox.clone(), files(place), settings, redactor.clone());
     let path = ToolPath::new(store.clone(), tools, settings.clone().into(), redactor.clone(), events.clone());
     let backends: Vec<_> = settings.backends.iter().map(|b| Arc::new(NamedBackend::new(b).unwrap())).collect();
     let pool = |names: &[String]| {
@@ -94,6 +96,10 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
     })
 }
 
+fn files(place: &Place) -> Files {
+    Files::new(place.workspace.parent().unwrap())
+}
+
 fn embedder(settings: &Settings) -> Option<Arc<Embedder>> {
     let redactor = Redactor::new([KEY.to_owned()]);
     settings.memory.embeddings.as_ref().map(|settings| Arc::new(Embedder::new(settings, redactor).unwrap()))
@@ -117,6 +123,7 @@ impl Fixture {
         let remembering = backends.iter().filter(|backend| asked.contains(&backend.config.name)).cloned().collect();
         Service::new(ServiceParts {
             store: self.store.store.clone(),
+            files: files(&self.place),
             engine: self.engine.clone(),
             runner: Runner::start(self.engine.clone(), open_threads),
             settings: Arc::new(self.settings.clone()),

@@ -149,7 +149,7 @@ kuang --config eval.toml eval tasks --memory both
 
 The first counts how often each judge is right about the examples that come with Kuang, which a language model has written, and about the checks that you have marked. Where Kuang runs as a service, it prints the command that reaches the data of that.
 
-The second lets the model do eighteen small tasks, with and without checks, and counts how many it gets right. The third does the same with and without memories and skills; four of the tasks need memory, so they are expected to fail without. Your own memories are not used. Both need no data and do not run as root, so beside a service give them a configuration of your own, with a key that you can read:
+The second lets the model do nineteen small tasks, with and without checks, and counts how many it gets right. The third does the same with and without memories and skills; four of the tasks need memory, so they are expected to fail without. Your own memories are not used. Both need no data and do not run as root, so beside a service give them a configuration of your own, with a key that you can read:
 
 ```toml
 [app]
@@ -173,6 +173,17 @@ A thread can differ from the configuration. `/set` lists its settings, `/set inl
 - `lite`: `on` leaves workers out, so everything is done in the answer itself. Tasks still use them.
 - `inline_rounds`: rounds of tool calls in an answer before the rest goes to a worker; 0 is no limit.
 - `plain_calls`: `on` lets the model describe tasks, workers and new skills in plain words, which a second request turns into a call. It helps small models that get many arguments wrong.
+
+## Files
+
+Ask for a file of the workspace, and Kuang gives it to you in the chat, as it is at that moment and with at most 25 MB. The page shows PNG, JPEG, GIF and WebP images; every other file is a download. The terminal names a file and how to save it, which never writes over another one:
+
+```sh
+kuang file 3
+kuang file 3 --output reports/
+```
+
+The files are kept in `files` in the data directory, so back that up together with the database. Workers and guests cannot send files.
 
 ## What commands can do
 

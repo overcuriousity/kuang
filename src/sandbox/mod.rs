@@ -27,6 +27,12 @@ pub enum Op {
     Write {
         path: PathBuf,
     },
+    /// Puts the same content into a new file in this folder of the workspace, which must be a real one, and prints its
+    /// name. Where that is taken by something else, the name gets a number.
+    Add {
+        folder: String,
+        name: String,
+    },
 }
 
 pub(crate) const LEFT_RUNNING: &str =

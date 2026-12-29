@@ -22,13 +22,14 @@ use crate::config::{Checks, Settings};
 use crate::engine::prompt::{Prompts, WorkerTexts};
 use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
+use crate::files::Files;
 use crate::llm::{NamedBackend, Pool};
 use crate::memory::embed::Embedder;
 use crate::memory::librarian::{self, Librarian, LibrarianParts};
 use crate::store::index::IndexStatus;
 use crate::store::{
-    Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, Known, Message, NewMessage, Origin, Role,
-    Run, RunStatus, Setting, SettingName, Step, StepStatus, Store, Task, TaskFilter, TaskStatus, Thread,
+    Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, KeptFile, Known, Message, NewMessage,
+    Origin, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus, Store, Task, TaskFilter, TaskStatus, Thread,
     ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer, first_answer_stands,
 };
 use crate::tools::path::{Envelope, marked};
@@ -87,6 +88,8 @@ pub struct Status {
 pub struct RunDetail {
     pub run: Run,
     pub steps: Vec<Step>,
+    /// Those of its messages and those that it has sent.
+    pub files: Vec<KeptFile>,
     /// Why a worker has its verdict, as in [`Service::worker`].
     pub reason: Option<String>,
     /// The answer of the run, as far as the model has given it. Nothing while it is being corrected.
@@ -104,6 +107,7 @@ pub struct WorkerDetail {
 
 pub struct ServiceParts {
     pub store: Store,
+    pub files: Files,
     pub engine: Arc<Engine>,
     pub runner: Runner,
     pub settings: Arc<Settings>,
@@ -554,6 +558,7 @@ impl Service {
         // The run first: an answer is saved before its run ends, so a run that is done is never without it.
         let run = store.owned_run(user.id, run).await?;
         let steps = store.steps(run.id).await?;
+        let files = store.files_of_run(&run).await?;
         let messages = store.run_messages(&run).await?;
         // Whoever follows a run relies on there being none while a second answer is written.
         let reply =
@@ -561,7 +566,16 @@ impl Service {
         let reason = store.worker(run.id).await?.and_then(|worker| self.told(worker).reason);
         let mut flags = store.flagged(&[run.id]).await?;
         flags.retain(|flag| reply.as_ref().is_some_and(|reply| reply.message == flag.message));
-        Ok(RunDetail { run, steps, reason, reply, flags })
+        Ok(RunDetail { run, steps, files, reason, reply, flags })
+    }
+
+    /// A file in a thread of the user, without its content.
+    pub async fn file(&self, user: &User, id: i64) -> Result<KeptFile, Error> {
+        self.parts.store.file(user.id, id).await
+    }
+
+    pub async fn content(&self, file: &KeptFile) -> Result<Vec<u8>, Error> {
+        self.parts.files.read(&file.sha256).await
     }
 
     /// At most [`CHECK_PAGE`] of the checks of the owner's own runs that are older than the check `before`, the newest

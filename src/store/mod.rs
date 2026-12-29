@@ -33,7 +33,7 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 pub use chats::Chat;
 pub use checks::*;
 pub use collect::Collected;
-pub use files::NewFile;
+pub use files::{KeptFile, NewFile};
 pub use firing::*;
 pub use measure::*;
 pub(crate) use messages::{answer, final_answer, first_answer_stands};

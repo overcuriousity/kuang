@@ -20,6 +20,7 @@ use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{Request, Response, StatusCode, header};
 use kuang::config::{BackendConfig, Checks, Provider, Settings};
 use kuang::state::AppState;
+use kuang::store::{NewFile, NewMessage, Role, StepKind, StepStatus, ToolCall};
 use oc_kit::config::OcConfig;
 use tower::ServiceExt;
 
@@ -29,6 +30,8 @@ pub struct App {
     pub cookie: String,
     /// As the server knows itself.
     pub host: String,
+    /// The data directory.
+    pub data: std::path::PathBuf,
     _dir: tempfile::TempDir,
     _place: sandbox::Place,
 }
@@ -70,7 +73,8 @@ pub async fn app_with(cfg: OcConfig, change: impl FnOnce(&mut Settings)) -> App 
     let service = kuang::app::service(&cfg, settings.clone(), dir.path(), pool.clone(), sandbox).unwrap();
     let (router, st) = kuang::app::build(&cfg, settings, pool, service).await.unwrap();
     let router = router.layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000))));
-    App { router, st, cookie: String::new(), host, _dir: dir, _place: place }
+    let data = dir.path().to_owned();
+    App { router, st, cookie: String::new(), host, data, _dir: dir, _place: place }
 }
 
 pub async fn signed_in() -> App {
@@ -79,7 +83,7 @@ pub async fn signed_in() -> App {
     a
 }
 
-fn now() -> time::OffsetDateTime {
+pub fn now() -> time::OffsetDateTime {
     time::OffsetDateTime::now_utc()
 }
 
@@ -90,6 +94,15 @@ impl App {
         let res = self.post("/auth/sign-in", &format!("username={name}&password=pw-{name}-12345&next=/")).await;
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         self.cookie = res.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_owned();
+    }
+
+    /// Where the tools work, which is not in the data directory of these tests.
+    pub fn workspace(&self) -> &std::path::Path {
+        &self._place.workspace
+    }
+
+    pub fn files(&self) -> kuang::files::Files {
+        kuang::files::Files::new(&self.data)
     }
 
     pub async fn send(&self, r: Request<Body>) -> Response<Body> {
@@ -126,17 +139,42 @@ pub async fn body(res: Response<Body>) -> String {
     String::from_utf8(axum::body::to_bytes(res.into_body(), 8 << 20).await.unwrap().to_vec()).unwrap()
 }
 
-/// What a step does when its work is done. False when nothing was saved.
-pub async fn end_as_done(store: &kuang::store::Store, step: i64) -> bool {
-    let end = kuang::store::StepEnd {
+fn done() -> kuang::store::StepEnd {
+    kuang::store::StepEnd {
         status: kuang::store::StepStatus::Done,
         output: "ok".into(),
         backend: None,
         usage: kuang::store::Usage::default(),
         outside: false,
         elapsed: std::time::Duration::ZERO,
+    }
+}
+
+/// What a step does when its work is done. False when nothing was saved.
+pub async fn end_as_done(store: &kuang::store::Store, step: i64) -> bool {
+    store.end_step(step, done(), Vec::new()).await.unwrap()
+}
+
+pub fn message(role: Role, content: &str) -> NewMessage {
+    NewMessage { role, content: content.into(), tool_calls: Vec::new(), call_id: None, hidden: false, outside: false }
+}
+
+/// What a call of `send_file` leaves behind. Gives the id of the file.
+pub async fn sent_file(store: &kuang::store::Store, run: i64, call: &str, caption: &str, file: NewFile) -> i64 {
+    let ask = NewMessage {
+        tool_calls: vec![ToolCall { id: call.into(), name: "send_file".into(), arguments: "{}".into() }],
+        ..message(Role::Assistant, "")
     };
-    store.end_step(step, end, Vec::new()).await.unwrap()
+    let input = serde_json::json!({});
+    let model = store.begin_step(run, StepKind::Model, StepStatus::Started, "m", None, &input).await.unwrap();
+    store.end_step(model.id, done(), vec![ask]).await.unwrap();
+    let input = serde_json::json!({"path": file.name, "caption": caption});
+    let step = store.begin_step(run, StepKind::Tool, StepStatus::Started, "send_file", Some(call), &input).await;
+    let step = step.unwrap().id;
+    let answer = NewMessage { call_id: Some(call.into()), ..message(Role::Tool, "Sent.") };
+    assert!(store.end_step_with_file(step, done(), vec![answer], &file).await.unwrap());
+    let run = store.run(run).await.unwrap();
+    store.files_of_run(&run).await.unwrap().into_iter().find(|file| file.step == Some(step)).unwrap().id
 }
 
 pub struct TestStore {

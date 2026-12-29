@@ -616,7 +616,7 @@ fn not_away(name: &str, what: &str) -> String {
 fn said(verb: &str, task: &Task, standing: &str) -> ToolOutput {
     let content = quoted(&task.content);
     let text = format!("{verb} task {}: {}{standing}.", task.id, content.trim_end_matches('.'));
-    ToolOutput { text, ok: true, outside: task.outside }
+    ToolOutput { text, ok: true, outside: task.outside, file: None }
 }
 
 /// What a change does besides what [`said`] shows of the task.
@@ -688,6 +688,7 @@ pub(crate) fn list(mut tasks: Vec<Task>, filter: TaskFilter, timezone: &str, tex
         text: shorten(&text, MAX_CHARS),
         ok: true,
         outside: tasks.iter().any(|task| task.outside || task.result_outside),
+        file: None,
     }
 }
 
