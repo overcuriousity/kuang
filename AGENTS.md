@@ -145,7 +145,8 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 
 - `Store::receive` saves messages and the position after them in one transaction. A chat whose readers have changed is another chat, with another thread.
 - The chats of the owner belong to `app.owner`, and `Store::owned_by` tells the store who that is. All others belong to the account `(guests)`, which nobody may be able to sign in to: a new way to sign in has to refuse it, and to be known to `guests_account` in `src/store/chats.rs`.
-- `Store::collect` finds what a chat is to be told, so nobody else puts answers, approvals or failures into `outbox`. It makes the whole text, with "Correction:" or the question from the web before it, because a retry has to send the same.
+- `Store::collect` finds what a chat is to be told, so nobody else puts answers, approvals or failures into `outbox`. It makes the whole text, with "Correction:" or the question from the web before it, because a retry has to send the same. If its answer says `unfinished`, it has to be called again.
+- `Store::next_parcel` drops an approval that was decided elsewhere before it had gone.
 - `chats.told_run` is the last run that needs no more looks, and only passes runs that have ended, because a reminder can have a higher number than a run under way. `chats.told_message` only saves looking at a run that has said nothing new. That nothing is told twice is up to the unique key of `outbox`.
 - `Arrived` and `Parcel` in `src/channels/mod.rs` are saved as JSON. A change of their form needs a migration.
 - In a thread with `threads.alone`, the thread of a group, the model sees only the messages of the present run.

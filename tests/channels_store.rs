@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use kuang::channels::{Arrived, ChannelName, ChatKind, Media, MediaKind, Parcel};
 use kuang::store::{
-    CheckAnswer, Judged, NewCheck, NewFile, NewMessage, NewWorker, Origin, Outgoing, ParcelKind, Parent, Question,
-    Role, Run, RunStatus, Spawned, StepEnd, StepKind, StepStatus, Store, ToolCall, Usage,
+    CheckAnswer, Collected, Judged, NewCheck, NewFile, NewMessage, NewWorker, Origin, Outgoing, ParcelKind, Parent,
+    Question, Role, Run, RunStatus, Spawned, StepEnd, StepKind, StepStatus, Store, ToolCall, Usage,
 };
 use serde_json::json;
 use sqlx::SqlitePool;
@@ -154,7 +154,7 @@ impl Fixture {
     }
 
     async fn collect(&self) -> usize {
-        self.store.collect(now(), None).await.unwrap()
+        self.store.collect(now(), None).await.unwrap().added
     }
 
     /// The kind, item, text and state of every entry of the chat.
@@ -474,9 +474,12 @@ async fn one_chat_that_cannot_be_told_is_not_in_the_way_of_another() {
         "CREATE TRIGGER no BEFORE UPDATE ON chats WHEN NEW.kind = 'owner' BEGIN SELECT RAISE(ABORT, 'no'); END",
     )
     .await;
-    assert_eq!(f.collect().await, 1);
+    let collected = f.store.collect(now(), None).await.unwrap();
+    assert_eq!(collected, Collected { added: 1, unfinished: true });
     assert_eq!(f.waiting(guest).await, [text(ParcelKind::Answer, "Fern.")]);
     f.store.collect(now(), None).await.unwrap_err();
+    execute(&f.t.pool, "DROP TRIGGER no").await;
+    assert_eq!(f.store.collect(now(), None).await.unwrap(), Collected { added: 1, unfinished: false });
 }
 
 impl Fixture {
@@ -607,12 +610,12 @@ async fn an_answer_waits_for_its_check_with_hold() {
     let f = fixture().await;
     let (chat, run) = f.chat(ChatKind::Owner).await;
     let answer = f.answer(run.id, "It is watered.").await;
-    assert_eq!(f.store.collect(now(), HOLD).await.unwrap(), 0);
+    assert_eq!(f.store.collect(now(), HOLD).await.unwrap().added, 0);
     f.check(run.id, answer, false).await;
-    assert_eq!(f.store.collect(now(), HOLD).await.unwrap(), 1);
+    assert_eq!(f.store.collect(now(), HOLD).await.unwrap().added, 1);
     f.end(run.id, RunStatus::Done, None).await;
     // The doubt comes after it.
-    assert_eq!(f.store.collect(now(), HOLD).await.unwrap(), 1);
+    assert_eq!(f.store.collect(now(), HOLD).await.unwrap().added, 1);
     let kinds: Vec<ParcelKind> = f.waiting(chat).await.into_iter().map(|(kind, _)| kind).collect();
     assert_eq!(kinds, [ParcelKind::Answer, ParcelKind::Doubt]);
 }
@@ -627,8 +630,8 @@ async fn an_answer_goes_after_thirty_seconds_without_its_check() {
         .fetch_one(&f.t.pool)
         .await
         .unwrap();
-    assert_eq!(f.store.collect(at + seconds(29), HOLD).await.unwrap(), 0);
-    assert_eq!(f.store.collect(at + seconds(30), HOLD).await.unwrap(), 1);
+    assert_eq!(f.store.collect(at + seconds(29), HOLD).await.unwrap().added, 0);
+    assert_eq!(f.store.collect(at + seconds(30), HOLD).await.unwrap().added, 1);
     assert_eq!(f.waiting(chat).await, [text(ParcelKind::Answer, "It is watered.")]);
 }
 
@@ -638,7 +641,7 @@ async fn an_answer_that_is_not_checked_does_not_wait_with_hold() {
     let (_, run) = f.chat(ChatKind::Owner).await;
     f.answer(run.id, "Moss.").await;
     f.end(run.id, RunStatus::Done, None).await;
-    assert_eq!(f.store.collect(now(), HOLD).await.unwrap(), 1);
+    assert_eq!(f.store.collect(now(), HOLD).await.unwrap().added, 1);
 }
 
 /// A reminder, as a task that fires leaves it behind.
@@ -701,9 +704,9 @@ async fn nothing_overtakes_an_answer_that_waits_for_its_check() {
     let (chat, run) = f.chat(ChatKind::Owner).await;
     let answer = f.answer(run.id, "It is watered.").await;
     remind(&f, f.thread(chat).await, "Reminder: water it").await;
-    assert_eq!(f.store.collect(now(), HOLD).await.unwrap(), 0);
+    assert_eq!(f.store.collect(now(), HOLD).await.unwrap().added, 0);
     f.check(run.id, answer, false).await;
-    assert_eq!(f.store.collect(now(), HOLD).await.unwrap(), 2);
+    assert_eq!(f.store.collect(now(), HOLD).await.unwrap().added, 2);
     let expected = [text(ParcelKind::Answer, "It is watered."), text(ParcelKind::Answer, "Reminder: water it")];
     assert_eq!(f.waiting(chat).await, expected);
 }
@@ -713,10 +716,10 @@ async fn a_correction_that_takes_long_holds_up_no_reminder() {
     let f = fixture().await;
     let (chat, run) = f.chat(ChatKind::Owner).await;
     let first = f.answer(run.id, "It is watered.").await;
-    assert_eq!(f.store.collect(now(), HOLD).await.unwrap(), 0);
+    assert_eq!(f.store.collect(now(), HOLD).await.unwrap().added, 0);
     f.check(run.id, first, true).await;
     remind(&f, f.thread(chat).await, "Reminder: water it").await;
-    assert_eq!(f.store.collect(now(), HOLD).await.unwrap(), 1);
+    assert_eq!(f.store.collect(now(), HOLD).await.unwrap().added, 1);
     // Without another answer the first one stands, although a later message has been told.
     f.end(run.id, RunStatus::Done, None).await;
     f.store.collect(now(), HOLD).await.unwrap();
@@ -733,6 +736,26 @@ async fn a_failed_run_without_an_answer_is_told_in_the_words_of_the_web() {
     assert_eq!((f.collect().await, f.collect().await), (1, 0));
     let expected = (ParcelKind::Failure, Some(run.id), "The model returned nothing.".into(), "waiting".into());
     assert_eq!(f.outbox(chat).await, [expected]);
+}
+
+#[tokio::test]
+async fn an_answer_that_a_later_call_has_outdated_is_not_sent_before_the_failure() {
+    for (sent, status) in [(false, RunStatus::Failed), (true, RunStatus::Failed), (false, RunStatus::Cancelled)] {
+        let f = fixture().await;
+        let (chat, run) = f.chat(ChatKind::Owner).await;
+        let first = f.answer(run.id, "It is not watered.").await;
+        f.collect().await;
+        if sent {
+            f.send_next(chat).await;
+        }
+        f.check(run.id, first, true).await;
+        f.call(run.id, "execute_shell", json!({"command": "water"})).await;
+        f.end(run.id, status, (status == RunStatus::Failed).then_some("It broke.")).await;
+        f.collect().await;
+        let failure = (status == RunStatus::Failed).then(|| text(ParcelKind::Failure, "It broke."));
+        assert_eq!(f.waiting(chat).await, failure.into_iter().collect::<Vec<_>>());
+        assert_eq!(f.outbox(chat).await[0].3, if sent { "sent" } else { "discarded" });
+    }
 }
 
 #[tokio::test]
@@ -813,6 +836,30 @@ async fn the_owner_is_asked_about_calls_of_the_chat_and_of_its_workers() {
     let entry = f.outbox(chat).await.remove(1);
     assert_eq!((entry.0, entry.1), (ParcelKind::Approval, Some(step)));
     assert!(entry.2.starts_with(&format!("Worker {worker} asks for approval.\n\n```\nexecute_shell\ncommand: ls\n")));
+}
+
+#[tokio::test]
+async fn an_approval_that_was_decided_elsewhere_is_discarded_and_holds_up_nothing() {
+    for allowed in [true, false] {
+        let f = fixture().await;
+        let (chat, run) = f.chat(ChatKind::Owner).await;
+        let step = f.waiting_call(run.id, &json!({"command": "ls"}), None).await;
+        f.collect().await;
+        let asked = f.next(chat).await;
+        assert_eq!(asked.kind, ParcelKind::Approval);
+        f.store.send_later(asked.id, now() + seconds(600), "It is away.").await.unwrap();
+        remind(&f, f.thread(chat).await, "Reminder: water it").await;
+        f.collect().await;
+        assert_eq!(f.store.next_parcel(chat, now()).await.unwrap(), None, "it still waits for an answer");
+        if allowed {
+            assert!(f.store.approve_step(step).await.unwrap());
+        } else {
+            f.store.decline_step(step, "No.").await.unwrap();
+        }
+        assert_eq!(f.next(chat).await.parcel, Parcel::Text { markdown: "Reminder: water it".into() });
+        let states: Vec<String> = f.outbox(chat).await.into_iter().map(|(.., state)| state).collect();
+        assert_eq!(states, ["discarded", "waiting"]);
+    }
 }
 
 #[tokio::test]
@@ -968,7 +1015,7 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
         let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&f.t.pool).await.unwrap();
         for (.., step) in plan {
             // There are as many chats as people, and the two indexes have only what is open.
-            let few = ["SCAN c", "INDEX received_new", "INDEX runs_open"].iter().any(|part| step.contains(part));
+            let few = step == "SCAN c" || ["INDEX received_new", "INDEX runs_open"].iter().any(|i| step.contains(i));
             assert!(!step.starts_with("SCAN") || few, "{name}: {step}");
             // From some number on, which is most of the table when the chat has been quiet for long.
             assert!(!step.contains("rowid>"), "{name}: {step}");

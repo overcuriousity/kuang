@@ -18,7 +18,8 @@ impl Store {
         self.conversation(run.thread_id, run.id).await
     }
 
-    /// The whole thread, with what is still queued in it.
+    /// The whole thread, with what is still queued in it. Of one whose runs are alone it has no messages, because the
+    /// next run is given none of those that are there.
     pub async fn thread_context(&self, thread: i64) -> Result<Conversation, Error> {
         self.conversation(thread, i64::MAX).await
     }

@@ -332,7 +332,7 @@ async fn a_stage_four_database_keeps_everything() {
     let store = kuang::store::Store::new(pool.clone()).owned_by("alice");
     assert_eq!(store.context(&store.run(6).await.unwrap()).await.unwrap().messages.len(), 3);
     // Nobody is told in a messenger of what was there before.
-    assert_eq!(store.collect(time::OffsetDateTime::now_utc(), None).await.unwrap(), 0);
+    assert_eq!(store.collect(time::OffsetDateTime::now_utc(), None).await.unwrap().added, 0);
     assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&pool).await.unwrap().is_empty());
 }
 

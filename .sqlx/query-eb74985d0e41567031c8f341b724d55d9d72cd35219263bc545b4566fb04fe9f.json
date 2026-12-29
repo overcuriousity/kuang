@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", kind AS \"kind: ParcelKind\", content AS \"content: Json<Parcel>\", part AS \"part: u32\",\n                      tries AS \"tries: u32\", next_at AS \"next_at: OffsetDateTime\",\n                      created_at AS \"created_at: OffsetDateTime\"\n               FROM outbox WHERE chat_id = ? AND state IN ('waiting','sending') ORDER BY id LIMIT 1",
+  "query": "SELECT id AS \"id!\", kind AS \"kind: ParcelKind\", content AS \"content: Json<Parcel>\",\n                          part AS \"part: u32\", tries AS \"tries: u32\", next_at AS \"next_at: OffsetDateTime\",\n                          created_at AS \"created_at: OffsetDateTime\",\n                          kind = 'approval' AND NOT EXISTS\n                            (SELECT 1 FROM steps s WHERE s.id = item AND s.status = 'waiting') AS \"is_settled!: bool\"\n                   FROM outbox WHERE chat_id = ? AND state IN ('waiting','sending') ORDER BY id LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -79,6 +79,12 @@
             "name": "created_at"
           }
         }
+      },
+      {
+        "name": "is_settled!: bool",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -91,8 +97,9 @@
       false,
       false,
       true,
+      false,
       false
     ]
   },
-  "hash": "ea744a1330c8480c7963d9bcafb65f31216418df4cb5747a7e411b38d033f1d4"
+  "hash": "eb74985d0e41567031c8f341b724d55d9d72cd35219263bc545b4566fb04fe9f"
 }

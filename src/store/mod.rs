@@ -4,6 +4,7 @@ pub mod changes;
 mod chats;
 mod checks;
 mod clean_files;
+mod collect;
 pub mod drafts;
 mod files;
 mod firing;
@@ -31,6 +32,7 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 
 pub use chats::Chat;
 pub use checks::*;
+pub use collect::Collected;
 pub use files::NewFile;
 pub use firing::*;
 pub use measure::*;
