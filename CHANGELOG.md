@@ -38,6 +38,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - The tool `send_file` gives you a file from the workspace, of up to 25 MB, in your own conversations. The chat page shows images and offers every other file as a download, `kuang chat` names each file and `kuang file` saves it. The API has `/files/{id}`, and a run lists its `files`. They are kept in `files` in the data directory, so include that in your backups. `send_file = "ask"` under `[app.tools]` asks you before each one.
 - A check asks whether an answer claims to have sent a file that was not sent.
 - `/memory` says how many memories and skills there are and whether search by meaning works, and `/rebuild-index` makes the search index again. After the update, earlier messages are indexed in the background.
+- The logo 况: in the top bar, as the icon of the browser tab and of a bookmark on the home screen, and in the terminal client.
 
 ### Changed
 

@@ -2509,9 +2509,9 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "iso8601"
-version = "0.6.10"
+version = "0.6.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b82e63cb1bc0738a03ca786f308e60f9b98c5792a0451a4a68635535917aa621"
+checksum = "80cd5320b02209856fef98f1e6db3aa40887e763e62260ae140fa47d4548ce1a"
 dependencies = [
  "nom 8.0.0",
 ]
@@ -2844,7 +2844,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
- "toml 0.8.23",
+ "toml 1.2.3+spec-1.1.0",
  "tower",
  "tower-sessions",
  "tracing",

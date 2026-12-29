@@ -489,7 +489,7 @@ async fn a_conversation_goes_on_until_ctrl_c_at_the_prompt() {
     let s = setup().await;
     let mut terminal = Terminal::open(&s, "chat --thread garden");
     terminal.wait_for("> ").await;
-    assert!(terminal.shown().contains("· Thread garden."), "{}", terminal.shown());
+    assert!(terminal.shown().contains("· 况 Thread garden."), "{}", terminal.shown());
     s.model.reply(text("The first answer."));
     terminal.type_in("one\n");
     terminal.wait_for("The first answer.\n").await;

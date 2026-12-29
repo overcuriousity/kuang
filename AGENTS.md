@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Kuang is a personal agent for one owner, used through a web chat and a terminal client.
+Kuang is a cybernetically evolving inference harness with one owner, used through a web chat and a terminal client.
 
 ## Rules
 
