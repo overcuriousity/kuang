@@ -156,7 +156,8 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
 }
 
 /// What a page is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum Area {
     Memories,
     /// With their versions.

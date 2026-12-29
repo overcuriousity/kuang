@@ -115,6 +115,22 @@ pub enum WhyItWaits {
     TakenBack,
 }
 
+impl WhyItWaits {
+    /// For the owner.
+    pub fn in_words(self) -> &'static str {
+        match self {
+            Self::Draft => "because Kuang has drafted it by itself",
+            Self::InUseFromOutside => "because the version in use was written with outside content in view",
+            Self::ReadFromOutside => {
+                "because a skill that was written with outside content in view was read before it was written"
+            }
+            Self::Outside => "because outside content was in view when it was written",
+            Self::InUseOfOwner => "because the version in use is yours",
+            Self::TakenBack => "because you have undone its approval",
+        }
+    }
+}
+
 /// A run that has read a skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reader {

@@ -136,7 +136,7 @@ struct View {
     id: i64,
     text: Html,
     /// Why it waits.
-    why: Option<&'static str>,
+    why: Option<String>,
     /// Unless that is clear from where it stands.
     state: Option<&'static str>,
     origin: &'static str,
@@ -181,17 +181,14 @@ impl View {
     /// `is_off`: memory is, so it can only be looked at and taken away.
     fn new(detail: MemoryDetail, timezone: &str, is_off: bool) -> Self {
         let MemoryDetail { memory, instead_of, merge } = detail;
+        let why = memory.why_it_waits().map(|why| format!("Waits for you, {why}."));
         let Memory { id, content, state, source, stated, outside, replaced_by, run_id, quote, created_at } = memory;
         let waits = state == MemoryState::Waiting;
         let is_active = state == MemoryState::Active;
         Self {
             id,
             text: visible(&content),
-            why: waits.then_some(if outside {
-                "Waits for you, because outside content was in view when it was written."
-            } else {
-                "Waits for you."
-            }),
+            why: waits.then(|| why.unwrap_or_else(|| "Waits for you.".to_owned())),
             state: (!waits && !is_active).then(|| state_name(state)),
             origin: origin(source),
             created: shown(created_at, timezone, "%Y-%m-%d %H:%M"),

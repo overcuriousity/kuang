@@ -281,6 +281,37 @@ impl Server {
         self.read("/tasks", if all { &[("status", "all")] } else { &[] }).await
     }
 
+    /// For what is about memories and skills. `about` names what the path is of, such as `memory 3`: only the server
+    /// knows whether there is one.
+    pub(super) async fn learned(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+        about: Option<&str>,
+    ) -> Result<Value, Error> {
+        let answered = match self.call(method, path, query, body, Some(ANSWER)).await {
+            Ok(response) => self.json(response).await,
+            Err(error) => Err(error),
+        };
+        let Err(Error::Refused { status: 404, .. }) = answered else { return answered };
+        // An older server does not know the address itself.
+        match (about, self.read::<Value>("/skills", &[]).await) {
+            (_, Err(Error::Refused { status: 404, .. })) | (None, _) => Err(self.other_version()),
+            (Some(about), Ok(_)) => Err(Error::Failed(format!("There is no {about}."))),
+            (_, Err(error)) => Err(error),
+        }
+    }
+
+    fn other_version(&self) -> Error {
+        Error::Failed(format!("{} runs another version of Kuang; --json shows its answer.", self.name()))
+    }
+
+    pub(super) fn understood<T: DeserializeOwned>(&self, answer: Value) -> Result<T, Error> {
+        serde_json::from_value(answer).map_err(|_| self.other_version())
+    }
+
     /// Answers once nothing works on the run any more.
     pub(super) async fn cancel(&self, run: i64) -> Result<(), Error> {
         self.call(Method::POST, &format!("/runs/{run}/cancel"), &[], None, Some(ANSWER)).await.map(drop)

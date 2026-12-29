@@ -47,6 +47,14 @@ pub struct Memory {
     pub created_at: OffsetDateTime,
 }
 
+impl Memory {
+    /// For the owner. Nothing when it does not wait, or only because the approval was taken back.
+    pub fn why_it_waits(&self) -> Option<&'static str> {
+        (self.state == MemoryState::Waiting && self.outside)
+            .then_some("because outside content was in view when it was written")
+    }
+}
+
 /// The content is redacted, and has passed [`crate::memory::valid::memory`].
 #[derive(Debug, Clone)]
 pub struct NewMemory {

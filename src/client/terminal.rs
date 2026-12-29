@@ -13,10 +13,12 @@ use rustix::event::{self, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
 use rustix::termios::{self, LocalModes, OptionalActions, QueueSelector, Termios};
 use serde_json::Value;
+use time::OffsetDateTime;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use super::{Error, INTERRUPTED};
+use crate::engine::prompt::{shown, zoned};
 use crate::tools::path::{UNSEEN, escaped};
 
 /// How often the terminal is looked at while a line is waited for.
@@ -37,6 +39,32 @@ pub fn clean(text: &str) -> Cow<'_, str> {
 
 pub(super) fn one_line(text: &str) -> String {
     clean(&text.split_whitespace().collect::<Vec<_>>().join(" ")).into_owned()
+}
+
+/// A time in the time zone of the server.
+pub(super) fn local(time: OffsetDateTime, timezone: &str) -> String {
+    let (_, name) = zoned(time, timezone);
+    format!("{} {name}", shown(time, timezone, "%Y-%m-%d %H:%M"))
+}
+
+/// Rows below each other. The last column is as long as it is.
+pub(super) fn aligned<const COLUMNS: usize>(rows: &[[String; COLUMNS]]) -> String {
+    let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or_default();
+    let mut widths: [usize; COLUMNS] = std::array::from_fn(width);
+    if let Some(last) = widths.last_mut() {
+        *last = 0;
+    }
+    let line = |row: &[String; COLUMNS]| {
+        let cells: Vec<String> = row.iter().zip(widths).map(|(cell, width)| format!("{cell:<width$}")).collect();
+        format!("{}\n", cells.join("  "))
+    };
+    rows.iter().map(line).collect()
+}
+
+/// A text that the owner has to judge, with nothing hidden. It is indented, so that none of its lines can be taken for
+/// one of Kuang.
+pub(super) fn quoted(text: &str) -> String {
+    escaped(text).lines().map(|line| format!("  {line}\n")).collect()
 }
 
 /// The line of a call as it is typed at a prompt: `execute_shell: ls -la` without the colon.

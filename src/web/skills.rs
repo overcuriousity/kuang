@@ -21,7 +21,7 @@ use crate::service::learned::{SkillAction, VersionAction, WaitingVersion};
 use crate::state::AppState;
 use crate::store::Verdict;
 use crate::store::changes::Area;
-use crate::store::skills::{Reader, Skill, SkillVersion, VersionState, Versioned, WhyItWaits};
+use crate::store::skills::{Reader, Skill, SkillVersion, VersionState, Versioned};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -151,16 +151,7 @@ impl WaitingView {
             id: version.id,
             name: skill.name,
             number: version.version,
-            why: match why {
-                WhyItWaits::Draft => "because Kuang has drafted it by itself",
-                WhyItWaits::InUseFromOutside => "because the version in use was written with outside content in view",
-                WhyItWaits::ReadFromOutside => {
-                    "because a skill that was written with outside content in view was read before it was written"
-                }
-                WhyItWaits::Outside => "because outside content was in view when it was written",
-                WhyItWaits::InUseOfOwner => "because the version in use is yours",
-                WhyItWaits::TakenBack => "because you have undone its approval",
-            },
+            why: why.in_words(),
             made_of,
             created: shown(version.created_at, timezone, "%Y-%m-%d %H:%M"),
             origin: origin(version.source),

@@ -10,6 +10,7 @@ use utoipa::{IntoParams, PartialSchema, ToSchema};
 
 use crate::config::Checks;
 use crate::service::{self, RunDetail, Service, WorkerDetail};
+use crate::store::index::IndexStatus;
 use crate::store::{
     Check, CheckAnswer, CheckFilter, Judged, Message, OnlyChecks, Origin, Question, Role, Run, RunStatus, Setting,
     Step, StepKind, StepStatus, Task, TaskFilter, TaskMode, TaskStatus, Thread, ToolCall, Verdict, Workflow,
@@ -702,6 +703,8 @@ pub(super) struct StatusView {
     pub(super) context_used: u32,
     pub(super) context_size: u32,
     pub(super) open_runs: u32,
+    /// Nothing for a guest, and when memory and skills are off.
+    pub(super) memory: Option<IndexStatus>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -746,6 +749,7 @@ impl From<service::Status> for StatusView {
             context_used: s.context_used,
             context_size: s.context_size,
             open_runs: s.open_runs,
+            memory: s.memory,
         }
     }
 }

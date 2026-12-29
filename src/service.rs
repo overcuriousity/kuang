@@ -910,13 +910,8 @@ impl fmt::Display for Status {
         writeln!(f, "Checks: {}", self.checks.in_words())?;
         writeln!(f, "Context: {} of {} tokens", self.context_used, self.context_size)?;
         write!(f, "Open runs: {}", self.open_runs)?;
-        if let Some(IndexStatus { memories, skills, waiting, .. }) = self.memory {
-            let memories = memories.map(|count| match count {
-                1 => "1 memory".to_owned(),
-                _ => format!("{count} memories"),
-            });
-            let there: Vec<String> = memories.into_iter().chain(skills.map(|count| counted(count, "skill"))).collect();
-            write!(f, "\nMemory: {}, {waiting} waiting for your approval", there.join(", "))?;
+        if let Some(memory) = &self.memory {
+            write!(f, "\nMemory: {}", memory.in_words())?;
         }
         Ok(())
     }

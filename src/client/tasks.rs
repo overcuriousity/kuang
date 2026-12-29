@@ -6,8 +6,7 @@ use time::OffsetDateTime;
 use super::Error;
 use super::config::Login;
 use super::http::Server;
-use super::terminal::{Screen, one_line, safe_json};
-use crate::engine::prompt::{shown, zoned};
+use super::terminal::{Screen, aligned, local, one_line, safe_json};
 
 #[derive(Deserialize)]
 struct Task {
@@ -28,9 +27,7 @@ pub(super) async fn tasks(all: bool, json: bool) -> Result<(), Error> {
     if json {
         return screen.print(&format!("{}\n", safe_json(&answer)));
     }
-    let tasks: Vec<Task> = serde_json::from_value(answer).map_err(|_| {
-        Error::Failed(format!("{} runs another version of Kuang; --json shows its answer.", server.name()))
-    })?;
+    let tasks: Vec<Task> = server.understood(answer)?;
     if tasks.is_empty() {
         let sentence = if all { "There are no tasks.\n" } else { "There are no active or paused tasks.\n" };
         return screen.print(sentence);
@@ -45,13 +42,5 @@ fn table(tasks: &[Task]) -> String {
         let mark = if task.outside { ", from outside text" } else { "" };
         [task.id.to_string(), format!("{}{mark}", one_line(&task.status)), one_line(&next), one_line(&task.content)]
     }));
-    let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or_default();
-    let (number, state, next) = (width(0), width(1), width(2));
-    let line = |[a, b, c, d]: &[String; 4]| format!("{a:<number$}  {b:<state$}  {c:<next$}  {d}\n");
-    rows.iter().map(line).collect()
-}
-
-fn local(time: OffsetDateTime, timezone: &str) -> String {
-    let (_, name) = zoned(time, timezone);
-    format!("{} {name}", shown(time, timezone, "%Y-%m-%d %H:%M"))
+    aligned(&rows)
 }

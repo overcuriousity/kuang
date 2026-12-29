@@ -4,8 +4,10 @@
 //! With content from outside in view, the model may only repeat what that wants it to save. So nothing it writes then
 //! is used without the owner's yes, and only what code has found in the owner's own message is.
 
+use serde::Serialize;
 use serde_json::{Map, Value};
 use time::{Duration, OffsetDateTime};
+use utoipa::ToSchema;
 
 use crate::engine::known::PART_OF_CONTEXT;
 use crate::engine::prompt::MemoryList;
@@ -235,7 +237,8 @@ pub struct FoundMessage {
 }
 
 /// Whose words a passage has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum Speaker {
     User,
     /// Of the user, so nothing that the user says.

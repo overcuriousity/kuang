@@ -2,8 +2,10 @@
 //! Both can be made again from the rows they are of.
 
 use futures_util::TryStreamExt;
+use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 use time::OffsetDateTime;
+use utoipa::ToSchema;
 
 use super::{Role, Store};
 use crate::error::Error;
@@ -28,7 +30,7 @@ const COMMON: i64 = 4;
 const MOST_BYTES: usize = 1_000_000;
 
 /// What there is to find, and what is still to be done for that.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct IndexStatus {
     /// Active ones. Nothing when memory is off.
     pub memories: Option<u32>,
@@ -40,6 +42,18 @@ pub struct IndexStatus {
     pub missing_vectors: u32,
     /// Memories and versions of skills that the owner has not decided about.
     pub waiting: u32,
+}
+
+impl IndexStatus {
+    /// `2 memories, 1 skill, 0 waiting for your approval`
+    pub fn in_words(&self) -> String {
+        let count = |count: Option<u32>, one: &str, many: &str| {
+            count.map(|count| format!("{count} {}", if count == 1 { one } else { many }))
+        };
+        let there = [count(self.memories, "memory", "memories"), count(self.skills, "skill", "skills")];
+        let waiting = Some(format!("{} waiting for your approval", self.waiting));
+        there.into_iter().chain([waiting]).flatten().collect::<Vec<_>>().join(", ")
+    }
 }
 
 /// Which messages are looked through.

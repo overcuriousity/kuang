@@ -88,7 +88,7 @@ fn place_of(area: Area, change: i64) -> String {
 /// `from` is the first change that is shown. Without it, that is the newest.
 pub(super) async fn log(st: &AppState, ctx: &Ctx, area: Area, from: Option<i64>) -> Result<Html, OcError> {
     let before = from.and_then(|from| from.checked_add(1));
-    let (changes, older) = st.service.changes(&ctx.user, area, before).await.map_err(owners_only)?;
+    let (changes, older) = st.service.changes(&ctx.user, Some(area), before).await.map_err(owners_only)?;
     let older = changes
         .last()
         .filter(|_| older)

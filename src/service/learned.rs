@@ -17,6 +17,8 @@ use crate::tools::memory::FoundMessage;
 use crate::tools::path::flat;
 
 const NO_MEMORY: &str = "Memory and skills are off in the configuration.";
+const MEMORY_OFF: &str = "Memory is off in the configuration, so nothing was saved.";
+const SKILLS_OFF: &str = "Skills are off in the configuration, so nothing was saved.";
 /// How many memories one request gives.
 pub const MEMORY_PAGE: u32 = 20;
 /// How many changes one request gives.
@@ -231,6 +233,7 @@ impl Service {
     /// Refused with a sentence when the text is no memory.
     pub async fn add_memory(&self, user: &User, text: &str) -> Result<SavedMemory, Error> {
         self.check_owner(user)?;
+        check_on(self.parts.settings.memory.enabled, MEMORY_OFF)?;
         let new = NewMemory {
             content: self.fit_for_memory(text)?,
             source: Source::Owner,
@@ -247,6 +250,7 @@ impl Service {
     /// Puts the text in the place of the memory.
     pub async fn edit_memory(&self, user: &User, id: i64, text: &str) -> Result<SavedMemory, Error> {
         self.memory(user, id).await?;
+        check_on(self.parts.settings.memory.enabled, MEMORY_OFF)?;
         let (store, now) = (&self.parts.store, OffsetDateTime::now_utc());
         let content = self.fit_for_memory(text)?;
         let before = store.newest_change().await?;
@@ -310,10 +314,19 @@ impl Service {
     }
 
     /// At most [`CHANGE_PAGE`] that are older than the change `before`, the newest first, and whether there are older
-    /// ones.
-    pub async fn changes(&self, user: &User, area: Area, before: Option<i64>) -> Result<(Vec<Logged>, bool), Error> {
+    /// ones. Without an area, those of both.
+    pub async fn changes(
+        &self,
+        user: &User,
+        area: Option<Area>,
+        before: Option<i64>,
+    ) -> Result<(Vec<Logged>, bool), Error> {
         self.check_owner(user)?;
-        let mut changes = self.parts.store.changes_in(area, CHANGE_PAGE + 1, before).await?;
+        let (store, limit) = (&self.parts.store, CHANGE_PAGE + 1);
+        let mut changes = match area {
+            Some(area) => store.changes_in(area, limit, before).await?,
+            None => store.changes(limit, before).await?,
+        };
         let older = changes.len() > CHANGE_PAGE as usize;
         changes.truncate(CHANGE_PAGE as usize);
         let mut logged = Vec::with_capacity(changes.len());
@@ -418,6 +431,7 @@ impl Service {
         documentation: &str,
     ) -> Result<(Skill, Option<i64>), Error> {
         self.check_owner(user)?;
+        check_on(self.parts.settings.skills.enabled, SKILLS_OFF)?;
         let new = self.fit_for_skill(name, summary, documentation)?;
         if let Some(skill) = self.parts.store.skill(&new.name).await?.filter(Skill::is_active) {
             let is_same = |version: &SkillVersion| {
@@ -444,6 +458,7 @@ impl Service {
         documentation: &str,
     ) -> Result<(Skill, Option<i64>), Error> {
         let skill = self.skill(user, name).await?;
+        check_on(self.parts.settings.skills.enabled, SKILLS_OFF)?;
         if !skill.is_active() {
             return Err(too_late(&format!("The skill {}", skill.name)));
         }
@@ -514,6 +529,11 @@ impl Service {
         self.parts.store.owned_run(user.id, run).await?;
         self.parts.store.given_to(run).await
     }
+}
+
+/// What nobody will read is not saved.
+fn check_on(is_on: bool, sentence: &str) -> Result<(), Error> {
+    if is_on { Ok(()) } else { Err(OcError::Conflict(sentence.to_owned()).into()) }
 }
 
 fn too_late(name: &str) -> Error {

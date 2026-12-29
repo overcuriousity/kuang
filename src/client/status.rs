@@ -7,6 +7,7 @@ use super::config::Login;
 use super::http::Server;
 use super::terminal::{Screen, one_line, safe_json};
 use crate::config::Checks;
+use crate::store::index::IndexStatus;
 
 #[derive(Deserialize)]
 struct Status {
@@ -18,6 +19,8 @@ struct Status {
     context_used: u32,
     context_size: u32,
     open_runs: u32,
+    /// An older server says nothing of it.
+    memory: Option<IndexStatus>,
 }
 
 #[derive(Deserialize)]
@@ -41,9 +44,7 @@ pub(super) async fn status(json: bool) -> Result<(), Error> {
     if json {
         return screen.print(&format!("{}\n", safe_json(&answer)));
     }
-    let status: Status = serde_json::from_value(answer).map_err(|_| {
-        Error::Failed(format!("{} runs another version of Kuang; --json shows its answer.", server.name()))
-    })?;
+    let status: Status = server.understood(answer)?;
     screen.print(&status.text())
 }
 
@@ -58,6 +59,7 @@ impl Status {
         lines.extend(self.checks.as_ref().map(|checks| format!("Checks: {}", checks.in_words())));
         lines.push(format!("Context: {} of {} tokens", self.context_used, self.context_size));
         lines.push(format!("Open runs: {}", self.open_runs));
+        lines.extend(self.memory.as_ref().map(|memory| format!("Memory: {}", memory.in_words())));
         lines.iter().map(|line| one_line(line) + "\n").collect()
     }
 }
