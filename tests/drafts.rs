@@ -12,7 +12,7 @@ use kuang::config::Embeddings;
 use kuang::llm::{NamedBackend, Pool};
 use kuang::memory::draft::{DraftParts, Drafts};
 use kuang::memory::embed::Embedder;
-use kuang::memory::librarian::{Did, Job};
+use kuang::memory::librarian::{Did, Doubts, Job, Vectors};
 use kuang::store::changes::Undone;
 use kuang::store::drafts::{Confirmed, Drafted, Group};
 use kuang::store::index::Indexed;
@@ -53,11 +53,13 @@ struct Bench {
     t: TestStore,
     server: ModelServer,
     has_embeddings: bool,
+    doubts: Doubts,
     context_size: u32,
 }
 
 async fn bench() -> Bench {
-    Bench { t: store().await, server: ModelServer::start().await, has_embeddings: false, context_size: 32_768 }
+    let (t, server) = (store().await, ModelServer::start().await);
+    Bench { t, server, has_embeddings: false, doubts: Doubts::default(), context_size: 32_768 }
 }
 
 fn embeddings(base_url: Url) -> Embeddings {
@@ -115,6 +117,7 @@ impl Bench {
             store: self.t.store.clone(),
             owner: "alice".into(),
             embedder: self.has_embeddings.then_some(embedder),
+            doubts: self.doubts.clone(),
             backends: Pool::new(vec![Arc::new(NamedBackend::new(&backend).unwrap())]),
             prompt: PROMPT.to_owned(),
             redactor,
@@ -260,6 +263,26 @@ impl Bench {
 
     async fn index(&self) {
         while self.t.store.index_runs("alice", 2).await.unwrap() {}
+    }
+
+    /// Asks an endpoint for the vectors that are missing, which refuses all of them.
+    async fn refuse_vectors(&self) {
+        self.index().await;
+        let endpoint = ModelServer::start().await;
+        endpoint.follow(|body| match body["input"][0].as_str() {
+            Some("test") => one_meaning(body),
+            _ => (std::time::Duration::ZERO, Reply::Status(400, "{}".into())),
+        });
+        let embedder = Embedder::new(&embeddings(endpoint.url()), Redactor::new([])).unwrap();
+        let kinds = vec![Indexed::Run];
+        let job = Vectors::new(self.t.store.clone(), Arc::new(embedder), kinds, self.doubts.clone());
+        while job.next(NOW).await.unwrap() != Did::Nothing {}
+    }
+
+    async fn set_vectors(&self, runs: &[i64], vectors: &[[f32; 2]]) {
+        for (run, vector) in runs.iter().zip(vectors) {
+            self.t.store.set_vector(Indexed::Run, *run, MODEL, vector).await.unwrap();
+        }
     }
 }
 
@@ -950,6 +973,16 @@ async fn short_requests_are_alike_if_they_name_the_same_thing() {
             "Find the cheapest hotel in Vienna",
         ],
         ["Stop the music", "Start the washing machine", "Start a search for giraffes"],
+        ["Download https://github.com/", "Translate https://nature.com/", "Print https://example.com/"],
+        ["Download www.kernel.org", "Translate www.debian.org", "Print www.gnu.org"],
+        ["Don't stop", "Don't do that", "Don't stop"],
+        ["It won't"; 3],
+        ["It isn't"; 3],
+        ["It doesn't"; 3],
+        ["It didn't"; 3],
+        ["Fix it"; 3],
+        ["The others"; 3],
+        ["進めて"; 3],
     ] {
         assert!(!are_alike(different).await, "{different:?}");
     }
@@ -973,17 +1006,17 @@ async fn what_changes_while_the_server_runs_is_noticed() {
     b.has_embeddings = true;
     let job = b.job();
     let mut runs = b.runs(&SAVES[..2]).await;
+    b.refuse_vectors().await;
     let wants = async || job.wants_model(NOW).await.unwrap();
     assert!(!wants().await);
     runs.push(b.run(SAVES[2]).await);
+    b.refuse_vectors().await;
     assert!(wants().await, "one more");
     b.judge(runs[0], Verdict::NotMet).await;
     assert!(!wants().await, "one less");
     b.judge(runs[0], Verdict::Met).await;
     assert!(wants().await, "it is back");
-    for (run, vector) in runs.iter().zip([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]]) {
-        b.t.store.set_vector(Indexed::Run, *run, MODEL, &vector).await.unwrap();
-    }
+    b.set_vectors(&runs, &[[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]]).await;
     assert!(!wants().await, "by their vectors they are not alike");
     b.sql("DELETE FROM vectors WHERE item > ?", 0).await;
     assert!(wants().await);
@@ -1000,14 +1033,37 @@ async fn with_vectors_their_meaning_says_what_is_alike() {
         let mut runs = b.runs(&aims).await;
         // The newest is the one that the others are compared with.
         runs.reverse();
-        for (run, vector) in runs.iter().zip(vectors) {
-            b.t.store.set_vector(Indexed::Run, *run, MODEL, &vector).await.unwrap();
-        }
+        b.set_vectors(&runs, &vectors).await;
         assert_eq!(b.job().wants_model(NOW).await.unwrap(), alike, "{aims:?}");
-        // Without them, or with those of another model, words have to do.
+        // Those of another model are made anew. Where that cannot be done, words have to do.
         b.sql("UPDATE vectors SET model = 'other' WHERE item > ?", 0).await;
+        assert!(!b.job().wants_model(NOW).await.unwrap(), "{aims:?}");
+        b.refuse_vectors().await;
         assert_eq!(b.job().wants_model(NOW).await.unwrap(), !alike, "{aims:?}");
     }
+}
+
+#[tokio::test]
+async fn runs_are_compared_once_they_have_the_vectors_that_can_be_made() {
+    let mut b = bench().await;
+    b.has_embeddings = true;
+    let job = b.job();
+    let used = b.runs(&["Sichere die Daten", "Back up our tables", "Dump everything"]).await;
+    b.set_vectors(&used, &[[1.0, 0.0]; 3]).await;
+    b.server.reply(skill(NAME, STEPS));
+    assert_eq!(b.finish().await, 1);
+    let wants = async || job.wants_model(NOW).await.unwrap();
+
+    let runs = b.runs(&SAVES[..3]).await;
+    assert!(!wants().await, "only their vectors can say that they are like the used ones");
+    b.set_vectors(&runs[..2], &[[1.0, 0.0]; 2]).await;
+    assert!(!wants().await, "one is still to be made");
+    b.set_vectors(&runs, &[[1.0, 0.0]; 3]).await;
+    assert!(!wants().await, "they are like the used ones");
+    b.set_vectors(&runs, &[[0.0, 1.0]; 3]).await;
+    b.sql("DELETE FROM vectors WHERE item = ?", runs[2]).await;
+    b.refuse_vectors().await;
+    assert!(b.job().wants_model(NOW).await.unwrap(), "the last one will never have one");
 }
 
 #[tokio::test]

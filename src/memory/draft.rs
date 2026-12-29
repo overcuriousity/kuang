@@ -19,9 +19,10 @@ use crate::llm::{Pool, estimate};
 use crate::memory::alike::{Compared, FEWEST_RUNS};
 use crate::memory::asking::{Answer, Asker, NO_ANSWER, Question};
 use crate::memory::embed::Embedder;
-use crate::memory::librarian::{Did, Job};
+use crate::memory::librarian::{Did, Doubts, Job};
 use crate::memory::valid::{self, SkillText, sameness};
-use crate::store::drafts::{Confirmed, Drafted, Group, NO_STEPS, Tried};
+use crate::store::drafts::{Comparable, Confirmed, Drafted, Group, NO_STEPS, Tried};
+use crate::store::index::Indexed;
 use crate::store::skills::SkillFilter;
 use crate::store::{Store, Usage};
 use crate::tools::redact::Redactor;
@@ -51,6 +52,8 @@ pub struct DraftParts {
     pub owner: String,
     /// Without one, words say what is alike.
     pub embedder: Option<Arc<Embedder>>,
+    /// The same as those of the job that makes the vectors.
+    pub doubts: Doubts,
     pub backends: Pool,
     /// The whole system prompt.
     pub prompt: String,
@@ -84,12 +87,20 @@ impl Drafts {
         }))
     }
 
-    /// Runs that are alike and that no draft was made of.
+    /// Runs that are alike and that no draft was made of. Nothing while one is still to get its vector, because that can
+    /// be all that says that it is like a run that was drafted from.
     async fn group(&self, now: OffsetDateTime) -> Result<Option<Vec<Confirmed>>, Error> {
-        let DraftParts { store, owner, embedder, .. } = &self.parts;
+        let DraftParts { store, owner, embedder, doubts, .. } = &self.parts;
         let model = embedder.as_ref().map(|embedder| embedder.model());
         let mut runs = store.runs_to_draft_from(owner, now - LONGEST_AGO, model).await?;
         if runs.len() < FEWEST_RUNS {
+            return Ok(None);
+        }
+        let left_out = doubts.left_out(Indexed::Run);
+        let waits = |run: &Comparable, has_vector: bool| {
+            model.is_some() && !has_vector && !left_out.contains(&run.confirmed.run)
+        };
+        if runs.iter().any(|run| waits(run, run.has_vector)) {
             return Ok(None);
         }
         let mut compared = self.compared.clone().lock_owned().await;
@@ -98,6 +109,9 @@ impl Drafts {
                 Some(model) => store.vectors_of_runs(owner, model).await?.into_iter().collect(),
                 None => HashMap::new(),
             };
+            if runs.iter().any(|run| waits(run, vectors.contains_key(&run.confirmed.run))) {
+                return Ok(None);
+            }
             // A chat must not wait for it.
             let work = tokio::task::spawn_blocking(move || {
                 compared.compare(&runs, &vectors);

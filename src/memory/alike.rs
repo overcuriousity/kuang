@@ -22,17 +22,19 @@ const FEWEST_SHARED: usize = 2;
 const LONGEST_ENDING: usize = 3;
 
 /// Words that a request in English or German has whatever it is about, in the form in which the index compares them.
-/// Two short requests would otherwise be alike by their politeness, or by asking for something at all. The last ones
-/// are pairs of characters of requests to go on in Japanese and Chinese.
+/// Two short requests would otherwise be alike by their politeness, or by asking for something at all. The parts of web
+/// addresses are here for the same reason. The last ones are pairs of characters of requests to go on in Japanese and
+/// Chinese.
 const COMMON: &str = "\
     about after again ahead all also and another any anything are back because been before being but can carry come \
-    could did does doing done down each else every everything find finding for from fine get getting give go going \
-    good great had has have help her here him his how into its just keep kindly know let like look looking made make \
-    makes making many may more most much must need new next nice not nothing now off okay once one only other our out \
-    over own perhaps please proceed right same search searching shall she should show some something soon start \
-    starting step still stop stopping such sure take tell than thank thanks that the their them then there these they \
-    thing things this those through too try trying two under until use very via want was well were what when where \
-    which while who why will with without work would write writing yes yet you your create creating continue resume \
+    could did didn does doesn doing don done down each else every everything find finding fix for from fine get \
+    getting give go going good great had has have help her here him his how into isn its just keep kindly know let \
+    like look looking made make makes making many may more most much must need new next nice not nothing now off okay \
+    once one only other others our out over own perhaps please proceed right same search searching shall she should \
+    show some something soon start starting step still stop stopping such sure take tell than thank thanks that the \
+    their them then there these they thing things this those through too try trying two under until use very via want \
+    was well were what when where which while who why will with without won work would write writing yes yet you your \
+    create creating continue resume com de http https net org www \
     aber alle allem allen aller alles als also anderen auch auf aus bei beginne beim bereits bis bitte brauche \
     brauchst dabei damit danach dann danke dankeschon das dass dazu daran darauf daraus davon dein deine deinen dem \
     den denn der deren des dich die dies diese diesem diesen dieser dieses dir doch dort durch eben ein eine einem \
@@ -47,7 +49,7 @@ const COMMON: &str = "\
     viele vielen vielleicht vom von vor wann war warum was weil weiter weitere weiteren weitermachen welche welchen \
     welcher wenn wer werde werden wie wieder will willst wir wird wirst wollen worum wurde wurden zeig zeige zeigen \
     zum zur zwei zwischen \
-    続け 続き 願い お願 う一 一度 度お 継続 继续 繼續 请继 請繼 好的 谢谢 謝謝";
+    続け 続き 進め 願い お願 う一 一度 度お 継続 继续 繼續 请继 請繼 好的 谢谢 謝謝";
 
 struct Word {
     text: String,
@@ -184,6 +186,8 @@ impl Compared {
         let mut known: Vec<Known> = Vec::with_capacity(runs.len());
         let mut is_new = Vec::with_capacity(runs.len());
         for run in runs {
+            // The vectors can have changed since `runs` were read.
+            let run = &Comparable { has_vector: vectors.contains_key(&run.confirmed.run), ..run.clone() };
             let before = self.0.remove(&run.confirmed.run).filter(|known| known.is_as_before(run));
             is_new.push(before.is_none());
             known.push(before.unwrap_or_else(|| Known::new(run)));
@@ -252,6 +256,29 @@ mod tests {
         fn roll(&mut self, sides: u64) -> u64 {
             self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
             (self.0 >> 33) % sides
+        }
+    }
+
+    #[test]
+    fn the_vectors_that_were_read_say_who_has_one() {
+        let run = |run: i64, aim: &str, has_vector| Comparable {
+            confirmed: Confirmed { run, aim: aim.to_owned() },
+            task: None,
+            has_vector,
+            is_used: false,
+        };
+        let runs = |has_vector| {
+            let aims = [(3, "Water the tomatoes"), (2, "Prune the roses"), (1, "Feed the giraffes")];
+            aims.map(|(id, aim)| run(id, aim, has_vector))
+        };
+        let vectors: HashMap<i64, Vec<f32>> = (1..=3).map(|run| (run, vec![1.0, 0.0])).collect();
+        // They were made between the query for the runs and that for the vectors, or dropped.
+        for (vectors, has_vector) in [(vectors, true), (HashMap::new(), false)] {
+            let mut compared = Compared::default();
+            compared.compare(&runs(!has_vector), &vectors);
+            assert!(compared.is_up_to_date(&runs(has_vector)));
+            assert!(!compared.is_up_to_date(&runs(!has_vector)));
+            assert_eq!(compared.group(&runs(has_vector)).is_some(), has_vector);
         }
     }
 

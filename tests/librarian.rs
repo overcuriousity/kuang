@@ -11,7 +11,7 @@ use std::time::Duration;
 use kuang::Error;
 use kuang::config::Embeddings;
 use kuang::memory::embed::Embedder;
-use kuang::memory::librarian::{Did, Job, Librarian, LibrarianParts, Messages, Vectors, boxed};
+use kuang::memory::librarian::{Did, Doubts, Job, Librarian, LibrarianParts, Messages, Vectors, boxed};
 use kuang::memory::search::Search;
 use kuang::store::index::{IndexStatus, Indexed, MessageFilter};
 use kuang::store::memories::{Added, NewMemory, Source};
@@ -47,7 +47,7 @@ fn embeddings(base_url: Url) -> Embeddings {
 
 fn vectors_of(store: &Store, settings: &Embeddings) -> Vectors {
     let embedder = Embedder::new(settings, Redactor::new([])).unwrap();
-    Vectors::new(store.clone(), Arc::new(embedder), BOTH.to_vec())
+    Vectors::new(store.clone(), Arc::new(embedder), BOTH.to_vec(), Doubts::default())
 }
 
 /// Refuses each request with a text that says "unreadable".
@@ -435,7 +435,7 @@ async fn a_failure_that_passes_leaves_no_text_without_a_vector() {
         let ids =
             [remember(&t.store, "The user likes tea.", false).await, remember(&t.store, "Tom is a cat.", false).await];
         let embedder = Embedder::with_limit(&embeddings(server.url()), Redactor::new([]), LIMIT).unwrap();
-        let job = Vectors::new(t.store.clone(), Arc::new(embedder), BOTH.to_vec());
+        let job = Vectors::new(t.store.clone(), Arc::new(embedder), BOTH.to_vec(), Doubts::default());
         job.next(OffsetDateTime::now_utc()).await.unwrap_err();
         assert_eq!(server.requests().len(), 1, "the other jobs have their turn first");
         assert_eq!(persist(&job).await, 1);
@@ -501,11 +501,13 @@ async fn a_vector_is_saved_only_for_the_text_it_is_of() {
         t.store.clone(),
         Arc::new(Embedder::new(&embeddings(server.url()), Redactor::new([])).unwrap()),
         vec![Indexed::Memory],
+        Doubts::default(),
     );
     let of_skills = Vectors::new(
         t.store.clone(),
         Arc::new(Embedder::new(&embeddings(server.url()), Redactor::new([])).unwrap()),
         vec![Indexed::Skill],
+        Doubts::default(),
     );
     let change = async {
         support::engine::until(|| server.requests().len() == 2).await;

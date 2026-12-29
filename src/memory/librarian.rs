@@ -126,8 +126,9 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
     if drafts {
         jobs.push(boxed(Runs::new(store.clone(), &settings.owner)));
     }
+    let doubts = Doubts::default();
     if let Some(embedder) = embedder {
-        jobs.push(boxed(Vectors::new(store.clone(), embedder.clone(), kinds)));
+        jobs.push(boxed(Vectors::new(store.clone(), embedder.clone(), kinds, doubts.clone())));
     }
     if settings.memory.enabled && settings.memory.harvest {
         jobs.push(boxed(Harvest::new(HarvestParts {
@@ -152,6 +153,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             store: store.clone(),
             owner: settings.owner.trim().to_owned(),
             embedder: embedder.clone(),
+            doubts,
             backends: parts.remembering.clone(),
             prompt: parts.prompts.draft.clone(),
             redactor: parts.redactor.clone(),
@@ -387,9 +389,27 @@ pub struct Vectors {
     store: Store,
     embedder: Arc<Embedder>,
     kinds: Vec<Indexed>,
-    /// Only in memory, so that a restart, perhaps with other settings, tries all of them once more.
-    doubtful: Mutex<HashMap<(Indexed, i64), Doubt>>,
+    doubts: Doubts,
     too_large: Mutex<TooLarge>,
+}
+
+/// The texts that a failed batch has made doubtful. The drafts look here for which runs there will be no vector.
+///
+/// Only in memory, so that a restart, perhaps with other settings, tries all of them once more.
+#[derive(Clone, Default)]
+pub struct Doubts(Arc<Mutex<HashMap<(Indexed, i64), Doubt>>>);
+
+impl Doubts {
+    fn all(&self) -> MutexGuard<'_, HashMap<(Indexed, i64), Doubt>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Those of this kind that get no vector until the next start or `/rebuild-index`.
+    pub(crate) fn left_out(&self, kind: Indexed) -> HashSet<i64> {
+        let doubts = self.all();
+        let left_out = doubts.iter().filter(|((of, _), doubt)| *of == kind && doubt.failures >= MOST_FAILURES);
+        left_out.map(|((_, item), _)| *item).collect()
+    }
 }
 
 /// Batches that were refused as too large. Only once the endpoint has taken each text of one alone is it known that
@@ -417,12 +437,12 @@ struct Missing {
 }
 
 impl Vectors {
-    pub fn new(store: Store, embedder: Arc<Embedder>, kinds: Vec<Indexed>) -> Self {
-        Self { store, embedder, kinds, doubtful: Mutex::default(), too_large: Mutex::default() }
+    pub fn new(store: Store, embedder: Arc<Embedder>, kinds: Vec<Indexed>, doubts: Doubts) -> Self {
+        Self { store, embedder, kinds, doubts, too_large: Mutex::default() }
     }
 
     fn doubtful(&self) -> MutexGuard<'_, HashMap<(Indexed, i64), Doubt>> {
-        self.doubtful.lock().unwrap_or_else(PoisonError::into_inner)
+        self.doubts.all()
     }
 
     fn too_large(&self) -> MutexGuard<'_, TooLarge> {
