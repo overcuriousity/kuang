@@ -18,6 +18,11 @@ use kuang::channels::{Arrived, Author, Channel, ChannelName, ChatKind, Part, Quo
 use kuang::config::Settings;
 use kuang::service::Service;
 use kuang::store::Chat;
+use matrix_sdk::SqliteCryptoStore;
+use matrix_sdk::ruma::UserId;
+use matrix_sdk_crypto::OlmMachineBuilder;
+use matrix_sdk_crypto::olm::ExportedRoomKey;
+use matrix_sdk_crypto::vodozemac::megolm::{GroupSession, InboundGroupSession, SessionConfig};
 use serde_json::json;
 use support::engine::{Fixture, engine_with};
 use support::homeserver::{Confirm, Homeserver, KUANG, PASSWORD, event, joined, member, said};
@@ -677,14 +682,78 @@ async fn a_backup_that_is_gone_is_made_again() {
     assert_eq!(fs::read_to_string(&file).unwrap(), key);
 }
 
-/// No homeserver should let it through, but it would come again and again.
+/// The type of an encrypted event is what its sender has written, and no homeserver can see it.
 #[tokio::test]
-async fn what_the_sdk_cannot_read_does_not_hold_up_the_rest() {
-    let w = world().await;
-    w.server.give_events("s0", "s1", HOME, &[json!({"type": 7})]);
-    w.server.give_events("s1", "s2", HOME, &[said("$1", ALICE, "one")]);
+async fn an_event_that_the_sdk_cannot_read_costs_no_other_message() {
+    let mut w = world().await;
+    w.stop().await;
+    let mut session = GroupSession::new(SessionConfig::version_1());
+    let reading = InboundGroupSession::new(&session.session_key(), SessionConfig::version_1());
+    let key: ExportedRoomKey = serde_json::from_value(json!({
+        "algorithm": "m.megolm.v1.aes-sha2", "room_id": GARDEN, "session_id": session.session_id(),
+        "session_key": reading.export_at_first_known_index().to_base64(),
+        "sender_key": "hS0hbiTDPl5Xu7bVYwrkS1nzPSvxlT3TOcbYIfvyT0A", "sender_claimed_keys": {},
+        "forwarding_curve25519_key_chain": []
+    }))
+    .unwrap();
+    let saved = fs::read_to_string(w.folder().join("session.json")).unwrap();
+    let device = serde_json::from_str::<serde_json::Value>(&saved).unwrap()["device_id"].as_str().unwrap().to_owned();
+    let store = SqliteCryptoStore::open(w.folder().join("store"), None).await.unwrap();
+    let machine = OlmMachineBuilder::new(<&UserId>::try_from(KUANG).unwrap(), device.as_str().into());
+    let machine = machine.with_crypto_store(store).build().await.unwrap();
+    machine.store().import_exported_room_keys(vec![key], |_, _| {}).await.unwrap();
+    drop(machine);
+    let mut encrypted = |id: &str, kind: serde_json::Value, text: &str| {
+        let content = json!({"msgtype": "m.text", "body": text, "m.mentions": {"user_ids": [KUANG]}});
+        let plain = json!({"type": kind, "room_id": GARDEN, "content": content}).to_string();
+        json!({"type": "m.room.encrypted", "event_id": id, "sender": BOB, "origin_server_ts": 1,
+               "content": {"algorithm": "m.megolm.v1.aes-sha2", "session_id": session.session_id(),
+                           "sender_key": "hS0hbiTDPl5Xu7bVYwrkS1nzPSvxlT3TOcbYIfvyT0A", "device_id": "B",
+                           "ciphertext": session.encrypt(plain).to_base64()}})
+    };
+    let garden = [encrypted("$bad", json!(7), "bad"), encrypted("$2", json!("m.room.message"), "after it")];
+    let mut answer = joined("s1", GARDEN, &garden, json!({"limited": false}));
+    let home = joined("s1", HOME, &[said("$1", ALICE, "at home")], json!({"limited": false}));
+    answer["rooms"]["join"][HOME] = home["rooms"]["join"][HOME].clone();
+    w.server.give("s0", answer);
+    w.server.give_events("s1", "s2", HOME, &[said("$3", ALICE, "later")]);
+    let from_s0 = |w: &World| {
+        w.server
+            .asked("sync")
+            .iter()
+            .filter(|asked| asked.query.get("since").is_some_and(|since| since == "s0"))
+            .count()
+    };
+    let before = from_s0(&w);
+    w.begin();
     w.up_to("s2").await;
+    assert_eq!(w.texts().await, ["after it", "at home", "later"]);
+    assert_eq!(from_s0(&w), before + 1);
+}
+
+#[tokio::test]
+async fn what_is_there_is_answered_although_the_rest_is_refused() {
+    let w = world().await;
+    w.server.fail("messages", 2, 403, json!({"errcode": "M_FORBIDDEN", "error": "x"}));
+    let more = || json!({"limited": true, "prev_batch": "p"});
+    w.server.give("s0", joined("s1", HOME, &[member(KUANG, "join"), said("$1", ALICE, "one")], more()));
+    w.up_to("s1").await;
     assert_eq!(w.texts().await, ["one"]);
+    w.server.give("s1", joined("s2", HOME, &[said("$2", ALICE, "two")], more()));
+    w.up_to("s2").await;
+    assert_eq!(w.texts().await, ["one", "two"]);
+}
+
+#[tokio::test]
+async fn a_session_that_cannot_be_deleted_does_not_shorten_the_rest() {
+    let (log, _guard) = logging();
+    let mut w = quiet_with(|_| {}).await;
+    let blocked = w.folder().join("session.json");
+    w.server.at_login(move || fs::create_dir_all(blocked.join("x")).unwrap());
+    w.begin();
+    w.failing().await;
+    let log = log.text();
+    assert!(log.contains("tried again in 600 s"), "{log}");
 }
 
 /// The new keys are there by then, so nothing else shows that something is missing.
@@ -912,16 +981,26 @@ impl Write for Log {
     }
 }
 
-/// Everything here runs on this thread, except what the databases do.
-#[tokio::test]
-async fn the_log_has_no_addresses_texts_or_keys() {
+impl Log {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// Everything in such a test runs on its thread, except what the databases do.
+fn logging() -> (Log, tracing::subscriber::DefaultGuard) {
     let log = Log::default();
     let written = log.clone();
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::new(log_filter(None)))
         .with_writer(move || written.clone())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
+#[tokio::test]
+async fn the_log_has_no_addresses_texts_or_keys() {
+    let (log, _guard) = logging();
     let mut w = world().await;
     let locked = json!({"type": "m.room.encrypted", "event_id": "$2", "sender": ALICE, "origin_server_ts": 1,
                         "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "x", "session_id": "s"}});
@@ -949,7 +1028,7 @@ async fn the_log_has_no_addresses_texts_or_keys() {
     w.begin();
     w.failing().await;
 
-    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let log = log.text();
     // Whoever is in no list is named once.
     let log: String =
         log.lines().filter(|line| !line.contains("is in no list")).map(|line| format!("{line}\n")).collect();

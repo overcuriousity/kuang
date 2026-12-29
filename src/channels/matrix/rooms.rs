@@ -209,7 +209,10 @@ impl Inner {
         room: &Room,
         unsure: &mut BTreeSet<OwnedRoomId>,
     ) -> Result<(), Trouble> {
-        let invite = room.invite_details().await.map_err(|error| Trouble::of(&error))?;
+        let invite = match room.invite_details().await {
+            Err(matrix_sdk::Error::WrongRoomState(_)) => return Ok(()),
+            invite => invite.map_err(|error| Trouble::of(&error))?,
+        };
         let is_direct = match &**invite.invitee.event() {
             MemberEvent::Sync(SyncStateEvent::Original(event)) => event.content.is_direct,
             MemberEvent::Sync(SyncStateEvent::Redacted(_)) => None,
@@ -225,7 +228,12 @@ impl Inner {
         if answer == Answer::JoinIfDirect && unsure.insert(room.room_id().to_owned()) {
             remember(client, unsure).await?;
         }
-        match room.join().await.map_err(|error| Trouble::of(&error)) {
+        let joined = match room.join().await {
+            // A sync has said meanwhile that Kuang is in it.
+            Err(matrix_sdk::Error::WrongRoomState(_)) => return Ok(()),
+            joined => joined.map_err(|error| Trouble::of(&error)),
+        };
+        match joined {
             Ok(()) => {
                 tracing::info!("Kuang has joined a room in Matrix");
                 Ok(())

@@ -225,7 +225,7 @@ impl Inner {
             Ok(_) => {}
             Err(error) => tracing::warn!(error = %error.without_url(), "a new device could not be signed out again"),
         }
-        delete(&self.file(SESSION)).map_err(|error| self.unusable(&error))
+        delete(&self.file(SESSION)).map_err(|error| Broken { rest: LONG_REST, ..self.unusable(&error) })
     }
 
     async fn sign_in(&self, saved: Option<MatrixSession>, refused: Option<Refused>) -> Result<Opened, Broken> {

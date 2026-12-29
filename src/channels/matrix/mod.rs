@@ -64,8 +64,6 @@ struct Inner {
     config: config::Matrix,
     folder: PathBuf,
     health: Mutex<Health>,
-    /// From which position a sync could not be read, and how often.
-    unreadable: Mutex<(Option<String>, u32)>,
     /// There from the first sync on, because before it the rooms are not known.
     link: Mutex<Option<Client>>,
 }
@@ -130,7 +128,6 @@ impl Matrix {
             config,
             folder: parts.data.join(FOLDER),
             health: Mutex::default(),
-            unreadable: Mutex::default(),
             link: Mutex::default(),
         });
         let running = Arc::clone(&inner);

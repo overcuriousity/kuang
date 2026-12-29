@@ -59,6 +59,7 @@ matrix = ["dep:matrix-sdk"]
 
 [dev-dependencies]
 flate2 = "1"
+matrix-sdk-crypto = { version = "0.21", default-features = false }
 oc-check = { git = "https://github.com/overcuriousity/overcuriousity-dev-manifest", tag = "v2026.12.2" }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }

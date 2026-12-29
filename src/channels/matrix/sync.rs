@@ -6,14 +6,15 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use matrix_sdk::config::{SyncSettings, SyncToken};
 use matrix_sdk::deserialized_responses::{TimelineEvent, TimelineEventKind};
-use matrix_sdk::room::MessagesOptions;
+use matrix_sdk::room::{Messages, MessagesOptions};
 use matrix_sdk::ruma::api::client::filter::{Filter, FilterDefinition, RoomEventFilter};
 use matrix_sdk::ruma::api::client::sync::sync_events::v3;
 use matrix_sdk::ruma::events::room::message::sanitize::remove_plain_reply_fallback;
 use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation};
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent};
-use matrix_sdk::ruma::{EventId, UInt, UserId};
-use matrix_sdk::sync::{JoinedRoomUpdate, SyncResponse};
+use matrix_sdk::ruma::{EventId, RoomId, UInt, UserId};
+use matrix_sdk::store::StateStoreDataKey;
+use matrix_sdk::sync::{JoinedRoomUpdate, RoomUpdates};
 use matrix_sdk::{Client, Room};
 use serde::Deserialize;
 use time::OffsetDateTime;
@@ -33,8 +34,6 @@ const TIMELINE: u32 = 50;
 const PAGE: u32 = 100;
 /// So many messages are not for Kuang, but a very busy room.
 const MOST_PAGES: usize = 100;
-/// How often the SDK is given something that it cannot read.
-const MOST_READS: u32 = 3;
 const UNREADABLE: &str = "[A message that could not be read]";
 
 /// As much of an event as says whether somebody has come into the room.
@@ -79,14 +78,17 @@ fn undecrypted(event: &TimelineEvent) -> Option<String> {
 }
 
 /// A message of somebody, whatever it holds. Nothing for what is changed, deleted or no message.
-fn message(event: &TimelineEvent) -> Option<OriginalSyncRoomMessageEvent> {
+fn message(room: &RoomId, event: &TimelineEvent) -> Option<OriginalSyncRoomMessageEvent> {
     if let TimelineEventKind::UnableToDecrypt { .. } = event.kind {
         tracing::debug!(event = ?event.event_id(), "a message in Matrix could not be decrypted");
         return None;
     }
+    let read = event.raw().deserialize().inspect_err(|error| {
+        tracing::debug!(%room, event = ?event.event_id(), %error, "an event in Matrix cannot be read and is left out");
+    });
     let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Original(
         message,
-    ))) = event.raw().deserialize().ok()?
+    ))) = read.ok()?
     else {
         return None;
     };
@@ -113,6 +115,35 @@ fn replied(message: &OriginalSyncRoomMessageEvent) -> Option<&EventId> {
     }
 }
 
+/// Earlier messages, or nothing if the server refuses them for good. What is there already counts all the same.
+async fn page(room: &Room, options: MessagesOptions) -> Result<Option<Messages>, Trouble> {
+    match room.messages(options).await.map_err(|error| Trouble::of(&error)) {
+        Ok(page) => Ok(Some(page)),
+        Err(Trouble::Never(reason)) => {
+            tracing::warn!(reason, "earlier messages of a room in Matrix were left out");
+            Ok(None)
+        }
+        Err(trouble) => Err(trouble),
+    }
+}
+
+/// For a response that the SDK has saved, but for which it has not called all of its event handlers. It stops at the
+/// first event whose type is no text, and with encryption any member of a room can send one without the homeserver
+/// seeing it. The rooms are given out before that. Returns the position after the response, or nothing if that is unknown
+/// and the sync has to be made again.
+async fn finish(client: &Client, rooms: &RoomUpdates) -> Option<String> {
+    for id in rooms.joined.keys() {
+        // One of the handlers does it when somebody leaves, so that they cannot read what is sent later.
+        if let Some(room) = client.get_room(id)
+            && let Err(error) = room.discard_room_key().await
+        {
+            tracing::debug!(%error, "the key of a room in Matrix could not be changed");
+            return None;
+        }
+    }
+    client.state_store().get_kv_data(StateStoreDataKey::SyncToken).await.ok()??.into_sync_token()
+}
+
 impl Inner {
     /// Syncs until the server no longer takes the token.
     pub(super) async fn listen(&self, client: &Client, is_new: bool) -> Broken {
@@ -131,17 +162,20 @@ impl Inner {
             let began = Instant::now();
             let token = position.clone().map_or(SyncToken::NoToken, SyncToken::Specific);
             let settings = SyncSettings::new().token(token).timeout(hold).full_state(full_state).filter(filter());
-            let response = match client.sync_once(settings).boxed().await {
-                Ok(response) => response,
+            let mut heard = client.subscribe_to_all_room_updates();
+            let (rooms, next) = match client.sync_once(settings).boxed().await {
+                Ok(response) => (response.rooms, response.next_batch),
                 // The SDK may have noted the position by then, and would give nothing for it a second time.
                 Err(error) if !matches!(error, matrix_sdk::Error::Http(_)) => {
-                    if matches!(error, matrix_sdk::Error::SerdeJson(_)) && self.is_hopeless(position.as_deref()) {
-                        // So here it is used that the SDK gives nothing for it and goes on.
-                        tracing::error!("what has come from Matrix in one go cannot be read and is left out");
-                        continue;
-                    }
                     let sentence = Trouble::of(&error).reason();
-                    return Broken { sentence, rest: Duration::ZERO, refused: None };
+                    if let Ok(rooms) = heard.try_recv()
+                        && let Some(next) = finish(client, &rooms).await
+                    {
+                        tracing::warn!("something from Matrix has a form that the SDK cannot read");
+                        (rooms, next)
+                    } else {
+                        return Broken { sentence, rest: Duration::ZERO, refused: None };
+                    }
                 }
                 Err(error) => {
                     // The next one answers at once, to find out when it works again.
@@ -155,8 +189,7 @@ impl Inner {
             *lock(&self.link) = Some(client.clone());
             self.is_up();
             (failures, full_state, hold) = (0, false, HOLD);
-            let next = response.next_batch.clone();
-            let is_idle = match self.take(client, response, position.as_deref(), &mark).await {
+            let is_idle = match self.take(client, &rooms, position.as_deref(), &next, &mark).await {
                 Ok(count) => count == 0,
                 Err(broken) => return broken,
             };
@@ -165,16 +198,6 @@ impl Inner {
                 sleep(BETWEEN.saturating_sub(began.elapsed())).await;
             }
         }
-    }
-
-    /// Whether what comes after this position could not be read so often that it never will be. It then begins anew.
-    fn is_hopeless(&self, position: Option<&str>) -> bool {
-        let mut unreadable = lock(&self.unreadable);
-        if unreadable.0.as_deref() != position {
-            *unreadable = (position.map(str::to_owned), 0);
-        }
-        unreadable.1 = (unreadable.1 + 1) % MOST_READS;
-        unreadable.1 == 0
     }
 
     /// Waits for as long as it makes sense. Something if this session is over.
@@ -213,13 +236,14 @@ impl Inner {
     async fn take(
         &self,
         client: &Client,
-        response: SyncResponse,
+        rooms: &RoomUpdates,
         since: Option<&str>,
+        next: &str,
         mark: &str,
     ) -> Result<usize, Broken> {
         let mut messages = Vec::new();
         // At the first sign-in all that is there was not written to Kuang as it is now.
-        for (id, update) in response.rooms.joined.iter().filter(|_| since.is_some()) {
+        for (id, update) in rooms.joined.iter().filter(|_| since.is_some()) {
             let Some(room) = client.get_room(id) else { continue };
             let mut failures = 0;
             loop {
@@ -242,10 +266,10 @@ impl Inner {
             self.is_up();
         }
         let count = messages.len();
-        if count == 0 && since == Some(&response.next_batch) {
+        if count == 0 && since == Some(next) {
             return Ok(0);
         }
-        let position = format!("{mark}{}", response.next_batch);
+        let position = format!("{mark}{next}");
         let mut failures = 0;
         while let Err(error) = self.service.arrived(MATRIX, messages.clone(), Some(&position)).await {
             self.is_unsaved(&error, &mut failures).await;
@@ -273,7 +297,7 @@ impl Inner {
         }
         let early = early.iter().map(|event| (event, true));
         for (event, is_early) in early.chain(events.iter().map(|event| (event, false))) {
-            let Some(message) = message(event) else { continue };
+            let Some(message) = message(room.room_id(), event) else { continue };
             let Some(text) = text(&message) else { continue };
             if message.sender == room.own_user_id() {
                 continue;
@@ -353,7 +377,7 @@ impl Inner {
             let mut options = MessagesOptions::backward().from(start.as_str());
             options.to = since.map(str::to_owned);
             options.limit = UInt::from(PAGE);
-            let page = room.messages(options).await.map_err(|error| Trouble::of(&error))?;
+            let Some(page) = page(room, options).await? else { return Ok((VecDeque::new(), events)) };
             let mut chunk = page.chunk.into_iter();
             while let Some(event) = chunk.next() {
                 if is_own_join(&event, kuang) {
@@ -397,7 +421,7 @@ impl Inner {
             let Some(start) = from else { break };
             let mut options = MessagesOptions::backward().from(start.as_str());
             options.limit = UInt::from(PAGE);
-            let page = room.messages(options).await.map_err(|error| Trouble::of(&error))?;
+            let Some(page) = page(room, options).await? else { return Ok(VecDeque::new()) };
             newest_first = page.chunk;
             from = page.end.filter(|end| *end != start);
         }
@@ -432,7 +456,7 @@ impl Inner {
             found = room.event(event, None).await;
         }
         let found = match found.map_err(|error| Trouble::of(&error)) {
-            Ok(event) => message(&event),
+            Ok(event) => message(room.room_id(), &event),
             Err(Trouble::Never(_)) => None,
             Err(trouble) => return Err(trouble),
         };
