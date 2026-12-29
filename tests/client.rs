@@ -974,17 +974,14 @@ async fn tasks_are_listed_as_a_table_and_as_json() {
     let out = s.run(&["tasks"], None).await;
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let mut lines: Vec<&str> = stdout(&out).lines().collect();
-    assert_eq!(
-        lines.remove(0),
-        "NUMBER  STATE                                                   NEXT                           TEXT"
-    );
+    assert_eq!(lines.remove(0), "NUMBER  STATE                 NEXT                           TEXT");
     lines.sort_unstable();
     assert_eq!(
         lines,
         [
-            "1       active                                                  2030-01-02 09:00 Asia/Kolkata  Water the beans[2J now",
-            "2       paused, with text from a web page, a file or a command  -                              Call Eva",
-            "3       active                                                  -                              Eat less sugar",
+            "1       active                2030-01-02 09:00 Asia/Kolkata  Water the beans[2J now",
+            "2       paused, outside text  -                              Call Eva",
+            "3       active                -                              Eat less sugar",
         ]
     );
     let out = s.run(&["tasks", "--all"], None).await;

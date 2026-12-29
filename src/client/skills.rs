@@ -156,10 +156,15 @@ impl Detail {
         let in_use = skill.version.and_then(|number| versions.iter().find(|version| version.version == number));
         parts.push(match in_use {
             Some(version) => {
-                let from = origin(skill.source.as_deref().unwrap_or_default(), skill.outside);
+                let from = one_line(skill.source.as_deref().unwrap_or_default());
+                let mark = if skill.outside { ", with text from a web page, a file or a command" } else { "" };
                 let rate = skill.rate().map(|rate| format!(", confirmed in {rate} runs")).unwrap_or_default();
                 let deleted = if skill.state == "active" { "is in use" } else { "was in use until it was deleted" };
-                format!("Version {} of {name} {deleted}, from {from}{rate}:\n{}", version.version, version.texts())
+                format!(
+                    "Version {} of {name} {deleted}, from {from}{mark}{rate}:\n{}",
+                    version.version,
+                    version.texts()
+                )
             }
             None => format!("No version of {name} is in use.\n"),
         });

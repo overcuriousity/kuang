@@ -39,7 +39,7 @@ fn table(tasks: &[Task]) -> String {
     let mut rows = vec![["NUMBER", "STATE", "NEXT", "TEXT"].map(str::to_owned)];
     rows.extend(tasks.iter().map(|task| {
         let next = task.next_at.map_or_else(|| "-".to_owned(), |next| local(next, &task.timezone));
-        let mark = if task.outside { ", with text from a web page, a file or a command" } else { "" };
+        let mark = if task.outside { ", outside text" } else { "" };
         [task.id.to_string(), format!("{}{mark}", one_line(&task.status)), one_line(&next), one_line(&task.content)]
     }));
     aligned(&rows)

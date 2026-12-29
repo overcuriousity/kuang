@@ -199,8 +199,9 @@ fn table(memories: &[Memory]) -> String {
     aligned(&rows)
 }
 
+/// Short, because it is a column of a table.
 pub(super) fn origin(source: &str, outside: bool) -> String {
-    format!("{}{}", one_line(source), if outside { ", with text from a web page, a file or a command" } else { "" })
+    format!("{}{}", one_line(source), if outside { ", outside text" } else { "" })
 }
 
 /// Why something waits, with a comma before it.
