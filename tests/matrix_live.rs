@@ -34,6 +34,7 @@ use matrix_sdk::ruma::events::room::message::{
     TextMessageEventContent,
 };
 use matrix_sdk::ruma::events::typing::SyncTypingEvent;
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedEventId, OwnedUserId, UserId};
 use matrix_sdk::{Client, Room, RoomMemberships, RoomState};
 use matrix_sdk_crypto::CollectStrategy;
@@ -853,4 +854,37 @@ async fn odd_invitations_cost_no_message() {
         })
         .await;
     }
+}
+
+/// What a room names as the one before it is in the invitation, and a homeserver takes for it whatever is written.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn an_invitation_that_names_a_room_of_kuang_costs_only_itself() {
+    let (alice, eve) = (Person::new("alice").await, Person::new("eve").await);
+    let kuang = Kuang::new(&[&alice], &[]).await;
+    let room = alice.room(&[&kuang.id], true, true).await;
+    alice.joined_by(&room, &kuang.id).await;
+    alice.say(&room, "one").await;
+    kuang.gets("one").await;
+    for number in 0..2 {
+        let mut request = Request::new();
+        request.invite = vec![OwnedUserId::try_from(kuang.id.as_str()).unwrap()];
+        let before = json!({"predecessor": {"room_id": room.room_id(), "event_id": "$last"}});
+        request.creation_content = Some(Raw::new(&before).unwrap().cast_unchecked());
+        let trap = eve.client.create_room(request).await.unwrap();
+        eventually("the invitation is declined", async || {
+            let state = eve.client.send(get_state_events::v3::Request::new(trap.room_id().to_owned())).await.unwrap();
+            let state: Vec<Value> =
+                state.room_state.iter().map(|event| event.deserialize_as_unchecked().unwrap()).collect();
+            state.iter().any(|event| event["state_key"] == *kuang.id && event["content"]["membership"] == "leave")
+        })
+        .await;
+        alice.say(&room, &format!("after {number}")).await;
+        kuang.gets(&format!("after {number}")).await;
+    }
+    let id = UserId::parse(&kuang.id).unwrap();
+    let joined = room.members(RoomMemberships::JOIN).await.unwrap();
+    assert!(joined.iter().any(|member| member.user_id() == id));
+    kuang.send(&room, "kuang-1-0", "Still here").await.unwrap();
+    alice.reads("Still here").await;
 }

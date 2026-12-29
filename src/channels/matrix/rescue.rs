@@ -21,6 +21,16 @@ use uuid::Uuid;
 
 use super::sync::filter;
 
+/// How the positions begin that the stores get with the pieces of a sync, and with the end of all of them.
+const PIECE: &str = "piece-";
+const WHOLE: &str = "whole-";
+
+/// Whether the position that the SDK has noted is from a sync that it has read to its end. One of a piece is left
+/// when Kuang was stopped in the midst of them, and then the stores may not know all rooms.
+pub(super) fn is_of_whole_sync(position: &str) -> bool {
+    !position.starts_with(PIECE)
+}
+
 /// A response that the SDK has failed at, and the position before it.
 pub(super) struct Unread {
     since: Option<String>,
@@ -118,6 +128,9 @@ impl Unread {
                 machine.discard_room_key(room).await?;
             }
         }
+        let mut end = stores.frame.clone();
+        end.next_batch = format!("{WHOLE}{}", Uuid::new_v4());
+        stores.base.receive_sync_response(end).boxed().await?;
         tracing::warn!(
             left_out = stores.left_out,
             "something from Matrix has a form that the SDK cannot read; the rest was read without it"
@@ -141,10 +154,11 @@ struct Stores {
 }
 
 impl Stores {
-    /// Nothing if there is something in it that the SDK cannot read. None of it is saved then.
+    /// Nothing if there is something in it that the SDK cannot read. Then nothing of its rooms is saved, but the keys
+    /// that came with it are.
     async fn take(&self, mut piece: v3::Response) -> Result<Option<RoomUpdates>, matrix_sdk_base::Error> {
         // The SDK leaves out what has the position that it has noted last, also from an attempt before this one.
-        piece.next_batch = format!("piece-{}", Uuid::new_v4());
+        piece.next_batch = format!("{PIECE}{}", Uuid::new_v4());
         match self.base.receive_sync_response(piece).boxed().await {
             Ok(taken) => Ok(Some(taken.rooms)),
             Err(error) if is_piece_unreadable(&error) => {

@@ -24,7 +24,7 @@ use matrix_sdk::{Client, ClientBuilder, SqliteCryptoStore};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-use super::rescue::{Rescued, Unread};
+use super::rescue::{Rescued, Unread, is_of_whole_sync};
 use super::{Broken, Inner, LONG_REST, Refused, Trouble, lock, pause};
 
 const SESSION: &str = "session.json";
@@ -324,7 +324,8 @@ impl Inner {
         // The SDK leaves out a response whose position it has noted before. After a kill, that can be one from which
         // nothing was saved here.
         let noted = client.state_store().get_kv_data(StateStoreDataKey::SyncToken).await;
-        let is_new = noted.map_err(|error| self.unusable(&error))?.is_none();
+        let noted = noted.map_err(|error| self.unusable(&error))?.and_then(|noted| noted.into_sync_token());
+        let is_new = !noted.is_some_and(|noted| is_of_whole_sync(&noted));
         let forgotten = client.state_store().remove_kv_data(StateStoreDataKey::SyncToken).await;
         forgotten.map_err(|error| self.unusable(&error))?;
         let restored = client.matrix_auth().restore_session(session, RoomLoadSettings::default()).await;

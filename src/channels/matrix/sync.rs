@@ -49,6 +49,8 @@ const HOLD_FOR_KEYS: Duration = Duration::from_secs(10);
 const LOOK: Duration = Duration::from_secs(10);
 /// So many times as long a message waits while the backup does not say whether it has the key.
 const IN_DOUBT: u32 = 5;
+/// For so long it is kept how long a message has waited that no sync has brought again.
+const REMEMBERED: Duration = Duration::from_secs(60 * 60);
 
 /// An event that is not dealt with yet, because it or one before it in the room waits for its key.
 #[derive(Clone)]
@@ -122,6 +124,10 @@ struct Before {
 
 /// What has happened to Kuang in the room with this event. A new name is an event of the same kind.
 fn own_step(event: &TimelineEvent, kuang: &UserId) -> Option<String> {
+    // In an encrypted event its sender has written the type and the key, and no homeserver has checked them.
+    if !matches!(event.kind, TimelineEventKind::PlainText { .. }) {
+        return None;
+    }
     let event = event.raw().deserialize_as_unchecked::<Membership>().ok()?;
     let is_own = event.kind == "m.room.member" && event.state_key.as_deref() == Some(kuang.as_str());
     let before = event.unsigned.prev_content.and_then(|member| member.membership);
@@ -227,11 +233,13 @@ impl Inner {
             *lock(&self.link) = Some(client.clone());
             self.is_up();
             (failures, full_state, hold) = (0, false, HOLD);
+            self.settle(client, &rooms).boxed().await;
             held.wait(answered.elapsed());
             let found = match self.take(client, &rooms, position.as_deref(), &mut held).await {
                 Ok(found) => found,
                 Err(broken) => return broken,
             };
+            self.note_waiting(&held);
             let is_idle = found.is_empty();
             let safe = held.since().map_or_else(|| next.clone(), |since| since.to_string());
             if !is_idle || saved.as_ref() != Some(&safe) {
@@ -245,6 +253,17 @@ impl Inner {
                 sleep(BETWEEN.saturating_sub(began.elapsed())).await;
             }
         }
+    }
+
+    /// Keeps for the next session how long each message has waited for its key.
+    fn note_waiting(&self, held: &Held) {
+        let mut waiting = lock(&self.waiting);
+        for item in held.rooms.values().flatten() {
+            if let Some(id) = item.event.event_id() {
+                waiting.insert(id.to_owned(), (item.waited, Instant::now()));
+            }
+        }
+        waiting.retain(|_, (_, noted)| noted.elapsed() < REMEMBERED);
     }
 
     /// Waits for as long as it makes sense. Something if this session is over.
@@ -365,8 +384,10 @@ impl Inner {
             let (early, events) = self.since(client, room, update, Some(since)).await?;
             let early = early.into_iter().map(|event| (event, true));
             let new = early.chain(events.into_iter().map(|event| (event, false)));
+            let waiting = lock(&self.waiting);
             items.extend(new.map(|(event, is_early)| {
-                let (since, round, waited) = (Arc::clone(since), *round, Duration::ZERO);
+                let before = event.event_id().and_then(|id| waiting.get(id).map(|(waited, _)| *waited));
+                let (since, round, waited) = (Arc::clone(since), *round, before.unwrap_or_default());
                 Item { event, is_early, since, round, waited }
             }));
         }

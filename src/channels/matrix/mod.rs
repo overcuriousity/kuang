@@ -10,7 +10,7 @@ mod rooms;
 mod session;
 mod sync;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -24,13 +24,14 @@ use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::receipt::ReceiptThread;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-use matrix_sdk::ruma::{EventId, RoomId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, RoomId};
 use matrix_sdk::{Client, HttpError, Room};
 use time::OffsetDateTime;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use self::rescue::Unread;
+use self::rooms::Doors;
 use super::format::{cut_for_matrix, to_html};
 use super::{Channel, ChannelName, ChatKind, Media, Part, SendError, State};
 use crate::background::looping::{Looping, guarded};
@@ -86,6 +87,10 @@ struct Inner {
     unread: Mutex<Option<Unread>>,
     /// The last files, by the transaction of their message, or each attempt to send it would upload the file again.
     uploaded: Mutex<VecDeque<(String, MediaSource)>>,
+    doors: Mutex<Doors>,
+    /// For how long the messages that have no key yet have waited for it, and when that was noted. A session can be
+    /// ended again and again by what anybody sends, and each one gets these messages anew.
+    waiting: Mutex<HashMap<OwnedEventId, (Duration, Instant)>>,
 }
 
 #[derive(Default)]
@@ -152,6 +157,8 @@ impl Matrix {
             link: Mutex::default(),
             unread: Mutex::default(),
             uploaded: Mutex::default(),
+            doors: Mutex::default(),
+            waiting: Mutex::default(),
         });
         let running = Arc::clone(&inner);
         let looping = Looping::start("connection to Matrix", async move { running.run().await });
@@ -212,6 +219,8 @@ impl Inner {
                 // Nothing is broken, and no longer pause, or a stranger could make it as long as possible.
                 refused = None;
                 sleep(SHORTEST_PAUSE).await;
+                // The homeserver has answered, so a key could have come in this time.
+                lock(&self.waiting).values_mut().for_each(|(waited, _)| *waited += SHORTEST_PAUSE);
                 continue;
             }
             let broken = ended.unwrap_or_else(|error| {
@@ -238,6 +247,7 @@ impl Inner {
             Err(broken) => return broken,
         };
         let client = &opened.client;
+        *lock(&self.doors) = Doors::default();
         let tried = CancellationToken::new();
         // One future for as long as the session lasts, because the SDK would not notice that it sets up the same keys
         // twice at once.

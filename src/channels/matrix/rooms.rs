@@ -1,20 +1,24 @@
 //! Who is in a room, and which invitations Kuang accepts.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use matrix_sdk::deserialized_responses::MemberEvent;
+use matrix_sdk::ruma::api::client::membership::leave_room;
 use matrix_sdk::ruma::api::client::state::get_state_events::v3::Request;
 use matrix_sdk::ruma::events::SyncStateEvent;
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
-use matrix_sdk::{Client, Room};
+use matrix_sdk::sync::RoomUpdates;
+use matrix_sdk::{Client, Room, RoomState};
+use matrix_sdk_base::RoomInfoNotableUpdateReasons;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::time::{Instant, sleep};
 
 use super::rescue::is_of_content;
-use super::{Inner, LONG_REST, NOT_THERE, Trouble, pause};
+use super::{Inner, LONG_REST, NOT_THERE, Trouble, lock, pause};
 use crate::channels::ChatKind;
 use crate::config;
 
@@ -23,6 +27,57 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 /// Where the store of the SDK keeps the rooms that a guest has called direct and that Kuang has not looked at since.
 const UNSURE: &[u8] = b"kuang.unsure";
+
+/// So many rooms that Kuang has left are taken out of the SDK between two syncs, each with a request.
+const FEW: usize = 3;
+/// After so many attempts a room that Kuang has left stays with the SDK as one that it has left.
+const TRIES: u8 = 3;
+
+/// What Kuang knows of its rooms beside the SDK, for as long as a session lasts.
+#[derive(Default)]
+pub(super) struct Doors {
+    /// A sync of this session has been read. What the SDK has saved before can be older than what Kuang has done.
+    is_synced: bool,
+    /// How many invitations to a room the SDK has saved. One that it has only begun to read is not among them.
+    invited: HashMap<OwnedRoomId, u64>,
+    /// The rooms that Kuang has left or declined, for which the SDK has not been told yet.
+    gone: HashMap<OwnedRoomId, Gone>,
+}
+
+struct Gone {
+    /// How many invitations to the room there were then. One more is a new invitation, which stays.
+    invitations: u64,
+    was_invited: bool,
+    tries: u8,
+}
+
+/// When what has failed is tried again. Each room rests by itself, or one that always fails would hold up all others.
+#[derive(Default)]
+struct Rests {
+    /// The failures so far, and until when nothing is tried.
+    rooms: HashMap<OwnedRoomId, (u32, Instant)>,
+    /// What the homeserver has asked for holds for every request.
+    all: Option<Instant>,
+}
+
+impl Rests {
+    fn is_resting(&self, room: &RoomId) -> bool {
+        self.rooms.get(room).is_some_and(|(_, until)| Instant::now() < *until)
+    }
+
+    fn note(&mut self, room: &RoomId, done: Result<(), Trouble>) {
+        let Err(trouble) = done else {
+            self.rooms.remove(room);
+            return;
+        };
+        let (failures, until) = self.rooms.entry(room.to_owned()).or_insert((0, Instant::now()));
+        *until = Instant::now() + pause(*failures, LONG_REST);
+        *failures += 1;
+        if let Trouble::Later { after: Some(after), .. } = trouble {
+            self.all = self.all.max(Some(Instant::now() + after));
+        }
+    }
+}
 
 /// A room as the server has it at this moment.
 #[derive(Debug, Default)]
@@ -43,10 +98,10 @@ struct Person {
 /// Read without the types of the SDK, because a member whose event has an odd form can read all the same.
 #[derive(Deserialize)]
 struct StateEvent {
-    #[serde(rename = "type")]
-    kind: String,
+    #[serde(rename = "type", default)]
+    kind: Value,
     #[serde(default)]
-    state_key: String,
+    state_key: Value,
     #[serde(default)]
     content: Value,
 }
@@ -57,13 +112,16 @@ impl Seen {
         let mut is_there = false;
         for StateEvent { kind, state_key, content } in events {
             let text = |key: &str| content[key].as_str().filter(|text| !text.trim().is_empty()).map(str::to_owned);
-            match kind.as_str() {
+            // One without a type that is a text is of no kind that counts here.
+            match kind.as_str().unwrap_or_default() {
                 "m.room.member" => {
                     let membership = content["membership"].as_str().unwrap_or_default();
-                    if state_key == kuang {
+                    // A key that is no text is nobody in the lists, so the room is not taken for somebody's own.
+                    let id = state_key.as_str().map_or_else(|| state_key.to_string(), str::to_owned);
+                    if id == kuang {
                         is_there = membership == "join";
                     } else if !matches!(membership, "leave" | "ban" | "knock") {
-                        seen.others.push(Person { id: state_key, name: text("displayname") });
+                        seen.others.push(Person { id, name: text("displayname") });
                     }
                 }
                 "m.room.name" => seen.name = text("name"),
@@ -155,110 +213,189 @@ impl Inner {
                 BTreeSet::new()
             }
         };
-        // Those that the server lets nobody answer.
-        let mut left_alone: HashSet<OwnedRoomId> = HashSet::new();
-        let (mut failures, mut next) = (0, Instant::now());
+        let mut rests = Rests::default();
         loop {
             sleep(LOOK_AGAIN).await;
-            if Instant::now() < next {
+            if rests.all.is_some_and(|until| Instant::now() < until) {
                 continue;
             }
-            let mut after = None;
-            let mut note = |trouble| {
-                let asked = match trouble {
-                    Trouble::Later { after, .. } => after,
-                    _ => None,
-                };
-                after = after.max(Some(asked.unwrap_or_default()));
-            };
-            for room in client.invited_rooms() {
-                if left_alone.contains(room.room_id()) {
+            let invitations = self.invitations(client);
+            let is_open = |id: &RoomId| invitations.iter().any(|(room, _)| room.room_id() == id);
+            rests.rooms.retain(|id, _| is_open(id) || unsure.contains(id));
+            for (room, invitations) in &invitations {
+                if !rests.is_resting(room.room_id()) {
+                    let done = self.answer_invitation(client, room, *invitations, &mut unsure).boxed().await;
+                    rests.note(room.room_id(), done);
+                }
+            }
+            for id in unsure.clone() {
+                // Who is in it is only said inside.
+                if is_open(&id) || rests.is_resting(&id) {
                     continue;
                 }
-                match self.answer_invitation(client, &room, &mut unsure).await {
-                    Ok(()) => {}
-                    Err(Trouble::Never(_)) => {
-                        left_alone.insert(room.room_id().to_owned());
-                    }
-                    Err(trouble) => note(trouble),
-                }
-            }
-            for room in unsure.clone() {
-                match self.leave_if_group(client, &room).await {
+                let done = match self.leave_if_group(client, &id).await {
                     Ok(()) | Err(Trouble::Never(_)) => {
-                        unsure.remove(&room);
-                        if let Err(trouble) = remember(client, &unsure).await {
-                            note(trouble);
-                        }
+                        unsure.remove(&id);
+                        remember(client, &unsure).await
                     }
-                    Err(trouble) => note(trouble),
-                }
-            }
-            match after {
-                None => failures = 0,
-                Some(after) => {
-                    next = Instant::now() + pause(failures, LONG_REST).max(after);
-                    failures += 1;
-                }
+                    Err(trouble) => Err(trouble),
+                };
+                rests.note(&id, done);
             }
         }
+    }
+
+    /// The invitations that are not answered, each with its number among those to its room. One that the SDK has not
+    /// saved yet has none: the SDK knows of a room before it has saved who has invited to it.
+    fn invitations(&self, client: &Client) -> Vec<(Room, u64)> {
+        let doors = lock(&self.doors);
+        let open = client.invited_rooms().into_iter().filter_map(|room| {
+            let invitations = *doors.invited.get(room.room_id())?;
+            let is_answered = doors.gone.get(room.room_id()).is_some_and(|gone| gone.invitations == invitations);
+            (!is_answered).then_some((room, invitations))
+        });
+        open.collect()
     }
 
     async fn answer_invitation(
         &self,
         client: &Client,
         room: &Room,
+        invitations: u64,
         unsure: &mut BTreeSet<OwnedRoomId>,
     ) -> Result<(), Trouble> {
-        let invite = match room.invite_details().await {
-            Err(matrix_sdk::Error::WrongRoomState(_)) => return Ok(()),
-            // Waiting would not make it better, and the other invitations would wait with it.
+        if room.state() != RoomState::Invited {
+            return Ok(());
+        }
+        let decline = || self.leave(client, room.room_id(), invitations, true);
+        let own = match room.get_member_no_sync(room.own_user_id()).await {
+            Ok(Some(own)) => own,
+            // Waiting would not make it better: the SDK has saved all that it will ever have of this invitation.
+            Ok(None) => {
+                tracing::info!("an invitation to a room in Matrix that does not say who invites is declined");
+                tracing::debug!(room = %room.room_id(), "which invitation that was");
+                return decline().await;
+            }
             Err(error) if is_of_content(&error) => {
                 tracing::info!("an invitation to a room in Matrix that cannot be read is declined");
                 tracing::debug!(room = %room.room_id(), %error, "which invitation that was");
-                return room.leave().await.map_err(|error| Trouble::of(&error));
+                return decline().await;
             }
-            invite => invite.map_err(|error| Trouble::of(&error))?,
+            Err(error) => return Err(Trouble::of(&error)),
         };
-        let is_direct = match &**invite.invitee.event() {
+        let is_direct = match &**own.event() {
             MemberEvent::Sync(SyncStateEvent::Original(event)) => event.content.is_direct,
             MemberEvent::Sync(SyncStateEvent::Redacted(_)) => None,
             MemberEvent::Stripped(event) => event.content.is_direct,
         };
-        let inviter = invite.inviter_id.as_str();
+        let inviter = own.event().sender().as_str();
         let answer = answer(&self.config, room.room_id().as_str(), inviter, is_direct == Some(true));
         if answer == Answer::Decline {
             tracing::info!("an invitation to a room in Matrix is declined");
             tracing::debug!(room = %room.room_id(), inviter, "whose invitation it was");
-            return room.leave().await.map_err(|error| Trouble::of(&error));
+            return decline().await;
         }
         if answer == Answer::JoinIfDirect && unsure.insert(room.room_id().to_owned()) {
             remember(client, unsure).await?;
         }
-        let joined = match room.join().await {
-            // A sync has said meanwhile that Kuang is in it.
-            Err(matrix_sdk::Error::WrongRoomState(_)) => return Ok(()),
-            joined => joined.map_err(|error| Trouble::of(&error)),
-        };
-        match joined {
+        match room.join().await {
             Ok(()) => {
                 tracing::info!("Kuang has joined a room in Matrix");
                 Ok(())
             }
-            // It was withdrawn, or the room is gone.
-            Err(Trouble::Never(_)) => room.leave().await.map_err(|error| Trouble::of(&error)),
-            Err(trouble) => Err(trouble),
+            // A sync has said meanwhile that Kuang is in it.
+            Err(matrix_sdk::Error::WrongRoomState(_)) => Ok(()),
+            // What the SDK does after the join with what is in the room has failed, and Kuang needs none of it.
+            Err(error) if room.state() == RoomState::Joined => {
+                tracing::debug!(%error, "the SDK has not noted all of a room in Matrix that Kuang has joined");
+                Ok(())
+            }
+            Err(error) => match Trouble::of(&error) {
+                // It was withdrawn, or the room is gone.
+                Trouble::Never(_) => decline().await,
+                trouble => Err(trouble),
+            },
         }
     }
 
     async fn leave_if_group(&self, client: &Client, room: &RoomId) -> Result<(), Trouble> {
+        let invitations = lock(&self.doors).invited.get(room).copied().unwrap_or_default();
         if self.look(client, room).await?.kind(&self.config) != Some(ChatKind::Group) {
             return Ok(());
         }
         tracing::info!("Kuang leaves a room in Matrix that was said to be direct and is not");
-        let Some(room) = client.get_room(room) else { return Ok(()) };
-        room.leave().await.map_err(|error| Trouble::of(&error))
+        self.leave(client, room, invitations, false).await
     }
+
+    /// Leaves this room and no other, or declines the invitation to it. The SDK would also leave the rooms that the
+    /// room names as those before it, and in an invitation anybody can have written that, also the room itself.
+    /// `invitations` is their number when it was read what is answered here.
+    async fn leave(&self, client: &Client, room: &RoomId, invitations: u64, was_invited: bool) -> Result<(), Trouble> {
+        let left = client.send(leave_room::v3::Request::new(room.to_owned())).await;
+        match left.map_err(|error| Trouble::of_http(&error)) {
+            // The homeserver says that Kuang is not in it, which is what was wanted.
+            Ok(_) | Err(Trouble::Never(_)) => {}
+            Err(trouble) => return Err(trouble),
+        }
+        lock(&self.doors).gone.insert(room.to_owned(), Gone { invitations, was_invited, tries: 0 });
+        Ok(())
+    }
+
+    /// Tells the SDK what Kuang has done with rooms. Only between two syncs: while the answer to a request was under
+    /// way, a sync can have brought a new invitation to the same room, and what is noted after it would hide it for good.
+    pub(super) async fn settle(&self, client: &Client, rooms: &RoomUpdates) {
+        let gone: Vec<(OwnedRoomId, bool)> = {
+            let mut doors = lock(&self.doors);
+            let Doors { is_synced, invited, gone } = &mut *doors;
+            if !*is_synced {
+                // Nothing is being read at this moment, so all of these are saved.
+                invited.extend(client.invited_rooms().iter().map(|room| (room.room_id().to_owned(), 0)));
+                *is_synced = true;
+            }
+            for id in rooms.invited.keys() {
+                *invited.entry(id.clone()).or_default() += 1;
+            }
+            gone.retain(|id, gone| invited.get(id).copied().unwrap_or_default() == gone.invitations);
+            gone.iter().take(FEW).map(|(id, gone)| (id.clone(), gone.was_invited)).collect()
+        };
+        for (id, was_invited) in gone {
+            let noted = match client.get_room(&id) {
+                Some(room) => note_gone(&room, was_invited).await,
+                None => Ok(()),
+            };
+            let mut doors = lock(&self.doors);
+            let is_over = match (noted, doors.gone.get_mut(&id)) {
+                (Ok(()), _) | (Err(_), None) => true,
+                (Err(error), Some(gone)) => {
+                    tracing::debug!(%error, "the SDK could not be told that Kuang has left a room in Matrix");
+                    gone.tries += 1;
+                    gone.tries >= TRIES
+                }
+            };
+            if is_over {
+                doors.gone.remove(&id);
+            }
+        }
+    }
+}
+
+/// What the SDK does itself after it has left a room. For a declined invitation it keeps nothing, or anybody could
+/// fill its store with them.
+async fn note_gone(room: &Room, was_invited: bool) -> Result<(), matrix_sdk::Error> {
+    if !matches!(room.state(), RoomState::Left | RoomState::Banned) {
+        let left = room.update_and_save_room_info(|mut info| {
+            info.mark_as_left();
+            info.mark_state_partially_synced();
+            info.mark_members_missing();
+            (info, RoomInfoNotableUpdateReasons::MEMBERSHIP)
+        });
+        left.await?;
+    }
+    if was_invited {
+        // It asks the homeserver to forget the room as well.
+        room.forget().boxed().await?;
+    }
+    Ok(())
 }
 
 /// Saves which rooms still have to be looked at.
@@ -325,6 +462,14 @@ mod tests {
         let visible =
             json!({ "type": "m.room.history_visibility", "content": { "history_visibility": "world_readable" } });
         assert_eq!(kind(&[("@a:x", "join")], vec![visible]), Some(ChatKind::Group));
+    }
+
+    #[test]
+    fn an_event_of_an_odd_form_neither_stops_the_look_nor_hides_a_reader() {
+        let odd = vec![json!({ "type": 7, "state_key": "" }), json!({ "content": { "membership": "join" } })];
+        assert_eq!(kind(&[("@a:x", "join")], odd), Some(ChatKind::Owner));
+        let nobody = json!({ "type": "m.room.member", "state_key": 7, "content": { "membership": "join" } });
+        assert_eq!(kind(&[("@a:x", "join")], vec![nobody]), Some(ChatKind::Group));
     }
 
     #[test]

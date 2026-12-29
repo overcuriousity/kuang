@@ -20,8 +20,9 @@ use kuang::channels::{
 use kuang::config::Settings;
 use kuang::service::Service;
 use kuang::store::Chat;
-use matrix_sdk::SqliteCryptoStore;
 use matrix_sdk::ruma::UserId;
+use matrix_sdk::{SqliteCryptoStore, SqliteStateStore};
+use matrix_sdk_base::store::{StateStore, StateStoreDataKey, StateStoreDataValue};
 use matrix_sdk_crypto::OlmMachineBuilder;
 use matrix_sdk_crypto::olm::ExportedRoomKey;
 use matrix_sdk_crypto::vodozemac::megolm::{GroupSession, InboundGroupSession, SessionConfig};
@@ -74,6 +75,15 @@ fn invite(who: &str, is_direct: bool) -> serde_json::Value {
     let own = json!({"type": "m.room.member", "state_key": KUANG, "sender": who,
                      "content": {"membership": "invite", "is_direct": is_direct}});
     json!({"invite_state": {"events": [own]}})
+}
+
+/// What a room says of itself in an invitation, which no homeserver has checked.
+fn invite_after(who: &str, before: &str) -> serde_json::Value {
+    let mut invite = invite(who, true);
+    let create = json!({"type": "m.room.create", "state_key": "", "sender": who,
+                        "content": {"room_version": "11", "predecessor": {"room_id": before, "event_id": "$last"}}});
+    invite["invite_state"]["events"].as_array_mut().unwrap().push(create);
+    invite
 }
 
 fn chat(address: &str, kind: ChatKind) -> Chat {
@@ -186,6 +196,13 @@ impl World {
     async fn send(&self, chat: &Chat, key: &str, text: &str) -> Result<(), SendError> {
         self.matrix().send(chat, key, Part::Text(text)).await
     }
+
+    /// How often Kuang has asked to join, leave or forget a room.
+    fn asked_to(&self, what: &str, room: &str) -> usize {
+        let asked = self.server.asked(room);
+        let is_it = |path: &str| path == format!("rooms/{room}/{what}") || path == format!("{what}/{room}");
+        asked.iter().filter(|asked| asked.method == "POST" && is_it(&asked.path)).count()
+    }
 }
 
 /// The session with which somebody encrypts in a room.
@@ -221,11 +238,15 @@ impl Keys {
     }
 
     fn locked(&mut self, id: &str, kind: &serde_json::Value, content: &serde_json::Value) -> serde_json::Value {
-        let plain = json!({"type": kind, "room_id": self.room, "content": content}).to_string();
+        self.sealed(id, &json!({"type": kind, "room_id": self.room, "content": content}))
+    }
+
+    /// Whatever its sender wants to be in it.
+    fn sealed(&mut self, id: &str, plain: &serde_json::Value) -> serde_json::Value {
         json!({"type": "m.room.encrypted", "event_id": id, "sender": self.sender, "origin_server_ts": 1,
                "content": {"algorithm": "m.megolm.v1.aes-sha2", "session_id": self.session.session_id(),
                            "sender_key": SENDER_KEY, "device_id": "B",
-                           "ciphertext": self.session.encrypt(plain).to_base64()}})
+                           "ciphertext": self.session.encrypt(plain.to_string()).to_base64()}})
     }
 
     fn says(&mut self, id: &str, text: &str) -> serde_json::Value {
@@ -810,8 +831,6 @@ async fn invitations_that_the_sdk_cannot_read_cost_nothing() {
     }
     assert_eq!(w.texts().await, ["one", "two"]);
     w.eventually(async || left("!odd:test") > 0).await;
-    // The SDK notes that Kuang has left once the answer is there, also over an invitation that is newer.
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let mut answer = joined("s3", HOME, &[said("$3", ALICE, "three")], json!({"limited": false}));
     answer["rooms"]["invite"] = json!({"!alice:test": invite(ALICE, false), "!odd:test": invite(ALICE, false)});
     w.server.give("s2", answer);
@@ -819,6 +838,143 @@ async fn invitations_that_the_sdk_cannot_read_cost_nothing() {
     assert_eq!(w.texts().await, ["one", "two", "three"]);
     let joined = |room: &str| w.server.asked(room).iter().any(|asked| asked.path.contains("join"));
     w.eventually(async || joined("!alice:test") && joined("!odd:test")).await;
+}
+
+/// The SDK leaves the rooms before a room with it, and goes from one to the next for as long as there is one.
+#[tokio::test]
+async fn an_invitation_to_a_room_that_follows_itself_is_declined_once() {
+    let mut w = world().await;
+    let rooms = json!({"!loop:test": invite_after(EVE, "!loop:test")});
+    w.server.give("s0", json!({"next_batch": "s1", "rooms": {"invite": rooms}}));
+    w.eventually(async || w.asked_to("leave", "!loop:test") == 1).await;
+    w.server.give_events("s1", "s2", HOME, &[said("$1", ALICE, "one")]);
+    w.up_to("s2").await;
+    // The SDK no longer has it, so nothing is declined again.
+    w.eventually(async || w.asked_to("forget", "!loop:test") == 1).await;
+    w.stop().await;
+    w.start().await;
+    w.server.give_events("s2", "s3", HOME, &[said("$2", ALICE, "two")]);
+    w.up_to("s3").await;
+    assert_eq!(w.texts().await, ["one", "two"]);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!((w.asked_to("leave", "!loop:test"), w.asked_to("join", "!loop:test")), (1, 0));
+}
+
+#[tokio::test]
+async fn an_invitation_that_names_a_room_of_kuang_costs_only_itself() {
+    let w = world().await;
+    w.server.give_events("s0", "s1", HOME, &[said("$1", ALICE, "one")]);
+    w.up_to("s1").await;
+    let mut answer = joined("s2", HOME, &[said("$2", ALICE, "two")], json!({"limited": false}));
+    answer["rooms"]["invite"] = json!({"!next:test": invite_after(EVE, HOME)});
+    w.server.give("s1", answer);
+    w.eventually(async || w.asked_to("leave", "!next:test") == 1).await;
+    w.server.give_events("s2", "s3", HOME, &[said("$3", ALICE, "three")]);
+    w.up_to("s3").await;
+    assert_eq!(w.texts().await, ["one", "two", "three"]);
+    w.eventually(async || w.asked_to("forget", "!next:test") == 1).await;
+    assert_eq!((w.asked_to("leave", HOME), w.asked_to("forget", HOME), w.asked_to("leave", "!next:test")), (0, 0, 1));
+    w.send(&chat(HOME, ChatKind::Owner), "kuang-1-0", "still here").await.unwrap();
+}
+
+/// The SDK knows of a room before it has saved who has invited to it.
+#[tokio::test]
+async fn an_invitation_that_is_not_saved_yet_is_not_declined() {
+    let w = world().await;
+    // Nothing else writes there then.
+    w.eventually(async || w.folder().join("recovery-key").exists()).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(w.folder().join("store/matrix-sdk-state.sqlite3"));
+    let state = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    let mut writing = state.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *writing).await.unwrap();
+    let rooms = json!({"!alice:test": invite(ALICE, false)});
+    w.server.give("s0", json!({"next_batch": "s1", "rooms": {"invite": rooms}}));
+    // A little less than the time for which the SDK waits for the database, so that Kuang looks at least once.
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_millis(1900) && w.server.asked("!alice:test").is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sqlx::query("COMMIT").execute(&mut *writing).await.unwrap();
+    w.eventually(async || !w.server.asked("!alice:test").is_empty()).await;
+    assert_eq!((w.asked_to("leave", "!alice:test"), w.asked_to("join", "!alice:test")), (0, 1));
+}
+
+/// One that the homeserver does not let Kuang join is tried again later and later.
+#[tokio::test]
+async fn an_invitation_that_fails_does_not_hold_up_the_others() {
+    let w = world().await;
+    w.server.fail("!stuck:test", 1000, 500, json!({"errcode": "M_UNKNOWN", "error": "x"}));
+    let rooms = json!({"!stuck:test": invite(BOB, true)});
+    w.server.give("s0", json!({"next_batch": "s1", "rooms": {"invite": rooms}}));
+    w.eventually(async || w.asked_to("join", "!stuck:test") == 3).await;
+    let rooms = json!({"!alice:test": invite(ALICE, false), "!eve:test": invite(EVE, false)});
+    w.server.give("s1", json!({"next_batch": "s2", "rooms": {"invite": rooms}}));
+    let begin = Instant::now();
+    w.eventually(async || w.asked_to("join", "!alice:test") == 1 && w.asked_to("leave", "!eve:test") == 1).await;
+    assert!(begin.elapsed() < Duration::from_secs(3), "{:?}", begin.elapsed());
+}
+
+/// Whoever writes in an encrypted room gives an event any type, and the homeserver does not see it.
+#[tokio::test]
+async fn a_join_of_kuang_that_somebody_else_has_written_hides_nothing() {
+    let w = world().await;
+    let (mut bob, mut eve) = (Keys::new(GARDEN, BOB), Keys::new(GARDEN, EVE));
+    bob.reach(&w).await;
+    eve.reach(&w).await;
+    let mention = |text: &str| json!({"msgtype": "m.text", "body": text, "m.mentions": {"user_ids": [KUANG]}});
+    let step = |membership: &str| json!({"type": "m.room.member", "room_id": GARDEN, "state_key": KUANG, "content": {"membership": membership}});
+    let garden = [
+        bob.locked("$1", &json!("m.room.message"), &mention("before it")),
+        eve.sealed("$2", &step("invite")),
+        eve.sealed("$3", &step("join")),
+        bob.locked("$4", &json!("m.room.message"), &mention("after it")),
+    ];
+    w.server.give_events("s0", "s1", GARDEN, &garden);
+    w.up_to("s1").await;
+    assert_eq!(w.texts().await, ["before it", "after it"]);
+}
+
+/// Each such sync ends the session, and the next one begins before the message.
+#[tokio::test]
+async fn a_key_is_not_waited_for_anew_after_each_sync_that_the_sdk_cannot_read() {
+    let mut w = quiet_with(|_| {}).await;
+    w.key_limit = Duration::from_secs(3);
+    w.start().await;
+    let mut alice = Keys::new(HOME, ALICE);
+    w.server.give_events("s0", "s1", HOME, &[alice.says("$1", "one")]);
+    let mut answer = joined("s2", HOME, &[said("$2", ALICE, "two")], json!({"limited": false}));
+    answer["to_device"]["events"] = json!([{"type": 7, "sender": EVE, "content": {}}]);
+    w.server.give("s1", answer);
+    let begin = Instant::now();
+    w.up_to("s2").await;
+    assert!(begin.elapsed() < Duration::from_secs(20), "{:?}", begin.elapsed());
+    assert_eq!(w.texts().await, ["two"]);
+    assert_eq!(w.replies().await, [(HOME.to_owned(), UNREAD.to_owned())]);
+}
+
+/// The stores get such a sync in pieces, each with a position that is none of the homeserver.
+#[tokio::test]
+async fn a_store_that_was_left_in_the_midst_of_the_pieces_gets_the_state_of_all_rooms_again() {
+    let mut w = world().await;
+    w.server.give_events("s0", "s1", HOME, &[said("$1", ALICE, "one")]);
+    w.up_to("s1").await;
+    w.eventually(async || w.server.synced_from().contains(&Some("s1".into()))).await;
+    w.stop().await;
+    let store = SqliteStateStore::open(w.folder().join("store"), None).await.unwrap();
+    let piece = StateStoreDataValue::SyncToken("piece-6f0e3a52-5f0c-4a57-9d0e-2a4f8c1b7d11".to_owned());
+    store.set_kv_data(StateStoreDataKey::SyncToken, piece).await.unwrap();
+    drop(store);
+    let full_from_s1 = |w: &World| {
+        let asked = w.server.asked("sync");
+        let from_s1 = asked.iter().filter(|asked| asked.query.get("since").is_some_and(|since| since == "s1"));
+        from_s1.map(|asked| asked.query.get("full_state").is_some_and(|full| full == "true")).collect::<Vec<_>>()
+    };
+    let before = full_from_s1(&w);
+    assert!(!before.contains(&true), "{before:?}");
+    w.server.give_events("s1", "s2", HOME, &[said("$2", ALICE, "two")]);
+    w.start().await;
+    w.up_to("s2").await;
+    assert_eq!(full_from_s1(&w)[before.len()..], [true]);
 }
 
 /// Old rooms may have numbers in their events with which the SDK cannot take out what is deleted.
