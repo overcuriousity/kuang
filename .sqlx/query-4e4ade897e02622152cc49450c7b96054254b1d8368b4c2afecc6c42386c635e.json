@@ -1,0 +1,40 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.id AS chat, r.id = (SELECT MIN(id) FROM runs WHERE thread_id = r.thread_id\n                                            AND status IN ('queued','running','waiting')) AS \"is_first!: bool\",\n                      EXISTS (SELECT 1 FROM steps s WHERE s.run_id = r.id AND s.status = 'waiting') AS \"waits!: bool\"\n               FROM runs r INDEXED BY runs_open JOIN chats c ON c.thread_id = r.thread_id\n               WHERE r.status IN ('queued','running','waiting')",
+  "describe": {
+    "columns": [
+      {
+        "name": "chat",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "is_first!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "waits!: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "4e4ade897e02622152cc49450c7b96054254b1d8368b4c2afecc6c42386c635e"
+}

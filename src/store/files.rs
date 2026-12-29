@@ -6,6 +6,7 @@ use time::OffsetDateTime;
 
 use super::{ImageRef, NewMessage, Run, StepEnd, StepStatus, Store, View, runs};
 use crate::error::Error;
+use crate::files::Saved;
 
 /// A file that came with a message or that a call has sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +60,21 @@ impl Store {
         let Some(closed) = runs::close_step(&mut tx, step, end, messages, None).await? else { return Ok(false) };
         insert(&mut tx, closed.thread, Of::Step(step), file, OffsetDateTime::now_utc()).await?;
         tx.commit().await?;
+        self.courier_nudge.nudge();
         Ok(true)
+    }
+
+    /// The name, type and hash of a file in this thread.
+    pub(crate) async fn file_in(&self, thread: i64, file: i64) -> Result<Saved, Error> {
+        sqlx::query_as!(
+            Saved,
+            r#"SELECT name, mime, bytes AS "bytes: u64", sha256 FROM files WHERE id = ? AND thread_id = ?"#,
+            file,
+            thread
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::Kit(OcError::NotFound))
     }
 
     /// A file in a thread of this user.

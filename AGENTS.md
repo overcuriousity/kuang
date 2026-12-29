@@ -171,6 +171,13 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 - `chats.told_run` is the last run that needs no more looks, and only passes runs that have ended, because a reminder can have a higher number than a run under way. `chats.told_message` only saves looking at a run that has said nothing new. That nothing is told twice is up to the unique key of `outbox`.
 - `Arrived` and `Parcel` in `src/channels/mod.rs` are saved as JSON. A change of their form needs a migration.
 - In a thread with `threads.alone`, the thread of a group, the model sees only the messages of the present run.
+- A messenger is a `Channel` and gives what it has received to `Service::arrived`, which drops what is from nobody in a list. After an error it has to give the same messages again.
+- `Inbox` (`src/channels/inbox.rs`) makes runs and answers to commands of `received`, `Courier` (`src/channels/courier.rs`) sends what is in `outbox`. Both work for 8 chats at once and for each chat in its order. Whoever adds something for them has to nudge them in the store.
+- `Channel::readers` is asked before each part that is sent and before typing is shown, because somebody can join at any time. The kind of a chat in the database only says who could read there at first.
+- `Store::begin_send` comes right before sending. It drops what was decided or outdated meanwhile.
+- What came with a message stands at the end of its text in `<outside source="attachment">`, also what it quotes: nothing from there on counts as the user's words.
+- A command is noted as done together with its answer. `/new` and `/restart` need more care, see `Service::obey`.
+- `format.rs` writes each HTML tag itself and escapes everything else. The same text always gives the same parts, because only the number of those that have gone is saved.
 - No query of an idle round may read all messages or runs; a test in `tests/channels_store.rs` looks at the plans.
 
 ## Commands

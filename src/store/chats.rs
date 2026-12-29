@@ -24,6 +24,15 @@ pub struct Chat {
     pub thread: i64,
 }
 
+/// A chat for which something waits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Due {
+    pub chat: i64,
+    pub channel: ChannelName,
+    /// Not before this time, and at once without one.
+    pub at: Option<OffsetDateTime>,
+}
+
 impl Store {
     pub async fn chat(&self, id: i64) -> Result<Chat, Error> {
         find(&mut *self.pool.acquire().await?, id).await
@@ -35,6 +44,24 @@ impl Store {
         let guests = guests_account(&mut tx).await?;
         tx.commit().await?;
         Ok(guests)
+    }
+
+    /// The chats in which a run works or is about to, without those in which one waits for the owner.
+    pub async fn chats_at_work(&self) -> Result<Vec<Chat>, Error> {
+        let open = sqlx::query!(
+            r#"SELECT c.id AS chat, r.id = (SELECT MIN(id) FROM runs WHERE thread_id = r.thread_id
+                                            AND status IN ('queued','running','waiting')) AS "is_first!: bool",
+                      EXISTS (SELECT 1 FROM steps s WHERE s.run_id = r.id AND s.status = 'waiting') AS "waits!: bool"
+               FROM runs r INDEXED BY runs_open JOIN chats c ON c.thread_id = r.thread_id
+               WHERE r.status IN ('queued','running','waiting')"#
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut chats = Vec::new();
+        for row in open.into_iter().filter(|row| row.is_first && !row.waits) {
+            chats.push(self.chat(row.chat).await?);
+        }
+        Ok(chats)
     }
 
     async fn owner_account(&self, db: &mut SqliteConnection) -> Result<i64, Error> {

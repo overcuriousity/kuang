@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 
 use super::messages::{self, final_answer};
 use super::outbox::insert;
-use super::{Answer, Message, ParcelKind, Role, Run, RunKind, RunStatus, Store, Verdict, chats, checks};
+use super::{Answer, Message, ParcelKind, Role, Run, RunKind, RunStatus, Store, Verdict, chats, checks, runs};
 use crate::channels::{ChatKind, Parcel};
 use crate::checks::doubt;
 use crate::engine::asks_to_go_on;
@@ -23,6 +23,8 @@ pub struct Collected {
     pub added: usize,
     /// An error, which is in the log, kept a chat from being told, so that the call has to be made again.
     pub unfinished: bool,
+    /// When the first answer that still waits for its check goes without it.
+    pub again_at: Option<OffsetDateTime>,
 }
 
 impl Store {
@@ -44,10 +46,13 @@ impl Store {
         let mut chats: Vec<i64> = due.into_iter().chain(asking.into_iter().map(|question| question.chat)).collect();
         chats.sort_unstable();
         chats.dedup();
-        let (mut added, mut failed) = (0, None);
+        let (mut added, mut failed, mut again_at) = (0, None, None);
         for chat in chats {
             match self.collect_for(chat, now, hold).await {
-                Ok(more) => added += more,
+                Ok((more, held)) => {
+                    added += more;
+                    again_at = again_at.into_iter().chain(held).min();
+                }
                 Err(error) => {
                     tracing::error!(chat, %error, "this chat cannot be told what is new");
                     failed = failed.or(Some(error));
@@ -56,13 +61,18 @@ impl Store {
         }
         match failed {
             Some(error) if added == 0 => Err(error),
-            failed => Ok(Collected { added, unfinished: failed.is_some() }),
+            failed => Ok(Collected { added, unfinished: failed.is_some(), again_at }),
         }
     }
 
     /// One transaction, so that no entry is there without the note of how far the chat has been told, nor the other
-    /// way round.
-    async fn collect_for(&self, chat: i64, now: OffsetDateTime, hold: Option<Duration>) -> Result<usize, Error> {
+    /// way round. Gives how many entries are new, and until when an answer waits.
+    async fn collect_for(
+        &self,
+        chat: i64,
+        now: OffsetDateTime,
+        hold: Option<Duration>,
+    ) -> Result<(usize, Option<OffsetDateTime>), Error> {
         let mut tx = self.write().await?;
         let of_owner = chats::find(&mut tx, chat).await?.kind == ChatKind::Owner;
         let told = sqlx::query!("SELECT thread_id, told_message, told_run FROM chats WHERE id = ?", chat)
@@ -129,7 +139,7 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
-        Ok(added)
+        Ok((added, found.until))
     }
 }
 
@@ -147,6 +157,8 @@ struct Found {
     entries: Vec<Entry>,
     /// The first answer that waits for its check.
     held: Option<i64>,
+    /// When the first of those that wait goes all the same.
+    until: Option<OffsetDateTime>,
     told_message: i64,
 }
 
@@ -164,8 +176,7 @@ impl Found {
         now: OffsetDateTime,
         hold: Option<Duration>,
     ) -> Result<(), Error> {
-        let mut messages = messages::of_run(db, run).await?;
-        messages.retain(|message| message.role != Role::Assistant || !message.hidden);
+        let messages = told_from(db, run).await?;
         let Some(last) = messages.last() else { return Ok(()) };
         let (at, answered_at) = (last.id, last.created_at);
         self.told_message = self.told_message.max(at);
@@ -188,8 +199,9 @@ impl Found {
         };
         let message = answer.message;
         if !is_told(db, chat, message).await? {
-            let waits = hold.is_some_and(|hold| now - answered_at < hold);
-            if waits && !has_ended && !checks::checked(db, run.id, message).await? {
+            let until = hold.map(|hold| answered_at + hold).filter(|until| now < *until);
+            if until.is_some() && !has_ended && !checks::checked(db, run.id, message).await? {
+                self.until = self.until.into_iter().chain(until).min();
                 self.held = Some(self.held.map_or(message, |held| held.min(message)));
                 return Ok(());
             }
@@ -233,6 +245,24 @@ impl Found {
         }));
         Ok(())
     }
+}
+
+/// The messages of the run that say something to its user.
+async fn told_from(db: &mut SqliteConnection, run: &Run) -> Result<Vec<Message>, Error> {
+    let mut messages = messages::of_run(db, run).await?;
+    messages.retain(|message| message.role != Role::Assistant || !message.hidden);
+    Ok(messages)
+}
+
+/// Whether this answer is no longer that of its run: another one has taken its place, or the run has ended without one
+/// that stands. While it is only being corrected nobody knows that yet.
+pub(super) async fn is_outdated(db: &mut SqliteConnection, message: i64) -> Result<bool, Error> {
+    let run = sqlx::query_scalar!("SELECT run_id FROM messages WHERE id = ?", message).fetch_one(&mut *db).await?;
+    let run = runs::find(db, run).await?.ok_or(Error::Impossible)?;
+    let has_ended = run.status.has_ended();
+    let stands = checks::first_answer_stands(db, run.id).await?;
+    let answer = whole_answer(&told_from(db, &run).await?, has_ended, stands);
+    Ok(answer.map_or(has_ended, |answer| answer.message != message))
 }
 
 /// The answer that a run has given, as far as it can be told now: nothing while it is written, corrected or continued,

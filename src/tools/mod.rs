@@ -92,6 +92,10 @@ impl Toolbox {
         &self.files
     }
 
+    pub(crate) fn sandbox(&self) -> &Sandbox {
+        &self.sandbox
+    }
+
     pub fn new(
         store: Store,
         search: Arc<Search>,

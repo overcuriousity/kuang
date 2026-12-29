@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE received SET tries = tries + 1, next_at = ? WHERE id = ? AND state = 'new'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "067535c7042642dc97a9fc6ebb771992e707704e8a7b9d9be9a593396da050d7"
+}

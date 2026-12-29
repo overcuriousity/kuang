@@ -3,6 +3,7 @@
 pub mod api;
 pub mod compaction;
 pub mod engine;
+pub mod fake_channel;
 pub mod llm;
 pub mod model_server;
 pub mod pages;
@@ -189,7 +190,7 @@ pub async fn store() -> TestStore {
     let dir = tempfile::tempdir().unwrap();
     let pool = kuang::db::open(dir.path()).await.unwrap();
     let user = add_user(&pool, "alice").await;
-    TestStore { store: kuang::store::Store::new(pool.clone()), pool, user, _dir: dir }
+    TestStore { store: kuang::store::Store::new(pool.clone()).owned_by("alice"), pool, user, _dir: dir }
 }
 
 impl TestStore {
@@ -197,7 +198,7 @@ impl TestStore {
     pub async fn reopen(&mut self) {
         self.pool.close().await;
         self.pool = kuang::db::open(self._dir.path()).await.unwrap();
-        self.store = kuang::store::Store::new(self.pool.clone());
+        self.store = kuang::store::Store::new(self.pool.clone()).owned_by("alice");
     }
 }
 

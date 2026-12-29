@@ -1,0 +1,240 @@
+//! The loop that tells the chats of the messengers what they are to be told.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use oc_kit::OcError;
+use time::OffsetDateTime;
+use tokio::time::{Instant, timeout};
+use tokio_util::sync::CancellationToken;
+
+use super::{ABREAST, Channel, ChannelParts, PATIENCE, Parcel, Part, SendError, too_slow};
+use crate::background::looping::{Lanes, Looping, guarded, pause};
+use crate::error::Error;
+use crate::store::{Chat, Outgoing, Store};
+
+/// How often it looks when nothing has woken it.
+const LONGEST: Duration = Duration::from_secs(60);
+/// How long an answer waits for a check that takes little time.
+const HOLD: Duration = Duration::from_secs(30);
+const READERS_TIMEOUT: Duration = Duration::from_secs(30);
+const TEXT_TIMEOUT: Duration = Duration::from_secs(60);
+const FILE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// What cannot be sent for as long is given up.
+const TOO_OLD: Duration = Duration::from_secs(24 * 60 * 60);
+const SHORTEST_WAIT: Duration = Duration::from_secs(5);
+const OTHERS_READ: &str = "Others can read this chat by now, so this was not sent.";
+const BROKEN: &str = "Kuang could not send this because of an error of its own, which is in the log.";
+
+/// The only one that sends what is in the outbox, or two could send the same.
+pub struct Courier(Looping);
+
+impl Courier {
+    pub fn start(parts: ChannelParts) -> Self {
+        let settings = &parts.service.parts().settings;
+        // A language model as judge would take too long.
+        let waits = settings.checks.answers && settings.decision.as_ref().is_some_and(|decision| decision.active);
+        Self(Looping::start_until("courier", |stopping| {
+            let hold = waits.then_some(HOLD);
+            Rounds { parts, hold, lanes: Lanes::new(ABREAST), failures: 0, collect_at: Instant::now(), stopping }
+                .go_on()
+        }))
+    }
+
+    /// Lets each message under way go out for a few seconds, and begins no other.
+    pub async fn shutdown(&self) {
+        self.0.shutdown().await;
+    }
+}
+
+struct Rounds {
+    parts: ChannelParts,
+    hold: Option<Duration>,
+    lanes: Lanes,
+    /// How often in a row it was not known of every chat what it is to be told.
+    failures: u32,
+    collect_at: Instant,
+    stopping: CancellationToken,
+}
+
+impl Rounds {
+    async fn go_on(mut self) {
+        loop {
+            let next = guarded(self.round()).await.unwrap_or_else(|error| {
+                tracing::error!(%error, "what is to be sent to the messengers is looked at again in a moment");
+                Instant::now() + SHORTEST_WAIT
+            });
+            tokio::select! {
+                () = self.stopping.cancelled() => break,
+                () = self.parts.store().courier_nudged() => self.collect_at = Instant::now(),
+                () = self.lanes.ended() => {}
+                () = tokio::time::sleep_until(next) => {}
+            }
+        }
+        self.lanes.finish(PATIENCE).await;
+    }
+
+    /// Gives the time of the next one.
+    async fn round(&mut self) -> Result<Instant, Error> {
+        if self.collect_at <= Instant::now() {
+            self.collect().await;
+        }
+        let now = OffsetDateTime::now_utc();
+        let mut next = self.collect_at;
+        for due in self.parts.store().chats_to_send().await? {
+            if self.parts.channel(due.channel).is_none() {
+                continue;
+            }
+            match due.at.filter(|at| *at > now) {
+                Some(at) => next = next.min(Instant::now() + until(at, now)),
+                None => self.lanes.start(due.chat, send_all(self.parts.clone(), self.stopping.clone(), due.chat)),
+            }
+        }
+        Ok(self.lanes.next().map_or(next, |over| next.min(over)))
+    }
+
+    /// Puts into the outbox what is new, and notes when to do so again if nothing wakes the loop before.
+    async fn collect(&mut self) {
+        let now = OffsetDateTime::now_utc();
+        let (unfinished, again_at) = match self.parts.store().collect(now, self.hold).await {
+            Ok(collected) => (collected.unfinished, collected.again_at),
+            Err(error) => {
+                tracing::error!(%error, "it is not known what the chats are to be told");
+                (true, None)
+            }
+        };
+        let mut wait = LONGEST;
+        if unfinished {
+            wait = wait.min(pause(self.failures));
+            self.failures = self.failures.saturating_add(1);
+        } else {
+            self.failures = 0;
+        }
+        if let Some(at) = again_at {
+            wait = wait.min(until(at, now));
+        }
+        self.collect_at = Instant::now() + wait;
+    }
+}
+
+fn until(at: OffsetDateTime, now: OffsetDateTime) -> Duration {
+    Duration::try_from(at - now).unwrap_or_default()
+}
+
+enum Outcome {
+    Gone,
+    /// What is left goes after the next start.
+    Stopped,
+    Failed(SendError),
+}
+
+/// Sends what waits for the chat until nothing does, or until it has to wait again.
+async fn send_all(parts: ChannelParts, stopping: CancellationToken, chat: i64) -> Result<(), Error> {
+    let store = parts.store();
+    let chat = store.chat(chat).await?;
+    let Some(channel) = parts.channel(chat.channel) else { return Ok(()) };
+    while !stopping.is_cancelled() {
+        let Some(parcel) = store.next_parcel(chat.id, OffsetDateTime::now_utc()).await? else { return Ok(()) };
+        // Something may have been decided or said since it was looked at.
+        if !store.begin_send(parcel.id).await? {
+            continue;
+        }
+        let delivery = Delivery { parts: &parts, channel, chat: &chat, stopping: &stopping };
+        let outcome = match guarded(delivery.deliver(&parcel)).await {
+            Ok(outcome) => outcome,
+            Err(error) if is_too_old(&parcel) => {
+                tracing::error!(parcel = parcel.id, %error, "this could not be sent to a chat");
+                Outcome::Failed(SendError::Never(BROKEN.to_owned()))
+            }
+            Err(error) => return Err(error),
+        };
+        match outcome {
+            Outcome::Gone => _ = store.sent(parcel.id).await?,
+            Outcome::Stopped => return Ok(()),
+            Outcome::Failed(error) => put_back(store, &chat, &parcel, error).await?,
+        }
+    }
+    Ok(())
+}
+
+fn is_too_old(parcel: &Outgoing) -> bool {
+    OffsetDateTime::now_utc() - parcel.created_at >= TOO_OLD
+}
+
+async fn put_back(store: &Store, chat: &Chat, parcel: &Outgoing, error: SendError) -> Result<(), Error> {
+    let channel = chat.channel.title();
+    let reason = match error {
+        SendError::Later { after, reason } if !is_too_old(parcel) => {
+            let wait = after.map_or_else(|| pause(parcel.tries), |after| after.clamp(SHORTEST_WAIT, TOO_OLD));
+            tracing::warn!(
+                channel,
+                parcel = parcel.id,
+                "sending has failed and is tried again in {} s",
+                wait.as_secs()
+            );
+            tracing::debug!(parcel = parcel.id, reason, "why sending has failed");
+            store.send_later(parcel.id, OffsetDateTime::now_utc() + wait, &reason).await?;
+            return Ok(());
+        }
+        SendError::Later { reason, .. } | SendError::Never(reason) => reason,
+    };
+    tracing::warn!(channel, parcel = parcel.id, "a message was given up");
+    tracing::debug!(parcel = parcel.id, reason, "why a message was given up");
+    store.fail(parcel.id, &reason).await?;
+    Ok(())
+}
+
+struct Delivery<'a> {
+    parts: &'a ChannelParts,
+    channel: &'a Arc<dyn Channel>,
+    chat: &'a Chat,
+    stopping: &'a CancellationToken,
+}
+
+impl Delivery<'_> {
+    /// Sends the parts that have not gone.
+    async fn deliver(&self, parcel: &Outgoing) -> Result<Outcome, Error> {
+        match &parcel.parcel {
+            Parcel::Text { markdown } => {
+                let pieces = self.channel.parts(markdown);
+                for (number, piece) in pieces.iter().enumerate().skip(parcel.part as usize) {
+                    if self.stopping.is_cancelled() {
+                        return Ok(Outcome::Stopped);
+                    }
+                    if let Err(error) = self.send(parcel.id, number, Part::Text(piece), TEXT_TIMEOUT).await {
+                        return Ok(Outcome::Failed(error));
+                    }
+                    self.parts.store().sent_part(parcel.id).await?;
+                }
+            }
+            Parcel::File { file, caption } if parcel.part == 0 => {
+                let saved = self.parts.store().file_in(self.chat.thread, *file).await?;
+                let bytes = match self.parts.service.parts().files.read(&saved.sha256).await {
+                    Ok(bytes) => bytes,
+                    Err(Error::Kit(OcError::NotFound)) => {
+                        let reason = format!("The file {} is no longer there.", saved.name);
+                        return Ok(Outcome::Failed(SendError::Never(reason)));
+                    }
+                    Err(error) => return Err(error),
+                };
+                let part = Part::File { name: &saved.name, mime: &saved.mime, bytes: &bytes, caption };
+                if let Err(error) = self.send(parcel.id, 0, part, FILE_TIMEOUT).await {
+                    return Ok(Outcome::Failed(error));
+                }
+                self.parts.store().sent_part(parcel.id).await?;
+            }
+            Parcel::File { .. } => {}
+        }
+        Ok(Outcome::Gone)
+    }
+
+    async fn send(&self, parcel: i64, number: usize, part: Part<'_>, most: Duration) -> Result<(), SendError> {
+        // Each time anew, because somebody can join between two parts.
+        let readers = timeout(READERS_TIMEOUT, self.channel.readers(self.chat)).await.unwrap_or_else(|_| too_slow())?;
+        if !self.chat.kind.allows(readers) {
+            return Err(SendError::Never(OTHERS_READ.to_owned()));
+        }
+        let key = format!("kuang-{parcel}-{number}");
+        timeout(most, self.channel.send(self.chat, &key, part)).await.unwrap_or_else(|_| too_slow())
+    }
+}

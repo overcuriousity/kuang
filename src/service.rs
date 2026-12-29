@@ -1,10 +1,11 @@
 //! What every interface calls. It checks who may do what.
 
+mod channels;
 pub mod learned;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use oc_kit::OcError;
 use oc_kit::identity::users::User;
@@ -16,6 +17,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::background::keeper::{Keeper, KeeperParts};
+use crate::channels::ChannelName;
 use crate::checks::DecisionModel;
 use crate::commands::{self, Command, Input, TaskAction};
 use crate::config::{Checks, Settings};
@@ -47,6 +49,7 @@ pub const CHECK_PAGE: u32 = 20;
 /// Of the workers in a list.
 const LAST_ENDED: u32 = 20;
 const OWNER_ONLY: &str = "This command is for the owner only.";
+const NO_ATTACHMENT: &str = "A command takes no attachment, so send the two one after the other.";
 const RESTARTS: &str = "Kuang restarts now and is back in a moment.";
 const NO_SYSTEMD: &str = "Kuang does not run under systemd here, so restart it yourself.";
 /// Kept as the reason of a task that a person has completed.
@@ -134,13 +137,15 @@ pub struct Service {
     closing: CancellationToken,
     /// Cancelled once somebody has asked for a restart.
     restarting: CancellationToken,
+    /// Those that are in no list of a messenger and are in the log already.
+    strangers: Arc<Mutex<HashSet<(ChannelName, String)>>>,
 }
 
 impl Service {
     pub fn new(parts: ServiceParts) -> Self {
         let (closing, restarting) = (CancellationToken::new(), CancellationToken::new());
         let (keeper, librarian) = (Arc::default(), Arc::default());
-        Self { parts: Arc::new(parts), keeper, librarian, closing, restarting }
+        Self { parts: Arc::new(parts), keeper, librarian, closing, restarting, strangers: Arc::default() }
     }
 
     pub fn is_owner(&self, user: &User) -> bool {
@@ -525,11 +530,20 @@ impl Service {
 
     /// Asks for a restart and gives what to tell the user. Requests that are under way are still answered.
     pub fn restart(&self, user: &User) -> Result<String, Error> {
+        let reply = self.may_restart(user, "")?;
+        self.restarting.cancel();
+        Ok(reply)
+    }
+
+    /// What to say when the restart is asked for. `rest` is what follows the command.
+    fn may_restart(&self, user: &User, rest: &str) -> Result<String, Error> {
         self.check_owner(user)?;
+        if !rest.is_empty() {
+            return Err(unprocessable(commands::alone("restart")));
+        }
         if !self.parts.supervised {
             return Err(unprocessable(NO_SYSTEMD.to_owned()));
         }
-        self.restarting.cancel();
         Ok(RESTARTS.to_owned())
     }
 
@@ -644,16 +658,10 @@ impl Service {
         match commands::parse(text) {
             Input::Refused(sentence) => return Ok(Sent::Reply(sentence)),
             Input::Command(_) if attachment.is_some() => {
-                return Ok(Sent::Reply("A command takes no attachment, so send the two one after the other.".into()));
+                return Ok(Sent::Reply(NO_ATTACHMENT.to_owned()));
             }
             Input::Command(command) => {
-                return match self.command(user, thread, command).await {
-                    Err(Error::Kit(OcError::Forbidden)) => Ok(Sent::Reply(OWNER_ONLY.to_owned())),
-                    Err(Error::Kit(OcError::Unprocessable(sentence)) | Error::TaskState(sentence)) => {
-                        Ok(Sent::Reply(sentence))
-                    }
-                    done => done,
-                };
+                return refusal_as_reply(self.command(user, thread, command).await);
             }
             Input::Message => {}
         }
@@ -788,8 +796,17 @@ impl Service {
         let reply = match command {
             Command::New => {
                 let service = self.clone();
-                return to_the_end(async move { service.start_over(thread).await }).await;
+                return to_the_end(async move { service.start_over(thread, None).await }).await;
             }
+            Command::Stop => match self.parts.store.next_run(thread).await? {
+                Some(run) => {
+                    self.parts.runner.cancel(run.id).await?;
+                    "Stopped.".to_owned()
+                }
+                None => "No answer is under way.".to_owned(),
+            },
+            Command::Allow(rest) => self.decide_command(user, "allow", &rest, true).await?,
+            Command::Deny(rest) => self.decide_command(user, "deny", &rest, false).await?,
             Command::Compact => {
                 let service = self.clone();
                 // It takes as long as the model does, and a client may give up before that.
@@ -826,15 +843,24 @@ impl Service {
                 to_the_end(async move { service.rebuild_index().await }).await?
             }
             Command::Restart(rest) => {
-                self.check_owner(user)?;
-                if !rest.is_empty() {
-                    return Err(unprocessable(commands::alone("restart")));
-                }
-                self.restart(user)?
+                let reply = self.may_restart(user, &rest)?;
+                self.restarting.cancel();
+                reply
             }
             Command::Commands => commands::list(self.is_owner(user)),
         };
         Ok(Sent::Reply(reply))
+    }
+
+    async fn decide_command(&self, user: &User, name: &str, rest: &str, allow: bool) -> Result<String, Error> {
+        self.check_owner(user)?;
+        let call = commands::call(name, rest).map_err(unprocessable)?;
+        match self.decide(user, call, allow).await {
+            Ok(()) => Ok(format!("Call {call} is {}.", if allow { "allowed" } else { "declined" })),
+            Err(Error::Kit(OcError::NotFound)) => Ok(format!("There is no call {call} that waits for you.")),
+            Err(error @ (Error::RunEnded | Error::Kit(OcError::Conflict(_)))) => Ok(error.to_string()),
+            Err(error) => Err(error),
+        }
     }
 
     async fn tasks_command(&self, user: &User, thread: i64, rest: &str) -> Result<String, Error> {
@@ -869,7 +895,8 @@ impl Service {
         Ok(format!("{} is now {value} ({source}).{effect}", name.as_str()))
     }
 
-    async fn start_over(&self, thread: i64) -> Result<Sent, Error> {
+    /// `received` is the message that asks for it, if it has come from a messenger.
+    async fn start_over(&self, thread: i64, received: Option<i64>) -> Result<Sent, Error> {
         let parts = &self.parts;
         // The newest first, so that none of those behind a cancelled run starts.
         for run in parts.store.open_runs_in(thread).await?.into_iter().rev() {
@@ -879,7 +906,11 @@ impl Service {
         }
         let language = parts.store.settings(thread).await?.language.unwrap_or_else(|| parts.settings.language.clone());
         let seed = message(parts.prompts.seed(&language).to_owned(), true, false);
-        let Some(run) = parts.store.start_over(thread, seed).await? else {
+        let run = match received {
+            Some(received) => parts.store.start_over_for(received, seed).await?,
+            None => parts.store.start_over(thread, seed).await?,
+        };
+        let Some(run) = run else {
             return Err(OcError::Conflict("Another message came in just now; send /new again.".into()).into());
         };
         parts.engine.send_queued(&run);
@@ -927,6 +958,15 @@ impl fmt::Display for Status {
             write!(f, "\nMemory: {}", memory.in_words())?;
         }
         Ok(())
+    }
+}
+
+/// What a command refuses is its answer.
+fn refusal_as_reply(done: Result<Sent, Error>) -> Result<Sent, Error> {
+    match done {
+        Err(Error::Kit(OcError::Forbidden)) => Ok(Sent::Reply(OWNER_ONLY.to_owned())),
+        Err(Error::Kit(OcError::Unprocessable(sentence)) | Error::TaskState(sentence)) => Ok(Sent::Reply(sentence)),
+        done => done,
     }
 }
 

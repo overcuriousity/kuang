@@ -12,6 +12,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - A deleted task can be brought back at once with Undo, and for 30 days from the Tasks page.
 - `kuang tasks` lists the tasks of all threads.
 - Commands in a conversation: `/tasks`, `/workers`, `/set` and `/restart`. `/restart` needs the systemd service and systemd 248 or later.
+- `/stop` ends the answer that is under way. `/allow 38` and `/deny 38` answer a call that waits for the owner, by its number.
 - Settings for each thread: model server, language, without workers, rounds of tool calls in an answer, and calls in plain words.
 - Kuang asks you before a worker, or an answer that no message of yours led to or that may follow text from elsewhere, adds, changes or resumes a task that a worker does by itself. No setting turns this off, and the question gives its reason. If the task has changed by the time you say yes, you are asked again.
 - Tasks written after reading text from elsewhere are marked on the Tasks page, in `/tasks` and in `kuang tasks`.

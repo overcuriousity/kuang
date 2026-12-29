@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.chat_id AS chat, c.channel AS \"channel: ChannelName\", r.next_at AS \"at: OffsetDateTime\"\n               FROM received r JOIN chats c ON c.id = r.chat_id\n               WHERE r.id IN (SELECT MIN(id) FROM received WHERE state = 'new' GROUP BY chat_id) ORDER BY r.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "chat",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "chat_id"
+          }
+        }
+      },
+      {
+        "name": "channel: ChannelName",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "channel"
+          }
+        }
+      },
+      {
+        "name": "at: OffsetDateTime",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "next_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "97a0bd95f8a021177304970062f687f1dfdc8a59d454c26d9f7c0dad0d2c5115"
+}

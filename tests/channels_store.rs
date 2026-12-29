@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use kuang::channels::{Arrived, ChannelName, ChatKind, Media, MediaKind, Parcel};
 use kuang::store::{
-    CheckAnswer, Collected, Judged, NewCheck, NewFile, NewMessage, NewWorker, Origin, Outgoing, ParcelKind, Parent,
-    Question, Role, Run, RunStatus, Spawned, StepEnd, StepKind, StepStatus, Store, ToolCall, Usage,
+    CheckAnswer, Collected, Due, Judged, NewCheck, NewFile, NewMessage, NewWorker, Origin, Outgoing, ParcelKind,
+    Parent, Question, Role, Run, RunStatus, Spawned, StepEnd, StepKind, StepStatus, Store, ToolCall, Usage,
 };
 use serde_json::json;
 use sqlx::SqlitePool;
@@ -475,11 +475,11 @@ async fn one_chat_that_cannot_be_told_is_not_in_the_way_of_another() {
     )
     .await;
     let collected = f.store.collect(now(), None).await.unwrap();
-    assert_eq!(collected, Collected { added: 1, unfinished: true });
+    assert_eq!(collected, Collected { added: 1, unfinished: true, again_at: None });
     assert_eq!(f.waiting(guest).await, [text(ParcelKind::Answer, "Fern.")]);
     f.store.collect(now(), None).await.unwrap_err();
     execute(&f.t.pool, "DROP TRIGGER no").await;
-    assert_eq!(f.store.collect(now(), None).await.unwrap(), Collected { added: 1, unfinished: false });
+    assert_eq!(f.store.collect(now(), None).await.unwrap(), Collected { added: 1, unfinished: false, again_at: None });
 }
 
 impl Fixture {
@@ -630,7 +630,8 @@ async fn an_answer_goes_after_thirty_seconds_without_its_check() {
         .fetch_one(&f.t.pool)
         .await
         .unwrap();
-    assert_eq!(f.store.collect(at + seconds(29), HOLD).await.unwrap().added, 0);
+    let held = f.store.collect(at + seconds(29), HOLD).await.unwrap();
+    assert_eq!((held.added, held.again_at), (0, Some(at + seconds(30))));
     assert_eq!(f.store.collect(at + seconds(30), HOLD).await.unwrap().added, 1);
     assert_eq!(f.waiting(chat).await, [text(ParcelKind::Answer, "It is watered.")]);
 }
@@ -1011,11 +1012,136 @@ async fn each_run_of_a_group_sees_only_its_own_messages() {
     }
 }
 
+#[tokio::test]
+async fn an_approval_that_is_decided_just_before_it_is_sent_is_not_sent() {
+    let f = fixture().await;
+    let (chat, run) = f.chat(ChatKind::Owner).await;
+    let step = f.waiting_call(run.id, &json!({"command": "ls"}), None).await;
+    f.collect().await;
+    let asked = f.next(chat).await;
+    assert!(f.store.approve_step(step).await.unwrap());
+    assert!(!f.store.begin_send(asked.id).await.unwrap());
+    assert_eq!(f.outbox(chat).await[0].3, "discarded");
+}
+
+#[tokio::test]
+async fn an_answer_that_is_outdated_by_now_is_not_sent() {
+    // Another answer is there, or a call has made it untrue and the run has failed since.
+    for fails in [false, true] {
+        let f = fixture().await;
+        let (chat, run) = f.chat(ChatKind::Owner).await;
+        let first = f.answer(run.id, "It is not watered.").await;
+        f.collect().await;
+        let parcel = f.next(chat).await.id;
+        f.check(run.id, first, true).await;
+        if fails {
+            f.call(run.id, "execute_shell", json!({"command": "water"})).await;
+            f.end(run.id, RunStatus::Failed, Some("It broke.")).await;
+        } else {
+            f.answer(run.id, "It is watered.").await;
+        }
+        assert!(!f.store.begin_send(parcel).await.unwrap());
+        assert_eq!(f.outbox(chat).await[0].3, "discarded");
+        f.collect().await;
+        let expected = match fails {
+            true => text(ParcelKind::Failure, "It broke."),
+            false => text(ParcelKind::Answer, "It is watered."),
+        };
+        assert_eq!(f.waiting(chat).await, [expected]);
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_stands_or_is_only_being_corrected_is_sent() {
+    let f = fixture().await;
+    let (chat, run) = f.chat(ChatKind::Owner).await;
+    let first = f.answer(run.id, "It is watered.").await;
+    f.collect().await;
+    let parcel = f.next(chat).await.id;
+    f.check(run.id, first, true).await;
+    assert!(f.store.begin_send(parcel).await.unwrap());
+    f.end(run.id, RunStatus::Done, None).await;
+    assert!(f.store.begin_send(parcel).await.unwrap(), "the first answer stands");
+}
+
+#[tokio::test]
+async fn an_outdated_answer_that_is_put_back_does_not_go_after_its_correction() {
+    let f = fixture().await;
+    let (chat, run) = f.chat(ChatKind::Owner).await;
+    let first = f.answer(run.id, "It is watered.").await;
+    f.collect().await;
+    let parcel = f.next(chat).await.id;
+    assert!(f.store.begin_send(parcel).await.unwrap());
+    f.check(run.id, first, true).await;
+    f.answer(run.id, "It is not watered.").await;
+    f.collect().await;
+    assert!(f.store.send_later(parcel, now(), "It is away.").await.unwrap());
+    assert!(!f.store.begin_send(f.next(chat).await.id).await.unwrap());
+    let next = f.next(chat).await;
+    assert_eq!(next.parcel, Parcel::Text { markdown: "Correction:\n\nIt is not watered.".into() });
+    assert!(f.store.begin_send(next.id).await.unwrap());
+}
+
+#[tokio::test]
+async fn the_chats_with_something_to_send_are_listed_with_their_times() {
+    let f = fixture().await;
+    let (chat, run) = f.chat(ChatKind::Owner).await;
+    assert_eq!(f.store.chats_to_send().await.unwrap(), []);
+    let step = f.waiting_call(run.id, &json!({"command": "ls"}), None).await;
+    f.collect().await;
+    let due = |at| Due { chat, channel: MATRIX, at };
+    assert_eq!(f.store.chats_to_send().await.unwrap(), [due(None)]);
+    let soon = now() + seconds(60);
+    f.store.send_later(f.next(chat).await.id, soon, "It is away.").await.unwrap();
+    remind(&f, f.thread(chat).await, "Reminder: water it").await;
+    f.collect().await;
+    assert_eq!(f.store.chats_to_send().await.unwrap(), [due(Some(soon))]);
+    // Then nobody has to be asked any more, and what comes after it can go at once.
+    f.store.decline_step(step, "No.").await.unwrap();
+    assert_eq!(f.store.chats_to_send().await.unwrap(), [due(None)]);
+}
+
+#[tokio::test]
+async fn a_message_can_be_put_off() {
+    let f = fixture().await;
+    f.store.receive(MATRIX, &[arrived("1", ChatKind::Owner)], None).await.unwrap();
+    let chat = f.store.chats_to_answer().await.unwrap().remove(0);
+    assert_eq!((chat.channel, chat.at), (MATRIX, None));
+    let received = f.store.next_received(chat.chat, now()).await.unwrap().unwrap();
+    let soon = now() + seconds(10);
+    assert!(f.store.answer_later(received.id, soon).await.unwrap());
+    assert_eq!(f.store.chats_to_answer().await.unwrap()[0].at, Some(soon));
+    assert_eq!(f.store.next_received(chat.chat, soon).await.unwrap().unwrap().tries, 1);
+    f.store.decline(received.id, None).await.unwrap();
+    assert!(!f.store.answer_later(received.id, soon).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_new_conversation_and_the_end_of_its_message_are_saved_together() {
+    let f = fixture().await;
+    let (chat, run) = f.chat(ChatKind::Owner).await;
+    f.store.receive(MATRIX, &[arrived("2", ChatKind::Owner)], None).await.unwrap();
+    let received = f.store.next_received(chat, now()).await.unwrap().unwrap().id;
+    let begin = async || f.store.start_over_for(received, hidden("Begin.")).await;
+    assert!(begin().await.unwrap().is_none(), "a run is still open");
+    f.end(run.id, RunStatus::Done, None).await;
+    execute(&f.t.pool, "CREATE TRIGGER no BEFORE UPDATE ON received BEGIN SELECT RAISE(ABORT, 'no'); END").await;
+    begin().await.unwrap_err();
+    assert_eq!(count(&f.t.pool, "runs").await, 1);
+    execute(&f.t.pool, "DROP TRIGGER no").await;
+    assert!(begin().await.unwrap().is_some());
+    assert_eq!(f.store.next_received(chat, now()).await.unwrap(), None);
+    // As after a kill in the middle, when it is found once more.
+    begin().await.unwrap_err();
+}
+
 /// The loops look every minute at least, also when nothing has happened for years.
 #[tokio::test]
 async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
     let queries = [
-        ("chats_with_received", "MIN(id) AS \"id!: i64\" FROM received"),
+        ("chats_to_answer", "SELECT MIN(id) FROM received"),
+        ("chats_to_send", "SELECT MIN(id) FROM outbox"),
+        ("chats_at_work", "AS chat, r.id = (SELECT"),
         ("next_received", "FROM received WHERE chat_id = ?"),
         ("told_last", "r.ended_at IS NOT NULL AND r.id > c.told_run"),
         ("questions", "o.kind = 'approval'"),
@@ -1024,7 +1150,7 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
         ("is_told", "kind IN ('answer','correction')"),
         ("files", "files f ON f.step_id = s.id WHERE s.run_id"),
         ("asked_elsewhere", "FROM received WHERE message_id = ?"),
-        ("drop_unsent", "UPDATE outbox SET state = 'discarded', next_at"),
+        ("drop_unsent", "ended_at = ?\n         WHERE chat_id = ? AND kind = 'answer'"),
         ("was_sent", "OR part > 0"),
     ];
     let f = fixture().await;
@@ -1037,8 +1163,9 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
         let plan = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
         let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&f.t.pool).await.unwrap();
         for (.., step) in plan {
-            // There are as many chats as people, and the two indexes have only what is open.
-            let few = step == "SCAN c" || ["INDEX received_new", "INDEX runs_open"].iter().any(|i| step.contains(i));
+            // There are as many chats as people, and these indexes have only what is open.
+            let few = step == "SCAN c"
+                || ["INDEX received_new", "INDEX outbox_open", "INDEX runs_open"].iter().any(|i| step.contains(i));
             assert!(!step.starts_with("SCAN") || few, "{name}: {step}");
             // From some number on, which is most of the table when the chat has been quiet for long.
             assert!(!step.contains("rowid>"), "{name}: {step}");

@@ -381,6 +381,7 @@ impl Store {
             take_verdict(&mut tx, judged.run).await?;
         }
         tx.commit().await?;
+        self.courier_nudge.nudge();
         Ok(true)
     }
 

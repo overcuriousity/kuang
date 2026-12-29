@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM runs r JOIN messages m ON m.run_id = r.id\n                              WHERE r.thread_id = ?1 AND r.ended_at IS NOT NULL AND m.outside)\n                   OR EXISTS (SELECT 1 FROM runs r JOIN messages m ON m.run_id = r.id\n                              WHERE r.thread_id = ?1 AND r.status IN ('queued','running','waiting') AND m.outside)\n                   AS \"seen!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "seen!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "914b6f9f7ec1c6cfb3ca58ff253b3c70f4d69a0e98481a92635a5532c76f3387"
+}

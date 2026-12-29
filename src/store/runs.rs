@@ -246,10 +246,11 @@ impl Store {
         Ok(self.changed(done.rows_affected() == 1))
     }
 
-    /// Nudges the keeper if something was changed, which it passes on.
+    /// Nudges the keeper and the courier if something was changed, which it passes on.
     pub(super) fn changed(&self, changed: bool) -> bool {
         if changed {
             self.nudge();
+            self.courier_nudge.nudge();
         }
         changed
     }
@@ -569,6 +570,8 @@ impl Store {
         let closed = close_step(&mut tx, step, end, messages, decline).await?;
         tx.commit().await?;
         self.changed(decline.is_some() && closed.is_some());
+        // An answer can be among the messages.
+        self.courier_nudge.nudge();
         Ok(closed)
     }
 

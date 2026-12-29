@@ -4,8 +4,8 @@ use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
-use super::Store;
-use crate::channels::Parcel;
+use super::{Due, Store, collect};
+use crate::channels::{ChannelName, Parcel};
 use crate::error::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
@@ -37,6 +37,23 @@ pub struct Outgoing {
 }
 
 impl Store {
+    /// The chats with an entry that has not gone, each with the time from which on [`Store::next_parcel`] gives it.
+    pub async fn chats_to_send(&self) -> Result<Vec<Due>, Error> {
+        // A question that was answered elsewhere is not waited for, because only then the next entry can go.
+        Ok(sqlx::query_as!(
+            Due,
+            r#"SELECT o.chat_id AS chat, c.channel AS "channel: ChannelName",
+                      CASE WHEN o.kind = 'approval' AND NOT EXISTS
+                             (SELECT 1 FROM steps s WHERE s.id = o.item AND s.status = 'waiting')
+                           THEN NULL ELSE o.next_at END AS "at: OffsetDateTime"
+               FROM outbox o JOIN chats c ON c.id = o.chat_id
+               WHERE o.id IN (SELECT MIN(id) FROM outbox WHERE state IN ('waiting','sending') GROUP BY chat_id)
+               ORDER BY o.id"#
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// The oldest entry of the chat that has not gone. Nothing while that one waits for another try, because the later
     /// ones must not overtake it. One that was being sent when the server stopped is given again. A question that was
     /// answered elsewhere meanwhile is dropped.
@@ -77,15 +94,42 @@ impl Store {
         }
     }
 
-    /// To be called before anything of it is sent. False when it is no longer to be sent.
+    /// To be called before anything of it is sent, also when it is tried again. False when it is no longer to be sent:
+    /// a question that was answered elsewhere, and an answer that is no longer the one of its run, are dropped here.
     pub async fn begin_send(&self, parcel: i64) -> Result<bool, Error> {
-        let done = sqlx::query!(
-            "UPDATE outbox SET state = 'sending', next_at = NULL WHERE id = ? AND state IN ('waiting','sending')",
+        let mut tx = self.write().await?;
+        let Some(entry) = sqlx::query!(
+            r#"SELECT kind AS "kind: ParcelKind", item,
+                      EXISTS (SELECT 1 FROM steps s WHERE s.id = item AND s.status = 'waiting') AS "waits!: bool"
+               FROM outbox WHERE id = ? AND state IN ('waiting','sending')"#,
             parcel
         )
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() == 1)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(false);
+        };
+        let is_outdated = match (entry.kind, entry.item) {
+            (ParcelKind::Approval, _) => !entry.waits,
+            (ParcelKind::Answer, Some(message)) => collect::is_outdated(&mut tx, message).await?,
+            _ => false,
+        };
+        if is_outdated {
+            let now = OffsetDateTime::now_utc();
+            sqlx::query!(
+                "UPDATE outbox SET state = 'discarded', next_at = NULL, ended_at = ? WHERE id = ?",
+                now,
+                parcel
+            )
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query!("UPDATE outbox SET state = 'sending', next_at = NULL WHERE id = ?", parcel)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(!is_outdated)
     }
 
     /// One more part has gone, which is not sent again.
@@ -151,6 +195,7 @@ impl Store {
         )
         .execute(&self.pool)
         .await?;
+        self.courier_nudge.nudge();
         Ok(done.rows_affected() == 1)
     }
 

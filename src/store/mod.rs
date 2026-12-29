@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
-pub use chats::Chat;
+pub use chats::{Chat, Due};
 pub use checks::*;
 pub use collect::Collected;
 pub use files::{KeptFile, NewFile};
@@ -57,14 +57,25 @@ pub struct Store {
     nudge: Nudge,
     /// As `nudge`, for the librarian.
     librarian_nudge: Nudge,
+    /// The same for what has arrived from a messenger.
+    inbox_nudge: Nudge,
+    /// The same for what a chat of a messenger may have to be told.
+    courier_nudge: Nudge,
     /// The username of the owner, to whom their chats in a messenger belong. Empty where none can arrive.
     owner: Arc<str>,
 }
 
 impl Store {
-    /// Only clones of it reach the same keeper and librarian. What is changed through another one is noticed late.
+    /// Only clones of it reach the same loops. What is changed through another one is noticed late.
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool, nudge: Nudge::default(), librarian_nudge: Nudge::default(), owner: "".into() }
+        Self {
+            pool,
+            nudge: Nudge::default(),
+            librarian_nudge: Nudge::default(),
+            inbox_nudge: Nudge::default(),
+            courier_nudge: Nudge::default(),
+            owner: "".into(),
+        }
     }
 
     /// Needed before [`Store::receive`].
@@ -89,6 +100,14 @@ impl Store {
 
     pub(crate) async fn librarian_nudged(&self) {
         self.librarian_nudge.nudged().await;
+    }
+
+    pub(crate) async fn inbox_nudged(&self) {
+        self.inbox_nudge.nudged().await;
+    }
+
+    pub(crate) async fn courier_nudged(&self) {
+        self.courier_nudge.nudged().await;
     }
 
     /// A deferred transaction that reads and then writes fails at once when another writer got in between.

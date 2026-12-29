@@ -5,7 +5,7 @@ use sqlx::types::Json;
 use time::OffsetDateTime;
 
 use super::threads::touch;
-use super::{NewFile, NewMessage, Run, Store, files, outbox, runs};
+use super::{Due, NewFile, NewMessage, Run, Store, files, messages, outbox, runs};
 use crate::channels::{Arrived, ChannelName};
 use crate::error::Error;
 
@@ -68,6 +68,7 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
+        self.inbox_nudge.nudge();
         Ok(new)
     }
 
@@ -79,17 +80,30 @@ impl Store {
         Ok(position.flatten())
     }
 
-    /// The chats for which [`Store::next_received`] gives something.
-    pub async fn chats_with_received(&self, now: OffsetDateTime) -> Result<Vec<i64>, Error> {
-        // SQLite takes the other columns from the row that has the smallest id.
-        let first = sqlx::query!(
-            r#"SELECT chat_id AS "chat_id!", next_at AS "next_at: OffsetDateTime", MIN(id) AS "id!: i64" FROM received
-               WHERE state = 'new' GROUP BY chat_id"#
+    /// The chats with a message that nothing was done with yet, each with the time from which on
+    /// [`Store::next_received`] gives it.
+    pub async fn chats_to_answer(&self) -> Result<Vec<Due>, Error> {
+        Ok(sqlx::query_as!(
+            Due,
+            r#"SELECT r.chat_id AS chat, c.channel AS "channel: ChannelName", r.next_at AS "at: OffsetDateTime"
+               FROM received r JOIN chats c ON c.id = r.chat_id
+               WHERE r.id IN (SELECT MIN(id) FROM received WHERE state = 'new' GROUP BY chat_id) ORDER BY r.id"#
         )
         .fetch_all(&self.pool)
-        .await?;
-        let due = first.into_iter().filter(|row| row.next_at.is_none_or(|time| time <= now));
-        Ok(due.map(|row| row.chat_id).collect())
+        .await?)
+    }
+
+    /// The chats for which [`Store::next_received`] gives something.
+    pub async fn chats_with_received(&self, now: OffsetDateTime) -> Result<Vec<i64>, Error> {
+        let mut due: Vec<i64> = self
+            .chats_to_answer()
+            .await?
+            .into_iter()
+            .filter(|due| due.at.is_none_or(|time| time <= now))
+            .map(|due| due.chat)
+            .collect();
+        due.sort_unstable();
+        Ok(due)
     }
 
     /// The oldest message of the chat that nothing was done with yet. Nothing while that one waits for another try,
@@ -105,6 +119,35 @@ impl Store {
         .await?;
         let due = first.filter(|row| row.next_at.is_none_or(|time| time <= now));
         Ok(due.map(|row| Received { id: row.id, chat, arrived: row.content.0, tries: row.tries }))
+    }
+
+    /// Has the message, and all after it in its chat, wait until `next`. False when something was done with it before.
+    pub async fn answer_later(&self, received: i64, next: OffsetDateTime) -> Result<bool, Error> {
+        let done = sqlx::query!(
+            "UPDATE received SET tries = tries + 1, next_at = ? WHERE id = ? AND state = 'new'",
+            next,
+            received
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// As [`Store::start_over`], for a message that asks for it. Fails when something was done with that before.
+    pub async fn start_over_for(&self, received: i64, first: NewMessage) -> Result<Option<Run>, Error> {
+        let mut tx = self.write().await?;
+        let thread = sqlx::query_scalar!(
+            "SELECT c.thread_id FROM received r JOIN chats c ON c.id = r.chat_id WHERE r.id = ? AND r.state = 'new'",
+            received
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Impossible)?;
+        let Some(run) = messages::start_over(&mut tx, thread, &first).await? else { return Ok(None) };
+        sqlx::query!("UPDATE received SET state = 'done' WHERE id = ?", received).execute(&mut *tx).await?;
+        tx.commit().await?;
+        self.nudge();
+        Ok(Some(run))
     }
 
     /// Queues the run that answers the message. Fails when something was done with the message before.
@@ -147,6 +190,7 @@ impl Store {
         .await?;
         let done = settle(&mut tx, chat, reply).await?;
         tx.commit().await?;
+        self.courier_nudge.nudge();
         Ok(done)
     }
 
@@ -161,6 +205,7 @@ impl Store {
         .await?;
         let done = settle(&mut tx, chat, Some(reply)).await?;
         tx.commit().await?;
+        self.courier_nudge.nudge();
         Ok(done)
     }
 }

@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer};
 use url::Url;
 use uuid::Uuid;
 
+use crate::channels::{Arrived, ChannelName, ChatKind};
 use crate::error::Error;
 use crate::tools::defs::{RECALL, SEND_FILE, TOOL_NAMES};
 
@@ -590,6 +591,23 @@ impl Settings {
 
     pub fn profile_names(&self) -> Vec<&str> {
         self.profiles.keys().map(String::as_str).collect()
+    }
+
+    /// Whether somebody in the lists of the messenger has written this, in a chat that Kuang answers in.
+    pub fn admits(&self, channel: ChannelName, message: &Arrived) -> bool {
+        let lists = match channel {
+            ChannelName::Matrix => self.matrix.as_ref().map(|m| (&m.owners, &m.guests, &m.groups)),
+            ChannelName::Signal => self.signal.as_ref().map(|s| (&s.owners, &s.guests, &s.groups)),
+        };
+        let Some((owners, guests, groups)) = lists else { return false };
+        let group = message.address.strip_prefix("group:").unwrap_or(&message.address);
+        let is_in = |list: &[String], entry: &str| list.iter().any(|listed| listed == entry);
+        let is_owner = is_in(owners, &message.sender);
+        match message.kind {
+            ChatKind::Owner => is_owner,
+            ChatKind::Guest => is_owner || is_in(guests, &message.sender),
+            ChatKind::Group => (is_owner || is_in(guests, &message.sender)) && is_in(groups, group),
+        }
     }
 
     /// Usernames are the same whatever their case, as in the table of users.

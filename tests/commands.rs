@@ -494,17 +494,75 @@ async fn a_guest_is_told_of_the_commands_that_a_guest_can_use() {
         list.lines().map(|line| line.split([':', ' ']).next().unwrap().to_owned()).collect()
     };
 
-    let everyone = ["/new", "/compact", "/status", "/good", "/bad"];
+    let everyone = ["/new", "/stop", "/compact", "/status", "/good", "/bad"];
     let list = of_guest("/commands").await;
     assert!(!list.contains("lite"), "{list}");
     assert_eq!(names(list), [&everyone[..], &["/set", "/commands"]].concat());
     assert_eq!(
         names(say(&f, "/commands").await),
-        [&everyone[..], &["/tasks", "/workers", "/set", "/memory", "/rebuild-index", "/restart", "/commands"]].concat()
+        [
+            &everyone[..],
+            &["/allow", "/deny", "/tasks", "/workers", "/set", "/memory", "/rebuild-index", "/restart", "/commands"]
+        ]
+        .concat()
     );
-    for text in
-        ["/tasks", "/tasks pause 1", "/tasks nonsense", "/workers", "/workers cancel all", "/restart", "/restart now"]
-    {
+    for text in [
+        "/tasks",
+        "/tasks pause 1",
+        "/tasks nonsense",
+        "/workers",
+        "/workers cancel all",
+        "/restart",
+        "/restart now",
+        "/allow 1",
+        "/allow",
+        "/deny nonsense",
+    ] {
         assert_eq!(of_guest(text).await, OWNER_ONLY, "{text}");
     }
+}
+
+#[tokio::test]
+async fn a_call_can_be_allowed_and_denied_by_its_number() {
+    let f = engine_with(|s| {
+        s.tools.insert("write_file".into(), Permission::Ask);
+    })
+    .await;
+    let (service, alice) = (f.service(), f.user().await);
+    let say = async |text: String| reply(service.send(&alice, f.thread, &text, None).await.unwrap());
+    let usage = |name: &str| format!("Send /{name} with the number of the call, such as /{name} 38.");
+    for (name, said, status) in [("allow", "allowed", StepStatus::Done), ("deny", "declined", StepStatus::Failed)] {
+        f.server.reply(calls(&[("write_file", json!({"path": format!("{name}.txt"), "content": "hello"}))]));
+        let run = run_id(service.send(&alice, f.thread, "Write it.", None).await.unwrap());
+        let step = f.waiting_step(run).await;
+        for wrong in ["", " x", " -1", " 1 2"] {
+            assert_eq!(say(format!("/{name}{wrong}")).await, usage(name));
+        }
+        assert_eq!(say(format!("/{name} 999")).await, "There is no call 999 that waits for you.");
+        let gate = tokio_util::sync::CancellationToken::new();
+        f.server.reply(Reply::Once(gate.clone(), "So be it.".into()));
+        assert_eq!(say(format!("/{name} {step}")).await, format!("Call {step} is {said}."));
+        assert_eq!(say(format!("/{name} {step}")).await, "This call has already been decided.");
+        gate.cancel();
+        f.ended(run).await;
+        assert_eq!(say(format!("/{name} {step}")).await, "This run has already ended.");
+        let steps = f.store.store.steps(run).await.unwrap();
+        assert_eq!(steps.iter().find(|s| s.id == step).unwrap().status, status);
+        assert_eq!(f.place.workspace.join(format!("{name}.txt")).exists(), name == "allow");
+    }
+}
+
+#[tokio::test]
+async fn stop_ends_only_the_run_under_way() {
+    let f = engine().await;
+    let (service, alice) = (f.service(), f.user().await);
+    assert_eq!(say(&f, "/stop").await, "No answer is under way.");
+    f.server.reply(Reply::Slow(Duration::from_secs(60)));
+    let slow = run_id(service.send(&alice, f.thread, "What else?", None).await.unwrap());
+    let next = run_id(service.send(&alice, f.thread, "And then?", None).await.unwrap());
+    until(|| f.server.requests().len() == 1).await;
+    f.server.reply(Reply::Text("Nothing.".into()));
+    assert_eq!(reply(service.send(&alice, f.thread, "/stop", None).await.unwrap()), "Stopped.");
+    assert_eq!(f.ended(slow).await.status, RunStatus::Cancelled);
+    assert_eq!(f.ended(next).await.status, RunStatus::Done);
 }

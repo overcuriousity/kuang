@@ -1,8 +1,99 @@
 //! What Kuang and a messenger hand to each other.
 
+pub mod courier;
+pub mod format;
+pub mod inbox;
+mod typing;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
+
+use crate::service::Service;
+use crate::store::{Chat, Store};
+
+/// How many chats each loop works for at the same time.
+const ABREAST: usize = 8;
+/// For what is only a courtesy, such as a receipt.
+const COURTESY: Duration = Duration::from_secs(5);
+/// How long a loop that has to stop lets go on what is under way.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// A messenger. What it has received it gives to [`Service::arrived`]; the rest it is asked for here. Everything that is
+/// asked can be dropped at any moment.
+pub trait Channel: Send + Sync {
+    fn name(&self) -> ChannelName;
+
+    /// The Markdown cut into pieces, each short enough for one message. The same text always gives the same pieces,
+    /// because after a stop only those that have not gone are sent.
+    fn parts(&self, markdown: &str) -> Vec<String>;
+
+    /// Who can read in the chat now. An error if nobody there is in a list any more.
+    fn readers<'a>(&'a self, chat: &'a Chat) -> BoxFuture<'a, Result<ChatKind, SendError>>;
+
+    /// Once this is done, the part is with the server of the messenger. A `key` that comes a second time is the same
+    /// part, sent again because nobody knows whether it has gone.
+    fn send<'a>(&'a self, chat: &'a Chat, key: &'a str, what: Part<'a>) -> BoxFuture<'a, Result<(), SendError>>;
+
+    /// The bytes of what has come with a message. An error if there are more than `most`.
+    fn fetch<'a>(&'a self, media: &'a Media, most: u64) -> BoxFuture<'a, Result<Vec<u8>, SendError>>;
+
+    /// Asked for again every few seconds while it is on.
+    fn typing<'a>(&'a self, chat: &'a Chat, on: bool) -> BoxFuture<'a, ()>;
+
+    /// Kuang has dealt with this message.
+    fn read<'a>(&'a self, chat: &'a Chat, event: &'a str, sender: &'a str) -> BoxFuture<'a, ()>;
+}
+
+/// What one message holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part<'a> {
+    /// One of the pieces that [`Channel::parts`] has given.
+    Text(&'a str),
+    File {
+        name: &'a str,
+        mime: &'a str,
+        bytes: &'a [u8],
+        caption: &'a str,
+    },
+}
+
+/// Why something could not be sent or fetched. The reason is a whole sentence for the owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendError {
+    /// It may work another time, but not before `after` if the server has said so.
+    Later {
+        after: Option<Duration>,
+        reason: String,
+    },
+    Never(String),
+}
+
+fn too_slow<T>() -> Result<T, SendError> {
+    Err(SendError::Later { after: None, reason: "The messenger does not answer in time.".to_owned() })
+}
+
+/// What the loops work with.
+#[derive(Clone)]
+pub struct ChannelParts {
+    pub service: Service,
+    /// Those that are configured. What waits for another one goes on waiting.
+    pub channels: Vec<Arc<dyn Channel>>,
+}
+
+impl ChannelParts {
+    fn store(&self) -> &Store {
+        &self.service.parts().store
+    }
+
+    fn channel(&self, name: ChannelName) -> Option<&Arc<dyn Channel>> {
+        self.channels.iter().find(|channel| channel.name() == name)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type, Serialize, Deserialize)]
 #[sqlx(rename_all = "snake_case")]
@@ -23,6 +114,17 @@ pub enum ChatKind {
     Group,
 }
 
+impl ChatKind {
+    /// Whether what is meant for a chat of this kind can be sent to one that `now` has these readers.
+    fn allows(self, now: Self) -> bool {
+        match self {
+            Self::Owner => now == Self::Owner,
+            Self::Guest => now != Self::Group,
+            Self::Group => true,
+        }
+    }
+}
+
 /// A message as the messenger gave it. It is saved in this form, so a change of it concerns what waits in `received`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Arrived {
@@ -30,6 +132,7 @@ pub struct Arrived {
     pub event: String,
     pub address: String,
     pub chat_name: String,
+    /// As the lists of the configuration have it, if the messenger knows the person by more than one name.
     pub sender: String,
     pub kind: ChatKind,
     pub text: String,

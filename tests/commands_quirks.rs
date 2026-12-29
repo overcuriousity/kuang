@@ -36,6 +36,9 @@ fn a_command_is_known_in_any_case_and_only_on_its_own() {
         ("/STATUS", Command::Status),
         ("/good", Command::Good),
         ("/bad", Command::Bad),
+        ("/stop", Command::Stop),
+        ("/Allow 38", Command::Allow("38".into())),
+        ("/deny  38", Command::Deny("38".into())),
         ("/commands", Command::Commands),
     ] {
         assert_eq!(parse(text), Input::Command(command), "{text}");

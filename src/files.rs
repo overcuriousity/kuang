@@ -362,6 +362,10 @@ fn is_whole_jpeg(bytes: &[u8]) -> bool {
     before_pixels(bytes).0.windows(2).any(|pair| pair == [0xff, 0xd9])
 }
 
+pub(crate) fn is_image(bytes: &[u8]) -> bool {
+    image_type(bytes).is_some()
+}
+
 fn image_type(bytes: &[u8]) -> Option<&'static str> {
     by_content(bytes, "").filter(|mime| IMAGES.contains(mime))
 }

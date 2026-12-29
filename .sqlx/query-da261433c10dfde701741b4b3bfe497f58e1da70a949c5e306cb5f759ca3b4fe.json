@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT o.chat_id AS chat, c.channel AS \"channel: ChannelName\",\n                      CASE WHEN o.kind = 'approval' AND NOT EXISTS\n                             (SELECT 1 FROM steps s WHERE s.id = o.item AND s.status = 'waiting')\n                           THEN NULL ELSE o.next_at END AS \"at: OffsetDateTime\"\n               FROM outbox o JOIN chats c ON c.id = o.chat_id\n               WHERE o.id IN (SELECT MIN(id) FROM outbox WHERE state IN ('waiting','sending') GROUP BY chat_id)\n               ORDER BY o.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "chat",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "chat_id"
+          }
+        }
+      },
+      {
+        "name": "channel: ChannelName",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "channel"
+          }
+        }
+      },
+      {
+        "name": "at: OffsetDateTime",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "da261433c10dfde701741b4b3bfe497f58e1da70a949c5e306cb5f759ca3b4fe"
+}

@@ -209,28 +209,37 @@ impl Store {
     /// Archives the conversation, drops its workers and queues the first run of a new one. Nothing is changed, and
     /// nothing returned, while a run of the thread has not ended.
     pub async fn start_over(&self, thread: i64, first: NewMessage) -> Result<Option<Run>, Error> {
-        let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
-        let open = sqlx::query!(
-            r#"SELECT id AS "id!" FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting') LIMIT 1"#,
-            thread
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        if open.is_some() {
-            return Ok(None);
-        }
-        sqlx::query!("UPDATE messages SET archived_at = ? WHERE thread_id = ? AND archived_at IS NULL", now, thread)
-            .execute(&mut *tx)
-            .await?;
-        drop_summary(&mut tx, thread).await?;
-        drop_in(&mut tx, thread).await?;
-        let run = runs::queue(&mut tx, thread, &first, 0, now).await?;
-        touch(&mut tx, thread, now).await?;
+        let Some(run) = start_over(&mut tx, thread, &first).await? else { return Ok(None) };
         tx.commit().await?;
         self.nudge();
         Ok(Some(run))
     }
+}
+
+pub(super) async fn start_over(
+    db: &mut SqliteConnection,
+    thread: i64,
+    first: &NewMessage,
+) -> Result<Option<Run>, Error> {
+    let now = OffsetDateTime::now_utc();
+    let open = sqlx::query!(
+        r#"SELECT id AS "id!" FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting') LIMIT 1"#,
+        thread
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+    if open.is_some() {
+        return Ok(None);
+    }
+    sqlx::query!("UPDATE messages SET archived_at = ? WHERE thread_id = ? AND archived_at IS NULL", now, thread)
+        .execute(&mut *db)
+        .await?;
+    drop_summary(db, thread).await?;
+    drop_in(db, thread).await?;
+    let run = runs::queue(db, thread, first, 0, now).await?;
+    touch(db, thread, now).await?;
+    Ok(Some(run))
 }
 
 pub(super) struct MessageRow {
