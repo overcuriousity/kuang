@@ -13,7 +13,7 @@ mod messages;
 mod runs;
 mod settings;
 mod settle;
-mod shown;
+pub mod shown;
 pub mod skills;
 mod tasks;
 mod threads;

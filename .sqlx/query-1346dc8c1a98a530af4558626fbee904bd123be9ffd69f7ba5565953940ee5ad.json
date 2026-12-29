@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COALESCE(MAX(id), 0) AS \"newest!: i64\" FROM changes",
+  "describe": {
+    "columns": [
+      {
+        "name": "newest!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1346dc8c1a98a530af4558626fbee904bd123be9ffd69f7ba5565953940ee5ad"
+}

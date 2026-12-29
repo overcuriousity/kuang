@@ -1,0 +1,39 @@
+<section class="oc-stack" aria-labelledby="changes">
+  <h2 class="oc-text-section" id="changes">Last changes</h2>
+  {%- if changes.is_empty() %}
+  <p class="oc-empty">No changes yet.</p>
+  {%- else %}
+  <ul class="kg-tasks" role="list">
+  {%- for change in changes %}
+    <li id="change-{{ change.id }}">
+      <p class="kg-facts"><span class="kg-task__content">{{ change.what }}</span>
+        <span class="oc-secondary">Change {{ change.id }}</span>
+        <span class="oc-secondary">{{ change.created }}</span>
+        {%- if let Some(run) = change.run %}
+        <a class="oc-link--data" href="/runs/{{ run }}">Run {{ run }}</a>
+        {%- endif %}
+        {%- if let Some(by) = change.undone_by %}
+        <span class="oc-secondary">Undone by change {{ by }}</span>
+        {%- endif %}
+      </p>
+      {%- for (place, name, text) in change.items %}
+      <p class="kg-item oc-secondary"><a class="oc-link--data" href="{{ place }}">{{ name }}</a>{% if !text.as_str().is_empty() %}<span>{{ text }}</span>{% endif %}</p>
+      {%- endfor %}
+      {%- if change.undone_by.is_none() %}
+      <form method="post" action="/changes/{{ change.id }}/undo"><button type="submit" class="oc-btn">Undo<span class="oc-sr-only"> change {{ change.id }}</span></button></form>
+      {%- endif %}
+    </li>
+  {%- endfor %}
+  </ul>
+  {%- endif %}
+  {%- if newest.is_some() || older.is_some() %}
+  <nav class="kg-pages" aria-label="Pages of changes">
+    {%- if let Some(href) = newest %}
+    <a href="{{ href }}#changes">Newest changes</a>
+    {%- endif %}
+    {%- if let Some(href) = older %}
+    <a href="{{ href }}">Older changes</a>
+    {%- endif %}
+  </nav>
+  {%- endif %}
+</section>

@@ -148,6 +148,17 @@ impl Store {
         }))
     }
 
+    /// The runs that this version of a skill was drafted from.
+    pub async fn drafted_from(&self, version: i64) -> Result<Vec<i64>, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT x.run_id AS "run!" FROM drafts d JOIN draft_runs x ON x.draft_id = d.id
+               WHERE d.version_id = ? ORDER BY x.run_id"#,
+            version
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Forgets that a model has failed with these runs, so that they can be in another draft.
     pub async fn release_draft(&self, draft: i64) -> Result<(), Error> {
         let mut tx = self.write().await?;

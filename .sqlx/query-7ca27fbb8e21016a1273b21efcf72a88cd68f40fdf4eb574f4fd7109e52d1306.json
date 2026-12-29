@@ -1,0 +1,57 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id AS \"run!\", MAX(v.version) AS \"version!: u32\", r.verdict AS \"verdict!: Verdict\",\n                      r.created_at AS \"at!: OffsetDateTime\"\n               FROM skill_versions v JOIN skill_reads x ON x.version_id = v.id JOIN runs r ON r.id = x.run_id\n               WHERE v.skill_id = ? GROUP BY r.id ORDER BY r.id DESC LIMIT ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "version!: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "verdict!: Verdict",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "verdict"
+          }
+        }
+      },
+      {
+        "name": "at!: OffsetDateTime",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "7ca27fbb8e21016a1273b21efcf72a88cd68f40fdf4eb574f4fd7109e52d1306"
+}

@@ -56,6 +56,8 @@ struct Chat {
     owner: bool,
     /// Some answers are checked, and this user may see how.
     checks: bool,
+    memories: Option<Entry>,
+    skills: Option<Entry>,
     settings: SettingsForm,
     turns: Html,
     workers: Html,
@@ -66,6 +68,11 @@ struct Chat {
     text: String,
     /// False for a page of older messages, where nothing happens any more.
     live: bool,
+}
+
+/// Of the navigation. Nothing leads to what is off and empty.
+struct Entry {
+    waiting: u32,
 }
 
 /// What a page says about the message that was just sent.
@@ -215,11 +222,21 @@ async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: O
         let is_unread = unread.contains(&thread.id);
         (thread, is_unread)
     });
+    let owner = st.service.is_owner(user);
+    let (mut memories, mut skills) = (None, None);
+    if owner {
+        let there = st.service.waiting(user).await?;
+        let entry = |is_there: bool, waiting: u32| is_there.then_some(Entry { waiting });
+        memories = entry(st.settings.memory.enabled || there.has_memories, there.memories);
+        skills = entry(st.settings.skills.enabled || there.has_skills, there.versions);
+    }
     let body = Html::render(&Chat {
+        memories,
+        skills,
         threads: threads.collect(),
         unread: !unread.is_empty(),
-        owner: st.service.is_owner(user),
-        checks: st.service.is_owner(user) && (st.settings.checks.answers || st.settings.checks.workers),
+        owner,
+        checks: owner && (st.settings.checks.answers || st.settings.checks.workers),
         settings: SettingsForm { fields: setting_fields(st, user, id, &typed).await?, refused },
         turns,
         workers: strip(st, user, id).await?.html,

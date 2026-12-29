@@ -9,10 +9,12 @@ use time::{Duration, OffsetDateTime};
 
 use crate::engine::known::PART_OF_CONTEXT;
 use crate::engine::prompt::MemoryList;
+use crate::error::Error;
+use crate::memory::search::Search;
 use crate::memory::{valid, words};
-use crate::store::Role;
 use crate::store::index::{Indexed, MessageFilter};
 use crate::store::memories::{Added, Asked, Memory, MemoryState, NewMemory, Source};
+use crate::store::{Message, Role};
 use crate::tools::defs::RECALL;
 use crate::tools::path::{marked, readable, start_of, without_headings, without_marks};
 use crate::tools::tasks::local;
@@ -164,7 +166,37 @@ impl Toolbox {
 
     /// For each message that matches best. `thread` is that of the run.
     async fn passages(&self, query: &str, thread: i64, filter: MessageFilter) -> Result<Vec<Entry>, Refusal> {
-        let found = self.search.messages(query, MOST_PASSAGES, filter).await?;
+        let shown = |text: &str| without_headings(&without_marks(&readable(text)));
+        let found = self.find_messages(query, MOST_PASSAGES, filter, shown).await?;
+        let entries = found.into_iter().map(|FoundMessage { message, thread_name, speaker, passage, doubted }| {
+            let speaker = match speaker {
+                Speaker::User => "the user",
+                Speaker::Attachment => "an attachment of the user",
+                Speaker::Kuang => "you",
+            };
+            let place = if message.thread_id == thread {
+                "earlier in this thread".to_owned()
+            } else {
+                format!("in \"{}\"", without_marks(&start_of(readable(&thread_name))))
+            };
+            let time = local(message.created_at, &self.timezone);
+            let mark = if message.outside { ", from outside text" } else { "" };
+            let doubt = if doubted { ", but a check doubted this" } else { "" };
+            let line = format!("\n- {time}, {speaker} {place}{mark}{doubt}: {passage}");
+            Entry { is_memory: false, line, outside: message.outside }
+        });
+        Ok(entries.collect())
+    }
+
+    /// The messages that match best. `shown` puts a text on one line, in the way that its reader needs.
+    pub(crate) async fn find_messages(
+        &self,
+        query: &str,
+        most: usize,
+        filter: MessageFilter,
+        shown: impl Fn(&str) -> String,
+    ) -> Result<Vec<FoundMessage>, Error> {
+        let found = self.search.messages(query, most, filter).await?;
         if found.is_empty() {
             return Ok(Vec::new());
         }
@@ -173,24 +205,42 @@ impl Toolbox {
         let uncommon = self.store.uncommon(Indexed::Message, &all).await?;
         let terms = if uncommon.is_empty() { all } else { uncommon };
         let doubted = self.store.doubted(&found.iter().map(|found| found.item).collect::<Vec<_>>()).await?;
-        let mut entries = Vec::new();
+        let mut messages = Vec::new();
         for found in found {
-            let Some((message, name)) = self.store.message_in_thread(found.item).await? else { continue };
+            let Some((message, thread_name)) = self.store.message_in_thread(found.item).await? else { continue };
             // Before anything is cut, because a part of a secret is not recognised.
-            let (speaker, passage) = best_passage(message.role, &self.redactor.clean_hidden(&message.content), &terms);
-            let place = if message.thread_id == thread {
-                "earlier in this thread".to_owned()
-            } else {
-                format!("in \"{}\"", without_marks(&start_of(readable(&name))))
-            };
-            let time = local(message.created_at, &self.timezone);
-            let mark = if message.outside { ", from outside text" } else { "" };
-            let doubt = if doubted.contains(&message.id) { ", but a check doubted this" } else { "" };
-            let line = format!("\n- {time}, {speaker} {place}{mark}{doubt}: {passage}");
-            entries.push(Entry { is_memory: false, line, outside: message.outside });
+            let content = self.redactor.clean_hidden(&message.content);
+            let (speaker, passage) = best_passage(message.role, &content, &terms, &shown);
+            let doubted = doubted.contains(&message.id);
+            messages.push(FoundMessage { message, thread_name, speaker, passage, doubted });
         }
-        Ok(entries)
+        Ok(messages)
     }
+
+    pub(crate) fn search(&self) -> &Search {
+        &self.search
+    }
+}
+
+/// An earlier message that a search has found.
+#[derive(Debug, Clone)]
+pub struct FoundMessage {
+    pub message: Message,
+    pub thread_name: String,
+    pub speaker: Speaker,
+    /// The part that fits best, on one line and without secrets.
+    pub passage: String,
+    /// A check has found something wrong with this answer.
+    pub doubted: bool,
+}
+
+/// Whose words a passage has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Speaker {
+    User,
+    /// Of the user, so nothing that the user says.
+    Attachment,
+    Kuang,
 }
 
 /// Something that was found.
@@ -249,20 +299,15 @@ fn told(entries: &[Entry], left_out: usize, missing: Option<&str>) -> String {
 }
 
 /// Who has said it, and the part that fits best. What is attached is not what the user says.
-fn best_passage(role: Role, content: &str, terms: &[String]) -> (&'static str, String) {
-    let of = |text: &str| {
-        let line = without_headings(&without_marks(&readable(text)));
-        words::passage(&line, terms, PASSAGE_CHARS)
-    };
+fn best_passage(role: Role, content: &str, terms: &[String], shown: impl Fn(&str) -> String) -> (Speaker, String) {
+    let of = |text: &str| words::passage(&shown(text), terms, PASSAGE_CHARS);
     if role != Role::User {
-        return ("you", of(content).text);
+        return (Speaker::Kuang, of(content).text);
     }
     let (typed, attached) = valid::parted(content);
     let typed = of(typed);
     match attached.map(of) {
-        Some(attached) if attached.hits > typed.hits || typed.text.is_empty() => {
-            ("an attachment of the user", attached.text)
-        }
-        _ => ("the user", typed.text),
+        Some(attached) if attached.hits > typed.hits || typed.text.is_empty() => (Speaker::Attachment, attached.text),
+        _ => (Speaker::User, typed.text),
     }
 }

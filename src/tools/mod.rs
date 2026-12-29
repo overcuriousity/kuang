@@ -4,7 +4,7 @@ pub mod defs;
 mod files;
 mod html;
 pub mod invented;
-mod memory;
+pub mod memory;
 pub mod path;
 pub mod redact;
 pub mod rescue;

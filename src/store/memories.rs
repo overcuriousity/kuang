@@ -4,6 +4,7 @@ use oc_kit::OcError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::SqliteConnection;
+use sqlx::types::Json;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
@@ -76,6 +77,16 @@ pub struct MemoryFilter {
     /// Only those that are older than this one.
     pub before: Option<i64>,
     pub limit: u32,
+}
+
+/// What the navigation says of memories and skills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiting {
+    pub memories: u32,
+    /// Of skills.
+    pub versions: u32,
+    pub has_memories: bool,
+    pub has_skills: bool,
 }
 
 /// What a change can change of a memory. Saved as JSON in the log, so a change of its form needs a migration.
@@ -334,6 +345,60 @@ impl Store {
             filter.limit
         )
         .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// As [`Store::memories`], of those that have all of these words in them, wherever in a word. Unlike a search, that
+    /// finds those that are not in use too.
+    pub async fn memories_with(&self, words: &[&str], filter: &MemoryFilter) -> Result<Vec<Memory>, Error> {
+        let escaped = |word: &&str| word.replace('\\', r"\\").replace('%', r"\%").replace('_', r"\_");
+        let words = Json(words.iter().map(escaped).collect::<Vec<_>>());
+        Ok(sqlx::query_as!(
+            Memory,
+            r#"SELECT id AS "id!", content, state AS "state: MemoryState", source AS "source: Source",
+                      stated AS "stated: bool", outside AS "outside: bool", replaced_by, run_id, quote,
+                      created_at AS "created_at: OffsetDateTime"
+               FROM memories
+               WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR source = ?2) AND (?3 IS NULL OR id < ?3)
+                 AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE content NOT LIKE '%' || value || '%' ESCAPE '\')
+               ORDER BY id DESC LIMIT ?4"#,
+            filter.state,
+            filter.source,
+            filter.before,
+            filter.limit,
+            words
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Those that one of these has taken the place of, the oldest first.
+    pub async fn replaced_by(&self, memories: &[i64]) -> Result<Vec<Memory>, Error> {
+        let memories = Json(memories);
+        Ok(sqlx::query_as!(
+            Memory,
+            r#"SELECT id AS "id!", content, state AS "state: MemoryState", source AS "source: Source",
+                      stated AS "stated: bool", outside AS "outside: bool", replaced_by, run_id, quote,
+                      created_at AS "created_at: OffsetDateTime"
+               FROM memories
+               WHERE state = 'replaced' AND replaced_by IN (SELECT value FROM json_each(?)) ORDER BY id"#,
+            memories
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// What the owner is to decide about, and whether there is anything else to be looked at.
+    pub async fn waiting(&self) -> Result<Waiting, Error> {
+        Ok(sqlx::query_as!(
+            Waiting,
+            r#"SELECT (SELECT COUNT(*) FROM memories WHERE state = 'waiting') AS "memories!: u32",
+                      (SELECT COUNT(*) FROM skill_versions v JOIN skills s ON s.id = v.skill_id
+                       WHERE v.state = 'waiting' AND s.state = 'active') AS "versions!: u32",
+                      EXISTS (SELECT 1 FROM memories WHERE state IN ('waiting','active')) AS "has_memories!: bool",
+                      EXISTS (SELECT 1 FROM skills WHERE state = 'active') AS "has_skills!: bool""#
+        )
+        .fetch_one(&self.pool)
         .await?)
     }
 

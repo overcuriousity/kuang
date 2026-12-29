@@ -63,6 +63,18 @@ pub struct Unusable {
     pub usage: Usage,
 }
 
+/// The stretches that no model could make anything of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    pub count: u32,
+    /// How many of them [`Store::read_again`] would have read.
+    pub again: u32,
+    /// Of the last one.
+    pub thread: i64,
+    pub thread_name: String,
+    pub error: Option<String>,
+}
+
 /// A thread with something of its owner that was not read, and where the last stretch of it ended.
 struct Behind {
     thread: i64,
@@ -260,6 +272,38 @@ impl Store {
         write(&mut tx, stretch, tries, end, usage, now).await?;
         tx.commit().await?;
         Ok(true)
+    }
+}
+
+impl Store {
+    /// Of the conversations of this user. Nothing when all could be read.
+    pub async fn unread_stretches(&self, username: &str) -> Result<Option<Unread>, Error> {
+        Ok(sqlx::query_as!(
+            Unread,
+            r#"SELECT COUNT(*) OVER () AS "count!: u32", h.thread_id AS thread, t.name AS thread_name, h.error,
+                      SUM(h.id = (SELECT MAX(id) FROM harvests WHERE thread_id = h.thread_id)) OVER () AS "again!: u32"
+               FROM harvests h JOIN threads t ON t.id = h.thread_id JOIN oc_users u ON u.id = t.user_id
+               WHERE h.status = 'failed' AND u.username = ? COLLATE NOCASE ORDER BY h.id DESC LIMIT 1"#,
+            username
+        )
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Has those tried again that are the last of their thread. What comes after any other was read since, and would be
+    /// read a second time with it.
+    pub async fn read_again(&self, username: &str) -> Result<(), Error> {
+        sqlx::query!(
+            "UPDATE harvests SET status = 'trying', tries = 0, again_at = NULL
+             WHERE status = 'failed' AND id = (SELECT MAX(id) FROM harvests h WHERE h.thread_id = harvests.thread_id)
+               AND thread_id IN (SELECT t.id FROM threads t JOIN oc_users u ON u.id = t.user_id
+                                 WHERE u.username = ? COLLATE NOCASE)",
+            username
+        )
+        .execute(&self.pool)
+        .await?;
+        self.nudge_librarian();
+        Ok(())
     }
 }
 

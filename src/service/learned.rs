@@ -1,11 +1,117 @@
 //! Memories, skills and the index of both.
 
-use super::{Service, ServiceParts, counted};
+use oc_kit::OcError;
+use oc_kit::identity::users::User;
+use time::OffsetDateTime;
+
+use super::{Service, ServiceParts, counted, unprocessable};
 use crate::error::Error;
-use crate::memory::{embed, librarian};
-use crate::store::index::IndexStatus;
+use crate::memory::{embed, librarian, valid};
+use crate::store::changes::{Area, Change, Kind, MergedInto, Undone};
+use crate::store::harvests::Unread;
+use crate::store::index::{IndexStatus, MessageFilter};
+use crate::store::memories::{Added, Memory, MemoryFilter, MemoryState, NewMemory, Source, Waiting};
+use crate::store::shown::Given;
+use crate::store::skills::{AddedVersion, NewVersion, Reader, Skill, SkillFilter, SkillVersion, Versioned, WhyItWaits};
+use crate::tools::memory::FoundMessage;
+use crate::tools::path::flat;
 
 const NO_MEMORY: &str = "Memory and skills are off in the configuration.";
+/// How many memories one request gives.
+pub const MEMORY_PAGE: u32 = 20;
+/// How many changes one request gives.
+pub const CHANGE_PAGE: u32 = 20;
+const MOST_FOUND: usize = 50;
+const MOST_MESSAGES: usize = 20;
+const MOST_READERS: u32 = 20;
+
+/// Which memories are asked for.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryQuery {
+    /// What to look for. Active ones are searched by words and by meaning, and the best come first. Others are found
+    /// only if they have all of the words, and the newest come first, as without words.
+    pub text: String,
+    /// Nothing for all of them.
+    pub state: Option<MemoryState>,
+    pub source: Option<Source>,
+    /// Only those that are older than this one. A search for active ones has no older ones.
+    pub before: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryDetail {
+    pub memory: Memory,
+    /// Those whose place it has taken, by an edit or a merge.
+    pub instead_of: Vec<Memory>,
+    /// The merge that has put it there. Undoing that brings them back.
+    pub merge: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SavedMemory {
+    pub memory: Memory,
+    /// It was there before.
+    pub is_known: bool,
+    /// Nothing when nothing has changed.
+    pub change: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryAction {
+    Approve,
+    Reject,
+    Delete,
+    /// Of a deleted or a rejected one.
+    Restore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillAction {
+    Delete,
+    Restore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionAction {
+    /// Of an approved one.
+    Use,
+    Approve,
+    Reject,
+}
+
+/// A version that the owner is to decide about.
+#[derive(Debug, Clone)]
+pub struct WaitingVersion {
+    pub of: Versioned,
+    pub why: WhyItWaits,
+    /// The confirmed runs that a draft was made of.
+    pub made_of: Vec<i64>,
+}
+
+/// A change with what it was about, as that is now.
+#[derive(Debug, Clone)]
+pub struct Logged {
+    pub change: Change,
+    pub items: Vec<Touched>,
+    pub merge: Option<MergeBehind>,
+}
+
+/// The merge by which a memory that a change has taken out of use had taken the place of others.
+/// [`Service::undo_with_merge`] undoes both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeBehind {
+    pub change: i64,
+    /// The others, which are not in use either.
+    pub instead_of: Vec<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Touched {
+    Memory(Memory),
+    Skill(Skill),
+    /// With the name of its skill.
+    Version(String, SkillVersion),
+}
 
 impl Service {
     /// Nothing when memory and skills are off.
@@ -67,4 +173,349 @@ impl Service {
             format!("The index is being rebuilt, with {}. Until then searches find less.", to_do.join(" and "))
         })
     }
+
+    /// What the navigation says of memories and skills. One small query.
+    pub async fn waiting(&self, user: &User) -> Result<Waiting, Error> {
+        self.check_owner(user)?;
+        self.parts.store.waiting().await
+    }
+
+    /// At most [`MEMORY_PAGE`], or 50 that a search for active ones has found, and whether there are older ones.
+    pub async fn memories(&self, user: &User, query: &MemoryQuery) -> Result<(Vec<MemoryDetail>, bool), Error> {
+        self.check_owner(user)?;
+        let store = &self.parts.store;
+        let words: Vec<&str> = query.text.split_whitespace().collect();
+        let MemoryQuery { state, source, before, .. } = *query;
+        if !words.is_empty() && state == Some(MemoryState::Active) {
+            let mut memories = Vec::new();
+            for found in self.parts.engine.toolbox().search().memories(&query.text, MOST_FOUND).await? {
+                let fits = |memory: &Memory| {
+                    memory.state == MemoryState::Active && source.is_none_or(|source| memory.source == source)
+                };
+                memories.extend(store.memory(found.item).await?.filter(fits));
+            }
+            return Ok((self.with_origins(memories).await?, false));
+        }
+        let filter = MemoryFilter { state, source, before, limit: MEMORY_PAGE + 1 };
+        let mut memories = store.memories_with(&words, &filter).await?;
+        let older = memories.len() > MEMORY_PAGE as usize;
+        memories.truncate(MEMORY_PAGE as usize);
+        Ok((self.with_origins(memories).await?, older))
+    }
+
+    async fn with_origins(&self, memories: Vec<Memory>) -> Result<Vec<MemoryDetail>, Error> {
+        let ids: Vec<i64> = memories.iter().map(|memory| memory.id).collect();
+        let (gone, merges) = (self.parts.store.replaced_by(&ids).await?, self.parts.store.merges_into(&ids).await?);
+        let detail = |memory: Memory| MemoryDetail {
+            instead_of: gone.iter().filter(|gone| gone.replaced_by == Some(memory.id)).cloned().collect(),
+            merge: merges.iter().find(|merge| merge.memory == memory.id).map(|merge| merge.change),
+            memory,
+        };
+        Ok(memories.into_iter().map(detail).collect())
+    }
+
+    /// Whatever its state is.
+    pub async fn memory(&self, user: &User, id: i64) -> Result<Memory, Error> {
+        self.check_owner(user)?;
+        self.parts.store.memory(id).await?.ok_or(Error::Kit(OcError::NotFound))
+    }
+
+    /// Earlier messages of the owner, the best match first, and how many cannot be found yet.
+    pub async fn find_messages(&self, user: &User, text: &str) -> Result<(Vec<FoundMessage>, u32), Error> {
+        self.check_owner(user)?;
+        let (toolbox, all) = (self.parts.engine.toolbox(), MessageFilter::default());
+        let found = toolbox.find_messages(text, MOST_MESSAGES, all, flat).await?;
+        Ok((found, toolbox.search().missing_messages(all).await?))
+    }
+
+    /// Refused with a sentence when the text is no memory.
+    pub async fn add_memory(&self, user: &User, text: &str) -> Result<SavedMemory, Error> {
+        self.check_owner(user)?;
+        let new = NewMemory {
+            content: self.fit_for_memory(text)?,
+            source: Source::Owner,
+            stated: true,
+            outside: false,
+            quote: None,
+            asked: None,
+        };
+        let (store, now) = (&self.parts.store, OffsetDateTime::now_utc());
+        let before = store.newest_change().await?;
+        self.saved(store.add_memory(new, now).await?, before).await
+    }
+
+    /// Puts the text in the place of the memory.
+    pub async fn edit_memory(&self, user: &User, id: i64, text: &str) -> Result<SavedMemory, Error> {
+        self.memory(user, id).await?;
+        let (store, now) = (&self.parts.store, OffsetDateTime::now_utc());
+        let content = self.fit_for_memory(text)?;
+        let before = store.newest_change().await?;
+        let added = store.edit_memory(id, &content, now).await?.ok_or_else(|| too_late(&format!("Memory {id}")))?;
+        let saved = self.saved(added, before).await?;
+        // Then only the edited one has changed.
+        let change = match saved.change {
+            None => store.changed_after(Kind::Memory, id, before).await?,
+            change => change,
+        };
+        Ok(SavedMemory { change, ..saved })
+    }
+
+    fn fit_for_memory(&self, text: &str) -> Result<String, Error> {
+        valid::memory(&self.parts.redactor.clean_hidden(text)).map_err(|sentence| unprocessable(sentence.to_owned()))
+    }
+
+    async fn saved(&self, added: Added, before: i64) -> Result<SavedMemory, Error> {
+        let (memory, is_known) = match added {
+            Added::New(memory) => (memory, false),
+            Added::Known(memory) => (memory, true),
+        };
+        let change = self.parts.store.changed_after(Kind::Memory, memory.id, before).await?;
+        Ok(SavedMemory { memory, is_known, change })
+    }
+
+    /// Gives the change. A conflict when the memory is not in a state for that.
+    pub async fn memory_action(&self, user: &User, id: i64, action: MemoryAction) -> Result<i64, Error> {
+        self.memory(user, id).await?;
+        let store = &self.parts.store;
+        let before = store.newest_change().await?;
+        let done = match action {
+            MemoryAction::Approve => store.approve_memory(id).await?,
+            MemoryAction::Reject => store.reject_memory(id).await?,
+            MemoryAction::Delete => store.delete_memory(id).await?,
+            MemoryAction::Restore => store.restore_memory(id).await?,
+        };
+        self.change_made(done, Kind::Memory, id, before, &format!("Memory {id}")).await
+    }
+
+    async fn change_made(&self, done: bool, kind: Kind, item: i64, before: i64, name: &str) -> Result<i64, Error> {
+        if !done {
+            return Err(too_late(name));
+        }
+        self.parts.store.changed_after(kind, item, before).await?.ok_or(Error::Impossible)
+    }
+
+    /// The stretches of the owner's conversations that could not be read for facts.
+    pub async fn unread(&self, user: &User) -> Result<Option<Unread>, Error> {
+        self.check_owner(user)?;
+        let ServiceParts { store, settings, .. } = &*self.parts;
+        let harvests = settings.memory.enabled && settings.memory.harvest;
+        let unread = store.unread_stretches(settings.owner.trim()).await?;
+        Ok(unread.map(|unread| Unread { again: if harvests { unread.again } else { 0 }, ..unread }))
+    }
+
+    /// Has those of [`Service::unread`] tried again for which that is possible.
+    pub async fn read_again(&self, user: &User) -> Result<(), Error> {
+        self.check_owner(user)?;
+        self.parts.store.read_again(self.parts.settings.owner.trim()).await
+    }
+
+    /// At most [`CHANGE_PAGE`] that are older than the change `before`, the newest first, and whether there are older
+    /// ones.
+    pub async fn changes(&self, user: &User, area: Area, before: Option<i64>) -> Result<(Vec<Logged>, bool), Error> {
+        self.check_owner(user)?;
+        let mut changes = self.parts.store.changes_in(area, CHANGE_PAGE + 1, before).await?;
+        let older = changes.len() > CHANGE_PAGE as usize;
+        changes.truncate(CHANGE_PAGE as usize);
+        let mut logged = Vec::with_capacity(changes.len());
+        for change in changes {
+            logged.push(self.logged(change).await?);
+        }
+        Ok((logged, older))
+    }
+
+    pub async fn change(&self, user: &User, id: i64) -> Result<Logged, Error> {
+        self.check_owner(user)?;
+        let change = self.parts.store.change(id).await?.ok_or(Error::Kit(OcError::NotFound))?;
+        self.logged(change).await
+    }
+
+    async fn logged(&self, change: Change) -> Result<Logged, Error> {
+        let store = &self.parts.store;
+        let mut items = Vec::with_capacity(change.items.len());
+        for changed in &change.items {
+            items.push(match changed.kind {
+                Kind::Memory => Touched::Memory(store.memory(changed.item).await?.ok_or(Error::Impossible)?),
+                Kind::Skill => Touched::Skill(store.skill_with_id(changed.item).await?.ok_or(Error::Impossible)?),
+                Kind::Version => {
+                    let version = store.version(changed.item).await?.ok_or(Error::Impossible)?;
+                    let skill = store.skill_with_id(version.skill_id).await?.ok_or(Error::Impossible)?;
+                    Touched::Version(skill.name, version)
+                }
+            });
+        }
+        let behind = if change.undone_by.is_none() { store.merge_behind(change.id).await? } else { None };
+        let merge = match behind {
+            Some(MergedInto { change, memory }) => {
+                let items = store.change(change).await?.map(|merge| merge.items).unwrap_or_default();
+                let others = items.into_iter().map(|changed| changed.item).filter(|item| *item != memory);
+                Some(MergeBehind { change, instead_of: others.collect() })
+            }
+            None => None,
+        };
+        Ok(Logged { change, items, merge })
+    }
+
+    /// Undoes a change of a memory or a skill.
+    pub async fn undo(&self, user: &User, change: i64) -> Result<Undone, Error> {
+        self.change(user, change).await?;
+        self.parts.store.undo(change, OffsetDateTime::now_utc()).await
+    }
+
+    /// Undoes the change and the merge that [`Logged::merge`] names, or neither.
+    pub async fn undo_with_merge(&self, user: &User, change: i64) -> Result<Undone, Error> {
+        self.change(user, change).await?;
+        let undone = self.parts.store.undo_with_merge(change, OffsetDateTime::now_utc()).await?;
+        undone.ok_or(Error::Kit(OcError::NotFound))
+    }
+
+    /// By name, the deleted ones too.
+    pub async fn skills(&self, user: &User) -> Result<Vec<Skill>, Error> {
+        self.check_owner(user)?;
+        self.parts.store.skills(&SkillFilter::default()).await
+    }
+
+    /// Whatever its state is. Names are the same whatever their case.
+    pub async fn skill(&self, user: &User, name: &str) -> Result<Skill, Error> {
+        self.check_owner(user)?;
+        self.parts.store.skill(name).await?.ok_or(Error::Kit(OcError::NotFound))
+    }
+
+    /// The newest first.
+    pub async fn versions(&self, user: &User, skill: &Skill) -> Result<Vec<SkillVersion>, Error> {
+        self.check_owner(user)?;
+        self.parts.store.versions(skill.id).await
+    }
+
+    /// Those of an active skill that the owner is to decide about, the newest first.
+    pub async fn waiting_versions(&self, user: &User, skill: &Skill) -> Result<Vec<WaitingVersion>, Error> {
+        self.check_owner(user)?;
+        let store = &self.parts.store;
+        let mut waiting = Vec::new();
+        if !skill.is_active() || skill.waiting == 0 {
+            return Ok(waiting);
+        }
+        for version in store.versions(skill.id).await?.into_iter().filter(SkillVersion::waits) {
+            let made_of = store.drafted_from(version.id).await?;
+            let of = Versioned { skill: skill.clone(), version };
+            waiting.push(WaitingVersion { why: store.why_it_waits(&of).await?, of, made_of });
+        }
+        Ok(waiting)
+    }
+
+    /// The last runs that have read the skill.
+    pub async fn readers(&self, user: &User, skill: &Skill) -> Result<Vec<Reader>, Error> {
+        self.check_owner(user)?;
+        self.parts.store.readers(skill.id, MOST_READERS).await
+    }
+
+    /// Gives it with the change, or without one when it is there with this very text. Refused with a sentence when the
+    /// texts are no skill, or when another one has this name.
+    pub async fn add_skill(
+        &self,
+        user: &User,
+        name: &str,
+        summary: &str,
+        documentation: &str,
+    ) -> Result<(Skill, Option<i64>), Error> {
+        self.check_owner(user)?;
+        let new = self.fit_for_skill(name, summary, documentation)?;
+        if let Some(skill) = self.parts.store.skill(&new.name).await?.filter(Skill::is_active) {
+            let is_same = |version: &SkillVersion| {
+                version.documentation == new.documentation
+                    && new.summary.as_ref().is_none_or(|summary| version.summary == *summary)
+            };
+            if skill.current.as_ref().is_some_and(is_same) {
+                return Ok((skill, None));
+            }
+            let name = skill.name;
+            return Err(unprocessable(format!(
+                "There is a skill {name} already; change it on its page, or choose another name."
+            )));
+        }
+        self.save_skill(new).await
+    }
+
+    /// Adds a version, which is in use at once. Without a change when nothing is new in it.
+    pub async fn edit_skill(
+        &self,
+        user: &User,
+        name: &str,
+        summary: &str,
+        documentation: &str,
+    ) -> Result<(Skill, Option<i64>), Error> {
+        let skill = self.skill(user, name).await?;
+        if !skill.is_active() {
+            return Err(too_late(&format!("The skill {}", skill.name)));
+        }
+        self.save_skill(self.fit_for_skill(&skill.name, summary, documentation)?).await
+    }
+
+    fn fit_for_skill(&self, name: &str, summary: &str, documentation: &str) -> Result<NewVersion, Error> {
+        let [name, summary, documentation] =
+            [name, summary, documentation].map(|text| self.parts.redactor.clean_hidden(text));
+        let text =
+            valid::skill(&name, &summary, &documentation).map_err(|sentence| unprocessable(sentence.to_owned()))?;
+        Ok(NewVersion {
+            name: text.name,
+            summary: text.summary,
+            documentation: text.documentation,
+            source: Source::Owner,
+            outside: false,
+            asked: None,
+        })
+    }
+
+    async fn save_skill(&self, new: NewVersion) -> Result<(Skill, Option<i64>), Error> {
+        let store = &self.parts.store;
+        let before = store.newest_change().await?;
+        let (AddedVersion::New(added) | AddedVersion::Known(added)) =
+            store.add_version(new, OffsetDateTime::now_utc()).await?;
+        let change = store.changed_after(Kind::Version, added.version.id, before).await?;
+        Ok((added.skill, change))
+    }
+
+    /// As [`Service::memory_action`].
+    pub async fn skill_action(&self, user: &User, name: &str, action: SkillAction) -> Result<i64, Error> {
+        let skill = self.skill(user, name).await?;
+        let store = &self.parts.store;
+        let before = store.newest_change().await?;
+        let done = match action {
+            SkillAction::Delete => store.delete_skill(skill.id).await?,
+            SkillAction::Restore => store.restore_skill(skill.id).await?,
+        };
+        self.change_made(done, Kind::Skill, skill.id, before, &format!("The skill {}", skill.name)).await
+    }
+
+    /// As [`Service::memory_action`], for a version by its number within the skill.
+    pub async fn version_action(
+        &self,
+        user: &User,
+        name: &str,
+        number: u32,
+        action: VersionAction,
+    ) -> Result<i64, Error> {
+        let skill = self.skill(user, name).await?;
+        let store = &self.parts.store;
+        let versions = store.versions(skill.id).await?;
+        let version = versions.iter().find(|version| version.version == number);
+        let version = version.ok_or(Error::Kit(OcError::NotFound))?.id;
+        let before = store.newest_change().await?;
+        let (done, kind, item) = match action {
+            VersionAction::Use => (store.choose_version(skill.id, number).await?, Kind::Skill, skill.id),
+            VersionAction::Approve => (store.approve_version(version).await?, Kind::Version, version),
+            VersionAction::Reject => (store.reject_version(version).await?, Kind::Version, version),
+        };
+        self.change_made(done, kind, item, before, &format!("Version {number} of {}", skill.name)).await
+    }
+
+    /// What the prompt of the run was given of memories and skills.
+    pub async fn given_to(&self, user: &User, run: i64) -> Result<Given, Error> {
+        self.check_owner(user)?;
+        self.parts.store.owned_run(user.id, run).await?;
+        self.parts.store.given_to(run).await
+    }
+}
+
+fn too_late(name: &str) -> Error {
+    OcError::Conflict(format!("{name} has changed in the meantime, so nothing was done.")).into()
 }

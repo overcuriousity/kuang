@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE harvests SET status = 'trying', tries = 0, again_at = NULL\n             WHERE status = 'failed' AND id = (SELECT MAX(id) FROM harvests h WHERE h.thread_id = harvests.thread_id)\n               AND thread_id IN (SELECT t.id FROM threads t JOIN oc_users u ON u.id = t.user_id\n                                 WHERE u.username = ? COLLATE NOCASE)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "df5a29fdd88b2dc13c96fd8a2b416f20f9676e16a00e7e75f210798a3f0b98fb"
+}

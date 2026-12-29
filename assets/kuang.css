@@ -196,6 +196,18 @@ summary:hover { color: var(--color-fg-primary); }
 .kg-marks { align-items: center; }
 .kg-tasks > li > details > .kg-block { margin-top: var(--space-2); }
 .kg-pages { display: flex; gap: var(--space-4); }
+section > .kg-reply { margin-top: var(--space-2); }
+section > .kg-reply h3 { font-size: inherit; }
+.kg-search { flex: 1 1 16rem; }
+.kg-item { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--space-3); }
+.kg-item > * { min-width: 0; overflow-wrap: anywhere; }
+.kg-given { display: flex; flex-direction: column; gap: var(--space-2); }
+:is(section, details) > .kg-given { margin-top: var(--space-2); }
+.kg-waits { float: right; color: var(--color-warning); font-weight: 500; }
+/* Each changed line also begins with a sign. */
+.kg-diff > :is(ins, del) { text-decoration: none; }
+.kg-diff > ins { color: var(--color-success); }
+.kg-diff > del { color: var(--color-danger); }
 .oc-notice > form { margin-left: auto; }
 .kg-add > form { padding: var(--space-3) 0; }
 .kg-choice { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); min-width: 0; margin: 0; padding: 0; border: 0; }
@@ -217,6 +229,8 @@ form:has([value="interval"]:checked) .kg-for--interval { display: grid; }
 }
 
 @container app (max-width: 48rem) {
+  /* The name of a skill can have 64 letters. */
+  .oc-breadcrumb a:last-child:not(:only-of-type) { max-width: 16cqi; }
   .oc-shell--workbench { grid-template-columns: minmax(0, 1fr); }
   .kg-chat { grid-template-columns: minmax(0, 1fr); }
   .kg-narrow { display: inline-flex; }
@@ -241,7 +255,7 @@ form:has([value="interval"]:checked) .kg-for--interval { display: grid; }
   }
   /* Any other display takes the triangle away. */
   summary:not(.oc-btn) { display: list-item; min-height: var(--target-touch); padding: var(--space-3) 0; }
-  .kg-choice > label, .kg-facts > a, .kg-worker__about > a, .kg-worker__for > a, .kg-pages > a, .kg-run > li > p > a, .oc-facts a, .kg-step > a, .kg-ask a { min-height: var(--target-touch); display: inline-flex; align-items: center; }
+  .kg-choice > label, .kg-facts > a, .kg-item > a, .kg-worker__about > a, .kg-worker__for > a, .kg-pages > a, .kg-run > li > p > a, .oc-facts a, .kg-step > a, .kg-ask a { min-height: var(--target-touch); display: inline-flex; align-items: center; }
   .kg-threads > a { flex: none; }
   /* On a line of its own, or its height would spread the lines of the sentence before it. */
   .kg-answer > .oc-notice a { display: flex; align-items: center; min-height: var(--target-touch); }

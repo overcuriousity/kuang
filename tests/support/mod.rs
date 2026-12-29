@@ -5,6 +5,7 @@ pub mod compaction;
 pub mod engine;
 pub mod llm;
 pub mod model_server;
+pub mod pages;
 pub mod path;
 pub mod sandbox;
 pub mod server;

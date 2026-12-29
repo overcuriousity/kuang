@@ -1,10 +1,14 @@
 pub mod account;
 mod chat;
 mod checks;
+mod diff;
 pub mod errors;
+mod learned;
 mod live;
 pub mod markdown;
+mod memories;
 mod runs;
+mod skills;
 mod tasks;
 mod turn;
 mod workflows;
@@ -38,6 +42,9 @@ pub fn routes() -> Router<AppState> {
         .merge(runs::routes())
         .merge(tasks::routes())
         .merge(checks::routes())
+        .merge(memories::routes())
+        .merge(skills::routes())
+        .merge(learned::routes())
         .merge(workflows::routes())
         .merge(account::routes())
 }

@@ -43,6 +43,17 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 - Workers are given none and cannot use `recall`, and guests neither read nor write any.
 - Memory is on in `tests/support`: with an empty table a prompt has no memories and no request more. Only the jobs that ask a model are off.
 
+## Pages of memories and skills
+
+`src/service/learned.rs` is what the owner can do with both, for the pages now and for any other way in. `src/web/memories.rs`, `src/web/skills.rs` and `src/web/learned.rs` (the log and its undo) show it.
+
+- What waits is shown whole, through `visible`, with the reason that holds. For a version that is `Store::why_it_waits`, which the answer of the tool uses too; a new reason to wait needs an entry in `WhyItWaits`.
+- Memories and versions are text for the owner. Only the documentation of the version in use is rendered as Markdown.
+- `Store::waiting` is the one query that each chat page makes for the navigation, so it stays small.
+- When a memory that a merge has put in place goes, the others stay `replaced`. So the notice after such a change offers `Store::undo_with_merge`, which undoes both or neither. A new way to take a memory out of use is covered if it goes through the log.
+- `Store::read_again` only takes a failed stretch that is the last of its thread. Reading an earlier one again would read all after it twice.
+- With memory or skills off, the pages offer no way to add or edit, but to delete.
+
 ## Skills
 
 A skill is a procedure under a name, with versions whose text never changes. The tool `skill` (`src/tools/skills.rs`) saves, reads and finds them; `src/store/skills.rs` has the rest.

@@ -1,0 +1,292 @@
+//! What the pages of memories and skills share: the log of changes with its ways back, and words for where something
+//! came from.
+
+use askama::Template;
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::post;
+use oc_kit::OcError;
+use oc_kit::trash::UNDO_MS;
+use oc_kit::ui::{Html, HxAttrs, Icon, Select};
+
+use super::turn::visible;
+use super::{Ctx, Id, memories, owners_only, skills};
+use crate::engine::prompt::shown;
+use crate::service::learned::{Logged, MergeBehind, Touched};
+use crate::state::AppState;
+use crate::store::changes::{Area, Source, Undone, What};
+use crate::tools::path::one_line;
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/changes/{id}/undo", post(undo)).route("/changes/{id}/merge", post(undo_with_merge))
+}
+
+/// Why something was not done, above the page.
+#[derive(Clone, Template)]
+#[template(
+    source = "<p class=\"oc-notice oc-notice--danger\" role=\"alert\">{{ Icon::Danger }}<span class=\"oc-notice__text\">\
+              {{ before }}{% if let Some((id, place)) = link %}<a href=\"{{ place }}\">change {{ id }}</a>{% endif %}\
+              {{ after }}</span></p>\n",
+    ext = "html"
+)]
+pub(super) struct Refused {
+    before: String,
+    /// A later change, and where it stands.
+    link: Option<(i64, String)>,
+    after: &'static str,
+}
+
+impl From<String> for Refused {
+    fn from(sentence: String) -> Self {
+        Self { before: sentence, link: None, after: "" }
+    }
+}
+
+/// The status and the sentence of an error that belongs into the page.
+pub(super) fn refusal(error: OcError) -> Result<(StatusCode, String), OcError> {
+    match error {
+        OcError::Unprocessable(sentence) => Ok((StatusCode::UNPROCESSABLE_ENTITY, sentence)),
+        OcError::Conflict(sentence) => Ok((StatusCode::CONFLICT, sentence)),
+        error => Err(error),
+    }
+}
+
+/// The last changes of an area, or those from one on.
+#[derive(Template)]
+#[template(path = "changes.html")]
+struct Log {
+    changes: Vec<ChangeView>,
+    newest: Option<&'static str>,
+    older: Option<String>,
+}
+
+struct ChangeView {
+    id: i64,
+    /// Such as `Deleted by you`.
+    what: String,
+    created: String,
+    run: Option<i64>,
+    undone_by: Option<i64>,
+    /// Where each thing stands, its name and its text.
+    items: Vec<(String, String, Html)>,
+}
+
+fn address(area: Area) -> &'static str {
+    match area {
+        Area::Memories => "/memories",
+        Area::Skills => "/skills",
+    }
+}
+
+/// Where a change stands, with those before it below.
+fn place_of(area: Area, change: i64) -> String {
+    format!("{}?changes={change}#change-{change}", address(area))
+}
+
+/// `from` is the first change that is shown. Without it, that is the newest.
+pub(super) async fn log(st: &AppState, ctx: &Ctx, area: Area, from: Option<i64>) -> Result<Html, OcError> {
+    let before = from.and_then(|from| from.checked_add(1));
+    let (changes, older) = st.service.changes(&ctx.user, area, before).await.map_err(owners_only)?;
+    let older = changes
+        .last()
+        .filter(|_| older)
+        .map(|last| format!("{}?changes={}#changes", address(area), last.change.id - 1));
+    let view = |Logged { change, items, .. }: Logged| ChangeView {
+        id: change.id,
+        what: match change.undoes {
+            Some(undone) => format!("Change {undone} undone by {}", who(change.by)),
+            None => format!("{} by {}", verb(change.what), who(change.by)),
+        },
+        created: shown(change.created_at, &st.settings.timezone, "%Y-%m-%d %H:%M"),
+        run: change.run_id,
+        undone_by: change.undone_by,
+        items: items.into_iter().map(touched).collect(),
+    };
+    let changes = changes.into_iter().map(view).collect();
+    Ok(Html::render(&Log { changes, newest: from.map(|_| address(area)), older }))
+}
+
+fn touched(item: Touched) -> (String, String, Html) {
+    match item {
+        Touched::Memory(memory) => {
+            (memories::place_of(memory.id), format!("Memory {}", memory.id), visible(&one_line(&memory.content)))
+        }
+        Touched::Skill(skill) => (format!("/skills/{}", skill.name), format!("Skill {}", skill.name), Html::default()),
+        Touched::Version(name, version) => (
+            format!("/skills/{name}#version-{}", version.id),
+            format!("Version {} of {name}", version.version),
+            visible(&one_line(&version.summary)),
+        ),
+    }
+}
+
+fn verb(what: What) -> &'static str {
+    match what {
+        What::Added => "Saved",
+        What::Edited => "Changed",
+        What::Merged => "Merged",
+        What::Approved => "Approved",
+        What::Rejected => "Rejected",
+        What::Deleted => "Deleted",
+        What::Restored => "Brought back",
+        What::Chosen => "Put in use",
+        What::Undone => "Undone",
+    }
+}
+
+fn who(by: Source) -> &'static str {
+    match by {
+        Source::Owner => "you",
+        Source::Chat => "Kuang in a chat",
+        Source::Worker => "a worker",
+        Source::Harvest | Source::Merge | Source::Draft | Source::Dream => "Kuang in the background",
+        Source::Import => "an import",
+    }
+}
+
+/// Where something was written.
+pub(super) fn origin(source: Source) -> &'static str {
+    match source {
+        Source::Owner => "Written by you",
+        Source::Chat => "From a chat",
+        Source::Worker => "From a worker",
+        Source::Harvest => "Found in a conversation",
+        Source::Merge => "Merged from others",
+        Source::Draft => "Drafted from confirmed runs",
+        Source::Dream => "From the nightly work",
+        Source::Import => "Imported",
+    }
+}
+
+/// Says what was just done, with the way back.
+#[derive(Template)]
+#[template(
+    source = "<div class=\"oc-notice oc-notice--success\" role=\"status\"\
+              {% if merge.is_none() %} data-oc-autohide=\"{{ UNDO_MS }}\"{% endif %}>\
+              {{ Icon::Success }}<span class=\"oc-notice__text\">{{ text }}\
+              {% if let Some(others) = merge %}. It had taken the place of {{ others }}.{% endif %}</span>\
+              {% if can_undo %}<form method=\"post\" action=\"/changes/{{ id }}/undo\">\
+              <button type=\"submit\" class=\"oc-btn\">Undo</button></form>{% endif %}\
+              {% if merge.is_some() %}<form method=\"post\" action=\"/changes/{{ id }}/merge\">\
+              <button type=\"submit\" class=\"oc-btn\">Undo the merge instead</button></form>{% endif %}</div>\n",
+    ext = "html"
+)]
+struct Done {
+    id: i64,
+    text: Html,
+    can_undo: bool,
+    /// The memories that a merge had put out of use for the one that this has put out of use.
+    merge: Option<String>,
+}
+
+/// Nothing for a change that was undone since, or that never was.
+pub(super) async fn done(st: &AppState, ctx: &Ctx, change: i64) -> Result<Html, OcError> {
+    let logged = match st.service.change(&ctx.user, change).await.map_err(owners_only) {
+        Err(OcError::NotFound) => return Ok(Html::default()),
+        logged => logged?,
+    };
+    let Logged { change, items, merge } = logged;
+    if change.undone_by.is_some() {
+        return Ok(Html::default());
+    }
+    let text = match change.undoes {
+        Some(undone) => format!("Change {undone} is undone"),
+        None => told(change.what, &items),
+    };
+    // Undoing that would only be the thing itself again, and the log offers it.
+    let can_undo = change.undoes.is_none();
+    let merge = merge.map(|MergeBehind { instead_of, .. }| others(&instead_of));
+    Ok(Html::render(&Done { id: change.id, text: visible(&text), can_undo, merge }))
+}
+
+/// `memory 3, which is not in use either`
+fn others(memories: &[i64]) -> String {
+    match memories {
+        [one] => format!("memory {one}, which is not in use either"),
+        many => {
+            let many: Vec<String> = many.iter().map(|id| format!("memory {id}")).collect();
+            format!("{}, which are not in use either", many.join(" and "))
+        }
+    }
+}
+
+fn told(what: What, items: &[Touched]) -> String {
+    let versions = items.iter().find_map(|item| match item {
+        Touched::Version(name, version) => Some((name, version.version)),
+        _ => None,
+    });
+    let skill = items.iter().find_map(|item| match item {
+        Touched::Skill(skill) => Some(skill),
+        _ => None,
+    });
+    match (what, versions, skill) {
+        (What::Edited, Some((name, number)), _) => format!("Changed {name}, now version {number}"),
+        (What::Approved | What::Rejected, Some((name, number)), _) => {
+            format!("{} version {number} of {name}", verb(what))
+        }
+        (What::Chosen, _, Some(skill)) => {
+            let number = skill.current.as_ref().map(|version| version.version).unwrap_or_default();
+            format!("Version {number} of {} is in use", skill.name)
+        }
+        (_, Some((name, _)), _) => format!("{} '{name}'", verb(what)),
+        (_, _, Some(skill)) => format!("{} '{}'", verb(what), skill.name),
+        // The last one is the newest, which has taken the place of the others.
+        _ => match items.last() {
+            Some(Touched::Memory(memory)) => format!("{} '{}'", verb(what), one_line(&memory.content)),
+            _ => verb(what).to_owned(),
+        },
+    }
+}
+
+pub(super) fn select(name: &str, label: &str, options: Vec<(String, String)>, selected: &str) -> Select {
+    Select { name: name.into(), label: label.into(), options, selected: selected.into(), attrs: HxAttrs::new() }
+}
+
+/// Of an address. Empty is nothing.
+pub(super) fn number(text: &str) -> Result<Option<i64>, OcError> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse().map(Some).map_err(|_| OcError::NotFound)
+}
+
+async fn undo(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Response, OcError> {
+    let undone = st.service.undo(&ctx.user, id).await;
+    after_undo(&st, &ctx, id, undone.map_err(owners_only)).await
+}
+
+async fn undo_with_merge(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Response, OcError> {
+    let undone = st.service.undo_with_merge(&ctx.user, id).await;
+    after_undo(&st, &ctx, id, undone.map_err(owners_only)).await
+}
+
+async fn after_undo(
+    st: &AppState,
+    ctx: &Ctx,
+    change: i64,
+    undone: Result<Undone, OcError>,
+) -> Result<Response, OcError> {
+    let (status, refused) = match undone {
+        Ok(Undone::Done(by)) => {
+            let area = area_of(st, ctx, by).await?;
+            return Ok(Redirect::to(&format!("{}?done={by}", address(area))).into_response());
+        }
+        Ok(Undone::Later(later)) => {
+            let link = Some((later, place_of(area_of(st, ctx, later).await?, later)));
+            let before = format!("Change {change} cannot be undone yet, because of the later ");
+            (StatusCode::CONFLICT, Refused { before, link, after: ". Undo that one first." })
+        }
+        Ok(Undone::NotUndoable) => (StatusCode::CONFLICT, format!("Change {change} is undone already.").into()),
+        Err(error) => refusal(error).map(|(status, sentence)| (status, sentence.into()))?,
+    };
+    match area_of(st, ctx, change).await? {
+        Area::Memories => memories::refused(st, ctx, status, refused).await,
+        Area::Skills => skills::refused(st, ctx, status, refused).await,
+    }
+}
+
+async fn area_of(st: &AppState, ctx: &Ctx, change: i64) -> Result<Area, OcError> {
+    Ok(st.service.change(&ctx.user, change).await.map_err(owners_only)?.change.area())
+}

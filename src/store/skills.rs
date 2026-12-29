@@ -9,10 +9,10 @@ use sqlx::{Sqlite, SqliteConnection, Transaction};
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::Store;
 use super::changes::{Changed, Kind, NewChange, Source, What, record};
 use super::index::{Indexed, drop_words, set_words};
 use super::memories::Asked;
+use super::{Store, Verdict};
 use crate::error::Error;
 use crate::memory::valid::first_line;
 
@@ -100,6 +100,29 @@ pub enum AddedVersion {
     New(Versioned),
     /// This one has the same text, and may be waiting. Something automatic is also given one that is no longer used.
     Known(Versioned),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhyItWaits {
+    /// Nobody has asked for it.
+    Draft,
+    InUseFromOutside,
+    /// The conversation had read a version from outside.
+    ReadFromOutside,
+    Outside,
+    InUseOfOwner,
+    /// The owner has undone the approval.
+    TakenBack,
+}
+
+/// A run that has read a skill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reader {
+    pub run: i64,
+    /// The newest that it has read.
+    pub version: u32,
+    pub verdict: Verdict,
+    pub at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -284,7 +307,7 @@ impl Store {
     }
 
     /// Whether the conversation in which the version was written has read one from outside.
-    pub(crate) async fn follows_read_from_outside(&self, version: &SkillVersion) -> Result<bool, Error> {
+    async fn follows_read_from_outside(&self, version: &SkillVersion) -> Result<bool, Error> {
         match version.run_id {
             Some(run) => has_read_outside(&mut *self.pool.acquire().await?, &[run]).await,
             None => Ok(false),
@@ -294,6 +317,44 @@ impl Store {
     /// The newest first.
     pub async fn versions(&self, skill: i64) -> Result<Vec<SkillVersion>, Error> {
         versions_of(&mut *self.pool.acquire().await?, skill).await
+    }
+
+    /// Whatever its state is.
+    pub async fn version(&self, id: i64) -> Result<Option<SkillVersion>, Error> {
+        find_version(&mut *self.pool.acquire().await?, id).await
+    }
+
+    /// Why a version of this skill waits for the owner, as things are now.
+    pub async fn why_it_waits(&self, Versioned { skill, version }: &Versioned) -> Result<WhyItWaits, Error> {
+        let in_use = skill.current.as_ref().filter(|_| skill.is_active());
+        Ok(if version.source == Source::Draft {
+            WhyItWaits::Draft
+        } else if in_use.is_some_and(|current| current.outside) {
+            WhyItWaits::InUseFromOutside
+        } else if version.outside && self.follows_read_from_outside(version).await? {
+            WhyItWaits::ReadFromOutside
+        } else if version.outside {
+            WhyItWaits::Outside
+        } else if in_use.is_some_and(|current| current.source == Source::Owner) {
+            WhyItWaits::InUseOfOwner
+        } else {
+            WhyItWaits::TakenBack
+        })
+    }
+
+    /// The last runs that have read a version of this skill, the newest first.
+    pub async fn readers(&self, skill: i64, most: u32) -> Result<Vec<Reader>, Error> {
+        Ok(sqlx::query_as!(
+            Reader,
+            r#"SELECT r.id AS "run!", MAX(v.version) AS "version!: u32", r.verdict AS "verdict!: Verdict",
+                      r.created_at AS "at!: OffsetDateTime"
+               FROM skill_versions v JOIN skill_reads x ON x.version_id = v.id JOIN runs r ON r.id = x.run_id
+               WHERE v.skill_id = ? GROUP BY r.id ORDER BY r.id DESC LIMIT ?"#,
+            skill,
+            most
+        )
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// Gives the skill if it has a version in use, and notes that the run has read that.
@@ -324,7 +385,7 @@ impl SkillVersion {
         VersionStanding { state: self.state, source: self.source }
     }
 
-    fn waits(&self) -> bool {
+    pub fn waits(&self) -> bool {
         self.state == VersionState::Waiting
     }
 }

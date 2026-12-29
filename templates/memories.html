@@ -1,0 +1,161 @@
+{%- macro entry(memory) -%}
+<li id="memory-{{ memory.id }}">
+  <p class="kg-text kg-task__content">{{ memory.text }}</p>
+  {%- if let Some(why) = memory.why %}
+  <p>{{ why }}</p>
+  {%- endif %}
+  {%- if let Some(quote) = memory.quote %}
+  {%- match quote %}
+  {%- when Quote::Same %}
+  <p class="oc-secondary">In your own words</p>
+  {%- when Quote::Words with (words) %}
+  <p class="kg-text oc-secondary">Your words: “{{ words }}”</p>
+  {%- endmatch %}
+  {%- endif %}
+  {%- for (id, place, text, words) in memory.instead_of %}
+  <p class="kg-text oc-secondary">Instead of <a class="oc-link--data" href="{{ place }}">memory {{ id }}</a>: {{ text }}{% if let Some(words) = words %} Your words: “{{ words }}”{% endif %}</p>
+  {%- endfor %}
+  <p class="kg-facts oc-secondary">
+    <span>Memory {{ memory.id }}</span>
+    {%- if let Some(state) = memory.state %}
+    <span>{{ state }}</span>
+    {%- endif %}
+    {%- if let Some((by, place)) = memory.replaced_by %}
+    <a class="oc-link--data" href="{{ place }}">by memory {{ by }}</a>
+    {%- endif %}
+    <span>{{ memory.created }}</span>
+    <span>{{ memory.origin }}</span>
+    {%- if memory.stated %}
+    <span>Stated by you</span>
+    {%- endif %}
+    {%- if memory.outside %}
+    <span>With outside text</span>
+    {%- endif %}
+    {%- if let Some(run) = memory.run %}
+    <a class="oc-link--data" href="/runs/{{ run }}">Run {{ run }}</a>
+    {%- endif %}
+  </p>
+  {%- if let Some(edit) = memory.edit %}
+  <details{% if edit.refused.is_some() %} open{% endif %}>
+    <summary>Edit<span class="oc-sr-only"> memory {{ memory.id }}</span></summary>
+    <form class="oc-form" method="post" action="/memories/{{ memory.id }}/edit">
+      {%- if let Some(text) = edit.refused %}
+      <p class="oc-notice oc-notice--danger" role="alert">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
+      {%- endif %}
+      <div class="oc-field"><label for="edit-{{ memory.id }}">Memory</label><textarea class="oc-input" id="edit-{{ memory.id }}" name="content" rows="3" required>{{ edit.text }}</textarea></div>
+      <div><button type="submit" class="oc-btn">Save<span class="oc-sr-only"> memory {{ memory.id }}</span></button></div>
+    </form>
+  </details>
+  {%- endif %}
+  <div class="kg-buttons">
+    {%- if memory.waits() %}
+    <form method="post" action="/memories/{{ memory.id }}/approve"><button type="submit" class="oc-btn">Approve<span class="oc-sr-only"> memory {{ memory.id }}</span></button></form>
+    <form method="post" action="/memories/{{ memory.id }}/reject"><button type="submit" class="oc-btn">Reject<span class="oc-sr-only"> memory {{ memory.id }}</span></button></form>
+    {%- endif %}
+    {%- if memory.is_active %}
+    <form method="post" action="/memories/{{ memory.id }}/delete"><button type="submit" class="oc-btn">Delete<span class="oc-sr-only"> memory {{ memory.id }}</span></button></form>
+    {%- endif %}
+    {%- if let Some(merge) = memory.merge %}
+    <form method="post" action="/changes/{{ merge }}/undo"><button type="submit" class="oc-btn">Undo the merge<span class="oc-sr-only"> into memory {{ memory.id }}</span></button></form>
+    {%- endif %}
+    {%- if memory.is_gone %}
+    <form method="post" action="/memories/{{ memory.id }}/restore"><button type="submit" class="oc-btn">Bring back<span class="oc-sr-only"> memory {{ memory.id }}</span></button></form>
+    {%- endif %}
+  </div>
+</li>
+{%- endmacro -%}
+<div class="kg-page oc-stack">
+  <div class="oc-page-head"><h1 class="oc-text-page">Memories</h1></div>
+  {%- if is_off %}
+  <p class="oc-notice oc-notice--info">{{ Icon::Info }}<span class="oc-notice__text">Memory is off, so nothing new is saved and no prompt has any of these. Turn it on in the configuration, with enabled = true under app.memory.</span></p>
+  {%- endif %}
+  {{ refused }}
+  {%- if let Some(queue) = waiting %}
+  <section aria-labelledby="waiting">
+    <h2 class="oc-text-section" id="waiting">Waiting for your approval <span class="oc-muted">{{ queue.count }}</span></h2>
+    <ul class="kg-tasks" role="list">
+    {%- for memory in queue.memories %}
+      {% call entry(memory) %}{% endcall %}
+    {%- endfor %}
+    </ul>
+    {%- if queue.more %}
+    <p><a href="/memories?state=waiting">Show all that wait</a></p>
+    {%- endif %}
+  </section>
+  {%- endif %}
+  <form class="oc-row kg-filter" method="get" action="/memories" role="search">
+    <div class="oc-field kg-search"><label for="memory-search">Search memories and earlier messages</label><input class="oc-input" id="memory-search" type="search" name="q" value="{{ text }}" autocomplete="off" data-oc-search></div>
+    {%- for filter in filters %}
+    {{ filter }}
+    {%- endfor %}
+    <button type="submit" class="oc-btn">{{ Icon::Search }}<span>Search</span></button>
+  </form>
+  {%- if let Some(form) = add %}
+  <details class="kg-add" id="add-memory"{% if form.is_open %} open{% endif %}>
+    <summary>Add a memory</summary>
+    <form class="oc-form" method="post" action="/memories">
+      {%- if let Some(text) = form.refused %}
+      <p class="oc-notice oc-notice--danger" role="alert">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
+      {%- endif %}
+      <div class="oc-field"><label for="memory-content">One fact, as a sentence</label><textarea class="oc-input" id="memory-content" name="content" rows="2" required>{{ form.text }}</textarea></div>
+      <div><button type="submit" class="oc-btn oc-btn--primary">Add memory</button></div>
+    </form>
+  </details>
+  {%- endif %}
+  <section aria-labelledby="memories">
+    <h2 class="oc-text-section" id="memories">{{ title }}</h2>
+    {%- if let Some(count) = count %}
+    <p class="oc-secondary" role="status">{{ count }}</p>
+    {%- endif %}
+    {%- if let Some(text) = empty %}
+    <p class="oc-empty">{{ text }}</p>
+    {%- endif %}
+    {%- if !memories.is_empty() %}
+    <ul class="kg-tasks" role="list">
+    {%- for memory in memories %}
+      {% call entry(memory) %}{% endcall %}
+    {%- endfor %}
+    </ul>
+    {%- endif %}
+    {%- if newest.is_some() || older.is_some() %}
+    <nav class="kg-pages" aria-label="Pages of memories">
+      {%- if let Some(href) = newest %}
+      <a href="{{ href }}">Newest memories</a>
+      {%- endif %}
+      {%- if let Some(href) = older %}
+      <a href="{{ href }}">Older memories</a>
+      {%- endif %}
+    </nav>
+    {%- endif %}
+  </section>
+  {%- if !messages.is_empty() %}
+  <section aria-labelledby="messages">
+    <h2 class="oc-text-section" id="messages">Earlier messages</h2>
+    <ul class="kg-tasks" role="list">
+    {%- for message in messages %}
+      <li id="message-{{ message.id }}">
+        <p class="kg-facts"><span class="kg-task__content">{{ message.speaker }}</span>
+          <span class="oc-secondary">{{ message.created }}</span>
+          <a class="oc-link--data" href="{{ message.place }}">{{ message.thread }}</a>
+          {%- if message.outside %}
+          <span class="oc-secondary">With outside text</span>
+          {%- endif %}
+          {%- if message.doubted %}
+          <span class="oc-status oc-status--warning">{{ Icon::Warning.sized(oc_kit::ui::IconSize::Row) }}<span>A check doubted this</span></span>
+          {%- endif %}
+        </p>
+        <p class="kg-text">{{ message.passage }}</p>
+      </li>
+    {%- endfor %}
+    </ul>
+  </section>
+  {%- endif %}
+  {%- if let Some(unread) = unread %}
+  <div class="oc-notice oc-notice--warning" id="unread">{{ Icon::Warning }}<span class="oc-notice__text">{% if unread.count == 1 %}1 part{% else %}{{ unread.count }} parts{% endif %} of your conversations could not be read for facts, the last one in <a href="/threads/{{ unread.thread }}">{{ unread.thread_name }}</a>.{% if let Some(error) = unread.error %} {{ error }}{% endif %}</span>
+    {%- if unread.again > 0 %}
+    <form method="post" action="/memories/unread"><button type="submit" class="oc-btn">Try again</button></form>
+    {%- endif %}
+  </div>
+  {%- endif %}
+  {{ log }}
+</div>

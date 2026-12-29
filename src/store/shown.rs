@@ -8,6 +8,13 @@ use super::memories::{Memory, MemoryState};
 use super::skills::{Rate, Skill, find, find_version};
 use crate::error::Error;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Given {
+    pub memories: Vec<Memory>,
+    /// Their names and the versions that were in use then.
+    pub skills: Vec<(String, u32)>,
+}
+
 impl Store {
     /// Whether it was decided what the prompt of the run is given, which may be nothing.
     pub async fn has_looked_up(&self, run: i64) -> Result<bool, Error> {
@@ -85,6 +92,31 @@ impl Store {
             }
         }
         Ok(skills)
+    }
+
+    /// What the prompt of the run was given at first, as it is now, whatever has become of it.
+    pub async fn given_to(&self, run: i64) -> Result<Given, Error> {
+        let mut tx = self.pool.begin().await?;
+        let memories = sqlx::query_as!(
+            Memory,
+            r#"SELECT m.id AS "id!", content, state AS "state: MemoryState", source AS "source: Source",
+                      stated AS "stated: bool", outside AS "outside: bool", replaced_by, m.run_id, quote,
+                      created_at AS "created_at: OffsetDateTime"
+               FROM shown s JOIN memories m ON m.id = s.item
+               WHERE s.run_id = ? AND s.kind = 'memory' ORDER BY s.place"#,
+            run
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let skills = sqlx::query!(
+            r#"SELECT s.name, v.version AS "version: u32" FROM shown x
+               JOIN skills s ON s.id = x.item JOIN skill_versions v ON v.id = x.version_id
+               WHERE x.run_id = ? AND x.kind = 'skill' ORDER BY x.place"#,
+            run
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        Ok(Given { memories, skills: skills.into_iter().map(|row| (row.name, row.version)).collect() })
     }
 
     /// The last run of the thread for which [`Store::look_up`] was called.

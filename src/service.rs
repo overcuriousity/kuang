@@ -1,6 +1,6 @@
 //! What every interface calls. It checks who may do what.
 
-mod learned;
+pub mod learned;
 
 use std::collections::HashMap;
 use std::fmt;

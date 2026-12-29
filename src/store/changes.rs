@@ -155,17 +155,59 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
     Ok(id)
 }
 
+/// What a page is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Area {
+    Memories,
+    /// With their versions.
+    Skills,
+}
+
+/// A merge that has put a memory in the place of others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergedInto {
+    pub change: i64,
+    /// The one that has stayed or was made.
+    pub memory: i64,
+}
+
+impl Change {
+    /// A change has either memories in it or skills.
+    pub fn area(&self) -> Area {
+        if self.items.iter().any(|changed| changed.kind == Kind::Memory) { Area::Memories } else { Area::Skills }
+    }
+}
+
 impl Store {
     /// The newest first, at most `limit` that are older than the change `before`.
     pub async fn changes(&self, limit: u32, before: Option<i64>) -> Result<Vec<Change>, Error> {
+        self.changes_where(None, limit, before).await
+    }
+
+    /// As [`Store::changes`], of one area.
+    pub async fn changes_in(&self, area: Area, limit: u32, before: Option<i64>) -> Result<Vec<Change>, Error> {
+        self.changes_where(Some(area), limit, before).await
+    }
+
+    pub async fn change(&self, id: i64) -> Result<Option<Change>, Error> {
+        let before = id.checked_add(1);
+        Ok(self.changes(1, before).await?.pop().filter(|change| change.id == id))
+    }
+
+    async fn changes_where(&self, area: Option<Area>, limit: u32, before: Option<i64>) -> Result<Vec<Change>, Error> {
+        let of_memories = area.map(|area| area == Area::Memories);
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query!(
             r#"SELECT id AS "id!", what AS "what: What", by AS "by: Source", run_id, undoes,
                       (SELECT id FROM changes u WHERE u.undoes = c.id) AS "undone_by?: i64",
                       created_at AS "created_at: OffsetDateTime"
-               FROM changes c WHERE ?1 IS NULL OR id < ?1 ORDER BY id DESC LIMIT ?2"#,
+               FROM changes c
+               WHERE (?1 IS NULL OR id < ?1)
+                 AND (?3 IS NULL OR EXISTS (SELECT 1 FROM changed WHERE change_id = c.id AND kind = 'memory') = ?3)
+               ORDER BY id DESC LIMIT ?2"#,
             before,
-            limit
+            limit,
+            of_memories
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -190,48 +232,122 @@ impl Store {
     /// when a memory would come back that another one says already, or a version that is no longer approved.
     pub async fn undo(&self, change: i64, now: OffsetDateTime) -> Result<Undone, Error> {
         let mut tx = self.write().await?;
-        let changed = items(&mut tx, change).await?;
-        if changed.is_empty() {
-            return Ok(Undone::NotUndoable);
+        let undone = undo(&mut tx, change, now).await?;
+        if let Undone::Done(_) = undone {
+            tx.commit().await?;
+            self.nudge_librarian();
         }
-        if let Some(refused) = undone_before(&mut tx, change).await? {
-            return Ok(refused);
-        }
-        let mut later = None;
-        let mut back = Vec::with_capacity(changed.len());
-        for Changed { kind, item, before, after } in changed {
-            let present = match kind {
-                Kind::Memory => memories::standing(&mut tx, item).await?,
-                Kind::Skill => skills::standing(&mut tx, item).await?,
-                Kind::Version => skills::version_standing(&mut tx, item).await?,
-            };
-            let was_left = before.as_ref() == Some(&after);
-            let in_place = match (&present, kind) {
-                (Some(present), Kind::Memory) if was_left => memories::is_in_place(present, &after)?,
-                _ => present.as_ref() == Some(&after),
-            };
-            let Some(present) = present.filter(|_| in_place) else {
-                later = later.max(last_change(&mut tx, kind, item).await?);
-                continue;
-            };
-            let restored = match (before, kind) {
-                _ if was_left => present.clone(),
-                (Some(before), _) => before,
-                (None, Kind::Memory) => memories::taken_back(&after)?,
-                (None, Kind::Skill) => skills::taken_back()?,
-                (None, Kind::Version) => skills::version_taken_back(&after)?,
-            };
-            back.push(Changed { kind, item, before: Some(present), after: restored });
-        }
-        if let Some(later) = later {
-            return Ok(Undone::Later(later));
-        }
-        let new = NewChange { undoes: Some(change), ..NewChange::by_owner(What::Undone, now) };
-        let undone = record(&mut tx, new, &back).await?;
-        tx.commit().await?;
-        self.nudge_librarian();
-        Ok(Undone::Done(undone))
+        Ok(undone)
     }
+
+    /// Undoes this change and then the merge behind it, which [`Store::merge_behind`] gives, or neither of them.
+    /// Nothing when there is no such merge.
+    pub async fn undo_with_merge(&self, change: i64, now: OffsetDateTime) -> Result<Option<Undone>, Error> {
+        let mut tx = self.write().await?;
+        let merge = merge_behind(&mut tx, change).await?;
+        let mut undone = undo(&mut tx, change, now).await?;
+        if let Undone::Done(_) = undone {
+            let Some(merge) = merge else { return Ok(None) };
+            undone = undo(&mut tx, merge.change, now).await?;
+        }
+        if let Undone::Done(_) = undone {
+            tx.commit().await?;
+            self.nudge_librarian();
+        }
+        Ok(Some(undone))
+    }
+
+    /// The merge by which the memory that this change took out of use had taken the place of others. Those are out of
+    /// use too, so whoever has made the change may rather have wanted to undo that.
+    pub async fn merge_behind(&self, change: i64) -> Result<Option<MergedInto>, Error> {
+        merge_behind(&mut *self.pool.acquire().await?, change).await
+    }
+
+    /// For each of these memories that a merge has put in the place of others, that merge, unless it was ever undone.
+    pub async fn merges_into(&self, memories: &[i64]) -> Result<Vec<MergedInto>, Error> {
+        merges_into(&mut *self.pool.acquire().await?, memories).await
+    }
+
+    /// The last change of this row that is newer than `after`.
+    pub(crate) async fn changed_after(&self, kind: Kind, item: i64, after: i64) -> Result<Option<i64>, Error> {
+        let last = last_change(&mut *self.pool.acquire().await?, kind, item).await?;
+        Ok(last.filter(|last| *last > after))
+    }
+
+    /// Nothing before the first one.
+    pub(crate) async fn newest_change(&self) -> Result<i64, Error> {
+        let newest = sqlx::query_scalar!(r#"SELECT COALESCE(MAX(id), 0) AS "newest!: i64" FROM changes"#);
+        Ok(newest.fetch_one(&self.pool).await?)
+    }
+}
+
+async fn merge_behind(db: &mut SqliteConnection, change: i64) -> Result<Option<MergedInto>, Error> {
+    let left = sqlx::query_scalar!(
+        "SELECT item FROM changed WHERE change_id = ? AND kind = 'memory'
+           AND before ->> 'state' = 'active' AND after ->> 'state' IN ('waiting','deleted')",
+        change
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    let merge = merges_into(db, &left).await?.pop();
+    Ok(merge.filter(|merge| merge.change < change))
+}
+
+async fn merges_into(db: &mut SqliteConnection, memories: &[i64]) -> Result<Vec<MergedInto>, Error> {
+    let memories = Json(memories);
+    Ok(sqlx::query_as!(
+        MergedInto,
+        r#"SELECT c.item AS "memory!: i64", MAX(c.change_id) AS "change!: i64"
+           FROM changed c JOIN changes h ON h.id = c.change_id
+           WHERE c.kind = 'memory' AND c.item IN (SELECT value FROM json_each(?)) AND h.what = 'merged'
+             AND c.after ->> 'state' = 'active' AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = h.id)
+           GROUP BY c.item"#,
+        memories
+    )
+    .fetch_all(db)
+    .await?)
+}
+
+/// As [`Store::undo`], within a transaction that is to be dropped when it is refused.
+async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime) -> Result<Undone, Error> {
+    let changed = items(db, change).await?;
+    if changed.is_empty() {
+        return Ok(Undone::NotUndoable);
+    }
+    if let Some(refused) = undone_before(db, change).await? {
+        return Ok(refused);
+    }
+    let mut later = None;
+    let mut back = Vec::with_capacity(changed.len());
+    for Changed { kind, item, before, after } in changed {
+        let present = match kind {
+            Kind::Memory => memories::standing(db, item).await?,
+            Kind::Skill => skills::standing(db, item).await?,
+            Kind::Version => skills::version_standing(db, item).await?,
+        };
+        let was_left = before.as_ref() == Some(&after);
+        let in_place = match (&present, kind) {
+            (Some(present), Kind::Memory) if was_left => memories::is_in_place(present, &after)?,
+            _ => present.as_ref() == Some(&after),
+        };
+        let Some(present) = present.filter(|_| in_place) else {
+            later = later.max(last_change(db, kind, item).await?);
+            continue;
+        };
+        let restored = match (before, kind) {
+            _ if was_left => present.clone(),
+            (Some(before), _) => before,
+            (None, Kind::Memory) => memories::taken_back(&after)?,
+            (None, Kind::Skill) => skills::taken_back()?,
+            (None, Kind::Version) => skills::version_taken_back(&after)?,
+        };
+        back.push(Changed { kind, item, before: Some(present), after: restored });
+    }
+    if let Some(later) = later {
+        return Ok(Undone::Later(later));
+    }
+    let new = NewChange { undoes: Some(change), ..NewChange::by_owner(What::Undone, now) };
+    record(db, new, &back).await.map(Undone::Done)
 }
 
 /// Why the change cannot be undone, if it was undone before. When that was undone in turn, the change counts again, and

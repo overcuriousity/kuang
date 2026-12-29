@@ -4,6 +4,12 @@
     {%- if owner %}
     <a href="/tasks">Tasks</a>
     {%- endif %}
+    {%- if let Some(entry) = memories %}
+    <a href="/memories">Memories{% if entry.waiting > 0 %} <span class="kg-waits">{{ entry.waiting }}<span class="oc-sr-only"> waiting for your approval</span></span>{% endif %}</a>
+    {%- endif %}
+    {%- if let Some(entry) = skills %}
+    <a href="/skills">Skills{% if entry.waiting > 0 %} <span class="kg-waits">{{ entry.waiting }}<span class="oc-sr-only"> waiting for your approval</span></span>{% endif %}</a>
+    {%- endif %}
     {%- if checks %}
     <a href="/checks">Checks</a>
     {%- endif %}

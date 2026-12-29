@@ -10,7 +10,7 @@ use crate::engine::prompt::SkillList;
 use crate::error::Error;
 use crate::memory::valid::{self, SkillText};
 use crate::store::memories::{Asked as AskedBy, Source};
-use crate::store::skills::{AddedVersion, NewVersion, Skill, SkillVersion, VersionState, Versioned};
+use crate::store::skills::{AddedVersion, NewVersion, Skill, SkillVersion, VersionState, Versioned, WhyItWaits};
 use crate::tools::path::{without_headings, without_marks};
 use crate::tools::{Caller, Refusal, ToolOutput, Toolbox, text_arg};
 
@@ -81,7 +81,7 @@ impl Toolbox {
 
     /// The answer to a call that has saved this version, also when it is made again.
     pub(super) async fn saved_skill(&self, saved: &Versioned) -> Result<String, Error> {
-        Ok(self::saved(saved, self.store.follows_read_from_outside(&saved.version).await?))
+        Ok(self::saved(saved, self.store.why_it_waits(saved).await?))
     }
 
     async fn read_skill(&self, name: &str, run: i64) -> Result<String, Refusal> {
@@ -112,19 +112,19 @@ impl Toolbox {
     }
 }
 
-/// `has_read` says whether the conversation has read a version from outside.
-fn saved(Versioned { skill, version }: &Versioned, has_read: bool) -> String {
+fn saved(Versioned { skill, version }: &Versioned, why: WhyItWaits) -> String {
     let (name, number) = (&skill.name, version.version);
     let in_use = skill.current.as_ref().filter(|_| skill.is_active());
     match version.state {
         VersionState::Waiting => {
-            let why = match in_use {
-                Some(current) if current.outside => "the version in use was written with outside content in view",
-                _ if version.outside && has_read => {
+            let why = match why {
+                WhyItWaits::InUseFromOutside => "the version in use was written with outside content in view",
+                WhyItWaits::ReadFromOutside => {
                     "a skill that was written with outside content in view was read in this conversation"
                 }
-                _ if version.outside => "outside content is in view",
-                _ => "the owner wrote the version in use",
+                WhyItWaits::Outside => "outside content is in view",
+                WhyItWaits::InUseOfOwner => "the owner wrote the version in use",
+                WhyItWaits::Draft | WhyItWaits::TakenBack => "the owner has not approved it",
             };
             let stays = in_use.map(|current| format!(" Version {} stays in use.", current.version));
             format!(
