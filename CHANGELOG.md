@@ -35,6 +35,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - The API has routes for memories, skills, their changes and the search, and `kuang status` and the status in the API say how many memories and skills there are and how many wait.
 - The page of a run lists the memories and skills that it was given.
 - `/memory` says how many memories and skills there are and whether search by meaning works, and `/rebuild-index` makes the search index again. After the update, earlier messages are indexed in the background.
+- The logo 况: in the top bar, as the icon of the browser tab and of a bookmark on the home screen, and in the terminal client.
 
 ### Changed
 
