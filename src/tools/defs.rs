@@ -276,8 +276,8 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: SKILL.into(),
-            description: "Save, read or find a skill: how something is done that will come up again. Actions: add, \
-                          read, search. Example: {\"action\": \"read\", \"skill_name\": \"backup-postgres\"}"
+            description: "Save, read or find a skill, which says how something is done. Example: {\"action\": \
+                          \"read\", \"skill_name\": \"backup-postgres\"}"
                 .into(),
             parameters: json!({
                 "type": "object",
