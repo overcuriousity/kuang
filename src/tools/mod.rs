@@ -88,6 +88,10 @@ pub struct Caller<'a> {
 }
 
 impl Toolbox {
+    pub(crate) fn files(&self) -> &Files {
+        &self.files
+    }
+
     pub fn new(
         store: Store,
         search: Arc<Search>,

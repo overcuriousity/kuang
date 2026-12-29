@@ -314,6 +314,7 @@ mod tests {
                 hidden: false,
                 outside: true,
                 correction: false,
+                images: Vec::new(),
                 created_at: OffsetDateTime::UNIX_EPOCH,
             };
             let asked = Asked::new(&message, &[]);

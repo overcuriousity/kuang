@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 use super::threads::touch;
 use super::workers::drop_in;
 use super::{
-    Answer, Conversation, Message, NewMessage, Role, Run, Step, StepEnd, StepKind, Store, Summary, ToolCall,
+    Answer, Conversation, Message, NewMessage, Role, Run, Step, StepEnd, StepKind, Store, Summary, ToolCall, files,
     may_have_run, runs,
 };
 use crate::engine::{TEXT_CUT_OFF, asks_to_go_on};
@@ -121,7 +121,12 @@ impl Store {
         )
         .fetch_all(&mut *tx)
         .await?;
-        let messages = rows.into_iter().map(Message::from).collect();
+        let mut messages: Vec<Message> = rows.into_iter().map(Message::from).collect();
+        for (of, image) in files::images_between(&mut tx, thread, first_run, last_run).await? {
+            if let Some(message) = messages.iter_mut().find(|message| message.id == of) {
+                message.images.push(image);
+            }
+        }
         Ok(Conversation { user, summary, messages })
     }
 
@@ -255,6 +260,7 @@ impl From<MessageRow> for Message {
             hidden: r.hidden,
             outside: r.outside,
             correction: r.correction,
+            images: Vec::new(),
             created_at: r.created_at,
         }
     }

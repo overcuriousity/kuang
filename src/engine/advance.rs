@@ -1,5 +1,6 @@
 //! One step of a run at a time, decided from what is saved, so that a restart is just another call.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -10,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::checks::{DecisionModel, Judges};
 use crate::config::{self, BackendConfig, Checks, ContextSettings, Limits, Workers};
 use crate::engine::answer::{CONTINUE, TEXT_CUT_OFF, asks_to_go_on};
+use crate::engine::context::choose_images;
 use crate::engine::prompt::{Lists, Prompts, TaskList, WorkerTexts, is_report};
 use crate::engine::scope::Scope;
 use crate::error::Error;
@@ -112,8 +114,12 @@ impl Engine {
         WorkerTexts::new(&self.parts.checks)
     }
 
-    fn frame<'a>(&self, scope: &'a Scope, lists: Lists, time: OffsetDateTime) -> Frame<'a> {
-        Frame { scope, base: self.base(scope), tools: self.parts.path.shown(scope), lists, time }
+    /// `messages` are those that the model is shown.
+    fn frame<'a>(&self, scope: &'a Scope, messages: &[Message], lists: Lists, time: OffsetDateTime) -> Frame<'a> {
+        let base = self.base(scope);
+        // Here and not only where they are asked, because the first one says how much room there is.
+        let base = if has_images(messages) { base.seeing() } else { base };
+        Frame { scope, base, tools: self.parts.path.shown(scope), lists, time }
     }
 
     /// The backends that answer in a run. One that is no longer configured is left out.
@@ -129,13 +135,18 @@ impl Engine {
     }
 
     /// As the next run of a chat thread would have it.
-    pub(super) async fn chat_frame<'a>(&self, scope: &'a Scope, thread: i64) -> Result<Frame<'a>, Error> {
+    pub(super) async fn chat_frame<'a>(
+        &self,
+        scope: &'a Scope,
+        thread: i64,
+        conversation: &Conversation,
+    ) -> Result<Frame<'a>, Error> {
         let lists = Lists {
             memories: self.expected_memories(scope, thread).await?,
             skills: self.expected_skills(scope, thread).await?,
             tasks: self.active_tasks(scope, thread).await?,
         };
-        Ok(self.frame(scope, lists, OffsetDateTime::now_utc()))
+        Ok(self.frame(scope, &conversation.messages, lists, OffsetDateTime::now_utc()))
     }
 
     fn lists_tasks(&self, scope: &Scope) -> bool {
@@ -185,12 +196,16 @@ impl Engine {
     /// The tokens that a request with the conversation of a chat thread takes, by the estimate that `advance` goes by.
     pub async fn context_used(&self, thread: i64, conversation: &Conversation) -> Result<u32, Error> {
         let scope = self.chat_scope(thread, conversation).await?;
-        Ok(self.used(&self.chat_frame(&scope, thread).await?, conversation))
+        Ok(self.used(&self.chat_frame(&scope, thread, conversation).await?, conversation))
     }
 
     pub(super) fn used(&self, frame: &Frame<'_>, conversation: &Conversation) -> u32 {
         let system = self.system(frame, conversation.summary.as_ref());
-        estimate_input(&Request { messages: &conversation.messages, ..self.request_without_messages(frame, &system) })
+        let mut messages = Cow::Borrowed(&conversation.messages);
+        if has_images(&messages) {
+            choose_images(messages.to_mut(), frame.base.primary().images);
+        }
+        estimate_input(&Request { messages: &messages, ..self.request_without_messages(frame, &system) })
     }
 
     pub fn context_size(&self) -> u32 {
@@ -296,7 +311,8 @@ impl Engine {
             known = self.known_in(&run, &scope) => known?,
         };
         let lists = Lists { memories, skills, tasks: self.tasks_of(&run, &scope).await? };
-        let frame = self.frame(&scope, lists, opening.map_or(run.created_at, |message| message.created_at));
+        let time = opening.map_or(run.created_at, |message| message.created_at);
+        let frame = self.frame(&scope, &conversation.messages, lists, time);
         if let Some(part) = self.to_summarise(&run, &frame, &conversation).await? {
             return self.shorten(&run, &scope, &conversation, part, cancel).await;
         }
@@ -506,6 +522,10 @@ fn extensions_needed(run: &Run, worker: &Worker) -> u32 {
 fn is_cut_off<'a>(messages: impl DoubleEndedIterator<Item = &'a Message>) -> bool {
     let last = messages.rev().find(|message| !(message.hidden && message.content == CONTINUE));
     last.is_some_and(|message| message.hidden && message.content == TEXT_CUT_OFF)
+}
+
+fn has_images(messages: &[Message]) -> bool {
+    messages.iter().any(|message| !message.images.is_empty())
 }
 
 fn is_waiting(step: &Step) -> bool {

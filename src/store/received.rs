@@ -108,7 +108,9 @@ impl Store {
     }
 
     /// Queues the run that answers the message. Fails when something was done with the message before.
-    pub async fn accept(&self, received: i64, message: NewMessage, files: Vec<NewFile>) -> Result<Run, Error> {
+    pub async fn accept(&self, received: i64, mut message: NewMessage, files: Vec<NewFile>) -> Result<Run, Error> {
+        // Its model may read in an image what somebody else has written there.
+        message.outside |= files.iter().any(|file| file.mime.starts_with("image/"));
         let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
         let thread = sqlx::query_scalar!(

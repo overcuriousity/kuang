@@ -42,7 +42,7 @@ impl Engine {
             return Ok(Compacted::NothingToCut);
         };
         let scope = self.chat_scope(thread, &before).await?;
-        let Some(longest) = self.longest_summary(&self.chat_frame(&scope, thread).await?) else {
+        let Some(longest) = self.longest_summary(&self.chat_frame(&scope, thread, &before).await?) else {
             return Ok(Compacted::Failed(NO_ROOM.to_owned()));
         };
         let made = self.summarise(&scope, &before, count, longest).await;
@@ -220,6 +220,7 @@ pub(crate) fn question(content: String) -> Message {
         hidden: false,
         outside: false,
         correction: false,
+        images: Vec::new(),
         created_at: OffsetDateTime::UNIX_EPOCH,
     }
 }

@@ -2,12 +2,16 @@
 //! the table `files`.
 
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{Cursor, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage};
 use oc_kit::OcError;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use time::OffsetDateTime;
@@ -16,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::engine::prompt::zoned;
 use crate::error::Error;
 use crate::sandbox::{Op, Sandbox};
-use crate::store::NewFile;
+use crate::store::{Message, NewFile, Picture, View};
 use crate::tools::path::{HIDDEN, readable};
 use crate::tools::sha256;
 
@@ -31,6 +35,14 @@ const NAME_CHARS: usize = 100;
 const NAME_BYTES: usize = 200;
 /// A longer one is part of the name.
 const ENDING_BYTES: usize = 16;
+/// The longest side of an image that a model is given.
+const MOST_PIXELS: u32 = 1568;
+/// The longest side of one that is read at all, and the memory for its pixels.
+const READABLE_PIXELS: u32 = 12_000;
+const READABLE_BYTES: u64 = 256_000_000;
+/// One that is larger as PNG than this is a photo more than a drawing.
+const LARGEST_PNG: usize = 1_500_000;
+const JPEG_QUALITY: u8 = 85;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What is known of a file once it is kept.
@@ -56,11 +68,26 @@ pub struct Files {
     folder: PathBuf,
     /// Held while a file is written, so that two calls with the same content do not write into the same one.
     writing: Arc<Mutex<()>>,
+    /// Held while an image is scaled, because each can take much memory.
+    scaling: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Why a model is not given an image, in words that go on after its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ImageError {
+    #[error("the file is not a PNG, JPEG, GIF or WebP image")]
+    NoImage,
+    #[error("the image has too many pixels")]
+    TooLarge,
+    #[error("the image is damaged or was cut off")]
+    Damaged,
+    #[error("the file is no longer there")]
+    Gone,
 }
 
 impl Files {
     pub fn new(data: &Path) -> Self {
-        Self { folder: data.join("files"), writing: Arc::default() }
+        Self { folder: data.join("files"), writing: Arc::default(), scaling: Arc::default() }
     }
 
     /// Once this returns, the bytes are on the disk.
@@ -103,6 +130,134 @@ impl Files {
             _ => OcError::internal(error).into(),
         })
     }
+}
+
+impl Files {
+    /// Reads the images that a model is to be given. One that cannot be read is only named, with the reason.
+    pub(crate) async fn show(&self, messages: &mut [Message]) {
+        for image in messages.iter_mut().flat_map(|message| &mut message.images) {
+            if matches!(image.view, View::Unread) {
+                image.view = match self.picture(&image.sha256).await {
+                    Ok(picture) => View::Picture(Arc::new(picture)),
+                    Err(error) => View::Left(error.to_string().into()),
+                };
+            }
+        }
+    }
+
+    async fn picture(&self, sha256: &str) -> Result<Picture, ImageError> {
+        let _scaling = self.scaling.lock().await;
+        let (files, sha256) = (self.clone(), sha256.to_owned());
+        let work = tokio::task::spawn_blocking(move || files.scaled_once(&sha256));
+        // It only fails if the decoder has panicked.
+        work.await.unwrap_or(Err(ImageError::Damaged))
+    }
+
+    /// The scaled image stays beside the original, because each request of the conversation needs it again.
+    fn scaled_once(&self, sha256: &str) -> Result<Picture, ImageError> {
+        let original = self.folder.join(sha256);
+        if !original.is_file() {
+            return Err(ImageError::Gone);
+        }
+        let name = format!("{sha256}.scaled");
+        let kept = std::fs::read(self.folder.join(&name)).unwrap_or_default();
+        if let Some(mime) = image_type(&kept) {
+            return Ok(Picture::new(mime, &kept));
+        }
+        let bytes = std::fs::read(original).map_err(|error| {
+            tracing::warn!(sha256, %error, "an image cannot be read");
+            ImageError::Gone
+        })?;
+        let (small, mime) = scaled(&bytes)?;
+        if let Err(error) = self.write(&name, &small) {
+            tracing::warn!(sha256, %error, "a scaled image could not be kept");
+        }
+        Ok(Picture::new(mime, &small))
+    }
+}
+
+/// An image as a model is given it, and its type: upright, no larger than it can use, and made anew from the pixels
+/// alone, because the metadata of a photo says where it was taken. It takes long, so not on a thread that others wait
+/// for.
+pub fn scaled(bytes: &[u8]) -> Result<(Vec<u8>, &'static str), ImageError> {
+    let mime = image_type(bytes).ok_or(ImageError::NoImage)?;
+    let is_jpeg = mime == "image/jpeg";
+    // The decoder would fill what is missing with grey.
+    if is_jpeg && !is_whole_jpeg(bytes) {
+        return Err(ImageError::Damaged);
+    }
+    let refused = |error| match error {
+        image::ImageError::Limits(_) => ImageError::TooLarge,
+        _ => ImageError::Damaged,
+    };
+    let format = ImageFormat::from_mime_type(mime).ok_or(ImageError::NoImage)?;
+    let mut limits = Limits::default();
+    (limits.max_image_width, limits.max_image_height) = (Some(READABLE_PIXELS), Some(READABLE_PIXELS));
+    limits.max_alloc = Some(READABLE_BYTES);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(refused)?;
+    // The limits of the decoder leave out the pixels that it gives.
+    if decoder.total_bytes() > READABLE_BYTES {
+        return Err(ImageError::TooLarge);
+    }
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder).map_err(refused)?;
+    if image.width().max(image.height()) > 2 * MOST_PIXELS {
+        // Much faster, and with far less memory. What it does worse is not seen after the second step.
+        image = image.thumbnail(2 * MOST_PIXELS, 2 * MOST_PIXELS);
+    }
+    if image.width().max(image.height()) > MOST_PIXELS {
+        image = image.resize(MOST_PIXELS, MOST_PIXELS, FilterType::CatmullRom);
+    }
+    image.apply_orientation(orientation);
+    encoded(&image, is_jpeg).map_err(refused)
+}
+
+fn encoded(image: &DynamicImage, is_photo: bool) -> image::ImageResult<(Vec<u8>, &'static str)> {
+    let has_alpha = image.color().has_alpha();
+    if !is_photo {
+        let plain: DynamicImage = if has_alpha { image.to_rgba8().into() } else { image.to_rgb8().into() };
+        let mut png = Cursor::new(Vec::new());
+        plain.write_to(&mut png, ImageFormat::Png)?;
+        let png = png.into_inner();
+        if png.len() <= LARGEST_PNG {
+            return Ok((png, "image/png"));
+        }
+    }
+    let pixels = if has_alpha { on_white(image) } else { image.to_rgb8() };
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY).encode_image(&pixels)?;
+    Ok((jpeg, "image/jpeg"))
+}
+
+fn on_white(image: &DynamicImage) -> RgbImage {
+    let image = image.to_rgba8();
+    RgbImage::from_fn(image.width(), image.height(), |x, y| {
+        let [red, green, blue, alpha] = image.get_pixel(x, y).0.map(u32::from);
+        // Never more than 255.
+        Rgb([red, green, blue].map(|color| ((color * alpha + 255 * (255 - alpha)) / 255) as u8))
+    })
+}
+
+/// Whether the end is there. It is looked for behind the metadata, which can have a whole small image in it, and not
+/// only in the last bytes, because some phones put a film behind the photo.
+fn is_whole_jpeg(bytes: &[u8]) -> bool {
+    const FILL: u8 = 0xff;
+    const PIXELS: u8 = 0xda;
+    let mut rest = bytes.get(2..).unwrap_or_default();
+    while let [0xff, marker, high, low, ..] = rest {
+        rest = match *marker {
+            FILL => &rest[1..],
+            PIXELS => break,
+            _ => rest.get(2 + usize::from(u16::from_be_bytes([*high, *low]))..).unwrap_or_default(),
+        };
+    }
+    rest.windows(2).any(|pair| pair == [0xff, 0xd9])
+}
+
+fn image_type(bytes: &[u8]) -> Option<&'static str> {
+    by_content(bytes, "").filter(|mime| IMAGES.contains(mime))
 }
 
 /// Without the point at the end, so that more can follow.

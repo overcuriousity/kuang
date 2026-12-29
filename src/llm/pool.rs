@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::config::BackendConfig;
 use crate::error::Error;
 use crate::llm::Backend;
-use crate::llm::types::{Completion, LlmError, Request};
+use crate::llm::types::{Completion, LlmError, Request, pictures};
 
 const RATE_LIMIT_WAITS: u32 = 5;
 const FIRST_WAIT: Duration = Duration::from_secs(2);
@@ -77,6 +77,13 @@ impl Pool {
         Self { backends: std::iter::once(first).chain(others).cloned().collect() }
     }
 
+    /// Those whose model sees images first. The others only follow because an answer without the image is better than
+    /// none.
+    pub fn seeing(&self) -> Self {
+        let (seeing, others): (Vec<_>, Vec<_>) = self.backends.iter().cloned().partition(|named| named.config.images);
+        Self { backends: [seeing, others].concat() }
+    }
+
     pub fn configs(&self) -> impl Iterator<Item = &BackendConfig> {
         self.backends.iter().map(|named| &named.config)
     }
@@ -120,7 +127,9 @@ impl Pool {
             backend: String::new(),
             host: String::new(),
         };
-        for (position, named) in self.backends.iter().enumerate() {
+        let has_image = req.messages.iter().any(|message| pictures(message).next().is_some());
+        let ordered = if has_image { self.seeing() } else { self.clone() };
+        for (position, named) in ordered.backends.iter().enumerate() {
             let name = &named.config.name;
             let has_next = position + 1 < self.backends.len();
             match ask(named, req, has_next, on).await {

@@ -347,6 +347,7 @@ impl Judges {
             hidden: false,
             outside: false,
             correction: false,
+            images: Vec::new(),
             created_at: OffsetDateTime::now_utc(),
         }];
         let request = Request { system: &system, messages: &messages, tools: &[], max_tokens, schema: Some(&schema) };

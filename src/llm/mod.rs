@@ -13,7 +13,7 @@ pub use object::object_in;
 pub use openai::OpenAi;
 pub use pool::{NamedBackend, Pool, PoolError, Progress};
 pub use types::{Completion, Finish, LlmError, OnDelta, Request, estimate};
-pub(crate) use types::{estimate_input, estimate_message};
+pub(crate) use types::{UNSEEN, estimate_input, estimate_message, text_of};
 
 use crate::config::{BackendConfig, Provider};
 use crate::error::Error;

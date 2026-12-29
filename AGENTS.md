@@ -146,6 +146,8 @@ A check is a step of the run whose answer it is about, made after the answer and
 - A name from elsewhere goes through `safe_name` wherever it is used for a file or shown, also in the terminal client, which does not trust the server with it. `mime_of` goes by the content; the name alone never makes something an image.
 - Bytes are saved first and the row later, in the transaction that needs it: `Store::accept` for a message, `Store::end_step_with_file` for a call. So a kill leaves at most bytes that nobody refers to, and a repeated call saves the same ones again.
 - Only `respond` in `src/web/files.rs` gives a file to a browser or a client. An image keeps its type; everything else is `application/octet-stream` and a download. Do not send a file as `text/html`: the kit then puts the policy of the pages in the place of the file's own, and a script in it would run as this server.
+- The images of a message are in `Message.images`, but only where a model is asked (`Store::context`, `Store::thread_context`). `choose_images` in `src/engine/context.rs` says which of them a request has, `fit` leaves some out if there is no room, and `Files::show` reads the rest. All others are named by `text_of` in `src/llm/types.rs`. Whatever shows a message to another model uses that too, and sends no image.
+- No image goes to a model as it is: `scaled` makes it anew from its pixels, because the metadata of a photo says where it was taken. The result stays as `<sha256>.scaled` beside the original, so whatever deletes a file has to delete both.
 - What goes into the workspace goes through the sandbox (`put_into_inbox`), because a command may have made a link of a folder.
 
 ## A new tool

@@ -4,7 +4,7 @@ use oc_kit::OcError;
 use sqlx::SqliteConnection;
 use time::OffsetDateTime;
 
-use super::{NewMessage, Run, StepEnd, StepStatus, Store, runs};
+use super::{ImageRef, NewMessage, Run, StepEnd, StepStatus, Store, View, runs};
 use crate::error::Error;
 
 /// A file that came with a message or that a call has sent.
@@ -107,6 +107,28 @@ impl Store {
         .fetch_all(&self.pool)
         .await?)
     }
+}
+
+/// The images of what a model is shown of the runs of the thread from `first` to `last`, each with its message.
+pub(super) async fn images_between(
+    db: &mut SqliteConnection,
+    thread: i64,
+    first: i64,
+    last: i64,
+) -> Result<Vec<(i64, ImageRef)>, Error> {
+    let rows = sqlx::query!(
+        r#"SELECT m.id AS "message!", f.name, f.sha256, f.workspace_path
+           FROM messages m CROSS JOIN files f ON f.message_id = m.id
+           WHERE m.thread_id = ? AND m.run_id BETWEEN ? AND ? AND m.archived_at IS NULL AND f.mime LIKE 'image/%'
+           ORDER BY f.id"#,
+        thread,
+        first,
+        last
+    )
+    .fetch_all(db)
+    .await?;
+    let image = |name, sha256, workspace_path| ImageRef { name, sha256, workspace_path, view: View::Unread };
+    Ok(rows.into_iter().map(|row| (row.message, image(row.name, row.sha256, row.workspace_path))).collect())
 }
 
 pub(super) async fn insert(

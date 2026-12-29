@@ -41,6 +41,7 @@ passkeys = true
 # context_size = 32768
 # max_tokens = 4096
 # reasoning = false
+# images = false                 # true if the model sees images; without it, it is only told their names
 
 # [app.roles]
 # base = ["local"]

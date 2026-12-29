@@ -87,6 +87,9 @@ pub struct BackendConfig {
     pub max_tokens: u32,
     #[serde(default)]
     pub reasoning: bool,
+    /// Whether its model sees images.
+    #[serde(default)]
+    pub images: bool,
 }
 
 fn base_url<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Url>, D::Error> {
@@ -852,6 +855,7 @@ mod tests {
             context_size: default_context_size(),
             max_tokens: default_max_tokens(),
             reasoning: false,
+            images: false,
         };
         let settings = Settings {
             backends: vec![backend("a", Some(" key-a\n")), backend("b", None), backend("c", Some("  "))],

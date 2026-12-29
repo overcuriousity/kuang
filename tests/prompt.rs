@@ -39,6 +39,7 @@ fn message(role: Role, content: impl Into<String>) -> Message {
         hidden: false,
         outside: false,
         correction: false,
+        images: Vec::new(),
         created_at: now(),
     }
 }

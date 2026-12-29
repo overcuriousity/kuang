@@ -8,7 +8,7 @@ use std::time::Duration;
 use kuang::config::Provider;
 use kuang::llm::{Completion, LlmError, Pool, PoolError, Progress, Request};
 use kuang::store::Role;
-use support::llm::{Waits, backend, message, nowhere, until};
+use support::llm::{Waits, backend, message, nowhere, picture, seeing, until};
 use support::model_server::{ModelServer, Reply};
 
 /// The answer, and the progress with `None` standing for `Restarted`.
@@ -93,4 +93,28 @@ async fn a_rate_limit_waits_as_long_as_the_server_asks() {
     until(|| server.requests().len() == 2).await;
     until(|| task.is_finished()).await;
     assert_eq!(task.await.unwrap().unwrap().0.content, "ok");
+}
+
+#[tokio::test]
+async fn a_request_with_an_image_goes_to_a_backend_that_sees_it() {
+    let (blind, sighted) = (ModelServer::start().await, ModelServer::anthropic().await);
+    sighted.reply(Reply::Text("ok".into()));
+    (0..2).for_each(|_| blind.reply(Reply::Text("ok".into())));
+    let of = |sighted| {
+        Pool::new(vec![
+            backend("blind", Provider::Openai, blind.url()),
+            seeing("sighted", Provider::Anthropic, sighted),
+        ])
+    };
+    let mut messages = [message(Role::User, "Hello")];
+    messages[0].images.push(picture("photo.jpg"));
+    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100, schema: None };
+    assert_eq!(of(sighted.url()).call(&request, &mut |_| {}).await.unwrap().1, "sighted");
+    assert_eq!(blind.requests().len(), 0);
+    assert_eq!(call(&of(sighted.url())).await.0.unwrap().1, "blind");
+
+    // An answer without the image is better than none.
+    assert_eq!(of(nowhere()).call(&request, &mut |_| {}).await.unwrap().1, "blind");
+    let sent = blind.requests().pop().unwrap()["messages"][0]["content"].clone();
+    assert_eq!(sent, "Hello\n\n[image photo.jpg, saved as inbox/photo.jpg; this model cannot see images]");
 }

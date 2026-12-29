@@ -287,6 +287,7 @@ mod tests {
             hidden,
             outside: false,
             correction: false,
+            images: Vec::new(),
             created_at: OffsetDateTime::UNIX_EPOCH,
         }
     }
