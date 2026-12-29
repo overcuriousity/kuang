@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
+use std::convert::Infallible;
 use std::fs::{File, OpenOptions, Permissions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -15,9 +16,9 @@ use landlock::{
     RulesetCreatedAttr, RulesetStatus, Scope,
 };
 use rustix::event::{PollFd, PollFlags, Timespec};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, MemfdFlags, Mode, OFlags};
 use rustix::io::Errno;
-use rustix::process::{Pid, PidfdFlags, Signal, WaitOptions};
+use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, Signal, WaitOptions};
 use seccompiler::{
     SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule, TargetArch,
 };
@@ -26,7 +27,7 @@ use uuid::Uuid;
 
 use super::domain::Domain;
 use super::policy::{Policy, kernel_abi};
-use super::{Failure, LEFT_RUNNING, Op, Report, Request};
+use super::{Failure, LEFT_RUNNING, NOT_FOUND, Op, Report, Request};
 use crate::files::numbered;
 
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -38,6 +39,8 @@ const PART_START: &str = ".kuang-";
 const PART_END: &str = ".part";
 /// In seconds; far more than any call may take.
 const LEFT_AFTER: i64 = 60 * 60;
+/// The memory that a filter can ask for. The libraries of a large one take some hundred MB of it before it begins.
+const FILTER_BYTES: u64 = 2 << 30;
 const X32: i64 = 0x4000_0000;
 const PRIO_USER: i32 = 2;
 const IOPRIO_WHO_USER: i32 = 3;
@@ -254,6 +257,11 @@ pub fn confined() -> ExitCode {
         Ok((Op::Add { folder, name }, workspace, content)) => {
             return ended(add(&workspace, &folder, &name, &content).map(|name| println!("{name}")));
         }
+        Ok((Op::Filter { program, args, .. }, _, input)) => match filter(&program, &args, &input) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return ExitCode::from(NOT_FOUND),
+            Err(e) => format!("The program {program} could not be started: {e}."),
+            Ok(never) => match never {},
+        },
         Err(sentence) => sentence,
     };
     let _ = control.write_all(sentence.as_bytes());
@@ -396,6 +404,18 @@ fn shell(command: &str, workspace: &Path) -> String {
         .stdin(Stdio::null())
         .exec();
     format!("The command could not be started: {error}.")
+}
+
+/// Returns only if the program could not be started.
+fn filter(program: &str, args: &[String], input: &[u8]) -> io::Result<Infallible> {
+    let mut file = File::from(rustix::fs::memfd_create("input", MemfdFlags::CLOEXEC)?);
+    file.write_all(input)?;
+    file.rewind()?;
+    let limit = Rlimit { current: Some(FILTER_BYTES), maximum: Some(FILTER_BYTES) };
+    rustix::process::setrlimit(Resource::As, limit)?;
+    let mut command = Command::new(program);
+    command.args(args).env_clear().env("PATH", PATH).env("HOME", "/").env("LANG", "C.UTF-8");
+    Err(command.current_dir("/").stdin(file).exec())
 }
 
 fn read(path: &Path, max_bytes: u64) -> Result<(), String> {

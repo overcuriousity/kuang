@@ -36,6 +36,18 @@ const READ: [&str; 23] = [
     "/etc/alternatives",
     "/etc/pki",
 ];
+/// What a program needs to start at all.
+const PROGRAMS: [&str; 9] = [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+];
 const READ_RUN: &str = "/run/systemd/resolve";
 const WRITE: [&str; 7] = ["/tmp", "/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty"];
 
@@ -46,6 +58,18 @@ pub struct Policy {
     pub write: Vec<PathBuf>,
     pub network: bool,
     pub allow_weaker: bool,
+}
+
+impl Policy {
+    /// For a program that only turns its input into its output.
+    pub(super) fn of_a_filter(&self) -> Self {
+        let write = present(&["/dev/null"]);
+        Self { read: present(&PROGRAMS), write, network: false, allow_weaker: self.allow_weaker }
+    }
+}
+
+fn present(list: &[&str]) -> Vec<PathBuf> {
+    list.iter().filter_map(|path| Path::new(path).canonicalize().ok()).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -130,7 +154,6 @@ pub fn build(settings: &SandboxSettings, workspace: &Path, protected: &[PathBuf]
     let protected = protected.iter().map(|p| resolve(p)).collect::<Result<Vec<_>, _>>()?;
     let exposed_by = |path: &Path| protected.iter().find(|p| p.starts_with(path));
 
-    let present = |list: &[&str]| list.iter().filter_map(|p| Path::new(p).canonicalize().ok()).collect::<Vec<_>>();
     let mut read = present(&READ);
     read.extend(present(&[READ_RUN]));
     let mut write = present(&WRITE);

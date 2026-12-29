@@ -2,6 +2,7 @@ pub mod child;
 mod domain;
 pub mod policy;
 mod run;
+pub mod sound;
 
 use std::path::PathBuf;
 
@@ -33,7 +34,21 @@ pub enum Op {
         folder: String,
         name: String,
     },
+    /// Runs a program that needs nothing but its input, which is what `Sandbox::run` gets as `stdin`. It finds that as
+    /// [`INPUT`], can write nothing except its output, and reaches neither the workspace nor the network, whatever the
+    /// settings allow to commands.
+    Filter {
+        program: String,
+        args: Vec<String>,
+        /// What the program puts out beyond this is dropped.
+        max_bytes: u64,
+    },
 }
+
+/// A real file, in which a program can go back.
+pub(crate) const INPUT: &str = "/proc/self/fd/0";
+/// The code of a program that is not there, as of a shell.
+pub(crate) const NOT_FOUND: u8 = 127;
 
 pub(crate) const LEFT_RUNNING: &str =
     "The command could not be stopped completely, so parts of it may still be running.";

@@ -20,6 +20,7 @@ use crate::engine::prompt::Prompts;
 use crate::engine::{Engine, EngineParts, Runner};
 use crate::error::Error;
 use crate::files::Files;
+use crate::llm::transcribe::Transcriber;
 use crate::llm::{NamedBackend, Pool};
 use crate::memory::embed::Embedder;
 use crate::memory::search::Search;
@@ -70,6 +71,7 @@ pub fn service(
     };
     let embedder = settings.memory.embeddings.as_ref().map(|settings| Embedder::new(settings, redactor.clone()));
     let embedder = embedder.transpose()?.map(Arc::new);
+    let transcriber = settings.transcription.as_ref().map(Transcriber::new).transpose()?;
     let search = Arc::new(Search::new(store.clone(), &settings.owner, embedder.clone()));
     let files = Files::new(data);
     let tools = Toolbox::new(store.clone(), search.clone(), sandbox, files.clone(), &settings, redactor.clone());
@@ -108,6 +110,7 @@ pub fn service(
         prompts,
         backends,
         embedder,
+        transcriber,
         remembering,
         redactor,
         shell,

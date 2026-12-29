@@ -9,7 +9,7 @@ use regex::Regex;
 use serde::de::IgnoredAny;
 
 use crate::store::{Message, Role};
-use crate::tools::path::{ATTACHMENT, UNSEEN, readable, readable_lines};
+use crate::tools::path::{ATTACHMENT, UNHEARD, UNSEEN, VOICE, readable, readable_lines};
 
 pub(crate) const FEWEST_CHARS: usize = 10;
 const MOST_CHARS: usize = 2000;
@@ -137,6 +137,11 @@ pub(crate) fn typed(content: &str) -> &str {
     parted(content).0
 }
 
+/// What the owner has typed or said, without what Kuang puts to a voice message.
+fn own_words(content: &str) -> String {
+    typed(content).replace(VOICE, "").replace(UNHEARD, "")
+}
+
 /// What a user has typed, and the text that is attached to it, without the mark around that.
 pub(crate) fn parted(content: &str) -> (&str, Option<&str>) {
     match content.split_once(ATTACHMENT.0) {
@@ -170,7 +175,7 @@ pub(crate) fn quoted_from<'a>(quote: &str, messages: &'a [Message]) -> Option<(&
         return None;
     }
     let own = messages.iter().filter(|message| message.role == Role::User && !message.hidden);
-    own.filter_map(|message| Some((message, around(&quote, typed(&message.content))?.to_owned()))).next()
+    own.filter_map(|message| Some((message, around(&quote, &own_words(&message.content))?.to_owned()))).next()
 }
 
 fn is_around_a_quote(c: char) -> bool {

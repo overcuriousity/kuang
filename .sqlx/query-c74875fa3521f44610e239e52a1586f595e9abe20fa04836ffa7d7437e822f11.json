@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE received SET state = 'declined' WHERE id = ? AND state = 'new' RETURNING chat_id",
+  "query": "UPDATE received SET state = 'declined', heard = NULL WHERE id = ? AND state = 'new' RETURNING chat_id",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "3400f51cfa1c29818bd90a48a21da97733944eb76bb98cba1abdcf1402057d4c"
+  "hash": "c74875fa3521f44610e239e52a1586f595e9abe20fa04836ffa7d7437e822f11"
 }

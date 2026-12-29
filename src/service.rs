@@ -25,6 +25,7 @@ use crate::engine::prompt::{Prompts, WorkerTexts};
 use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
 use crate::files::Files;
+use crate::llm::transcribe::Transcriber;
 use crate::llm::{NamedBackend, Pool};
 use crate::memory::embed::Embedder;
 use crate::memory::librarian::{self, Librarian, LibrarianParts};
@@ -120,6 +121,8 @@ pub struct ServiceParts {
     pub backends: Vec<Arc<NamedBackend>>,
     /// Nothing when none is configured.
     pub embedder: Option<Arc<Embedder>>,
+    /// Nothing when none is configured.
+    pub transcriber: Option<Transcriber>,
     /// Those that the librarian asks: the ones of the role `memory`, or of `base` if that has none.
     pub remembering: Pool,
     pub redactor: Redactor,

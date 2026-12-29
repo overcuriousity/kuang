@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use oc_kit::config::Secret;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
-use reqwest::{Response, StatusCode};
+use reqwest::multipart::Form;
+use reqwest::{RequestBuilder, Response, StatusCode};
 use serde_json::Value;
 use url::Url;
 
@@ -146,8 +147,17 @@ impl Http {
 
     /// An error comes with the status, if there was an answer.
     async fn post_with_status(&self, body: &Value) -> Result<Reading, (LlmError, Option<StatusCode>)> {
-        let sent = self.client.post(self.url.clone()).json(body).send().await;
-        let response = sent.map_err(|error| (send_error(error), None))?;
+        self.send(self.client.post(self.url.clone()).json(body)).await
+    }
+
+    /// `limit` takes the place of the one for every other request.
+    pub(super) async fn post_form(&self, form: Form, limit: Duration) -> Result<Reading, LlmError> {
+        let request = self.client.post(self.url.clone()).multipart(form).timeout(limit);
+        self.send(request).await.map_err(|(error, _)| error)
+    }
+
+    async fn send(&self, request: RequestBuilder) -> Result<Reading, (LlmError, Option<StatusCode>)> {
+        let response = request.send().await.map_err(|error| (send_error(error), None))?;
         let status = response.status();
         if !status.is_success() {
             return Err((self.refusal(response).await, Some(status)));

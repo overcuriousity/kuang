@@ -4,6 +4,7 @@ pub(crate) mod http;
 mod object;
 mod openai;
 mod pool;
+pub mod transcribe;
 mod types;
 
 pub use anthropic::Anthropic;

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", content AS \"content: Json<Arrived>\", tries AS \"tries: u32\",\n                      next_at AS \"next_at: OffsetDateTime\", created_at AS \"created_at: OffsetDateTime\"\n               FROM received INDEXED BY received_new WHERE chat_id = ? AND state = 'new' ORDER BY id LIMIT 1",
+  "query": "SELECT id AS \"id!\", content AS \"content: Json<Arrived>\", tries AS \"tries: u32\", heard AS \"heard: Json<Heard>\",\n                      next_at AS \"next_at: OffsetDateTime\", created_at AS \"created_at: OffsetDateTime\"\n               FROM received INDEXED BY received_new WHERE chat_id = ? AND state = 'new' ORDER BY id LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -37,8 +37,19 @@
         }
       },
       {
-        "name": "next_at: OffsetDateTime",
+        "name": "heard: Json<Heard>",
         "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "heard"
+          }
+        }
+      },
+      {
+        "name": "next_at: OffsetDateTime",
+        "ordinal": 4,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -49,7 +60,7 @@
       },
       {
         "name": "created_at: OffsetDateTime",
-        "ordinal": 4,
+        "ordinal": 5,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -67,8 +78,9 @@
       false,
       false,
       true,
+      true,
       false
     ]
   },
-  "hash": "643faf625e25da83319b76e242d72ee49fea828e47e2bfffa1649da8a3b2db2d"
+  "hash": "a1d0352b2d6ee368ec5fda97c74af4119803c803511ac474c54a9fb63e5f03dd"
 }

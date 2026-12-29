@@ -8,6 +8,7 @@ use kuang::config::Settings;
 use kuang::engine::prompt::Prompts;
 use kuang::engine::{Advance, Engine, EngineParts, Runner, recover};
 use kuang::files::Files;
+use kuang::llm::transcribe::Transcriber;
 use kuang::llm::{NamedBackend, Pool};
 use kuang::memory::embed::Embedder;
 use kuang::memory::search::Search;
@@ -38,6 +39,8 @@ pub struct Fixture {
     pub thread: i64,
     /// Whether the services take themselves for started by systemd.
     pub supervised: bool,
+    /// What makes a WAV of recordings. Nothing does unless a test sets it.
+    pub converter: &'static str,
     sender: Events,
     events: Receiver<Envelope>,
 }
@@ -56,7 +59,18 @@ pub async fn engine_with(change: impl FnOnce(&mut Settings)) -> Fixture {
     let events = sender.subscribe();
     let thread = store.store.thread(store.user, Some("a"), Origin::Web).await.unwrap().id;
     let engine = Arc::new(build(&store, &place, &settings, &sender));
-    Fixture { engine, server, store, place, settings, thread, supervised: false, sender, events }
+    Fixture {
+        engine,
+        server,
+        store,
+        place,
+        settings,
+        thread,
+        supervised: false,
+        converter: "no-ffmpeg",
+        sender,
+        events,
+    }
 }
 
 fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events) -> Engine {
@@ -130,6 +144,11 @@ impl Fixture {
             prompts: Prompts::load(self.place.workspace.parent().unwrap()).unwrap(),
             backends,
             embedder: embedder(&self.settings),
+            transcriber: self
+                .settings
+                .transcription
+                .as_ref()
+                .map(|settings| Transcriber::new(settings).unwrap().with_converter(self.converter)),
             remembering: Pool::new(remembering),
             redactor: Redactor::new([KEY.to_owned()]),
             shell: self.place.sandbox.shell_available().map_err(|reason| reason.to_string()),

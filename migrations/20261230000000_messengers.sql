@@ -13,6 +13,7 @@ CREATE TABLE received (
   content TEXT NOT NULL,                 -- JSON of Arrived
   state TEXT NOT NULL CHECK (state IN ('new','done','declined')),
   tries INTEGER NOT NULL DEFAULT 0, next_at TEXT,
+  heard TEXT,                            -- JSON of the texts of its recordings, until something is done with it
   message_id INTEGER REFERENCES messages(id), sent_at TEXT NOT NULL, created_at TEXT NOT NULL,
   UNIQUE (channel, event));
 CREATE INDEX received_new ON received(chat_id, id) WHERE state = 'new';

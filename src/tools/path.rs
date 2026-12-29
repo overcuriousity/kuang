@@ -477,6 +477,10 @@ impl ToolPath {
 }
 
 /// What [`marked`] puts around an attachment. In a message of a user, that follows what was typed.
+/// Before what the user has said in a recording, which counts as typed.
+pub(crate) const VOICE: &str = "[Voice message] ";
+/// In the place of what the user has said when nobody knows it.
+pub(crate) const UNHEARD: &str = "[Voice message that could not be transcribed]";
 pub(crate) const ATTACHMENT: (&str, &str) = ("<outside source=\"attachment\">", "</outside>");
 
 /// Wraps content from elsewhere so that the model can tell it apart; the text cannot end the wrapping itself.

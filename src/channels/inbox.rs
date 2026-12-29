@@ -15,18 +15,24 @@ use super::{
 use crate::background::looping::{Lanes, Looping, guarded};
 use crate::error::Error;
 use crate::files::{self, MAX_FILE, Saved, put_into_inbox, safe_name, too_large};
-use crate::store::{Chat, NewFile, NewMessage, Received, Role};
-use crate::tools::path::marked;
+use crate::llm::LlmError;
+use crate::llm::transcribe::{Transcriber, may_pass, sentence};
+use crate::sandbox::sound::Sound;
+use crate::store::{Chat, Heard, NewFile, NewMessage, Received, Role, Transcript};
+use crate::tools::path::{UNHEARD, VOICE, marked};
 
 const LONGEST: Duration = Duration::from_secs(60);
 const AFTER_AN_ERROR: Duration = Duration::from_secs(5);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-/// Before each further attempt to fetch what came with a message. After the last one it goes on without.
-const FETCH_AGAIN: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(60)];
+/// Before each further attempt to fetch what came with a message, or to have it transcribed. After the last one it goes
+/// on without.
+const AGAIN: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(60)];
 /// The chat waits as long, so a server cannot ask for any time.
-const LONGEST_FETCH_PAUSE: Duration = Duration::from_secs(10 * 60);
+const LONGEST_PAUSE: Duration = Duration::from_secs(10 * 60);
 const BROKEN: &str = "Kuang could not deal with a message because of an error of its own, which is in the log.";
-const UNHEARD: &str = "This recording cannot be heard; write what you have said.";
+const NOTHING_SAID: &str = "I heard nothing in this recording.";
+const NOT_SET_UP: &str = "Voice messages are not transcribed, because no server for it is configured. Add \
+    [app.transcription] with base_url and model to the configuration and restart Kuang.";
 
 pub struct Inbox {
     answering: Looping,
@@ -137,6 +143,35 @@ struct Answering<'a> {
     received: &'a Received,
 }
 
+/// What has come with a message and is there.
+enum Taken {
+    File(Saved),
+    Voice(Voice),
+}
+
+struct Voice {
+    /// What is said in it, if that could be found out.
+    text: Option<String>,
+    /// The recording, only if it is the owner's.
+    saved: Option<Saved>,
+    /// Why there is no text, for the owner.
+    why: Option<String>,
+}
+
+impl Voice {
+    fn words(&self) -> String {
+        self.text.as_ref().map_or_else(|| UNHEARD.to_owned(), |text| format!("{VOICE}{text}"))
+    }
+}
+
+/// What came of a recording.
+enum Written {
+    Text(String),
+    TooLong,
+    Broken,
+    Failed(LlmError),
+}
+
 /// Why something that came with a message is not taken.
 enum Reason {
     Missing(Missing),
@@ -190,19 +225,36 @@ impl Answering<'_> {
             store.decline(received.id, Some(reply.as_str()).filter(|reply| !reply.is_empty())).await?;
             return Ok(true);
         }
-        let told: Vec<String> = missing.into_iter().filter_map(Missing::for_owner).collect();
+        let told = brought.iter().filter_map(|taken| match taken {
+            Ok(Taken::Voice(voice)) => voice.why.clone(),
+            Ok(Taken::File(_)) => None,
+            Err(missing) => missing.for_owner(),
+        });
+        let told: Vec<String> = told.collect();
         let told = (chat.kind == ChatKind::Owner && !told.is_empty()).then(|| told.join("\n\n"));
 
         let mut outside = arrived.forwarded || arrived.media.iter().any(|media| media.kind != MediaKind::Voice);
         let mut notes = Vec::new();
-        let typed = if arrived.forwarded { "" } else { text };
-        if arrived.forwarded && !text.is_empty() {
-            notes.push(format!("[the user has forwarded this message]\n{text}"));
+        let spoken = brought.iter().filter_map(|taken| match taken {
+            Ok(Taken::Voice(voice)) => Some(voice.words()),
+            _ => None,
+        });
+        let own = Some(text.to_owned()).filter(|text| !text.is_empty()).into_iter().chain(spoken);
+        let own = own.collect::<Vec<_>>().join("\n\n");
+        let typed = if arrived.forwarded { "" } else { own.as_str() };
+        if arrived.forwarded && !own.is_empty() {
+            notes.push(format!("[the user has forwarded this message]\n{own}"));
         }
         let mut files = Vec::new();
         for taken in brought {
             match taken {
-                Ok(saved) => {
+                // The model is not told of the copy: it has the words, and could not listen to it.
+                Ok(Taken::Voice(voice)) => {
+                    if let Some(saved) = voice.saved {
+                        files.push(self.place(saved).await?.0);
+                    }
+                }
+                Ok(Taken::File(saved)) => {
                     let (file, note) = self.place(saved).await?;
                     files.push(file);
                     notes.extend(note);
@@ -232,11 +284,16 @@ impl Answering<'_> {
     }
 
     /// Nothing if the message has to wait for one of them.
-    async fn fetch_all(&self) -> Result<Option<Vec<Result<Saved, Missing>>>, Error> {
+    async fn fetch_all(&self) -> Result<Option<Vec<Result<Taken, Missing>>>, Error> {
         let mut brought = Vec::new();
-        for media in &self.received.arrived.media {
-            match self.take(media).await? {
-                Ok(saved) => brought.push(Ok(saved)),
+        let mut heard = self.received.heard.clone();
+        for (place, media) in self.received.arrived.media.iter().enumerate() {
+            let taken = match media.kind {
+                MediaKind::Voice => self.hear(place, media, &mut heard).await?.map(Taken::Voice),
+                _ => self.take(media).await?.map(Taken::File),
+            };
+            match taken {
+                Ok(taken) => brought.push(Ok(taken)),
                 Err(Reason::Missing(missing)) => brought.push(Err(missing)),
                 Err(Reason::Later(wait)) => {
                     self.parts.store().answer_later(self.received.id, OffsetDateTime::now_utc() + wait).await?;
@@ -249,9 +306,6 @@ impl Answering<'_> {
 
     /// Keeps the bytes, which are there only once however often they are fetched.
     async fn take(&self, media: &Media) -> Result<Result<Saved, Reason>, Error> {
-        if media.kind == MediaKind::Voice {
-            return self.hear(media).await;
-        }
         let name = safe_name(&media.name);
         let is_owner = self.chat.kind == ChatKind::Owner;
         let refused = || {
@@ -289,11 +343,93 @@ impl Answering<'_> {
         Ok((saved.at(path), (!is_image).then_some(note)))
     }
 
-    /// The one place for voice messages. Whoever makes a text of the recording has to put it before the notes, because
-    /// it is the user's own words, unless the message was forwarded.
-    #[allow(clippy::unused_async)]
-    async fn hear(&self, _recording: &Media) -> Result<Result<Saved, Reason>, Error> {
-        Ok(Err(Reason::Missing(Missing::new(UNHEARD.to_owned()))))
+    /// The text is saved as soon as it is there, and not only with the run: something else that came with the message can
+    /// still have to wait, and saving the run can fail or be cut off. It is kept with the message that it belongs to, so
+    /// it goes when that is done with.
+    async fn hear(&self, place: usize, media: &Media, heard: &mut Heard) -> Result<Result<Voice, Reason>, Error> {
+        if let Some(Transcript { text, saved }) = heard.get(&place).cloned() {
+            return Ok(Ok(Voice { text: Some(text), saved, why: None }));
+        }
+        let name = safe_name(&media.name);
+        let Some(transcriber) = &self.parts.service.parts().transcriber else {
+            return self.leave_unheard(media, &name).await;
+        };
+        let missing = |sentence: String| Ok(Err(Reason::Missing(Missing::new(sentence))));
+        if media.seconds.is_some_and(|seconds| seconds > transcriber.longest().as_secs()) {
+            return missing(too_long(transcriber));
+        }
+        let bytes = match self.fetch(media, &name).await {
+            Ok(bytes) => bytes,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let why = match self.write_down(transcriber, &name, &bytes).await {
+            Written::Text(text) if text.is_empty() => return missing(NOTHING_SAID.to_owned()),
+            Written::Text(text) => {
+                let saved = self.keep_recording(&name, bytes).await?;
+                heard.insert(place, Transcript { text: text.clone(), saved: saved.clone() });
+                self.parts.store().keep_heard(self.received.id, heard).await?;
+                return Ok(Ok(Voice { text: Some(text), saved, why: None }));
+            }
+            Written::TooLong => return missing(too_long(transcriber)),
+            Written::Broken => "There is no sound in it that can be read.".to_owned(),
+            Written::Failed(error) => {
+                tracing::warn!(received = self.received.id, %error, "a voice message could not be transcribed");
+                if let Some(pause) = AGAIN.get(self.received.tries as usize).filter(|_| may_pass(&error)) {
+                    let after = if let LlmError::RateLimited { retry_after } = error { retry_after } else { None };
+                    return Ok(Err(Reason::Later(pause_of(*pause, after))));
+                }
+                sentence(&error)
+            }
+        };
+        let saved = self.keep_recording(&name, bytes).await?;
+        Ok(Ok(Voice { text: None, saved, why: Some(format!("{name} could not be transcribed. {why}")) }))
+    }
+
+    /// Without a server for it. The owner may still want to listen to it on the web.
+    async fn leave_unheard(&self, media: &Media, name: &str) -> Result<Result<Voice, Reason>, Error> {
+        if self.chat.kind != ChatKind::Owner {
+            return Ok(Ok(Voice { text: None, saved: None, why: None }));
+        }
+        let bytes = match self.fetch(media, name).await {
+            Ok(bytes) => bytes,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let saved = self.keep_recording(name, bytes).await?;
+        Ok(Ok(Voice { text: None, saved, why: Some(NOT_SET_UP.to_owned()) }))
+    }
+
+    async fn write_down(&self, transcriber: &Transcriber, name: &str, bytes: &[u8]) -> Written {
+        let sandbox = self.parts.service.parts().engine.toolbox().sandbox();
+        let (converter, longest) = (transcriber.converter(), transcriber.longest());
+        let sound = sandbox.sound(converter, bytes, longest, &CancellationToken::new()).await;
+        let sound = sound.unwrap_or_else(|error| {
+            tracing::warn!(received = self.received.id, %error, "a recording is sent as it came");
+            Sound::NoProgram
+        });
+        let original = || transcriber.text(named_by_type(name, bytes), bytes.to_vec());
+        let text = match sound {
+            Sound::TooLong => return Written::TooLong,
+            Sound::Broken => return Written::Broken,
+            Sound::NoProgram => original().await,
+            Sound::Wave(wave) => {
+                let is_large = wave.len() as u64 > MAX_FILE;
+                match transcriber.text("voice.wav", wave).await {
+                    Err(LlmError::ContextTooLarge) => original().await,
+                    // Some servers break off instead of saying that it is too much.
+                    Err(LlmError::BadResponse(_)) if is_large => original().await,
+                    answered => answered,
+                }
+            }
+        };
+        text.map_or_else(Written::Failed, Written::Text)
+    }
+
+    /// Only that of the owner. Of a guest's voice message nothing stays but the text.
+    async fn keep_recording(&self, name: &str, bytes: Vec<u8>) -> Result<Option<Saved>, Error> {
+        if self.chat.kind != ChatKind::Owner {
+            return Ok(None);
+        }
+        self.parts.service.parts().files.save(name, bytes).await.map(Some)
     }
 
     async fn fetch(&self, media: &Media, name: &str) -> Result<Vec<u8>, Reason> {
@@ -307,8 +443,8 @@ impl Answering<'_> {
         match fetched.unwrap_or_else(|_| too_slow()) {
             Ok(bytes) if bytes.len() as u64 > MAX_FILE => Err(larger()),
             Ok(bytes) => Ok(bytes),
-            Err(SendError::Later { after, reason }) => Err(match FETCH_AGAIN.get(self.received.tries as usize) {
-                Some(pause) => Reason::Later(after.map_or(*pause, |after| after.clamp(*pause, LONGEST_FETCH_PAUSE))),
+            Err(SendError::Later { after, reason }) => Err(match AGAIN.get(self.received.tries as usize) {
+                Some(pause) => Reason::Later(pause_of(*pause, after)),
                 None => missing(reason),
             }),
             Err(SendError::Never(reason)) => Err(missing(reason)),
@@ -326,5 +462,29 @@ impl Answering<'_> {
                 tracing::warn!(received = self.received.id, %error, "a file could not be put into the workspace");
             })
             .ok()
+    }
+}
+
+fn pause_of(least: Duration, asked_for: Option<Duration>) -> Duration {
+    asked_for.map_or(least, |asked_for| asked_for.clamp(least, LONGEST_PAUSE))
+}
+
+fn too_long(transcriber: &Transcriber) -> String {
+    let most = match transcriber.most_minutes() {
+        1 => "a minute".to_owned(),
+        minutes => format!("{minutes} minutes"),
+    };
+    format!("This recording is longer than {most}, which is the most that I listen to.")
+}
+
+/// Messengers often give a recording no name with an ending, by which servers know what it is.
+fn named_by_type<'a>(name: &'a str, bytes: &[u8]) -> &'a str {
+    match files::mime_of(bytes, name).as_str() {
+        "audio/ogg" => "voice.ogg",
+        "audio/mp4" | "video/mp4" => "voice.m4a",
+        "audio/mpeg" => "voice.mp3",
+        "audio/wav" => "voice.wav",
+        "video/webm" => "voice.webm",
+        _ => name,
     }
 }

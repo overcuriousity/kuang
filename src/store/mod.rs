@@ -38,7 +38,7 @@ pub use firing::*;
 pub use measure::*;
 pub(crate) use messages::{answer, final_answer, first_answer_stands};
 pub use outbox::{Outgoing, ParcelKind};
-pub use received::Received;
+pub use received::{Heard, Received, Transcript};
 pub(crate) use runs::STOPPED_WHILE_RUNNING;
 pub use settings::*;
 pub use settle::*;

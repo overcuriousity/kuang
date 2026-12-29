@@ -179,6 +179,8 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 - A quote counts as from outside unless `Store::is_said_here` finds its words in the thread. A forwarded text always does, and is never a command.
 - The reason in a `SendError` is only for the owner, not for guests or the model.
 - `Store::begin_send` comes right before sending. It drops what was decided or outdated meanwhile.
+- The text of a voice message is the user's own words, unless it was forwarded. It is kept in `received.heard` until the message is done with, so that no recording is transcribed twice because something else has to wait. The recording of the owner is kept like a file, but the model is not told of it; that of a guest is not kept.
+- `ffmpeg` reads recordings that anybody can have made, so it runs as `Op::Filter`: without the workspace, the network or a place to write, whatever `app.sandbox` allows.
 - What came with a message stands at the end of its text in `<outside source="attachment">`, also what it quotes: nothing from there on counts as the user's words.
 - A command is noted as done together with its answer. `/new` and `/restart` need more care, see `Service::obey`.
 - `format.rs` writes each HTML tag itself and escapes everything else. The same text always gives the same parts, because only the number of those that have gone is saved.

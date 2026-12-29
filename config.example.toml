@@ -146,13 +146,14 @@ passkeys = true
 # groups = []                    # IDs of groups, as signal-cli lists them
 # trust_new_identities = "on-first-use"  # nothing is sent to someone with a changed key until you confirm it; "always": it is
 
-# Writes down voice messages from Matrix and Signal. Any server with /v1/audio/transcriptions is sent the recordings.
+# Writes down voice messages from Matrix and Signal. Any server with /v1/audio/transcriptions is sent the recordings,
+# as WAV if the program ffmpeg is installed, which whisper.cpp needs.
 # [app.transcription]
 # base_url = "http://127.0.0.1:8082/v1"  # no user name or password in it
 # api_key = "file:///run/secrets/transcription-key"  # one under 8 characters is not hidden in replies and logs
 # model = "whisper-1"
 # language = "en"                # optional; sent only if it is set
-# max_minutes = 30               # longer recordings are declined
+# max_minutes = 30               # longer recordings are declined; without ffmpeg only if the messenger says how long they are
 
 # The tools of each kind of worker. These four are built in; one of the same name replaces it, and others can be added.
 # [app.profiles.researcher]

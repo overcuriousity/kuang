@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE received SET state = 'done', heard = NULL, message_id = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "8922c27a14099fe3708f2f52123aa199430bc50491c13ce8c882bebb8237e560"
+}

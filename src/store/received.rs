@@ -1,6 +1,9 @@
 //! What has arrived from a messenger, from before anything is done with it until it is a run or has been answered.
 
+use std::collections::BTreeMap;
+
 use futures_util::TryStreamExt;
+use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::OffsetDateTime;
@@ -9,7 +12,18 @@ use super::threads::touch;
 use super::{Chat, Due, NewFile, NewMessage, Run, Store, files, messages, outbox, runs};
 use crate::channels::{Arrived, ChannelName, ChatKind, Parcel};
 use crate::error::Error;
+use crate::files::Saved;
 use crate::tools::path::ATTACHMENT;
+
+/// The texts of the recordings of a message, by their places in `Arrived::media`.
+pub type Heard = BTreeMap<usize, Transcript>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transcript {
+    pub text: String,
+    /// The recording, if it is kept.
+    pub saved: Option<Saved>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Received {
@@ -17,6 +31,7 @@ pub struct Received {
     pub chat: i64,
     pub arrived: Arrived,
     pub tries: u32,
+    pub heard: Heard,
     pub created_at: OffsetDateTime,
 }
 
@@ -131,7 +146,7 @@ impl Store {
     /// because the later ones must not overtake it.
     pub async fn next_received(&self, chat: i64, now: OffsetDateTime) -> Result<Option<Received>, Error> {
         let first = sqlx::query!(
-            r#"SELECT id AS "id!", content AS "content: Json<Arrived>", tries AS "tries: u32",
+            r#"SELECT id AS "id!", content AS "content: Json<Arrived>", tries AS "tries: u32", heard AS "heard: Json<Heard>",
                       next_at AS "next_at: OffsetDateTime", created_at AS "created_at: OffsetDateTime"
                FROM received INDEXED BY received_new WHERE chat_id = ? AND state = 'new' ORDER BY id LIMIT 1"#,
             chat
@@ -144,8 +159,19 @@ impl Store {
             chat,
             arrived: row.content.0,
             tries: row.tries,
+            heard: row.heard.map(|heard| heard.0).unwrap_or_default(),
             created_at: row.created_at,
         }))
+    }
+
+    /// Keeps the texts of recordings until something is done with the message, because they took minutes to make and may
+    /// have cost money.
+    pub async fn keep_heard(&self, received: i64, heard: &Heard) -> Result<(), Error> {
+        let heard = Json(heard);
+        sqlx::query!("UPDATE received SET heard = ? WHERE id = ? AND state = 'new'", heard, received)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Has the message, and all after it in its chat, wait until `next`. False when something was done with it before.
@@ -273,9 +299,13 @@ impl Store {
         for file in &files {
             files::insert(&mut tx, thread, files::Of::Message(message), file, now).await?;
         }
-        sqlx::query!("UPDATE received SET state = 'done', message_id = ? WHERE id = ?", message, received)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query!(
+            "UPDATE received SET state = 'done', heard = NULL, message_id = ? WHERE id = ?",
+            message,
+            received
+        )
+        .execute(&mut *tx)
+        .await?;
         touch(&mut tx, thread, now).await?;
         if let Some(told) = told {
             outbox::reply(&mut tx, chat, told).await?;
@@ -290,7 +320,7 @@ impl Store {
     pub async fn decline(&self, received: i64, reply: Option<&str>) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let chat = sqlx::query_scalar!(
-            "UPDATE received SET state = 'declined' WHERE id = ? AND state = 'new' RETURNING chat_id",
+            "UPDATE received SET state = 'declined', heard = NULL WHERE id = ? AND state = 'new' RETURNING chat_id",
             received
         )
         .fetch_optional(&mut *tx)

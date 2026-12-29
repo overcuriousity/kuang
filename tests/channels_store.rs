@@ -240,7 +240,14 @@ async fn a_position_is_not_saved_without_its_rows() {
 async fn what_has_arrived_comes_back_as_it_was() {
     let f = fixture().await;
     let source = json!({"url": "mxc://example.org/a", "key": [1, 2]});
-    let media = Media { kind: MediaKind::Voice, name: "a.ogg".into(), mime: "audio/ogg".into(), bytes: 9, source };
+    let media = Media {
+        kind: MediaKind::Voice,
+        name: "a.ogg".into(),
+        mime: "audio/ogg".into(),
+        bytes: 9,
+        seconds: Some(3),
+        source,
+    };
     let sent = Arrived {
         quoted: Some(Quoted { text: "Hm?".into(), by: Author::Kuang }),
         media: vec![media],
@@ -1149,7 +1156,7 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
         ("chats_at_work", "AS chat, r.id = (SELECT"),
         (
             "next_received",
-            "tries AS \"tries: u32\",\n                      next_at AS \"next_at: OffsetDateTime\", created_at",
+            "heard AS \"heard: Json<Heard>\",\n                      next_at AS \"next_at: OffsetDateTime\", created_at",
         ),
         ("first_received", "SELECT id AS \"id!\" FROM received INDEXED BY received_new"),
         ("first_parcel", "SELECT id AS \"id!\" FROM outbox WHERE chat_id = ? AND state IN"),

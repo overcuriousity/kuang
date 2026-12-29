@@ -118,7 +118,7 @@ fn from(address: &str, event: &str, text: &str) -> Arrived {
 }
 
 fn media(kind: MediaKind, name: &str, mime: &str) -> Media {
-    Media { kind, name: name.into(), mime: mime.into(), bytes: 10, source: json!({}) }
+    Media { kind, name: name.into(), mime: mime.into(), bytes: 10, seconds: None, source: json!({}) }
 }
 
 fn later(reason: &str) -> SendError {
@@ -704,18 +704,14 @@ async fn what_cannot_be_fetched_is_tried_again_and_then_named() {
 }
 
 #[tokio::test]
-async fn too_large_a_file_and_a_recording_are_answered_with_a_sentence() {
+async fn too_large_a_file_is_answered_with_a_sentence() {
     let w = world().await;
     let large = Media { bytes: 25_000_001, ..media(MediaKind::File, "film.mp4", "video/mp4") };
-    let voice = media(MediaKind::Voice, "voice.ogg", "audio/ogg");
     let with = |event: &str, media| Arrived { media: vec![media], ..from(OWN, event, "") };
-    w.arrive(vec![with("1", large), with("2", voice), from(OWN, "3", " ")]).await;
-    let expected = [
-        "film.mp4 is larger than 25 MB, which is the most that a file may have.",
-        "This recording cannot be heard; write what you have said.",
-    ];
-    assert_eq!(w.channel.told(OWN, 2).await, expected);
-    w.until("SELECT COUNT(*) = 3 FROM received WHERE state = 'declined'").await;
+    w.arrive(vec![with("1", large), from(OWN, "2", " ")]).await;
+    let expected = ["film.mp4 is larger than 25 MB, which is the most that a file may have."];
+    assert_eq!(w.channel.told(OWN, 1).await, expected);
+    w.until("SELECT COUNT(*) = 2 FROM received WHERE state = 'declined'").await;
     assert_eq!((w.count("runs").await, w.channel.fetched().len()), (0, 0));
 }
 

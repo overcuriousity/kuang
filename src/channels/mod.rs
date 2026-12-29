@@ -182,6 +182,9 @@ pub struct Media {
     pub name: String,
     pub mime: String,
     pub bytes: u64,
+    /// How long a recording is, if the messenger says so. Only what its sender has said, like the rest.
+    #[serde(default)]
+    pub seconds: Option<u64>,
     /// Where the channel gets it from, in a form that only the channel knows.
     pub source: Value,
 }
