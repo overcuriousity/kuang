@@ -7,6 +7,9 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+    ignore:
+      # Later releases need a licence that is not on the list: STK-10 in AGENTS.md.
+      - dependency-name: jsonschema
     commit-message:
       prefix: "chore(deps)"
   - package-ecosystem: github-actions
