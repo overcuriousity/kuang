@@ -18,11 +18,35 @@ export function refusal(status, type, body) {
   return { sentence: signIn ? ENDED : (type?.startsWith("text/plain") && body) || NOT_DONE, signIn };
 }
 
-// Runs `change` and stays at the end of the conversation if that is where the reader was.
-export function follow(scroller, change) {
-  const follows = atBottom(scroller);
-  change();
-  if (follows) scroller.scrollTop = scroller.scrollHeight;
+// Keeps the end of the conversation in view until the reader scrolls up, and again once they are back there. Being away
+// from the end does not mean that they have scrolled: an image gets its height only when it has loaded.
+export function follower(scroller) {
+  let follows = true;
+  let top = 0;
+  const look = () => {
+    if (atBottom(scroller)) follows = true;
+    else if (scroller.scrollTop < top) follows = false;
+    top = scroller.scrollTop;
+  };
+  const toEnd = () => {
+    scroller.scrollTop = scroller.scrollHeight;
+    follows = true;
+    top = scroller.scrollTop;
+  };
+  const grown = () => {
+    look();
+    if (follows) toEnd();
+  };
+  scroller.addEventListener("scroll", look, { passive: true });
+  // These do not bubble.
+  for (const type of ["load", "error"]) scroller.addEventListener(type, grown, { capture: true });
+  toEnd();
+  const follow = (change) => {
+    look();
+    change();
+    if (follows) toEnd();
+  };
+  return { follow, toEnd };
 }
 
 function parsed(html) {
@@ -150,7 +174,7 @@ function start() {
     error.hidden = false;
   };
 
-  scroller.scrollTop = scroller.scrollHeight;
+  const view = follower(scroller);
 
   const report = async (message) => {
     try {
@@ -167,9 +191,9 @@ function start() {
     const { type, data } = event.detail;
     if (type === "say") document.getElementById("oc-live").textContent = data;
     else if (type === "delta") {
-      follow(scroller, () => addDelta(data));
+      view.follow(() => addDelta(data));
     } else {
-      follow(scroller, () => place(parsed(data), false));
+      view.follow(() => place(parsed(data), false));
       tell();
     }
   });
@@ -213,7 +237,7 @@ function start() {
     }
     if (requestConfig.elt !== send) return;
     text.value = "";
-    scroller.scrollTop = scroller.scrollHeight;
+    view.toEnd();
   });
 }
 

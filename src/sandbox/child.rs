@@ -21,6 +21,8 @@ use rustix::process::{Pid, PidfdFlags, Signal, WaitOptions};
 use seccompiler::{
     SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule, TargetArch,
 };
+use time::OffsetDateTime;
+use uuid::Uuid;
 
 use super::domain::Domain;
 use super::policy::{Policy, kernel_abi};
@@ -31,6 +33,11 @@ const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 const LISTING_ATTEMPTS: u32 = 1000;
 /// How many files of one name and one day are told apart.
 const NUMBERS: u32 = 1000;
+/// What a file is called until it is complete, around something that is different each time.
+const PART_START: &str = ".kuang-";
+const PART_END: &str = ".part";
+/// In seconds; far more than any call may take.
+const LEFT_AFTER: i64 = 60 * 60;
 const X32: i64 = 0x4000_0000;
 const PRIO_USER: i32 = 2;
 const IOPRIO_WHO_USER: i32 = 3;
@@ -418,7 +425,10 @@ fn write(path: &Path, content: &[u8]) -> Result<(), String> {
         return Err(format!("{} is not a file name.", path.display()));
     };
     std::fs::create_dir_all(folder).map_err(|e| sentence(path, &e))?;
-    let part = folder.join(format!(".kuang-{}.part", std::process::id()));
+    if let Ok(folder) = File::open(folder) {
+        remove_leftovers(&folder);
+    }
+    let part = folder.join(part_name());
     let file = OpenOptions::new().write(true).create_new(true).open(&part).map_err(|e| sentence(path, &e))?;
     fill(file, content, permissions).and_then(|()| std::fs::rename(&part, &target)).map_err(|e| {
         let _ = std::fs::remove_file(&part);
@@ -441,7 +451,8 @@ fn add(workspace: &Path, folder: &str, name: &str, content: &[u8]) -> Result<Str
         }
         e => failed(e),
     })?;
-    let part = format!(".kuang-{}.part", std::process::id());
+    remove_leftovers(&within);
+    let part = part_name();
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let file = rustix::fs::openat(&within, &part, flags, Mode::from_raw_mode(0o666)).map_err(failed)?;
     let placed = File::from(file).write_all(content).map_err(|e| sentence(&Path::new(folder).join(name), &e));
@@ -460,6 +471,28 @@ fn add(workspace: &Path, folder: &str, name: &str, content: &[u8]) -> Result<Str
     });
     let _ = rustix::fs::unlinkat(&within, &part, AtFlags::empty());
     placed
+}
+
+/// Not the number of the process, because a killed one leaves its file and the numbers come again.
+fn part_name() -> String {
+    format!("{PART_START}{}{PART_END}", Uuid::new_v4().simple())
+}
+
+/// Removes what killed processes have left in the folder. That this fails is no reason not to write.
+fn remove_leftovers(folder: &impl AsFd) {
+    let Ok(entries) = rustix::fs::Dir::read_from(folder) else { return };
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let middle = name.to_str().ok().and_then(|name| name.strip_prefix(PART_START)?.strip_suffix(PART_END));
+        if !middle.is_some_and(|middle| !middle.is_empty() && middle.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+            continue;
+        }
+        let Ok(stat) = rustix::fs::statat(folder, name, AtFlags::SYMLINK_NOFOLLOW) else { continue };
+        if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && now - stat.st_mtime > LEFT_AFTER {
+            let _ = rustix::fs::unlinkat(folder, name, AtFlags::empty());
+        }
+    }
 }
 
 /// Whether this is a file with exactly this content.

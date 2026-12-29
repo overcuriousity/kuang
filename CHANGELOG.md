@@ -20,7 +20,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Checks: after an answer, a judge is asked whether it claims what did not happen, and after a worker, whether it reached its objective. The model is corrected once, and an answer that stays wrong is marked in the chat. `[app.checks]` turns them off, or with `correct = false` only the corrections, and `app.roles.checks` names another judge.
 - A Checks page, where you see what the judges have said and mark whether they were right. The API has `/checks` for it.
 - `[app.decision]` adds a decision model, which at first only answers beside the language model. With `active = true` it decides the questions for which it has a threshold.
-- `kuang eval checks` measures the judges and proposes thresholds. `kuang eval tasks` lets a model do eighteen small tasks and counts how many it gets right, with checks and without, and with `--memory both` also with memories and skills and without.
+- `kuang eval checks` measures the judges and proposes thresholds. `kuang eval tasks` lets a model do nineteen small tasks and counts how many it gets right, with checks and without, and with `--memory both` also with memories and skills and without.
 - Tool calls that are written in the form of the Qwen coder models are read.
 - Kuang remembers facts about you. The tool `append_memory` saves them, and each answer is given up to `shown` of them, chosen by your message. After text from elsewhere, only your own words are saved at once; anything else waits for your approval. `[app.memory] enabled = false` turns this off.
 - The tool `recall` looks through memories and all your earlier messages, so Kuang finds again what a summary or `/new` has taken out of view. Workers and guests do not have it.
@@ -34,6 +34,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `kuang memory` lists the memories that wait for your approval, whole and with the reason, and then the active ones. It also searches, adds, approves, rejects and deletes, and `kuang memory changes` and `kuang memory undo` take back what was changed. `kuang skills` lists and shows skills, approves and rejects versions and puts another one in use. Approving takes the number of what you have read, for a skill that of the version. With `--in-use`, as `kuang skills show` prints it, nothing is approved if another version has come into use since.
 - The API has routes for memories, skills, their changes and the search, and `kuang status` and the status in the API say how many memories and skills there are and how many wait.
 - The page of a run lists the memories and skills that it was given.
+- The tool `send_file` gives you a file from the workspace, of up to 25 MB, in your own conversations. The chat page shows images and offers every other file as a download, `kuang chat` names each file and `kuang file` saves it. The API has `/files/{id}`, and a run lists its `files`. They are kept in `files` in the data directory, so include that in your backups. `send_file = "ask"` under `[app.tools]` asks you before each one.
+- A check asks whether an answer claims to have sent a file that was not sent.
 - `/memory` says how many memories and skills there are and whether search by meaning works, and `/rebuild-index` makes the search index again. After the update, earlier messages are indexed in the background.
 
 ### Changed

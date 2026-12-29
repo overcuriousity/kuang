@@ -513,9 +513,9 @@ async fn a_hidden_answer_is_not_collected() {
     assert_eq!(f.outbox(chat).await, []);
 }
 
-const CUT_OFF: &str = "Your previous response was cut off (output token limit reached). Continue where it stopped. If it \
-was a tool call, make the whole call again and split very large content into smaller parts using multiple sequential \
-tool calls.";
+const CUT_OFF: &str = "Your previous response was cut off (output token limit reached). Continue where it stopped. If \
+it was a tool call, make the whole call again and split very large content into smaller parts using multiple \
+sequential tool calls.";
 
 #[tokio::test]
 async fn an_answer_that_was_cut_off_is_collected_once_it_is_whole() {
@@ -647,7 +647,8 @@ async fn an_answer_that_is_not_checked_does_not_wait_with_hold() {
 /// A reminder, as a task that fires leaves it behind.
 async fn remind(f: &Fixture, thread: i64, content: &str) {
     let run: i64 = sqlx::query_scalar(
-        "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (?1, 'notice', 'done', ?2, ?2) RETURNING id",
+        "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (?1, 'notice', 'done', ?2, ?2)
+         RETURNING id",
     )
     .bind(thread)
     .bind(now())

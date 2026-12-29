@@ -156,6 +156,7 @@ A check is a step of the run whose answer it is about, made after the answer and
 - `src/tools/mod.rs`: when it can be used, and the call itself.
 - `src/tools/path.rs`: `may_use` and `GUEST_TOOLS` for who has it, `NOT_FOR_WORKERS` if its calls are no work that a worker could do, `line` if its main argument has a new name. A tool that no worker has is refused in a profile by `src/config.rs`.
 - `src/checks/questions.rs`: whether a call clears or opens a question (`LOOKUPS`, `CHANGES`, `Question::open`), and `changes` if it can make another call give something else.
+- `src/store/drafts.rs`: `NO_STEPS` if with it a run only manages Kuang itself, so that its calls are no step of a skill.
 - `prompts/base.txt` if the model has to be told when to use it, and `src/tools/translate.rs` if small models get its arguments wrong.
 - `src/eval/tasks.rs` and a task in `evals/tasks.toml`; `config.example.toml` and `README.md`.
 

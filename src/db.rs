@@ -11,6 +11,7 @@ use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::error::Error;
+use crate::files;
 
 const FILE: &str = "kuang.sqlite";
 const LOCK: &str = "kuang.lock";
@@ -31,6 +32,7 @@ pub fn keep_private(data_dir: &Path) -> Result<(), Error> {
     }
     if database.exists() {
         set_mode(data_dir, 0o700)?;
+        set_mode(&data_dir.join(files::FOLDER), 0o700)?;
     } else if closed {
         set_mode(data_dir, mode)?;
         return Err(closed_to_its_owner(data_dir));

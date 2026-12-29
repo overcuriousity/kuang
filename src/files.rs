@@ -28,6 +28,8 @@ use crate::tools::sha256;
 pub const MAX_FILE: u64 = 25_000_000;
 /// Those that a browser shows. Every other file is only given as a download, because it could bring a script along.
 pub const IMAGES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+/// The folder of the data directory with all that is kept.
+pub(crate) const FOLDER: &str = "files";
 /// The folder of the workspace for what a user has sent.
 const INBOX: &str = "inbox";
 const NAME_CHARS: usize = 100;
@@ -87,7 +89,7 @@ pub enum ImageError {
 
 impl Files {
     pub fn new(data: &Path) -> Self {
-        Self { folder: data.join("files"), writing: Arc::default(), scaling: Arc::default() }
+        Self { folder: data.join(FOLDER), writing: Arc::default(), scaling: Arc::default() }
     }
 
     /// Once this returns, the bytes are on the disk.
@@ -109,7 +111,13 @@ impl Files {
     /// Always anew, because the file that is there may be damaged.
     fn write(&self, sha256: &str, bytes: &[u8]) -> std::io::Result<()> {
         let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
-        DirBuilder::new().recursive(true).mode(0o700).create(&self.folder)?;
+        if !self.folder.exists() {
+            DirBuilder::new().recursive(true).mode(0o700).create(&self.folder)?;
+            // Or the folder itself could be gone after a power cut.
+            if let Some(data) = self.folder.parent() {
+                File::open(data)?.sync_all()?;
+            }
+        }
         let part = self.folder.join(format!(".{sha256}.part"));
         let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&part)?;
         file.write_all(bytes)?;

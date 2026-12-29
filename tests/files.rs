@@ -4,12 +4,15 @@
 
 mod support;
 
+use std::fs::File;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Response, StatusCode, header};
 use kuang::files::{self, Files, MAX_FILE, Saved, mime_of, put_into_inbox, safe_name};
+use kuang::sandbox::Op;
 use kuang::store::{Origin, Role, Store};
 use serde_json::Value;
 use support::sandbox::{Place, place};
@@ -237,6 +240,39 @@ async fn a_large_file_gets_into_the_workspace_whole() {
     assert!(std::fs::read(place.workspace.join(path)).unwrap() == bytes);
 }
 
+/// A write that is killed cannot remove the file that it began.
+#[tokio::test]
+async fn what_a_killed_write_has_left_is_removed_later_and_disturbs_nothing() {
+    let place = place();
+    let inbox = place.workspace.join("inbox");
+    std::fs::create_dir(&inbox).unwrap();
+    let other = place.workspace.join("other");
+    std::fs::write(&other, "mine").unwrap();
+    let long_ago = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    let make = |path: PathBuf, at: SystemTime| {
+        std::fs::write(&path, "half").unwrap();
+        File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+    };
+    for folder in [&inbox, &place.workspace] {
+        make(folder.join(".kuang-4711.part"), long_ago);
+        make(folder.join(".kuang-0123456789abcdef0123456789abcdef.part"), long_ago);
+        // Another call can be writing this one.
+        make(folder.join(".kuang-77.part"), SystemTime::now());
+        make(folder.join(".kuang-notes.part"), long_ago);
+        std::fs::create_dir(folder.join(".kuang-78.part")).unwrap();
+        symlink(&other, folder.join(".kuang-79.part")).unwrap();
+    }
+    File::options().write(true).open(&other).unwrap().set_modified(long_ago).unwrap();
+
+    put(&place, "moss.png", PNG).await.unwrap();
+    let kept = [".kuang-77.part", ".kuang-78.part", ".kuang-79.part", ".kuang-notes.part"];
+    assert_eq!(listed(&inbox), [&kept[..], &["2026-12-31-moss.png"]].concat());
+    let done = place.op(Op::Write { path: "list.txt".into() }, b"Two eggs.").await.unwrap();
+    assert_eq!(done.code, Some(0));
+    assert_eq!(listed(&place.workspace), [&kept[..], &["inbox", "list.txt", "other"]].concat());
+    assert_eq!(std::fs::read(&other).unwrap(), b"mine");
+}
+
 // Who gets them, and how
 
 async fn given(app: &App, user: &str, name: &str, bytes: &[u8]) -> i64 {
@@ -338,7 +374,13 @@ async fn a_browser_that_has_a_file_need_not_fetch_it_again() {
     let known = ask(&tag).await;
     assert_eq!((known.status(), head(&known, "etag")), (StatusCode::NOT_MODIFIED, tag.as_str()));
     assert_eq!(bytes(known).await, b"");
-    assert_eq!(ask("\"other\"").await.status(), StatusCode::OK);
+    // A proxy that compresses makes it a weak one, and a browser may name several.
+    for known in [format!("W/{tag}"), format!("\"other\", W/{tag}"), "*".to_owned()] {
+        assert_eq!(ask(&known).await.status(), StatusCode::NOT_MODIFIED, "{known}");
+    }
+    for other in ["\"other\"", "W/\"other\"", tag.trim_matches('"'), ""] {
+        assert_eq!(ask(other).await.status(), StatusCode::OK, "{other}");
+    }
 }
 
 #[tokio::test]

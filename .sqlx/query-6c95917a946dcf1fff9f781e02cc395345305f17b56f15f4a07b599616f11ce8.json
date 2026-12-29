@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT f.id AS \"id!\", json_extract(s.input, '$.caption') AS \"caption: String\",\n                      (SELECT MAX(m.id) FROM messages m WHERE m.run_id = s.run_id AND m.call_id = s.call_id) AS \"at: i64\"\n               FROM steps s CROSS JOIN files f ON f.step_id = s.id WHERE s.run_id = ? AND s.status = 'done'\n               ORDER BY s.seq",
+  "query": "SELECT f.id AS \"id!\", json_extract(s.input, '$.caption') AS \"caption: String\",\n                      (SELECT MAX(m.id) FROM messages m\n                       WHERE m.run_id = s.run_id AND m.call_id = s.call_id) AS \"at: i64\"\n               FROM steps s CROSS JOIN files f ON f.step_id = s.id WHERE s.run_id = ? AND s.status = 'done'\n               ORDER BY s.seq",
   "describe": {
     "columns": [
       {
@@ -36,5 +36,5 @@
       true
     ]
   },
-  "hash": "3e0a81be8bdb0dc64153f13ab1f4b489d42ae6be052b94a8c959190d9a3ff651"
+  "hash": "6c95917a946dcf1fff9f781e02cc395345305f17b56f15f4a07b599616f11ce8"
 }

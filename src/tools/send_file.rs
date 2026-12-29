@@ -14,7 +14,8 @@ impl Toolbox {
     pub(super) async fn send_file(&self, args: &Map<String, Value>, cancel: &CancellationToken) -> ToolOutput {
         let path = in_workspace(text_arg(args, "path"));
         let last = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let name = self.redactor.clean(&safe_name(&last));
+        // Before the name is cut, because what is left of a secret then no longer looks like one.
+        let name = safe_name(&self.redactor.clean_hidden(&last));
         let done = match self.sandbox.run(Op::Read { path, max_bytes: MAX_FILE }, b"", TIMEOUT, cancel).await {
             Ok(done) => done,
             Err(error) => return ToolOutput::failed(error.to_string()),

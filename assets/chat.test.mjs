@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { addDelta, atBottom, follow, newest, place, refusal, sends, teller } from "./chat.js";
+import { addDelta, atBottom, follower, newest, place, refusal, sends, teller } from "./chat.js";
 
 // As much of a page as chat.js touches.
 class Element {
@@ -272,15 +272,90 @@ test("Enter that picks a word from an input method does not send", () => {
   assert.equal(sends({ key: "Enter", isComposing: true }), false);
 });
 
+// An element that scrolls. As in a browser, its position has limits, and news of it comes later.
+class Scroller extends EventTarget {
+  #top = 0;
+  scrollHeight = 1000;
+  clientHeight = 400;
+  get scrollTop() {
+    return this.#top;
+  }
+  set scrollTop(top) {
+    this.#top = Math.max(0, Math.min(top, this.scrollHeight - this.clientHeight));
+  }
+  scrollTo(top) {
+    this.scrollTop = top;
+    this.dispatchEvent(new Event("scroll"));
+  }
+  grow(by, type) {
+    this.scrollHeight += by;
+    if (type) this.dispatchEvent(new Event(type));
+  }
+  get left() {
+    return this.scrollHeight - this.clientHeight - this.scrollTop;
+  }
+}
+
 test("the view follows the reply while it is at the bottom", () => {
-  const scroller = { scrollTop: 600, scrollHeight: 1000, clientHeight: 400 };
-  follow(scroller, () => (scroller.scrollHeight = 1200));
-  assert.equal(scroller.scrollTop, 1200);
+  const scroller = new Scroller();
+  const view = follower(scroller);
+  assert.equal(scroller.left, 0);
+  view.follow(() => scroller.grow(200));
+  assert.equal(scroller.left, 0);
+  scroller.scrollTo(scroller.scrollTop - 20);
+  view.follow(() => scroller.grow(200));
+  assert.equal(scroller.left, 0);
   assert.equal(atBottom({ scrollTop: 580, scrollHeight: 1000, clientHeight: 400 }), true);
 });
 
 test("a reader who has scrolled up stays where they are", () => {
-  const scroller = { scrollTop: 100, scrollHeight: 1000, clientHeight: 400 };
-  follow(scroller, () => (scroller.scrollHeight = 1200));
+  const scroller = new Scroller();
+  const view = follower(scroller);
+  scroller.scrollTo(100);
+  view.follow(() => scroller.grow(200));
+  scroller.grow(384, "load");
   assert.equal(scroller.scrollTop, 100);
+  // Further down, but not at the end.
+  scroller.scrollTo(300);
+  view.follow(() => scroller.grow(200));
+  assert.equal(scroller.scrollTop, 300);
+  scroller.scrollTo(5000);
+  view.follow(() => scroller.grow(200));
+  assert.equal(scroller.left, 0);
+});
+
+test("the view follows an image that gets its height later, and what comes after it", () => {
+  for (const type of ["load", "error"]) {
+    const scroller = new Scroller();
+    const view = follower(scroller);
+    view.follow(() => scroller.grow(40));
+    scroller.grow(384, type);
+    assert.equal(scroller.left, 0, type);
+    // News of the earlier position, after the next image has grown.
+    scroller.grow(384);
+    scroller.dispatchEvent(new Event("scroll"));
+    view.follow(() => scroller.grow(20));
+    assert.equal(scroller.left, 0, type);
+  }
+});
+
+test("a reader who scrolls up while an image loads is not taken back, even before the browser tells of it", () => {
+  const scroller = new Scroller();
+  const view = follower(scroller);
+  scroller.scrollTop = 300;
+  scroller.grow(384, "load");
+  assert.equal(scroller.scrollTop, 300);
+  view.follow(() => scroller.grow(20));
+  assert.equal(scroller.scrollTop, 300);
+  view.toEnd();
+  scroller.grow(384, "load");
+  assert.equal(scroller.left, 0);
+});
+
+test("the view listens for images below it", () => {
+  const listens = {};
+  const scroller = { scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
+  scroller.addEventListener = (type, _, options) => (listens[type] = options?.capture ?? false);
+  follower(scroller);
+  assert.deepEqual([listens.load, listens.error], [true, true]);
 });

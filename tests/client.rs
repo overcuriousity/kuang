@@ -1648,6 +1648,28 @@ async fn a_file_of_an_answer_is_named_with_the_command_that_saves_it() {
 }
 
 #[tokio::test]
+async fn a_file_of_a_stopped_report_is_named_too() {
+    let s = setup().await;
+    let mut terminal = chat_with_a_worker(&s).await;
+    std::fs::write(s.app.workspace().join("beans.png"), PNG).unwrap();
+    s.model.reply(text("They are ripe."));
+    s.model.reply(calls(&[("send_file", json!({"path": "beans.png"}))]));
+    s.model.reply(Reply::Once(CancellationToken::new(), "Never said.".into()));
+    s.app.st.service.resume().await.unwrap();
+    support::engine::until(|| s.model.requests().len() == 5).await;
+    let runs = s.json("/api/v1/threads/1/runs?after=1").await;
+    let run = runs.as_array().unwrap().iter().find(|run| run["status"] == "running").unwrap()["id"].clone();
+    let owner = oc_kit::identity::users::by_username(&s.app.st.pool, "alice").await.unwrap().unwrap();
+    s.app.st.service.cancel(&owner, run.as_i64().unwrap()).await.unwrap();
+    let line = "· An answer was stopped after it had sent this:\n\
+                · File 1: beans.png (16 bytes). Save it with: kuang file 1\n> ";
+    terminal.wait_for(line).await;
+    terminal.type_in("\x04");
+    let (code, shown) = terminal.end().await;
+    assert_eq!((code, count(&shown, "beans.png"), count(&shown, "Never")), (0, 1, 0), "{shown}");
+}
+
+#[tokio::test]
 async fn a_file_is_never_written_over_another_one() {
     let s = setup().await;
     answer_with_file(&s, "moss.png", PNG).await;

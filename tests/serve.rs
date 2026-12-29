@@ -93,9 +93,11 @@ fn starting_the_server_makes_the_data_private_again() {
         std::fs::write(file, "").unwrap();
         set_mode(file, 0o644);
     }
+    std::fs::create_dir(data.join("files")).unwrap();
+    set_mode(&data.join("files"), 0o755);
     set_mode(&data, 0o755);
     let log = serve(dir.path(), "", || {
-        assert_eq!(mode(&data), 0o700);
+        assert_eq!((mode(&data), mode(&data.join("files"))), (0o700, 0o700));
         assert_eq!(files.each_ref().map(|f| mode(f)), [0o600; 3]);
     });
     assert!(log.contains("Listening on "), "{log}");

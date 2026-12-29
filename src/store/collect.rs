@@ -217,7 +217,8 @@ impl Found {
     async fn files(&mut self, db: &mut SqliteConnection, run: i64) -> Result<(), Error> {
         let files = sqlx::query!(
             r#"SELECT f.id AS "id!", json_extract(s.input, '$.caption') AS "caption: String",
-                      (SELECT MAX(m.id) FROM messages m WHERE m.run_id = s.run_id AND m.call_id = s.call_id) AS "at: i64"
+                      (SELECT MAX(m.id) FROM messages m
+                       WHERE m.run_id = s.run_id AND m.call_id = s.call_id) AS "at: i64"
                FROM steps s CROSS JOIN files f ON f.step_id = s.id WHERE s.run_id = ? AND s.status = 'done'
                ORDER BY s.seq"#,
             run

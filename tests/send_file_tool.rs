@@ -122,12 +122,16 @@ async fn a_file_of_more_than_25_mb_is_refused_and_one_of_25_mb_is_not() {
 #[tokio::test]
 async fn a_name_with_odd_characters_or_a_secret_in_it_is_made_harmless() {
     let f = engine().await;
+    let unseen = KEY.replacen('-', "-\u{200b}", 1);
+    let long = format!("{}{unseen}.txt", "a ".repeat(38));
     for (name, shown) in [
         ("a\u{202e}gpj.exe", "agpj.exe"),
         ("line\nbreak.txt", "line break.txt"),
         (".hidden", "hidden"),
         // As it is said without what nobody sees.
-        (&format!("{}.txt", KEY.replacen('-', "-\u{200b}", 1)), "[API-KEY-REDACTED].txt"),
+        (&format!("{unseen}.txt"), "[API-KEY-REDACTED].txt"),
+        // The end of the key would not fit, and what is left of it looks like none.
+        (&long, &format!("{}[API-KEY-REDACTED].txt", "a ".repeat(38))),
     ] {
         std::fs::write(f.place.workspace.join(name), "x").unwrap();
         assert_eq!(sent(&f, name).await, format!("Sent {shown} (1 byte) to the user."));

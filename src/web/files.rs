@@ -26,6 +26,15 @@ async fn file(ctx: Ctx, State(st): State<AppState>, Id(id): Id, asked: HeaderMap
     Ok(respond(&st.service, &ctx.user, id, &asked).await?)
 }
 
+/// A proxy that compresses an answer makes its tag a weak one, which still names the same content.
+fn has(asked: &HeaderMap, tag: &str) -> bool {
+    let known = asked.get_all(IF_NONE_MATCH).iter().filter_map(|known| known.to_str().ok());
+    known
+        .flat_map(|known| known.split(','))
+        .map(str::trim)
+        .any(|known| known == "*" || known.strip_prefix("W/").unwrap_or(known) == tag)
+}
+
 /// Only an image keeps its type. Anything else could be a page with a script in it, which would run as this server.
 /// As a page, it would also be given the policy of the pages by the kit.
 pub(crate) async fn respond(service: &Service, user: &User, id: i64, asked: &HeaderMap) -> Result<Response, Error> {
@@ -41,7 +50,7 @@ pub(crate) async fn respond(service: &Service, user: &User, id: i64, asked: &Hea
         (X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
         (CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox".to_owned()),
     ];
-    if asked.get(IF_NONE_MATCH).is_some_and(|known| known.as_bytes() == tag.as_bytes()) {
+    if has(asked, &tag) {
         return Ok((StatusCode::NOT_MODIFIED, headers).into_response());
     }
     Ok((headers, service.content(&file).await?).into_response())
