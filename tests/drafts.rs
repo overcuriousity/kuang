@@ -7,16 +7,18 @@ mod support;
 use std::sync::Arc;
 
 use kuang::Error;
+use kuang::background::schedule::Schedule;
 use kuang::config::Embeddings;
 use kuang::llm::{NamedBackend, Pool};
 use kuang::memory::draft::{DraftParts, Drafts};
 use kuang::memory::embed::Embedder;
 use kuang::memory::librarian::{Did, Job};
 use kuang::store::changes::Undone;
+use kuang::store::drafts::{Confirmed, Drafted, Group};
 use kuang::store::index::Indexed;
 use kuang::store::memories::Source;
 use kuang::store::skills::{AddedVersion, NewVersion, Skill, SkillState, SkillVersion, VersionState, Versioned};
-use kuang::store::{Origin, Verdict};
+use kuang::store::{Added, NewTask, Origin, TaskMode, Usage, Verdict};
 use kuang::tools::redact::Redactor;
 use serde_json::{Value, json};
 use support::engine::{engine_with, until};
@@ -270,13 +272,15 @@ async fn three_confirmed_runs_give_one_draft() {
     assert_eq!(b.finish().await, 1);
 
     let saved = b.skill(NAME).await.unwrap();
-    let current = saved.current.unwrap();
-    assert_eq!((saved.state, saved.waiting, current.version), (SkillState::Active, 0, 1));
-    assert_eq!((current.source, current.outside, current.run_id), (Source::Draft, false, None));
-    assert_eq!((current.summary.as_str(), current.documentation.as_str()), ("Saves a database", STEPS));
+    assert!(saved.current.is_none(), "nobody has asked for it, so the owner is asked");
+    assert_eq!((saved.state, saved.waiting), (SkillState::Active, 1));
+    let version = b.versions(NAME).await.remove(0);
+    assert_eq!((version.version, version.state), (1, VersionState::Waiting));
+    assert_eq!((version.source, version.outside, version.run_id), (Source::Draft, false, None));
+    assert_eq!((version.summary.as_str(), version.documentation.as_str()), ("Saves a database", STEPS));
     assert_eq!(b.drafts().await, [("done".to_owned(), runs)]);
-    let version: i64 = sqlx::query_scalar("SELECT version_id FROM drafts").fetch_one(&b.t.pool).await.unwrap();
-    assert_eq!(version, current.id);
+    let kept: i64 = sqlx::query_scalar("SELECT version_id FROM drafts").fetch_one(&b.t.pool).await.unwrap();
+    assert_eq!(kept, version.id);
     let change = b.t.store.changes(9, None).await.unwrap().remove(0);
     assert_eq!(change.by, Source::Draft);
     assert_eq!(b.finish().await, 0);
@@ -350,23 +354,95 @@ async fn a_run_that_was_not_confirmed_teaches_nothing() {
 }
 
 #[tokio::test]
-async fn runs_are_drafted_from_once() {
-    let mut b = bench().await;
-    b.runs(&SAVES[..3]).await;
-    b.server.reply(skill(NAME, STEPS));
-    assert_eq!(b.finish().await, 1);
-    b.t.reopen().await;
+async fn work_that_was_drafted_from_gives_nothing_more_for_90_days() {
+    for reply in [skill(NAME, STEPS), nothing()] {
+        let mut b = bench().await;
+        b.runs(&SAVES[..3]).await;
+        b.server.reply(reply);
+        assert_eq!(b.finish().await, 1);
+        b.t.reopen().await;
 
-    let mut later = b.runs(&SAVES[3..5]).await;
-    assert_eq!(b.finish().await, 0, "the three from before do not count again");
-    later.push(b.run(SAVES[5]).await);
-    b.server.reply(skill(NAME, "1. Run `pg_dump -Fc <database>`."));
-    assert_eq!(b.finish().await, 1);
+        let later = b.runs(&SAVES[3..]).await;
+        assert_eq!(b.finish().await, 0, "they are like those of the draft");
+        let others = b.runs(&["Water the tomatoes in the greenhouse"; 3]).await;
+        b.server.reply(nothing());
+        assert_eq!(b.finish().await, 1, "it holds up no other work");
+        assert_eq!(b.drafts().await[1].1, others);
 
-    let versions = b.versions(NAME).await;
-    assert_eq!(versions.iter().map(|version| version.version).collect::<Vec<_>>(), [1, 2]);
-    assert_eq!(b.skill(NAME).await.unwrap().current.unwrap().version, 2);
-    assert_eq!(b.drafts().await[1], ("done".to_owned(), later));
+        let much_later = NOW + Duration::days(91);
+        for run in &later {
+            sqlx::query("UPDATE runs SET ended_at = ? WHERE id = ?")
+                .bind(much_later - Duration::DAY)
+                .bind(run)
+                .execute(&b.t.pool)
+                .await
+                .unwrap();
+        }
+        b.server.reply(skill(NAME, "1. Run `pg_dump -Fc <database>`."));
+        assert_eq!(b.finish_at(much_later).await, 1);
+        assert_eq!(b.drafts().await[2].1, later);
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_had_a_skill_teaches_nothing_new() {
+    let b = bench().await;
+    let used = b.add(version("other", "1. Look.")).await;
+    let runs = b.runs(&SAVES[..3]).await;
+    b.t.store.read_skill(runs[1], "other").await.unwrap().unwrap();
+    // A later version is still the same skill.
+    b.add(version("other", "1. Look twice.")).await;
+    assert!(!b.job().wants_model(NOW).await.unwrap());
+
+    b.t.store.delete_skill(used.skill_id).await.unwrap();
+    assert!(b.job().wants_model(NOW).await.unwrap(), "a skill that is gone helps nobody");
+}
+
+#[tokio::test]
+async fn the_runs_of_a_task_are_alike_and_are_for_what_the_task_says() {
+    let b = bench().await;
+    let thread = b.t.store.thread(b.t.user, Some("garden"), Origin::Web).await.unwrap().id;
+    let task = NewTask {
+        thread,
+        content: "Moss".into(),
+        schedule: Some(Schedule::Daily { at: jiff::civil::Time::new(9, 0, 0, 0).unwrap() }),
+        mode: TaskMode::AutonomousSilent,
+        prompt: Some("Look at the moss".into()),
+        profile: None,
+        outside: false,
+        asked: None,
+    };
+    let start = NOW - Duration::days(6);
+    let Added::New(task) = b.t.store.add_task(task, start, "UTC").await.unwrap() else { panic!("it is new") };
+    for day in 1..=3 {
+        if day == 3 {
+            b.sql("UPDATE tasks SET prompt = 'Describe the greenhouse', thread_id = thread_id WHERE id = ?", task)
+                .await;
+        }
+        b.t.store.fire_due(start + Duration::days(day), &settings()).await.unwrap();
+        let run: i64 = sqlx::query_scalar("SELECT MAX(run_id) FROM workers").fetch_one(&b.t.pool).await.unwrap();
+        b.three_calls(run).await;
+        b.sql("UPDATE runs SET status = 'done', verdict = 'met', ended_at = '2026-12-09T12:00:00Z' WHERE id = ?", run)
+            .await;
+        b.sql("UPDATE workflows SET status = 'ended' WHERE task_id = ?", task).await;
+        b.sql("UPDATE tasks SET last_result = 'It has 4711 giraffes.' WHERE id = ?", task).await;
+    }
+    let told: Vec<String> =
+        sqlx::query_scalar("SELECT objective FROM workers ORDER BY run_id").fetch_all(&b.t.pool).await.unwrap();
+    assert!(told.len() == 3 && told[2].contains("has run 2 times") && told[2].contains("giraffes"), "{told:?}");
+
+    b.index().await;
+    let missing = b.t.store.missing_vectors(Indexed::Run, MODEL, 9).await.unwrap();
+    let aims: Vec<&str> = missing.iter().map(|(_, aim)| aim.as_str()).collect();
+    assert_eq!(aims, ["Look at the moss", "Look at the moss", "Describe the greenhouse"]);
+    let search = kuang::memory::search::Search::new(b.t.store.clone(), "alice", None);
+    assert!(search.runs("giraffes", 9).await.unwrap().is_empty());
+
+    b.server.reply(nothing());
+    assert_eq!(b.finish().await, 1);
+    let read = b.read();
+    assert!(read.contains("Look at the moss") && read.contains("Describe the greenhouse"));
+    assert!(!read.contains("giraffes") && !read.contains("This task has run"), "{read}");
 }
 
 #[tokio::test]
@@ -397,6 +473,10 @@ async fn a_draft_from_marked_runs_waits() {
             let chat = sqlx::query(sql).bind(runs[1]).execute(&b.t.pool).await.unwrap().last_insert_rowid();
             let reader = if by_its_chat { chat } else { runs[1] };
             b.t.store.read_skill(reader, "other").await.unwrap().unwrap();
+            if !by_its_chat {
+                // Otherwise the run would be left out.
+                b.t.store.delete_skill(read.skill_id).await.unwrap();
+            }
         }
         b.server.reply(skill(NAME, STEPS));
 
@@ -429,16 +509,18 @@ async fn a_skill_that_the_owner_does_not_want_is_not_written_again() {
         Deleted,
         DeletedUnderAnotherName,
         Rejected,
+        RejectedUnderAnotherName,
     }
-    for no in [No::Deleted, No::DeletedUnderAnotherName, No::Rejected] {
+    for no in [No::Deleted, No::DeletedUnderAnotherName, No::Rejected, No::RejectedUnderAnotherName] {
         let b = bench().await;
-        let before = b.add(NewVersion { outside: matches!(no, No::Rejected), ..version(NAME, STEPS) }).await;
+        let is_rejected = matches!(no, No::Rejected | No::RejectedUnderAnotherName);
+        let before = b.add(NewVersion { outside: is_rejected, ..version(NAME, STEPS) }).await;
         let reply = match no {
             No::Deleted => skill(NAME, "1. Another way."),
-            No::DeletedUnderAnotherName => skill("another-name", STEPS),
+            No::DeletedUnderAnotherName | No::RejectedUnderAnotherName => skill("another-name", STEPS),
             No::Rejected => skill(NAME, "1. Another way."),
         };
-        if matches!(no, No::Rejected) {
+        if is_rejected {
             assert!(b.t.store.reject_version(before.id).await.unwrap());
         } else {
             assert!(b.t.store.delete_skill(before.skill_id).await.unwrap());
@@ -450,7 +532,7 @@ async fn a_skill_that_the_owner_does_not_want_is_not_written_again() {
 
         assert_eq!(b.versions(NAME).await.len(), 1);
         assert!(b.skill("another-name").await.is_none());
-        assert!(b.skill(NAME).await.unwrap().current.is_none_or(|_| !matches!(no, No::Rejected)));
+        assert!(b.skill(NAME).await.unwrap().current.is_none_or(|_| !is_rejected));
         assert_eq!(b.drafts().await[0].0, "nothing");
         assert_eq!(b.finish().await, 0);
     }
@@ -558,6 +640,82 @@ async fn the_example_of_the_prompt_is_no_skill() {
 }
 
 #[tokio::test]
+async fn a_skill_that_is_only_near_to_the_example_is_saved() {
+    let documentation = "1. Run `pg_dump -Fc <database> | gzip > <database>.gz`.";
+    let same = "Saves a PostgreSQL database to a file and checks it";
+    for (summary, saved) in [(same, same), ("", "Run `pg_dump -Fc <database> | gzip > <database>.gz`.")] {
+        let b = bench().await;
+        b.runs(&SAVES[..3]).await;
+        let reply = json!({"skill": true, "name": "save-postgres-database", "summary": summary, "documentation": documentation});
+        b.server.reply(Reply::Text(reply.to_string()));
+        assert_eq!(b.finish().await, 1);
+        assert_eq!(b.drafts().await[0].0, "done", "{summary:?}");
+        let version = b.versions("save-postgres-database").await.remove(0);
+        assert!(version.summary.ends_with(saved), "{}", version.summary);
+    }
+}
+
+#[tokio::test]
+async fn the_model_is_told_to_leave_the_names_that_are_there() {
+    assert!(PROMPT.contains("Do not use the name of a skill that is there"));
+    assert!(!PROMPT.contains("takes the place of"));
+}
+
+#[tokio::test]
+async fn a_small_context_is_used_and_one_that_is_too_small_waits() {
+    let mut b = bench().await;
+    let runs = b.runs(&SAVES[..3]).await;
+    for run in &runs {
+        for _ in 0..10 {
+            b.call(*run, "execute_shell", json!({"command": "z".repeat(300)}), "done", &"w".repeat(300)).await;
+        }
+    }
+    b.context_size = 4096;
+    let job = b.job();
+    for now in [NOW, NOW + PAUSE] {
+        assert!(job.wants_model(now).await.unwrap());
+        let error = job.next(now).await.unwrap_err();
+        assert!(matches!(&error, Error::Endpoint(why) if why.contains("context_size")), "{error:?}");
+    }
+    assert!(b.server.requests().is_empty());
+    assert_eq!(b.drafts().await, [("trying".to_owned(), runs.clone())]);
+    let tries: i64 = sqlx::query_scalar("SELECT tries FROM drafts").fetch_one(&b.t.pool).await.unwrap();
+    assert_eq!(tries, 0);
+
+    b.context_size = 6000;
+    b.server.reply(Reply::Text("yes".into()));
+    b.server.reply(skill(NAME, STEPS));
+    assert_eq!(b.finish_at(NOW + PAUSE * 2).await, 2);
+    assert_eq!(b.drafts().await, [("done".to_owned(), runs)]);
+    let request = b.server.requests().pop().unwrap();
+    let answer = request["max_tokens"].as_u64().or_else(|| request["max_completion_tokens"].as_u64()).unwrap();
+    assert!((2_000..2_500).contains(&answer), "{answer}");
+}
+
+#[tokio::test]
+async fn what_failed_for_somebody_else_is_not_tried_for_the_owner() {
+    let b = bench().await;
+    let guest = add_user(&b.t.pool, "guest").await;
+    b.sql("INSERT INTO drafts (id, status, again_at, created_at) VALUES (?, 'trying', '2026-12-09', '2026-12-09')", 1)
+        .await;
+    let mut runs = Vec::new();
+    for aim in &SAVES[..3] {
+        let run = b.worker_of(guest, aim).await;
+        runs.push(Confirmed { run, aim: (*aim).to_owned() });
+        b.three_calls(run).await;
+        b.sql("INSERT INTO draft_runs (run_id, draft_id) VALUES (?, 1)", run).await;
+    }
+    assert!(!b.job().wants_model(NOW).await.unwrap());
+    assert_eq!(b.finish().await, 0);
+    assert_eq!(b.drafts().await[0].0, "trying");
+
+    for (owner, ended) in [("alice", Drafted::Outdated), ("guest", Drafted::Nothing)] {
+        let group = Group { owner: owner.into(), runs: runs.clone(), draft: Some(1), tries: 0 };
+        assert_eq!(b.t.store.end_draft(&group, None, "local", Usage::default(), NOW).await.unwrap(), ended);
+    }
+}
+
+#[tokio::test]
 async fn small_faults_of_a_draft_are_put_right() {
     let b = bench().await;
     b.runs(&SAVES[..3]).await;
@@ -566,7 +724,7 @@ async fn small_faults_of_a_draft_are_put_right() {
     let reply = json!({"skill": true, "name": " save the database ", "summary": long, "documentation": text});
     b.server.reply(Reply::Text(reply.to_string()));
     assert_eq!(b.finish().await, 1);
-    let current = b.skill("save-the-database").await.unwrap().current.unwrap();
+    let current = b.versions("save-the-database").await.remove(0);
     assert_eq!(current.documentation, "1. Run it with [API-KEY-REDACTED].");
     assert!(current.summary.starts_with("Saves a database") && current.summary.chars().count() <= 80);
 }
@@ -753,6 +911,82 @@ async fn without_vectors_words_say_what_is_alike() {
     ] {
         assert!(!are_alike(different).await, "{different:?}");
     }
+}
+
+#[tokio::test]
+async fn short_requests_are_alike_if_they_name_the_same_thing() {
+    for alike in [
+        ["Convert the PDF to PNG"; 3],
+        ["Mach ein Backup"; 3],
+        ["データベースをバックアップして"; 3],
+        ["Convert the PDF to PNG", "convert the PDF to PNG.", "Please convert this PDF to a PNG"],
+        ["Mach ein Backup", "Bitte mach ein Backup!", "Backup"],
+    ] {
+        assert!(are_alike(alike).await, "{alike:?}");
+    }
+    for different in [
+        ["Continue"; 3],
+        ["Weiter"; 3],
+        ["続けて"; 3],
+        ["Go on", "Go on", "Go on"],
+        ["Mach weiter", "Mach weiter", "Mach weiter"],
+        ["Yes, please do that", "Yes, please do that", "Yes, please do that"],
+        ["42", "42", "42"],
+        ["Convert the PDF", "Convert the video", "Convert the recipe"],
+        ["PDFをPNGに変換", "PDFとPNGを削除", "PDFの表を印刷"],
+        [
+            "Create a report about the server logs",
+            "Create a repository for the server config",
+            "Create a repository for the server config of the shop",
+        ],
+        [
+            "Suche im Internet nach einem Rezept",
+            "Suche im Internet nach einem Arzt",
+            "Suche im Internet nach einem Hotel",
+        ],
+        [
+            "Find the cheapest flight to Rome",
+            "Find the cheapest laptop for school",
+            "Find the cheapest hotel in Vienna",
+        ],
+        ["Stop the music", "Start the washing machine", "Start a search for giraffes"],
+    ] {
+        assert!(!are_alike(different).await, "{different:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_about_anything_is_like_no_other_also_by_vectors() {
+    for (aim, alike) in [("Continue", false), ("Weiter", false), ("Water the tomatoes", true)] {
+        let mut b = bench().await;
+        b.has_embeddings = true;
+        for run in b.runs(&[aim, "Sichere die Daten", "Back up our tables"]).await {
+            b.t.store.set_vector(Indexed::Run, run, MODEL, &[1.0, 0.0]).await.unwrap();
+        }
+        assert_eq!(b.job().wants_model(NOW).await.unwrap(), alike, "{aim}");
+    }
+}
+
+#[tokio::test]
+async fn what_changes_while_the_server_runs_is_noticed() {
+    let mut b = bench().await;
+    b.has_embeddings = true;
+    let job = b.job();
+    let mut runs = b.runs(&SAVES[..2]).await;
+    let wants = async || job.wants_model(NOW).await.unwrap();
+    assert!(!wants().await);
+    runs.push(b.run(SAVES[2]).await);
+    assert!(wants().await, "one more");
+    b.judge(runs[0], Verdict::NotMet).await;
+    assert!(!wants().await, "one less");
+    b.judge(runs[0], Verdict::Met).await;
+    assert!(wants().await, "it is back");
+    for (run, vector) in runs.iter().zip([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]]) {
+        b.t.store.set_vector(Indexed::Run, *run, MODEL, &vector).await.unwrap();
+    }
+    assert!(!wants().await, "by their vectors they are not alike");
+    b.sql("DELETE FROM vectors WHERE item > ?", 0).await;
+    assert!(wants().await);
 }
 
 #[tokio::test]

@@ -128,9 +128,10 @@ struct VersionStanding {
 
 impl Store {
     /// Adds a version, and the skill if there is none of this name. It is in use at once, unless content from outside was
-    /// in view or went into the version in use or into one that the conversation has read, or the version in use is the owner's:
-    /// then it waits, and what is in use stays. Nothing is added if the version in use has the same text; from the owner,
-    /// that makes it the owner's. A deleted skill comes back with the new version, but not with its earlier text.
+    /// in view or went into the version in use or into one that the conversation has read, or the version in use is the
+    /// owner's, or it is a draft, which nobody has asked for: then it waits, and what is in use stays. Nothing is
+    /// added if the version in use has the same text; from the owner, that makes it the owner's. A deleted skill comes
+    /// back with the new version, but not with its earlier text.
     pub async fn add_version(&self, version: NewVersion, now: OffsetDateTime) -> Result<AddedVersion, Error> {
         let mut tx = self.write().await?;
         if let Some(asked) = &version.asked
@@ -371,7 +372,7 @@ pub(super) async fn add(
         };
     // What a model writes after it has read such a text can be that text again. What the owner writes is the owner's.
     let outside = new.outside || new.source != Source::Owner && follows_outside;
-    let waits = new.source != Source::Owner && (outside || of_owner);
+    let waits = new.source == Source::Draft || new.source != Source::Owner && (outside || of_owner);
     let state = if waits { VersionState::Waiting } else { VersionState::Approved };
     let id = match &there {
         Some(skill) => skill.id,

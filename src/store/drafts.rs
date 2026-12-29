@@ -25,9 +25,23 @@ pub struct Confirmed {
     pub aim: String,
 }
 
+/// A run that can be drafted from, or that was, with what it takes to say whether another one is like it.
+#[derive(Debug, Clone)]
+pub struct Comparable {
+    pub confirmed: Confirmed,
+    /// Whose run it was.
+    pub task: Option<i64>,
+    /// By the model that was asked for.
+    pub has_vector: bool,
+    /// Whether a draft was made of it. What is like it is not drafted from.
+    pub is_used: bool,
+}
+
 /// Runs that a model is asked about together.
 #[derive(Debug, Clone)]
 pub struct Group {
+    /// The username of the owner, whose runs they are.
+    pub owner: String,
     /// The newest first.
     pub runs: Vec<Confirmed>,
     /// Where it is kept that a model has failed with them before.
@@ -55,35 +69,61 @@ pub enum Drafted {
 }
 
 impl Store {
-    /// The confirmed runs of this user that have ended since then, did enough and are in no draft, the newest first.
-    pub async fn runs_to_draft_from(&self, username: &str, since: OffsetDateTime) -> Result<Vec<Confirmed>, Error> {
+    /// The confirmed runs of this user that have ended since then, did enough, have not read a skill in use and are in
+    /// no draft, and those of the drafts since then, the newest first. `model` is that of the vectors.
+    pub async fn runs_to_draft_from(
+        &self,
+        username: &str,
+        since: OffsetDateTime,
+        model: Option<&str>,
+    ) -> Result<Vec<Comparable>, Error> {
         let no_steps = Json(NO_STEPS);
         let rows = sqlx::query!(
-            r#"SELECT id AS "id!: i64", aim AS "aim!: String" FROM confirmed_runs r
-               WHERE username = ?1 COLLATE NOCASE AND julianday(ended_at) >= julianday(?2)
-                 AND NOT EXISTS (SELECT 1 FROM draft_runs WHERE run_id = r.id)
-                 -- As `has_run` says it.
-                 AND (SELECT COUNT(*) FROM steps
-                      WHERE run_id = r.id AND kind = 'tool' AND name NOT IN (SELECT value FROM json_each(?3))
-                        AND (status = 'done' OR name = 'execute_shell' AND status = 'failed' AND outside)) >= ?4
-               ORDER BY id DESC"#,
+            r#"SELECT r.id AS "id!: i64", r.aim AS "aim!: String", r.task_id AS "task: i64",
+                      d.run_id IS NOT NULL AS "is_used!: bool",
+                      EXISTS (SELECT 1 FROM vectors WHERE kind = 'run' AND item = r.id AND model = ?5)
+                        AS "has_vector!: bool"
+               FROM confirmed_runs r LEFT JOIN draft_runs d ON d.run_id = r.id LEFT JOIN drafts f ON f.id = d.draft_id
+               WHERE r.username = ?1 COLLATE NOCASE AND CASE
+                 WHEN d.run_id IS NOT NULL THEN julianday(f.created_at) >= julianday(?2)
+                 ELSE julianday(r.ended_at) >= julianday(?2)
+                   AND NOT EXISTS (SELECT 1 FROM skill_reads x JOIN skill_versions v ON v.id = x.version_id
+                                   JOIN skills s ON s.id = v.skill_id
+                                   WHERE x.run_id = r.id AND s.state = 'active' AND s.version_id IS NOT NULL)
+                   -- As `has_run` says it.
+                   AND (SELECT COUNT(*) FROM steps
+                        WHERE run_id = r.id AND kind = 'tool' AND name NOT IN (SELECT value FROM json_each(?3))
+                          AND (status = 'done' OR name = 'execute_shell' AND status = 'failed' AND outside)) >= ?4 END
+               ORDER BY r.id DESC"#,
             username,
             since,
             no_steps,
-            FEWEST_CALLS
+            FEWEST_CALLS,
+            model
         )
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(|row| Confirmed { run: row.id, aim: typed(&row.aim).to_owned() }).collect())
+        let runs = rows.into_iter().map(|row| Comparable {
+            confirmed: Confirmed { run: row.id, aim: typed(&row.aim).to_owned() },
+            task: row.task,
+            has_vector: row.has_vector,
+            is_used: row.is_used,
+        });
+        Ok(runs.collect())
     }
 
-    /// The next runs that a model has failed with, once their pause is over.
-    pub async fn tried_draft(&self, now: OffsetDateTime) -> Result<Option<Tried>, Error> {
+    /// The next runs of this user that a model has failed with, once their pause is over.
+    pub async fn tried_draft(&self, username: &str, now: OffsetDateTime) -> Result<Option<Tried>, Error> {
         let mut tx = self.pool.begin().await?;
         let Some(draft) = sqlx::query!(
-            r#"SELECT id AS "id!", tries AS "tries: u32" FROM drafts
-               WHERE status = 'trying' AND julianday(again_at) <= julianday(?) ORDER BY again_at, id LIMIT 1"#,
-            now
+            r#"SELECT id AS "id!", tries AS "tries: u32" FROM drafts d
+               WHERE status = 'trying' AND julianday(again_at) <= julianday(?1)
+                 AND EXISTS (SELECT 1 FROM draft_runs x JOIN runs r ON r.id = x.run_id
+                             JOIN threads t ON t.id = r.thread_id JOIN oc_users u ON u.id = t.user_id
+                             WHERE x.draft_id = d.id AND u.username = ?2 COLLATE NOCASE)
+               ORDER BY again_at, id LIMIT 1"#,
+            now,
+            username
         )
         .fetch_optional(&mut *tx)
         .await?
@@ -101,7 +141,9 @@ impl Store {
         let confirmed = |(run, aim): (i64, Option<String>)| Some(Confirmed { run, aim: typed(&aim?).to_owned() });
         let runs: Option<Vec<_>> = rows.into_iter().map(|row| confirmed((row.run_id, row.aim))).collect();
         Ok(Some(match runs {
-            Some(runs) => Tried::Again(Group { runs, draft: Some(draft.id), tries: draft.tries }),
+            Some(runs) => {
+                Tried::Again(Group { owner: username.to_owned(), runs, draft: Some(draft.id), tries: draft.tries })
+            }
             None => Tried::Broken(draft.id),
         }))
     }
@@ -146,8 +188,8 @@ impl Store {
 
     /// Saves what a model has learned from these runs, nothing or a skill, and that they are done with, all at once.
     ///
-    /// The skill is from outside if one of the runs was. One that the owner has deleted or refused does not come back,
-    /// and neither does its text under another name.
+    /// The skill waits for the owner. It is from outside if one of the runs was. One that the owner has deleted or
+    /// refused does not come back, and neither does its text under another name.
     pub async fn end_draft(
         &self,
         group: &Group,
@@ -193,15 +235,16 @@ fn ids(group: &Group) -> Json<Vec<i64>> {
     Json(group.runs.iter().map(|confirmed| confirmed.run).collect())
 }
 
-/// Whether all of the runs are still confirmed, and in no other draft.
+/// Whether all of the runs are confirmed ones of the owner still, and in no other draft.
 async fn stands(db: &mut SqliteConnection, group: &Group) -> Result<bool, Error> {
     let runs = ids(group);
     let free = sqlx::query_scalar!(
         r#"SELECT COUNT(*) AS "count!: i64" FROM confirmed_runs r LEFT JOIN draft_runs d ON d.run_id = r.id
-           WHERE r.id IN (SELECT value FROM json_each(?1)) AND d.draft_id IS ?2
+           WHERE r.id IN (SELECT value FROM json_each(?1)) AND r.username = ?3 COLLATE NOCASE AND d.draft_id IS ?2
              AND (?2 IS NULL OR EXISTS (SELECT 1 FROM drafts WHERE id = ?2 AND status = 'trying'))"#,
         runs,
-        group.draft
+        group.draft,
+        group.owner
     )
     .fetch_one(db)
     .await?;
@@ -220,14 +263,15 @@ async fn is_outside(db: &mut SqliteConnection, group: &Group) -> Result<bool, Er
     Ok(is_marked || has_read_outside(db, &group.runs.iter().map(|run| run.run).collect::<Vec<_>>()).await?)
 }
 
-/// Whether the owner has deleted the skill of this name or one with this text, or has refused each version of it.
+/// Whether the owner has deleted the skill of this name or one with this text, or has refused each version of it or one
+/// with this text.
 async fn is_refused(db: &mut SqliteConnection, text: &SkillText) -> Result<bool, Error> {
     Ok(sqlx::query_scalar!(
         r#"SELECT EXISTS (
              SELECT 1 FROM skills s WHERE s.name = ?1 AND (s.state = 'deleted' OR s.version_id IS NULL
                AND NOT EXISTS (SELECT 1 FROM skill_versions WHERE skill_id = s.id AND state = 'waiting')))
              OR EXISTS (SELECT 1 FROM skill_versions v JOIN skills s ON s.id = v.skill_id
-                        WHERE s.state = 'deleted' AND v.documentation = ?2) AS "refused!: bool""#,
+                        WHERE (s.state = 'deleted' OR v.state = 'rejected') AND v.documentation = ?2) AS "refused!: bool""#,
         text.name,
         text.documentation
     )

@@ -123,7 +123,7 @@ passkeys = true
 # [app.skills]
 # enabled = true                 # false: no tool skill, and no list in prompts
 # shown = 20                     # skills listed in a prompt at most, in a twentieth of context_size; 0: none, only a search finds them
-# draft = true                   # write a skill once three confirmed runs were for nearly the same; asks the model of roles.memory
+# draft = true                   # suggest a skill once three confirmed runs were for nearly the same; asks the model of roles.memory
 
 # The tools of each kind of worker. These four are built in; one of the same name replaces it, and others can be added.
 # [app.profiles.researcher]

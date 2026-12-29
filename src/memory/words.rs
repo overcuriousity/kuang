@@ -66,7 +66,7 @@ fn term(word: &str) -> String {
 }
 
 /// Endings differ between the forms of a word. Nothing if it is only found as it is: a number has no ending.
-fn start_of(word: &str) -> Option<String> {
+pub(super) fn start_of(word: &str) -> Option<String> {
     let length = word.chars().count();
     let is_cut = length >= SHORTEST_CUT && !word.chars().any(char::is_numeric);
     is_cut.then(|| word.chars().take(length - CUT).collect())

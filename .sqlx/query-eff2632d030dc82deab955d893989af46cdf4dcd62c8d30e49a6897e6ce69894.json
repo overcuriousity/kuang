@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", tries AS \"tries: u32\" FROM drafts\n               WHERE status = 'trying' AND julianday(again_at) <= julianday(?) ORDER BY again_at, id LIMIT 1",
+  "query": "SELECT id AS \"id!\", tries AS \"tries: u32\" FROM drafts d\n               WHERE status = 'trying' AND julianday(again_at) <= julianday(?1)\n                 AND EXISTS (SELECT 1 FROM draft_runs x JOIN runs r ON r.id = x.run_id\n                             JOIN threads t ON t.id = r.thread_id JOIN oc_users u ON u.id = t.user_id\n                             WHERE x.draft_id = d.id AND u.username = ?2 COLLATE NOCASE)\n               ORDER BY again_at, id LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -27,12 +27,12 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 2
     },
     "nullable": [
       false,
       false
     ]
   },
-  "hash": "278068f5b95a4720648b1d2fc2993e105b21ae513183a4096a54ed69be118b57"
+  "hash": "eff2632d030dc82deab955d893989af46cdf4dcd62c8d30e49a6897e6ce69894"
 }

@@ -78,14 +78,18 @@ CREATE TABLE harvests (
 CREATE INDEX harvests_thread ON harvests(thread_id);
 CREATE INDEX messages_spoken ON messages(thread_id, run_id, id) WHERE NOT hidden AND role <> 'tool';
 -- The runs that a verdict says have done what they were for, with that: the objective of a worker, or the message that a
--- chat was sent. One that has only an attachment says nothing about it.
+-- chat was sent. One that has only an attachment says nothing about it. Of a task it is what the task said then, without
+-- what `objective` in firing.rs adds: how often it has run, and its last result, which can be from outside.
 CREATE VIEW confirmed_runs AS
-  SELECT * FROM (
-    SELECT r.id, u.username, r.ended_at,
+  SELECT id, username, ended_at, task_id,
+         CASE WHEN task_id IS NULL OR instr(aim, char(10, 10) || 'This task has run ') = 0 THEN aim
+              ELSE substr(aim, 1, instr(aim, char(10, 10) || 'This task has run ') - 1) END AS aim
+  FROM (
+    SELECT r.id, u.username, r.ended_at, CASE WHEN w.parent_run IS NULL THEN f.task_id END AS task_id,
            COALESCE(w.objective, (SELECT content FROM messages m WHERE m.run_id = r.id AND m.role = 'user' AND NOT m.hidden
                                   ORDER BY m.id LIMIT 1)) AS aim
     FROM runs r JOIN threads t ON t.id = r.thread_id JOIN oc_users u ON u.id = t.user_id
-    LEFT JOIN workers w ON w.run_id = r.id
+    LEFT JOIN workers w ON w.run_id = r.id LEFT JOIN workflows f ON f.id = w.workflow_id
     WHERE r.verdict = 'met' AND r.status = 'done' AND r.kind IN ('chat','worker'))
   WHERE aim IS NOT NULL AND ltrim(aim, char(10) || ' ') NOT LIKE '<outside source="attachment">%';
 CREATE INDEX runs_confirmed ON runs(thread_id) WHERE verdict = 'met' AND status = 'done';

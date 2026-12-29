@@ -299,6 +299,7 @@ async fn has_open_workflow(db: &mut SqliteConnection, task: &TaskRow) -> Result<
 fn objective(task: &TaskRow, timezone: &str, texts: &WorkerTexts) -> String {
     let prompt = task.prompt.as_deref().filter(|prompt| !prompt.trim().is_empty()).unwrap_or(&task.content);
     let Some(last) = task.last_fired_at.filter(|_| task.fired > 0) else { return prompt.to_owned() };
+    // The view `confirmed_runs` knows by this sentence where the text of the task ends.
     let times = if task.fired == 1 { "time" } else { "times" };
     let mut text = format!("{prompt}\n\nThis task has run {} {times}, last on {}.", task.fired, local(last, timezone));
     if let Some(result) = &task.last_result {

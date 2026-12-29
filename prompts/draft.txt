@@ -24,7 +24,7 @@ If not, or if you are not sure, there is nothing to write down. That is a good a
 
 Answer with one JSON object and nothing else: {"skill": true, "name": "...", "summary": "...", "documentation": "..."}
 - skill: true if there is something to write down, otherwise false. Then the other three are "".
-- name: two to four words for the kind of work, in small letters without accents, with hyphens between them. If the name of a skill that is there is given, the new text takes the place of the old one.
+- name: two to four words for the kind of work, in small letters without accents, with hyphens between them. Do not use the name of a skill that is there.
 - summary: what it is for, in at most 80 characters.
 - documentation: the procedure.
 

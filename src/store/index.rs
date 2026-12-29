@@ -503,7 +503,8 @@ impl Store {
         Ok(rows.into_iter().map(|row| (row.item, numbers(&row.vector))).collect())
     }
 
-    /// What is in use, or was confirmed and is indexed, and has no vector by this model, the oldest first, with the text that the vector is to be of.
+    /// What is in use, or was confirmed and is indexed, and has no vector by this model, the oldest first, with the text
+    /// that the vector is to be of.
     pub async fn missing_vectors(&self, kind: Indexed, model: &str, most: u32) -> Result<Vec<(i64, String)>, Error> {
         let rows = match kind {
             Indexed::Memory => {

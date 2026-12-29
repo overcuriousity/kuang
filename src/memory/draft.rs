@@ -1,35 +1,34 @@
 //! Writes a skill from several confirmed runs that were for the same kind of work: one request with their full steps, and
 //! one transaction for what came of it.
 //!
-//! The steps can have anything in them, also from outside. Then what is written waits for the owner.
+//! The steps can have anything in them, also from outside, and nobody has asked for it. So what is written waits for the
+//! owner.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Instant;
 
+use oc_kit::OcError;
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
+use tokio::sync::Mutex;
 
 use crate::checks::{Evidence, calls, experience};
 use crate::error::Error;
 use crate::llm::{Pool, estimate};
-use crate::memory::alike::Aim;
-use crate::memory::asking::{Answer, Asker, NO_ANSWER, Question, is_an_example};
+use crate::memory::alike::{Compared, FEWEST_RUNS};
+use crate::memory::asking::{Answer, Asker, NO_ANSWER, Question};
 use crate::memory::embed::Embedder;
 use crate::memory::librarian::{Did, Job};
-use crate::memory::search::similarity;
-use crate::memory::valid::{self, SkillText};
+use crate::memory::valid::{self, SkillText, sameness};
 use crate::store::drafts::{Confirmed, Drafted, Group, NO_STEPS, Tried};
 use crate::store::skills::SkillFilter;
 use crate::store::{Store, Usage};
 use crate::tools::redact::Redactor;
 
-const FEWEST_RUNS: usize = 3;
-const MOST_RUNS: usize = 5;
-/// How long a run can be one to learn from.
+/// How long a run can be one to learn from, and for how long nothing is made of what is like the runs of a draft. A daily
+/// task would otherwise ask the owner every three days.
 const LONGEST_AGO: Duration = Duration::days(90);
-/// From here on two aims are alike by their vectors.
-const SIMILAR: f32 = 0.75;
 /// Of the skills that are there.
 const MOST_SKILLS: u32 = 100;
 
@@ -37,8 +36,9 @@ const MOST_SKILLS: u32 = 100;
 const MOST_CHARS: usize = 60_000;
 /// With less room the steps could not be told apart.
 const FEWEST_CHARS: usize = 4_000;
-/// For the longest skill that there can be.
-const MAX_TOKENS: u32 = 4096;
+/// For the longest skill that there can be, of 2,000 characters: a token for each in the scripts that take the most, and
+/// some for its name, its summary and the signs of JSON.
+const MAX_TOKENS: u32 = 2304;
 /// In tokens, what a request takes around its texts.
 const FRAME: u32 = 64;
 /// Last, because a small model has forgotten the form after so many steps.
@@ -59,9 +59,7 @@ pub struct DraftParts {
 
 pub struct Drafts {
     parts: DraftParts,
-    /// The runs among which no group was found, and whether each had a vector. All of them would otherwise be compared
-    /// again each time that something wakes the librarian.
-    unlike: Mutex<Vec<(i64, bool)>>,
+    compared: Arc<Mutex<Compared>>,
 }
 
 enum Step {
@@ -72,52 +70,43 @@ enum Step {
 
 impl Drafts {
     pub fn new(parts: DraftParts) -> Self {
-        Self { parts, unlike: Mutex::default() }
+        Self { parts, compared: Arc::default() }
     }
 
     /// Runs that a model has failed with come last, so that they do not hold up others.
     async fn step(&self, now: OffsetDateTime) -> Result<Option<Step>, Error> {
         if let Some(runs) = self.group(now).await? {
-            return Ok(Some(Step::Ask(Group { runs, draft: None, tries: 0 })));
+            return Ok(Some(Step::Ask(Group { owner: self.parts.owner.clone(), runs, draft: None, tries: 0 })));
         }
-        Ok(self.parts.store.tried_draft(now).await?.map(|tried| match tried {
+        Ok(self.parts.store.tried_draft(&self.parts.owner, now).await?.map(|tried| match tried {
             Tried::Again(group) => Step::Ask(group),
             Tried::Broken(draft) => Step::Release(draft),
         }))
     }
 
-    /// The newest run that enough earlier ones are like, and the newest of these.
+    /// Runs that are alike and that no draft was made of.
     async fn group(&self, now: OffsetDateTime) -> Result<Option<Vec<Confirmed>>, Error> {
         let DraftParts { store, owner, embedder, .. } = &self.parts;
-        let runs = store.runs_to_draft_from(owner, now - LONGEST_AGO).await?;
+        let model = embedder.as_ref().map(|embedder| embedder.model());
+        let mut runs = store.runs_to_draft_from(owner, now - LONGEST_AGO, model).await?;
         if runs.len() < FEWEST_RUNS {
             return Ok(None);
         }
-        let vectors: HashMap<i64, Vec<f32>> = match embedder {
-            Some(embedder) => store.vectors_of_runs(owner, embedder.model()).await?.into_iter().collect(),
-            None => HashMap::new(),
-        };
-        let looked_at: Vec<_> = runs.iter().map(|one| (one.run, vectors.contains_key(&one.run))).collect();
-        if *self.unlike.lock().unwrap_or_else(PoisonError::into_inner) == looked_at {
-            return Ok(None);
+        let mut compared = self.compared.clone().lock_owned().await;
+        if !compared.is_up_to_date(&runs) {
+            let vectors: HashMap<i64, Vec<f32>> = match model {
+                Some(model) => store.vectors_of_runs(owner, model).await?.into_iter().collect(),
+                None => HashMap::new(),
+            };
+            // A chat must not wait for it.
+            let work = tokio::task::spawn_blocking(move || {
+                compared.compare(&runs, &vectors);
+                (compared, runs)
+            });
+            (compared, runs) =
+                work.await.map_err(|error| OcError::internal(format!("comparing runs has failed: {error}")))?;
         }
-        let aims: Vec<Aim> = runs.iter().map(|one| Aim::of(&one.aim)).collect();
-        let are_alike = |one: usize, other: usize| {
-            let vector = |at: usize| vectors.get(&runs[at].run);
-            match vector(one).zip(vector(other)).filter(|(one, other)| one.len() == other.len()) {
-                Some((one, other)) => similarity(one, other) >= SIMILAR,
-                None => aims[one].is_like(&aims[other]),
-            }
-        };
-        for newest in 0..runs.len() {
-            let earlier = (newest + 1..runs.len()).filter(|other| are_alike(newest, *other));
-            let group: Vec<usize> = std::iter::once(newest).chain(earlier).take(MOST_RUNS).collect();
-            if group.len() >= FEWEST_RUNS {
-                return Ok(Some(group.into_iter().map(|at| runs[at].clone()).collect()));
-            }
-        }
-        *self.unlike.lock().unwrap_or_else(PoisonError::into_inner) = looked_at;
-        Ok(None)
+        Ok(compared.group(&runs))
     }
 
     async fn ask(&self, mut group: Group, now: OffsetDateTime) -> Result<(), Error> {
@@ -126,7 +115,11 @@ impl Drafts {
         let schema = schema();
         let max_tokens = backends.longest_answer(MAX_TOKENS);
         let taken = estimate(prompt) + estimate(&schema.to_string()) + FRAME;
-        let text = self.fitted(&self.evidence(&group).await?, taken, max_tokens, group.tries);
+        let Some(text) = self.fitted(&self.evidence(&group).await?, taken, max_tokens, group.tries) else {
+            // That is not the fault of the runs, and can be changed.
+            self.give_up(&group, false, TOO_LONG, None, Usage::default(), now).await?;
+            return Err(Error::Endpoint(TOO_LONG.to_owned()));
+        };
         let tried = group.draft.is_some();
         let asker = Asker { backends, redactor, too_long: TOO_LONG };
         let asked = Question { system: prompt, text, schema: &schema, max_tokens, tried };
@@ -194,8 +187,8 @@ impl Drafts {
     }
 
     /// As much as each of the backends has room for beside the `taken` tokens and its answer, and half of it after each
-    /// time that it was too much or could not be coped with.
-    fn fitted(&self, evidence: &Evidence, taken: u32, max_tokens: u32, tries: u32) -> String {
+    /// time that it was too much or could not be coped with. Nothing if that is too little to learn from.
+    fn fitted(&self, evidence: &Evidence, taken: u32, max_tokens: u32, tries: u32) -> Option<String> {
         let tokens = self.parts.backends.configs().map(|config| {
             let left = config.context_size.saturating_sub(max_tokens.min(config.max_tokens)).saturating_sub(taken);
             left.min(config.context_size / 2)
@@ -205,8 +198,11 @@ impl Drafts {
         let mut chars = (MOST_CHARS.min(bytes) >> tries).max(FEWEST_CHARS);
         loop {
             let text = evidence.text(chars);
-            if text.len() <= bytes || chars == FEWEST_CHARS {
-                return text;
+            if text.len() <= bytes {
+                return Some(text);
+            }
+            if chars == FEWEST_CHARS {
+                return None;
             }
             chars = (chars * bytes / text.len()).max(FEWEST_CHARS);
         }
@@ -224,11 +220,20 @@ impl Drafts {
         // A summary that is too long is cut, because nothing depends on its end.
         let summary = given("summary").filter(|text| !text.trim().is_empty());
         let summary = summary.map(|text| valid::first_line(&text)).unwrap_or_default();
-        if is_an_example(&self.parts.prompt, &summary) {
+        let documentation = given("documentation")?;
+        if self.is_the_example(&name, &documentation) {
             return Some(None);
         }
-        let text = valid::skill(&name, &summary, &given("documentation")?);
+        let text = valid::skill(&name, &summary, &documentation);
         text.inspect_err(|why| tracing::debug!(why, "a draft of a skill is not saved")).ok().map(Some)
+    }
+
+    /// A small model repeats the example of its prompt when it finds nothing else to say. A skill for the same work has
+    /// other steps.
+    fn is_the_example(&self, name: &str, documentation: &str) -> bool {
+        let examples = self.parts.prompt.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+        let is_same = |given: &str, example: &Value| example.as_str().is_some_and(|it| sameness(it) == sameness(given));
+        examples.into_iter().any(|it| is_same(name, &it["name"]) && is_same(documentation, &it["documentation"]))
     }
 }
 

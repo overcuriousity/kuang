@@ -1,0 +1,54 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id AS \"id!: i64\", r.aim AS \"aim!: String\", r.task_id AS \"task: i64\",\n                      d.run_id IS NOT NULL AS \"is_used!: bool\",\n                      EXISTS (SELECT 1 FROM vectors WHERE kind = 'run' AND item = r.id AND model = ?5)\n                        AS \"has_vector!: bool\"\n               FROM confirmed_runs r LEFT JOIN draft_runs d ON d.run_id = r.id LEFT JOIN drafts f ON f.id = d.draft_id\n               WHERE r.username = ?1 COLLATE NOCASE AND CASE\n                 WHEN d.run_id IS NOT NULL THEN julianday(f.created_at) >= julianday(?2)\n                 ELSE julianday(r.ended_at) >= julianday(?2)\n                   AND NOT EXISTS (SELECT 1 FROM skill_reads x JOIN skill_versions v ON v.id = x.version_id\n                                   JOIN skills s ON s.id = v.skill_id\n                                   WHERE x.run_id = r.id AND s.state = 'active' AND s.version_id IS NOT NULL)\n                   -- As `has_run` says it.\n                   AND (SELECT COUNT(*) FROM steps\n                        WHERE run_id = r.id AND kind = 'tool' AND name NOT IN (SELECT value FROM json_each(?3))\n                          AND (status = 'done' OR name = 'execute_shell' AND status = 'failed' AND outside)) >= ?4 END\n               ORDER BY r.id DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "aim!: String",
+        "ordinal": 1,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "task: i64",
+        "ordinal": 2,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "is_used!: bool",
+        "ordinal": 3,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "has_vector!: bool",
+        "ordinal": 4,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "f3f600aa8d94f101438af133cf1019296834cf65ce72f714470dac5a839c3804"
+}
