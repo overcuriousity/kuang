@@ -1,6 +1,6 @@
 # <img src=".github/logo.svg" width="40" height="40" align="top" alt="况"> Kuang
 
-A personal agent for one owner, on your own server. You use it through a web chat and a terminal client, and it runs commands, edits files and reads the web with a model you choose. One binary is both the server and the client; the data is one SQLite file.
+A cybernetically evolving inference harness. You run it on your own server and use it through a web chat and a terminal client. It runs commands, edits files and reads the web with a model you choose. One binary is both the server and the client; the data is one SQLite file.
 
 ## Needs
 
