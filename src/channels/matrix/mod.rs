@@ -157,7 +157,7 @@ impl Inner {
             Phase::Connected(since) => *since,
         };
         let sentence = health.unsaved.as_ref().or(health.keys.as_ref());
-        sentence.map_or(State::Connected { since }, |sentence| State::Failing(sentence.clone()))
+        sentence.map_or(State::Connected { since, hint: None }, |sentence| State::Failing(sentence.clone()))
     }
 
     fn is_down(&self, sentence: String) {

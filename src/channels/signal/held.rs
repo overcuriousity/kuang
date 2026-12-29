@@ -3,10 +3,12 @@
 //! They are on the disk before the next line is read, because `signal-cli` has forgotten them.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 
 const FILE: &str = "waiting.jsonl";
@@ -29,17 +31,31 @@ pub(super) struct Held {
 
 pub(super) struct Message {
     pub line: Vec<u8>,
+    pub chat: String,
+    /// Otherwise it waits only for one before it in its chat.
+    pub is_in_doubt: bool,
     asks: u32,
+    next_ask: Instant,
+    /// The question that is under way is for this one too.
+    is_asked_for: bool,
 }
 
 impl Message {
+    pub fn new(line: Vec<u8>, chat: String, is_in_doubt: bool) -> Self {
+        Self { line, chat, is_in_doubt, asks: 0, next_ask: Instant::now(), is_asked_for: false }
+    }
+
     pub fn is_due(&self) -> bool {
         self.asks >= MOST_ASKS
+    }
+
+    fn needs_ask(&self) -> bool {
+        self.is_in_doubt && !self.is_due()
     }
 }
 
 impl Held {
-    pub fn new(folder: PathBuf) -> Self {
+    pub fn new(folder: &Path) -> Self {
         let file = folder.join(FILE);
         Self { file, messages: Vec::new(), unknown: HashMap::new(), asked: VecDeque::new() }
     }
@@ -48,30 +64,27 @@ impl Held {
         self.file.clone()
     }
 
-    /// What the last server has left. A last line without its end was not saved in full.
-    pub fn restore(&mut self, content: &[u8]) {
-        let lines = content.split_inclusive(|byte| *byte == b'\n').filter(|line| line.ends_with(b"\n"));
-        self.messages = lines.map(|line| Message { line: line.trim_ascii_end().to_vec(), asks: 0 }).collect();
-    }
-
-    pub fn len(&self) -> usize {
-        self.messages.len()
-    }
-
     pub fn has_room(&self, line: &[u8]) -> bool {
         self.messages.len() < MOST_HELD && line.len() <= LONGEST_LINE
     }
 
-    pub fn add(&mut self, line: &[u8]) {
-        self.messages.push(Message { line: line.to_vec(), asks: 0 });
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    pub fn has_of(&self, chat: &str) -> bool {
+        self.messages.iter().any(|message| message.chat == chat)
+    }
+
+    pub fn add(&mut self, message: Message) {
+        self.messages.push(message);
     }
 
     pub fn take(&mut self) -> Vec<Message> {
         std::mem::take(&mut self.messages)
     }
 
-    /// Those that go on waiting.
-    pub fn put_back(&mut self, messages: Vec<Message>) {
+    pub fn put(&mut self, messages: Vec<Message>) {
         self.messages = messages;
     }
 
@@ -79,18 +92,33 @@ impl Held {
         self.messages.iter().flat_map(|message| message.line.iter().chain(b"\n")).copied().collect()
     }
 
-    /// The directory was asked while the first `count` waited already.
-    pub fn count_ask(&mut self, count: usize) {
-        self.messages.iter_mut().take(count).for_each(|message| message.asks += 1);
-        if count > 0 {
-            self.asked.push_back(Instant::now());
+    /// The directory is asked now, for those whose time has come. An answer to an earlier question says nothing about
+    /// a message that has come since.
+    pub fn begin_ask(&mut self) {
+        let now = Instant::now();
+        for message in &mut self.messages {
+            message.is_asked_for = message.needs_ask() && message.next_ask <= now;
         }
     }
 
-    /// How long until the directory is to be asked. Nothing if no message waits.
-    pub fn pause(&self) -> Option<Duration> {
-        let asks = self.messages.iter().map(|message| message.asks).min()?;
-        Some(asks.checked_sub(1).map_or(Duration::ZERO, |more| Duration::from_secs(1) * 2_u32.pow(more)))
+    /// The question that was begun was answered or refused.
+    pub fn count_ask(&mut self) {
+        let now = Instant::now();
+        let mut is_counted = false;
+        for message in self.messages.iter_mut().filter(|message| message.is_asked_for) {
+            message.is_asked_for = false;
+            message.next_ask = now + Duration::from_secs(1) * 2_u32.pow(message.asks);
+            message.asks += 1;
+            is_counted = true;
+        }
+        if is_counted {
+            self.asked.push_back(now);
+        }
+    }
+
+    /// When the directory is to be asked. Nothing if no message needs it.
+    pub fn next_ask(&self) -> Option<Instant> {
+        self.messages.iter().filter(|message| message.needs_ask()).map(|message| message.next_ask).min()
     }
 
     pub fn may_ask(&mut self) -> bool {
@@ -110,48 +138,71 @@ impl Held {
     }
 }
 
-/// So that a kill leaves either the old content or the new one.
-pub(super) async fn write(file: &PathBuf, content: &[u8]) -> std::io::Result<()> {
+/// The lines that an earlier start has left. A last one without its end was not saved in full.
+pub(super) fn whole_lines(content: &[u8]) -> impl Iterator<Item = &[u8]> {
+    content.split_inclusive(|byte| *byte == b'\n').filter_map(|line| line.strip_suffix(b"\n"))
+}
+
+/// So that a kill or a power cut leaves either the old content or the new one.
+pub(super) fn write(file: &Path, content: &[u8]) -> io::Result<()> {
     if content.is_empty() {
-        return match tokio::fs::remove_file(file).await {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        };
+        match std::fs::remove_file(file) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            removed => removed?,
+        }
+    } else {
+        let new = file.with_extension("new");
+        let mut to = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+        to.write_all(content)?;
+        to.sync_all()?;
+        std::fs::rename(new, file)?;
     }
-    let new = file.with_extension("new");
-    let mut to = tokio::fs::File::create(&new).await?;
-    to.write_all(content).await?;
-    to.sync_data().await?;
-    tokio::fs::rename(new, file).await
+    file.parent().map_or(Ok(()), |folder| File::open(folder)?.sync_all())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn message() -> Message {
+        Message::new(b"{}".to_vec(), "user:a".into(), true)
+    }
+
     #[test]
     fn many_strangers_do_not_make_kuang_ask_without_end() {
-        let mut held = Held::new("signal".into());
+        let mut held = Held::new(Path::new("signal"));
         for asked in 0..MOST_ASKS_IN_A_WHILE {
             assert!(held.may_ask(), "{asked}");
-            held.add(b"{}");
-            held.count_ask(held.len());
+            held.add(message());
+            held.begin_ask();
+            held.count_ask();
         }
         assert!(!held.may_ask());
-        let due = held.take().iter().filter(|message| message.is_due()).count();
-        assert_eq!(due, MOST_ASKS_IN_A_WHILE + 1 - MOST_ASKS as usize);
-        held.restore(&b"{}\n".repeat(MOST_HELD));
+        held.put((0..MOST_HELD).map(|_| message()).collect());
         assert!(!held.has_room(b"{}"));
     }
 
     #[test]
-    fn a_question_from_before_a_message_does_not_count_for_it() {
-        let mut held = Held::new("signal".into());
-        held.restore(b"1\n2\nhal");
-        assert_eq!(held.content(), b"1\n2\n");
-        held.count_ask(1);
-        assert_eq!(held.pause(), Some(Duration::ZERO));
-        held.count_ask(2);
-        assert_eq!(held.pause(), Some(Duration::from_secs(1)));
+    fn those_that_come_later_do_not_shorten_the_wait_of_one() {
+        let mut held = Held::new(Path::new("signal"));
+        for _ in 0..10 {
+            held.add(message());
+            held.begin_ask();
+            // While it is under way, so it is not for this one.
+            held.add(message());
+            held.count_ask();
+        }
+        let asks: Vec<u32> = held.take().iter().map(|message| message.asks).collect();
+        assert_eq!((asks[0], asks.iter().max()), (1, Some(&1)));
+        assert_eq!(asks.last(), Some(&0));
+    }
+
+    #[test]
+    fn what_waits_only_for_its_turn_asks_nothing() {
+        let mut held = Held::new(Path::new("signal"));
+        held.add(Message::new(b"{}".to_vec(), "group:a".into(), false));
+        assert_eq!(held.next_ask(), None);
+        assert!(held.has_of("group:a"));
+        assert_eq!(whole_lines(b"1\n2\nhal").collect::<Vec<_>>(), [b"1", b"2"]);
     }
 }

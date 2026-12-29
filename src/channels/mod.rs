@@ -89,6 +89,8 @@ pub enum State {
     Starting,
     Connected {
         since: OffsetDateTime,
+        /// What the owner may want to do although everything works.
+        hint: Option<String>,
     },
     /// What is wrong and what helps.
     Failing(String),

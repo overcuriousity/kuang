@@ -105,8 +105,10 @@ fn garden() -> Value {
     json!({"groupId": GARDEN, "groupName": "Garden", "revision": 3, "type": "DELIVER"})
 }
 
+/// `signal-cli` knows the number of Kuang itself.
 fn mention(aci: &str, start: usize) -> Value {
-    json!({"name": aci, "number": null, "uuid": aci, "start": start, "length": 1})
+    let number = (aci == KUANG_ACI).then_some(KUANG);
+    json!({"name": aci, "number": number, "uuid": aci, "start": start, "length": 1})
 }
 
 fn attachment(id: &str, mime: &str, name: Option<&str>) -> Value {
@@ -220,6 +222,13 @@ impl World {
 
     async fn connected(&self) {
         self.state(|state| matches!(state, State::Connected { .. })).await;
+    }
+
+    async fn hint(&self) -> String {
+        match self.state(|state| !matches!(state, State::Connected { hint: None, .. } | State::Starting)).await {
+            State::Connected { hint: Some(hint), .. } => hint,
+            other => panic!("{other:?}"),
+        }
     }
 
     async fn failing(&self) -> String {
@@ -1041,7 +1050,7 @@ async fn who_stays_unknown_is_named_with_what_to_do() {
     w.keep("hers.jpg", b"image");
     let image = json!([attachment("hers.jpg", "image/jpeg", None)]);
     w.say(&hidden(SENT_AT, json!({"message": "one", "attachments": image})));
-    let sentence = w.failing().await;
+    let sentence = w.hint().await;
     assert!(sentence.contains(ALICE_ACI) && sentence.contains("app.signal.owners"), "{sentence}");
     until(|| !w.attachments().join("hers.jpg").exists()).await;
     assert_eq!(w.saved().await, []);
@@ -1052,7 +1061,7 @@ async fn who_stays_unknown_is_named_with_what_to_do() {
     assert_eq!(w.made_of(&[hidden(SENT_AT + 1, json!({"message": "two"})), eve]).await, []);
     assert_eq!(w.asked("getUserStatus").len(), asked);
     // The last one has shown her number.
-    w.connected().await;
+    w.state(|state| matches!(state, State::Connected { hint: None, .. })).await;
 }
 
 #[tokio::test]
@@ -1061,6 +1070,8 @@ async fn what_waits_for_the_directory_outlives_the_server() {
     w.answer(&json!({"method": "getUserStatus", "silent": true}));
     w.say(&hidden(SENT_AT, json!({"message": "one"})));
     until(|| w.asked("getUserStatus").len() == 2).await;
+    let waiting = fs::metadata(w.data().join("signal/waiting.jsonl")).unwrap();
+    assert_eq!(waiting.permissions().mode() & 0o777, 0o600);
     w.signal().shutdown().await;
     assert_eq!(w.saved().await, []);
     directory(&w, ALICE_ACI);
@@ -1079,13 +1090,13 @@ async fn a_mention_of_an_aci_that_the_directory_did_not_give_waits_for_it() {
     w.write("numbers", &json!({KUANG: HER_PNI, ALICE: ALICE_ACI, BOB: BOB_ACI}).to_string());
     w.start();
     w.connected().await;
-    let of = |aci: &str, at: i64| {
-        bob(at, json!({"message": "\u{fffc} there?", "groupInfo": garden(), "mentions": [mention(aci, 0)]}))
-    };
+    let of = |aci: &str, at: i64| in_garden(at, "there?", &json!({"uuid": aci, "start": 0, "length": 1}));
     w.say(&of(KUANG_ACI, SENT_AT));
     until(|| w.asked("getUserStatus").len() >= 2).await;
     directory(&w, ALICE_ACI);
     assert_eq!(w.arrived(1).await[0].text, "there?");
+    // Once the number has come with it, the ACI is certain.
+    assert_eq!(w.made_of(&[in_garden(SENT_AT + 2, "and now?", &mention(KUANG_ACI, 0))]).await.len(), 1);
     let asked = w.asked("getUserStatus").len();
     assert_eq!(w.made_of(&[of(EVE_ACI, SENT_AT + 1)]).await, []);
     assert_eq!(w.asked("getUserStatus").len(), asked);
@@ -1139,4 +1150,125 @@ fn the_program_is_not_started_for_a_server_that_is_gone() {
     // As after the end of the parent, whose child then belongs to another process.
     let late = started(std::process::id() + 1);
     assert!(late.stdout.is_empty() && !late.status.success());
+}
+
+fn in_garden(at: i64, text: &str, mention: &Value) -> Value {
+    bob(at, json!({"message": format!("\u{fffc} {text}"), "groupInfo": garden(), "mentions": [mention]}))
+}
+
+fn texts(saved: &[Arrived]) -> Vec<&str> {
+    saved.iter().map(|message| message.text.as_str()).collect()
+}
+
+#[tokio::test]
+async fn a_later_message_does_not_overtake_one_that_waits() {
+    // As when `signal-cli` has learned the number from the first message.
+    let w = with_a_pni().await;
+    w.say(&hidden(SENT_AT, json!({"message": "one"})));
+    until(|| w.asked("getUserStatus").len() == 3).await;
+    w.say(&alice(SENT_AT + 1, json!({"message": "two"})));
+    assert_eq!(texts(&w.arrived(2).await), ["one", "two"]);
+
+    // As when somebody else mentions her.
+    let w = with_a_pni().await;
+    w.say(&hidden(SENT_AT, json!({"message": "one"})));
+    until(|| w.asked("getUserStatus").len() == 3).await;
+    let of_alice = json!({"uuid": ALICE_ACI, "number": ALICE, "start": 0, "length": 1});
+    w.say(&in_garden(SENT_AT, "is nice", &of_alice));
+    w.say(&hidden(SENT_AT + 1, json!({"message": "two"})));
+    assert_eq!(texts(&w.arrived(2).await), ["one", "two"]);
+
+    // As when a mention of Kuang is certain only with the second one.
+    let mut w = quiet().await;
+    w.write("numbers", &json!({KUANG: HER_PNI, ALICE: ALICE_ACI, BOB: BOB_ACI}).to_string());
+    w.start();
+    w.connected().await;
+    w.say(&in_garden(SENT_AT, "one", &json!({"uuid": KUANG_ACI, "start": 0, "length": 1})));
+    until(|| w.asked("getUserStatus").len() == 3).await;
+    w.say(&in_garden(SENT_AT + 1, "two", &mention(KUANG_ACI, 0)));
+    assert_eq!(texts(&w.arrived(2).await), ["one", "two"]);
+}
+
+#[tokio::test]
+async fn a_group_waits_as_a_whole_but_other_chats_do_not() {
+    let w = with_a_pni().await;
+    let mut of_alice = in_garden(SENT_AT, "one", &mention(KUANG_ACI, 0));
+    (of_alice["sourceUuid"], of_alice["sourceNumber"]) = (ALICE_ACI.into(), Value::Null);
+    w.say(&of_alice);
+    w.say(&in_garden(SENT_AT + 1, "two", &mention(KUANG_ACI, 0)));
+    w.say(&bob(SENT_AT + 2, json!({"message": "direct"})));
+    until(|| w.asked("getUserStatus").len() == 3).await;
+    assert_eq!(texts(&w.saved().await), ["direct"]);
+    directory(&w, ALICE_ACI);
+    let saved = w.arrived(3).await;
+    assert_eq!(texts(&saved), ["direct", "one", "two"]);
+    assert_eq!(saved[1].sender, ALICE);
+}
+
+#[tokio::test]
+async fn a_mention_that_somebody_makes_up_teaches_nothing() {
+    let made_up = json!({"uuid": HER_PNI, "start": 0, "length": 1});
+    let w = with_a_pni().await;
+    w.say(&in_garden(SENT_AT, "x", &made_up));
+    w.say(&bob(SENT_AT, json!({"message": "of Bob"})));
+    w.arrived(1).await;
+    w.say(&hidden(SENT_AT, json!({"message": "one"})));
+    until(|| w.asked("getUserStatus").len() >= 2).await;
+    directory(&w, ALICE_ACI);
+    assert_eq!(texts(&w.arrived(2).await), ["of Bob", "one"]);
+
+    let mut w = quiet().await;
+    w.write("numbers", &json!({KUANG: HER_PNI, ALICE: ALICE_ACI, BOB: BOB_ACI}).to_string());
+    w.start();
+    w.connected().await;
+    w.say(&in_garden(SENT_AT, "one", &made_up));
+    w.arrived(1).await;
+    w.say(&in_garden(SENT_AT + 1, "two", &json!({"uuid": KUANG_ACI, "start": 0, "length": 1})));
+    until(|| w.asked("getUserStatus").len() >= 2).await;
+    directory(&w, ALICE_ACI);
+    assert_eq!(texts(&w.arrived(2).await), ["one", "two"]);
+}
+
+#[tokio::test]
+async fn who_cannot_wait_is_named_too() {
+    let w = with_a_pni().await;
+    w.say(&hidden(SENT_AT, json!({"message": "x".repeat(300 << 10)})));
+    assert!(w.hint().await.contains(ALICE_ACI));
+
+    let w = with_a_pni().await;
+    let stranger = |n: usize| format!("77777777-7777-4777-8777-{n:012}");
+    for n in 1..=20 {
+        w.say(&envelope(Some(&stranger(n)), None, SENT_AT, json!({"message": "Hi"})));
+        until(|| w.asked("getUserStatus").len() > n).await;
+    }
+    w.state(|state| matches!(state, State::Connected { hint: Some(_), .. })).await;
+    let asked = w.asked("getUserStatus").len();
+    w.say(&hidden(SENT_AT, json!({"message": "one"})));
+    w.state(|state| matches!(state, State::Connected { hint: Some(hint), .. } if hint.contains(ALICE_ACI))).await;
+    assert_eq!(w.asked("getUserStatus").len(), asked);
+}
+
+#[tokio::test]
+async fn what_cannot_be_kept_for_the_directory_is_tried_again() {
+    let w = with_a_pni().await;
+    let in_the_way = w.data().join("signal/waiting.new");
+    fs::create_dir(&in_the_way).unwrap();
+    w.say(&hidden(SENT_AT, json!({"message": "one"})));
+    let sentence = w.failing().await;
+    assert!(sentence.contains("cannot be saved"), "{sentence}");
+    assert!(!w.data().join("signal/waiting.jsonl").exists());
+    fs::remove_dir(&in_the_way).unwrap();
+    w.connected().await;
+    assert!(w.data().join("signal/waiting.jsonl").exists());
+    directory(&w, ALICE_ACI);
+    assert_eq!(texts(&w.arrived(1).await), ["one"]);
+}
+
+#[tokio::test]
+async fn a_version_between_two_releases_is_taken() {
+    let mut w = quiet().await;
+    w.write("mode", "version 0.14.12-SNAPSHOT");
+    w.start();
+    w.state(|state| !matches!(state, State::Starting)).await;
+    assert!(matches!(w.signal().state(), State::Connected { .. }), "{:?}", w.signal().state());
 }

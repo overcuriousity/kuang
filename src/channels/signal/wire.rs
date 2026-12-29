@@ -43,10 +43,10 @@ pub(super) struct People {
     pub groups: Vec<String>,
     pub own_aci: Option<String>,
     /// The listed number of a UUID. Whoever hides the number is known by nothing else. The directory gives the PNI,
-    /// without saying so, for somebody whom `signal-cli` does not know yet. That does no harm here, because what comes
-    /// from people has only their ACI.
+    /// without saying so, for somebody whom `signal-cli` does not know yet. That does no harm here, because the
+    /// sender of what comes has only an ACI.
     pub numbers: HashMap<String, String>,
-    /// The numbers, listed or the own one, that something has come with the ACI of.
+    /// The numbers, listed or the own one, whose ACI is certain.
     pub seen: HashSet<String>,
 }
 
@@ -79,20 +79,34 @@ impl People {
         }
     }
 
-    /// Learns from what has come, where a UUID is always an ACI.
-    pub fn see(&mut self, envelope: &Envelope) {
-        for Person { aci, number } in std::iter::once(envelope.sender()).chain(envelope.mentioned()) {
-            let Some(aci) = aci else { continue };
-            if let Some(number) = number.filter(|number| self.all_numbers().contains(number)) {
-                self.seen.remove(&number);
-                self.learn(&number, aci);
-                self.seen.insert(number);
-            } else if self.own_aci.as_ref() == Some(&aci) {
-                self.seen.insert(self.account.clone());
-            } else if let Some(number) = self.numbers.get(&aci) {
-                self.seen.insert(number.clone());
-            }
+    /// Learns from what has come, and says whether it was something new. The UUID of a sender is their ACI, and a
+    /// number beside a UUID is what `signal-cli` knows itself. But whoever mentions somebody chooses the UUID, which
+    /// can be a PNI that the directory gave, so alone it says nothing.
+    pub fn see(&mut self, envelope: &Envelope) -> bool {
+        let mut is_new = false;
+        let sender = envelope.sender();
+        let known = sender.aci.as_ref().filter(|_| sender.number.is_none()).and_then(|aci| self.number_of(aci));
+        if let Some(number) = known {
+            is_new |= self.seen.insert(number);
         }
+        for Person { aci, number } in std::iter::once(sender).chain(envelope.mentioned()) {
+            let (Some(aci), Some(number)) = (aci, number) else { continue };
+            if !self.all_numbers().contains(&number) {
+                continue;
+            }
+            let was_seen = self.seen.remove(&number);
+            is_new |= !was_seen || self.number_of(&aci).as_ref() != Some(&number);
+            self.learn(&number, aci);
+            self.seen.insert(number);
+        }
+        is_new
+    }
+
+    fn number_of(&self, uuid: &str) -> Option<String> {
+        if self.own_aci.as_deref() == Some(uuid) {
+            return Some(self.account.clone());
+        }
+        self.numbers.get(uuid).cloned()
     }
 
     /// With what else is known for certain.
@@ -243,6 +257,15 @@ impl Data {
 impl Envelope {
     fn mentioned(&self) -> impl Iterator<Item = Person> {
         self.data_message.iter().flat_map(Data::mentioned)
+    }
+
+    /// The same for all messages of a chat, as far as they say it.
+    pub fn chat(&self) -> Option<String> {
+        let data = self.data_message.as_ref()?;
+        match &data.group_info {
+            Some(group) => Some(format!("group:{}", group.group_id)),
+            None => self.sender().id().map(|id| format!("user:{id}")),
+        }
     }
 
     pub fn is_to_be_seen_once(&self) -> bool {

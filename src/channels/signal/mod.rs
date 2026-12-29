@@ -8,7 +8,7 @@ mod held;
 mod rpc;
 mod wire;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read};
@@ -21,6 +21,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
+use oc_kit::OcError;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -36,9 +37,9 @@ use crate::config::{self, TrustNewIdentities};
 use crate::error::Error;
 use crate::service::Service;
 use crate::store::Chat;
-use held::Held;
+use held::{Held, Message};
 use rpc::{Complaint, End, NoResult, Process, Rpc, Said};
-use wire::{Envelope, Failure, Given, Incoming, People, Person, Refusal, Status};
+use wire::{Doubt, Envelope, Failure, Given, Incoming, People, Person, Refusal, Status};
 
 pub use rpc::become_program;
 
@@ -93,7 +94,7 @@ struct Inner {
     /// Whether the directory has answered.
     is_asked: Mutex<bool>,
     held: Mutex<Held>,
-    /// The first message has begun to wait.
+    /// A message has begun to wait.
     has_held: Notify,
     health: Mutex<Health>,
     /// There once messages are taken.
@@ -161,7 +162,7 @@ impl Signal {
             ..People::default()
         };
         let inner = Arc::new(Inner {
-            held: Mutex::new(Held::new(parts.data.join(FOLDER))),
+            held: Mutex::new(Held::new(&parts.data.join(FOLDER))),
             folder: parts.data.join(FOLDER),
             parts,
             config,
@@ -213,13 +214,13 @@ impl Inner {
             let people = lock(&self.people);
             people.is_anybody_unseen() && people.listed(&person).is_none()
         };
-        if let Some(aci) = health.unknown.as_ref().filter(is_in_doubt) {
-            return State::Failing(format!(
+        let hint = health.unknown.as_ref().filter(is_in_doubt).map(|aci| {
+            format!(
                 "Somebody who hides the number has written and was not answered. If it was you, add \"{aci}\" to \
                  app.signal.owners and start Kuang again."
-            ));
-        }
-        State::Connected { since }
+            )
+        });
+        State::Connected { since, hint }
     }
 
     /// A command for `signal-cli` that the owner can copy.
@@ -246,7 +247,6 @@ impl Inner {
     }
 
     async fn run(self: Arc<Self>, stopping: CancellationToken) {
-        self.restore_held().await;
         let mut failures: u32 = 0;
         while !stopping.is_cancelled() {
             let began = Instant::now();
@@ -279,6 +279,7 @@ impl Inner {
             Ok(process) => process,
             Err(error) => return format!("signal-cli could not be started: {error}."),
         };
+        self.restore_held().await;
         let mut broken = self.talk(&mut process, stopping).await;
         let patience = if matches!(broken, Broken::Ended) { PATIENCE } else { Duration::ZERO };
         *lock(&self.link) = None;
@@ -361,7 +362,7 @@ impl Inner {
                         *lock(&self.link) = Some(rpc.clone());
                         lock(&self.health).phase = Phase::Connected(OffsetDateTime::now_utc());
                         tracing::info!("connected to Signal");
-                        self.settle(stopping).await;
+                        self.settle(None, stopping).await;
                     }
                     // What it has said is read to the end all the same.
                     Err(Broken::Ended) => {
@@ -376,7 +377,7 @@ impl Inner {
                     Err(error) => return Broken::Said(format!("signal-cli cannot be understood: {error}.")),
                 },
                 () = &mut upkeep, if is_ready && !is_closed => {
-                    self.settle(stopping).await;
+                    self.settle(None, stopping).await;
                     upkeep.set(self.ask_again(&rpc));
                 }
                 // Something that it has started may hold the pipe open.
@@ -399,7 +400,9 @@ impl Inner {
                 return Err(Broken::Said(sentence.to_owned()));
             }
         };
-        let numbers: Vec<u32> = version.split('.').map_while(|part| part.parse().ok()).collect();
+        // As in `0.14.12-SNAPSHOT`.
+        let digits = |part: &str| part.split(|c: char| !c.is_ascii_digit()).next().and_then(|part| part.parse().ok());
+        let numbers: Vec<u32> = version.split('.').map_while(digits).collect();
         if !numbers.is_empty() && numbers[..] < OLDEST[..] {
             return Err(Broken::Said(format!("signal-cli {version} is too old; install version 0.14.9 or later.")));
         }
@@ -434,7 +437,7 @@ impl Inner {
 
     async fn ask(&self, rpc: &Rpc) -> Asked {
         let numbers = lock(&self.people).all_numbers();
-        let waiting = lock(&self.held).len();
+        lock(&self.held).begin_ask();
         let asked = match timeout(SETUP_LIMIT, rpc.call("getUserStatus", json!({ "recipient": numbers }))).await {
             Ok(Ok(answer)) => {
                 self.learn(answer);
@@ -444,20 +447,21 @@ impl Inner {
             Ok(Err(NoResult::Refused(refusal))) if refusal.failure() == Failure::Network => return Asked::Unreachable,
             Ok(Err(NoResult::Refused(_))) | Err(_) => Asked::Refused,
         };
-        lock(&self.held).count_ask(waiting);
+        lock(&self.held).count_ask();
         asked
     }
 
     /// Returns when the directory was asked for messages that wait, or has answered for the first time. Lines are read
     /// meanwhile, because the answer is one of them.
     async fn ask_again(&self, rpc: &Rpc) {
-        let mut least = Duration::ZERO;
+        let began = Instant::now();
+        let mut earliest = began;
         loop {
-            let for_messages = lock(&self.held).pause().map(|pause| pause.max(least));
-            let pause = for_messages.or_else(|| (!*lock(&self.is_asked)).then_some(DIRECTORY_AGAIN));
+            let for_messages = lock(&self.held).next_ask().map(|at| at.max(earliest));
+            let at = for_messages.or_else(|| (!*lock(&self.is_asked)).then(|| began.max(earliest) + DIRECTORY_AGAIN));
             let over = async {
-                match pause {
-                    Some(pause) => sleep(pause).await,
+                match at {
+                    Some(at) => sleep_until(at).await,
                     None => std::future::pending().await,
                 }
             };
@@ -467,7 +471,7 @@ impl Inner {
             }
             match self.ask(rpc).await {
                 Asked::Answered | Asked::Refused => return,
-                Asked::Unreachable => least = UNREACHABLE_PAUSE,
+                Asked::Unreachable => earliest = Instant::now() + UNREACHABLE_PAUSE,
                 Asked::Gone => std::future::pending().await,
             }
         }
@@ -494,68 +498,84 @@ impl Inner {
         }
     }
 
-    fn is_in_doubt(&self, envelope: &Envelope) -> bool {
-        let Some(doubt) = envelope.doubt(&lock(&self.people)) else { return false };
-        let mut held = lock(&self.held);
-        let is_stranger = doubt.sender.is_some_and(|aci| held.is_unknown(&aci));
+    /// Nothing if it is clear, or has stayed unclear, whom the message is from and for.
+    fn doubt(&self, envelope: &Envelope) -> Option<Doubt> {
+        let doubt = envelope.doubt(&lock(&self.people))?;
+        let held = lock(&self.held);
+        let is_stranger = doubt.sender.as_ref().is_some_and(|aci| held.is_unknown(aci));
         let is_for_others = !doubt.mentioned.is_empty() && doubt.mentioned.iter().all(|aci| held.is_unknown(aci));
-        !is_stranger && !is_for_others && held.may_ask()
+        (!is_stranger && !is_for_others).then_some(doubt)
     }
 
-    /// False if there is no room. If the disk refuses, the message is kept in memory only.
-    async fn hold(&self, line: &[u8]) -> bool {
+    /// If the disk still refuses at a shutdown, the message is in memory only.
+    async fn hold(&self, message: Message, stopping: &CancellationToken) {
+        lock(&self.held).add(message);
+        self.has_held.notify_one();
+        self.save_held(stopping).await;
+    }
+
+    async fn save_held(&self, stopping: &CancellationToken) {
         let (file, content) = {
-            let mut held = lock(&self.held);
-            if !held.has_room(line) {
-                return false;
-            }
-            held.add(line);
-            if held.len() == 1 {
-                self.has_held.notify_one();
-            }
-            (held.file(), held.content())
+            let held = lock(&self.held);
+            (held.file(), Arc::new(held.content()))
         };
-        if let Err(error) = held::write(&file, &content).await {
-            tracing::error!(%error, "a message from Signal that waits for the directory could not be saved");
-        }
-        true
+        let write = || {
+            let (file, content) = (file.clone(), Arc::clone(&content));
+            let written = tokio::task::spawn_blocking(move || held::write(&file, &content));
+            async { written.await.map_err(io::Error::other).flatten().map_err(|e| OcError::internal(e).into()) }.boxed()
+        };
+        self.keep_trying(write, stopping).await;
     }
 
+    /// At each start of the program, because a panic loses what is in memory.
     async fn restore_held(&self) {
         let file = lock(&self.held).file();
-        match tokio::fs::read(file).await {
-            Ok(content) => lock(&self.held).restore(&content),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => tracing::error!(%error, "messages from Signal that wait for the directory cannot be read"),
-        }
+        let content = match tokio::fs::read(file).await {
+            Ok(content) => content,
+            Err(error) if error.kind() == ErrorKind::NotFound => return,
+            Err(error) => {
+                tracing::error!(%error, "messages from Signal that wait for the directory cannot be read");
+                return;
+            }
+        };
+        let messages = held::whole_lines(&content).filter_map(|line| {
+            let chat = received(line)?.envelope.chat()?;
+            Some(Message::new(line.to_vec(), chat, true))
+        });
+        lock(&self.held).put(messages.collect());
     }
 
-    /// Takes the messages whose sender is known by now, and those that have waited long enough.
-    async fn settle(&self, stopping: &CancellationToken) {
+    /// Takes the messages whose sender is known by now, those that have waited long enough, and all of the chat `now`.
+    /// The others of a chat stay behind the first one that goes on waiting.
+    async fn settle(&self, now: Option<&str>, stopping: &CancellationToken) {
         let waiting = lock(&self.held).take();
         let before = waiting.len();
-        let mut left = Vec::new();
+        let mut messages = Vec::with_capacity(before);
         for message in waiting {
             let Some(incoming) = received(&message.line) else { continue };
             lock(&self.people).see(&incoming.envelope);
-            if message.is_due() || !lock(&self.held).may_ask() {
+            messages.push((message, incoming));
+        }
+        let (mut left, mut chats) = (Vec::new(), HashSet::new());
+        for (mut message, incoming) in messages {
+            if chats.contains(&message.chat) {
+                left.push(message);
+                continue;
+            }
+            if message.is_due() || now == Some(&*message.chat) || !lock(&self.held).may_ask() {
                 self.give_up(&incoming.envelope);
             }
-            if self.is_in_doubt(&incoming.envelope) || !self.take(&incoming, stopping).await {
+            message.is_in_doubt = self.doubt(&incoming.envelope).is_some();
+            if message.is_in_doubt || !self.take(&incoming, stopping).await {
+                chats.insert(message.chat.clone());
                 left.push(message);
             }
         }
-        if left.len() == before {
-            return lock(&self.held).put_back(left);
-        }
-        let (file, content) = {
-            let mut held = lock(&self.held);
-            held.put_back(left);
-            (held.file(), held.content())
-        };
-        // Then they are taken once more after the next start, and known by their events.
-        if let Err(error) = held::write(&file, &content).await {
-            tracing::error!(%error, "it could not be saved which messages from Signal still wait for the directory");
+        let is_changed = left.len() != before;
+        lock(&self.held).put(left);
+        // If that fails, they are taken once more after the next start, and known by their events.
+        if is_changed {
+            self.save_held(stopping).await;
         }
     }
 
@@ -588,13 +608,37 @@ impl Inner {
         match serde_json::from_value::<Given>(params) {
             Ok(given) => {
                 let incoming = given.incoming();
-                lock(&self.people).see(&incoming.envelope);
-                if !self.is_in_doubt(&incoming.envelope) || !self.hold(line).await {
-                    self.take(&incoming, stopping).await;
-                }
+                self.receive(line, &incoming, stopping).await;
             }
             Err(_) => tracing::warn!("a message from Signal has a form that Kuang does not know, and was left out"),
         }
+    }
+
+    /// Takes the message, or lets it wait. In a chat, none overtakes another.
+    async fn receive(&self, line: &[u8], incoming: &Incoming, stopping: &CancellationToken) {
+        let envelope = &incoming.envelope;
+        let is_new = lock(&self.people).see(envelope);
+        if is_new && !lock(&self.held).is_empty() {
+            self.settle(None, stopping).await;
+        }
+        if let Some(chat) = envelope.chat() {
+            let is_in_doubt = self.doubt(envelope).is_some();
+            let is_for_kuang = envelope.message(&lock(&self.people)).is_some();
+            let (waits, has_room) = {
+                let mut held = lock(&self.held);
+                (is_in_doubt && held.may_ask() || is_for_kuang && held.has_of(&chat), held.has_room(line))
+            };
+            if waits && has_room {
+                return self.hold(Message::new(line.to_vec(), chat, is_in_doubt), stopping).await;
+            }
+            if waits {
+                self.settle(Some(&chat), stopping).await;
+            }
+            if let Some(Doubt { sender: Some(aci), .. }) = self.doubt(envelope) {
+                lock(&self.health).unknown = Some(aci);
+            }
+        }
+        self.take(incoming, stopping).await;
     }
 
     /// Returns once the message is saved or is none for Kuang, because it does not come again. False if it was given up.
@@ -638,14 +682,26 @@ impl Inner {
         self.save(arrived, old.as_deref(), stopping).await
     }
 
-    /// Tries until it has worked, or until the program would be killed at a shutdown.
     async fn save(&self, arrived: Arrived, old_address: Option<&str>, stopping: &CancellationToken) -> bool {
-        let save = async || -> Result<(), Error> {
-            if let Some(old) = old_address {
-                self.parts.service.parts().store.readdress(SIGNAL, old, &arrived.address).await?;
+        let arrived = &arrived;
+        let save = || {
+            async move {
+                if let Some(old) = old_address {
+                    self.parts.service.parts().store.readdress(SIGNAL, old, &arrived.address).await?;
+                }
+                self.parts.service.arrived(SIGNAL, vec![arrived.clone()], None).await.map(|_| ())
             }
-            self.parts.service.arrived(SIGNAL, vec![arrived.clone()], None).await.map(|_| ())
+            .boxed()
         };
+        self.keep_trying(save, stopping).await
+    }
+
+    /// Tries until it has worked, or until the program would be killed at a shutdown.
+    async fn keep_trying<'a>(
+        &self,
+        save: impl Fn() -> BoxFuture<'a, Result<(), Error>>,
+        stopping: &CancellationToken,
+    ) -> bool {
         let keep_trying = async {
             let mut pause = Duration::from_millis(100);
             while let Err(error) = save().await {
