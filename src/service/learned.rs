@@ -127,6 +127,11 @@ pub enum Touched {
 }
 
 impl Service {
+    /// Why a request to the embeddings endpoint has failed, if one did since the start.
+    pub(crate) fn embeddings_failure(&self) -> Option<String> {
+        self.parts.embedder.as_ref().and_then(|embedder| embedder.failure().map(str::to_owned))
+    }
+
     /// Nothing when memory and skills are off.
     pub(super) async fn index_status(&self) -> Result<Option<IndexStatus>, Error> {
         let ServiceParts { store, settings, embedder, .. } = &*self.parts;

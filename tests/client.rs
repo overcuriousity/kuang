@@ -462,7 +462,9 @@ async fn the_owner_sees_the_whole_call_and_decides_in_the_terminal() {
         let whole = shown.replace("\n| ", "");
         assert!(whole.contains(&format!("{} \\u{{202e}}end\"", "x".repeat(200))), "{shown}");
         assert!(shown.contains(&format!("\n| {}\n| ", "x".repeat(78))), "{shown}");
-        assert!(shown.contains("\nAllow execute_shell echo made # xxx"), "{shown}");
+        // The rest of the question does not begin at the left edge.
+        let question = format!("\nAllow execute_shell echo made # {}\n  xxx", "x".repeat(48));
+        assert!(shown.contains(&question), "{shown}");
         assert!(shown.contains(&format!("… {mark}\nWell.\n")), "{shown}");
         let run = s.json("/api/v1/threads/1/messages").await.as_array().unwrap().last().unwrap()["run"].clone();
         let steps = s.json(&format!("/api/v1/runs/{run}")).await["steps"].clone();

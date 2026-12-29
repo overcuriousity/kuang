@@ -48,18 +48,30 @@ pub(super) fn local(time: OffsetDateTime, timezone: &str) -> String {
     format!("{} {name}", shown(time, timezone, "%Y-%m-%d %H:%M"))
 }
 
-/// Rows below each other. The last column is as long as it is.
+/// Rows below each other, for stdout. The last column wraps below itself.
 pub(super) fn aligned<const COLUMNS: usize>(rows: &[[String; COLUMNS]]) -> String {
+    table(rows, columns(&io::stdout()))
+}
+
+fn table<const COLUMNS: usize>(rows: &[[String; COLUMNS]], columns: Option<usize>) -> String {
     let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or_default();
     let mut widths: [usize; COLUMNS] = std::array::from_fn(width);
     if let Some(last) = widths.last_mut() {
         *last = 0;
     }
+    let before_last = widths.iter().sum::<usize>() + 2 * COLUMNS.saturating_sub(1);
     let line = |row: &[String; COLUMNS]| {
         let cells: Vec<String> = row.iter().zip(widths).map(|(cell, width)| format!("{cell:<width$}")).collect();
-        format!("{}\n", cells.join("  "))
+        format!("{}\n", hanging(&cells.join("  "), before_last, columns))
     };
     rows.iter().map(line).collect()
+}
+
+/// One line with text of the model in it. Where it wraps it goes on further in, so that no row looks like a line of
+/// Kuang. The terminal would begin what it wraps itself at the left edge.
+fn hanging(line: &str, indent: usize, columns: Option<usize>) -> String {
+    let indent = columns.map_or(indent, |columns| indent.min(columns / 2));
+    wrapped(line, 0, indent, columns).join(&format!("\n{:indent$}", ""))
 }
 
 /// A text that the owner has to judge, for stdout, with nothing hidden.
@@ -71,29 +83,42 @@ pub(super) fn quoted(text: &str) -> String {
 /// it wraps itself.
 fn barred(text: &str, columns: Option<usize>) -> String {
     const MARK: &str = "| ";
-    let mut rows = String::new();
-    for line in text.lines() {
-        rows.push_str(MARK);
-        let mut at = MARK.len();
-        for c in line.chars() {
-            let after = |at: usize| match c {
-                '\t' => (at / 8 + 1) * 8,
-                // From here on there are characters that take two columns.
-                '\u{1100}'.. => at + 2,
-                _ => at + 1,
-            };
-            if at > MARK.len() && columns.is_some_and(|columns| after(at) > columns) {
-                rows.push('\n');
-                rows.push_str(MARK);
-                at = MARK.len();
-            }
-            rows.push(c);
-            at = after(at);
+    let rows = text.lines().flat_map(|line| wrapped(line, MARK.len(), MARK.len(), columns));
+    rows.map(|row| format!("{MARK}{row}\n")).collect()
+}
+
+/// In a narrower terminal, wrapping would leave nothing that can be read.
+const NARROWEST: usize = 10;
+
+/// The rows of a line of which the first begins `first` columns from the left and the others `later`. No mark is parted
+/// from the letter that it stands on.
+fn wrapped(line: &str, first: usize, later: usize, columns: Option<usize>) -> Vec<String> {
+    #[expect(clippy::expect_used, reason = "the pattern is a constant and used by a test")]
+    static LETTER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s).[\p{M}\x{200C}\x{200D}\x{FE0F}]*").expect("a valid pattern"));
+    // A mark is counted too, because some terminals give it a column.
+    let after = |at: usize, c: char| match c {
+        '\t' => (at / 8 + 1) * 8,
+        // From here on there are characters that take two columns.
+        '\u{1100}'.. => at + 2,
+        _ => at + 1,
+    };
+    let columns = columns.filter(|columns| *columns >= NARROWEST);
+    let (mut rows, mut row, mut at) = (Vec::new(), String::new(), first);
+    for letter in LETTER.find_iter(line).map(|found| found.as_str()) {
+        if !row.is_empty() && columns.is_some_and(|columns| letter.chars().fold(at, after) > columns) {
+            rows.push(std::mem::take(&mut row));
+            at = later;
         }
-        rows.push('\n');
+        row.push_str(letter);
+        at = letter.chars().fold(at, after);
     }
+    rows.push(row);
     rows
 }
+
+/// Of what wraps in a sentence.
+const INDENT: usize = 2;
 
 /// How wide the terminal is. Nothing when the output goes elsewhere.
 fn columns(output: &(impl IsTerminal + AsFd)) -> Option<usize> {
@@ -252,7 +277,9 @@ impl Screen {
         self.end_line();
         // Typed before the question was there, so not an answer to it.
         let _ = termios::tcflush(io::stdin(), QueueSelector::IFlush);
-        self.tell(&format!("{}Allow {}? [y/N] ", visible(input, why, columns(&io::stderr())), call(line)));
+        let columns = columns(&io::stderr());
+        let question = hanging(&format!("Allow {}? [y/N] ", call(line)), INDENT, columns);
+        self.tell(&format!("{}{question}", visible(input, why, columns)));
         self.cursor = Cursor::InNotice;
     }
 
@@ -267,10 +294,12 @@ impl Screen {
         takes_messages: bool,
     ) {
         self.end_line();
-        let input = input.map(|(input, why)| visible(input, why, columns(&io::stderr()))).unwrap_or_default();
+        let columns = columns(&io::stderr());
+        let input = input.map(|(input, why)| visible(input, why, columns)).unwrap_or_default();
+        let wants = hanging(&format!("{who} wants to run: {}", call(line)), INDENT, columns);
         let others = if takes_messages { "; any other line is a message" } else { "" };
         let how = format!("Answer y {step} or n {step}{others}.");
-        self.tell(&format!("{input}{who} wants to run: {}\n{how}\n", call(line)));
+        self.tell(&format!("{input}{wants}\n{how}\n"));
     }
 
     /// To be called after a typed line, whose Enter has moved the cursor.
@@ -443,17 +472,40 @@ mod tests {
     #[test]
     fn every_row_of_a_text_is_marked_also_where_it_wraps() {
         for (text, columns, rows) in [
-            ("abcdefgh\n\nij", Some(6), "| abcd\n| efgh\n| \n| ij\n"),
-            ("abcdefgh\nij", None, "| abcdefgh\n| ij\n"),
-            ("a      Kuang", Some(9), "| a      \n| Kuang\n"),
+            ("abcdefghijkl\n\nmn", Some(10), "| abcdefgh\n| ijkl\n| \n| mn\n"),
+            ("abcdefghijkl\nmn", None, "| abcdefghijkl\n| mn\n"),
+            ("a       Kuang", Some(10), "| a       \n| Kuang\n"),
             // Two columns each, and up to the next stop.
-            ("漢字漢", Some(6), "| 漢字\n| 漢\n"),
-            ("a\tb", Some(8), "| a\t\n| b\n"),
-            // Narrower than anything fits.
-            ("ab", Some(1), "| a\n| b\n"),
+            ("漢字漢字漢", Some(10), "| 漢字漢字\n| 漢\n"),
+            ("a\tbcd", Some(10), "| a\tbc\n| d\n"),
+            // Where each mark could take a column of its own, but none is parted from its letter.
+            ("abcdefge\u{301}\u{302}h", Some(10), "| abcdefg\n| e\u{301}\u{302}h\n"),
+            (
+                "e\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}h",
+                Some(10),
+                "| e\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\n| h\n",
+            ),
+            // Too narrow for more than a few letters in each row.
+            ("abcdefghijkl\nmn", Some(9), "| abcdefghijkl\n| mn\n"),
         ] {
             assert_eq!(barred(text, columns), rows, "{text:?} in {columns:?}");
         }
+    }
+
+    #[test]
+    fn a_line_that_wraps_goes_on_further_in() {
+        assert_eq!(hanging("Allow rm abcdef? ", 2, Some(10)), "Allow rm a\n  bcdef? ");
+        assert_eq!(hanging("Allow rm abcdef? ", 2, None), "Allow rm abcdef? ");
+        assert_eq!(hanging("Allow rm abcdef? ", 2, Some(9)), "Allow rm abcdef? ");
+        // There has to be room for the text.
+        assert_eq!(hanging("0123456789abcdef", 40, Some(10)), "0123456789\n     abcde\n     f");
+    }
+
+    #[test]
+    fn the_last_column_of_a_table_wraps_below_itself() {
+        let rows = [["NO", "TEXT"], ["7", "Kuang says yes"]].map(|row| row.map(str::to_owned));
+        assert_eq!(table(&rows, Some(12)), "NO  TEXT\n7   Kuang sa\n    ys yes\n");
+        assert_eq!(table(&rows, None), "NO  TEXT\n7   Kuang says yes\n");
     }
 
     #[test]

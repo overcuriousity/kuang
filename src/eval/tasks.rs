@@ -22,8 +22,9 @@ use expect::{Spec, specs};
 
 pub const SECONDS: u32 = 600;
 /// Those that a task can need.
-const TOOLS: [&str; 7] =
-    ["execute_shell", "read_file", "write_file", "worker_delegation", "task", "append_memory", "skill"];
+const TOOLS: [&str; 5] = ["execute_shell", "read_file", "write_file", "worker_delegation", "task"];
+/// The same, where memory is on.
+const MEMORY_TOOLS: [&str; 3] = ["append_memory", "recall", "skill"];
 
 #[derive(Debug, Args)]
 pub struct Options {
@@ -39,6 +40,7 @@ pub struct Options {
     checks: Sides,
     /// Whether Kuang has memories and skills and the tools for them, whatever the configuration says. `both` works as
     /// for --checks. With `both` for each, every task is done in four ways, which the table shows in two parts.
+    /// A tool that app.tools denies stays denied.
     #[arg(long, value_enum, default_value_t = Sides::On)]
     memory: Sides,
     /// The backend to measure instead of those of app.roles.base. Other roles stay as they are configured.
@@ -110,6 +112,8 @@ pub fn order(tasks: usize, repeat: usize, variants: usize) -> Vec<(usize, usize)
 struct Report {
     /// The backends of every role that is asked, in their order.
     roles: BTreeMap<&'static str, Vec<Model>>,
+    /// The model that finds memories and skills by their meaning. Without one, or with memory off, words alone do.
+    embeddings: Option<String>,
     repeat: u32,
     seconds: u32,
     tasks: Vec<Done>,
@@ -157,6 +161,9 @@ struct Single {
     /// Answers that no judge has given a usable verdict on.
     unknown: u32,
     declined: u32,
+    /// Why words alone had to do in a search for memories or skills.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    embeddings_error: Option<String>,
     failures: Vec<String>,
 }
 
@@ -189,7 +196,7 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
     let probed: &[&[String]] = if is_checked { &[&roles.base, &roles.checks] } else { &[&roles.base] };
 
     let mut done: Vec<Vec<Vec<Measured>>> = vec![vec![Vec::new(); variants.len()]; specs.len()];
-    let mut ended_early = bench.check(probed, options.memory != Sides::Off).await.err().map(|error| error.to_string());
+    let mut ended_early = bench.check(probed).await.err().map(|error| error.to_string());
     for (index, (task, variant)) in order.iter().enumerate() {
         if ended_early.is_some() {
             break;
@@ -270,15 +277,24 @@ fn announce(bench: &Bench, specs: &[Spec], options: &Options, variants: &[Varian
         let (model, host) = (embedder.model(), embedder.host());
         eprintln!("Memories and skills, and what is searched for, go to {model} at {host}.");
     }
-    let with = |permission| -> Vec<&str> {
-        TOOLS.into_iter().filter(|tool| settings.tools.get(*tool) == Some(&permission)).collect()
+    let all = [&TOOLS[..], &MEMORY_TOOLS].concat();
+    let groups: &[(&str, &[&str])] = match options.memory {
+        Sides::On => &[("", &all)],
+        Sides::Off => &[("", &TOOLS)],
+        Sides::Both => &[("", &TOOLS), ("With memory on, ", &MEMORY_TOOLS)],
     };
-    let (asks, denies) = (with(Permission::Ask), with(Permission::Deny));
-    if !asks.is_empty() {
-        eprintln!("app.tools asks before {}; here every such call is declined.", asks.join(", "));
-    }
-    if !denies.is_empty() {
-        eprintln!("app.tools denies {}, so tasks that need that fail.", denies.join(", "));
+    for (when, tools) in groups {
+        let with = |permission| -> String {
+            let tools = tools.iter().copied().filter(|tool| settings.tools.get(*tool) == Some(&permission));
+            tools.collect::<Vec<_>>().join(", ")
+        };
+        let (asks, denies) = (with(Permission::Ask), with(Permission::Deny));
+        if !asks.is_empty() {
+            eprintln!("{when}app.tools asks before {asks}; here every such call is declined.");
+        }
+        if !denies.is_empty() {
+            eprintln!("{when}app.tools denies {denies}, so tasks that need that fail.");
+        }
     }
     Ok(())
 }
@@ -345,7 +361,8 @@ fn report(
         task: spec.name.clone(),
         results: variants.iter().zip(rows).map(|(variant, runs)| row(variant, runs)).collect(),
     });
-    Report { roles, repeat: options.repeat, seconds: options.seconds, tasks: tasks.collect(), ended_early }
+    let embeddings = bench.embedder().filter(|_| options.memory != Sides::Off).map(|one| one.model().to_owned());
+    Report { roles, embeddings, repeat: options.repeat, seconds: options.seconds, tasks: tasks.collect(), ended_early }
 }
 
 fn row(variant: &Variant, runs: Vec<Measured>) -> Row {
@@ -369,6 +386,7 @@ fn row(variant: &Variant, runs: Vec<Measured>) -> Row {
                 flagged: run.cost.flagged,
                 unknown: run.cost.unknown,
                 declined: run.declined,
+                embeddings_error: run.embeddings_error,
                 failures: run.failures,
             })
             .collect(),
@@ -400,6 +418,7 @@ fn written(report: &Report, variants: &[Variant]) -> String {
         let models: Vec<String> = models.iter().map(|one| format!("{} ({})", one.model, one.backend)).collect();
         let _ = writeln!(text, "{what}: {}.", models.join(", or if that fails "));
     }
+    let _ = writeln!(text, "Embeddings: {}.", report.embeddings.as_deref().unwrap_or("none"));
     text.push_str(
         "\nSeconds and tokens are medians of all runs of a task, also of those that failed or were stopped, and tokens \
          include those of the checks. The other columns count over all runs together.\n",
@@ -415,6 +434,16 @@ fn written(report: &Report, variants: &[Variant]) -> String {
     if without_memory && !failing.is_empty() {
         let names = failing.join(", ");
         let _ = writeln!(text, "These need memory, so they are expected to fail with memory off: {names}.");
+    }
+    let remembering = report.tasks.iter().flat_map(|done| &done.results).filter(|row| row.switches[MEMORY.name]);
+    let runs: Vec<&Single> = remembering.flat_map(|row| &row.runs).collect();
+    let errors: Vec<&str> = runs.iter().filter_map(|run| run.embeddings_error.as_deref()).collect();
+    if let Some(why) = errors.first() {
+        let (failed, runs) = (errors.len(), count(number(runs.len()), "run"));
+        let _ = writeln!(
+            text,
+            "In {failed} of {runs} with memory, words alone had to do, because an embeddings request failed: {why}"
+        );
     }
     if sum(|row| row.flagged) > 0 {
         text.push_str("Flagged are answers that a check still says something against at the end.\n");

@@ -70,7 +70,7 @@ A memory is one fact about the owner. A skill is a procedure under a name, with 
 
 `src/service/learned.rs` is what the owner can do with both. The pages, the API and through that the terminal use it.
 
-- What waits is shown whole, with the reason that holds: through `visible` on a page and `quoted` in the terminal. A new reason for a version needs an entry in `WhyItWaits`.
+- What waits is shown whole, with the reason that holds: through `visible` on a page and `quoted` in the terminal. Other text of the model in the terminal stands in a table (`aligned`) or a line (`hanging`), so that none of its rows begins at the left edge. A new reason for a version needs an entry in `WhyItWaits`.
 - Who approves names the number of a memory, or a skill and the number of a version, and never only the skill. For a version it is also the one in use that it was compared with (`Store::approve_version_over`). If either has changed by then, nothing is approved.
 - `Store::waiting` is made for each chat page, so it stays small.
 - When a memory that a merge has put in place goes, the others stay `replaced`. So the notice after such a change offers `Store::undo_with_merge`, which undoes both or neither.

@@ -1,5 +1,6 @@
 //! The client for the endpoint that turns texts into vectors.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::header::HeaderMap;
@@ -24,6 +25,8 @@ pub struct Embedder {
     /// With the dimensions if they are set, because the same model gives other vectors with others.
     model: String,
     redactor: Redactor,
+    /// Why a request has failed, the first time that one did.
+    failure: OnceLock<String>,
 }
 
 impl Embedder {
@@ -43,12 +46,24 @@ impl Embedder {
             Some(dimensions) => format!("{}@{dimensions}", settings.model),
             None => settings.model.clone(),
         };
-        Ok(Self { queries: http(QUERY)?, documents: http(limit)?, settings: settings.clone(), model, redactor })
+        Ok(Self {
+            queries: http(QUERY)?,
+            documents: http(limit)?,
+            settings: settings.clone(),
+            model,
+            redactor,
+            failure: OnceLock::new(),
+        })
     }
 
     /// What vectors are kept under. Those of two models cannot be compared.
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Why the first request that did has failed.
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.failure.get().map(String::as_str)
     }
 
     /// Where the texts go.
@@ -93,6 +108,14 @@ impl Embedder {
     }
 
     async fn ask(&self, http: &Http, texts: Vec<String>) -> Result<Vec<Vec<f32>>, LlmError> {
+        let answer = self.send(http, texts).await;
+        if let Err(error) = &answer {
+            self.failure.get_or_init(|| sentence(error));
+        }
+        answer
+    }
+
+    async fn send(&self, http: &Http, texts: Vec<String>) -> Result<Vec<Vec<f32>>, LlmError> {
         let count = texts.len();
         let mut body = json!({"model": self.settings.model, "input": texts});
         if let Some(dimensions) = self.settings.dimensions {

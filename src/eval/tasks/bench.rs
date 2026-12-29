@@ -3,7 +3,7 @@
 use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use oc_kit::OcError;
@@ -46,6 +46,9 @@ pub struct Bench {
     exe: PathBuf,
     redactor: Redactor,
     embedder: Option<Embedder>,
+    /// Why the vectors of what is known could not be made. From then on words alone have to do, so that an endpoint that
+    /// does not answer holds up one run only.
+    by_words: OnceLock<String>,
     /// What a run says that has failed because a backend may answer none of the others either, and the name of that
     /// backend if it has refused the key.
     hopeless: Vec<(String, Option<String>)>,
@@ -61,6 +64,8 @@ pub struct Measured {
     pub cost: Cost,
     /// How many calls the owner would have been asked about. They were declined.
     pub declined: u32,
+    /// Why words alone had to do in a search for what is known, or in all of them.
+    pub embeddings_error: Option<String>,
     /// Nothing if the task was done as expected.
     pub failures: Vec<String>,
 }
@@ -106,7 +111,18 @@ impl Bench {
             })
             .collect();
         let limit = Duration::from_secs(super::SECONDS.into());
-        Ok(Self { cfg, settings, protected, exe, redactor, embedder, hopeless, limit, keep: false })
+        Ok(Self {
+            cfg,
+            settings,
+            protected,
+            exe,
+            redactor,
+            embedder,
+            by_words: OnceLock::new(),
+            hopeless,
+            limit,
+            keep: false,
+        })
     }
 
     pub fn settings(&self) -> &Settings {
@@ -117,9 +133,8 @@ impl Bench {
         self.embedder.as_ref()
     }
 
-    /// An error if no backend of a role answers, if commands cannot be run here, or if memories are to be found by their
-    /// meaning and cannot be.
-    pub async fn check(&self, roles: &[&[String]], with_memory: bool) -> Result<(), Error> {
+    /// An error if no backend of a role answers, or if commands cannot be run here.
+    pub async fn check(&self, roles: &[&[String]]) -> Result<(), Error> {
         let place = Path::new(PLACE).join(APP);
         let sandbox = Sandbox::new(self.exe.clone(), self.policy(&place)?, place.clone());
         sandbox.shell_available().map_err(|reason| Error::Config(reason.to_string()))?;
@@ -130,9 +145,6 @@ impl Bench {
                 let failure = PoolError { error: LlmError::Unreachable, backend: name.to_owned(), host };
                 return Err(Error::Config(failure.to_string()));
             }
-        }
-        if let Some(embedder) = self.embedder.as_ref().filter(|_| with_memory) {
-            embedder.documents(&["test".to_owned()]).await.map_err(|error| Error::Endpoint(sentence(&error)))?;
         }
         Ok(())
     }
@@ -177,25 +189,51 @@ impl Bench {
         let store = Store::new(db.clone());
         teach(&store, spec).await?;
         if settings.memory.enabled {
-            self.index(&store).await?;
+            let indexed = tokio::select! {
+                biased;
+                () = stopping.cancelled() => None,
+                indexed = self.index(&store) => Some(indexed),
+            };
+            let Some(indexed) = indexed else {
+                db.close().await;
+                return Ok(Outcome::Stopped);
+            };
+            indexed?;
+            if self.by_words.get().is_some() {
+                settings.memory.embeddings = None;
+            }
         }
+        let with_memory = settings.memory.enabled;
         let service = app::service(&self.cfg, Arc::new(settings), &place.path, db.clone(), sandbox)?;
         service.resume().await?;
         let mut server = Server { service, store, user, thread: 0, declined: 0 };
-        let done = self.work(&mut server, spec, workspace, timezone, stopping).await;
+        let mut done = self.work(&mut server, spec, workspace, timezone, stopping).await;
+        if let Ok(Outcome::Measured(measured)) = &mut done
+            && with_memory
+        {
+            measured.embeddings_error = self.by_words.get().cloned().or_else(|| server.service.embeddings_failure());
+        }
         // Also after an error, so that nothing of it still runs beside the next one.
         server.end().await;
         db.close().await;
         done
     }
 
-    /// Makes the vectors of what is known, which the librarian would do beside the first message.
+    /// Makes the vectors of what is known, which the librarian would do beside the first message. An endpoint that fails
+    /// is not asked again.
     async fn index(&self, store: &Store) -> Result<(), Error> {
-        let Some(embedder) = &self.embedder else { return Ok(()) };
+        let Some(embedder) = self.embedder.as_ref().filter(|_| self.by_words.get().is_none()) else { return Ok(()) };
         for kind in [Indexed::Memory, Indexed::Skill] {
             let missing = store.missing_vectors(kind, embedder.model(), u32::MAX).await?;
             let (items, texts): (Vec<i64>, Vec<String>) = missing.into_iter().unzip();
-            let vectors = embedder.documents(&texts).await.map_err(|error| Error::Endpoint(sentence(&error)))?;
+            let vectors = match embedder.documents(&texts).await {
+                Ok(vectors) => vectors,
+                Err(error) => {
+                    let why = self.by_words.get_or_init(|| sentence(&error));
+                    eprintln!("{why} From here on, memories and skills are searched for by words alone.");
+                    return Ok(());
+                }
+            };
             for (item, vector) in items.into_iter().zip(vectors) {
                 store.set_vector(kind, item, embedder.model(), &vector).await?;
             }
@@ -258,7 +296,7 @@ impl Bench {
         // A server can repeat its key in an answer.
         let failures = failures.iter().map(|failure| self.redactor.clean(failure)).collect();
         let cost = server.store.cost().await?;
-        Ok(Outcome::Measured(Measured { took, cost, declined: server.declined, failures }))
+        Ok(Outcome::Measured(Measured { took, cost, declined: server.declined, embeddings_error: None, failures }))
     }
 }
 
