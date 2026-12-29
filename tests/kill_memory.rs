@@ -237,7 +237,7 @@ const VERSION_OF_CHAT: &str = "SELECT COUNT(*) >= 1 FROM skill_versions WHERE so
 const HARVESTED: &str = "SELECT COUNT(*) >= 1 FROM harvests WHERE status = 'done'";
 
 /// What there must never be, whenever the server is killed. Each gives the rows that are half there.
-const HALF_DONE: [(&str, &str); 9] = [
+const HALF_DONE: [(&str, &str); 10] = [
     (
         "a state that the last change has not left",
         "WITH present(kind, item, standing) AS (
@@ -279,6 +279,14 @@ const HALF_DONE: [(&str, &str); 9] = [
                                        SELECT id FROM messages WHERE role IN ('user','assistant') AND NOT hidden
                                          AND content <> '' AND id <= (SELECT last_message FROM index_state))
          GROUP BY id HAVING COUNT(*) <> 2",
+    ),
+    (
+        "a run that is confirmed or in the index, but not both and not to be looked at either",
+        "SELECT 'run ' || id FROM (SELECT rowid AS id FROM words_runs UNION ALL SELECT id FROM confirmed_runs)
+         WHERE id NOT IN (SELECT run_id FROM runs_to_index) AND (SELECT owner FROM index_state) IS NOT NULL
+         GROUP BY id HAVING COUNT(*) <> 2
+         UNION ALL SELECT 'vector of run ' || item FROM vectors
+         WHERE kind = 'run' AND item NOT IN (SELECT rowid FROM words_runs)",
     ),
     (
         "facts without their stretch",
@@ -420,17 +428,42 @@ enum Kill {
     Refused(&'static str, &'static str),
     /// Once a call has saved something, while the database does not take that the call has ended.
     Unanswered(&'static str, &'static str),
+    /// Once a call could not save, because the database refuses the last part of that: the first of these. The second one
+    /// keeps the call from ending with an error, so that it is made again.
+    RefusedToChat(&'static str, &'static str),
 }
 
 /// Neither that the call has ended nor that its run has failed because of that.
-const NO_ANSWER_OF_MEMORY: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF ended_at ON steps
+const NO_ANSWER_OF_MEMORY: &str = "CREATE TRIGGER refuse_answer BEFORE UPDATE OF ended_at ON steps
                                      WHEN NEW.name = 'append_memory' AND NEW.ended_at IS NOT NULL
                                    BEGIN SELECT RAISE(ABORT, 'not yet'); END";
-const NO_ANSWER_OF_SKILL: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF ended_at ON steps
+const NO_ANSWER_OF_SKILL: &str = "CREATE TRIGGER refuse_answer BEFORE UPDATE OF ended_at ON steps
                                     WHEN NEW.name = 'skill' AND NEW.ended_at IS NOT NULL
                                   BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_END: &str = "CREATE TRIGGER refuse_end BEFORE UPDATE OF ended_at ON runs WHEN NEW.ended_at IS NOT NULL
                       BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+
+const NO_LOG_OF_MEMORY: &str = "CREATE TRIGGER refuse BEFORE INSERT ON changed
+                                  WHEN NEW.kind = 'memory'
+                                    AND (SELECT by FROM changes WHERE id = NEW.change_id) = 'chat'
+                                BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_LOG_OF_SKILL: &str = "CREATE TRIGGER refuse BEFORE INSERT ON changed
+                                 WHEN NEW.kind <> 'memory'
+                                   AND (SELECT by FROM changes WHERE id = NEW.change_id) = 'chat'
+                               BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+// Such a table is where FTS5 keeps how long each entry is.
+const NO_WORDS_OF_MEMORY: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words_memories_docsize
+                                    WHEN (SELECT source FROM memories WHERE id = NEW.id) = 'chat'
+                                  BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_WORDS_OF_SKILL: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words_skills_docsize
+                                   WHEN EXISTS (SELECT 1 FROM skill_versions WHERE skill_id = NEW.id AND source = 'chat')
+                                 BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const REFUSED_TO_CHAT: [(&str, &str); 4] = [
+    (NO_LOG_OF_MEMORY, NO_ANSWER_OF_MEMORY),
+    (NO_WORDS_OF_MEMORY, NO_ANSWER_OF_MEMORY),
+    (NO_LOG_OF_SKILL, NO_ANSWER_OF_SKILL),
+    (NO_WORDS_OF_SKILL, NO_ANSWER_OF_SKILL),
+];
 
 const NO_STRETCH: &str = "CREATE TRIGGER refuse BEFORE INSERT ON harvests WHEN NEW.status = 'done'
                             AND EXISTS (SELECT 1 FROM threads WHERE id = NEW.thread_id AND name = 'old home')
@@ -441,7 +474,6 @@ const NO_LOG_OF_HARVEST: &str = "CREATE TRIGGER refuse BEFORE INSERT ON changed
 const NO_LOG_OF_MERGE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON changed
                                  WHEN (SELECT by FROM changes WHERE id = NEW.change_id) = 'merge'
                                BEGIN SELECT RAISE(ABORT, 'not yet'); END";
-// Such a table is where FTS5 keeps how long each entry is.
 const NO_WORDS_OF_HARVEST: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words_memories_docsize
                                      WHEN (SELECT source FROM memories WHERE id = NEW.id) = 'harvest'
                                    BEGIN SELECT RAISE(ABORT, 'not yet'); END";
@@ -454,7 +486,10 @@ const NO_DRAFT: &str = "CREATE TRIGGER refuse BEFORE INSERT ON drafts WHEN NEW.s
                         BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_WORDS_OF_MESSAGES: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words_messages_docsize
                                     BEGIN SELECT RAISE(ABORT, 'not yet'); END";
-const REFUSED: [(&str, &str); 8] = [
+const NO_WORDS_OF_RUNS: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words_runs_docsize
+                                BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const REFUSED: [(&str, &str); 9] = [
+    (NO_WORDS_OF_RUNS, "runs"),
     (NO_WORDS_OF_MESSAGES, "messages"),
     (NO_STRETCH, "harvest"),
     (NO_LOG_OF_HARVEST, "harvest"),
@@ -479,6 +514,8 @@ const SAVED: [&str; 10] = [
     "SELECT COUNT(*) >= 1 FROM skill_versions WHERE source = 'draft'",
 ];
 
+/// What the kills have to have met, all together. That shows that they were spread over the whole time, and proves nothing
+/// about any single step: for that there are the triggers.
 const STAGES: [&str; 6] =
     ["nothing saved", "a chat at work", "some harvested", "some merged", "one draft", "a chat after a harvest"];
 
@@ -537,6 +574,7 @@ async fn killed(kills: &[Kill]) -> (Duration, BTreeSet<&'static str>) {
         let refusing: &[&'static str] = match kill {
             Kill::Refused(trigger, _) => &[trigger],
             Kill::Unanswered(trigger, _) => &[trigger, NO_END],
+            Kill::RefusedToChat(trigger, no_answer) => &[trigger, no_answer, NO_END],
             Kill::After(_) | Kill::When(_) => &[],
         };
         for trigger in refusing {
@@ -552,6 +590,9 @@ async fn killed(kills: &[Kill]) -> (Duration, BTreeSet<&'static str>) {
                     server.until(saved).await;
                     // Until the end of the call has been tried.
                     tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Kill::RefusedToChat(..) => {
+                    server.until_logged("a call about workers, tasks, memories or skills failed").await;
                 }
                 Kill::Refused(_, job) => {
                     server.until_logged(&format!("the librarian failed and pauses job=\"{job}\"")).await
@@ -573,8 +614,13 @@ async fn killed(kills: &[Kill]) -> (Duration, BTreeSet<&'static str>) {
         found.extend(standing);
         if !refusing.is_empty() {
             assert!(!is_over, "{about}");
-            server.change("DROP TRIGGER refuse").await;
-            server.change("DROP TRIGGER IF EXISTS refuse_end").await;
+            for drop in [
+                "DROP TRIGGER IF EXISTS refuse",
+                "DROP TRIGGER IF EXISTS refuse_answer",
+                "DROP TRIGGER IF EXISTS refuse_end",
+            ] {
+                server.change(drop).await;
+            }
         }
     }
 
@@ -612,6 +658,7 @@ async fn memories_and_skills_survive_a_kill_at_any_moment() {
     cases.extend(SAVED.map(|sql| vec![Kill::When(sql)]));
     let unanswered = [(NO_ANSWER_OF_MEMORY, MEMORY_OF_CHAT), (NO_ANSWER_OF_SKILL, VERSION_OF_CHAT)];
     cases.extend(unanswered.map(|(trigger, saved)| vec![Kill::Unanswered(trigger, saved)]));
+    cases.extend(REFUSED_TO_CHAT.map(|(trigger, no_answer)| vec![Kill::RefusedToChat(trigger, no_answer)]));
     cases.extend(REFUSED.map(|(trigger, job)| vec![Kill::Refused(trigger, job)]));
 
     let found: Vec<BTreeSet<&str>> = futures_util::stream::iter(cases)
