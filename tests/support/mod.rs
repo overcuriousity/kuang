@@ -4,6 +4,7 @@ pub mod api;
 pub mod compaction;
 pub mod engine;
 pub mod fake_channel;
+pub mod homeserver;
 pub mod llm;
 pub mod model_server;
 pub mod pages;

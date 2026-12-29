@@ -189,6 +189,11 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 - The program is started through `kuang signal-run`, which makes the kernel kill it when the server ends in any way. Start it only from a thread of the runtime, because the kernel goes by the thread.
 - The address of a Signal chat is the ACI if it is known. `Store::readdress` finds a chat again that was made when only the number was.
 - What `signal-cli` says can have numbers in it, so it is only logged at debug, and the owner gets sentences of our own.
+- Matrix (`src/channels/matrix`) syncs from the position in `channel_state`, never from that of the SDK, which is noted before anybody has seen the messages and is deleted at each start. The SDK gives a response only once, so it is kept until its messages are saved with the position after them. The same sync again after a kill is harmless for the keys.
+- `readers` of Matrix asks the server for the state of the room each time. What was synced can be half a minute old.
+- `matrix/session.json`, `matrix/store` and `matrix/recovery-key` belong together: keys of another device are deleted before a new session is saved, and the recovery key brings back what they could read. The SDK takes its new cross-signing keys for known before the server has them, so `is_published` asks.
+- The SDK logs addresses at every level. `app::log_filter` silences it unless `RUST_LOG` names it or is `debug` or `trace`.
+- The futures of the SDK are very large. Those of a session are boxed, or a debug build fills the stack of a worker.
 - No query of an idle round may read all messages or runs; a test in `tests/channels_store.rs` looks at the plans.
 
 ## Commands
@@ -199,6 +204,7 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 - `cargo clippy --all-targets --all-features -- -D warnings`
 - `cargo sqlx prepare` after changing a query; commit `.sqlx/`.
 - `cargo deny check`
+- `scripts/test-matrix.sh` after changing `src/channels/matrix`: the ignored tests against a real Synapse, which it gets from PyPI.
 
 ## Deviations
 

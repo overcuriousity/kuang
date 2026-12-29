@@ -104,8 +104,12 @@ fn main() -> ExitCode {
 
 #[tokio::main]
 async fn start(cli: Cli) -> ExitCode {
+    let wanted = std::env::var(EnvFilter::DEFAULT_ENV).ok();
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_new(app::log_filter(wanted.as_deref()))
+                .unwrap_or_else(|_| EnvFilter::new(app::log_filter(None))),
+        )
         .with_writer(std::io::stderr)
         .init();
     match run(cli).await {

@@ -47,6 +47,17 @@ const THREADS_TIMEOUT: Duration = Duration::from_secs(330);
 /// How many events a page or a client may fall behind.
 const EVENTS: usize = 1024;
 
+/// What is logged for a value of `RUST_LOG`. The SDK of Matrix has addresses and requests in lines of every level, so it
+/// says nothing unless it is named or everything is wanted.
+pub fn log_filter(wanted: Option<&str>) -> String {
+    let wanted = wanted.map(str::trim).filter(|wanted| !wanted.is_empty()).unwrap_or("info");
+    let is_wanted = |rule: &str| {
+        let rule = rule.trim().to_lowercase();
+        rule.starts_with("matrix_sdk") || rule == "debug" || rule == "trace"
+    };
+    if wanted.split(',').any(is_wanted) { wanted.to_owned() } else { format!("{wanted},matrix_sdk=off") }
+}
+
 /// Puts together what works on the threads. Nothing begins before `Service::resume`.
 pub fn service(
     cfg: &OcConfig,

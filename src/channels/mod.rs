@@ -3,6 +3,8 @@
 pub mod courier;
 pub mod format;
 pub mod inbox;
+#[cfg(feature = "matrix")]
+pub mod matrix;
 pub mod signal;
 mod typing;
 

@@ -1,0 +1,359 @@
+//! Matrix, with an account of its own for Kuang on the homeserver of the configuration.
+//!
+//! The SDK notes how far it has read before anybody else has seen what it read. So Kuang keeps a position of its own,
+//! which is saved together with the messages before it, and starts each sync from there.
+
+mod rooms;
+mod session;
+mod sync;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
+use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+use matrix_sdk::ruma::api::error::{ErrorKind, RetryAfter};
+use matrix_sdk::ruma::events::Mentions;
+use matrix_sdk::ruma::events::receipt::ReceiptThread;
+use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use matrix_sdk::ruma::{EventId, RoomId};
+use matrix_sdk::{Client, HttpError, Room};
+use time::OffsetDateTime;
+use tokio::time::{Instant, sleep};
+
+use super::format::{cut_for_matrix, to_html};
+use super::{Channel, ChannelName, ChatKind, Media, Part, SendError, State};
+use crate::background::looping::{Looping, guarded};
+use crate::config;
+use crate::service::Service;
+use crate::store::Chat;
+
+const MATRIX: ChannelName = ChannelName::Matrix;
+/// Below the data directory.
+const FOLDER: &str = "matrix";
+const SHORTEST_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+/// When only the owner can help, whose changes need a restart anyway.
+const LONG_REST: Duration = Duration::from_secs(10 * 60);
+/// A session that went on for so long has not failed at its start.
+const RAN_WELL: Duration = Duration::from_secs(60);
+
+const UNREACHABLE: &str = "The homeserver cannot be reached; check app.matrix.homeserver and the connection to it. \
+                           Kuang tries again.";
+const NOT_THERE: &str = "Kuang is no longer in this room.";
+
+pub struct MatrixParts {
+    pub service: Service,
+    /// The data directory of Kuang.
+    pub data: PathBuf,
+}
+
+pub struct Matrix {
+    inner: Arc<Inner>,
+    looping: Looping,
+}
+
+struct Inner {
+    service: Service,
+    config: config::Matrix,
+    folder: PathBuf,
+    health: Mutex<Health>,
+    /// There from the first sync on, because before it the rooms are not known.
+    link: Mutex<Option<Client>>,
+}
+
+#[derive(Default)]
+struct Health {
+    phase: Phase,
+    /// Why messages cannot be saved.
+    unsaved: Option<String>,
+    /// Why there is no cross-signing or no backup of the keys.
+    keys: Option<String>,
+    confirm_at: Option<String>,
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Starting,
+    Connected(OffsetDateTime),
+    /// It stays until something has worked, or the page would mostly say that it is starting.
+    Down(String),
+}
+
+/// Why a session has ended.
+struct Broken {
+    sentence: String,
+    /// The least time before the next one.
+    rest: Duration,
+    refused: Option<Refused>,
+}
+
+/// The server no longer takes the token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Refused {
+    /// It has kept the device, so the keys go on being of use.
+    keeps_device: bool,
+}
+
+/// What the homeserver has made of a request.
+#[derive(Debug)]
+enum Trouble {
+    Refused(Refused),
+    Later { after: Option<Duration>, reason: String },
+    Never(String),
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How long to wait after this many failures and one more.
+fn pause(failures: u32, most: Duration) -> Duration {
+    SHORTEST_PAUSE.saturating_mul(2_u32.saturating_pow(failures)).min(most)
+}
+
+impl Matrix {
+    /// Nothing if it is not configured. Whatever is wrong is only said by [`Matrix::state`].
+    pub fn start(parts: MatrixParts) -> Option<Arc<Self>> {
+        let config = parts.service.parts().settings.matrix.clone()?;
+        let inner = Arc::new(Inner {
+            service: parts.service,
+            config,
+            folder: parts.data.join(FOLDER),
+            health: Mutex::default(),
+            link: Mutex::default(),
+        });
+        let running = Arc::clone(&inner);
+        let looping = Looping::start("connection to Matrix", async move { running.run().await });
+        Some(Arc::new(Self { inner, looping }))
+    }
+
+    pub fn state(&self) -> State {
+        self.inner.state()
+    }
+
+    /// Where the owner has to confirm in the browser that Kuang gets new keys for cross-signing. Kuang goes on by
+    /// itself after that.
+    pub fn confirm_at(&self) -> Option<String> {
+        lock(&self.inner.health).confirm_at.clone()
+    }
+
+    /// What was under way is done again at the next start.
+    pub async fn shutdown(&self) {
+        self.looping.shutdown().await;
+        *lock(&self.inner.link) = None;
+    }
+}
+
+impl Inner {
+    fn state(&self) -> State {
+        let health = lock(&self.health);
+        let since = match &health.phase {
+            Phase::Starting => return State::Starting,
+            Phase::Down(sentence) => return State::Failing(sentence.clone()),
+            Phase::Connected(since) => *since,
+        };
+        let sentence = health.unsaved.as_ref().or(health.keys.as_ref());
+        sentence.map_or(State::Connected { since }, |sentence| State::Failing(sentence.clone()))
+    }
+
+    fn is_down(&self, sentence: String) {
+        lock(&self.health).phase = Phase::Down(sentence);
+    }
+
+    fn is_up(&self) {
+        let mut health = lock(&self.health);
+        if !matches!(health.phase, Phase::Connected(_)) {
+            tracing::info!("connected to Matrix");
+            health.phase = Phase::Connected(OffsetDateTime::now_utc());
+        }
+    }
+
+    async fn run(&self) {
+        let mut failures: u32 = 0;
+        let mut refused = None;
+        loop {
+            let began = Instant::now();
+            // On the heap, as are the parts of a session: the futures of the SDK are so large that a debug build, which
+            // copies them from frame to frame, has filled the stack of a worker with them.
+            let ended = guarded(self.session(refused).boxed().map(Ok)).await;
+            *lock(&self.link) = None;
+            let broken = ended.unwrap_or_else(|error| {
+                tracing::error!(%error, "the connection to Matrix was broken off");
+                let sentence = "The connection to Matrix has failed because of a mistake in Kuang and is started again; \
+                                the log has more.";
+                Broken { sentence: sentence.to_owned(), rest: Duration::ZERO, refused: None }
+            });
+            failures = if began.elapsed() >= RAN_WELL { 0 } else { failures };
+            let rest = pause(failures, LONGEST_PAUSE).max(broken.rest);
+            failures = failures.saturating_add(1);
+            tracing::warn!(reason = broken.sentence, "Matrix is tried again in {} s", rest.as_secs());
+            refused = broken.refused;
+            self.is_down(broken.sentence);
+            sleep(rest).await;
+        }
+    }
+
+    /// From the sign-in until the server no longer takes the token.
+    async fn session(&self, refused: Option<Refused>) -> Broken {
+        let opened = match self.open(refused).boxed().await {
+            Ok(opened) => opened,
+            Err(broken) => return broken,
+        };
+        let client = &opened.client;
+        tokio::select! {
+            broken = self.listen(client, opened.is_new).boxed() => broken,
+            never = self.keep_keys(client).boxed() => match never {},
+            never = self.keep_invitations(client).boxed() => match never {},
+        }
+    }
+
+    fn client(&self) -> Result<Client, SendError> {
+        lock(&self.link).clone().ok_or_else(|| {
+            let reason = match self.state() {
+                State::Failing(sentence) => sentence,
+                _ => "Matrix is not connected yet.".to_owned(),
+            };
+            SendError::Later { after: None, reason }
+        })
+    }
+
+    fn room(&self, chat: &Chat) -> Result<Room, SendError> {
+        let gone = || SendError::Never(NOT_THERE.to_owned());
+        let id = RoomId::parse(&chat.address).map_err(|_| gone())?;
+        self.client()?.get_room(&id).ok_or_else(gone)
+    }
+}
+
+impl Trouble {
+    fn of(error: &matrix_sdk::Error) -> Self {
+        match error {
+            matrix_sdk::Error::Http(error) => Self::of_http(error),
+            matrix_sdk::Error::WrongRoomState(_) => Self::Never(NOT_THERE.to_owned()),
+            error => {
+                tracing::debug!(%error, "the SDK of Matrix has failed");
+                let reason =
+                    "Something went wrong with the data of Kuang for Matrix; with RUST_LOG=debug the log has more.";
+                Self::Later { after: None, reason: reason.to_owned() }
+            }
+        }
+    }
+
+    /// What the server says itself is not passed on, because it can have addresses in it.
+    fn of_http(error: &HttpError) -> Self {
+        tracing::debug!(%error, "the homeserver has not done something");
+        let later = |after, reason: &str| Self::Later { after, reason: reason.to_owned() };
+        if let HttpError::Cached(error) = error {
+            return Self::of_http(error);
+        }
+        let Some(said) = error.as_client_api_error() else {
+            return match error {
+                HttpError::Reqwest(_) => later(None, UNREACHABLE),
+                _ => later(None, "The answer of the homeserver cannot be understood."),
+            };
+        };
+        match said.error_kind() {
+            Some(ErrorKind::UnknownToken(data)) => return Self::Refused(Refused { keeps_device: data.soft_logout }),
+            Some(ErrorKind::LimitExceeded(data)) => {
+                let after = data.retry_after.as_ref().map(|after| match after {
+                    RetryAfter::Delay(pause) => *pause,
+                    RetryAfter::DateTime(at) => at.duration_since(SystemTime::now()).unwrap_or_default(),
+                });
+                return later(after, "The homeserver takes no more requests for a while.");
+            }
+            _ => {}
+        }
+        let status = said.status_code;
+        let code = said.error_kind().map_or_else(|| status.as_u16().to_string(), |kind| kind.errcode().to_string());
+        if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+            return later(None, &format!("The homeserver has a problem of its own ({code}). Kuang tries again."));
+        }
+        Self::Never(format!("The homeserver refuses it ({code})."))
+    }
+}
+
+impl From<Trouble> for SendError {
+    fn from(trouble: Trouble) -> Self {
+        match trouble {
+            Trouble::Refused(_) => {
+                let reason = "The homeserver no longer takes the session of Kuang.".to_owned();
+                Self::Later { after: None, reason }
+            }
+            Trouble::Later { after, reason } => Self::Later { after, reason },
+            Trouble::Never(reason) => Self::Never(reason),
+        }
+    }
+}
+
+impl Channel for Matrix {
+    fn name(&self) -> ChannelName {
+        MATRIX
+    }
+
+    fn parts(&self, markdown: &str) -> Vec<String> {
+        cut_for_matrix(markdown)
+    }
+
+    /// Asks the server each time. What was synced can be half a minute old, and somebody may have joined since.
+    fn readers<'a>(&'a self, chat: &'a Chat) -> BoxFuture<'a, Result<ChatKind, SendError>> {
+        async move {
+            let is_listed = self.inner.config.groups.contains(&chat.address);
+            if chat.kind == ChatKind::Group {
+                let unlisted = || SendError::Never("This room is no longer in app.matrix.groups.".to_owned());
+                return is_listed.then_some(ChatKind::Group).ok_or_else(unlisted);
+            }
+            let (client, room) = (self.inner.client()?, self.inner.room(chat)?);
+            match self.inner.look(&client, room.room_id()).await?.kind(&self.inner.config) {
+                Some(ChatKind::Group) if !is_listed => Err(SendError::Never(
+                    "Others can read in this room now, and it is not in app.matrix.groups.".to_owned(),
+                )),
+                Some(kind) => Ok(kind),
+                None => Err(SendError::Never("Nobody else is in this room any more.".to_owned())),
+            }
+        }
+        .boxed()
+    }
+
+    /// The server knows the key as that of the transaction, so a part that comes again under it is not shown twice.
+    fn send<'a>(&'a self, chat: &'a Chat, key: &'a str, what: Part<'a>) -> BoxFuture<'a, Result<(), SendError>> {
+        async move {
+            let Part::Text(markdown) = what else {
+                return Err(SendError::Never("Kuang cannot send files in Matrix yet.".to_owned()));
+            };
+            let mut content = RoomMessageEventContent::text_html(markdown, to_html(markdown));
+            // Without it, some clients look for names in the text and notify whoever has one of them.
+            content.mentions = Some(Mentions::new());
+            let sent = self.inner.room(chat)?.send(content).with_transaction_id(key.into()).await;
+            sent.map(|_| ()).map_err(|error| Trouble::of(&error).into())
+        }
+        .boxed()
+    }
+
+    fn fetch<'a>(&'a self, _: &'a Media, _: u64) -> BoxFuture<'a, Result<Vec<u8>, SendError>> {
+        async { Err(SendError::Never("Kuang cannot fetch files from Matrix yet.".to_owned())) }.boxed()
+    }
+
+    fn typing<'a>(&'a self, chat: &'a Chat, on: bool) -> BoxFuture<'a, ()> {
+        async move {
+            let Ok(room) = self.inner.room(chat) else { return };
+            if let Err(error) = room.typing_notice(on).await {
+                tracing::debug!(%error, "it could not be shown in Matrix that Kuang is writing");
+            }
+        }
+        .boxed()
+    }
+
+    fn read<'a>(&'a self, chat: &'a Chat, event: &'a str, _: &'a str) -> BoxFuture<'a, ()> {
+        async move {
+            let (Ok(room), Ok(event)) = (self.inner.room(chat), EventId::parse(event)) else { return };
+            let done = room.send_single_receipt(ReceiptType::Read, ReceiptThread::Unthreaded, event).await;
+            if let Err(error) = done {
+                tracing::debug!(%error, "a message in Matrix could not be marked as read");
+            }
+        }
+        .boxed()
+    }
+}

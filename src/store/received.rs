@@ -107,6 +107,14 @@ impl Store {
         Ok(new)
     }
 
+    #[cfg(feature = "matrix")]
+    pub(crate) async fn is_received(&self, channel: ChannelName, event: &str) -> Result<bool, Error> {
+        let known = sqlx::query!(r#"SELECT id AS "id!" FROM received WHERE channel = ? AND event = ?"#, channel, event)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(known.is_some())
+    }
+
     /// Up to where the messages of the channel are saved.
     pub async fn position(&self, channel: ChannelName) -> Result<Option<String>, Error> {
         let position = sqlx::query_scalar!("SELECT position FROM channel_state WHERE channel = ?", channel)
