@@ -731,3 +731,16 @@ async fn memories_of_one_chat_are_known_in_every_other() {
     f.drive(&run).await;
     assert_eq!(known(system(f.server.requests().last().unwrap())), ["The user plays the cello."]);
 }
+
+/// A prompt shows a memory without these characters, and then the key would be whole.
+#[tokio::test]
+async fn a_secret_with_hidden_characters_in_it_is_not_saved_in_a_memory() {
+    let f = engine().await;
+    let (start, end) = KEY.split_at(5);
+    let hidden = format!("{start}\u{200b}{end}");
+    let said = f.send(&format!("I use {hidden} for all of it.")).await;
+    save(&f, &said, &format!("The user has the key {hidden}."), Some("for all of it")).await;
+    let saved = last(&f).await;
+    assert_eq!(saved.content, "The user has the key [API-KEY-REDACTED].");
+    assert_eq!(saved.quote.as_deref(), Some("I use [API-KEY-REDACTED] for all of it."));
+}

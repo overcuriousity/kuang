@@ -13,11 +13,19 @@ static SPAN: LazyLock<Regex> = LazyLock::new(|| pattern(r"`+([^`]+)`+"));
 static LIST_NUMBER: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?m)^\s*[0-9]+[.)]\s"));
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| pattern(r"\d+(?:[.,:]\d+)*"));
 /// An option, something with a slash or a backslash in it, or the name of a file or a host.
-static LITERAL: LazyLock<Regex> = LazyLock::new(|| pattern(r"^--?[\p{L}\d]|.[/\\]|^[/\\~].|[\w-]\.\p{L}[\p{L}\d]+$"));
+static LITERAL: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"^--?[\p{L}\d]|.[/\\]|^[/\\~].|[\w-]\.\p{L}[\p{L}\d]+$|^\*\.\w"));
+/// Markdown around words. What is left of the stars then stands for any name, so it is a part of a path.
+static EMPHASIS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
+    [r"\*\*\*", r"\*\*", r"\*"].map(|star| {
+        let around = r#"\s.,;:!?()\[\]"'“”„"#;
+        pattern(&format!(r"(?m)(^|[{around}]){star}([^\s*.](?:[^*\n]*[^\s*])?){star}(\*?(?:$|[{around}]))"))
+    })
+});
 
 /// What is around a word and not part of it.
-const AROUND: &str = "()[]{}<>\"'“”„*,;";
-const AT_THE_END: &str = ".,;:!?)\"'*/";
+const AROUND: &str = "()[]{}<>\"'“”„,;";
+const AT_THE_END: &str = ".,;:!?)\"'/";
 
 /// The first code, path, option or number in the text of a skill that its description does not have.
 pub fn invented(args: &Map<String, Value>, description: &str) -> Option<String> {
@@ -34,7 +42,13 @@ pub fn invented(args: &Map<String, Value>, description: &str) -> Option<String> 
         " "
     });
     // The numbers of a list are not part of what is done.
-    let rest = LIST_NUMBER.replace_all(&rest, "");
+    let mut rest = LIST_NUMBER.replace_all(&rest, "").into_owned();
+    for emphasis in EMPHASIS.iter() {
+        // Twice, because two that follow each other share the blank between them.
+        for _ in 0..2 {
+            rest = emphasis.replace_all(&rest, "$1$2$3").into_owned();
+        }
+    }
     let bare = |word: &str| {
         let word = word.trim_matches(|c| AROUND.contains(c)).trim_end_matches(|c| AT_THE_END.contains(c));
         word.to_owned()

@@ -47,7 +47,7 @@ impl Toolbox {
         let quote = if is_worker { None } else { self.own_words(text_arg(args, "quote"), caller.run).await? };
         let content = match &quote {
             Some(quote) if caller.outside => valid::memory(quote).map_err(|_| UNFIT_QUOTE)?,
-            _ => valid::memory(&self.redactor.clean(text_arg(args, "entry")))?,
+            _ => valid::memory(&self.redactor.clean_hidden(text_arg(args, "entry")))?,
         };
         let memory = NewMemory {
             source: if is_worker { Source::Worker } else { Source::Chat },
@@ -78,7 +78,7 @@ impl Toolbox {
         messages.retain(|message| message.run_id != run.id);
         messages.extend(self.store.run_messages(&run).await?);
         messages.reverse();
-        Ok(valid::quoted_in(quote, &messages).map(|words| self.redactor.clean(&words)))
+        Ok(valid::quoted_in(quote, &messages).map(|words| self.redactor.clean_hidden(&words)))
     }
 }
 
@@ -177,7 +177,7 @@ impl Toolbox {
         for found in found {
             let Some((message, name)) = self.store.message_in_thread(found.item).await? else { continue };
             // Before anything is cut, because a part of a secret is not recognised.
-            let (speaker, passage) = best_passage(message.role, &self.redactor.clean(&message.content), &terms);
+            let (speaker, passage) = best_passage(message.role, &self.redactor.clean_hidden(&message.content), &terms);
             let place = if message.thread_id == thread {
                 "earlier in this thread".to_owned()
             } else {

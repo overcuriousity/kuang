@@ -219,7 +219,7 @@ impl Drafts {
             return Some(None);
         }
         // Reading the JSON can have uncovered a secret that was written with escapes.
-        let given = |key: &str| Some(self.parts.redactor.clean(object[key].as_str()?));
+        let given = |key: &str| Some(self.parts.redactor.clean_hidden(object[key].as_str()?));
         let name = given("name")?.split_whitespace().collect::<Vec<_>>().join("-");
         // A summary that is too long is cut, because nothing depends on its end.
         let summary = given("summary").filter(|text| !text.trim().is_empty());

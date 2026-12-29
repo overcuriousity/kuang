@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM runs WHERE id IN (SELECT value FROM json_each(?)) AND outside)\n                  AS \"outside!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "outside!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0d32c77c1017fa7bba75ee2670b0136fc81157ff1d59c1c13e8c906fc1d2d2a2"
+}

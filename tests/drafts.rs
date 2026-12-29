@@ -382,8 +382,8 @@ async fn the_newest_five_of_those_that_are_alike_are_read() {
 
 #[tokio::test]
 async fn a_draft_from_marked_runs_waits() {
-    // One run has the mark, or has read a skill that came from outside.
-    for has_mark in [true, false] {
+    // One run has the mark, or it or the chat that it worked for has read a skill that came from outside.
+    for (has_mark, by_its_chat) in [(true, false), (false, false), (false, true)] {
         let b = bench().await;
         let runs = b.runs(&SAVES[..3]).await;
         if has_mark {
@@ -391,7 +391,12 @@ async fn a_draft_from_marked_runs_waits() {
         } else {
             let read = b.add(NewVersion { outside: true, ..version("other", "1. Look.") }).await;
             b.t.store.approve_version(read.id).await.unwrap();
-            b.t.store.read_skill(runs[1], "other").await.unwrap().unwrap();
+            let sql = "INSERT INTO runs (thread_id, kind, status, created_at)
+                       SELECT f.thread_id, 'chat', 'done', '' FROM workers w JOIN workflows f ON f.id = w.workflow_id
+                       WHERE w.run_id = ?";
+            let chat = sqlx::query(sql).bind(runs[1]).execute(&b.t.pool).await.unwrap().last_insert_rowid();
+            let reader = if by_its_chat { chat } else { runs[1] };
+            b.t.store.read_skill(reader, "other").await.unwrap().unwrap();
         }
         b.server.reply(skill(NAME, STEPS));
 
@@ -557,7 +562,7 @@ async fn small_faults_of_a_draft_are_put_right() {
     let b = bench().await;
     b.runs(&SAVES[..3]).await;
     let long = "Saves a database ".repeat(10);
-    let text = format!("1. Run it with {KEY}.");
+    let text = format!("1. Run it with {}.", KEY.replacen('-', "-\u{200b}", 1));
     let reply = json!({"skill": true, "name": " save the database ", "summary": long, "documentation": text});
     b.server.reply(Reply::Text(reply.to_string()));
     assert_eq!(b.finish().await, 1);

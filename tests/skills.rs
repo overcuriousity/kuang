@@ -102,7 +102,11 @@ async fn vectors(t: &TestStore) -> usize {
 }
 
 async fn run(t: &TestStore) -> i64 {
-    let thread = t.store.thread(t.user, Some("a"), Origin::Web).await.unwrap().id;
+    run_in(t, "a").await
+}
+
+async fn run_in(t: &TestStore, thread: &str) -> i64 {
+    let thread = t.store.thread(t.user, Some(thread), Origin::Web).await.unwrap().id;
     let sql = "INSERT INTO runs (thread_id, kind, status, created_at) VALUES (?, 'chat', 'done', '')";
     sqlx::query(sql).bind(thread).execute(&t.pool).await.unwrap().last_insert_rowid()
 }
@@ -470,12 +474,12 @@ async fn what_follows_a_version_from_outside_waits_as_well() {
         assert!(t.store.approve_version(next.id).await.unwrap());
     }
 
-    // So does another skill of a run that has read one.
+    // So does another skill of a conversation that has read one.
     let other = |run: i64, documentation: &str| {
         let asked = Asked { run, message: 1, call: documentation.to_owned() };
         NewVersion { name: "other".into(), asked: Some(asked), ..noted(documentation) }
     };
-    let (reads, reads_not) = (run(&t).await, run(&t).await);
+    let (reads, reads_not) = (run(&t).await, run_in(&t, "b").await);
     assert_eq!(add(&t.store, other(reads, "Look.")).await.state, VersionState::Approved);
     t.store.read_skill(reads, NAME).await.unwrap().unwrap();
     let next = add(&t.store, other(reads, "Look twice.")).await;

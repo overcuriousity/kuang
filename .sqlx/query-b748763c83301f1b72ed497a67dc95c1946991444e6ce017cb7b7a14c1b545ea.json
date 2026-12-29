@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH these(id) AS (SELECT value FROM json_each(?)),\n                conversations(id) AS (\n                  SELECT thread_id FROM runs WHERE id IN these\n                  UNION SELECT f.thread_id FROM workers w JOIN workflows f ON f.id = w.workflow_id\n                        WHERE w.run_id IN these\n                  UNION SELECT p.thread_id FROM workers w JOIN runs p ON p.id = w.parent_run WHERE w.run_id IN these)\n           SELECT EXISTS (SELECT 1 FROM skill_versions v JOIN skill_reads x ON x.version_id = v.id\n                          JOIN runs r ON r.id = x.run_id\n                          WHERE v.outside AND r.thread_id IN conversations) AS \"read!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "read!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b748763c83301f1b72ed497a67dc95c1946991444e6ce017cb7b7a14c1b545ea"
+}

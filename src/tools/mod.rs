@@ -169,7 +169,7 @@ impl Toolbox {
             Made::Worker(worker) => Ok(ToolOutput::done(workers::started(worker))),
             Made::Task(task) => self.added(task).await,
             Made::Memory(memory) => Ok(ToolOutput::done(memory::saved(&memory))),
-            Made::Skill(version) => Ok(ToolOutput::done(skills::saved(&version))),
+            Made::Skill(version) => Ok(ToolOutput::done(self.saved_skill(&version).await?)),
         }
     }
 

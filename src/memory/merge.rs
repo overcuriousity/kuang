@@ -103,7 +103,7 @@ impl Merges {
         let MergeParts { store, backends, prompt, redactor, .. } = &self.parts;
         let Pair { first, second, beside, tried } = *pair;
         // As JSON, so that no text can end its quotation.
-        let shown = [&first, &second].map(|memory| readable(&redactor.clean(&memory.content)));
+        let shown = [&first, &second].map(|memory| readable(&redactor.clean_hidden(&memory.content)));
         let text = format!("First: {}\nSecond: {}\n\n{END}", json!(shown[0]), json!(shown[1]));
         let schema = schema();
         let max_tokens = backends.longest_answer(MAX_TOKENS);
@@ -160,7 +160,7 @@ impl Merges {
     /// Nothing if the text is not fit to take the place of two memories.
     fn merged(&self, text: &str, most_chars: usize) -> Option<String> {
         // Reading the JSON can have uncovered a secret that was written with escapes.
-        let text = valid::memory(&self.parts.redactor.clean(text));
+        let text = valid::memory(&self.parts.redactor.clean_hidden(text));
         let text = text.inspect_err(|why| tracing::debug!(why, "a merged text is not saved")).ok()?;
         (text.chars().count() <= most_chars && !is_an_example(&self.parts.prompt, &text)).then_some(text)
     }

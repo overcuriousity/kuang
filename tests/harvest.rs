@@ -843,12 +843,14 @@ async fn only_what_can_be_a_memory_is_saved_and_no_more_than_20() {
         json!(7),
         json!({"fact": format!("The key of the user is {KEY}."), "quote": format!("My key is {KEY}")}),
         json!({"fact": "The user lives in Bonn.", "quote": quote}),
+        json!({"fact": format!("The user has the key {}.", KEY.replacen('-', "-\u{200b}", 1)), "quote": quote}),
     ];
     facts.extend((0..30).map(|number| json!({"fact": format!("The user has {number} bicycles."), "quote": quote})));
     b.server.reply(Reply::Text(json!({ "facts": facts }).to_string()));
     b.finish(LATER).await;
     let memories = b.memories().await;
     assert_eq!(memories[1].content, "The user lives in Bonn.");
+    assert_eq!(memories[2].content, "The user has the key [API-KEY-REDACTED].");
     // Two entries say nothing, and of the 20 others one is too short.
     assert_eq!(memories.len(), 19);
     let all = format!("{memories:?}{:?}", b.server.texts());

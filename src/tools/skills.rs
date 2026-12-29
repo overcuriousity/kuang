@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
 use crate::engine::prompt::SkillList;
+use crate::error::Error;
 use crate::memory::valid::{self, SkillText};
 use crate::store::memories::{Asked as AskedBy, Source};
 use crate::store::skills::{AddedVersion, NewVersion, Skill, SkillVersion, VersionState, Versioned};
@@ -52,7 +53,7 @@ impl Toolbox {
         let mut args = args.clone();
         for value in args.values_mut() {
             if let Value::String(text) = value {
-                *text = self.redactor.clean(text);
+                *text = self.redactor.clean_hidden(text);
             }
         }
         let done = match Asked::read(&args) {
@@ -75,13 +76,18 @@ impl Toolbox {
             asked: Some(AskedBy { run: caller.run, message: caller.message, call: caller.call.to_owned() }),
         };
         Ok(match self.store.add_version(version, OffsetDateTime::now_utc()).await? {
-            AddedVersion::New(saved) => self::saved(&saved),
+            AddedVersion::New(saved) => self.saved_skill(&saved).await?,
             AddedVersion::Known(Versioned { skill, version }) if version.state == VersionState::Waiting => format!(
                 "Version {} of the skill {} says that already and waits for the owner's approval.",
                 version.version, skill.name
             ),
             AddedVersion::Known(Versioned { skill, .. }) => format!("The skill {} says that already.", skill.name),
         })
+    }
+
+    /// The answer to a call that has saved this version, also when it is made again.
+    pub(super) async fn saved_skill(&self, saved: &Versioned) -> Result<String, Error> {
+        Ok(self::saved(saved, self.store.follows_read_from_outside(&saved.version).await?))
     }
 
     async fn read_skill(&self, name: &str, run: i64) -> Result<String, Refusal> {
@@ -112,14 +118,17 @@ impl Toolbox {
     }
 }
 
-/// The answer to a call that has saved this version, also when it is made again.
-pub(super) fn saved(Versioned { skill, version }: &Versioned) -> String {
+/// `has_read` says whether the conversation has read a version from outside.
+fn saved(Versioned { skill, version }: &Versioned, has_read: bool) -> String {
     let (name, number) = (&skill.name, version.version);
     let in_use = skill.current.as_ref().filter(|_| skill.is_active());
     match version.state {
         VersionState::Waiting => {
             let why = match in_use {
                 Some(current) if current.outside => "the version in use was written with outside content in view",
+                _ if version.outside && has_read => {
+                    "a skill that was written with outside content in view was read in this conversation"
+                }
                 _ if version.outside => "outside content is in view",
                 _ => "the owner wrote the version in use",
             };

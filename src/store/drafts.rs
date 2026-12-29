@@ -7,7 +7,7 @@ use time::{OffsetDateTime, UtcOffset};
 
 use super::changes::Source;
 use super::harvests::again_at;
-use super::skills::{self, AddedVersion, NewVersion, Versioned};
+use super::skills::{self, AddedVersion, NewVersion, Versioned, has_read_outside};
 use super::{Store, Usage};
 use crate::error::Error;
 use crate::memory::valid::{SkillText, typed};
@@ -210,14 +210,14 @@ async fn stands(db: &mut SqliteConnection, group: &Group) -> Result<bool, Error>
 
 async fn is_outside(db: &mut SqliteConnection, group: &Group) -> Result<bool, Error> {
     let runs = ids(group);
-    Ok(sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM runs WHERE id IN (SELECT value FROM json_each(?1)) AND outside)
-               OR EXISTS (SELECT 1 FROM skill_reads x JOIN skill_versions v ON v.id = x.version_id
-                          WHERE x.run_id IN (SELECT value FROM json_each(?1)) AND v.outside) AS "outside!: bool""#,
+    let is_marked = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM runs WHERE id IN (SELECT value FROM json_each(?)) AND outside)
+                  AS "outside!: bool""#,
         runs
     )
-    .fetch_one(db)
-    .await?)
+    .fetch_one(&mut *db)
+    .await?;
+    Ok(is_marked || has_read_outside(db, &group.runs.iter().map(|run| run.run).collect::<Vec<_>>()).await?)
 }
 
 /// Whether the owner has deleted the skill of this name or one with this text, or has refused each version of it.

@@ -162,12 +162,12 @@ impl Harvest {
     /// or is not in the owner's words: a small model also gives what only Kuang has said.
     fn memory(&self, fact: Fact, said: &[Message]) -> Option<NewMemory> {
         // Reading the JSON can have uncovered a secret that was written with escapes.
-        let content = valid::memory(&self.parts.redactor.clean(&fact.fact));
+        let content = valid::memory(&self.parts.redactor.clean_hidden(&fact.fact));
         let content = content.inspect_err(|why| tracing::debug!(why, "a harvested fact is not saved")).ok()?;
         if is_an_example(&self.parts.prompt, &content) {
             return None;
         }
-        let quote = valid::quoted_in(&self.parts.redactor.clean(&fact.quote), said)?;
+        let quote = valid::quoted_in(&self.parts.redactor.clean_hidden(&fact.quote), said)?;
         Some(NewMemory {
             content,
             source: Source::Harvest,
@@ -208,7 +208,7 @@ fn said(stretch: &Stretch, redactor: &Redactor) -> Vec<Message> {
 }
 
 fn own_text(message: &Message, redactor: &Redactor) -> String {
-    redactor.clean(valid::typed(&message.content))
+    redactor.clean_hidden(valid::typed(&message.content))
 }
 
 /// As much of the stretch as there is room for, which then ends there. A question and its answer are parted only if they
@@ -266,7 +266,7 @@ fn lines_of(stretch: &Stretch, at: usize, room: Room, redactor: &Redactor) -> Ve
     let text = match is_own {
         true => own_text(message, redactor),
         false if message.outside => return whole(LEFT_OUT),
-        false => redactor.clean(&message.content),
+        false => redactor.clean_hidden(&message.content),
     };
     if is_own && text.is_empty() {
         return whole(ATTACHED);

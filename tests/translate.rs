@@ -588,6 +588,8 @@ fn what_the_description_of_a_skill_does_not_name_is_found() {
         "At 03:30 (see https://example.org/a?b=1), with config.yaml, never --force.",
         "- Look into /backup/shop.dump.\n- That is all - really.",
         "Nothing of that kind; e.g. words.",
+        "**Look** into **/backup/shop.dump**, *then* see *config.yaml*. ***Keep 14***",
+        "* Look into **the file /backup/shop.dump**",
     ] {
         assert_eq!(found(fine), None, "{fine}");
     }
@@ -604,9 +606,17 @@ fn what_the_description_of_a_skill_does_not_name_is_found() {
         ("Use --force-all.", "--force-all"),
         ("See compose.yaml.", "compose.yaml"),
         ("See https://example.org/b.", "https://example.org/b"),
+        ("Empty /backup/*.", "/backup/*"),
+        ("Empty /backup/* and look.", "/backup/*"),
+        ("**Empty /backup/***", "/backup/*"),
+        ("* Empty /backup/shop*", "/backup/shop*"),
+        ("Empty *.dump", "*.dump"),
+        ("Run `rm /backup/*`", "rm /backup/*"),
     ] {
         assert_eq!(found(wrong).as_deref(), Some(piece), "{wrong}");
     }
+    let Value::Object(args) = json!({"action": "add", "documentation": "Empty /backup/*."}) else { unreachable!() };
+    assert_eq!(invented(&args, "Empty /backup/* daily"), None);
     // Only what is saved is looked at.
     let Value::Object(args) = json!({"action": "search", "query": "15"}) else { unreachable!() };
     assert_eq!(invented(&args, said), None);

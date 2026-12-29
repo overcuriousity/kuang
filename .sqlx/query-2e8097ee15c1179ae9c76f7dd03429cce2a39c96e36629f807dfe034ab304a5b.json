@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", skill_id, version AS \"version: u32\", summary, documentation,\n                      state AS \"state: VersionState\", source AS \"source: Source\", outside AS \"outside: bool\", run_id,\n                      created_at AS \"created_at: OffsetDateTime\"\n               FROM skill_versions WHERE outside AND state <> 'waiting'",
+  "query": "SELECT id AS \"id!\", skill_id, version AS \"version: u32\", summary, documentation,\n                      state AS \"state: VersionState\", source AS \"source: Source\", outside AS \"outside: bool\", run_id,\n                      created_at AS \"created_at: OffsetDateTime\"\n               FROM skill_versions v\n               WHERE outside AND EXISTS (SELECT 1 FROM changed WHERE kind = 'version' AND item = v.id\n                                                                 AND after ->> 'state' = 'approved')",
   "describe": {
     "columns": [
       {
@@ -130,5 +130,5 @@
       false
     ]
   },
-  "hash": "89592b79f454743aa14462dc7aa676cefbed4679f7d074060ee58f1bf21a9e0e"
+  "hash": "2e8097ee15c1179ae9c76f7dd03429cce2a39c96e36629f807dfe034ab304a5b"
 }

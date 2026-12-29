@@ -128,7 +128,7 @@ struct VersionStanding {
 
 impl Store {
     /// Adds a version, and the skill if there is none of this name. It is in use at once, unless content from outside was
-    /// in view or went into the version in use or into one that the run has read, or the version in use is the owner's:
+    /// in view or went into the version in use or into one that the conversation has read, or the version in use is the owner's:
     /// then it waits, and what is in use stays. Nothing is added if the version in use has the same text; from the owner,
     /// that makes it the owner's. A deleted skill comes back with the new version, but not with its earlier text.
     pub async fn add_version(&self, version: NewVersion, now: OffsetDateTime) -> Result<AddedVersion, Error> {
@@ -266,17 +266,28 @@ impl Store {
     }
 
     /// The versions that were written with content from outside in view and that a model can have been given: in a
-    /// prompt, in what it has read, or in what it has found, which nothing keeps.
+    /// prompt, in what it has read, or in what it has found, which nothing keeps. Those are all that were approved once,
+    /// because a conversation still has what it was given when the approval is undone.
     pub(crate) async fn versions_from_outside(&self) -> Result<Vec<SkillVersion>, Error> {
         Ok(sqlx::query_as!(
             SkillVersion,
             r#"SELECT id AS "id!", skill_id, version AS "version: u32", summary, documentation,
                       state AS "state: VersionState", source AS "source: Source", outside AS "outside: bool", run_id,
                       created_at AS "created_at: OffsetDateTime"
-               FROM skill_versions WHERE outside AND state <> 'waiting'"#
+               FROM skill_versions v
+               WHERE outside AND EXISTS (SELECT 1 FROM changed WHERE kind = 'version' AND item = v.id
+                                                                 AND after ->> 'state' = 'approved')"#
         )
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// Whether the conversation in which the version was written has read one from outside.
+    pub(crate) async fn follows_read_from_outside(&self, version: &SkillVersion) -> Result<bool, Error> {
+        match version.run_id {
+            Some(run) => has_read_outside(&mut *self.pool.acquire().await?, &[run]).await,
+            None => Ok(false),
+        }
     }
 
     /// The newest first.
@@ -355,7 +366,7 @@ pub(super) async fn add(
     let of_owner = in_use.as_ref().is_some_and(|version| version.source == Source::Owner);
     let follows_outside = in_use.as_ref().is_some_and(|version| version.outside)
         || match &new.asked {
-            Some(asked) => has_read_outside(db, asked.run).await?,
+            Some(asked) => has_read_outside(db, &[asked.run]).await?,
             None => false,
         };
     // What a model writes after it has read such a text can be that text again. What the owner writes is the owner's.
@@ -407,11 +418,21 @@ async fn taken_over(
     versioned(db, version.id).await
 }
 
-async fn has_read_outside(db: &mut SqliteConnection, run: i64) -> Result<bool, Error> {
+/// Whether the conversation of one of these runs has read a version from outside. What a worker was told comes from the
+/// chat it belongs to and from the worker that has started it, so theirs count for it.
+pub(super) async fn has_read_outside(db: &mut SqliteConnection, runs: &[i64]) -> Result<bool, Error> {
+    let runs = Json(runs);
     Ok(sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM skill_versions v JOIN skill_reads x ON x.version_id = v.id
-                          WHERE v.outside AND x.run_id = ?) AS "read!: bool""#,
-        run
+        r#"WITH these(id) AS (SELECT value FROM json_each(?)),
+                conversations(id) AS (
+                  SELECT thread_id FROM runs WHERE id IN these
+                  UNION SELECT f.thread_id FROM workers w JOIN workflows f ON f.id = w.workflow_id
+                        WHERE w.run_id IN these
+                  UNION SELECT p.thread_id FROM workers w JOIN runs p ON p.id = w.parent_run WHERE w.run_id IN these)
+           SELECT EXISTS (SELECT 1 FROM skill_versions v JOIN skill_reads x ON x.version_id = v.id
+                          JOIN runs r ON r.id = x.run_id
+                          WHERE v.outside AND r.thread_id IN conversations) AS "read!: bool""#,
+        runs
     )
     .fetch_one(db)
     .await?)

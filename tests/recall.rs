@@ -297,8 +297,12 @@ async fn a_secret_is_not_cut_in_two_before_it_is_removed() {
         let content = format!("tulips{fill} {}{KEY}{}", "x".repeat(fill), "y".repeat(400));
         talk(&f, other, f.first(&content), "Yes.").await;
     }
+    let hidden = KEY.replacen('-', "-\u{200b}", 1);
+    talk(&f, other, f.first(&format!("roses {hidden}")), "Yes.").await;
     index(&f).await;
     let run = f.send("go").await;
+    let told = recall(&f, &run, "roses").await;
+    assert!(told.contains("roses [API-KEY-REDACTED]"), "{told}");
     let told = recall(&f, &run, "tulips450 tulips460 tulips470 tulips480 tulips490").await;
     assert_eq!(found(&told).len(), 5);
     assert!(!told.contains("sk-test"), "{told}");
