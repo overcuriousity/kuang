@@ -1,9 +1,10 @@
 //! Signal, by way of the program `signal-cli`, which is a process of its own with the keys and an account for Kuang.
 //!
 //! It acknowledges a message to Signal's server before it prints it, and then forgets it. So a line that has been
-//! printed is there only once, and is saved before the next one is read. What it has not printed in full it gives again
+//! printed is there only once, and is saved before the next one is read, if need be as one that waits (see `held`). What it has not printed in full it gives again
 //! at its next start.
 
+mod held;
 mod rpc;
 mod wire;
 
@@ -23,19 +24,21 @@ use futures_util::future::{BoxFuture, Shared};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::format::{Styled, cut_for_signal, styled};
 use super::{Arrived, Channel, ChannelName, ChatKind, Media, Part, SendError, State};
-use crate::background::looping::Looping;
+use crate::background::looping::{Looping, guarded};
 use crate::beside_service::quoted;
 use crate::config::{self, TrustNewIdentities};
 use crate::error::Error;
 use crate::service::Service;
 use crate::store::Chat;
+use held::Held;
 use rpc::{Complaint, End, NoResult, Process, Rpc, Said};
-use wire::{Envelope, Failure, Given, Incoming, People, Refusal, Status};
+use wire::{Envelope, Failure, Given, Incoming, People, Person, Refusal, Status};
 
 pub use rpc::become_program;
 
@@ -46,9 +49,8 @@ const FOLDER: &str = "signal";
 const ATTACHMENTS: &str = "attachments";
 /// How long the program may take until it answers for the first time. Java starts slowly on a small machine.
 pub const START_LIMIT: Duration = Duration::from_secs(90);
-const OLDEST: [u32; 2] = [0, 14];
-/// Before it, nothing says which recording is a voice message.
-const KNOWS_VOICE: [u32; 3] = [0, 14, 8];
+/// Those before it end when a file of more than about 15 MB is sent.
+const OLDEST: [u32; 3] = [0, 14, 9];
 /// For what the program answers from Signal's servers before it is of use.
 const SETUP_LIMIT: Duration = Duration::from_secs(60);
 const SHORTEST_PAUSE: Duration = Duration::from_secs(1);
@@ -58,6 +60,8 @@ const RAN_WELL: Duration = Duration::from_secs(60);
 /// How often the directory is asked before messages are taken without it.
 const DIRECTORY_ATTEMPTS: u32 = 5;
 const DIRECTORY_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// Before the directory is asked again for a message that waits, if there was no network.
+const UNREACHABLE_PAUSE: Duration = Duration::from_secs(5);
 /// How long the program has to end once its input is closed. It gives what is under way before that.
 const PATIENCE: Duration = Duration::from_secs(5);
 /// How long the last lines of a program that has ended may take.
@@ -88,6 +92,9 @@ struct Inner {
     people: Mutex<People>,
     /// Whether the directory has answered.
     is_asked: Mutex<bool>,
+    held: Mutex<Held>,
+    /// The first message has begun to wait.
+    has_held: Notify,
     health: Mutex<Health>,
     /// There once messages are taken.
     link: Mutex<Option<Rpc>>,
@@ -104,9 +111,20 @@ type Sending = Shared<BoxFuture<'static, Result<(), SendError>>>;
 struct Health {
     phase: Phase,
     is_unreachable: bool,
-    is_store_full: bool,
+    /// Why messages cannot be saved.
+    unsaved: Option<String>,
     /// Who has another key than before, so that nothing they write can be read.
     changed: BTreeSet<String>,
+    /// The last one who was in no list although somebody there may have this ACI.
+    unknown: Option<String>,
+}
+
+/// What has come of a question to the directory.
+enum Asked {
+    Answered,
+    Refused,
+    Unreachable,
+    Gone,
 }
 
 #[derive(Default)]
@@ -139,15 +157,17 @@ impl Signal {
             account: config.account.clone(),
             owners: config.owners.clone(),
             guests: config.guests.clone(),
-            own_aci: None,
-            numbers: HashMap::new(),
+            groups: config.groups.clone(),
+            ..People::default()
         };
         let inner = Arc::new(Inner {
+            held: Mutex::new(Held::new(parts.data.join(FOLDER))),
             folder: parts.data.join(FOLDER),
             parts,
             config,
             people: Mutex::new(people),
             is_asked: Mutex::new(false),
+            has_held: Notify::new(),
             health: Mutex::default(),
             link: Mutex::default(),
             last_save: Mutex::default(),
@@ -177,17 +197,27 @@ impl Inner {
             Phase::Down(sentence) => return State::Failing(sentence.clone()),
             Phase::Connected(since) => *since,
         };
-        if health.is_store_full {
-            let sentence = "Messages from Signal cannot be saved; look at the log and at the free space of the disk.";
-            return State::Failing(sentence.to_owned());
+        if let Some(sentence) = &health.unsaved {
+            return State::Failing(sentence.clone());
         }
         if let Some(person) = health.changed.first() {
-            return State::Failing(self.changed_key(person));
+            return State::Failing(self.changed_key(Some(person)));
         }
         if health.is_unreachable {
             let sentence =
                 "Signal's servers cannot be reached; check the connection to the internet. Kuang tries again.";
             return State::Failing(sentence.to_owned());
+        }
+        let is_in_doubt = |aci: &&String| {
+            let person = Person { aci: Some((*aci).clone()), number: None };
+            let people = lock(&self.people);
+            people.is_anybody_unseen() && people.listed(&person).is_none()
+        };
+        if let Some(aci) = health.unknown.as_ref().filter(is_in_doubt) {
+            return State::Failing(format!(
+                "Somebody who hides the number has written and was not answered. If it was you, add \"{aci}\" to \
+                 app.signal.owners and start Kuang again."
+            ));
         }
         State::Connected { since }
     }
@@ -198,20 +228,35 @@ impl Inner {
         format!("{} --config {} -a {} {rest}", quoted(&program), quoted(&folder), self.config.account)
     }
 
-    fn changed_key(&self, person: &str) -> String {
+    /// Of a group it is not always known who.
+    fn changed_key(&self, person: Option<&str>) -> String {
+        let (who, look, person) = match person {
+            Some(person) => (person, String::new(), person),
+            None => {
+                let look = format!(" (`{}` shows whose)", self.command("listIdentities"));
+                ("Somebody in this group", look, "ACI")
+            }
+        };
         format!(
-            "{person} has a new identity key, as after a new phone, so nothing goes there or comes from there. Compare \
-             the safety number in Signal, stop Kuang, run `{}` and start Kuang again. Or set trust_new_identities = \
+            "{who} has a new identity key, as after a new phone, so nothing goes there or comes from there. Compare the \
+             safety number in Signal, stop Kuang, run `{}`{look} and start Kuang again. Or set trust_new_identities = \
              \"always\" in app.signal.",
             self.command(&format!("trust -v SAFETY_NUMBER {person}"))
         )
     }
 
     async fn run(self: Arc<Self>, stopping: CancellationToken) {
+        self.restore_held().await;
         let mut failures: u32 = 0;
         while !stopping.is_cancelled() {
             let began = Instant::now();
-            let sentence = self.session(&stopping).await;
+            let ended = guarded(async { Ok(self.session(&stopping).await) }).await;
+            let sentence = ended.unwrap_or_else(|error| {
+                tracing::error!(%error, "the connection to Signal was broken off");
+                "The connection to Signal has failed because of a mistake in Kuang and is started again; the log has \
+                 more."
+                    .to_owned()
+            });
             *lock(&self.link) = None;
             if stopping.is_cancelled() {
                 break;
@@ -253,7 +298,7 @@ impl Inner {
         let program = self.config.command.display();
         match (complaint, end) {
             (_, End::NotFound) => format!(
-                "The program {program} was not found; install signal-cli 0.14 or later, or set app.signal.command to \
+                "The program {program} was not found; install signal-cli 0.14.9 or later, or set app.signal.command to \
                  its path."
             ),
             (_, End::NotRunnable) => {
@@ -296,7 +341,7 @@ impl Inner {
         let (rpc, complaints) = (process.rpc.clone(), Arc::clone(&process.complaints));
         let (lines, program) = process.parts();
         let mut setup = std::pin::pin!(self.set_up(&rpc));
-        let mut upkeep = std::pin::pin!(self.keep_asking(&rpc));
+        let mut upkeep = std::pin::pin!(self.ask_again(&rpc));
         let (mut is_ready, mut is_closed) = (false, false);
         // Set once nothing more is expected than what is under way.
         let mut deadline: Option<Instant> = None;
@@ -316,6 +361,7 @@ impl Inner {
                         *lock(&self.link) = Some(rpc.clone());
                         lock(&self.health).phase = Phase::Connected(OffsetDateTime::now_utc());
                         tracing::info!("connected to Signal");
+                        self.settle(stopping).await;
                     }
                     // What it has said is read to the end all the same.
                     Err(Broken::Ended) => {
@@ -329,7 +375,10 @@ impl Inner {
                     Ok(None) => return Broken::Ended,
                     Err(error) => return Broken::Said(format!("signal-cli cannot be understood: {error}.")),
                 },
-                () = &mut upkeep, if is_ready && !is_closed => {}
+                () = &mut upkeep, if is_ready && !is_closed => {
+                    self.settle(stopping).await;
+                    upkeep.set(self.ask_again(&rpc));
+                }
                 // Something that it has started may hold the pipe open.
                 _ = program.wait(), if deadline.is_none() => {
                     is_closed = true;
@@ -352,13 +401,7 @@ impl Inner {
         };
         let numbers: Vec<u32> = version.split('.').map_while(|part| part.parse().ok()).collect();
         if !numbers.is_empty() && numbers[..] < OLDEST[..] {
-            return Err(Broken::Said(format!("signal-cli {version} is too old; install version 0.14 or later.")));
-        }
-        if !numbers.is_empty() && numbers[..] < KNOWS_VOICE[..] {
-            tracing::warn!(
-                version,
-                "voice messages come as files, because signal-cli says which they are since 0.14.8"
-            );
+            return Err(Broken::Said(format!("signal-cli {version} is too old; install version 0.14.9 or later.")));
         }
         self.ask_directory(rpc).await;
         match timeout(SETUP_LIMIT, rpc.call("subscribeReceive", json!({}))).await {
@@ -379,29 +422,55 @@ impl Inner {
             if attempt > 0 {
                 sleep(SHORTEST_PAUSE * 2_u32.pow(attempt - 1)).await;
             }
-            match timeout(SETUP_LIMIT, rpc.call("getUserStatus", json!({"recipient": self.numbers()}))).await {
-                Ok(Ok(answer)) => return self.learn(answer),
+            match self.ask(rpc).await {
+                Asked::Answered | Asked::Gone => return,
                 // Without the network no message comes either, so waiting costs nothing.
-                Ok(Err(NoResult::Refused(refusal))) if refusal.failure() == Failure::Network => {}
-                Ok(Err(NoResult::Gone)) => return,
-                Ok(Err(NoResult::Refused(_))) | Err(_) => break,
+                Asked::Unreachable => {}
+                Asked::Refused => break,
             }
         }
         tracing::warn!("Signal's directory gives no answer, so whoever hides a listed number is not known yet");
     }
 
-    async fn keep_asking(&self, rpc: &Rpc) {
-        while !*lock(&self.is_asked) {
-            sleep(DIRECTORY_AGAIN).await;
-            self.ask_directory(rpc).await;
-        }
-        std::future::pending().await
+    async fn ask(&self, rpc: &Rpc) -> Asked {
+        let numbers = lock(&self.people).all_numbers();
+        let waiting = lock(&self.held).len();
+        let asked = match timeout(SETUP_LIMIT, rpc.call("getUserStatus", json!({ "recipient": numbers }))).await {
+            Ok(Ok(answer)) => {
+                self.learn(answer);
+                Asked::Answered
+            }
+            Ok(Err(NoResult::Gone)) => return Asked::Gone,
+            Ok(Err(NoResult::Refused(refusal))) if refusal.failure() == Failure::Network => return Asked::Unreachable,
+            Ok(Err(NoResult::Refused(_))) | Err(_) => Asked::Refused,
+        };
+        lock(&self.held).count_ask(waiting);
+        asked
     }
 
-    /// The own one and those in the lists.
-    fn numbers(&self) -> Vec<String> {
-        let listed = self.config.owners.iter().chain(&self.config.guests).filter(|person| person.starts_with('+'));
-        std::iter::once(&self.config.account).chain(listed).cloned().collect()
+    /// Returns when the directory was asked for messages that wait, or has answered for the first time. Lines are read
+    /// meanwhile, because the answer is one of them.
+    async fn ask_again(&self, rpc: &Rpc) {
+        let mut least = Duration::ZERO;
+        loop {
+            let for_messages = lock(&self.held).pause().map(|pause| pause.max(least));
+            let pause = for_messages.or_else(|| (!*lock(&self.is_asked)).then_some(DIRECTORY_AGAIN));
+            let over = async {
+                match pause {
+                    Some(pause) => sleep(pause).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = over => {}
+                () = self.has_held.notified() => continue,
+            }
+            match self.ask(rpc).await {
+                Asked::Answered | Asked::Refused => return,
+                Asked::Unreachable => least = UNREACHABLE_PAUSE,
+                Asked::Gone => std::future::pending().await,
+            }
+        }
     }
 
     fn learn(&self, answer: Value) {
@@ -410,20 +479,100 @@ impl Inner {
         let mut people = lock(&self.people);
         for Status { recipient, uuid } in found {
             match uuid {
-                Some(aci) if recipient == people.account => people.own_aci = Some(aci),
-                Some(aci) => _ = people.numbers.insert(aci, recipient),
+                Some(uuid) => people.learn(&recipient, uuid),
                 None => unknown += 1,
             }
         }
         drop(people);
-        *lock(&self.is_asked) = true;
-        if unknown > 0 {
+        let was_asked = std::mem::replace(&mut *lock(&self.is_asked), true);
+        if unknown > 0 && !was_asked {
             tracing::warn!(
                 unknown,
                 "some numbers in app.signal are not in Signal's directory; whoever hides such a number is only known by \
                  the ACI"
             );
         }
+    }
+
+    fn is_in_doubt(&self, envelope: &Envelope) -> bool {
+        let Some(doubt) = envelope.doubt(&lock(&self.people)) else { return false };
+        let mut held = lock(&self.held);
+        let is_stranger = doubt.sender.is_some_and(|aci| held.is_unknown(&aci));
+        let is_for_others = !doubt.mentioned.is_empty() && doubt.mentioned.iter().all(|aci| held.is_unknown(aci));
+        !is_stranger && !is_for_others && held.may_ask()
+    }
+
+    /// False if there is no room. If the disk refuses, the message is kept in memory only.
+    async fn hold(&self, line: &[u8]) -> bool {
+        let (file, content) = {
+            let mut held = lock(&self.held);
+            if !held.has_room(line) {
+                return false;
+            }
+            held.add(line);
+            if held.len() == 1 {
+                self.has_held.notify_one();
+            }
+            (held.file(), held.content())
+        };
+        if let Err(error) = held::write(&file, &content).await {
+            tracing::error!(%error, "a message from Signal that waits for the directory could not be saved");
+        }
+        true
+    }
+
+    async fn restore_held(&self) {
+        let file = lock(&self.held).file();
+        match tokio::fs::read(file).await {
+            Ok(content) => lock(&self.held).restore(&content),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => tracing::error!(%error, "messages from Signal that wait for the directory cannot be read"),
+        }
+    }
+
+    /// Takes the messages whose sender is known by now, and those that have waited long enough.
+    async fn settle(&self, stopping: &CancellationToken) {
+        let waiting = lock(&self.held).take();
+        let before = waiting.len();
+        let mut left = Vec::new();
+        for message in waiting {
+            let Some(incoming) = received(&message.line) else { continue };
+            lock(&self.people).see(&incoming.envelope);
+            if message.is_due() || !lock(&self.held).may_ask() {
+                self.give_up(&incoming.envelope);
+            }
+            if self.is_in_doubt(&incoming.envelope) || !self.take(&incoming, stopping).await {
+                left.push(message);
+            }
+        }
+        if left.len() == before {
+            return lock(&self.held).put_back(left);
+        }
+        let (file, content) = {
+            let mut held = lock(&self.held);
+            held.put_back(left);
+            (held.file(), held.content())
+        };
+        // Then they are taken once more after the next start, and known by their events.
+        if let Err(error) = held::write(&file, &content).await {
+            tracing::error!(%error, "it could not be saved which messages from Signal still wait for the directory");
+        }
+    }
+
+    fn give_up(&self, envelope: &Envelope) {
+        let Some(doubt) = envelope.doubt(&lock(&self.people)) else { return };
+        for aci in &doubt.mentioned {
+            lock(&self.held).give_up(aci);
+        }
+        let Some(aci) = doubt.sender else { return };
+        if lock(&self.held).give_up(&aci) {
+            tracing::info!(
+                aci,
+                "somebody who hides the number has written and is in no list; add this ACI to app.signal.owners if it is \
+                 you"
+            );
+        }
+        lock(&self.health).unknown = Some(aci);
     }
 
     async fn hear(&self, rpc: &Rpc, line: &[u8], stopping: &CancellationToken) {
@@ -437,18 +586,25 @@ impl Inner {
         };
         lock(&self.health).is_unreachable = false;
         match serde_json::from_value::<Given>(params) {
-            Ok(given) => self.take(given.incoming(), stopping).await,
+            Ok(given) => {
+                let incoming = given.incoming();
+                lock(&self.people).see(&incoming.envelope);
+                if !self.is_in_doubt(&incoming.envelope) || !self.hold(line).await {
+                    self.take(&incoming, stopping).await;
+                }
+            }
             Err(_) => tracing::warn!("a message from Signal has a form that Kuang does not know, and was left out"),
         }
     }
 
-    /// Returns once the message is saved or is none for Kuang, because it does not come again.
-    async fn take(&self, incoming: Incoming, stopping: &CancellationToken) {
+    /// Returns once the message is saved or is none for Kuang, because it does not come again. False if it was given up.
+    async fn take(&self, incoming: &Incoming, stopping: &CancellationToken) -> bool {
         let envelope = &incoming.envelope;
-        let sender = envelope.sender();
-        let (arrived, is_listed) = {
+        let (sender, arrived, is_listed) = {
             let people = lock(&self.people);
-            (envelope.message(&people), people.listed(&sender).is_some())
+            let sender = people.completed(envelope.sender());
+            let is_listed = people.listed(&sender).is_some();
+            (sender, envelope.message(&people), is_listed)
         };
         if let Some(id) = sender.id().filter(|_| is_listed) {
             let mut health = lock(&self.health);
@@ -463,22 +619,27 @@ impl Inner {
         let arrived = match arrived {
             Some(arrived) if settings.admits(SIGNAL, &arrived) => arrived,
             other => {
+                let is_named = sender.aci.as_ref().is_some_and(|aci| lock(&self.held).is_unknown(aci));
                 // The service names who it was.
-                if let Some(stranger) = other {
+                if let Some(stranger) = other.filter(|_| !is_named) {
                     _ = self.parts.service.arrived(SIGNAL, vec![stranger], None).await;
                 }
-                return self.forget_files(envelope).await;
+                self.forget_files(envelope).await;
+                return true;
             }
         };
         let old = match (&sender.aci, &sender.number) {
             (Some(_), Some(number)) if envelope.is_direct() => Some(format!("user:{number}")),
             _ => None,
         };
-        self.save(arrived, old.as_deref(), stopping).await;
+        if envelope.is_to_be_seen_once() {
+            self.forget_files(envelope).await;
+        }
+        self.save(arrived, old.as_deref(), stopping).await
     }
 
     /// Tries until it has worked, or until the program would be killed at a shutdown.
-    async fn save(&self, arrived: Arrived, old_address: Option<&str>, stopping: &CancellationToken) {
+    async fn save(&self, arrived: Arrived, old_address: Option<&str>, stopping: &CancellationToken) -> bool {
         let save = async || -> Result<(), Error> {
             if let Some(old) = old_address {
                 self.parts.service.parts().store.readdress(SIGNAL, old, &arrived.address).await?;
@@ -489,11 +650,15 @@ impl Inner {
             let mut pause = Duration::from_millis(100);
             while let Err(error) = save().await {
                 tracing::error!(%error, "a message from Signal could not be saved and is tried again");
-                lock(&self.health).is_store_full = true;
+                lock(&self.health).unsaved = Some(match error {
+                    Error::Config(sentence) => format!("Messages from Signal cannot be saved. {sentence}"),
+                    _ => "Messages from Signal cannot be saved; look at the log and at the free space of the disk."
+                        .to_owned(),
+                });
                 sleep(pause).await;
                 pause = (pause * 2).min(LONGEST_SAVE_PAUSE);
             }
-            lock(&self.health).is_store_full = false;
+            lock(&self.health).unsaved = None;
         };
         let too_long = async {
             stopping.cancelled().await;
@@ -503,8 +668,11 @@ impl Inner {
         };
         tokio::select! {
             biased;
-            () = keep_trying => {}
-            () = too_long => tracing::error!("a message from Signal is lost, because it could not be saved"),
+            () = keep_trying => true,
+            () = too_long => {
+                tracing::error!("a message from Signal was given up, because it could not be saved");
+                false
+            }
         }
     }
 
@@ -534,7 +702,7 @@ impl Inner {
         })
     }
 
-    async fn deliver(&self, params: Value, person: &str) -> Result<(), SendError> {
+    async fn deliver(&self, params: Value, person: Option<&str>) -> Result<(), SendError> {
         let gone = "signal-cli has ended before it was known whether the message has gone.";
         let later = |reason: &str| SendError::Later { after: None, reason: reason.to_owned() };
         let answer = timeout(SEND_LIMIT, self.rpc()?.call("send", params)).await;
@@ -549,7 +717,7 @@ impl Inner {
     }
 
     /// What `signal-cli` says itself is not passed on, because it has numbers in it.
-    fn why_not_sent(&self, refusal: &Refusal, person: &str) -> SendError {
+    fn why_not_sent(&self, refusal: &Refusal, person: Option<&str>) -> SendError {
         let failure = refusal.failure();
         tracing::debug!(code = refusal.code, ?failure, "signal-cli has not sent a message");
         let later = |reason: &str| SendError::Later { after: None, reason: reason.to_owned() };
@@ -572,7 +740,7 @@ impl Inner {
             }
             Failure::NotReady => later("The keys of a device there could not be fetched."),
             Failure::Broken => later("signal-cli has failed to send it."),
-            Failure::Identity => SendError::Never(self.changed_key(person)),
+            Failure::Identity(whose) => SendError::Never(self.changed_key(person.or(whose.as_deref()))),
             Failure::Unregistered => never("This person is no longer registered with Signal."),
             Failure::NotInGroup => never("Kuang cannot write in this group, or is no longer in it."),
             Failure::Unsuited => never("signal-cli refuses this message."),
@@ -586,6 +754,12 @@ impl Inner {
             tracing::debug!(method, "signal-cli has not done this");
         }
     }
+}
+
+/// A line that has been understood before.
+fn received(line: &[u8]) -> Option<Incoming> {
+    let mut line: Value = serde_json::from_slice(line).ok()?;
+    serde_json::from_value::<Given>(line["params"].take()).ok().map(Given::incoming)
 }
 
 /// The person of a chat, or the group.
@@ -694,15 +868,18 @@ impl Channel for Signal {
                     params["attachment"] = json!([data_uri(name, mime, bytes)]);
                 }
             }
-            let (To::Person(name) | To::Group(name)) = to;
+            let person = match to {
+                To::Person(person) => Some(person.to_owned()),
+                To::Group(_) => None,
+            };
             let sending = {
                 let mut all = lock(&self.inner.sending);
                 // One that has failed is over, and this is the next attempt.
                 all.retain(|_, sending| !matches!(sending.peek(), Some(Err(_))));
                 all.entry(key.to_owned())
                     .or_insert_with(|| {
-                        let (inner, name) = (Arc::clone(&self.inner), name.to_owned());
-                        let task = tokio::spawn(async move { inner.deliver(params, &name).await });
+                        let inner = Arc::clone(&self.inner);
+                        let task = tokio::spawn(async move { inner.deliver(params, person.as_deref()).await });
                         let broken_off =
                             |_| Err(SendError::Later { after: None, reason: "Sending was broken off.".to_owned() });
                         task.map(move |sent| sent.unwrap_or_else(broken_off)).boxed().shared()

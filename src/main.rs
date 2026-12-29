@@ -62,6 +62,8 @@ enum Command {
     /// Become a program that ends with this one's parent.
     #[command(hide = true)]
     SignalRun {
+        /// The process of that parent.
+        parent: u32,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
     },
@@ -87,7 +89,7 @@ fn main() -> ExitCode {
     match cli.command {
         Some(Command::SandboxRun) => sandbox::child::supervise(),
         Some(Command::SandboxExec) => sandbox::child::confined(),
-        Some(Command::SignalRun { command }) => signal::become_program(&command),
+        Some(Command::SignalRun { parent, command }) => signal::become_program(parent, &command),
         // Before the log is set up, so that nothing the client does ends up in one.
         Some(Command::Client(command)) => {
             if cli.config.is_some() {

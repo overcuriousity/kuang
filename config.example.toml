@@ -137,12 +137,13 @@ passkeys = true
 # guests = []                    # may chat and search the web, without your memories, skills, tasks and files
 # groups = []                    # room IDs such as "!abc:example.org"; there Kuang answers owners and guests who mention it, each as a guest
 
-# Signal: needs the program signal-cli, with a number of its own for Kuang registered in it.
+# Signal: needs the program signal-cli, 0.14.9 or later, with a number of its own for Kuang registered in it.
 # [app.signal]
 # account = "+4915112345678"
 # command = "signal-cli"         # or its whole path
 # owners = ["+4915187654321"]    # your own numbers, or ACIs in small letters; needed, or Kuang does not start. If you
-#                                # hide your number and cannot be found by it either, only the ACI works; the log names it
+#                                # hide your number in Signal, better give the ACI: by the number you may not be known.
+#                                # Write to Kuang once, and the log names the ACI
 # guests = []                    # as for Matrix
 # groups = []                    # IDs of groups, as signal-cli lists them
 # trust_new_identities = "on-first-use"  # nothing is sent to someone with a changed key until you confirm it; "always": it is

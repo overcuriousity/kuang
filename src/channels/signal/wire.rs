@@ -1,6 +1,6 @@
 //! What `signal-cli` says, and what is made of it. The forms are those of its version 0.14; what is not known is ignored.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -13,6 +13,7 @@ use crate::channels::{Arrived, Author, ChatKind, Media, MediaKind, Quoted};
 const LONG_TEXT: &str = "text/x-signal-plain";
 /// Who it is need not be known to everybody in a group, so neither the number nor the ACI stands in the text.
 const SOMEBODY: &str = "@somebody";
+const SEEN_ONCE: &str = "[Something came that was to be seen once. It was not kept.]";
 const LONGEST_ENDING: usize = 8;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,18 +35,77 @@ impl Person {
 }
 
 /// Who is who, as far as the configuration and Signal's directory say.
+#[derive(Default)]
 pub(super) struct People {
     pub account: String,
     pub owners: Vec<String>,
     pub guests: Vec<String>,
+    pub groups: Vec<String>,
     pub own_aci: Option<String>,
-    /// The listed number of an ACI. Whoever hides the number is known by nothing else.
+    /// The listed number of a UUID. Whoever hides the number is known by nothing else. The directory gives the PNI,
+    /// without saying so, for somebody whom `signal-cli` does not know yet. That does no harm here, because what comes
+    /// from people has only their ACI.
     pub numbers: HashMap<String, String>,
+    /// The numbers, listed or the own one, that something has come with the ACI of.
+    pub seen: HashSet<String>,
 }
 
 impl People {
     fn is_kuang(&self, person: &Person) -> bool {
         person.number.as_ref() == Some(&self.account) || person.aci.is_some() && person.aci == self.own_aci
+    }
+
+    /// The own number and those in the lists.
+    pub fn all_numbers(&self) -> Vec<String> {
+        let listed = self.owners.iter().chain(&self.guests).filter(|person| person.starts_with('+'));
+        std::iter::once(&self.account).chain(listed).cloned().collect()
+    }
+
+    /// Whether somebody listed by number may have an ACI that is not known.
+    pub fn is_anybody_unseen(&self) -> bool {
+        self.all_numbers().iter().any(|number| *number != self.account && !self.seen.contains(number))
+    }
+
+    /// What the directory says. It is less than what somebody was seen with.
+    pub fn learn(&mut self, number: &str, uuid: String) {
+        if self.seen.contains(number) {
+            return;
+        }
+        if number == self.account {
+            self.own_aci = Some(uuid);
+        } else {
+            self.numbers.retain(|_, known| known != number);
+            self.numbers.insert(uuid, number.to_owned());
+        }
+    }
+
+    /// Learns from what has come, where a UUID is always an ACI.
+    pub fn see(&mut self, envelope: &Envelope) {
+        for Person { aci, number } in std::iter::once(envelope.sender()).chain(envelope.mentioned()) {
+            let Some(aci) = aci else { continue };
+            if let Some(number) = number.filter(|number| self.all_numbers().contains(number)) {
+                self.seen.remove(&number);
+                self.learn(&number, aci);
+                self.seen.insert(number);
+            } else if self.own_aci.as_ref() == Some(&aci) {
+                self.seen.insert(self.account.clone());
+            } else if let Some(number) = self.numbers.get(&aci) {
+                self.seen.insert(number.clone());
+            }
+        }
+    }
+
+    /// With what else is known for certain.
+    pub fn completed(&self, person: Person) -> Person {
+        let Person { mut aci, mut number } = person;
+        if let (Some(aci), None) = (&aci, &number) {
+            number = self.numbers.get(aci).cloned();
+        } else if let (None, Some(number)) = (&aci, &number)
+            && self.seen.contains(number)
+        {
+            aci = self.numbers.iter().find(|(_, known)| *known == number).map(|(aci, _)| aci.clone());
+        }
+        Person { aci, number }
     }
 
     /// In which list somebody is, and how it has them.
@@ -123,6 +183,7 @@ struct Data {
     mentions: Option<Vec<Mention>>,
     attachments: Option<Vec<Attachment>>,
     group_info: Option<Group>,
+    view_once: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -160,7 +221,63 @@ struct Group {
     group_name: Option<String>,
 }
 
+/// Of what it depends whether a message is for Kuang, as long as the directory may have given the PNI for it.
+pub(super) struct Doubt {
+    pub sender: Option<String>,
+    /// One of them may be Kuang.
+    pub mentioned: Vec<String>,
+}
+
+impl Data {
+    /// A reaction, a change or an answer to a story asks Kuang for nothing.
+    fn is_message(&self) -> bool {
+        let is_about_another = self.reaction.is_some() || self.remote_delete.is_some() || self.story_context.is_some();
+        !is_about_another && self.is_expiration_update != Some(true)
+    }
+
+    fn mentioned(&self) -> impl Iterator<Item = Person> {
+        self.mentions.iter().flatten().map(|mention| Person::new(mention.uuid.as_ref(), mention.number.as_ref()))
+    }
+}
+
 impl Envelope {
+    fn mentioned(&self) -> impl Iterator<Item = Person> {
+        self.data_message.iter().flat_map(Data::mentioned)
+    }
+
+    pub fn is_to_be_seen_once(&self) -> bool {
+        self.data_message.as_ref().is_some_and(|data| data.view_once == Some(true))
+    }
+
+    /// Nothing if it is clear whom the message is from and for.
+    pub fn doubt(&self, people: &People) -> Option<Doubt> {
+        let data = self.data_message.as_ref().filter(|data| data.is_message())?;
+        let sender = self.sender();
+        let has_text = data.message.as_ref().is_some_and(|text| !text.trim().is_empty());
+        if people.is_kuang(&sender) || !has_text && data.attachments.as_ref().is_none_or(Vec::is_empty) {
+            return None;
+        }
+        let is_known = people.listed(&sender).is_some();
+        if !is_known && (sender.number.is_some() || !people.is_anybody_unseen()) {
+            return None;
+        }
+        let mut mentioned = Vec::new();
+        if let Some(group) = &data.group_info {
+            if !people.groups.contains(&group.group_id) {
+                return None;
+            }
+            if !self.mentioned().any(|person| people.is_kuang(&person)) {
+                let may_be_kuang = |person: &Person| person.number.is_none() && people.listed(person).is_none();
+                mentioned = self.mentioned().filter(may_be_kuang).filter_map(|person| person.aci).collect();
+                if people.seen.contains(&people.account) || mentioned.is_empty() {
+                    return None;
+                }
+            }
+        }
+        let sender = if is_known { None } else { Some(sender.aci?) };
+        (sender.is_some() || !mentioned.is_empty()).then_some(Doubt { sender, mentioned })
+    }
+
     pub fn sender(&self) -> Person {
         Person::new(self.source_uuid.as_ref(), self.source_number.as_ref())
     }
@@ -176,18 +293,20 @@ impl Envelope {
         all.filter_map(|attachment| attachment.id.as_deref())
     }
 
-    /// Nothing for what asks Kuang for nothing: a reaction, an edit, a story, or a message in a group that does not
-    /// mention it.
+    /// Nothing for what asks Kuang for nothing, as an edit, a story, or a message in a group that does not mention it.
     pub fn message(&self, people: &People) -> Option<Arrived> {
         let data = self.data_message.as_ref()?;
-        let sender = self.sender();
+        let sender = people.completed(self.sender());
         let id = sender.id()?;
-        let is_about_another = data.reaction.is_some() || data.remote_delete.is_some() || data.story_context.is_some();
-        if is_about_another || data.is_expiration_update == Some(true) || people.is_kuang(&sender) {
+        if !data.is_message() || people.is_kuang(&sender) {
             return None;
         }
-        let (text, is_mentioned) = plain(data.message.as_deref().unwrap_or_default(), &data.mentions, people);
-        let media: Vec<Media> = data.attachments.iter().flatten().filter_map(Attachment::media).collect();
+        let (mut text, is_mentioned) = plain(data.message.as_deref().unwrap_or_default(), &data.mentions, people);
+        let mut media: Vec<Media> = data.attachments.iter().flatten().filter_map(Attachment::media).collect();
+        if data.view_once == Some(true) {
+            media.clear();
+            text = format!("{text}\n{SEEN_ONCE}").trim().to_owned();
+        }
         if text.is_empty() && media.is_empty() || data.group_info.is_some() && !is_mentioned {
             return None;
         }
@@ -199,7 +318,7 @@ impl Envelope {
                 (ChatKind::Group, format!("group:{}", group.group_id), name)
             }
             None => {
-                let name = named(&self.source_name).or_else(|| sender.number.clone());
+                let name = named(&self.source_name).or_else(|| self.source_number.clone());
                 (person, format!("user:{id}"), name.unwrap_or_else(|| id.to_owned()))
             }
         };
@@ -334,7 +453,8 @@ pub(super) enum Failure {
     },
     /// The keys of a device were not to be had.
     NotReady,
-    Identity,
+    /// Whose key has changed, if it says so.
+    Identity(Option<String>),
     Unregistered,
     NotInGroup,
     /// Asking again would change nothing.
@@ -346,10 +466,17 @@ pub(super) enum Failure {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SendResult {
+    recipient_address: Option<Recipient>,
     #[serde(rename = "type")]
     kind: String,
     token: Option<String>,
     retry_after_seconds: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Recipient {
+    uuid: Option<String>,
+    number: Option<String>,
 }
 
 impl Refusal {
@@ -371,7 +498,10 @@ impl Refusal {
             return Failure::NotReady;
         }
         if has("IDENTITY_FAILURE") || self.code == -4 {
-            return Failure::Identity;
+            let changed = results.iter().filter(|result| result.kind == "IDENTITY_FAILURE");
+            let mut people = changed.filter_map(|result| result.recipient_address.as_ref());
+            let id = people.find_map(|of| Person::new(of.uuid.as_ref(), of.number.as_ref()).id().map(str::to_owned));
+            return Failure::Identity(id);
         }
         if has("UNREGISTERED_FAILURE") || self.code == -1 && says("is not registered") {
             return Failure::Unregistered;

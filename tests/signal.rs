@@ -345,6 +345,8 @@ async fn in_a_group_only_a_mention_counts_and_it_is_cut_out() {
 #[tokio::test]
 async fn nobody_in_a_list_gets_nothing_and_leaves_nothing() {
     let w = world().await;
+    // Once everybody in the lists is known, a stranger is one at once.
+    w.made_of(&[bob(SENT_AT - 1, json!({"message": "Hi"}))]).await;
     let before = w.log().len();
     w.keep("eve.jpg", b"image");
     w.keep("group.jpg", b"image");
@@ -610,6 +612,15 @@ async fn it_is_known_what_may_work_later_and_what_never_will() {
         reason.contains(&command) && reason.contains(ALICE_ACI) && reason.contains("trust_new_identities"),
         "{reason}"
     );
+    let of_bob = json!({"recipientAddress": {"uuid": BOB_ACI, "number": BOB}, "type": "IDENTITY_FAILURE"});
+    w.answer(&refusal(-4, "Failed to send message due to untrusted identities", &[of_bob]));
+    let group = chat(&format!("group:{GARDEN}"), ChatKind::Group);
+    let reason = never(w.send(&group, "kuang-100-0", "x").await);
+    assert!(reason.starts_with(BOB_ACI) && reason.contains(&format!("SAFETY_NUMBER {BOB_ACI}`")), "{reason}");
+    assert!(!reason.contains(GARDEN), "{reason}");
+    w.answer(&refusal(-4, "Failed to send message due to untrusted identities", &[]));
+    let reason = never(w.send(&group, "kuang-101-0", "x").await);
+    assert!(reason.contains("listIdentities`") && !reason.contains(GARDEN), "{reason}");
     for message in [
         "Group not found: x",
         "User is not a member in group: x (y)",
@@ -699,7 +710,7 @@ async fn what_keeps_it_from_starting_is_said_in_a_sentence() {
     let mut w = quiet_with(|s| s.signal = Some(configured(Path::new("/no/such/signal-cli")))).await;
     w.start();
     let sentence = w.failing().await;
-    assert!(sentence.contains("app.signal.command") && sentence.contains("0.14"), "{sentence}");
+    assert!(sentence.contains("app.signal.command") && sentence.contains("0.14.9 or later"), "{sentence}");
     later(w.send(&alices(), "kuang-1-0", "x").await);
     // Nothing else is hurt.
     w.f.server.reply(Reply::Text("Hello.".into()));
@@ -710,7 +721,7 @@ async fn what_keeps_it_from_starting_is_said_in_a_sentence() {
         ("exit 1 java.lang.UnsupportedClassVersionError: org/asamk/signal/Main".to_owned(), "Java 25"),
         ("exit 1 ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH.".to_owned(), "Java 25"),
         ("exit 3 something else".to_owned(), "code 3"),
-        ("version 0.13.24".to_owned(), "0.13.24"),
+        ("version 0.14.8".to_owned(), "signal-cli 0.14.8 is too old; install version 0.14.9 or later"),
     ] {
         let mut w = quiet().await;
         w.write("mode", &mode);
@@ -808,7 +819,12 @@ async fn a_changed_key_is_said_until_the_person_can_be_read_again() {
     assert!(matches!(w.signal().state(), State::Connected { .. }));
     w.add("say", &line);
     let sentence = w.failing().await;
-    assert!(sentence.contains(&format!("trust {ALICE_ACI}")) || sentence.contains(ALICE_ACI), "{sentence}");
+    let command = format!(
+        "`{} --config {} -a {KUANG} trust -v SAFETY_NUMBER {ALICE_ACI}`",
+        w.dir.path().join("signal-cli").display(),
+        w.data().join("signal").display()
+    );
+    assert!(sentence.starts_with(ALICE_ACI) && sentence.contains(&command), "{sentence}");
     w.made_of(&[]).await;
     w.connected().await;
 }
@@ -967,4 +983,160 @@ async fn without_a_section_there_is_no_channel() {
     };
     assert!(Signal::start(parts).is_none());
     assert!(!w.data().join("signal").exists());
+}
+
+const HER_PNI: &str = "99999999-9999-4999-8999-999999999999";
+
+/// Alice when she hides her number.
+fn hidden(at: i64, data: Value) -> Value {
+    envelope(Some(ALICE_ACI), None, at, data)
+}
+
+/// As of somebody whom Kuang has never heard of: by the number, the directory gives only the PNI.
+async fn with_a_pni() -> World {
+    let mut w = quiet().await;
+    w.write("numbers", &json!({KUANG: KUANG_ACI, ALICE: HER_PNI, BOB: BOB_ACI}).to_string());
+    w.start();
+    w.connected().await;
+    w
+}
+
+fn directory(w: &World, alice: &str) {
+    // In one step, because the stand-in reads it at any time.
+    let numbers = json!({KUANG: KUANG_ACI, ALICE: alice, BOB: BOB_ACI}).to_string();
+    w.write("numbers.new", &numbers);
+    fs::rename(w.dir.path().join("numbers.new"), w.dir.path().join("numbers")).unwrap();
+}
+
+#[tokio::test]
+async fn an_owner_whom_the_directory_first_knows_by_a_pni_is_not_dropped() {
+    let w = with_a_pni().await;
+    w.keep("hers.jpg", b"image");
+    let image = json!([attachment("hers.jpg", "image/jpeg", None)]);
+    w.say(&hidden(SENT_AT, json!({"message": "one", "attachments": image})));
+    w.say(&hidden(SENT_AT + 1, json!({"message": "two"})));
+    // Others do not wait for it.
+    w.say(&bob(SENT_AT, json!({"message": "of Bob"})));
+    assert_eq!(w.arrived(1).await[0].text, "of Bob");
+    until(|| w.asked("getUserStatus").len() >= 2).await;
+    directory(&w, ALICE_ACI);
+    let saved = w.arrived(3).await;
+    let texts: Vec<_> = saved.iter().map(|message| message.text.as_str()).collect();
+    assert_eq!(texts, ["of Bob", "one", "two"]);
+    assert_eq!((saved[1].kind, saved[1].sender.as_str()), (ChatKind::Owner, ALICE));
+    assert_eq!(saved[1].address, format!("user:{ALICE_ACI}"));
+    assert!(w.attachments().join("hers.jpg").exists());
+    // Now she is known, so nobody asks again.
+    let asked = w.asked("getUserStatus").len();
+    assert_eq!(w.made_of(&[hidden(SENT_AT + 2, json!({"message": "three"}))]).await.len(), 1);
+    assert_eq!(w.asked("getUserStatus").len(), asked);
+    assert!(matches!(w.signal().state(), State::Connected { .. }));
+    let left: Vec<_> = fs::read_dir(w.data().join("signal")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["attachments"]);
+}
+
+#[tokio::test]
+async fn who_stays_unknown_is_named_with_what_to_do() {
+    let w = with_a_pni().await;
+    w.keep("hers.jpg", b"image");
+    let image = json!([attachment("hers.jpg", "image/jpeg", None)]);
+    w.say(&hidden(SENT_AT, json!({"message": "one", "attachments": image})));
+    let sentence = w.failing().await;
+    assert!(sentence.contains(ALICE_ACI) && sentence.contains("app.signal.owners"), "{sentence}");
+    until(|| !w.attachments().join("hers.jpg").exists()).await;
+    assert_eq!(w.saved().await, []);
+    let asked = w.asked("getUserStatus").len();
+    assert_eq!(asked, 5);
+    // Neither another message nor somebody with a number is a reason to ask again.
+    let eve = envelope(Some(EVE_ACI), Some("+4915166666666"), SENT_AT, json!({"message": "Hi"}));
+    assert_eq!(w.made_of(&[hidden(SENT_AT + 1, json!({"message": "two"})), eve]).await, []);
+    assert_eq!(w.asked("getUserStatus").len(), asked);
+    // The last one has shown her number.
+    w.connected().await;
+}
+
+#[tokio::test]
+async fn what_waits_for_the_directory_outlives_the_server() {
+    let mut w = with_a_pni().await;
+    w.answer(&json!({"method": "getUserStatus", "silent": true}));
+    w.say(&hidden(SENT_AT, json!({"message": "one"})));
+    until(|| w.asked("getUserStatus").len() == 2).await;
+    w.signal().shutdown().await;
+    assert_eq!(w.saved().await, []);
+    directory(&w, ALICE_ACI);
+    w.start();
+    assert_eq!(w.arrived(1).await[0].text, "one");
+    w.signal().shutdown().await;
+    w.start();
+    w.connected().await;
+    assert_eq!(w.made_of(&[]).await, []);
+    assert_eq!(w.saved().await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_mention_of_an_aci_that_the_directory_did_not_give_waits_for_it() {
+    let mut w = quiet().await;
+    w.write("numbers", &json!({KUANG: HER_PNI, ALICE: ALICE_ACI, BOB: BOB_ACI}).to_string());
+    w.start();
+    w.connected().await;
+    let of = |aci: &str, at: i64| {
+        bob(at, json!({"message": "\u{fffc} there?", "groupInfo": garden(), "mentions": [mention(aci, 0)]}))
+    };
+    w.say(&of(KUANG_ACI, SENT_AT));
+    until(|| w.asked("getUserStatus").len() >= 2).await;
+    directory(&w, ALICE_ACI);
+    assert_eq!(w.arrived(1).await[0].text, "there?");
+    let asked = w.asked("getUserStatus").len();
+    assert_eq!(w.made_of(&[of(EVE_ACI, SENT_AT + 1)]).await, []);
+    assert_eq!(w.asked("getUserStatus").len(), asked);
+}
+
+#[tokio::test]
+async fn a_chat_by_number_is_found_again_when_the_number_is_hidden() {
+    let w = world().await;
+    let by_number = envelope(None, Some(ALICE), SENT_AT, json!({"message": "one"}));
+    w.say(&by_number);
+    w.arrived(1).await;
+    assert_eq!(w.chats().await, [(format!("user:{ALICE}"), "owner".to_owned())]);
+    w.say(&hidden(SENT_AT + 1, json!({"message": "two"})));
+    w.arrived(2).await;
+    let chats = [(format!("user:{ALICE_ACI}"), "owner".to_owned())];
+    assert_eq!(w.chats().await, chats);
+    // The other way round it is still her chat.
+    w.say(&envelope(None, Some(ALICE), SENT_AT + 2, json!({"message": "three"})));
+    assert_eq!(w.arrived(3).await[2].address, chats[0].0);
+    assert_eq!(w.chats().await, chats);
+}
+
+#[tokio::test]
+async fn why_nothing_can_be_saved_is_said_as_it_is() {
+    let w = world().await;
+    w.sql("UPDATE oc_users SET username = 'somebody-else'").await;
+    w.say(&alice(SENT_AT, json!({"message": "Hi"})));
+    let sentence = w.failing().await;
+    assert!(sentence.contains("There is no account for app.owner") && !sentence.contains("free space"), "{sentence}");
+}
+
+#[tokio::test]
+async fn what_was_to_be_seen_once_is_not_kept() {
+    let w = world().await;
+    w.keep("once.jpg", b"image");
+    let image = json!([attachment("once.jpg", "image/jpeg", None)]);
+    let made = w.made_of(&[alice(SENT_AT, json!({"message": null, "viewOnce": true, "attachments": image}))]).await;
+    let [message] = &made[..] else { panic!("{made:?}") };
+    assert_eq!(message.media, []);
+    assert!(message.text.contains("seen once") && message.text.contains("not kept"), "{}", message.text);
+    assert!(!w.attachments().join("once.jpg").exists());
+}
+
+#[test]
+fn the_program_is_not_started_for_a_server_that_is_gone() {
+    let started = |parent: u32| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kuang"));
+        command.args(["signal-run", &parent.to_string(), "--", "echo", "started"]).output().unwrap()
+    };
+    assert_eq!(started(std::process::id()).stdout, b"started\n");
+    // As after the end of the parent, whose child then belongs to another process.
+    let late = started(std::process::id() + 1);
+    assert!(late.stdout.is_empty() && !late.status.success());
 }

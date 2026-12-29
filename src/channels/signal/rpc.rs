@@ -31,14 +31,19 @@ const LONGEST_LINE: usize = 16 << 20;
 const LOGGED_LINES: usize = 200;
 const LOGGED_CHARS: usize = 500;
 
-/// `kuang signal-run <command> <arguments>`: becomes the program, which then ends with the server however that ends.
+/// `kuang signal-run <process of the server> <command> <arguments>`: becomes the program, which then ends with the server however that ends.
 /// The kernel sees to it from inside the process only, and without `unsafe` nothing else can be done between a fork and
 /// the start of a program. It counts the end of the thread that has started the process, so that must be one that
 /// lasts, as those of the runtime do.
-pub fn become_program(command: &[OsString]) -> ExitCode {
+pub fn become_program(parent: u32, command: &[OsString]) -> ExitCode {
     let Some((program, args)) = command.split_first() else { return ExitCode::FAILURE };
     if let Err(error) = set_parent_process_death_signal(Some(Signal::KILL)) {
         eprintln!("signal-cli would outlive the server: {error}");
+        return ExitCode::FAILURE;
+    }
+    // If it has ended before, the kernel does nothing any more.
+    if std::os::unix::process::parent_id() != parent {
+        eprintln!("the server has ended, so signal-cli is not started");
         return ExitCode::FAILURE;
     }
     let error = std::process::Command::new(program).args(args).exec();
@@ -84,7 +89,7 @@ impl Process {
     pub fn start(exe: &Path, program: &Path, args: &[OsString], home: &Path) -> io::Result<Self> {
         let inherited = |name| std::env::var_os(name);
         let mut command = Command::new(exe);
-        command.arg("signal-run").arg("--").arg(program).args(args).env_clear();
+        command.arg("signal-run").arg(std::process::id().to_string()).arg("--").arg(program).args(args).env_clear();
         command.env("PATH", inherited("PATH").unwrap_or_else(|| PATH.into()));
         command.env("HOME", inherited("HOME").unwrap_or_else(|| home.into()));
         // Java reads and writes in the encoding of the locale.
