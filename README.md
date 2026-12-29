@@ -88,16 +88,17 @@ Then add `active = true` and restart Kuang. Questions without a threshold stay w
 
 ### Measuring your models
 
-Both commands send many requests, and first say how much there is to do.
+These commands send many requests, and first say how much there is to do.
 
 ```sh
 kuang --config config.toml eval checks
 kuang --config eval.toml eval tasks --checks both
+kuang --config eval.toml eval tasks --memory both
 ```
 
 The first counts how often each judge is right about the examples that come with Kuang, which a language model has written, and about the checks that you have marked. Where Kuang runs as a service, it prints the command that reaches the data of that.
 
-The second lets the model do twelve small tasks, with and without checks, and counts how many it gets right. It needs no data and does not run as root, so beside a service give it a configuration of your own, with a key that you can read:
+The second lets the model do eighteen small tasks, with and without checks, and counts how many it gets right. The third does the same with and without memories and skills; four of the tasks need memory, so they are expected to fail without. Your own memories are not used. Both need no data and do not run as root, so beside a service give them a configuration of your own, with a key that you can read:
 
 ```toml
 [app]

@@ -117,7 +117,7 @@ impl Http {
     }
 
     /// The host and port, as a person would name the server.
-    pub(super) fn host(&self) -> String {
+    pub(crate) fn host(&self) -> String {
         let host = self.url.host_str().unwrap_or_default();
         match self.url.port() {
             Some(port) => format!("{host}:{port}"),

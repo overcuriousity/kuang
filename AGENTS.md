@@ -87,7 +87,7 @@ A skill is a procedure under a name, with versions whose text never changes. The
 - What a draft is shown is made by `experience` in `src/checks/evidence.rs`, by the rules for judges, but with all arguments of a call, up to 600 characters. It leaves out the calls in `NO_STEPS`, with which a run only manages Kuang itself.
 - `src/memory/asking.rs` asks the question of a job and says whether a failure was the fault of the text; the failure is saved before that is found out, because the job can be dropped there. `harvests::again_at` says when it is tried again. A new job that asks for JSON uses both.
 - A job that asks a language model says so with `Job::wants_model`. The librarian then calls its `next` only while no run works (`Store::is_working`), because both may share the hardware, and drops it when a run wants to start. That is no failure, and the job is asked again in the next quiet moment. After an hour it has its turn beside the runs. The job has no code for this, but whatever it does before its transaction can be done twice.
-- `tests/support` and `kuang eval tasks` switch off the jobs that ask a model.
+- `tests/support` and `kuang eval tasks` switch off the jobs that ask a model. `kuang eval tasks` makes the vectors of what a task brings along itself, before the first message.
 
 ## Checks
 

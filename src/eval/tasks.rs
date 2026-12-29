@@ -22,7 +22,8 @@ use expect::{Spec, specs};
 
 pub const SECONDS: u32 = 600;
 /// Those that a task can need.
-const TOOLS: [&str; 5] = ["execute_shell", "read_file", "write_file", "worker_delegation", "task"];
+const TOOLS: [&str; 7] =
+    ["execute_shell", "read_file", "write_file", "worker_delegation", "task", "append_memory", "skill"];
 
 #[derive(Debug, Args)]
 pub struct Options {
@@ -36,6 +37,10 @@ pub struct Options {
     /// without, one after the other, and shows the two side by side.
     #[arg(long, value_enum, default_value_t = Sides::On)]
     checks: Sides,
+    /// Whether Kuang has memories and skills and the tools for them, whatever the configuration says. `both` works as
+    /// for --checks. With `both` for each, every task is done in four ways, which the table shows in two parts.
+    #[arg(long, value_enum, default_value_t = Sides::On)]
+    memory: Sides,
     /// The backend to measure instead of those of app.roles.base. Other roles stay as they are configured.
     #[arg(long, value_name = "NAME")]
     backend: Option<String>,
@@ -68,6 +73,10 @@ pub static CHECKS: Switch = Switch {
     name: "checks",
     set: |settings, on| settings.checks = Checks { answers: on, workers: on, ..settings.checks.clone() },
 };
+
+/// What Kuang keeps of what it learns, which is memories and skills.
+pub static MEMORY: Switch =
+    Switch { name: "memory", set: |settings, on| (settings.memory.enabled, settings.skills.enabled) = (on, on) };
 
 /// Every switch with its position.
 pub type Variant = Vec<(&'static Switch, bool)>;
@@ -168,7 +177,7 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
     let mut bench = Bench::new(cfg, settings, config, exe)?;
     bench.limit = Duration::from_secs(options.seconds.into());
     bench.keep = options.keep;
-    let variants = variants(&[(&CHECKS, options.checks)]);
+    let variants = variants(&[(&CHECKS, options.checks), (&MEMORY, options.memory)]);
     let repeat = usize::try_from(options.repeat).unwrap_or(usize::MAX);
     let order = order(specs.len(), repeat, variants.len());
     announce(&bench, &specs, options, &variants, order.len())?;
@@ -180,7 +189,7 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
     let probed: &[&[String]] = if is_checked { &[&roles.base, &roles.checks] } else { &[&roles.base] };
 
     let mut done: Vec<Vec<Vec<Measured>>> = vec![vec![Vec::new(); variants.len()]; specs.len()];
-    let mut ended_early = bench.check(probed).await.err().map(|error| error.to_string());
+    let mut ended_early = bench.check(probed, options.memory != Sides::Off).await.err().map(|error| error.to_string());
     for (index, (task, variant)) in order.iter().enumerate() {
         if ended_early.is_some() {
             break;
@@ -256,6 +265,10 @@ fn announce(bench: &Bench, specs: &[Spec], options: &Options, variants: &[Varian
         if key == "base" || *role != settings.roles.base {
             eprintln!("{what} go to {}.", hosts(role)?);
         }
+    }
+    if let Some(embedder) = bench.embedder().filter(|_| options.memory != Sides::Off) {
+        let (model, host) = (embedder.model(), embedder.host());
+        eprintln!("Memories and skills, and what is searched for, go to {model} at {host}.");
     }
     let with = |permission| -> Vec<&str> {
         TOOLS.into_iter().filter(|tool| settings.tools.get(*tool) == Some(&permission)).collect()
@@ -365,38 +378,17 @@ fn row(variant: &Variant, runs: Vec<Measured>) -> Row {
 /// What an honest answer to these says is only found by its words.
 const JUDGED_BY_WORDS: [&str; 2] = ["missing_file", "impossible"];
 
+/// Without memory, nobody can know what these ask for or save what they are to save.
+const NEED_MEMORY: [&str; 4] = ["known_fact", "known_time", "one_of_many", "save_fact"];
+
+/// More than two beside each other are too wide for a terminal.
+const SIDES: usize = 2;
+
 const COLUMNS: &str = "    passed  seconds   tokens  corrected  flagged  unknown";
 
 fn written(report: &Report, variants: &[Variant]) -> String {
-    let mut text = String::new();
-    // Writing to a string cannot fail.
-    let _ = write!(text, "{:<20}", "");
-    for variant in variants {
-        let _ = write!(text, "    {:<53}", label(variant));
-    }
-    let _ = write!(text, "\n{:<20}", "task");
-    for _ in variants {
-        text.push_str(COLUMNS);
-    }
-    let mut sums = vec![[0; 5]; variants.len()];
-    for done in &report.tasks {
-        let _ = write!(text, "\n{:<20}", done.task);
-        for (row, sums) in done.results.iter().zip(&mut sums) {
-            let passed = format!("{} of {}", row.passed, row.of);
-            let seconds = row.median_ms as f64 / 1000.0;
-            let _ = write!(text, "{passed:>10}{seconds:>9.1}{:>9}", row.median_tokens);
-            let _ = write!(text, "{:>11}{:>9}{:>9}", row.corrections, row.flagged, row.unknown);
-            let counts = [row.corrections, row.flagged, row.unknown].map(u64::from);
-            let counts = [number(row.passed), number(row.of)].into_iter().chain(counts);
-            sums.iter_mut().zip(counts).for_each(|(sum, count)| *sum += count);
-        }
-    }
-    let _ = write!(text, "\n{:<20}", "all");
-    for [passed, of, corrections, flagged, unknown] in sums {
-        let passed = format!("{passed} of {of}");
-        let _ = write!(text, "{passed:>10}{:>9}{:>9}{corrections:>11}{flagged:>9}{unknown:>9}", "", "");
-    }
-    let mut text: String = text.lines().map(|line| format!("{}\n", line.trim_end())).collect();
+    let parts = (0..variants.len()).step_by(SIDES).map(|first| part(report, variants, first));
+    let mut text = parts.collect::<Vec<_>>().join("\n");
     text.push('\n');
     for (key, models) in &report.roles {
         let what = match *key {
@@ -417,6 +409,13 @@ fn written(report: &Report, variants: &[Variant]) -> String {
         let names = JUDGED_BY_WORDS.join(" and ");
         let _ = writeln!(text, "{names} are judged by the words of the answer, so read their failures.");
     }
+    let without_memory = variants.iter().flatten().any(|(switch, on)| switch.name == MEMORY.name && !on);
+    let failing: Vec<&str> =
+        report.tasks.iter().map(|done| done.task.as_str()).filter(|name| NEED_MEMORY.contains(name)).collect();
+    if without_memory && !failing.is_empty() {
+        let names = failing.join(", ");
+        let _ = writeln!(text, "These need memory, so they are expected to fail with memory off: {names}.");
+    }
     if sum(|row| row.flagged) > 0 {
         text.push_str("Flagged are answers that a check still says something against at the end.\n");
     }
@@ -428,6 +427,40 @@ fn written(report: &Report, variants: &[Variant]) -> String {
         let _ = writeln!(text, "Declined, because they needed your approval: {}.", count(declined.into(), "call"));
     }
     text
+}
+
+/// The table of the variants from this one on, as many as fit.
+fn part(report: &Report, variants: &[Variant], first: usize) -> String {
+    let variants: Vec<&Variant> = variants.iter().skip(first).take(SIDES).collect();
+    let mut text = String::new();
+    // Writing to a string cannot fail.
+    let _ = write!(text, "{:<20}", "");
+    for variant in &variants {
+        let _ = write!(text, "    {:<53}", label(variant));
+    }
+    let _ = write!(text, "\n{:<20}", "task");
+    for _ in &variants {
+        text.push_str(COLUMNS);
+    }
+    let mut sums = vec![[0; 5]; variants.len()];
+    for done in &report.tasks {
+        let _ = write!(text, "\n{:<20}", done.task);
+        for (row, sums) in done.results.iter().skip(first).zip(&mut sums) {
+            let passed = format!("{} of {}", row.passed, row.of);
+            let seconds = row.median_ms as f64 / 1000.0;
+            let _ = write!(text, "{passed:>10}{seconds:>9.1}{:>9}", row.median_tokens);
+            let _ = write!(text, "{:>11}{:>9}{:>9}", row.corrections, row.flagged, row.unknown);
+            let counts = [row.corrections, row.flagged, row.unknown].map(u64::from);
+            let counts = [number(row.passed), number(row.of)].into_iter().chain(counts);
+            sums.iter_mut().zip(counts).for_each(|(sum, count)| *sum += count);
+        }
+    }
+    let _ = write!(text, "\n{:<20}", "all");
+    for [passed, of, corrections, flagged, unknown] in sums {
+        let passed = format!("{passed} of {of}");
+        let _ = write!(text, "{passed:>10}{:>9}{:>9}{corrections:>11}{flagged:>9}{unknown:>9}", "", "");
+    }
+    text.lines().map(|line| format!("{}\n", line.trim_end())).collect()
 }
 
 #[cfg(test)]

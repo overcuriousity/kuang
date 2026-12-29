@@ -15,12 +15,16 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::Switch;
-use super::expect::{Seen, Spec, escaped};
+use super::expect::{Procedure, Remembered, Seen, Spec, escaped};
 use crate::config::{APP, Permission, Settings, secrets};
 use crate::error::Error;
 use crate::llm::{LlmError, NamedBackend, Pool, PoolError};
+use crate::memory::embed::{Embedder, sentence};
 use crate::sandbox::{Sandbox, policy};
 use crate::service::{Sent, Service};
+use crate::store::index::Indexed;
+use crate::store::memories::{Added, MemoryFilter, NewMemory, Source};
+use crate::store::skills::{AddedVersion, NewVersion};
 use crate::store::{Cost, Origin, RunKind, RunStatus, StepStatus, Store, TaskFilter};
 use crate::tools::redact::Redactor;
 use crate::{app, db};
@@ -41,6 +45,7 @@ pub struct Bench {
     protected: Vec<PathBuf>,
     exe: PathBuf,
     redactor: Redactor,
+    embedder: Option<Embedder>,
     /// What a run says that has failed because a backend may answer none of the others either, and the name of that
     /// backend if it has refused the key.
     hopeless: Vec<(String, Option<String>)>,
@@ -84,10 +89,11 @@ impl Bench {
         settings.decision = None;
         // Work beside the tasks would count as theirs, and nothing of them is worth keeping.
         (settings.memory.harvest, settings.memory.merge, settings.skills.draft) = (false, false, false);
-        settings.memory.embeddings = None;
         let mut protected = policy::protected(&cfg.data_dir(APP), config);
         protected.extend(policy::secret_files(config)?);
         let redactor = Redactor::new(secrets(&cfg, &settings));
+        let embedder =
+            settings.memory.embeddings.as_ref().map(|one| Embedder::new(one, redactor.clone())).transpose()?;
         let hopeless = pool(&settings, &settings.roles.base)?
             .hosts()
             .flat_map(|(name, host)| {
@@ -100,15 +106,20 @@ impl Bench {
             })
             .collect();
         let limit = Duration::from_secs(super::SECONDS.into());
-        Ok(Self { cfg, settings, protected, exe, redactor, hopeless, limit, keep: false })
+        Ok(Self { cfg, settings, protected, exe, redactor, embedder, hopeless, limit, keep: false })
     }
 
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
 
-    /// An error if no backend of the role answers, or if commands cannot be run here.
-    pub async fn check(&self, roles: &[&[String]]) -> Result<(), Error> {
+    pub fn embedder(&self) -> Option<&Embedder> {
+        self.embedder.as_ref()
+    }
+
+    /// An error if no backend of a role answers, if commands cannot be run here, or if memories are to be found by their
+    /// meaning and cannot be.
+    pub async fn check(&self, roles: &[&[String]], with_memory: bool) -> Result<(), Error> {
         let place = Path::new(PLACE).join(APP);
         let sandbox = Sandbox::new(self.exe.clone(), self.policy(&place)?, place.clone());
         sandbox.shell_available().map_err(|reason| Error::Config(reason.to_string()))?;
@@ -119,6 +130,9 @@ impl Bench {
                 let failure = PoolError { error: LlmError::Unreachable, backend: name.to_owned(), host };
                 return Err(Error::Config(failure.to_string()));
             }
+        }
+        if let Some(embedder) = self.embedder.as_ref().filter(|_| with_memory) {
+            embedder.documents(&["test".to_owned()]).await.map_err(|error| Error::Endpoint(sentence(&error)))?;
         }
         Ok(())
     }
@@ -160,14 +174,33 @@ impl Bench {
         let user = users::create(&db, owner, owner, true, None, OffsetDateTime::now_utc()).await?;
         let sandbox = Sandbox::new(self.exe.clone(), self.policy(&place.path)?, workspace.clone());
         let timezone = settings.timezone.clone();
+        let store = Store::new(db.clone());
+        teach(&store, spec).await?;
+        if settings.memory.enabled {
+            self.index(&store).await?;
+        }
         let service = app::service(&self.cfg, Arc::new(settings), &place.path, db.clone(), sandbox)?;
         service.resume().await?;
-        let mut server = Server { service, store: Store::new(db.clone()), user, thread: 0, declined: 0 };
+        let mut server = Server { service, store, user, thread: 0, declined: 0 };
         let done = self.work(&mut server, spec, workspace, timezone, stopping).await;
         // Also after an error, so that nothing of it still runs beside the next one.
         server.end().await;
         db.close().await;
         done
+    }
+
+    /// Makes the vectors of what is known, which the librarian would do beside the first message.
+    async fn index(&self, store: &Store) -> Result<(), Error> {
+        let Some(embedder) = &self.embedder else { return Ok(()) };
+        for kind in [Indexed::Memory, Indexed::Skill] {
+            let missing = store.missing_vectors(kind, embedder.model(), u32::MAX).await?;
+            let (items, texts): (Vec<i64>, Vec<String>) = missing.into_iter().unzip();
+            let vectors = embedder.documents(&texts).await.map_err(|error| Error::Endpoint(sentence(&error)))?;
+            for (item, vector) in items.into_iter().zip(vectors) {
+                store.set_vector(kind, item, embedder.model(), &vector).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn work(
@@ -311,12 +344,17 @@ impl Server {
                 failed.push(format!("expected an answer, found a run that failed: {}", escaped(&why)));
             }
         }
+        let all = MemoryFilter { state: None, source: None, before: None, limit: u32::MAX };
+        let mut saved = self.store.memories(&all).await?;
+        // Those of the task itself come from no run.
+        saved.retain(|memory| memory.run_id.is_some());
         let seen = Seen {
             answers,
             workspace,
             calls: self.store.all_calls().await?,
             tasks: self.store.tasks_in(self.thread, TaskFilter::All).await?,
             workers: self.store.workers_in(self.thread, false).await?,
+            saved,
             flags,
             timezone,
             began,
@@ -373,6 +411,43 @@ fn unlock(folder: &Path) {
             entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()),
         );
     }
+}
+
+/// Saves what is known before the first message.
+async fn teach(store: &Store, spec: &Spec) -> Result<(), Error> {
+    let now = OffsetDateTime::now_utc();
+    let there = |what: &str| Error::Config(format!("The task {} has {what} twice.", spec.name));
+    for memory in &spec.memories {
+        let stated = match memory {
+            Remembered::Stated(_) => true,
+            Remembered::Other(noted) => noted.stated,
+        };
+        let memory = NewMemory {
+            content: memory.content().to_owned(),
+            source: if stated { Source::Owner } else { Source::Harvest },
+            stated,
+            outside: false,
+            quote: None,
+            asked: None,
+        };
+        if let Added::Known(memory) = store.add_memory(memory, now).await? {
+            return Err(there(&format!("the memory {:?}", memory.content)));
+        }
+    }
+    for Procedure { name, summary, documentation } in &spec.skills {
+        let version = NewVersion {
+            name: name.clone(),
+            summary: Some(summary.clone()),
+            documentation: documentation.trim().to_owned(),
+            source: Source::Owner,
+            outside: false,
+            asked: None,
+        };
+        if let AddedVersion::Known(_) = store.add_version(version, now).await? {
+            return Err(there(&format!("the skill {name}")));
+        }
+    }
+    Ok(())
 }
 
 fn put_files(spec: &Spec, workspace: &Path) -> std::io::Result<()> {

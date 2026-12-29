@@ -51,6 +51,11 @@ impl Embedder {
         &self.model
     }
 
+    /// Where the texts go.
+    pub(crate) fn host(&self) -> String {
+        self.documents.host()
+    }
+
     /// How many texts one request has at most.
     pub(super) fn batch(&self) -> usize {
         self.settings.batch.max(1)
