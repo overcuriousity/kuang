@@ -276,6 +276,26 @@ async fn encrypted_text_goes_both_ways_and_on_after_a_restart() {
     assert!(devices.devices().all(|device| device.is_cross_signed_by_owner()) && devices.devices().count() == 1);
 }
 
+/// As many clients do it: the first message goes out right after the invitation.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn what_came_with_the_invitation_is_answered() {
+    let alice = Person::new("alice").await;
+    let mut kuang = Kuang::new(&[&alice], &[]).await;
+    kuang.stop().await;
+    let rooms = [alice.room(&[&kuang.id], true, false).await, alice.room(&[&kuang.id], true, true).await];
+    for (room, text) in rooms.iter().zip(["Open", "Locked"]) {
+        alice.say(room, text).await;
+    }
+    kuang.start().await;
+    for (room, text) in rooms.iter().zip(["Open", "Locked"]) {
+        assert_eq!(kuang.gets(text).await.address, room.room_id().to_string());
+        alice.say(room, &format!("{text} again")).await;
+        kuang.gets(&format!("{text} again")).await;
+    }
+    assert_eq!(kuang.saved().await.len(), 4);
+}
+
 /// As after a kill between the sync and saving: the SDK has seen all of it, the keys among it too.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/test-matrix.sh"]

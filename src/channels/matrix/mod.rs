@@ -21,7 +21,8 @@ use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 use matrix_sdk::ruma::{EventId, RoomId};
 use matrix_sdk::{Client, HttpError, Room};
 use time::OffsetDateTime;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
+use tokio_util::sync::CancellationToken;
 
 use super::format::{cut_for_matrix, to_html};
 use super::{Channel, ChannelName, ChatKind, Media, Part, SendError, State};
@@ -29,6 +30,7 @@ use crate::background::looping::{Looping, guarded};
 use crate::config;
 use crate::service::Service;
 use crate::store::Chat;
+use crate::tools::sha256;
 
 const MATRIX: ChannelName = ChannelName::Matrix;
 /// Below the data directory.
@@ -37,6 +39,8 @@ const SHORTEST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(60);
 /// When only the owner can help, whose changes need a restart anyway.
 const LONG_REST: Duration = Duration::from_secs(10 * 60);
+/// How long a new device waits for its keys before it reads what has come.
+const KEYS_FIRST: Duration = Duration::from_secs(60);
 /// A session that went on for so long has not failed at its start.
 const RAN_WELL: Duration = Duration::from_secs(60);
 
@@ -60,6 +64,8 @@ struct Inner {
     config: config::Matrix,
     folder: PathBuf,
     health: Mutex<Health>,
+    /// From which position a sync could not be read, and how often.
+    unreadable: Mutex<(Option<String>, u32)>,
     /// There from the first sync on, because before it the rooms are not known.
     link: Mutex<Option<Client>>,
 }
@@ -124,6 +130,7 @@ impl Matrix {
             config,
             folder: parts.data.join(FOLDER),
             health: Mutex::default(),
+            unreadable: Mutex::default(),
             link: Mutex::default(),
         });
         let running = Arc::clone(&inner);
@@ -199,16 +206,41 @@ impl Inner {
 
     /// From the sign-in until the server no longer takes the token.
     async fn session(&self, refused: Option<Refused>) -> Broken {
+        let began = Instant::now();
         let opened = match self.open(refused).boxed().await {
             Ok(opened) => opened,
             Err(broken) => return broken,
         };
         let client = &opened.client;
-        tokio::select! {
-            broken = self.listen(client, opened.is_new).boxed() => broken,
-            never = self.keep_keys(client).boxed() => match never {},
+        let tried = CancellationToken::new();
+        // One future for as long as the session lasts, because the SDK would not notice that it sets up the same keys
+        // twice at once.
+        let mut keys = self.keep_keys(client, &tried).boxed();
+        let listening = async {
+            if opened.is_new && timeout(KEYS_FIRST, tried.cancelled()).await.is_err() {
+                tracing::warn!("the keys of Kuang in Matrix take long to set up, so messages are read before");
+            }
+            self.listen(client, opened.is_new).await
+        };
+        let mut broken = tokio::select! {
+            broken = listening.boxed() => broken,
+            never = &mut keys => match never {},
             never = self.keep_invitations(client).boxed() => match never {},
+        };
+        // The next session has the same keys.
+        tokio::select! {
+            _ = timeout(KEYS_FIRST, tried.cancelled()) => {}
+            never = &mut keys => match never {},
         }
+        let has_worked = refused.is_none() && lock(&self.link).is_some();
+        if broken.refused.is_some() && opened.has_signed_in && !has_worked && began.elapsed() < RAN_WELL {
+            // Each sign-in makes a device.
+            broken.sentence = "The homeserver no longer takes the session of Kuang, although it has only just signed \
+                               in. It signs in again after a while."
+                .to_owned();
+            broken.rest = LONG_REST;
+        }
+        broken
     }
 
     fn client(&self) -> Result<Client, SendError> {
@@ -229,6 +261,13 @@ impl Inner {
 }
 
 impl Trouble {
+    fn reason(self) -> String {
+        match self {
+            Self::Refused(_) => "The homeserver no longer takes the session of Kuang.".to_owned(),
+            Self::Later { reason, .. } | Self::Never(reason) => reason,
+        }
+    }
+
     fn of(error: &matrix_sdk::Error) -> Self {
         match error {
             matrix_sdk::Error::Http(error) => Self::of_http(error),
@@ -267,7 +306,15 @@ impl Trouble {
             _ => {}
         }
         let status = said.status_code;
-        let code = said.error_kind().map_or_else(|| status.as_u16().to_string(), |kind| kind.errcode().to_string());
+        let Some(code) = said.error_kind().map(ErrorKind::errcode) else {
+            // A proxy that does not reach the homeserver says "not found" or "forbidden" as well.
+            let reason = format!(
+                "Something other than the homeserver has answered ({}); check app.matrix.homeserver and the proxy \
+                 before it. Kuang tries again.",
+                status.as_u16()
+            );
+            return later(None, &reason);
+        };
         if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
             return later(None, &format!("The homeserver has a problem of its own ({code}). Kuang tries again."));
         }
@@ -278,10 +325,7 @@ impl Trouble {
 impl From<Trouble> for SendError {
     fn from(trouble: Trouble) -> Self {
         match trouble {
-            Trouble::Refused(_) => {
-                let reason = "The homeserver no longer takes the session of Kuang.".to_owned();
-                Self::Later { after: None, reason }
-            }
+            Trouble::Refused(_) => Self::Later { after: None, reason: trouble.reason() },
             Trouble::Later { after, reason } => Self::Later { after, reason },
             Trouble::Never(reason) => Self::Never(reason),
         }
@@ -317,7 +361,7 @@ impl Channel for Matrix {
         .boxed()
     }
 
-    /// The server knows the key as that of the transaction, so a part that comes again under it is not shown twice.
+    /// The server knows the key and the text as the transaction, so a part that comes again is not shown twice.
     fn send<'a>(&'a self, chat: &'a Chat, key: &'a str, what: Part<'a>) -> BoxFuture<'a, Result<(), SendError>> {
         async move {
             let Part::Text(markdown) = what else {
@@ -326,7 +370,10 @@ impl Channel for Matrix {
             let mut content = RoomMessageEventContent::text_html(markdown, to_html(markdown));
             // Without it, some clients look for names in the text and notify whoever has one of them.
             content.mentions = Some(Mentions::new());
-            let sent = self.inner.room(chat)?.send(content).with_transaction_id(key.into()).await;
+            // With the text in it, because a new or restored database gives the numbers in the keys a second time, and
+            // the server would take the new message for the old one.
+            let transaction = format!("{key}-{:.16}", sha256(markdown.as_bytes()));
+            let sent = self.inner.room(chat)?.send(content).with_transaction_id(transaction.into()).await;
             sent.map(|_| ()).map_err(|error| Trouble::of(&error).into())
         }
         .boxed()

@@ -33,6 +33,8 @@ const TIMELINE: u32 = 50;
 const PAGE: u32 = 100;
 /// So many messages are not for Kuang, but a very busy room.
 const MOST_PAGES: usize = 100;
+/// How often the SDK is given something that it cannot read.
+const MOST_READS: u32 = 3;
 const UNREADABLE: &str = "[A message that could not be read]";
 
 /// As much of an event as says whether somebody has come into the room.
@@ -57,14 +59,23 @@ struct Before {
     prev_content: Option<Member>,
 }
 
-/// Whether this is where Kuang has come into the room. A new name of Kuang is an event of the same kind.
+/// What has happened to Kuang in the room with this event. A new name is an event of the same kind.
+fn own_step(event: &TimelineEvent, kuang: &UserId) -> Option<String> {
+    let event = event.raw().deserialize_as_unchecked::<Membership>().ok()?;
+    let is_own = event.kind == "m.room.member" && event.state_key.as_deref() == Some(kuang.as_str());
+    let before = event.unsigned.prev_content.and_then(|member| member.membership);
+    event.content.membership.filter(|now| is_own && before.as_ref() != Some(now))
+}
+
+/// Whether this is where Kuang has come into the room.
 fn is_own_join(event: &TimelineEvent, kuang: &UserId) -> bool {
-    let Ok(event) = event.raw().deserialize_as_unchecked::<Membership>() else { return false };
-    let is_join = |member: &Member| member.membership.as_deref() == Some("join");
-    event.kind == "m.room.member"
-        && event.state_key.as_deref() == Some(kuang.as_str())
-        && is_join(&event.content)
-        && !event.unsigned.prev_content.as_ref().is_some_and(is_join)
+    own_step(event, kuang).as_deref() == Some("join")
+}
+
+/// Who has sent something that Kuang has no key for.
+fn undecrypted(event: &TimelineEvent) -> Option<String> {
+    let TimelineEventKind::UnableToDecrypt { .. } = event.kind else { return None };
+    event.raw().get_field("sender").ok().flatten()
 }
 
 /// A message of somebody, whatever it holds. Nothing for what is changed, deleted or no message.
@@ -122,6 +133,16 @@ impl Inner {
             let settings = SyncSettings::new().token(token).timeout(hold).full_state(full_state).filter(filter());
             let response = match client.sync_once(settings).boxed().await {
                 Ok(response) => response,
+                // The SDK may have noted the position by then, and would give nothing for it a second time.
+                Err(error) if !matches!(error, matrix_sdk::Error::Http(_)) => {
+                    if matches!(error, matrix_sdk::Error::SerdeJson(_)) && self.is_hopeless(position.as_deref()) {
+                        // So here it is used that the SDK gives nothing for it and goes on.
+                        tracing::error!("what has come from Matrix in one go cannot be read and is left out");
+                        continue;
+                    }
+                    let sentence = Trouble::of(&error).reason();
+                    return Broken { sentence, rest: Duration::ZERO, refused: None };
+                }
                 Err(error) => {
                     // The next one answers at once, to find out when it works again.
                     hold = Duration::ZERO;
@@ -144,6 +165,16 @@ impl Inner {
                 sleep(BETWEEN.saturating_sub(began.elapsed())).await;
             }
         }
+    }
+
+    /// Whether what comes after this position could not be read so often that it never will be. It then begins anew.
+    fn is_hopeless(&self, position: Option<&str>) -> bool {
+        let mut unreadable = lock(&self.unreadable);
+        if unreadable.0.as_deref() != position {
+            *unreadable = (position.map(str::to_owned), 0);
+        }
+        unreadable.1 = (unreadable.1 + 1) % MOST_READS;
+        unreadable.1 == 0
     }
 
     /// Waits for as long as it makes sense. Something if this session is over.
@@ -231,16 +262,24 @@ impl Inner {
         update: &JoinedRoomUpdate,
         since: Option<&str>,
     ) -> Result<Vec<Arrived>, Trouble> {
-        let events = self.since(room, update, since).await?;
+        let (early, events) = self.since(client, room, update, since).await?;
         let mut arrived = Vec::new();
         let mut seen: Option<Seen> = None;
-        for message in events.iter().filter_map(message) {
+        let lists = [&self.config.owners, &self.config.guests];
+        let is_listed = |sender: &String| lists.iter().any(|list| list.contains(sender));
+        let unread = early.iter().chain(&events).filter_map(undecrypted).filter(is_listed).count();
+        if unread > 0 {
+            tracing::warn!(unread, "messages in Matrix could not be decrypted and are left out");
+        }
+        let early = early.iter().map(|event| (event, true));
+        for (event, is_early) in early.chain(events.iter().map(|event| (event, false))) {
+            let Some(message) = message(event) else { continue };
             let Some(text) = text(&message) else { continue };
             if message.sender == room.own_user_id() {
                 continue;
             }
             let sender = message.sender.to_string();
-            let is_listed = [&self.config.owners, &self.config.guests].iter().any(|list| list.contains(&sender));
+            let is_listed = is_listed(&sender);
             // Nobody else can have the server asked.
             if is_listed && seen.is_none() {
                 seen = Some(self.look(client, room.room_id()).await?);
@@ -251,6 +290,9 @@ impl Inner {
             };
             // Nobody is there any more to read an answer.
             let Some(kind) = kind else { continue };
+            if is_early && (!is_listed || kind == ChatKind::Group) {
+                continue;
+            }
             let address = room.room_id().to_string();
             let is_mentioned = || {
                 let mentions = message.content.mentions.as_ref();
@@ -286,40 +328,81 @@ impl Inner {
         Ok(arrived)
     }
 
-    /// The events of the room after the position, but none from before Kuang came into it. If the sync has left some
-    /// out, they are fetched.
+    /// The events of the room after the position, but none from before Kuang came into it, except those of
+    /// [`Inner::early`], which come first. If the sync has left some out, they are fetched.
     async fn since(
         &self,
+        client: &Client,
         room: &Room,
         update: &JoinedRoomUpdate,
         since: Option<&str>,
-    ) -> Result<VecDeque<TimelineEvent>, Trouble> {
+    ) -> Result<(VecDeque<TimelineEvent>, VecDeque<TimelineEvent>), Trouble> {
         let kuang = room.own_user_id();
         let mut events = VecDeque::new();
-        for event in update.timeline.events.iter().rev() {
-            if is_own_join(event, kuang) {
-                return Ok(events);
+        let mut newest_first = update.timeline.events.iter().rev().cloned();
+        while let Some(event) = newest_first.next() {
+            if is_own_join(&event, kuang) {
+                let early = self.early(client, room, newest_first.collect(), update.timeline.prev_batch.clone());
+                return Ok((early.await?, events));
             }
-            events.push_front(event.clone());
+            events.push_front(event);
         }
         let mut from = update.timeline.prev_batch.clone().filter(|_| update.timeline.limited);
         for _ in 0..MOST_PAGES {
-            let Some(start) = from else { return Ok(events) };
+            let Some(start) = from else { return Ok((VecDeque::new(), events)) };
             let mut options = MessagesOptions::backward().from(start.as_str());
             options.to = since.map(str::to_owned);
             options.limit = UInt::from(PAGE);
             let page = room.messages(options).await.map_err(|error| Trouble::of(&error))?;
-            for event in page.chunk {
+            let mut chunk = page.chunk.into_iter();
+            while let Some(event) = chunk.next() {
+                if is_own_join(&event, kuang) {
+                    // The server has ended the page at the position, and the invitation is from before it.
+                    let from = page.end.or_else(|| since.map(str::to_owned));
+                    return Ok((self.early(client, room, chunk.collect(), from).await?, events));
+                }
                 // Not every server stops where it was asked to.
-                if is_own_join(&event, kuang) || self.is_known(&event).await? {
-                    return Ok(events);
+                if self.is_known(&event).await? {
+                    return Ok((VecDeque::new(), events));
                 }
                 events.push_front(event);
             }
             from = page.end.filter(|end| *end != start);
         }
         tracing::warn!("there were too many messages in a room in Matrix, so the oldest ones were left out");
-        Ok(events)
+        Ok((VecDeque::new(), events))
+    }
+
+    /// What was written between the invitation of Kuang and its join, because many clients send the first message
+    /// together with the invitation. Nothing in a group. `newest_first` are the events before the join that are there
+    /// already, and those before them are fetched.
+    async fn early(
+        &self,
+        client: &Client,
+        room: &Room,
+        mut newest_first: Vec<TimelineEvent>,
+        mut from: Option<String>,
+    ) -> Result<VecDeque<TimelineEvent>, Trouble> {
+        let mut early = VecDeque::new();
+        if matches!(self.look(client, room.room_id()).await?.kind(&self.config), None | Some(ChatKind::Group)) {
+            return Ok(early);
+        }
+        for _ in 0..MOST_PAGES {
+            for event in newest_first {
+                if own_step(&event, room.own_user_id()).as_deref() == Some("invite") {
+                    return Ok(early);
+                }
+                early.push_front(event);
+            }
+            let Some(start) = from else { break };
+            let mut options = MessagesOptions::backward().from(start.as_str());
+            options.limit = UInt::from(PAGE);
+            let page = room.messages(options).await.map_err(|error| Trouble::of(&error))?;
+            newest_first = page.chunk;
+            from = page.end.filter(|end| *end != start);
+        }
+        tracing::warn!("no invitation was found in a room in Matrix, so nothing from before the join is answered");
+        Ok(VecDeque::new())
     }
 
     async fn is_known(&self, event: &TimelineEvent) -> Result<bool, Trouble> {

@@ -48,7 +48,7 @@ struct Inner {
     rooms: HashMap<String, Vec<Value>>,
     pages: HashMap<String, Value>,
     events: HashMap<String, Value>,
-    /// Requests whose path contains the text get this answer, so often.
+    /// Requests whose path contains the text get this answer, so often. A text is not sent as JSON.
     failures: Vec<(String, usize, u16, Value)>,
     /// By transaction.
     sent: BTreeMap<String, Value>,
@@ -57,6 +57,7 @@ struct Inner {
     cross_signing: Value,
     confirm: Confirm,
     backup: Option<Value>,
+    at_login: Option<Box<dyn Fn() + Send>>,
 }
 
 pub struct Homeserver {
@@ -101,6 +102,10 @@ async fn answer(
         let failure = inner.failures.iter_mut().find(|(part, left, ..)| path.contains(part.as_str()) && *left > 0);
         if let Some((_, left, status, body)) = failure {
             *left -= 1;
+            if let Some(page) = body.as_str() {
+                let answer = Response::builder().status(*status).header("content-type", "text/html");
+                return answer.body(page.to_owned().into()).unwrap();
+            }
             return reply(*status, body);
         }
         if path == "versions" {
@@ -111,6 +116,9 @@ async fn answer(
                 return refused(403, "M_FORBIDDEN");
             }
             inner.devices += 1;
+            if let Some(happens) = &inner.at_login {
+                happens();
+            }
             let made = format!("DEVICE{}", inner.devices);
             let device = body["device_id"].as_str().map_or(made, str::to_owned);
             let token = format!("token-secret-{}", inner.devices);
@@ -338,7 +346,19 @@ impl Homeserver {
     }
 
     pub fn has_backup(&self) -> bool {
-        self.inner.lock().unwrap().backup.is_some()
+        self.backup().is_some()
+    }
+
+    pub fn backup(&self) -> Option<Value> {
+        self.inner.lock().unwrap().backup.clone()
+    }
+
+    pub fn lose_backup(&self) {
+        self.inner.lock().unwrap().backup = None;
+    }
+
+    pub fn at_login(&self, happens: impl Fn() + Send + 'static) {
+        self.inner.lock().unwrap().at_login = Some(Box::new(happens));
     }
 }
 

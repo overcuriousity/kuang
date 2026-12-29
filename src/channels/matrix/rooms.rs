@@ -1,6 +1,6 @@
 //! Who is in a room, and which invitations Kuang accepts.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -19,6 +19,9 @@ use crate::config;
 
 /// How often it is looked whether there are invitations. They are known from the last sync, so it asks nobody.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
+/// Where the store of the SDK keeps the rooms that a guest has called direct and that Kuang has not looked at since.
+const UNSURE: &[u8] = b"kuang.unsure";
 
 /// A room as the server has it at this moment.
 #[derive(Debug, Default)]
@@ -144,6 +147,13 @@ impl Inner {
 
     /// They are taken from what the SDK has saved, so one that could not be answered is still there after a restart.
     pub(super) async fn keep_invitations(&self, client: &Client) -> Infallible {
+        let mut unsure = match client.state_store().get_custom_value(UNSURE).await {
+            Ok(saved) => saved.and_then(|saved| serde_json::from_slice(&saved).ok()).unwrap_or_default(),
+            Err(error) => {
+                tracing::error!(%error, "it is not known which rooms in Matrix Kuang has to look at again");
+                BTreeSet::new()
+            }
+        };
         // Those that the server lets nobody answer.
         let mut left_alone: HashSet<OwnedRoomId> = HashSet::new();
         let (mut failures, mut next) = (0, Instant::now());
@@ -153,19 +163,34 @@ impl Inner {
                 continue;
             }
             let mut after = None;
+            let mut note = |trouble| {
+                let asked = match trouble {
+                    Trouble::Later { after, .. } => after,
+                    _ => None,
+                };
+                after = after.max(Some(asked.unwrap_or_default()));
+            };
             for room in client.invited_rooms() {
                 if left_alone.contains(room.room_id()) {
                     continue;
                 }
-                match self.answer_invitation(client, &room).await {
+                match self.answer_invitation(client, &room, &mut unsure).await {
                     Ok(()) => {}
                     Err(Trouble::Never(_)) => {
                         left_alone.insert(room.room_id().to_owned());
                     }
-                    Err(Trouble::Later { after: asked, .. }) => {
-                        after = after.max(Some(asked.unwrap_or_default()));
+                    Err(trouble) => note(trouble),
+                }
+            }
+            for room in unsure.clone() {
+                match self.leave_if_group(client, &room).await {
+                    Ok(()) | Err(Trouble::Never(_)) => {
+                        unsure.remove(&room);
+                        if let Err(trouble) = remember(client, &unsure).await {
+                            note(trouble);
+                        }
                     }
-                    Err(Trouble::Refused(_)) => after = after.max(Some(Duration::ZERO)),
+                    Err(trouble) => note(trouble),
                 }
             }
             match after {
@@ -178,7 +203,12 @@ impl Inner {
         }
     }
 
-    async fn answer_invitation(&self, client: &Client, room: &Room) -> Result<(), Trouble> {
+    async fn answer_invitation(
+        &self,
+        client: &Client,
+        room: &Room,
+        unsure: &mut BTreeSet<OwnedRoomId>,
+    ) -> Result<(), Trouble> {
         let invite = room.invite_details().await.map_err(|error| Trouble::of(&error))?;
         let is_direct = match &**invite.invitee.event() {
             MemberEvent::Sync(SyncStateEvent::Original(event)) => event.content.is_direct,
@@ -192,20 +222,35 @@ impl Inner {
             tracing::debug!(room = %room.room_id(), inviter, "whose invitation it was");
             return room.leave().await.map_err(|error| Trouble::of(&error));
         }
+        if answer == Answer::JoinIfDirect && unsure.insert(room.room_id().to_owned()) {
+            remember(client, unsure).await?;
+        }
         match room.join().await.map_err(|error| Trouble::of(&error)) {
-            Ok(()) => tracing::info!("Kuang has joined a room in Matrix"),
+            Ok(()) => {
+                tracing::info!("Kuang has joined a room in Matrix");
+                Ok(())
+            }
             // It was withdrawn, or the room is gone.
-            Err(Trouble::Never(_)) => return room.leave().await.map_err(|error| Trouble::of(&error)),
-            Err(trouble) => return Err(trouble),
+            Err(Trouble::Never(_)) => room.leave().await.map_err(|error| Trouble::of(&error)),
+            Err(trouble) => Err(trouble),
         }
-        if answer == Answer::JoinIfDirect
-            && self.look(client, room.room_id()).await?.kind(&self.config) == Some(ChatKind::Group)
-        {
-            tracing::info!("Kuang leaves a room in Matrix that was said to be direct and is not");
-            return room.leave().await.map_err(|error| Trouble::of(&error));
-        }
-        Ok(())
     }
+
+    async fn leave_if_group(&self, client: &Client, room: &RoomId) -> Result<(), Trouble> {
+        if self.look(client, room).await?.kind(&self.config) != Some(ChatKind::Group) {
+            return Ok(());
+        }
+        tracing::info!("Kuang leaves a room in Matrix that was said to be direct and is not");
+        let Some(room) = client.get_room(room) else { return Ok(()) };
+        room.leave().await.map_err(|error| Trouble::of(&error))
+    }
+}
+
+/// Saves which rooms still have to be looked at.
+async fn remember(client: &Client, unsure: &BTreeSet<OwnedRoomId>) -> Result<(), Trouble> {
+    let rooms = serde_json::to_vec(unsure).unwrap_or_default();
+    let saved = client.state_store().set_custom_value_no_read(UNSURE, rooms).await;
+    saved.map_err(|error| Trouble::of(&error.into()))
 }
 
 #[cfg(test)]

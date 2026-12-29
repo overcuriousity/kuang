@@ -61,6 +61,12 @@ async fn world() -> World {
     world
 }
 
+fn invite(who: &str, is_direct: bool) -> serde_json::Value {
+    let own = json!({"type": "m.room.member", "state_key": KUANG, "sender": who,
+                     "content": {"membership": "invite", "is_direct": is_direct}});
+    json!({"invite_state": {"events": [own]}})
+}
+
 fn chat(address: &str, kind: ChatKind) -> Chat {
     Chat { id: 1, channel: ChannelName::Matrix, address: address.into(), kind, thread: 1 }
 }
@@ -326,13 +332,23 @@ async fn a_gap_is_filled_up_to_the_position_and_no_further() {
     assert!(asked.iter().all(|asked| asked.query["to"] == "s1" && asked.query["dir"] == "b"), "{asked:?}");
 }
 
+fn to_kuang(id: &str, sender: &str, text: &str) -> serde_json::Value {
+    event(id, sender, json!({"msgtype": "m.text", "body": text, "m.mentions": {"user_ids": [KUANG]}}))
+}
+
 #[tokio::test]
-async fn nothing_from_before_the_own_join_is_answered() {
+async fn nothing_from_before_the_own_join_is_answered_in_a_group() {
     let w = world().await;
     let mut renamed = member(KUANG, "join");
     renamed["unsigned"] = json!({"prev_content": {"membership": "join"}});
-    let events = [said("$1", ALICE, "before"), member(KUANG, "join"), said("$2", ALICE, "after"), renamed.clone()];
-    w.server.give("s0", joined("s1", HOME, &events, json!({"limited": true, "prev_batch": "p"})));
+    let events = [
+        member(KUANG, "invite"),
+        to_kuang("$1", ALICE, "before"),
+        member(KUANG, "join"),
+        to_kuang("$2", ALICE, "after"),
+        renamed.clone(),
+    ];
+    w.server.give("s0", joined("s1", GARDEN, &events, json!({"limited": true, "prev_batch": "p"})));
     w.up_to("s1").await;
     assert_eq!(w.texts().await, ["after"]);
     assert!(w.server.asked("messages").is_empty());
@@ -340,14 +356,49 @@ async fn nothing_from_before_the_own_join_is_answered() {
     // The join itself is in the gap.
     w.server.page(
         "q",
-        json!({"start": "q", "end": "r", "chunk": [renamed, said("$4", ALICE, "between"), member(KUANG, "join"),
-                                                   said("$3", ALICE, "earlier")]}),
+        json!({"start": "q", "end": "r", "chunk": [renamed, to_kuang("$4", ALICE, "between"), member(KUANG, "join"),
+                                                   to_kuang("$3", ALICE, "earlier")]}),
     );
     let more = json!({"limited": true, "prev_batch": "q"});
-    w.server.give("s1", joined("s2", HOME, &[said("$5", ALICE, "newest")], more));
+    w.server.give("s1", joined("s2", GARDEN, &[to_kuang("$5", ALICE, "newest")], more));
     w.up_to("s2").await;
     assert_eq!(w.texts().await, ["after", "between", "newest"]);
     assert_eq!(w.server.asked("messages").len(), 1);
+}
+
+#[tokio::test]
+async fn what_came_with_the_invitation_is_answered_in_a_direct_room() {
+    let w = world().await;
+    let events = [said("$3", ALICE, "three"), member(KUANG, "join"), said("$4", ALICE, "four")];
+    w.server.give("s0", joined("s1", HOME, &events, json!({"limited": true, "prev_batch": "p"})));
+    let locked = json!({"type": "m.room.encrypted", "event_id": "$locked", "sender": ALICE, "origin_server_ts": 1,
+                        "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "x", "session_id": "s"}});
+    w.server.page("p", json!({"start": "p", "end": "o", "chunk": [locked, said("$2", ALICE, "two")]}));
+    w.server.page(
+        "o",
+        json!({"start": "o", "end": "n", "chunk": [said("$e", EVE, "from a stranger"), said("$1", ALICE, "one"),
+                                                   member(KUANG, "invite"), said("$0", ALICE, "before")]}),
+    );
+    w.up_to("s1").await;
+    assert_eq!(w.texts().await, ["one", "two", "three", "four"]);
+    // It is from before the position that is saved.
+    assert!(w.server.asked("messages").iter().all(|asked| !asked.query.contains_key("to")));
+
+    // The join is in the gap, whose last page the server ends at the position.
+    w.server.room("!second:test", &[(KUANG, "join"), (BOB, "join")]);
+    w.server.page("q", json!({"start": "q", "chunk": [said("$7", BOB, "seven"), member(KUANG, "join")]}));
+    w.server.page("s1", json!({"start": "s1", "end": "r", "chunk": [said("$6", BOB, "six"), member(KUANG, "invite")]}));
+    let more = json!({"limited": true, "prev_batch": "q"});
+    w.server.give("s1", joined("s2", "!second:test", &[said("$8", BOB, "eight")], more));
+    w.up_to("s2").await;
+    assert_eq!(w.texts().await[4..], ["six", "seven", "eight"]);
+
+    // Without an invitation nobody can say where to begin.
+    w.server.room("!third:test", &[(KUANG, "join"), (ALICE, "join")]);
+    let events = [said("$9", ALICE, "nine"), member(KUANG, "join"), said("$10", ALICE, "ten")];
+    w.server.give("s2", joined("s3", "!third:test", &events, json!({"limited": false})));
+    w.up_to("s3").await;
+    assert_eq!(w.texts().await[7..], ["ten"]);
 }
 
 #[tokio::test]
@@ -493,6 +544,165 @@ async fn why_something_was_not_sent_says_whether_it_is_worth_another_try() {
     later(w.matrix().readers(&home).await);
 }
 
+/// A proxy that does not reach the homeserver.
+#[tokio::test]
+async fn what_the_homeserver_has_not_said_itself_is_not_final() {
+    let w = world().await;
+    let page = || json!("<html>Not Found</html>");
+    w.server.give_events("s0", "s1", HOME, &[]);
+    w.up_to("s1").await;
+    let home = chat(HOME, ChatKind::Owner);
+    for status in [403, 404] {
+        w.server.fail("/state", 1, status, page());
+        let (_, reason) = later(w.matrix().readers(&home).await);
+        assert!(reason.contains(&format!("({status})")), "{reason}");
+        w.server.fail("send/", 1, status, page());
+        later(w.send(&home, "k1", "a").await);
+    }
+    w.server.fail("messages", 1, 404, page());
+    w.server.page("p", json!({"start": "p", "chunk": [said("$1", ALICE, "one")]}));
+    w.server.give("s1", joined("s2", HOME, &[said("$2", ALICE, "two")], json!({"limited": true, "prev_batch": "p"})));
+    w.up_to("s2").await;
+    assert_eq!(w.texts().await, ["one", "two"]);
+
+    w.server.fail("join", 1, 404, page());
+    w.server.give("s2", json!({"next_batch": "s3", "rooms": {"invite": {"!alice:test": invite(ALICE, false)}}}));
+    w.eventually(async || w.server.asked("join").len() == 2).await;
+    assert!(w.server.asked("leave").is_empty());
+}
+
+#[tokio::test]
+async fn the_same_key_for_something_else_is_another_message() {
+    let w = world().await;
+    w.server.give_events("s0", "s1", HOME, &[]);
+    w.up_to("s1").await;
+    let home = chat(HOME, ChatKind::Owner);
+    // As with a new database, whose numbers begin again.
+    w.send(&home, "kuang-1-0", "old").await.unwrap();
+    w.send(&home, "kuang-1-0", "new").await.unwrap();
+    assert_eq!(w.server.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn a_sign_in_whose_session_cannot_be_kept_is_not_repeated_soon() {
+    let mut w = quiet_with(|_| {}).await;
+    let blocked = w.folder().join("session.new");
+    fs::create_dir_all(&blocked).unwrap();
+    w.begin();
+    let sentence = w.failing().await;
+    assert!(sentence.contains("cannot be used"), "{sentence}");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(w.server.asked("login").len(), 0);
+    w.stop().await;
+
+    fs::remove_dir(&blocked).unwrap();
+    w.server.at_login(move || fs::create_dir_all(&blocked).unwrap());
+    w.begin();
+    w.failing().await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(w.server.asked("login").len(), 1);
+    assert_eq!(w.server.asked("logout").len(), 1);
+    assert!(!w.folder().join("session.json").exists());
+}
+
+#[tokio::test]
+async fn a_server_that_refuses_what_it_has_just_given_gets_no_sign_in_after_another() {
+    let mut w = quiet_with(|_| {}).await;
+    let gone = || json!({"errcode": "M_UNKNOWN_TOKEN", "error": "gone", "soft_logout": false});
+    w.server.fail("sync", 1000, 401, gone());
+    w.begin();
+    let sentence = w.failing().await;
+    assert!(sentence.contains("only just signed in"), "{sentence}");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(w.server.asked("login").len(), 1);
+}
+
+/// The SDK may have noted the position before it failed, and gives nothing for the same sync again then.
+#[tokio::test]
+async fn a_failure_in_the_sdk_ends_the_session() {
+    let w = world().await;
+    w.eventually(async || w.folder().join("recovery-key").exists()).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(w.folder().join("store/matrix-sdk-state.sqlite3"));
+    let state = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    let blocking = "CREATE TRIGGER t BEFORE INSERT ON kv_blob BEGIN SELECT RAISE(ABORT, 'no'); END";
+    sqlx::query(blocking).execute(&state).await.unwrap();
+    let restored = || w.server.asked("room_keys/version").len() + w.server.asked("keys/query").len();
+    let before = restored();
+    w.server.give_events("s0", "s1", HOME, &[said("$1", ALICE, "one")]);
+    w.failing().await;
+    sqlx::query("DROP TRIGGER t").execute(&state).await.unwrap();
+    w.up_to("s1").await;
+    assert_eq!(w.texts().await, ["one"]);
+    w.eventually(async || restored() > before).await;
+}
+
+#[tokio::test]
+async fn a_request_that_fails_does_not_cost_the_backup() {
+    let w = world().await;
+    w.eventually(async || w.folder().join("recovery-key").exists()).await;
+    let before = (w.server.backup().unwrap(), fs::read_to_string(w.folder().join("recovery-key")).unwrap());
+    w.server.fail("m.megolm_backup.v1", 1000, 502, json!("<html>"));
+    w.server.forget_tokens(false);
+    w.eventually(async || w.server.asked("login").len() == 2).await;
+    w.eventually(async || matches!(w.matrix().state(), State::Failing(s) if s.contains("keys are not set up"))).await;
+    w.server.works();
+    w.state(|state| matches!(state, State::Connected { .. })).await;
+    assert!(w.server.asked("room_keys").iter().all(|asked| asked.method != "DELETE"));
+    let after = (w.server.backup().unwrap(), fs::read_to_string(w.folder().join("recovery-key")).unwrap());
+    assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn a_backup_that_is_gone_is_made_again() {
+    let mut w = world().await;
+    let file = w.folder().join("recovery-key");
+    w.eventually(async || file.exists()).await;
+    let key = fs::read_to_string(&file).unwrap();
+    w.server.lose_backup();
+    w.server.forget_tokens(false);
+    w.eventually(async || w.server.asked("login").len() == 2).await;
+    let saved = || w.server.asked("m.megolm_backup.v1").iter().filter(|asked| asked.method == "PUT").count();
+    let before = saved();
+    w.eventually(async || w.server.has_backup() && saved() > before).await;
+    w.state(|state| matches!(state, State::Connected { .. })).await;
+
+    // The next device can read it.
+    w.stop().await;
+    fs::remove_dir_all(w.folder().join("store")).unwrap();
+    w.start().await;
+    w.eventually(async || w.server.asked("login").len() == 3).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    w.state(|state| matches!(state, State::Connected { .. })).await;
+    assert!(w.server.asked("room_keys").iter().all(|asked| asked.method != "DELETE"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), key);
+}
+
+/// No homeserver should let it through, but it would come again and again.
+#[tokio::test]
+async fn what_the_sdk_cannot_read_does_not_hold_up_the_rest() {
+    let w = world().await;
+    w.server.give_events("s0", "s1", HOME, &[json!({"type": 7})]);
+    w.server.give_events("s1", "s2", HOME, &[said("$1", ALICE, "one")]);
+    w.up_to("s2").await;
+    assert_eq!(w.texts().await, ["one"]);
+}
+
+/// The new keys are there by then, so nothing else shows that something is missing.
+#[tokio::test]
+async fn a_reset_that_fails_half_way_is_brought_to_its_end() {
+    let mut w = world().await;
+    let file = w.folder().join("recovery-key");
+    w.eventually(async || file.exists()).await;
+    let before = w.server.backup().unwrap();
+    w.stop().await;
+    fs::remove_dir_all(w.folder()).unwrap();
+    w.server.confirm(Confirm::Password);
+    w.server.fail("room_keys/version/", 1, 502, json!("<html>"));
+    w.begin();
+    w.eventually(async || file.exists()).await;
+    assert!(w.server.backup().is_some_and(|now| now["auth_data"] != before["auth_data"]));
+}
+
 #[tokio::test]
 async fn a_refused_token_leads_to_a_new_sign_in_that_loses_no_message() {
     let w = world().await;
@@ -566,7 +776,7 @@ async fn a_wrong_password_and_the_keys_of_another_account_are_said() {
     fs::write(w.folder().join("session.json"), other.to_string()).unwrap();
     w.begin();
     let sentence = w.failing().await;
-    assert!(sentence.contains("has the keys of @other:test"), "{sentence}");
+    assert!(sentence.contains("has the keys of another account"), "{sentence}");
     assert!(w.folder().join("session.json").exists());
 }
 
@@ -619,11 +829,6 @@ async fn a_server_that_holds_no_sync_does_not_make_it_spin() {
 #[tokio::test]
 async fn invitations_are_accepted_from_owners_and_to_direct_rooms_of_guests() {
     let w = world().await;
-    let invite = |who: &str, is_direct: bool| {
-        let own = json!({"type": "m.room.member", "state_key": KUANG, "sender": who,
-                         "content": {"membership": "invite", "is_direct": is_direct}});
-        json!({"invite_state": {"events": [own]}})
-    };
     // What Bob calls direct has others in it.
     w.server.room("!crowd:test", &[(KUANG, "join"), (BOB, "join"), (EVE, "join")]);
     w.server.room("!bob:test", &[(KUANG, "join"), (BOB, "join")]);
@@ -647,6 +852,21 @@ async fn invitations_are_accepted_from_owners_and_to_direct_rooms_of_guests() {
     .await;
     assert_eq!((done("join", "!group:test"), done("join", "!eve:test")), (0, 0));
     assert_eq!((done("leave", "!alice:test"), done("leave", "!bob:test")), (0, 0));
+}
+
+/// Also after a restart, because the invitation is no longer there then.
+#[tokio::test]
+async fn a_room_that_could_not_be_looked_at_is_looked_at_again() {
+    let mut w = world().await;
+    w.server.room("!crowd:test", &[(KUANG, "join"), (BOB, "join"), (EVE, "join")]);
+    w.server.fail("!crowd:test/state", 1000, 500, json!({"errcode": "M_UNKNOWN", "error": "x"}));
+    w.server.give("s0", json!({"next_batch": "s1", "rooms": {"invite": {"!crowd:test": invite(BOB, true)}}}));
+    w.eventually(async || !w.server.asked("!crowd:test/state").is_empty()).await;
+    w.stop().await;
+    assert!(w.server.asked("leave").is_empty());
+    w.server.works();
+    w.start().await;
+    w.eventually(async || w.server.asked("!crowd:test/leave").len() == 1).await;
 }
 
 #[tokio::test]
@@ -702,20 +922,40 @@ async fn the_log_has_no_addresses_texts_or_keys() {
         .with_writer(move || written.clone())
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    let w = world().await;
-    w.server.give_events("s0", "s1", HOME, &[said("$1", ALICE, "private words"), json!({"type": 7})]);
+    let mut w = world().await;
+    let locked = json!({"type": "m.room.encrypted", "event_id": "$2", "sender": ALICE, "origin_server_ts": 1,
+                        "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "x", "session_id": "s"}});
+    let events = [said("$1", ALICE, "private words"), locked, said("$3", EVE, "private too")];
+    w.server.give_events("s0", "s1", HOME, &events);
     w.up_to("s1").await;
+    w.server.room("!crowd:test", &[(KUANG, "join"), (BOB, "join"), (EVE, "join")]);
+    let rooms = json!({"!crowd:test": invite(BOB, true), "!eve:test": invite(EVE, true)});
+    w.server.give("s1", json!({"next_batch": "s2", "rooms": {"invite": rooms}}));
+    w.eventually(async || w.server.asked("leave").len() == 2).await;
+    w.server.fail("/state", 1, 404, json!("<html>secret page</html>"));
+    w.server.give_events("s2", "s3", HOME, &[said("$4", ALICE, "private words")]);
+    w.up_to("s3").await;
     w.server.fail("send/", 1, 403, json!({"errcode": "M_FORBIDDEN", "error": "secret words"}));
     never(w.send(&chat(HOME, ChatKind::Owner), "k", "private answer").await);
     w.server.forget_tokens(false);
     w.eventually(async || w.server.asked("login").len() == 2).await;
+    w.eventually(async || w.folder().join("recovery-key").exists()).await;
+    let key = fs::read_to_string(w.folder().join("recovery-key")).unwrap();
     w.server.stop().await;
+    w.failing().await;
+    w.stop().await;
+    let other = json!({"user_id": "@other:test", "device_id": "D", "access_token": "t"});
+    fs::write(w.folder().join("session.json"), other.to_string()).unwrap();
+    w.begin();
     w.failing().await;
 
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    // Whoever is in no list is named once.
+    let log: String =
+        log.lines().filter(|line| !line.contains("is in no list")).map(|line| format!("{line}\n")).collect();
     assert!(log.contains("Kuang has signed in to Matrix"), "{log}");
-    let key = fs::read_to_string(w.folder().join("recovery-key")).unwrap_or_else(|_| "none".into());
-    for secret in ["private", "secret", ALICE, HOME, KUANG, PASSWORD, key.as_str(), "matrix_sdk"] {
+    assert!(log.contains("could not be decrypted") && log.contains("another account"), "{log}");
+    for secret in ["private", "secret", ":test", ALICE, HOME, KUANG, PASSWORD, key.as_str(), "matrix_sdk"] {
         assert!(!log.contains(secret), "{secret}: {log}");
     }
 }

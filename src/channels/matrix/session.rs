@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::RequestConfig;
-use matrix_sdk::encryption::recovery::{RecoveryError, RecoveryState};
+use matrix_sdk::encryption::recovery::RecoveryError;
 use matrix_sdk::encryption::secret_storage::{ImportError, SecretStorageError};
 use matrix_sdk::encryption::{BackupDownloadStrategy, CrossSigningResetAuthType, EncryptionSettings};
 use matrix_sdk::reqwest::{self, redirect};
@@ -17,9 +17,11 @@ use matrix_sdk::ruma::OwnedDeviceId;
 use matrix_sdk::ruma::api::client::keys::get_keys;
 use matrix_sdk::ruma::api::client::session::login::v3::{LoginInfo, Password, Request};
 use matrix_sdk::ruma::api::client::uiaa::{MatrixUserIdentifier, UserIdentifier};
+use matrix_sdk::ruma::events::secret::request::SecretName;
 use matrix_sdk::store::{RoomLoadSettings, StateStoreDataKey};
 use matrix_sdk::{Client, ClientBuilder, SqliteCryptoStore};
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 
 use super::{Broken, Inner, LONG_REST, Refused, Trouble, lock, pause};
 
@@ -33,8 +35,8 @@ const DEVICE: &str = "Kuang";
 const CONNECT: Duration = Duration::from_secs(10);
 /// For everything but the sync, which waits as long again.
 pub(super) const REQUEST: Duration = Duration::from_secs(30);
-/// How long a new device waits for its keys before it reads what has come.
-const KEYS_FIRST: Duration = Duration::from_secs(60);
+/// More than the databases need at first.
+const ROOM: usize = 4 * 1024 * 1024;
 /// How often it is asked whether the owner has confirmed.
 const CONFIRMED: Duration = Duration::from_secs(10);
 
@@ -42,6 +44,8 @@ pub(super) struct Opened {
     pub client: Client,
     /// The SDK has not synced with this store yet, so it needs the state of all rooms.
     pub is_new: bool,
+    /// Not with a saved session.
+    pub has_signed_in: bool,
 }
 
 /// Why the keys are not complete yet.
@@ -53,10 +57,7 @@ enum Missing {
 
 impl From<Trouble> for Missing {
     fn from(trouble: Trouble) -> Self {
-        let reason = match trouble {
-            Trouble::Later { reason, .. } | Trouble::Never(reason) => reason,
-            Trouble::Refused(_) => "The homeserver no longer takes the session of Kuang.".to_owned(),
-        };
+        let reason = trouble.reason();
         Self::Else(format!("Kuang works in Matrix, but its keys are not set up completely. {reason}"))
     }
 }
@@ -83,8 +84,7 @@ impl From<RecoveryError> for Missing {
 }
 
 /// Whether the recovery key itself is of no use, and not only the attempt has failed.
-fn is_useless(error: &RecoveryError) -> bool {
-    let RecoveryError::SecretStorage(error) = error else { return false };
+fn is_useless(error: &SecretStorageError) -> bool {
     match error {
         SecretStorageError::SecretStorageKey(_)
         | SecretStorageError::MissingKeyInfo { .. }
@@ -101,13 +101,24 @@ fn keep_private(folder: &Path) -> io::Result<()> {
     }
 }
 
+fn write_private(file: &Path, content: &[u8]) -> io::Result<()> {
+    let mut out = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(file)?;
+    out.write_all(content)?;
+    out.sync_all()
+}
+
 /// Whole or not at all, also after a loss of power.
 fn save_private(file: &Path, content: &[u8]) -> io::Result<()> {
     let new = file.with_extension("new");
-    let mut out = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
-    out.write_all(content)?;
-    out.sync_all()?;
+    write_private(&new, content)?;
     std::fs::rename(&new, file)
+}
+
+fn delete(file: &Path) -> io::Result<()> {
+    match std::fs::remove_file(file) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 fn read_if_there(file: &Path) -> io::Result<Option<String>> {
@@ -145,12 +156,16 @@ impl Inner {
         }
     }
 
-    fn builder(&self) -> Result<ClientBuilder, Broken> {
+    fn http(&self) -> Result<reqwest::Client, Broken> {
         // The one of the SDK takes a proxy from the environment and follows the server to other addresses.
         let http = reqwest::Client::builder().no_proxy().redirect(redirect::Policy::none()).connect_timeout(CONNECT);
+        http.build().map_err(|error| self.unusable(&error))
+    }
+
+    fn builder(&self) -> Result<ClientBuilder, Broken> {
         Ok(Client::builder()
             .homeserver_url(self.config.homeserver.as_str())
-            .http_client(http.build().map_err(|error| self.unusable(&error))?)
+            .http_client(self.http()?)
             .request_config(RequestConfig::new().disable_retry().timeout(REQUEST))
             .respect_login_well_known(false)
             .disable_well_known_lookup(true)
@@ -171,12 +186,12 @@ impl Inner {
         if let Some(saved) = &saved
             && !saved.meta.user_id.as_str().eq_ignore_ascii_case(&self.config.user_id)
         {
+            tracing::debug!(account = %saved.meta.user_id, "whose keys are in the folder");
             return Err(Broken {
                 sentence: format!(
-                    "{} has the keys of {}, and app.matrix.user_id is another account; move that folder away and start \
-                     Kuang again.",
-                    self.folder.display(),
-                    saved.meta.user_id
+                    "{} has the keys of another account than app.matrix.user_id; move that folder away and start Kuang \
+                     again.",
+                    self.folder.display()
                 ),
                 rest: LONG_REST,
                 refused: None,
@@ -184,14 +199,36 @@ impl Inner {
         }
         // A session without its keys would go on with a device that others encrypt for in vain.
         let has_keys = self.file(STORE).join(CRYPTO).is_file();
-        let session = match (saved.filter(|_| has_keys), refused) {
-            (Some(saved), None) => saved,
-            (saved, refused) => self.sign_in(saved, refused).await?,
-        };
-        self.restore(session).await
+        match (saved.filter(|_| has_keys), refused) {
+            (Some(saved), None) => self.restore(saved, false).await,
+            (saved, refused) => self.sign_in(saved, refused).await,
+        }
     }
 
-    async fn sign_in(&self, saved: Option<MatrixSession>, refused: Option<Refused>) -> Result<MatrixSession, Broken> {
+    /// Whether what comes of a sign-in can be saved.
+    fn try_out(&self) -> io::Result<()> {
+        let store = self.file(STORE);
+        keep_private(&store)?;
+        for file in [self.file(SESSION), store.join(CRYPTO)] {
+            let new = file.with_extension("new");
+            let written = write_private(&new, &vec![0; ROOM]);
+            written.and(delete(&new)).inspect_err(|_| _ = delete(&new))?;
+        }
+        Ok(())
+    }
+
+    /// Without it, a device that nobody uses would stay in the account.
+    async fn sign_out(&self, token: &str) -> Result<(), Broken> {
+        let address = format!("{}/_matrix/client/v3/logout", self.config.homeserver.as_str().trim_end_matches('/'));
+        let request = self.http()?.post(address).bearer_auth(token).timeout(REQUEST).body("{}");
+        match request.send().await.and_then(reqwest::Response::error_for_status) {
+            Ok(_) => {}
+            Err(error) => tracing::warn!(error = %error.without_url(), "a new device could not be signed out again"),
+        }
+        delete(&self.file(SESSION)).map_err(|error| self.unusable(&error))
+    }
+
+    async fn sign_in(&self, saved: Option<MatrixSession>, refused: Option<Refused>) -> Result<Opened, Broken> {
         let broken = |sentence: String, rest| Broken { sentence, rest, refused: None };
         let Some(password) = self.password() else {
             let sentence = if refused.is_some() {
@@ -203,6 +240,7 @@ impl Inner {
             return Err(broken(sentence.to_owned(), LONG_REST));
         };
         let device = saved.filter(|_| refused.is_some_and(|refused| refused.keeps_device)).map(|s| s.meta.device_id);
+        self.try_out().map_err(|error| Broken { rest: LONG_REST, ..self.unusable(&error) })?;
         // A client without a store asks, because signing in with one would already make keys for the device.
         let client = self.builder()?.build().await.map_err(|error| self.unusable(&error))?;
         let mut request = Request::new(LoginInfo::Password(Password::new(self.user(), password)));
@@ -220,9 +258,24 @@ impl Inner {
             Trouble::Refused(_) => broken("The homeserver does not let Kuang sign in.".to_owned(), LONG_REST),
         })?;
         let session = MatrixSession::from(&answer);
-        self.keep(&session, device.as_ref()).map_err(|error| self.unusable(&error))?;
-        tracing::info!("Kuang has signed in to Matrix");
-        Ok(session)
+        let (token, is_kept) = (session.tokens.access_token.clone(), device.as_ref() == Some(&session.meta.device_id));
+        let opened = match self.keep(&session, device.as_ref()) {
+            Ok(()) => self.restore(session, true).await,
+            Err(error) => Err(self.unusable(&error)),
+        };
+        match opened {
+            Ok(opened) => {
+                tracing::info!("Kuang has signed in to Matrix");
+                Ok(opened)
+            }
+            Err(broken) => {
+                // The keys of a device that was there before are still of use.
+                if !is_kept {
+                    self.sign_out(&token).await?;
+                }
+                Err(Broken { rest: LONG_REST, ..broken })
+            }
+        }
     }
 
     /// The keys of another device go before its session is replaced, so that no session ever stands beside the keys of
@@ -237,7 +290,7 @@ impl Inner {
         save_private(&self.file(SESSION), &serde_json::to_vec(session)?)
     }
 
-    async fn restore(&self, session: MatrixSession) -> Result<Opened, Broken> {
+    async fn restore(&self, session: MatrixSession, has_signed_in: bool) -> Result<Opened, Broken> {
         let store = self.file(STORE);
         keep_private(&store).map_err(|error| self.unusable(&error))?;
         // Made by itself first, because a session counts as one with keys as soon as this file is there.
@@ -259,14 +312,12 @@ impl Inner {
         forgotten.map_err(|error| self.unusable(&error))?;
         let restored = client.matrix_auth().restore_session(session, RoomLoadSettings::default()).await;
         restored.map_err(|error| self.unusable(&error))?;
-        if is_new && timeout(KEYS_FIRST, self.set_up_keys(&client)).await.is_err() {
-            tracing::warn!("the keys of Kuang in Matrix take long to set up, so messages are read before");
-        }
-        Ok(Opened { client, is_new })
+        Ok(Opened { client, is_new, has_signed_in })
     }
 
-    /// Goes on until cross-signing, the backup and the recovery key are there.
-    pub(super) async fn keep_keys(&self, client: &Client) -> Infallible {
+    /// Goes on until cross-signing, the backup and the recovery key are there. `tried` is cancelled after the first
+    /// attempt.
+    pub(super) async fn keep_keys(&self, client: &Client, tried: &CancellationToken) -> Infallible {
         let mut failures = 0;
         loop {
             let missing = self.set_up_keys(client).await;
@@ -288,6 +339,7 @@ impl Inner {
                 let mut health = lock(&self.health);
                 (health.keys, health.confirm_at) = (sentence, confirm_at);
             }
+            tried.cancel();
             match rest {
                 Some(rest) => sleep(rest).await,
                 None => std::future::pending().await,
@@ -309,43 +361,88 @@ impl Inner {
             tracing::debug!(%error, "the recovery key cannot be read or saved");
             Missing::Else(format!("The recovery key in {} cannot be read or saved.", file.display()))
         };
-        let mut key = read_if_there(&file).map_err(unreadable)?;
-        if let Some(saved) = &key {
-            if is_complete().await && encryption.backups().are_enabled().await {
-                return Ok(());
-            }
-            match recovery.recover_and_fix_backup(saved.trim()).await {
-                Ok(()) if is_complete().await => {
+        if let Some(key) = read_if_there(&file).map_err(unreadable)? {
+            let (key, is_whole) =
+                (key.trim(), async || is_complete().await && encryption.backups().are_enabled().await);
+            let was_whole = is_whole().await;
+            let is_unusable = !was_whole && self.is_unusable(client, key).await?;
+            // If there is no backup, the SDK makes one by itself and saves its key nowhere, so a saved key says little.
+            if !is_unusable && is_whole().await && self.export(client, key).await? {
+                if !was_whole {
                     tracing::info!("the keys of Kuang in Matrix were restored with the recovery key");
-                    return Ok(());
                 }
-                Ok(()) => key = None,
-                Err(error) if is_useless(&error) => key = None,
-                Err(error) => return Err(error.into()),
+                return self.sign_device(client).await;
             }
+            tracing::warn!("the recovery key of Kuang for Matrix does not bring all of its keys back");
+            // It goes before anything new is made, or after a kill it would be taken for the key of that.
+            delete(&file).map_err(unreadable)?;
         }
         if !is_complete().await {
-            self.make_identity(client).await?;
             if is_published {
-                tracing::warn!("Kuang has new keys for cross-signing, so whoever has verified it has to do it again");
+                tracing::warn!("Kuang makes new keys for cross-signing, so whoever has verified it has to do it again");
             }
-            key = None;
+            self.make_identity(client).await?;
         }
-        if key.is_none() {
-            let made = if recovery.state() == RecoveryState::Disabled {
-                match recovery.enable().await {
-                    // It was begun before a kill, and nobody has its key.
-                    Err(RecoveryError::BackupExistsOnServer) => {
-                        encryption.backups().disable_and_delete().await?;
-                        recovery.enable().await
-                    }
-                    made => made,
-                }
-            } else {
-                recovery.reset_key().await
-            }?;
-            save_private(&file, made.as_bytes()).map_err(unreadable)?;
-            tracing::info!("the recovery key of Kuang for Matrix is saved");
+        self.sign_device(client).await?;
+        let backups = encryption.backups();
+        let is_on_server = backups.fetch_exists_on_server().await?;
+        if !is_on_server || !backups.are_enabled().await {
+            if is_on_server {
+                tracing::warn!("nobody has the key of the backup of Kuang in Matrix, so it is replaced by a new one");
+                backups.disable_and_delete().await?;
+            }
+            recovery.enable_backup().await?;
+        }
+        let made = recovery.reset_key().await?;
+        save_private(&file, made.as_bytes()).map_err(unreadable)?;
+        tracing::info!("the recovery key of Kuang for Matrix is saved");
+        Ok(())
+    }
+
+    /// Restores what the recovery key opens. True only if it is certain that something cannot be restored. What the SDK
+    /// has for it deletes the backup also when only a request has failed, and a new device has the old room keys
+    /// nowhere else.
+    async fn is_unusable(&self, client: &Client, key: &str) -> Result<bool, Missing> {
+        let encryption = client.encryption();
+        let error = match encryption.recovery().recover(key).await {
+            Ok(()) => return Ok(false),
+            Err(RecoveryError::SecretStorage(error)) => error,
+            Err(error) => return Err(error.into()),
+        };
+        if is_useless(&error) || matches!(error, SecretStorageError::InconsistentBackupDecryptionKey) {
+            return Ok(true);
+        }
+        if !matches!(error, SecretStorageError::MissingOrInvalidBackupDecryptionKey) {
+            return Err(RecoveryError::from(error).into());
+        }
+        let store = encryption.secret_storage().open_secret_store(key).await.map_err(RecoveryError::from)?;
+        match store.get_secret(SecretName::RecoveryKey).await {
+            Err(error) if is_useless(&error) => Ok(true),
+            Err(error) => Err(RecoveryError::from(error).into()),
+            Ok(_) => Err(Trouble::Never("The key of the backup could not be fetched.".to_owned()).into()),
+        }
+    }
+
+    /// Has the server keep the keys of now for the recovery key. False if that is no longer the one of the account.
+    async fn export(&self, client: &Client, key: &str) -> Result<bool, Missing> {
+        let done = match client.encryption().secret_storage().open_secret_store(key).await {
+            Ok(store) => store.export_secrets().await,
+            Err(error) => Err(error),
+        };
+        match done {
+            Err(error) if is_useless(&error) => Ok(false),
+            done => done.map(|()| true).map_err(|error| RecoveryError::from(error).into()),
+        }
+    }
+
+    /// The SDK does not try it again if the signature did not reach the server.
+    async fn sign_device(&self, client: &Client) -> Result<(), Missing> {
+        let device = client.encryption().get_own_device().await.map_err(matrix_sdk::Error::from)?;
+        if let Some(device) = device.filter(|device| !device.is_cross_signed_by_owner()) {
+            device
+                .verify()
+                .await
+                .map_err(|error| Missing::from(RecoveryError::from(SecretStorageError::from(error))))?;
         }
         Ok(())
     }
