@@ -546,7 +546,8 @@ fn a_messenger_that_cannot_be_used_is_refused() {
             ("http://", "ftp://", "app.transcription.base_url must start with http:// or https://."),
             ("http://", "http://me:hunter2@", "app.transcription.base_url must not have a user name or password"),
             ("whisper-1", " ", "Set app.transcription.model to the name of a model."),
-            ("model =", "max_minutes = 0\nmodel =", "Set app.transcription.max_minutes to a number above zero."),
+            ("model =", "max_minutes = 0\nmodel =", "Set app.transcription.max_minutes to a number from 1 to 120."),
+            ("model =", "max_minutes = 121\nmodel =", "Set app.transcription.max_minutes to a number from 1 to 120."),
         ],
     );
 }

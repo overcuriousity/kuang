@@ -332,7 +332,7 @@ impl Reading {
             // Some servers drop the connection instead of ending the response.
             Err(_) if complete => Ok(false),
             Err(e) if e.is_timeout() => Err(LlmError::TimedOut),
-            Err(_) => Err(bad("the connection broke off")),
+            Err(_) => Err(broken_off()),
         }
     }
 }
@@ -367,8 +367,13 @@ fn send_error(e: reqwest::Error) -> LlmError {
     } else if e.is_timeout() {
         LlmError::TimedOut
     } else {
-        bad("the connection broke off")
+        broken_off()
     }
+}
+
+/// Unlike an answer that has arrived and cannot be used, this may go better the next time.
+pub(super) fn broken_off() -> LlmError {
+    bad("the connection broke off")
 }
 
 pub(crate) fn bad(what: &str) -> LlmError {

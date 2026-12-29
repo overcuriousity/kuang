@@ -120,6 +120,12 @@ pub fn parse(text: &str) -> Input {
     Input::Command(command)
 }
 
+/// Whether the text is a command that does not wait for the messages before it while one of these is prepared: what it is
+/// about goes on meanwhile.
+pub fn overtakes(text: &str) -> bool {
+    matches!(parse(text), Input::Command(Command::Stop | Command::Allow(_) | Command::Deny(_)))
+}
+
 /// The refusal of text after a command that takes none.
 pub fn alone(name: &str) -> String {
     format!("Send /{name} on its own, without any text after it.")

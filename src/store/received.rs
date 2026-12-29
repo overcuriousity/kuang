@@ -11,6 +11,7 @@ use time::OffsetDateTime;
 use super::threads::touch;
 use super::{Chat, Due, NewFile, NewMessage, Run, Store, files, messages, outbox, runs};
 use crate::channels::{Arrived, ChannelName, ChatKind, Parcel};
+use crate::commands::overtakes;
 use crate::error::Error;
 use crate::files::Saved;
 use crate::tools::path::ATTACHMENT;
@@ -33,6 +34,15 @@ pub struct Received {
     pub tries: u32,
     pub heard: Heard,
     pub created_at: OffsetDateTime,
+}
+
+/// A command that is dealt with before the messages that came earlier.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Overtaking {
+    pub id: i64,
+    pub chat: i64,
+    pub channel: ChannelName,
+    pub kind: ChatKind,
 }
 
 /// What differs when the same text is shown with and without its Markdown.
@@ -143,25 +153,57 @@ impl Store {
     }
 
     /// The oldest message of the chat that nothing was done with yet. Nothing while that one waits for another try,
-    /// because the later ones must not overtake it.
+    /// because the later ones must not overtake it, except those of [`Store::overtaking`].
     pub async fn next_received(&self, chat: i64, now: OffsetDateTime) -> Result<Option<Received>, Error> {
-        let first = sqlx::query!(
-            r#"SELECT id AS "id!", content AS "content: Json<Arrived>", tries AS "tries: u32", heard AS "heard: Json<Heard>",
+        let Some(first) = self.first_received(chat).await? else { return Ok(None) };
+        let found = self.new_received(first).await?;
+        Ok(found.filter(|(_, next)| next.is_none_or(|time| time <= now)).map(|(received, _)| received))
+    }
+
+    /// The message, if nothing was done with it yet, and until when it waits.
+    pub(crate) async fn new_received(&self, id: i64) -> Result<Option<(Received, Option<OffsetDateTime>)>, Error> {
+        let row = sqlx::query!(
+            r#"SELECT chat_id, content AS "content: Json<Arrived>", tries AS "tries: u32", heard AS "heard: Json<Heard>",
                       next_at AS "next_at: OffsetDateTime", created_at AS "created_at: OffsetDateTime"
-               FROM received INDEXED BY received_new WHERE chat_id = ? AND state = 'new' ORDER BY id LIMIT 1"#,
-            chat
+               FROM received WHERE id = ? AND state = 'new'"#,
+            id
         )
         .fetch_optional(&self.pool)
         .await?;
-        let due = first.filter(|row| row.next_at.is_none_or(|time| time <= now));
-        Ok(due.map(|row| Received {
-            id: row.id,
-            chat,
-            arrived: row.content.0,
-            tries: row.tries,
-            heard: row.heard.map(|heard| heard.0).unwrap_or_default(),
-            created_at: row.created_at,
+        Ok(row.map(|row| {
+            let received = Received {
+                id,
+                chat: row.chat_id,
+                arrived: row.content.0,
+                tries: row.tries,
+                heard: row.heard.map(|heard| heard.0).unwrap_or_default(),
+                created_at: row.created_at,
+            };
+            (received, row.next_at)
         }))
+    }
+
+    /// The commands that do not wait for the first message of their chat while its files are fetched or its recordings
+    /// transcribed, in their order: of this chat, or of all. A server that never answers would hold them too.
+    pub(crate) async fn overtaking(&self, chat: Option<i64>) -> Result<Vec<Overtaking>, Error> {
+        // What is damaged must not keep the others from being found.
+        let rows = sqlx::query!(
+            r#"SELECT r.id AS "id!", r.chat_id AS chat, c.channel AS "channel: ChannelName", c.kind AS "kind: ChatKind",
+                      json_extract(CASE WHEN json_valid(r.content) THEN r.content END, '$.text') AS "text: String"
+               FROM received r INDEXED BY received_new JOIN chats c ON c.id = r.chat_id
+               WHERE r.state = 'new' AND (?1 IS NULL OR r.chat_id = ?1)
+                 AND json_extract(CASE WHEN json_valid(r.content) THEN r.content END, '$.forwarded') = 0
+                 AND json_array_length(CASE WHEN json_valid(r.content) THEN r.content END, '$.media') = 0
+                 AND (SELECT json_array_length(CASE WHEN json_valid(f.content) THEN f.content END, '$.media')
+                      FROM received f INDEXED BY received_new
+                      WHERE f.chat_id = r.chat_id AND f.state = 'new' ORDER BY f.id LIMIT 1) > 0
+               ORDER BY r.id"#,
+            chat
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let urgent = rows.into_iter().filter(|row| row.text.as_deref().is_some_and(overtakes));
+        Ok(urgent.map(|row| Overtaking { id: row.id, chat: row.chat, channel: row.channel, kind: row.kind }).collect())
     }
 
     /// Keeps the texts of recordings until something is done with the message, because they took minutes to make and may
@@ -189,31 +231,39 @@ impl Store {
     /// The run that a received `/stop` is for: the oldest one that is open, unless it began after the command. It is
     /// noted before anything is stopped, so that after a kill the command does not stop the run after it.
     pub(crate) async fn to_stop_for(&self, received: &Received, thread: i64) -> Result<Option<i64>, Error> {
-        let noted = sqlx::query_scalar!(
-            r#"SELECT m.run_id AS "run!" FROM received r JOIN messages m ON m.id = r.message_id WHERE r.id = ?"#,
+        // In one transaction, because both loops of the inbox can have come to the same command. For the later one the run
+        // is noted already, or the command is done with, and then it must not find the next run.
+        let mut tx = self.write().await?;
+        let command = sqlx::query!(
+            r#"SELECT m.run_id AS "run?" FROM received r LEFT JOIN messages m ON m.id = r.message_id
+               WHERE r.id = ? AND r.state = 'new'"#,
             received.id
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        if noted.is_some() {
-            return Ok(noted);
+        let Some(command) = command else { return Ok(None) };
+        if command.run.is_some() {
+            return Ok(command.run);
         }
-        let Some(run) = self.next_run(thread).await? else { return Ok(None) };
         let first = sqlx::query!(
-            r#"SELECT m.id AS "id!", EXISTS (SELECT 1 FROM received r WHERE r.message_id = m.id) AS "has_arrived!: bool"
-               FROM messages m WHERE m.run_id = ? ORDER BY m.id LIMIT 1"#,
-            run.id
+            r#"SELECT r.id AS "run!", r.created_at AS "created_at: OffsetDateTime", m.id AS "message!",
+                      EXISTS (SELECT 1 FROM received a WHERE a.message_id = m.id) AS "has_arrived!: bool"
+               FROM runs r JOIN messages m ON m.run_id = r.id
+               WHERE r.thread_id = ? AND r.status IN ('queued','running','waiting') ORDER BY r.id, m.id LIMIT 1"#,
+            thread
         )
-        .fetch_one(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        let Some(first) = first else { return Ok(None) };
         // What has arrived before the command can have got its run after that.
-        if !first.has_arrived && run.created_at > received.created_at {
+        if !first.has_arrived && first.created_at > received.created_at {
             return Ok(None);
         }
-        sqlx::query!("UPDATE received SET message_id = ? WHERE id = ? AND state = 'new'", first.id, received.id)
-            .execute(&self.pool)
+        sqlx::query!("UPDATE received SET message_id = ? WHERE id = ?", first.message, received.id)
+            .execute(&mut *tx)
             .await?;
-        Ok(Some(run.id))
+        tx.commit().await?;
+        Ok(Some(first.run))
     }
 
     /// Whether the words are those of a message in the thread of the chat that has nothing from outside, whoever is

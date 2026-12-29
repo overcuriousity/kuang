@@ -1154,10 +1154,8 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
         ("chats_to_answer", "SELECT MIN(id) FROM received"),
         ("chats_to_send", "SELECT MIN(id) FROM outbox"),
         ("chats_at_work", "AS chat, r.id = (SELECT"),
-        (
-            "next_received",
-            "heard AS \"heard: Json<Heard>\",\n                      next_at AS \"next_at: OffsetDateTime\", created_at",
-        ),
+        ("new_received", "FROM received WHERE id = ? AND state = 'new'"),
+        ("overtaking", "json_array_length"),
         ("first_received", "SELECT id AS \"id!\" FROM received INDEXED BY received_new"),
         ("first_parcel", "SELECT id AS \"id!\" FROM outbox WHERE chat_id = ? AND state IN"),
         ("told_last", "r.ended_at IS NOT NULL AND r.id > c.told_run"),

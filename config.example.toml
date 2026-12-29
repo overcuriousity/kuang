@@ -154,7 +154,7 @@ passkeys = true
 # api_key = "file:///run/secrets/transcription-key"  # one under 8 characters is not hidden in replies and logs
 # model = "whisper-1"
 # language = "en"                # optional; sent only if it is set
-# max_minutes = 30               # longer recordings are declined; without ffmpeg only if the messenger says how long they are
+# max_minutes = 30               # 1 to 120; longer recordings are declined; without ffmpeg only if the messenger says how long they are
 
 # The tools of each kind of worker. These four are built in; one of the same name replaces it, and others can be added.
 # [app.profiles.researcher]

@@ -16,7 +16,7 @@ use crate::background::looping::{Lanes, Looping, guarded};
 use crate::error::Error;
 use crate::files::{self, MAX_FILE, Saved, put_into_inbox, safe_name, too_large};
 use crate::llm::LlmError;
-use crate::llm::transcribe::{Transcriber, may_pass, sentence};
+use crate::llm::transcribe::{Transcriber, is_broken_off, is_worth_another, sentence};
 use crate::sandbox::sound::Sound;
 use crate::store::{Chat, Heard, NewFile, NewMessage, Received, Role, Transcript};
 use crate::tools::path::{UNHEARD, VOICE, marked};
@@ -44,7 +44,8 @@ impl Inbox {
     pub fn start(parts: ChannelParts) -> Self {
         let typing = Looping::start("typing display", show_typing(parts.clone()));
         let answering = Looping::start_until("inbox", |stopping| {
-            Rounds { parts, lanes: Lanes::new(ABREAST, FOR_OWNER), stopping }.go_on()
+            let (lanes, overtaking) = (Lanes::new(ABREAST, FOR_OWNER), Lanes::new(ABREAST, FOR_OWNER));
+            Rounds { parts, lanes, overtaking, stopping }.go_on()
         });
         Self { answering, typing }
     }
@@ -58,6 +59,8 @@ impl Inbox {
 struct Rounds {
     parts: ChannelParts,
     lanes: Lanes,
+    /// For the commands that do not wait until the other lane of their chat, or any, is free.
+    overtaking: Lanes,
     stopping: CancellationToken,
 }
 
@@ -72,10 +75,11 @@ impl Rounds {
                 () = self.stopping.cancelled() => break,
                 () = self.parts.store().inbox_nudged() => {}
                 () = self.lanes.ended() => {}
+                () = self.overtaking.ended() => {}
                 () = tokio::time::sleep_until(next) => {}
             }
         }
-        self.lanes.finish(PATIENCE).await;
+        tokio::join!(self.lanes.finish(PATIENCE), self.overtaking.finish(PATIENCE));
     }
 
     /// Gives the time of the next one.
@@ -89,12 +93,29 @@ impl Rounds {
             match due.at.filter(|at| *at > now) {
                 Some(at) => next = next.min(Instant::now() + Duration::try_from(at - now).unwrap_or_default()),
                 None => self.lanes.start(due.chat, due.kind == ChatKind::Owner, |failures| {
-                    answer_all(self.parts.clone(), self.stopping.clone(), due.chat, failures)
+                    answer_all(self.parts.clone(), self.stopping.clone(), due.chat, Turn::InOrder, failures)
                 }),
             }
         }
-        Ok(self.lanes.next().map_or(next, |over| next.min(over)))
+        for urgent in self.parts.store().overtaking(None).await? {
+            if self.parts.channel(urgent.channel).is_some() {
+                self.overtaking.start(urgent.chat, urgent.kind == ChatKind::Owner, |failures| {
+                    answer_all(self.parts.clone(), self.stopping.clone(), urgent.chat, Turn::Overtaking, failures)
+                });
+            }
+        }
+        Ok([self.lanes.next(), self.overtaking.next()].into_iter().flatten().fold(next, Instant::min))
     }
+}
+
+/// Which messages of a chat are dealt with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    InOrder,
+    /// Those of [`Store::overtaking`](crate::store::Store::overtaking). Once the first message is done with, there are
+    /// none any more, and the other lane goes on with them. Both can then have the same one for a moment, which does no
+    /// harm: whatever the first of them has saved is not saved again.
+    Overtaking,
 }
 
 /// Deals with the messages of the chat in their order until none is left, or until one has to wait.
@@ -102,6 +123,7 @@ async fn answer_all(
     parts: ChannelParts,
     stopping: CancellationToken,
     chat: i64,
+    turn: Turn,
     mut failures: u32,
 ) -> Result<(), Error> {
     let store = parts.store();
@@ -109,11 +131,15 @@ async fn answer_all(
     let Some(channel) = parts.channel(chat.channel) else { return Ok(()) };
     while !stopping.is_cancelled() {
         // Known before it is read, because reading it can be what fails.
-        let Some(first) = store.first_received(chat.id).await? else { return Ok(()) };
-        match guarded(answer_next(&parts, channel, &chat)).await {
+        let first = match turn {
+            Turn::InOrder => store.first_received(chat.id).await?,
+            Turn::Overtaking => store.overtaking(Some(chat.id)).await?.first().map(|urgent| urgent.id),
+        };
+        let Some(first) = first else { return Ok(()) };
+        match guarded(answer_one(&parts, channel, &chat, first)).await {
             Ok(true) => failures = 0,
             Ok(false) => return Ok(()),
-            // Or nothing after it is ever answered, not even a `/stop`.
+            // Or nothing after it is ever answered.
             Err(error) if failures + 1 >= MOST_FAILURES => {
                 tracing::error!(received = first, %error, "a message could not be answered and is given up");
                 store.decline(first, Some(BROKEN)).await?;
@@ -126,9 +152,16 @@ async fn answer_all(
 }
 
 /// False when nothing more is to be done now.
-async fn answer_next(parts: &ChannelParts, channel: &Arc<dyn Channel>, chat: &Chat) -> Result<bool, Error> {
-    let next = parts.store().next_received(chat.id, OffsetDateTime::now_utc()).await?;
-    let Some(received) = next else { return Ok(false) };
+async fn answer_one(parts: &ChannelParts, channel: &Arc<dyn Channel>, chat: &Chat, id: i64) -> Result<bool, Error> {
+    // The other lane may have dealt with it meanwhile.
+    let Some((received, next)) = parts.store().new_received(id).await? else { return Ok(true) };
+    if next.is_some_and(|next| next > OffsetDateTime::now_utc()) {
+        return Ok(false);
+    }
+    if !received.arrived.media.is_empty() {
+        // What may overtake it from now on has perhaps arrived long ago.
+        parts.store().nudge_inbox();
+    }
     if (Answering { parts, channel, chat, received: &received }).answer().await? {
         let read = channel.read(chat, &received.arrived.event, &received.arrived.sender);
         _ = timeout(COURTESY, read).await;
@@ -250,8 +283,10 @@ impl Answering<'_> {
             match taken {
                 // The model is not told of the copy: it has the words, and could not listen to it.
                 Ok(Taken::Voice(voice)) => {
-                    if let Some(saved) = voice.saved {
-                        files.push(self.place(saved).await?.0);
+                    let Some(saved) = voice.saved else { continue };
+                    match self.place(saved).await {
+                        Ok((file, _)) => files.push(file),
+                        Err(error) => self.without_recording(&error),
                     }
                 }
                 Ok(Taken::File(saved)) => {
@@ -343,12 +378,12 @@ impl Answering<'_> {
         Ok((saved.at(path), (!is_image).then_some(note)))
     }
 
-    /// The text is saved as soon as it is there, and not only with the run: something else that came with the message can
-    /// still have to wait, and saving the run can fail or be cut off. It is kept with the message that it belongs to, so
-    /// it goes when that is done with.
+    /// The text is saved as soon as it is there, before anything else can fail, and not only with the run: something else
+    /// that came with the message can still have to wait, and saving the run can fail or be cut off. It is kept with the
+    /// message that it belongs to, so it goes when that is done with.
     async fn hear(&self, place: usize, media: &Media, heard: &mut Heard) -> Result<Result<Voice, Reason>, Error> {
         if let Some(Transcript { text, saved }) = heard.get(&place).cloned() {
-            return Ok(Ok(Voice { text: Some(text), saved, why: None }));
+            return Ok(heard_in(text, saved));
         }
         let name = safe_name(&media.name);
         let Some(transcriber) = &self.parts.service.parts().transcriber else {
@@ -363,25 +398,29 @@ impl Answering<'_> {
             Err(reason) => return Ok(Err(reason)),
         };
         let why = match self.write_down(transcriber, &name, &bytes).await {
-            Written::Text(text) if text.is_empty() => return missing(NOTHING_SAID.to_owned()),
             Written::Text(text) => {
-                let saved = self.keep_recording(&name, bytes).await?;
-                heard.insert(place, Transcript { text: text.clone(), saved: saved.clone() });
+                heard.insert(place, Transcript { text: text.clone(), saved: None });
                 self.parts.store().keep_heard(self.received.id, heard).await?;
-                return Ok(Ok(Voice { text: Some(text), saved, why: None }));
+                let saved = if text.is_empty() { None } else { self.keep_recording(&name, bytes).await };
+                if saved.is_some() {
+                    heard.insert(place, Transcript { text: text.clone(), saved: saved.clone() });
+                    self.parts.store().keep_heard(self.received.id, heard).await?;
+                }
+                return Ok(heard_in(text, saved));
             }
             Written::TooLong => return missing(too_long(transcriber)),
             Written::Broken => "There is no sound in it that can be read.".to_owned(),
             Written::Failed(error) => {
                 tracing::warn!(received = self.received.id, %error, "a voice message could not be transcribed");
-                if let Some(pause) = AGAIN.get(self.received.tries as usize).filter(|_| may_pass(&error)) {
+                let tries = self.received.tries;
+                if let Some(pause) = AGAIN.get(tries as usize).filter(|_| is_worth_another(&error, tries)) {
                     let after = if let LlmError::RateLimited { retry_after } = error { retry_after } else { None };
                     return Ok(Err(Reason::Later(pause_of(*pause, after))));
                 }
                 sentence(&error)
             }
         };
-        let saved = self.keep_recording(&name, bytes).await?;
+        let saved = self.keep_recording(&name, bytes).await;
         Ok(Ok(Voice { text: None, saved, why: Some(format!("{name} could not be transcribed. {why}")) }))
     }
 
@@ -394,7 +433,7 @@ impl Answering<'_> {
             Ok(bytes) => bytes,
             Err(reason) => return Ok(Err(reason)),
         };
-        let saved = self.keep_recording(name, bytes).await?;
+        let saved = self.keep_recording(name, bytes).await;
         Ok(Ok(Voice { text: None, saved, why: Some(NOT_SET_UP.to_owned()) }))
     }
 
@@ -410,13 +449,14 @@ impl Answering<'_> {
         let text = match sound {
             Sound::TooLong => return Written::TooLong,
             Sound::Broken => return Written::Broken,
-            Sound::NoProgram => original().await,
+            // The server decides what it makes of it.
+            Sound::NoProgram | Sound::Failed => original().await,
             Sound::Wave(wave) => {
                 let is_large = wave.len() as u64 > MAX_FILE;
                 match transcriber.text("voice.wav", wave).await {
                     Err(LlmError::ContextTooLarge) => original().await,
                     // Some servers break off instead of saying that it is too much.
-                    Err(LlmError::BadResponse(_)) if is_large => original().await,
+                    Err(error) if is_large && is_broken_off(&error) => original().await,
                     answered => answered,
                 }
             }
@@ -424,12 +464,17 @@ impl Answering<'_> {
         text.map_or_else(Written::Failed, Written::Text)
     }
 
-    /// Only that of the owner. Of a guest's voice message nothing stays but the text.
-    async fn keep_recording(&self, name: &str, bytes: Vec<u8>) -> Result<Option<Saved>, Error> {
+    /// Only that of the owner. Of a guest's voice message nothing stays but the text. The message goes on without the
+    /// recording if it cannot be kept.
+    async fn keep_recording(&self, name: &str, bytes: Vec<u8>) -> Option<Saved> {
         if self.chat.kind != ChatKind::Owner {
-            return Ok(None);
+            return None;
         }
-        self.parts.service.parts().files.save(name, bytes).await.map(Some)
+        self.parts.service.parts().files.save(name, bytes).await.inspect_err(|error| self.without_recording(error)).ok()
+    }
+
+    fn without_recording(&self, error: &Error) {
+        tracing::error!(received = self.received.id, %error, "the recording of a voice message could not be kept");
     }
 
     async fn fetch(&self, media: &Media, name: &str) -> Result<Vec<u8>, Reason> {
@@ -463,6 +508,13 @@ impl Answering<'_> {
             })
             .ok()
     }
+}
+
+fn heard_in(text: String, saved: Option<Saved>) -> Result<Voice, Reason> {
+    if text.is_empty() {
+        return Err(Reason::Missing(Missing::new(NOTHING_SAID.to_owned())));
+    }
+    Ok(Voice { text: Some(text), saved, why: None })
 }
 
 fn pause_of(least: Duration, asked_for: Option<Duration>) -> Duration {

@@ -5,6 +5,7 @@
 mod support;
 
 use std::collections::VecDeque;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -155,6 +156,14 @@ async fn world(ears: &Ears) -> World {
 }
 
 async fn world_with(transcription: Option<Transcription>, converter: &'static str) -> World {
+    impatient_world(transcription, converter, None).await
+}
+
+async fn impatient_world(
+    transcription: Option<Transcription>,
+    converter: &'static str,
+    patience: Option<Duration>,
+) -> World {
     let change = |s: &mut Settings| {
         s.matrix = Some(
             toml::from_str(
@@ -171,7 +180,7 @@ groups = ["!all:example.org"]
         s.transcription = transcription;
     };
     let mut f = engine_with(change).await;
-    f.converter = converter;
+    (f.converter, f.patience) = (converter, patience);
     let service = f.service();
     service.resume().await.unwrap();
     let channel = FakeChannel::new(MATRIX);
@@ -308,7 +317,8 @@ async fn an_answer_that_is_none_is_an_error() {
     assert_eq!(nobody.text("voice.ogg", OGG.to_vec()).await.unwrap_err(), LlmError::Unreachable);
 }
 
-/// Seconds of a tone, as messengers send speech. Nothing if there is no `ffmpeg`, which the test then says.
+/// Seconds of a tone, as messengers send speech. Nothing if there is no `ffmpeg`, which the test then says, unless
+/// `KUANG_NEEDS_FFMPEG` is set.
 fn ogg(seconds: u32) -> Option<Vec<u8>> {
     recorded(seconds, "a.ogg", "libopus")
 }
@@ -322,7 +332,12 @@ fn recorded(seconds: u32, name: &str, codec: &str) -> Option<Vec<u8>> {
         .arg(&file)
         .status();
     if !made.is_ok_and(|status| status.success()) {
-        eprintln!("SKIPPED: there is no ffmpeg with {codec} here, so nothing was converted");
+        let why = format!("there is no ffmpeg with {codec} here");
+        assert!(std::env::var_os("KUANG_NEEDS_FFMPEG").is_none(), "{why}");
+        // Not with `eprintln!`, which is only shown of a test that fails.
+        let test = std::thread::current().name().unwrap_or_default().to_owned();
+        #[allow(clippy::explicit_write)]
+        writeln!(std::io::stderr(), "SKIPPED {test}: {why}").unwrap();
         return None;
     }
     Some(std::fs::read(file).unwrap())
@@ -586,6 +601,11 @@ async fn a_quotation_from_a_voice_message_counts_as_stated_and_one_from_an_audio
     let messages = async |run| w.f.messages(&w.f.store.store.run(run).await.unwrap()).await;
     // And what is saved does not have the words of Kuang before it.
     assert_eq!(quoted_in("always drink green tea", &messages(1).await).as_deref(), Some("I always drink green tea."));
+    // A model that quotes the whole message means these words too.
+    assert_eq!(
+        quoted_in("[Voice message] I always drink green tea.", &messages(1).await).as_deref(),
+        Some("I always drink green tea.")
+    );
     assert_eq!(quoted_in("saved as inbox", &messages(2).await), None);
 
     ears.answers(401, "");
@@ -677,4 +697,135 @@ async fn a_shutdown_does_not_wait_for_a_text_and_the_next_start_asks_again() {
         .await
         .unwrap();
     assert_eq!(w.number("SELECT tries FROM received WHERE state = 'new'").await, 0);
+}
+
+#[tokio::test]
+async fn a_text_is_used_also_if_the_recording_cannot_be_kept() {
+    let ears = Ears::start().await;
+    let w = world(&ears).await;
+    std::fs::write(w.f.place.workspace.parent().unwrap().join("files"), "in the way").unwrap();
+    ears.hears("What grows there?");
+    w.replies("Moss.");
+    w.say(OWN, "1").await;
+    assert_eq!(w.channel.told(OWN, 1).await, ["Moss."]);
+    assert_eq!(w.asked().await, [plain("[Voice message] What grows there?")]);
+    assert_eq!((ears.asked().len(), w.number("SELECT COUNT(*) FROM runs").await), (1, 1));
+
+    // Nor does it keep the run from going on when there is no text.
+    ears.answers(401, "");
+    w.replies("Please write it.");
+    w.say(OWN, "2").await;
+    w.channel.told(OWN, 3).await;
+    assert_eq!((ears.asked().len(), w.number("SELECT COUNT(*) FROM runs").await), (2, 2));
+}
+
+#[tokio::test]
+async fn that_nothing_was_heard_is_not_asked_again_either() {
+    let ears = Ears::start().await;
+    let w = world(&ears).await;
+    ears.hears("");
+    let later = SendError::Later { after: None, reason: "The server does not answer.".into() };
+    w.channel.media("moss.txt", Err(later));
+    w.channel.media("moss.txt", Ok(b"soft".to_vec()));
+    w.channel.media("voice.ogg", Ok(OGG.to_vec()));
+    let both = vec![recording("voice.ogg"), media(MediaKind::File, "moss.txt")];
+    w.arrive(from(OWN, "1", "", both)).await;
+    w.until("SELECT tries = 1 FROM received WHERE id = 1").await;
+    w.replies("It is soft.");
+    w.hurry().await;
+    w.channel.told(OWN, 1).await;
+    assert_eq!(ears.asked().len(), 1);
+    assert!(w.asked().await[0].0.contains("[I heard nothing in this recording.]"));
+}
+
+#[tokio::test]
+async fn an_answer_that_was_paid_for_and_is_unusable_is_not_asked_for_again() {
+    let ears = Ears::start().await;
+    let w = world(&ears).await;
+    ears.answers(200, "<html>");
+    w.replies("Please write it.");
+    w.say(BOB, "1").await;
+    w.channel.told(BOB, 1).await;
+    assert_eq!(w.asked().await, [plain(UNHEARD)]);
+    assert_eq!(ears.asked().len(), 1);
+}
+
+#[tokio::test]
+async fn a_server_that_takes_too_long_is_asked_once_more() {
+    let ears = Ears::start().await;
+    ears.wait_for(&CancellationToken::new());
+    let w = impatient_world(Some(ears.settings()), "no-ffmpeg", Some(Duration::from_millis(200))).await;
+    w.say(OWN, "1").await;
+    w.until("SELECT tries = 1 FROM received WHERE id = 1").await;
+    w.replies("Please write it.");
+    assert!(is_about(w.hurry().await, 10));
+    let mut told = w.channel.told(OWN, 2).await;
+    told.sort();
+    let why = "voice.ogg could not be transcribed. The transcription server took too long to answer. Try again.";
+    assert_eq!(told, ["Please write it.", why]);
+    assert_eq!(ears.asked().len(), 2);
+}
+
+#[tokio::test]
+async fn a_filter_ends_at_its_time_limit() {
+    let place = place_with(|_| SandboxSettings::default());
+    let sleep = support::sandbox::unique_sleep();
+    let args = vec!["-c".to_owned(), sleep.clone()];
+    let op = Op::Filter { program: "sh".into(), args, max_bytes: 100 };
+    let done = place.sandbox.run(op, b"", Duration::from_millis(500), &CancellationToken::new()).await.unwrap();
+    assert_eq!((done.code, done.timed_out), (None, true));
+    assert_eq!(support::sandbox::running(&sleep), 0);
+}
+
+#[tokio::test]
+async fn stop_and_answers_to_approvals_overtake_what_waits_for_a_text() {
+    let ears = Ears::start().await;
+    let gate = CancellationToken::new();
+    ears.wait_for(&gate);
+    let w = world(&ears).await;
+    w.f.server.reply(Reply::Slow(Duration::from_secs(60)));
+    w.arrive(from(OWN, "1", "Take your time.", Vec::new())).await;
+    until(|| w.f.server.requests().len() == 1).await;
+    w.channel.media("voice.ogg", Ok(OGG.to_vec()));
+    let messages = vec![
+        // Dealt with before the endpoint hangs.
+        from(OWN, "2", "/tasks", Vec::new()),
+        from(OWN, "3", "", vec![recording("voice.ogg")]),
+        from(OWN, "4", "/tasks", Vec::new()),
+        from(OWN, "5", "/stop", Vec::new()),
+        from(OWN, "6", "/allow 7", Vec::new()),
+        from(OWN, "7", "/deny 8", Vec::new()),
+        Arrived { forwarded: true, ..from(OWN, "8", "/stop", Vec::new()) },
+        from(OWN, "9", "/stop now", Vec::new()),
+    ];
+    w.service.arrived(MATRIX, messages, None).await.unwrap();
+    let tasks = "There are no active or paused tasks in this thread.";
+    let expected =
+        [tasks, "Stopped.", "There is no call 7 that waits for you.", "There is no call 8 that waits for you."];
+    assert_eq!(w.channel.told(OWN, 4).await, expected);
+    let left = "SELECT group_concat(event) FROM (SELECT event FROM received WHERE state = 'new' ORDER BY id)";
+    let left: String = sqlx::query_scalar(left).fetch_one(&w.f.store.pool).await.unwrap();
+    assert_eq!(left, "3,4,8,9");
+    assert_eq!(w.number("SELECT COUNT(*) FROM runs WHERE status = 'cancelled'").await, 1);
+
+    // One that comes later as well, and it stops nothing that waits.
+    w.arrive(from(OWN, "10", "/stop", Vec::new())).await;
+    assert_eq!(w.channel.told(OWN, 5).await[4], "No answer is under way.");
+    ears.hears("Hello.");
+    w.replies("Hello.");
+    w.replies("I leave that.");
+    gate.cancel();
+    w.until("SELECT COUNT(*) = 2 FROM runs WHERE status = 'done'").await;
+    w.until("SELECT COUNT(*) = 0 FROM received WHERE state = 'new'").await;
+    assert_eq!(w.asked().await[1], plain("[Voice message] Hello."));
+}
+
+#[tokio::test]
+async fn a_stop_overtakes_what_waits_for_another_try() {
+    let w = world_with(Some(settings(nowhere().as_str())), "no-ffmpeg").await;
+    w.say(BOB, "1").await;
+    w.until("SELECT tries = 1 FROM received WHERE id = 1").await;
+    w.arrive(from(BOB, "2", "/stop", Vec::new())).await;
+    assert_eq!(w.channel.told(BOB, 1).await, ["No answer is under way."]);
+    assert_eq!(w.number("SELECT COUNT(*) FROM received WHERE state = 'new' AND event = '1'").await, 1);
 }

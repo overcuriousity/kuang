@@ -7,7 +7,7 @@ use crate::engine::prompt::{MemoryList, SkillList};
 use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::memory::search::{Found, Wanted};
-use crate::memory::valid::{FEWEST_CHARS, typed};
+use crate::memory::valid::{FEWEST_CHARS, own_words};
 use crate::store::memories::{Memory, MemoryFilter, MemoryState};
 use crate::store::skills::{Skill, SkillFilter};
 use crate::store::{Run, RunKind};
@@ -58,7 +58,7 @@ impl Engine {
             return Ok(worker.objective.clone());
         }
         let said = self.parts.store.last_said(run.thread_id, run.id).await?;
-        Ok(said.map(|message| typed(&message.content).to_owned()).unwrap_or_default())
+        Ok(said.map(|message| own_words(&message.content)).unwrap_or_default())
     }
 
     /// The numbers of all active memories if there is room for them. Otherwise those come first that have to do with

@@ -450,7 +450,7 @@ pub struct Transcription {
     pub model: String,
     /// Sent only if it is set.
     pub language: Option<String>,
-    /// Longer recordings are declined.
+    /// Longer recordings are declined. At most 120, because all of the sound is held in memory.
     #[serde(default = "default_max_minutes")]
     pub max_minutes: u32,
 }
@@ -823,8 +823,8 @@ impl Transcription {
         if self.model.trim().is_empty() {
             return refuse("Set app.transcription.model to the name of a model.");
         }
-        if self.max_minutes == 0 {
-            return refuse("Set app.transcription.max_minutes to a number above zero.");
+        if !(1..=120).contains(&self.max_minutes) {
+            return refuse("Set app.transcription.max_minutes to a number from 1 to 120.");
         }
         Ok(())
     }

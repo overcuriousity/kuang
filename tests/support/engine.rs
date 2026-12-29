@@ -41,6 +41,8 @@ pub struct Fixture {
     pub supervised: bool,
     /// What makes a WAV of recordings. Nothing does unless a test sets it.
     pub converter: &'static str,
+    /// How long a server for recordings may take besides their length, if not as long as usual.
+    pub patience: Option<Duration>,
     sender: Events,
     events: Receiver<Envelope>,
 }
@@ -68,6 +70,7 @@ pub async fn engine_with(change: impl FnOnce(&mut Settings)) -> Fixture {
         thread,
         supervised: false,
         converter: "no-ffmpeg",
+        patience: None,
         sender,
         events,
     }
@@ -144,15 +147,19 @@ impl Fixture {
             prompts: Prompts::load(self.place.workspace.parent().unwrap()).unwrap(),
             backends,
             embedder: embedder(&self.settings),
-            transcriber: self
-                .settings
-                .transcription
-                .as_ref()
-                .map(|settings| Transcriber::new(settings).unwrap().with_converter(self.converter)),
+            transcriber: self.transcriber(),
             remembering: Pool::new(remembering),
             redactor: Redactor::new([KEY.to_owned()]),
             shell: self.place.sandbox.shell_available().map_err(|reason| reason.to_string()),
             supervised: self.supervised,
+        })
+    }
+
+    fn transcriber(&self) -> Option<Transcriber> {
+        let made = Transcriber::new(self.settings.transcription.as_ref()?).unwrap().with_converter(self.converter);
+        Some(match self.patience {
+            Some(patience) => made.with_patience(patience),
+            None => made,
         })
     }
 

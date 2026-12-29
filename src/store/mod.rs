@@ -106,6 +106,10 @@ impl Store {
         self.inbox_nudge.nudged().await;
     }
 
+    pub(crate) fn nudge_inbox(&self) {
+        self.inbox_nudge.nudge();
+    }
+
     pub(crate) async fn courier_nudged(&self) {
         self.courier_nudge.nudged().await;
     }

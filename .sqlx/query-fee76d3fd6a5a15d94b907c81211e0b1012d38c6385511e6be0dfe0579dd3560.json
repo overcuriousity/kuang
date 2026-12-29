@@ -1,0 +1,57 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id AS \"run!\", r.created_at AS \"created_at: OffsetDateTime\", m.id AS \"message!\",\n                      EXISTS (SELECT 1 FROM received a WHERE a.message_id = m.id) AS \"has_arrived!: bool\"\n               FROM runs r JOIN messages m ON m.run_id = r.id\n               WHERE r.thread_id = ? AND r.status IN ('queued','running','waiting') ORDER BY r.id, m.id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "message!",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "has_arrived!: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "fee76d3fd6a5a15d94b907c81211e0b1012d38c6385511e6be0dfe0579dd3560"
+}
