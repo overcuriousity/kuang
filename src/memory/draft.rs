@@ -30,6 +30,8 @@ use crate::tools::redact::Redactor;
 /// How long a run can be one to learn from, and for how long nothing is made of what is like the runs of a draft. A daily
 /// task would otherwise ask the owner every three days.
 const LONGEST_AGO: Duration = Duration::days(90);
+/// After that, words do for a vector that is missing. An endpoint that is gone for good must not end all drafts.
+const LONGEST_WAIT: Duration = Duration::DAY;
 /// Of the skills that are there.
 const MOST_SKILLS: u32 = 100;
 
@@ -87,8 +89,8 @@ impl Drafts {
         }))
     }
 
-    /// Runs that are alike and that no draft was made of. Nothing while one is still to get its vector, because that can
-    /// be all that says that it is like a run that was drafted from.
+    /// Runs that are alike and that no draft was made of. Nothing while a new one is still to get its vector,
+    /// because that can be all that says that it is like a run that was drafted from.
     async fn group(&self, now: OffsetDateTime) -> Result<Option<Vec<Confirmed>>, Error> {
         let DraftParts { store, owner, embedder, doubts, .. } = &self.parts;
         let model = embedder.as_ref().map(|embedder| embedder.model());
@@ -98,7 +100,10 @@ impl Drafts {
         }
         let left_out = doubts.left_out(Indexed::Run);
         let waits = |run: &Comparable, has_vector: bool| {
-            model.is_some() && !has_vector && !left_out.contains(&run.confirmed.run)
+            model.is_some()
+                && !has_vector
+                && now - run.ended_at <= LONGEST_WAIT
+                && !left_out.contains(&run.confirmed.run)
         };
         if runs.iter().any(|run| waits(run, run.has_vector)) {
             return Ok(None);

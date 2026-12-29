@@ -2,7 +2,7 @@
 
 use oc_kit::OcError;
 use oc_kit::identity::users::User;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 use super::{Service, ServiceParts, counted, unprocessable};
 use crate::error::Error;
@@ -23,6 +23,8 @@ const SKILLS_OFF: &str = "Skills are off in the configuration, so nothing was sa
 pub const MEMORY_PAGE: u32 = 20;
 /// How many changes one request gives.
 pub const CHANGE_PAGE: u32 = 20;
+/// For so long the owner is told what could not be read.
+const LONGEST_UNREAD: Duration = Duration::days(30);
 const MOST_FOUND: usize = 50;
 const MOST_MESSAGES: usize = 20;
 const MOST_READERS: u32 = 20;
@@ -54,6 +56,8 @@ pub struct SavedMemory {
     pub memory: Memory,
     /// It was there before.
     pub is_known: bool,
+    /// The memory that was edited, when this one has taken its place.
+    pub instead_of: Option<i64>,
     /// Nothing when nothing has changed.
     pub change: Option<i64>,
 }
@@ -77,7 +81,11 @@ pub enum SkillAction {
 pub enum VersionAction {
     /// Of an approved one.
     Use,
-    Approve,
+    Approve {
+        /// The version that it was compared with, or 0 when none was in use. Another one that is in use by now is a
+        /// conflict.
+        in_use: Option<u32>,
+    },
     Reject,
 }
 
@@ -95,6 +103,8 @@ pub struct WaitingVersion {
 pub struct Logged {
     pub change: Change,
     pub items: Vec<Touched>,
+    /// The later change that has to be undone before this one.
+    pub later: Option<i64>,
     pub merge: Option<MergeBehind>,
 }
 
@@ -103,6 +113,7 @@ pub struct Logged {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeBehind {
     pub change: i64,
+    pub memory: i64,
     /// The others, which are not in use either.
     pub instead_of: Vec<i64>,
 }
@@ -256,12 +267,13 @@ impl Service {
         let before = store.newest_change().await?;
         let added = store.edit_memory(id, &content, now).await?.ok_or_else(|| too_late(&format!("Memory {id}")))?;
         let saved = self.saved(added, before).await?;
-        // Then only the edited one has changed.
+        // When another one says the text already, only the edited one may have changed.
         let change = match saved.change {
             None => store.changed_after(Kind::Memory, id, before).await?,
             change => change,
         };
-        Ok(SavedMemory { change, ..saved })
+        let instead_of = Some(id).filter(|id| *id != saved.memory.id);
+        Ok(SavedMemory { change, instead_of, ..saved })
     }
 
     fn fit_for_memory(&self, text: &str) -> Result<String, Error> {
@@ -274,7 +286,7 @@ impl Service {
             Added::Known(memory) => (memory, true),
         };
         let change = self.parts.store.changed_after(Kind::Memory, memory.id, before).await?;
-        Ok(SavedMemory { memory, is_known, change })
+        Ok(SavedMemory { memory, is_known, instead_of: None, change })
     }
 
     /// Gives the change. A conflict when the memory is not in a state for that.
@@ -298,12 +310,12 @@ impl Service {
         self.parts.store.changed_after(kind, item, before).await?.ok_or(Error::Impossible)
     }
 
-    /// The stretches of the owner's conversations that could not be read for facts.
+    /// The stretches of the owner's conversations that could not be read for facts in the last 30 days.
     pub async fn unread(&self, user: &User) -> Result<Option<Unread>, Error> {
         self.check_owner(user)?;
         let ServiceParts { store, settings, .. } = &*self.parts;
         let harvests = settings.memory.enabled && settings.memory.harvest;
-        let unread = store.unread_stretches(settings.owner.trim()).await?;
+        let unread = store.unread_stretches(settings.owner.trim(), OffsetDateTime::now_utc() - LONGEST_UNREAD).await?;
         Ok(unread.map(|unread| Unread { again: if harvests { unread.again } else { 0 }, ..unread }))
     }
 
@@ -330,8 +342,11 @@ impl Service {
         let older = changes.len() > CHANGE_PAGE as usize;
         changes.truncate(CHANGE_PAGE as usize);
         let mut logged = Vec::with_capacity(changes.len());
+        let ids: Vec<i64> = changes.iter().map(|change| change.id).collect();
+        let later = store.later_changes(&ids).await?;
         for change in changes {
-            logged.push(self.logged(change).await?);
+            let later = later.get(&change.id).copied();
+            logged.push(self.logged(change, later).await?);
         }
         Ok((logged, older))
     }
@@ -339,10 +354,11 @@ impl Service {
     pub async fn change(&self, user: &User, id: i64) -> Result<Logged, Error> {
         self.check_owner(user)?;
         let change = self.parts.store.change(id).await?.ok_or(Error::Kit(OcError::NotFound))?;
-        self.logged(change).await
+        let later = self.parts.store.later_changes(&[id]).await?.remove(&id);
+        self.logged(change, later).await
     }
 
-    async fn logged(&self, change: Change) -> Result<Logged, Error> {
+    async fn logged(&self, change: Change, later: Option<i64>) -> Result<Logged, Error> {
         let store = &self.parts.store;
         let mut items = Vec::with_capacity(change.items.len());
         for changed in &change.items {
@@ -361,11 +377,11 @@ impl Service {
             Some(MergedInto { change, memory }) => {
                 let items = store.change(change).await?.map(|merge| merge.items).unwrap_or_default();
                 let others = items.into_iter().map(|changed| changed.item).filter(|item| *item != memory);
-                Some(MergeBehind { change, instead_of: others.collect() })
+                Some(MergeBehind { change, memory, instead_of: others.collect() })
             }
             None => None,
         };
-        Ok(Logged { change, items, merge })
+        Ok(Logged { change, items, later, merge })
     }
 
     /// Undoes a change of a memory or a skill.
@@ -517,7 +533,9 @@ impl Service {
         let before = store.newest_change().await?;
         let (done, kind, item) = match action {
             VersionAction::Use => (store.choose_version(skill.id, number).await?, Kind::Skill, skill.id),
-            VersionAction::Approve => (store.approve_version(version).await?, Kind::Version, version),
+            VersionAction::Approve { in_use } => {
+                (store.approve_version_over(version, in_use).await?, Kind::Version, version)
+            }
             VersionAction::Reject => (store.reject_version(version).await?, Kind::Version, version),
         };
         self.change_made(done, kind, item, before, &format!("Version {number} of {}", skill.name)).await

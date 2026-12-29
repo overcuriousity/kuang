@@ -31,6 +31,7 @@ pub struct Comparable {
     pub confirmed: Confirmed,
     /// Whose run it was.
     pub task: Option<i64>,
+    pub ended_at: OffsetDateTime,
     /// By the model that was asked for.
     pub has_vector: bool,
     /// Whether a draft was made of it. What is like it is not drafted from.
@@ -80,7 +81,7 @@ impl Store {
         let no_steps = Json(NO_STEPS);
         let rows = sqlx::query!(
             r#"SELECT r.id AS "id!: i64", r.aim AS "aim!: String", r.task_id AS "task: i64",
-                      d.run_id IS NOT NULL AS "is_used!: bool",
+                      r.ended_at AS "ended_at!: OffsetDateTime", d.run_id IS NOT NULL AS "is_used!: bool",
                       EXISTS (SELECT 1 FROM vectors WHERE kind = 'run' AND item = r.id AND model = ?5)
                         AS "has_vector!: bool"
                FROM confirmed_runs r LEFT JOIN draft_runs d ON d.run_id = r.id LEFT JOIN drafts f ON f.id = d.draft_id
@@ -106,6 +107,7 @@ impl Store {
         let runs = rows.into_iter().map(|row| Comparable {
             confirmed: Confirmed { run: row.id, aim: typed(&row.aim).to_owned() },
             task: row.task,
+            ended_at: row.ended_at,
             has_vector: row.has_vector,
             is_used: row.is_used,
         });

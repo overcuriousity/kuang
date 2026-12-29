@@ -18,7 +18,14 @@ pub enum Action {
     /// Show a skill: the versions that wait for your approval, whole, then the one in use.
     Show { name: String },
     /// Approve a version that waits and put it in use. Its number stands for the text that was shown.
-    Approve { name: String, version: u32 },
+    Approve {
+        name: String,
+        version: u32,
+        /// The version in use that it was compared with, or 0 for none. If another one is in use by now, nothing is
+        /// approved.
+        #[arg(long, value_name = "VERSION")]
+        in_use: Option<u32>,
+    },
     /// Reject a version that waits.
     Reject { name: String, version: u32 },
     /// Put an approved version in use.
@@ -68,7 +75,7 @@ pub(super) async fn skills(action: Option<Action>, json: bool) -> Result<(), Err
     screen.print(&match action {
         Action::List => listed(&server.understood::<Vec<Skill>>(answer)?),
         Action::Show { .. } => server.understood::<Detail>(answer)?.text(),
-        Action::Approve { name, version } => {
+        Action::Approve { name, version, .. } => {
             done(answer, format!("Approved version {version} of {name}, which is in use now."))?
         }
         Action::Reject { name, version } => done(answer, format!("Rejected version {version} of {name}."))?,
@@ -83,13 +90,18 @@ async fn ask(server: &Server, action: &Action) -> Result<Value, Error> {
             let about = known(name)?;
             return server.learned(Method::GET, &format!("/skills/{name}"), &[], None, Some(&about)).await;
         }
-        Action::Approve { name, version } => (name, version, "approve"),
+        Action::Approve { name, version, .. } => (name, version, "approve"),
         Action::Reject { name, version } => (name, version, "reject"),
         Action::Use { name, version } => (name, version, "use"),
     };
     known(name)?;
     let (path, about) = (format!("/skills/{name}/versions/{version}/{what}"), format!("version {version} of {name}"));
-    server.learned(Method::POST, &path, &[], None, Some(&about)).await
+    let in_use = match action {
+        Action::Approve { in_use: Some(in_use), .. } => Some(in_use.to_string()),
+        _ => None,
+    };
+    let query: Vec<(&str, &str)> = in_use.iter().map(|in_use| ("in_use", in_use.as_str())).collect();
+    server.learned(Method::POST, &path, &query, None, Some(&about)).await
 }
 
 /// What to call the skill, unless no skill can have this name and it would lead to another address.
@@ -141,7 +153,7 @@ impl Detail {
         let Self { skill, versions } = self;
         let name = one_line(&skill.name);
         let waiting = versions.iter().filter(|version| version.state == "waiting" && skill.state == "active");
-        let mut parts: Vec<String> = waiting.map(|version| version.whole(&name)).collect();
+        let mut parts: Vec<String> = waiting.map(|version| version.whole(&name, skill.version)).collect();
         let in_use = skill.version.and_then(|number| versions.iter().find(|version| version.version == number));
         parts.push(match in_use {
             Some(version) => {
@@ -169,12 +181,12 @@ impl Version {
         format!("{}\n{}", quoted(&self.summary), quoted(&self.documentation))
     }
 
-    /// With all that is approved.
-    fn whole(&self, name: &str) -> String {
-        let number = self.version;
+    /// With all that is approved, and the version in use, which is shown too.
+    fn whole(&self, name: &str, in_use: Option<u32>) -> String {
+        let (number, in_use) = (self.version, in_use.unwrap_or(0));
         format!(
             "Version {number} of {name} waits for your approval{}:\n{}Approve it with `kuang skills approve {name} \
-             {number}`, or reject it with `kuang skills reject {name} {number}`.\n",
+             {number} --in-use {in_use}`, or reject it with `kuang skills reject {name} {number}`.\n",
             reason(self.why.as_deref()),
             self.texts()
         )

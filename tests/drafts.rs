@@ -1067,6 +1067,16 @@ async fn runs_are_compared_once_they_have_the_vectors_that_can_be_made() {
 }
 
 #[tokio::test]
+async fn a_day_after_a_run_has_ended_words_do_for_the_vector_that_is_missing() {
+    let mut b = bench().await;
+    b.has_embeddings = true;
+    b.runs(&SAVES[..3]).await;
+    let day = EARLIER + Duration::DAY;
+    assert!(!b.job().wants_model(day).await.unwrap());
+    assert!(b.job().wants_model(day + Duration::SECOND).await.unwrap());
+}
+
+#[tokio::test]
 async fn the_index_of_runs_follows_the_verdicts() {
     let b = bench().await;
     let mut runs = b.runs(&SAVES[..3]).await;

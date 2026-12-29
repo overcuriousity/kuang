@@ -640,6 +640,7 @@ fn what_the_description_of_a_skill_does_not_name_is_found() {
         ("Empty **/backup/***", "/backup/*"),
         ("Run `rm /backup/*`", "rm /backup/*"),
         ("Empty *.sql", "*.sql"),
+        ("Read `*.env*`", "*.env*"),
         ("Empty *.dump*", "*.dump*"),
     ] {
         assert_eq!(of(wrong, said).as_deref(), Some(piece), "{wrong}");

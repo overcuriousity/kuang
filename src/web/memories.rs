@@ -90,7 +90,7 @@ impl Asked {
 
 /// Where a memory stands, whatever its state is.
 pub(super) fn place_of(memory: i64) -> String {
-    format!("/memories?state=all&before={}#memory-{memory}", memory + 1)
+    format!("/memories?state=all&before={}#memory-{memory}", memory.saturating_add(1))
 }
 
 pub(super) fn state_name(state: MemoryState) -> &'static str {
@@ -333,7 +333,11 @@ async fn page(st: &AppState, ctx: &Ctx, asked: Asked, outcome: Outcome) -> Resul
     if let Some(change) = number(&asked.done)? {
         page.notices = done(st, ctx, change).await?;
     } else if let Some(known) = number(&asked.known)? {
-        page.notices = Html::render(&Known { id: known, place: place_of(known) });
+        page.notices = match service.memory(user, known).await.map_err(OcError::from) {
+            Ok(Memory { id, .. }) => Html::render(&Known { id, place: place_of(id) }),
+            Err(OcError::NotFound) => Html::default(),
+            Err(error) => return Err(error),
+        };
     }
     Ok((outcome.status, page).into_response())
 }
@@ -384,7 +388,7 @@ impl Text {
 
 fn place_after(saved: &SavedMemory) -> String {
     match saved.change {
-        _ if saved.is_known => format!("/memories?known={}", saved.memory.id),
+        _ if saved.is_known && saved.instead_of.is_none() => format!("/memories?known={}", saved.memory.id),
         Some(change) => format!("/memories?done={change}#memory-{}", saved.memory.id),
         None => "/memories".into(),
     }
@@ -414,7 +418,7 @@ async fn edit(
         Err(error) => {
             let (status, sentence) = refusal(error)?;
             // There it stands in any case.
-            let asked = Asked { state: "all".into(), before: (id + 1).to_string(), ..Asked::default() };
+            let asked = Asked { state: "all".into(), before: id.saturating_add(1).to_string(), ..Asked::default() };
             page(&st, &ctx, asked, Outcome { status, edit: Some((id, text, sentence)), ..Outcome::default() }).await
         }
     }

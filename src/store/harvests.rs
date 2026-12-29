@@ -276,15 +276,17 @@ impl Store {
 }
 
 impl Store {
-    /// Of the conversations of this user. Nothing when all could be read.
-    pub async fn unread_stretches(&self, username: &str) -> Result<Option<Unread>, Error> {
+    /// Of the conversations of this user, those since then. Nothing when all could be read.
+    pub async fn unread_stretches(&self, username: &str, since: OffsetDateTime) -> Result<Option<Unread>, Error> {
         Ok(sqlx::query_as!(
             Unread,
             r#"SELECT COUNT(*) OVER () AS "count!: u32", h.thread_id AS thread, t.name AS thread_name, h.error,
                       SUM(h.id = (SELECT MAX(id) FROM harvests WHERE thread_id = h.thread_id)) OVER () AS "again!: u32"
                FROM harvests h JOIN threads t ON t.id = h.thread_id JOIN oc_users u ON u.id = t.user_id
-               WHERE h.status = 'failed' AND u.username = ? COLLATE NOCASE ORDER BY h.id DESC LIMIT 1"#,
-            username
+               WHERE h.status = 'failed' AND u.username = ? COLLATE NOCASE
+                 AND julianday(h.created_at) >= julianday(?) ORDER BY h.id DESC LIMIT 1"#,
+            username,
+            since
         )
         .fetch_optional(&self.pool)
         .await?)

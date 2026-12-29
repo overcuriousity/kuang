@@ -247,6 +247,8 @@ impl Compared {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use time::OffsetDateTime;
+
     use super::*;
 
     /// Always the same numbers.
@@ -264,6 +266,7 @@ mod tests {
         let run = |run: i64, aim: &str, has_vector| Comparable {
             confirmed: Confirmed { run, aim: aim.to_owned() },
             task: None,
+            ended_at: OffsetDateTime::UNIX_EPOCH,
             has_vector,
             is_used: false,
         };
@@ -322,7 +325,13 @@ mod tests {
                             let aim = AIMS[usize::try_from(run % 7).unwrap()].to_owned();
                             let task = (run % 5 == 0).then_some(1);
                             let confirmed = Confirmed { run, aim };
-                            runs.push(Comparable { confirmed, task, has_vector: false, is_used: false });
+                            runs.push(Comparable {
+                                confirmed,
+                                task,
+                                ended_at: OffsetDateTime::UNIX_EPOCH,
+                                has_vector: false,
+                                is_used: false,
+                            });
                         }
                     }
                 }

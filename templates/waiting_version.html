@@ -3,7 +3,7 @@
     <span class="oc-secondary">{{ created }}</span>
     <span class="oc-secondary">{{ origin }}</span>
     {%- if outside %}
-    <span class="oc-secondary">With outside text</span>
+    <span class="oc-secondary">With text from a web page, a file or a command</span>
     {%- endif %}
     {%- if let Some(run) = run %}
     <a class="oc-link--data" href="/runs/{{ run }}">Run {{ run }}</a>
@@ -32,7 +32,7 @@
   <pre class="kg-block kg-block--whole">{{ documentation }}</pre>
   {%- endif %}
   <div class="kg-buttons">
-    <form method="post" action="/skills/{{ name }}/versions/{{ number }}/approve">{% if is_listed %}<input type="hidden" name="back" value="list">{% endif %}<button type="submit" class="oc-btn">Approve<span class="oc-sr-only"> version {{ number }} of {{ name }}</span></button></form>
+    <form method="post" action="/skills/{{ name }}/versions/{{ number }}/approve"><input type="hidden" name="in_use" value="{% if let Some((current, _, _)) = changes %}{{ current }}{% else %}0{% endif %}">{% if is_listed %}<input type="hidden" name="back" value="list">{% endif %}<button type="submit" class="oc-btn">Approve<span class="oc-sr-only"> version {{ number }} of {{ name }}</span></button></form>
     <form method="post" action="/skills/{{ name }}/versions/{{ number }}/reject">{% if is_listed %}<input type="hidden" name="back" value="list">{% endif %}<button type="submit" class="oc-btn">Reject<span class="oc-sr-only"> version {{ number }} of {{ name }}</span></button></form>
   </div>
 </li>

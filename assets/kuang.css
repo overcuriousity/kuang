@@ -199,6 +199,8 @@ summary:hover { color: var(--color-fg-primary); }
 section > .kg-reply { margin-top: var(--space-2); }
 section > .kg-reply h3 { font-size: inherit; }
 .kg-search { flex: 1 1 16rem; }
+/* As high as the selects beside it. */
+.kg-search > .oc-input { height: var(--target-tool); }
 .kg-item { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--space-3); }
 .kg-item > * { min-width: 0; overflow-wrap: anywhere; }
 .kg-given { display: flex; flex-direction: column; gap: var(--space-2); }
@@ -209,6 +211,7 @@ section > .kg-reply h3 { font-size: inherit; }
 .kg-diff > ins { color: var(--color-success); }
 .kg-diff > del { color: var(--color-danger); }
 .oc-notice > form { margin-left: auto; }
+.oc-notice > form + form { margin-left: 0; }
 .kg-add > form { padding: var(--space-3) 0; }
 .kg-choice { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); min-width: 0; margin: 0; padding: 0; border: 0; }
 .kg-choice > legend { padding: 0 0 var(--space-1); color: var(--color-fg-secondary); font-weight: 500; }
@@ -229,8 +232,12 @@ form:has([value="interval"]:checked) .kg-for--interval { display: grid; }
 }
 
 @container app (max-width: 48rem) {
-  /* The name of a skill can have 64 letters. */
-  .oc-breadcrumb a:last-child:not(:only-of-type) { max-width: 16cqi; }
+  /* The way back stays; where one is stands in the title too. With a smaller number the way back
+     loses a part of a pixel, and with that its last letters. */
+  .oc-breadcrumb a:last-child:not(:only-of-type) { flex: 0 1000000 auto; }
+  /* Two buttons leave no room for the text beside them. */
+  .oc-notice:has(> form + form) { flex-wrap: wrap; }
+  .oc-notice:has(> form + form) > .oc-notice__text { flex-basis: calc(100% - 3rem); }
   .oc-shell--workbench { grid-template-columns: minmax(0, 1fr); }
   .kg-chat { grid-template-columns: minmax(0, 1fr); }
   .kg-narrow { display: inline-flex; }

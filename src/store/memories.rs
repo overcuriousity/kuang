@@ -11,7 +11,7 @@ use utoipa::ToSchema;
 pub use super::AskedBy as Asked;
 use super::Store;
 pub use super::changes::Source;
-use super::changes::{Changed, Kind, NewChange, What, before_last, record};
+use super::changes::{Changed, Kind, NewChange, WITH_OUTSIDE, What, before_last, record};
 use super::harvests::again_at;
 use super::index::{Indexed, drop_words, set_words};
 use crate::error::Error;
@@ -50,8 +50,7 @@ pub struct Memory {
 impl Memory {
     /// For the owner. Nothing when it does not wait, or only because the approval was taken back.
     pub fn why_it_waits(&self) -> Option<&'static str> {
-        (self.state == MemoryState::Waiting && self.outside)
-            .then_some("because outside content was in view when it was written")
+        (self.state == MemoryState::Waiting && self.outside).then_some(WITH_OUTSIDE)
     }
 }
 

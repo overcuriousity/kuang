@@ -13,7 +13,7 @@ use utoipa_axum::routes;
 use super::types::ErrorBody;
 use super::{Answer, ApiUser, Sends};
 use crate::service::learned::{
-    Logged, MemoryAction, MemoryDetail, MemoryQuery, SkillAction, Touched, VersionAction, WaitingVersion,
+    Logged, MemoryAction, MemoryDetail, MemoryQuery, SavedMemory, SkillAction, Touched, VersionAction, WaitingVersion,
 };
 use crate::state::AppState;
 use crate::store::changes::{Area, Kind, Source, Undone, What};
@@ -83,7 +83,8 @@ struct MemoryView {
     stated: bool,
     /// It was written with content from elsewhere than you in view.
     outside: bool,
-    /// Why it waits for you, such as `because outside content was in view when it was written`.
+    /// Why it waits for you, such as `because Kuang had text from a web page, a file or a command before it when it
+    /// wrote this`.
     why: Option<String>,
     /// Your own words for it.
     quote: Option<String>,
@@ -92,6 +93,12 @@ struct MemoryView {
     replaced_by: Option<i64>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
+}
+
+impl From<SavedMemory> for SavedView {
+    fn from(SavedMemory { memory, is_known, instead_of, change }: SavedMemory) -> Self {
+        Self { memory: memory.into(), known: is_known, instead_of, change }
+    }
 }
 
 impl From<Memory> for MemoryView {
@@ -159,6 +166,8 @@ struct SavedView {
     memory: MemoryView,
     /// It was there before, with this text.
     known: bool,
+    /// The memory that was edited, which this one has taken the place of.
+    instead_of: Option<i64>,
     /// Nothing when nothing has changed.
     change: Option<i64>,
 }
@@ -173,7 +182,7 @@ async fn add_memory(
     Sends(text): Sends<MemoryText>,
 ) -> Answer<SavedView> {
     let saved = st.service.add_memory(&user, &text.content).await?;
-    Ok(Json(SavedView { memory: saved.memory.into(), known: saved.is_known, change: saved.change }))
+    Ok(Json(saved.into()))
 }
 
 /// Put another text in the place of a memory that is active or waits. The answer has the new one, because the text of
@@ -188,7 +197,7 @@ async fn edit_memory(
     Sends(text): Sends<MemoryText>,
 ) -> Answer<SavedView> {
     let saved = st.service.edit_memory(&user, id, &text.content).await?;
-    Ok(Json(SavedView { memory: saved.memory.into(), known: saved.is_known, change: saved.change }))
+    Ok(Json(saved.into()))
 }
 
 async fn act_on_memory(st: &AppState, user: &User, id: i64, action: MemoryAction) -> Answer<ChangeView> {
@@ -355,6 +364,8 @@ struct ItemView {
 struct MergeView {
     /// The merge.
     change: i64,
+    /// The memory that had taken the place of the others.
+    memory: i64,
     /// The memories that are not in use because of it.
     instead_of: Vec<i64>,
 }
@@ -377,7 +388,7 @@ impl From<Touched> for ItemView {
 }
 
 impl From<Logged> for ChangeView {
-    fn from(Logged { change, items, merge }: Logged) -> Self {
+    fn from(Logged { change, items, merge, .. }: Logged) -> Self {
         Self {
             id: change.id,
             what: change.what,
@@ -387,7 +398,11 @@ impl From<Logged> for ChangeView {
             undone_by: change.undone_by,
             created_at: change.created_at,
             items: items.into_iter().map(ItemView::from).collect(),
-            merge: merge.map(|merge| MergeView { change: merge.change, instead_of: merge.instead_of }),
+            merge: merge.map(|merge| MergeView {
+                change: merge.change,
+                memory: merge.memory,
+                instead_of: merge.instead_of,
+            }),
         }
     }
 }
@@ -625,18 +640,27 @@ async fn use_version(
     act_on_version(&st, &user, of, VersionAction::Use).await
 }
 
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct ApproveQuery {
+    /// The number of the version in use that you have compared it with, or 0 for none. If another one is in use by now,
+    /// nothing is approved.
+    in_use: Option<u32>,
+}
+
 /// Approve a version that waits, which puts it in use. Its number stands for the text that you have read: another text
 /// has another number.
 #[utoipa::path(post, path = "/skills/{name}/versions/{version}/approve",
-    params(("name" = String, Path), ("version" = u32, Path)),
+    params(("name" = String, Path), ("version" = u32, Path), ApproveQuery),
     responses((status = 200, body = ChangeView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
-        (status = 409, description = "It does not wait any more.", body = ErrorBody)))]
+        (status = 409, description = "It does not wait any more, or another version is in use by now.", body = ErrorBody)))]
 async fn approve_version(
     ApiUser(user): ApiUser,
     State(st): State<AppState>,
     Path(of): Path<(String, u32)>,
+    Query(ApproveQuery { in_use }): Query<ApproveQuery>,
 ) -> Answer<ChangeView> {
-    act_on_version(&st, &user, of, VersionAction::Approve).await
+    act_on_version(&st, &user, of, VersionAction::Approve { in_use }).await
 }
 
 /// Reject a version that waits.

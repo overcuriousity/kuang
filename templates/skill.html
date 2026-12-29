@@ -12,7 +12,7 @@
     {%- endif %}
     <span>{{ skill.rate }}</span><span>Version {{ version }}</span><span>{{ origin }}</span>
     {%- if skill.outside %}
-    <span>With outside text</span>
+    <span>With text from a web page, a file or a command</span>
     {%- endif %}
   </p>
   {%- else %}
@@ -28,9 +28,9 @@
     </ul>
   </section>
   {%- endif %}
-  {%- if let Some(text) = documentation %}
+  {%- if let Some((text, copy)) = documentation %}
   <section aria-labelledby="documentation">
-    <h2 class="oc-text-section" id="documentation">Documentation</h2>
+    <div class="oc-row"><h2 class="oc-text-section" id="documentation">Documentation</h2>{{ copy }}</div>
     <div class="kg-reply">{{ text }}</div>
   </section>
   {%- endif %}
@@ -64,13 +64,16 @@
           {%- if version.in_use %}
           <span>In use</span>
           {%- endif %}
+          {%- if version.waits %}
+          <span>Waiting</span>
+          {%- endif %}
           {%- if version.is_rejected %}
           <span>Rejected</span>
           {%- endif %}
           <span class="oc-secondary">{{ version.created }}</span>
           <span class="oc-secondary">{{ version.origin }}</span>
           {%- if version.outside %}
-          <span class="oc-secondary">With outside text</span>
+          <span class="oc-secondary">With text from a web page, a file or a command</span>
           {%- endif %}
           {%- if let Some(run) = version.run %}
           <a class="oc-link--data" href="/runs/{{ run }}">Run {{ run }}</a>

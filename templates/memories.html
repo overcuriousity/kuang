@@ -29,7 +29,7 @@
     <span>Stated by you</span>
     {%- endif %}
     {%- if memory.outside %}
-    <span>With outside text</span>
+    <span>With text from a web page, a file or a command</span>
     {%- endif %}
     {%- if let Some(run) = memory.run %}
     <a class="oc-link--data" href="/runs/{{ run }}">Run {{ run }}</a>
@@ -138,7 +138,7 @@
           <span class="oc-secondary">{{ message.created }}</span>
           <a class="oc-link--data" href="{{ message.place }}">{{ message.thread }}</a>
           {%- if message.outside %}
-          <span class="oc-secondary">With outside text</span>
+          <span class="oc-secondary">With text from a web page, a file or a command</span>
           {%- endif %}
           {%- if message.doubted %}
           <span class="oc-status oc-status--warning">{{ Icon::Warning.sized(oc_kit::ui::IconSize::Row) }}<span>A check doubted this</span></span>

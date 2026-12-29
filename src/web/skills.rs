@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use oc_kit::OcError;
-use oc_kit::ui::{Html, Icon};
+use oc_kit::ui::{CopyButton, Html, Icon};
 use serde::Deserialize;
 
 use super::diff::compared;
@@ -78,7 +78,7 @@ struct SkillPage {
     refused: Html,
     skill: SkillView,
     waiting: Vec<Html>,
-    documentation: Option<Html>,
+    documentation: Option<(Html, CopyButton)>,
     edit: Option<SkillForm>,
     versions: Vec<VersionView>,
     /// The run, the version it has read, how it has ended and when.
@@ -95,6 +95,8 @@ struct VersionView {
     outside: bool,
     run: Option<i64>,
     in_use: bool,
+    /// Of a deleted skill. Others have an entry of their own.
+    waits: bool,
     is_rejected: bool,
     can_use: bool,
 }
@@ -132,7 +134,7 @@ impl SkillView {
                 .map(|version| (visible(&version.summary), version.version, origin(version.source))),
             outside: skill.current.as_ref().is_some_and(|version| version.outside),
             rate: match runs {
-                0 => "No verdicts yet".into(),
+                0 => "Not checked yet".into(),
                 1 => format!("Right in {} of 1 run", skill.rate.met),
                 runs => format!("Right in {} of {runs} runs", skill.rate.met),
             },
@@ -260,15 +262,16 @@ async fn one(st: &AppState, ctx: &Ctx, name: &str, asked: Asked, outcome: Outcom
         outside: version.outside,
         run: version.run_id,
         in_use: in_use == Some(version.id),
+        waits: version.waits(),
         is_rejected: version.state == VersionState::Rejected,
         can_use: is_active && version.state == VersionState::Approved && in_use != Some(version.id),
     };
     let reader = |Reader { run, version, verdict, at }: Reader| {
         let verdict = match verdict {
-            Verdict::Met => "Reached",
-            Verdict::NotMet => "Not reached",
+            Verdict::Met => "Goal reached",
+            Verdict::NotMet => "Goal not reached",
             Verdict::Blocked => "Blocked",
-            Verdict::Unknown => "No verdict",
+            Verdict::Unknown => "Not checked",
         };
         (run, version, verdict, shown(at, timezone, "%Y-%m-%d %H:%M"))
     };
@@ -285,7 +288,9 @@ async fn one(st: &AppState, ctx: &Ctx, name: &str, asked: Asked, outcome: Outcom
         refused: outcome.refused,
         skill: SkillView::new(&skill),
         waiting: waiting.into_iter().map(|waiting| Html::render(&WaitingView::new(waiting, timezone, false))).collect(),
-        documentation: current.map(|version| to_html(&version.documentation)),
+        documentation: current.map(|version| {
+            (to_html(&version.documentation), CopyButton::new(version.documentation.as_str(), "documentation"))
+        }),
         edit,
         versions: rest.map(version).collect(),
         readers: service.readers(user, &skill).await?.into_iter().map(reader).collect(),
@@ -381,6 +386,8 @@ struct From {
     /// `list` for the page of all skills.
     #[serde(default)]
     back: String,
+    /// The version that one to approve was compared with, or 0 for none.
+    in_use: Option<u32>,
 }
 
 async fn act(
@@ -392,7 +399,7 @@ async fn act(
     let Path((name, number, action)) = asked.map_err(|_| OcError::NotFound)?;
     let action = match action.as_str() {
         "use" => VersionAction::Use,
-        "approve" => VersionAction::Approve,
+        "approve" => VersionAction::Approve { in_use: from.in_use },
         "reject" => VersionAction::Reject,
         _ => return Err(OcError::NotFound),
     };

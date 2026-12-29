@@ -57,13 +57,15 @@ pub fn invented(args: &Map<String, Value>, description: &str) -> Option<String> 
     };
     let words = rest.split_whitespace().map(bare).filter(|word| LITERAL.is_match(word));
     let numbers = NUMBER.find_iter(&rest).map(|number| number.as_str().to_owned());
-    let mut pieces = code.into_iter().chain(words).chain(numbers).filter(|piece| !piece.is_empty());
     // The name of a file such as `.env` in italics looks like a wildcard.
     let in_italics = |piece: &str| {
         let inner = piece.strip_prefix('*').and_then(|piece| piece.strip_suffix('*'));
         inner.is_some_and(|inner| inner.starts_with('.') && stands_in(inner, &said))
     };
-    pieces.find(|piece| !stands_in(piece, &said) && !in_italics(piece)).map(start_of)
+    // In code a star is what it is.
+    let words = words.filter(|word| !in_italics(word));
+    let mut pieces = code.into_iter().chain(words).chain(numbers).filter(|piece| !piece.is_empty());
+    pieces.find(|piece| !stands_in(piece, &said)).map(start_of)
 }
 
 fn on_one_line(text: &str) -> String {

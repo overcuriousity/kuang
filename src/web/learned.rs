@@ -16,7 +16,8 @@ use super::{Ctx, Id, memories, owners_only, skills};
 use crate::engine::prompt::shown;
 use crate::service::learned::{Logged, MergeBehind, Touched};
 use crate::state::AppState;
-use crate::store::changes::{Area, Source, Undone, What};
+use crate::store::changes::{Area, Change, Source, Undone, What};
+use crate::store::memories::Memory;
 use crate::tools::path::one_line;
 
 pub fn routes() -> Router<AppState> {
@@ -69,6 +70,8 @@ struct ChangeView {
     created: String,
     run: Option<i64>,
     undone_by: Option<i64>,
+    /// The later change that has to be undone first, and where it stands.
+    later: Option<(i64, String)>,
     /// Where each thing stands, its name and its text.
     items: Vec<(String, String, Html)>,
 }
@@ -93,7 +96,7 @@ pub(super) async fn log(st: &AppState, ctx: &Ctx, area: Area, from: Option<i64>)
         .last()
         .filter(|_| older)
         .map(|last| format!("{}?changes={}#changes", address(area), last.change.id - 1));
-    let view = |Logged { change, items, .. }: Logged| ChangeView {
+    let view = |Logged { change, items, later, .. }: Logged| ChangeView {
         id: change.id,
         what: match change.undoes {
             Some(undone) => format!("Change {undone} undone by {}", who(change.by)),
@@ -102,6 +105,7 @@ pub(super) async fn log(st: &AppState, ctx: &Ctx, area: Area, from: Option<i64>)
         created: shown(change.created_at, &st.settings.timezone, "%Y-%m-%d %H:%M"),
         run: change.run_id,
         undone_by: change.undone_by,
+        later: later.map(|later| (later, place_of(area, later))),
         items: items.into_iter().map(touched).collect(),
     };
     let changes = changes.into_iter().map(view).collect();
@@ -166,7 +170,7 @@ pub(super) fn origin(source: Source) -> &'static str {
     source = "<div class=\"oc-notice oc-notice--success\" role=\"status\"\
               {% if merge.is_none() %} data-oc-autohide=\"{{ UNDO_MS }}\"{% endif %}>\
               {{ Icon::Success }}<span class=\"oc-notice__text\">{{ text }}\
-              {% if let Some(others) = merge %}. It had taken the place of {{ others }}.{% endif %}</span>\
+              {% if let Some((memory, others)) = merge %}{% if !ended %}.{% endif %} Memory {{ memory }} had taken the place of {{ others }}.{% endif %}</span>\
               {% if can_undo %}<form method=\"post\" action=\"/changes/{{ id }}/undo\">\
               <button type=\"submit\" class=\"oc-btn\">Undo</button></form>{% endif %}\
               {% if merge.is_some() %}<form method=\"post\" action=\"/changes/{{ id }}/merge\">\
@@ -176,9 +180,11 @@ pub(super) fn origin(source: Source) -> &'static str {
 struct Done {
     id: i64,
     text: Html,
+    /// With the full stop of a memory that is quoted in it.
+    ended: bool,
     can_undo: bool,
-    /// The memories that a merge had put out of use for the one that this has put out of use.
-    merge: Option<String>,
+    /// The memory that this has put out of use, and those that a merge had put out of use for it.
+    merge: Option<(i64, String)>,
 }
 
 /// Nothing for a change that was undone since, or that never was.
@@ -187,18 +193,19 @@ pub(super) async fn done(st: &AppState, ctx: &Ctx, change: i64) -> Result<Html, 
         Err(OcError::NotFound) => return Ok(Html::default()),
         logged => logged?,
     };
-    let Logged { change, items, merge } = logged;
+    let Logged { change, items, later, merge } = logged;
     if change.undone_by.is_some() {
         return Ok(Html::default());
     }
     let text = match change.undoes {
         Some(undone) => format!("Change {undone} is undone"),
-        None => told(change.what, &items),
+        None => told(&change, &items),
     };
     // Undoing that would only be the thing itself again, and the log offers it.
-    let can_undo = change.undoes.is_none();
-    let merge = merge.map(|MergeBehind { instead_of, .. }| others(&instead_of));
-    Ok(Html::render(&Done { id: change.id, text: visible(&text), can_undo, merge }))
+    let can_undo = change.undoes.is_none() && later.is_none();
+    let merge =
+        merge.filter(|_| later.is_none()).map(|MergeBehind { memory, instead_of, .. }| (memory, others(&instead_of)));
+    Ok(Html::render(&Done { id: change.id, ended: text.ends_with(".'"), text: visible(&text), can_undo, merge }))
 }
 
 /// `memory 3, which is not in use either`
@@ -212,7 +219,18 @@ fn others(memories: &[i64]) -> String {
     }
 }
 
-fn told(what: What, items: &[Touched]) -> String {
+fn told(change: &Change, items: &[Touched]) -> String {
+    let what = change.what;
+    // An edit makes a new memory, unless another one said the text already.
+    if what == What::Edited && change.items.iter().all(|changed| changed.before.is_some()) {
+        let replaced = items.iter().find_map(|item| match item {
+            Touched::Memory(Memory { id, replaced_by: Some(by), .. }) => Some((id, by)),
+            _ => None,
+        });
+        if let Some((id, by)) = replaced {
+            return format!("Memory {by} says that already, so it has taken the place of memory {id}");
+        }
+    }
     let versions = items.iter().find_map(|item| match item {
         Touched::Version(name, version) => Some((name, version.version)),
         _ => None,

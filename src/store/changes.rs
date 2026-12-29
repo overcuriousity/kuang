@@ -1,5 +1,7 @@
 //! The log of what was changed in what Kuang has learned, and undoing it.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::SqliteConnection;
@@ -9,6 +11,10 @@ use utoipa::ToSchema;
 
 use super::{Store, memories, skills};
 use crate::error::Error;
+
+/// Why a memory or a version waits that Kuang wrote with content from outside in view. For the owner.
+pub(super) const WITH_OUTSIDE: &str =
+    "because Kuang had text from a web page, a file or a command before it when it wrote this";
 
 /// Who made something, and who changed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
@@ -269,6 +275,31 @@ impl Store {
         merges_into(&mut *self.pool.acquire().await?, memories).await
     }
 
+    /// For each of these changes that a later one keeps from being undone, that one. As [`Store::undo`] finds it.
+    pub async fn later_changes(&self, changes: &[i64]) -> Result<HashMap<i64, i64>, Error> {
+        let changes = Json(changes);
+        // The state of a row is what its last change has left.
+        let rows = sqlx::query!(
+            r#"SELECT c.change_id AS "change!", c.kind AS "kind: Kind", c.before AS "before: Json<Value>",
+                      c.after AS "after: Json<Value>", l.change_id AS "last!", l.after AS "present: Json<Value>"
+               FROM changed c JOIN changed l ON l.kind = c.kind AND l.item = c.item
+               WHERE c.change_id IN (SELECT value FROM json_each(?)) AND l.change_id > c.change_id
+                 AND l.change_id = (SELECT MAX(change_id) FROM changed WHERE kind = c.kind AND item = c.item)"#,
+            changes
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut later = HashMap::new();
+        for row in rows {
+            let before = row.before.map(|before| before.0);
+            if !is_in_place(row.kind, before.as_ref(), &row.after.0, &row.present.0)? {
+                let last = later.entry(row.change).or_insert(row.last);
+                *last = row.last.max(*last);
+            }
+        }
+        Ok(later)
+    }
+
     /// The last change of this row that is newer than `after`.
     pub(crate) async fn changed_after(&self, kind: Kind, item: i64, after: i64) -> Result<Option<i64>, Error> {
         let last = last_change(&mut *self.pool.acquire().await?, kind, item).await?;
@@ -327,9 +358,9 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime) -> Re
             Kind::Version => skills::version_standing(db, item).await?,
         };
         let was_left = before.as_ref() == Some(&after);
-        let in_place = match (&present, kind) {
-            (Some(present), Kind::Memory) if was_left => memories::is_in_place(present, &after)?,
-            _ => present.as_ref() == Some(&after),
+        let in_place = match &present {
+            Some(present) => is_in_place(kind, before.as_ref(), &after, present)?,
+            None => false,
         };
         let Some(present) = present.filter(|_| in_place) else {
             later = later.max(last_change(db, kind, item).await?);
@@ -349,6 +380,15 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime) -> Re
     }
     let new = NewChange { undoes: Some(change), ..NewChange::by_owner(What::Undone, now) };
     record(db, new, &back).await.map(Undone::Done)
+}
+
+/// Whether a row is still as the change has left it.
+fn is_in_place(kind: Kind, before: Option<&Value>, after: &Value, present: &Value) -> Result<bool, Error> {
+    if kind == Kind::Memory && before == Some(after) {
+        memories::is_in_place(present, after)
+    } else {
+        Ok(present == after)
+    }
 }
 
 /// Why the change cannot be undone, if it was undone before. When that was undone in turn, the change counts again, and

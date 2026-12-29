@@ -9,7 +9,7 @@ use sqlx::{Sqlite, SqliteConnection, Transaction};
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::changes::{Changed, Kind, NewChange, Source, What, record};
+use super::changes::{Changed, Kind, NewChange, Source, WITH_OUTSIDE, What, record};
 use super::index::{Indexed, drop_words, set_words};
 use super::memories::Asked;
 use super::{Store, Verdict};
@@ -120,11 +120,13 @@ impl WhyItWaits {
     pub fn in_words(self) -> &'static str {
         match self {
             Self::Draft => "because Kuang has drafted it by itself",
-            Self::InUseFromOutside => "because the version in use was written with outside content in view",
-            Self::ReadFromOutside => {
-                "because a skill that was written with outside content in view was read before it was written"
+            Self::InUseFromOutside => {
+                "because the version in use may have text from a web page, a file or a command in it"
             }
-            Self::Outside => "because outside content was in view when it was written",
+            Self::ReadFromOutside => {
+                "because Kuang had read a skill that may have text from a web page, a file or a command in it"
+            }
+            Self::Outside => WITH_OUTSIDE,
             Self::InUseOfOwner => "because the version in use is yours",
             Self::TakenBack => "because you have undone its approval",
         }
@@ -200,6 +202,12 @@ impl Store {
 
     /// Puts it in use too. False when it does not wait, or when its skill is deleted.
     pub async fn approve_version(&self, version: i64) -> Result<bool, Error> {
+        self.approve_version_over(version, None).await
+    }
+
+    /// The same for someone who has compared it with the version in use, `in_use` or 0 for none. Refused when that is
+    /// another one by now.
+    pub async fn approve_version_over(&self, version: i64, in_use: Option<u32>) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let Some(version) = find_version(&mut tx, version).await?.filter(SkillVersion::waits) else {
             return Ok(false);
@@ -207,6 +215,16 @@ impl Store {
         let Some(skill) = find(&mut tx, version.skill_id).await?.filter(Skill::is_active) else {
             return Ok(false);
         };
+        let present = skill.current.as_ref().map(|current| current.version);
+        if in_use.is_some_and(|in_use| in_use != present.unwrap_or(0)) {
+            let (name, number) = (&skill.name, version.version);
+            let by_now = match present {
+                Some(present) => format!("Version {present} of {name} is in use by now"),
+                None => format!("No version of {name} is in use by now"),
+            };
+            let sentence = format!("{by_now}, so version {number} was not approved. Compare them first.");
+            return Err(OcError::Conflict(sentence).into());
+        }
         let items = [
             changed_version(&version, VersionState::Approved, version.source)?,
             changed(&skill, Standing { version_id: Some(version.id), ..skill.standing() })?,

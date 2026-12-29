@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.change_id AS \"change!\", c.kind AS \"kind: Kind\", c.before AS \"before: Json<Value>\",\n                      c.after AS \"after: Json<Value>\", l.change_id AS \"last!\", l.after AS \"present: Json<Value>\"\n               FROM changed c JOIN changed l ON l.kind = c.kind AND l.item = c.item\n               WHERE c.change_id IN (SELECT value FROM json_each(?)) AND l.change_id > c.change_id\n                 AND l.change_id = (SELECT MAX(change_id) FROM changed WHERE kind = c.kind AND item = c.item)",
+  "describe": {
+    "columns": [
+      {
+        "name": "change!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "change_id"
+          }
+        }
+      },
+      {
+        "name": "kind: Kind",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "before: Json<Value>",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "before"
+          }
+        }
+      },
+      {
+        "name": "after: Json<Value>",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "after"
+          }
+        }
+      },
+      {
+        "name": "last!",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "change_id"
+          }
+        }
+      },
+      {
+        "name": "present: Json<Value>",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "after"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "954d74573e3ab6552d6e58e38dd8d5cfc6f19789994809ae05737b11c6c3666a"
+}

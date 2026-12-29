@@ -71,7 +71,7 @@ async fn a_memory_says_where_it_came_from_and_whether_the_owner_stated_it() {
     has(entry, &["The user lives in Bonn.", "Your words: “I moved to Bonn”", "From a chat", "Stated by you"]);
     has(entry, &[&format!("href=\"/runs/{run}\"")]);
     let entry = item(&page, &format!("memory-{own}"));
-    has(entry, &["In your own words", "Stated by you", "With outside text"]);
+    has(entry, &["In your own words", "Stated by you", "With text from a web page, a file or a command"]);
     let entry = item(&page, &format!("memory-{harvested}"));
     has(entry, &["Your words: “my cat Mia”", "Found in a conversation"]);
     assert!(!entry.contains("Stated by you") && !entry.contains("/runs/"), "{entry}");
@@ -91,7 +91,7 @@ async fn what_waits_comes_first_whole_and_with_its_reason() {
     has(
         entry,
         &[
-            "because outside content was in view when it was written",
+            "because Kuang had text from a web page, a file or a command before it when it wrote this",
             "U+202E",
             long.trim().split("evil").nth(1).unwrap(),
         ],
@@ -275,6 +275,55 @@ async fn an_answer_that_a_check_doubted_says_so_in_the_search() {
 }
 
 #[tokio::test]
+async fn an_edit_to_what_another_memory_says_tells_that_the_edited_one_is_gone() {
+    let g = garden().await;
+    let one = add(&g, noted("The user lives in Bonn.")).await;
+    let other = add(&g, noted("The user lives near the Rhine.")).await;
+
+    let page = g.done(&format!("/memories/{one}/edit"), "content=The+user+lives+near+the+Rhine.").await;
+
+    assert_eq!((state(&g, one).await, state(&g, other).await), (MemoryState::Replaced, MemoryState::Active));
+    let told = format!("Memory {other} says that already, so it has taken the place of memory {one}");
+    let undo = format!("/changes/{}/undo", g.last_change().await);
+    has(notices(&page), &[&told, &undo]);
+    g.done(&undo, "").await;
+    assert_eq!((state(&g, one).await, state(&g, other).await), (MemoryState::Active, MemoryState::Active));
+}
+
+#[tokio::test]
+async fn an_address_with_an_unknown_memory_says_nothing_about_it() {
+    let g = garden().await;
+    for known in ["99", "0", "-1", "9223372036854775807"] {
+        let page = g.page(&format!("/memories?known={known}")).await;
+        assert!(!page.contains("says that already"), "{known}");
+    }
+    g.page("/memories?state=all&before=9223372036854775807&changes=9223372036854775807").await;
+}
+
+#[tokio::test]
+async fn undo_is_offered_only_where_no_later_change_is_in_the_way() {
+    let g = garden().await;
+    let id = add(&g, noted("The user lives in Bonn.")).await;
+    let added = g.last_change().await;
+    act(&g, id, "delete").await;
+    let deleted = g.last_change().await;
+
+    let page = g.page("/memories").await;
+    let entry = item(&page, &format!("change-{added}"));
+    has(entry, &["came later", &format!("href=\"/memories?changes={deleted}#change-{deleted}\"")]);
+    assert!(!entry.contains("<button"), "{entry}");
+    has(item(&page, &format!("change-{deleted}")), &[&format!("/changes/{deleted}/undo")]);
+    let page = g.page(&format!("/memories?done={added}")).await;
+    assert!(!notices(&page).contains("Undo"), "{page}");
+
+    // Then all is as the first change has left it.
+    g.done(&format!("/changes/{deleted}/undo"), "").await;
+    let page = g.page("/memories").await;
+    has(item(&page, &format!("change-{added}")), &[&format!("/changes/{added}/undo")]);
+    g.done(&format!("/changes/{added}/undo"), "").await;
+}
+
+#[tokio::test]
 async fn a_refused_undo_names_the_later_change_and_links_to_it() {
     let g = garden().await;
     let id = add(&g, noted("The user lives in Bonn.")).await;
@@ -330,7 +379,8 @@ async fn deleting_a_merged_memory_offers_to_undo_the_merge_instead() {
 
     let page = g.done(&format!("/memories/{merged}/delete"), "").await;
     let deleted = g.last_change().await;
-    has(notices(&page), &["Undo the merge instead", &format!("/changes/{deleted}/merge")]);
+    let told = format!("near the Rhine.' Memory {merged} had taken the place of");
+    has(notices(&page), &[&told, "Undo the merge instead", &format!("/changes/{deleted}/merge")]);
     let page = g.done(&format!("/changes/{deleted}/merge"), "").await;
     assert_eq!(listed(&page, "memory"), [other.to_string(), one.to_string()]);
     assert_eq!(state(&g, merged.parse().unwrap()).await, MemoryState::Deleted);
@@ -351,7 +401,14 @@ async fn undoing_the_approval_of_one_that_took_the_place_of_another_offers_to_un
     let page = g.done(&format!("/changes/{approved}/undo"), "").await;
     assert_eq!((state(&g, id).await, state(&g, other).await), (MemoryState::Waiting, MemoryState::Replaced));
     let undone = g.last_change().await;
-    has(notices(&page), &["Undo the merge instead", &format!("/changes/{undone}/merge"), &format!("memory {other}")]);
+    has(
+        notices(&page),
+        &[
+            "Undo the merge instead",
+            &format!("/changes/{undone}/merge"),
+            &format!("Memory {id} had taken the place of memory {other}"),
+        ],
+    );
     let page = g.done(&format!("/changes/{undone}/merge"), "").await;
     assert_eq!((state(&g, id).await, state(&g, other).await), (MemoryState::Active, MemoryState::Active));
     assert_eq!(listed(&page, "memory"), [id.to_string(), other.to_string()]);
@@ -427,6 +484,22 @@ async fn stretches_that_could_not_be_read_are_named_in_one_line_and_tried_again(
     let page = g.done("/memories/unread", "").await;
     assert!(!page.contains("id=\"unread\""), "{page}");
     assert!(g.store.harvest_due("alice", 1000, later + Duration::days(9)).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_stretch_that_could_not_be_read_is_named_for_thirty_days() {
+    let g = garden().await;
+    g.answered("I live in Bonn.", "Nice.").await;
+    let insert =
+        "INSERT INTO harvests (thread_id, first_message, last_message, status, tries, found, saved, error, created_at)
+         VALUES (?, 1, 1, 'failed', 3, 0, 0, 'Bad.', ?)";
+    for (days, is_named) in [(31, false), (29, true)] {
+        let at = now() - Duration::days(days);
+        sqlx::query(insert).bind(g.thread).bind(at).execute(&g.a.st.pool).await.unwrap();
+        let page = g.page("/memories").await;
+        assert_eq!(page.contains("id=\"unread\""), is_named, "{days}");
+    }
+    has(&g.page("/memories").await, &["1 part of your conversations"]);
 }
 
 /// Its place is in the middle of what was read by now, and reading that again would save everything after it twice.

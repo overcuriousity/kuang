@@ -117,6 +117,7 @@ struct Item {
 #[derive(Deserialize)]
 struct Merge {
     change: i64,
+    memory: i64,
     instead_of: Vec<i64>,
 }
 
@@ -263,12 +264,12 @@ impl Change {
     /// What was done, and how to take it back.
     pub(super) fn done(&self, what: &str) -> String {
         let mut text = format!("{what} {}\n", way_back(self.id));
-        if let Some(Merge { change, instead_of }) = &self.merge {
+        if let Some(Merge { change, memory, instead_of }) = &self.merge {
             let others: Vec<String> = instead_of.iter().map(|id| format!("memory {id}")).collect();
             let (others, are) = (others.join(" and "), if instead_of.len() == 1 { "is" } else { "are" });
             text.push_str(&format!(
-                "It had taken the place of {others}, which {are} not in use either; that and then `kuang memory undo \
-                 {change}` bring back what was there before the merge.\n"
+                "Memory {memory} had taken the place of {others}, which {are} not in use either; that and then \
+                 `kuang memory undo {change}` bring back what was there before the merge.\n"
             ));
         }
         text
