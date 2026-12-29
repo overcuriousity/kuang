@@ -1898,3 +1898,50 @@ async fn nothing_starts_without_the_section() {
     let data = f.place.workspace.parent().unwrap().to_owned();
     assert!(Matrix::start(MatrixParts { service: f.service(), data, key_limit: KEY_LIMIT }).is_none());
 }
+
+const UNPROVEN: &str = "I cannot tell which device a message comes from, and I only answer devices that you have \
+                        verified. Please send it again.";
+
+impl World {
+    /// As if she had verified Kuang once, and Kuang had lost all its keys since.
+    async fn has_verified(&self, who: &str) {
+        let known = "INSERT INTO channel_state (channel, verified) VALUES ('matrix', json_array(?))
+                     ON CONFLICT (channel) DO UPDATE SET verified = excluded.verified";
+        sqlx::query(known).bind(who).execute(&self.f.store.pool).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn plain_text_in_an_encrypted_room_is_no_message_of_an_owner_who_has_verified_kuang() {
+    let mut w = quiet_with(|_| {}).await;
+    w.server.is_encrypted(HOME);
+    w.start().await;
+    w.server.give_events("s0", "s1", HOME, &[said("$1", ALICE, "one")]);
+    w.up_to("s1").await;
+    assert_eq!(w.texts().await, ["one"]);
+
+    w.has_verified(ALICE).await;
+    let mention = json!({"msgtype": "m.text", "body": "in the open", "m.mentions": {"user_ids": [KUANG]}});
+    w.server.give_events("s1", "s2", GARDEN, &[event("$2", ALICE, mention)]);
+    w.server.give_events("s2", "s3", HOME, &[said("$3", ALICE, "three")]);
+    w.up_to("s3").await;
+    assert_eq!(w.texts().await, ["one", "in the open"]);
+    let replies = w.replies().await;
+    assert_eq!((replies.len(), replies[0].0.as_str()), (1, HOME));
+    assert!(replies[0].1.contains("not the ones that you have verified"), "{replies:?}");
+}
+
+/// The room is only left out if nothing at all can be said of it.
+#[tokio::test]
+async fn a_message_is_declined_if_the_homeserver_does_not_give_the_keys_of_its_sender() {
+    let w = world().await;
+    let mut alice = Keys::new(HOME, ALICE);
+    alice.reach(&w).await;
+    w.has_verified(ALICE).await;
+    w.server.fail("keys/query", 1_000, 403, json!({"errcode": "M_FORBIDDEN", "error": "x"}));
+    let lines = [alice.says("$1", "one"), said("$2", ALICE, "two")];
+    w.server.give_events("s0", "s1", HOME, &lines);
+    w.up_to("s1").await;
+    assert_eq!(w.texts().await, ["two"]);
+    assert_eq!(w.replies().await, [(HOME.to_owned(), UNPROVEN.to_owned())]);
+}

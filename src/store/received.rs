@@ -161,6 +161,30 @@ impl Store {
         Ok(known.is_some())
     }
 
+    /// Whom the messenger has verified at any time, which is still so after it has lost its own keys.
+    #[cfg(feature = "matrix")]
+    pub(crate) async fn verified(&self, channel: ChannelName) -> Result<Vec<String>, Error> {
+        let known = sqlx::query_scalar!(
+            r#"SELECT verified AS "verified: Json<Vec<String>>" FROM channel_state WHERE channel = ?"#,
+            channel
+        );
+        Ok(known.fetch_optional(&self.pool).await?.map(|known| known.0).unwrap_or_default())
+    }
+
+    #[cfg(feature = "matrix")]
+    pub(crate) async fn note_verified(&self, channel: ChannelName, person: &str) -> Result<(), Error> {
+        sqlx::query!(
+            "INSERT INTO channel_state (channel, verified) VALUES (?1, json_array(?2))
+             ON CONFLICT (channel) DO UPDATE SET verified = json_insert(verified, '$[#]', ?2)
+             WHERE NOT EXISTS (SELECT 1 FROM json_each(verified) WHERE value = ?2)",
+            channel,
+            person
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Up to where the messages of the channel are saved.
     pub async fn position(&self, channel: ChannelName) -> Result<Option<String>, Error> {
         let position = sqlx::query_scalar!("SELECT position FROM channel_state WHERE channel = ?", channel)

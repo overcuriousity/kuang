@@ -137,9 +137,17 @@ fn about(messenger: &Messenger, timezone: &str, page: &str) -> String {
     lines.extend(messenger.confirm_at.as_deref().map(|address| format!("Confirm it at {}", one_line(address))));
     for Person { address, trust } in &messenger.people {
         let trust = match trust.as_str() {
-            "verified" => "verified, so only devices that you have signed are answered".to_owned(),
+            "verified" => {
+                "verified, so in encrypted chats only devices that you have signed are answered, and in others every \
+                           device"
+                    .to_owned()
+            }
             "unverified" => "not verified, so every device is answered".to_owned(),
-            "changed" => "has other keys than those that you have verified, so it is not answered".to_owned(),
+            "changed" => {
+                "the keys of this account or of Kuang are not those that you have verified, so it is not answered in \
+                          encrypted chats"
+                    .to_owned()
+            }
             trust => one_line(trust),
         };
         lines.push(format!("{}: {trust}", one_line(address)));

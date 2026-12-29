@@ -31,7 +31,9 @@ CREATE TABLE outbox (
   created_at TEXT NOT NULL, ended_at TEXT, UNIQUE (chat_id, kind, item));
 CREATE INDEX outbox_open ON outbox(chat_id, id) WHERE state IN ('waiting','sending');
 CREATE INDEX outbox_failed ON outbox(id) WHERE state = 'failed';
-CREATE TABLE channel_state (channel TEXT PRIMARY KEY, position TEXT);   -- Matrix: the sync token of what is saved
+CREATE TABLE channel_state (
+  channel TEXT PRIMARY KEY, position TEXT,   -- Matrix: the sync token of what is saved
+  verified TEXT NOT NULL DEFAULT '[]');      -- JSON of the owners who were ever verified there
 CREATE TABLE files (
   id INTEGER PRIMARY KEY, thread_id INTEGER NOT NULL REFERENCES threads(id),
   message_id INTEGER REFERENCES messages(id), step_id INTEGER UNIQUE REFERENCES steps(id),

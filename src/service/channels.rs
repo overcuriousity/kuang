@@ -32,8 +32,8 @@ const UNREAD_AGAIN: Duration = Duration::from_secs(60 * 60);
 #[cfg(feature = "matrix")]
 const UNSIGNED: &str = "I only answer devices that you have verified. Verify this one in your Matrix client first.";
 #[cfg(feature = "matrix")]
-const NEW_KEYS: &str = "The keys of your account are not the ones that you have verified, so I do not answer. If you \
-    have changed them yourself, verify me again in your Matrix client.";
+const NEW_KEYS: &str = "The keys of your account or mine are not the ones that you have verified, so I do not answer. If \
+    you know why they are new, verify me again in your Matrix client.";
 #[cfg(feature = "matrix")]
 const UNPROVEN: &str = "I cannot tell which device a message comes from, and I only answer devices that you have \
     verified. Please send it again.";
@@ -54,7 +54,7 @@ pub(crate) enum Why {
     OddForm,
     /// It is from a device that the owner has not signed, although Kuang knows the keys of the owner.
     Unsigned,
-    /// The owner has other keys than those that were verified.
+    /// The owner or Kuang has other keys than those that were verified.
     NewKeys,
     /// Its key is from where nobody says whose it is.
     Unproven,
@@ -75,6 +75,7 @@ pub struct Messenger {
     pub setup: Setup,
     pub confirm_at: Option<String>,
     pub verification: Option<Verification>,
+    /// Only from [`Service::connections`].
     pub chats: Vec<ChatDetail>,
 }
 
@@ -171,14 +172,13 @@ impl Service {
             };
             failed.push(Failed { chat: chat.chat.clone(), name: chat.name.clone(), text, parcel });
         }
-        let mut messengers = Vec::new();
-        for name in [ChannelName::Matrix, ChannelName::Signal] {
-            let (is_configured, channel) = (self.is_configured(name), self.channel(name));
-            let mut chats = Vec::new();
+        let mut messengers = self.messengers(user)?;
+        for messenger in &mut messengers {
+            let (name, channel) = (messenger.name, self.channel(messenger.name));
             for known in known.iter().filter(|known| known.chat.channel == name).cloned() {
                 let waits_for = if known.waiting == 0 {
                     None
-                } else if !is_configured {
+                } else if !self.is_configured(name) {
                     Some(NOT_CONFIGURED.to_owned())
                 } else if !self.is_listed(&known.chat).await? {
                     Some(NOT_LISTED.to_owned())
@@ -186,34 +186,37 @@ impl Service {
                     known.error.clone()
                 };
                 let is_encrypted = channel.as_ref().and_then(|channel| channel.is_encrypted(&known.chat.address));
-                chats.push(ChatDetail { known, is_encrypted, waits_for });
+                messenger.chats.push(ChatDetail { known, is_encrypted, waits_for });
             }
-            let setup = match &channel {
-                Some(channel) => Setup::Running(channel.state()),
-                None if is_configured => Setup::Running(State::Starting),
-                None => Setup::Missing(missing(name)),
-            };
-            let confirm_at = channel.as_ref().and_then(|channel| channel.confirm_at());
-            let verification = channel.as_ref().and_then(|channel| channel.verification());
-            messengers.push(Messenger { name, setup, confirm_at, verification, chats });
         }
         Ok(Connections { messengers, failed, all_failed })
     }
 
-    /// Without the chats and what was given up, for a page that asks again and again. Only what can be verified has one.
-    pub fn verification(&self, user: &User) -> Result<Vec<(ChannelName, Verification)>, Error> {
+    /// Without the chats and without the database, for a page that asks again and again.
+    pub fn messengers(&self, user: &User) -> Result<Vec<Messenger>, Error> {
         self.check_owner(user)?;
-        let channels = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(channels.iter().filter_map(|channel| Some((channel.name(), channel.verification()?))).collect())
+        Ok([ChannelName::Matrix, ChannelName::Signal].map(|name| self.messenger(name)).into())
+    }
+
+    fn messenger(&self, name: ChannelName) -> Messenger {
+        let channel = self.channel(name);
+        let setup = match &channel {
+            Some(channel) => Setup::Running(channel.state()),
+            None if self.is_configured(name) => Setup::Running(State::Starting),
+            None => Setup::Missing(missing(name)),
+        };
+        let confirm_at = channel.as_ref().and_then(|channel| channel.confirm_at());
+        let verification = channel.as_ref().and_then(|channel| channel.verification());
+        Messenger { name, setup, confirm_at, verification, chats: Vec::new() }
     }
 
     /// The owner says whether both sides show the same emoji. Only this ever confirms a verification.
     pub async fn answer_verification(&self, user: &User, id: i64, matches: bool) -> Result<(), Error> {
-        let of = |(name, verification): (ChannelName, Verification)| {
-            verification.latest.iter().any(|latest| latest.id == id).then_some(name)
+        let is_there = |one: &Messenger| {
+            one.verification.as_ref().is_some_and(|verification| verification.latest.iter().any(|it| it.id == id))
         };
-        let name = self.verification(user)?.into_iter().find_map(of);
-        let Some(channel) = name.and_then(|name| self.channel(name)) else {
+        let messenger = self.messengers(user)?.into_iter().find(is_there);
+        let Some(channel) = messenger.and_then(|messenger| self.channel(messenger.name)) else {
             return Err(OcError::Conflict(NOT_UNDER_WAY.to_owned()).into());
         };
         // Both sides would wait for the rest if it was broken off in the middle.

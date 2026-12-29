@@ -171,8 +171,21 @@ impl Person {
         if in_a_room {
             return identity.request_verification_with_methods(vec![VerificationMethod::SasV1]).await.unwrap();
         }
-        let device = encryption.get_user_devices(&id).await.unwrap().devices().next().unwrap();
+        // One that Kuang had before it lost its keys is still in the list.
+        let devices = encryption.get_user_devices(&id).await.unwrap();
+        let signed = devices.devices().find(|device| device.is_cross_signed_by_owner());
+        let device = signed.or_else(|| devices.devices().next()).unwrap();
         device.request_verification_with_methods(vec![VerificationMethod::SasV1]).await.unwrap()
+    }
+
+    /// Without encryption, as whoever has the token of the person can do it in every room.
+    async fn says_openly(&self, room: &Room, text: &str) {
+        let place = format!("rooms/{}/send/m.room.message/{}", room.room_id(), text.replace(' ', "-"));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let sent = http.put(format!("{}/_matrix/client/v3/{place}", homeserver()));
+        let sent = sent.bearer_auth(self.client.access_token().unwrap());
+        let sent = sent.json(&json!({"msgtype": "m.text", "body": text})).send().await.unwrap();
+        assert!(sent.status().is_success(), "{}", sent.status());
     }
 
     /// Goes on until the client shows the emoji. Gives their names.
@@ -1145,8 +1158,8 @@ async fn after_the_verification_only_signed_devices_are_answered() {
     phone.say(&of_phone, "With new keys").await;
     alice
         .reads(
-            "The keys of your account are not the ones that you have verified, so I do not answer. If you have changed \
-                 them yourself, verify me again in your Matrix client.",
+            "The keys of your account or mine are not the ones that you have verified, so I do not answer. If you \
+                 know why they are new, verify me again in your Matrix client.",
         )
         .await;
     eventually("the page says so", async || kuang.trust(&alice) == Some(Trust::Changed)).await;
@@ -1195,4 +1208,77 @@ async fn a_session_that_ends_and_a_second_request_end_the_verification() {
     kuang.start().await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(kuang.latest(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn plain_text_is_verified_nowhere_and_declined_where_the_room_is_encrypted() {
+    let alice = Person::new("alice").await;
+    alice.takes_new_keys().await;
+    let mut kuang = Kuang::new(&[&alice], &[]).await;
+    let (locked, open) = (alice.room(&[&kuang.id], true, true).await, alice.room(&[&kuang.id], true, false).await);
+    for room in [&locked, &open] {
+        alice.joined_by(room, &kuang.id).await;
+    }
+    alice.says_openly(&locked, "Before it").await;
+    kuang.gets("Before it").await;
+
+    kuang.is_verified_by(&alice).await;
+    kuang.answers().await;
+    alice.says_openly(&locked, "In the place of the owner").await;
+    alice.reads(UNSIGNED).await;
+    alice.says_openly(&open, "In an open room").await;
+    kuang.gets("In an open room").await;
+    assert!(kuang.saved().await.iter().all(|one| one.text != "In the place of the owner"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn two_clicks_at_once_are_one_answer() {
+    let alice = Person::new("alice").await;
+    alice.takes_new_keys().await;
+    let kuang = Kuang::new(&[&alice], &[]).await;
+    let request = alice.asks(&kuang.id, false).await;
+    let (sas, _) = alice.compares(&request).await;
+    let (id, _) = kuang.shows().await;
+    let both = tokio::join!(kuang.clicks(id, true), kuang.clicks(id, true));
+    assert_eq!(both, (Ok(()), Ok(())));
+    assert!(kuang.clicks(id, false).await.is_err(), "what was confirmed does not differ");
+    sas.confirm().await.unwrap();
+    eventually("Kuang knows the owner", async || kuang.trust(&alice) == Some(Trust::Verified)).await;
+    kuang.clicks(id, true).await.unwrap();
+
+    let request = alice.asks(&kuang.id, false).await;
+    alice.compares(&request).await;
+    let (id, _) = kuang.shows().await;
+    let both = tokio::join!(kuang.clicks(id, false), kuang.clicks(id, false));
+    assert_eq!(both, (Ok(()), Ok(())));
+    assert!(kuang.clicks(id, true).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn a_new_identity_of_kuang_has_to_be_verified_before_it_answers_again() {
+    let alice = Person::new("alice").await;
+    alice.takes_new_keys().await;
+    let mut kuang = Kuang::new(&[&alice], &[]).await;
+    let room = alice.room(&[&kuang.id], true, true).await;
+    alice.joined_by(&room, &kuang.id).await;
+    kuang.is_verified_by(&alice).await;
+    alice.say(&room, "one").await;
+    kuang.gets("one").await;
+
+    kuang.stop().await;
+    fs::remove_dir_all(kuang.folder()).unwrap();
+    kuang.start().await;
+    eventually("a new recovery key", async || kuang.folder().join("recovery-key").exists()).await;
+    eventually("the page says so", async || kuang.trust(&alice) == Some(Trust::Changed)).await;
+    alice.client.encryption().request_user_identity(&UserId::parse(&kuang.id).unwrap()).await.unwrap();
+    alice.say(&room, "two").await;
+    eventually("it is declined", async || kuang.saved().await.len() == 2).await;
+    assert_eq!(kuang.saved().await[1].text, "");
+
+    kuang.is_verified_by(&alice).await;
+    alice.say(&room, "three").await;
+    kuang.gets("three").await;
 }

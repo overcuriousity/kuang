@@ -6,7 +6,7 @@
     <p class="kg-text">{% for (is_code, piece) in sentence %}{% if *is_code %}<code>{{ piece }}</code>{% else %}{{ piece }}{% endif %}{% endfor %}</p>
     {%- endif %}
     {%- if let Some(address) = messenger.confirm_at %}
-    <p><a href="{{ address }}" target="_blank" rel="noopener noreferrer">Confirm it in a new tab</a>. Kuang goes on by itself then.</p>
+    <p><a id="confirm-{{ messenger.key }}" href="{{ address }}" target="_blank" rel="noopener noreferrer">Confirm it in a new tab</a>. Kuang goes on by itself then.</p>
     {%- endif %}
   </li>
 {%- endfor %}

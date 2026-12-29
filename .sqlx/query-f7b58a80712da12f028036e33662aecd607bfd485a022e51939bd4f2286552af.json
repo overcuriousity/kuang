@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO channel_state (channel, verified) VALUES (?1, json_array(?2))\n             ON CONFLICT (channel) DO UPDATE SET verified = json_insert(verified, '$[#]', ?2)\n             WHERE NOT EXISTS (SELECT 1 FROM json_each(verified) WHERE value = ?2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "f7b58a80712da12f028036e33662aecd607bfd485a022e51939bd4f2286552af"
+}

@@ -35,7 +35,7 @@
           {%- endif %}
         </p>
         {%- if let Some(text) = entry.text %}
-        <p class="kg-text">{{ text }}</p>
+        <p class="kg-text">{{ text }}{% if entry.is_cut %}{% if let Some(thread) = entry.thread %} <a href="/threads/{{ thread }}">Open the chat</a>{% endif %}{% endif %}</p>
         {%- endif %}
         <p class="kg-text oc-secondary">Reason: {{ entry.error }}</p>
         <div class="kg-buttons">

@@ -1,6 +1,6 @@
 <div class="kg-verify{% if is_open() %} kg-verify--open{% endif %}" id="kg-verification"{% if is_swapped %} hx-swap-oob="true"{% endif %}>
 {%- for (person, trust) in people %}
-  <p class="kg-text">{{ person }}: {% match trust %}{% when Trust::Unverified %}Not verified yet, so Kuang answers every device of this account.{% when Trust::Verified %}Verified. Kuang only answers devices that you have signed.{% when Trust::Changed %}This account has other keys than those that you have verified, so Kuang does not answer its encrypted messages. If you have changed them yourself, verify Kuang again.{% endmatch %}</p>
+  <p class="kg-text">{{ person }}: {% match trust %}{% when Trust::Unverified %}Not verified yet, so Kuang answers every device of this account.{% when Trust::Verified %}Verified. In encrypted chats, Kuang only answers devices that you have signed. In a chat that is not encrypted, it cannot tell and answers everything from this account.{% when Trust::Changed %}The keys of this account or of Kuang are not the ones that you have verified, so Kuang does not answer it in encrypted chats. If you know why they are new, verify Kuang again.{% endmatch %}</p>
 {%- endfor %}
 {%- for check in latest %}
   <div class="kg-check">

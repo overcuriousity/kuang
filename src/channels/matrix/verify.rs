@@ -3,13 +3,14 @@
 //! The SDK keeps what is under way only in memory, so it ends with the session. All steps come with a sync, and between
 //! two of them only the owner's answer changes anything.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use matrix_sdk::deserialized_responses::{
-    DeviceLinkProblem, ProcessedToDeviceEvent, TimelineEvent, VerificationLevel, VerificationState,
+    DeviceLinkProblem, EncryptionInfo, ProcessedToDeviceEvent, TimelineEvent, VerificationLevel, VerificationState,
 };
+use matrix_sdk::encryption::identities::UserIdentity;
 use matrix_sdk::encryption::verification::{
     AcceptSettings, CancelInfo, SasState, SasVerification, Verification as Way, VerificationRequest,
     VerificationRequestState,
@@ -29,7 +30,7 @@ use time::OffsetDateTime;
 use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
-use super::{Inner, Trouble, lock};
+use super::{Inner, MATRIX, Trouble, lock};
 use crate::channels::{Checking, Emoji, NOT_UNDER_WAY, Stage, Trust, Verification};
 use crate::service::Why;
 
@@ -53,6 +54,10 @@ const UNSENT: &str =
     "The homeserver did not take the answer of Kuang, so nothing is verified. Start again in your client.";
 const DEVICE_ALONE: &str = "Only this device was verified, because your account has no keys for cross-signing. So Kuang \
                             still answers every device of yours. Set the keys up in your client and start again.";
+const UNSEEN: &str = "The verification has ended before the emoji were here, so nothing was verified. Start again in your \
+                      client.";
+const NOT_SIGNED: &str = "Kuang could not sign your keys, because its own are not complete, so your account is not \
+                          verified here. The log says more; start again once Kuang has its keys.";
 const NEW_DEVICE: &str = "Kuang did not know this device yet, but it does now. Start again in your client.";
 
 /// The latest verification of a person.
@@ -64,12 +69,16 @@ pub(super) struct Latest {
     request: Option<VerificationRequest>,
     /// The one that the emoji which are shown belong to.
     sas: Option<SasVerification>,
+    /// What the owner has said of these emoji. A second click says the same again.
+    answered: Option<bool>,
 }
 
 #[derive(Default)]
 pub(super) struct Verifying {
     latest: BTreeMap<String, Latest>,
     trust: BTreeMap<String, Trust>,
+    /// Those of whom the database knows that they are verified.
+    noted: BTreeSet<String>,
 }
 
 /// An event that belongs to a verification.
@@ -200,12 +209,13 @@ fn new_id() -> i64 {
 impl Latest {
     fn new(person: &UserId, flow: &str, device: Option<String>) -> Self {
         let shown = Checking { id: new_id(), person: person.to_string(), device, stage: Stage::Agreeing };
-        Self { flow: flow.to_owned(), shown, began: Instant::now(), request: None, sas: None }
+        Self { flow: flow.to_owned(), shown, began: Instant::now(), request: None, sas: None, answered: None }
     }
 
     fn put(&mut self, stage: Stage) {
         if matches!(stage, Stage::Comparing(_)) && stage != self.shown.stage {
             self.shown.id = new_id();
+            self.answered = None;
         }
         if stage.is_over() {
             (self.request, self.sas) = (None, None);
@@ -285,13 +295,61 @@ impl Inner {
             }
             self.go_on(&owner).await;
             self.look_at_the_time(&machine, &owner).await;
-            if let Some(trust) = trust_in(client, &owner).await {
+            if let Some(trust) = self.trust_in(client, &owner).await {
+                if trust == Trust::Verified {
+                    self.note_verified(&owner).await;
+                }
                 trusts.insert(owner.to_string(), trust);
             }
         }
         let mut verifying = lock(&self.verifying);
         verifying.trust = trusts;
         verifying.latest.retain(|_, latest| !latest.shown.stage.is_over() || latest.began.elapsed() < SHOWN);
+    }
+
+    async fn note_verified(&self, person: &UserId) {
+        if lock(&self.verifying).noted.contains(person.as_str()) {
+            return;
+        }
+        match self.service.parts().store.note_verified(MATRIX, person.as_str()).await {
+            Ok(()) => {
+                lock(&self.verifying).noted.insert(person.to_string());
+            }
+            // The next sync tries it again.
+            Err(error) => tracing::error!(%error, "it could not be saved that an owner in Matrix is verified"),
+        }
+    }
+
+    /// Nothing if a store cannot be read.
+    async fn trust_in(&self, client: &Client, person: &UserId) -> Option<Trust> {
+        let identity = client.encryption().get_user_identity(person).await.inspect_err(|error| {
+            tracing::error!(%error, "the keys of an owner in Matrix cannot be read");
+        });
+        let identity = identity.ok()?;
+        if identity.as_ref().is_some_and(UserIdentity::is_verified) {
+            return Some(Trust::Verified);
+        }
+        if identity.is_some_and(|identity| identity.was_previously_verified()) {
+            return Some(Trust::Changed);
+        }
+        // With a store that was lost, the SDK has also forgotten this.
+        let verified = self.service.parts().store.verified(MATRIX).await.inspect_err(|error| {
+            tracing::error!(%error, "who is verified in Matrix cannot be read");
+        });
+        let was_verified = verified.ok()?.iter().any(|known| known == person.as_str());
+        Some(if was_verified { Trust::Changed } else { Trust::Unverified })
+    }
+
+    /// The SDK takes a verification for done also when it had no key to sign the owner with.
+    async fn has_signed(&self, person: &UserId) -> bool {
+        let Ok(client) = self.client() else { return false };
+        if self.trust_in(&client, person).await == Some(Trust::Verified) {
+            return true;
+        }
+        if let Err(error) = client.encryption().request_user_identity(person).await {
+            tracing::debug!(%error, "the keys of an owner in Matrix could not be asked for");
+        }
+        self.trust_in(&client, person).await == Some(Trust::Verified)
     }
 
     async fn begin(&self, client: &Client, machine: &OlmMachine, step: &Step) {
@@ -398,9 +456,13 @@ impl Inner {
             // The last word of the client comes after both sides have confirmed.
             VerificationRequestState::Done => {
                 let sas = lock(&self.verifying).latest.get(person.as_str()).and_then(|latest| latest.sas.clone());
-                (sas.as_ref().map_or(Stage::Verified, stage_of), sas)
+                (sas.as_ref().map_or_else(|| Stage::Ended(UNSEEN.to_owned()), stage_of), sas)
             }
             _ => (Stage::Agreeing, None),
+        };
+        let stage = match stage {
+            Stage::Verified if !self.has_signed(person).await => Stage::Ended(NOT_SIGNED.to_owned()),
+            stage => stage,
         };
         if let Some(latest) = lock(&self.verifying).latest.get_mut(person.as_str()) {
             latest.sas = sas;
@@ -411,6 +473,10 @@ impl Inner {
     /// The only place that confirms anything. It is about the very keys whose emoji the owner has seen.
     pub(super) async fn answer(&self, id: i64, matches: bool) -> Result<(), String> {
         let _turn = self.turn.lock().await;
+        let is_said = |latest: &Latest| latest.shown.id == id && latest.answered == Some(matches);
+        if lock(&self.verifying).latest.values().any(is_said) {
+            return Ok(());
+        }
         let found = lock(&self.verifying).latest.iter().find_map(|(person, latest)| {
             if latest.shown.id != id || !matches!(latest.shown.stage, Stage::Comparing(_)) {
                 return None;
@@ -436,6 +502,9 @@ impl Inner {
                 return Err(UNSENT.to_owned());
             }
         }
+        if let Some(latest) = lock(&self.verifying).latest.get_mut(person.as_str()) {
+            latest.answered = Some(matches);
+        }
         self.go_on(&person).await;
         Ok(())
     }
@@ -458,39 +527,57 @@ impl Inner {
     }
 
     /// Why a message is not answered although it can be read. Before the first verification, everything is. After it,
-    /// only what comes from a device that the owner has signed.
+    /// only what comes from a device that the owner has signed, and what is in a room without encryption.
     pub(super) async fn why_not(
         &self,
         room: &Room,
         sender: &UserId,
         event: &TimelineEvent,
     ) -> Result<Option<Why>, Trouble> {
-        let Some(info) = event.encryption_info() else { return Ok(None) };
+        let judged = self.judge(room, sender, event.encryption_info()).await;
+        // Nothing that comes later in the room depends on it.
+        judged.or_else(|trouble| if let Trouble::Never(_) = trouble { Ok(Some(Why::Unproven)) } else { Err(trouble) })
+    }
+
+    async fn judge(
+        &self,
+        room: &Room,
+        sender: &UserId,
+        info: Option<&Arc<EncryptionInfo>>,
+    ) -> Result<Option<Why>, Trouble> {
         let client = room.client();
+        let unreadable = || {
+            let reason = "The keys of Kuang for Matrix cannot be read; look at the log.".to_owned();
+            Trouble::Later { after: None, reason }
+        };
         // The SDK does not judge a key again that it has judged before, so new keys of the account come first.
-        match trust_in(&client, sender).await {
-            Some(Trust::Unverified) => return Ok(None),
-            Some(Trust::Verified) if info.verification_state == VerificationState::Verified => return Ok(None),
-            Some(_) => {}
-            None => {
-                let reason = "The keys of Kuang for Matrix cannot be read; look at the log.".to_owned();
-                return Err(Trouble::Later { after: None, reason });
+        match self.trust_in(&client, sender).await.ok_or_else(unreadable)? {
+            Trust::Unverified => return Ok(None),
+            Trust::Verified if info.is_some_and(|info| info.verification_state == VerificationState::Verified) => {
+                return Ok(None);
             }
+            _ => {}
+        }
+        // The homeserver, and whoever has the password, can write it in the name of the owner.
+        if info.is_none() && !room.latest_encryption_state().await.map_err(|error| Trouble::of(&error))?.is_encrypted()
+        {
+            return Ok(None);
         }
         // The device may have been signed a moment ago.
         client.encryption().request_user_identity(sender).await.map_err(|error| Trouble::of(&error))?;
+        if self.trust_in(&client, sender).await.ok_or_else(unreadable)? == Trust::Changed {
+            // Without its own keys, Kuang takes nobody for verified.
+            let kuang = client.encryption().get_user_identity(room.own_user_id()).await.ok().flatten();
+            let has_keys = kuang.is_some_and(|kuang| kuang.is_verified());
+            return Ok(Some(if has_keys { Why::NewKeys } else { Why::Unproven }));
+        }
+        let Some(info) = info else { return Ok(Some(Why::Unsigned)) };
         let now = match info.session_id() {
             Some(session) => room.get_encryption_info(session, sender).await,
             None => None,
         };
         let now = now.unwrap_or_else(|| Arc::clone(info));
         let state = now.verification_state.clone();
-        if trust_in(&client, sender).await == Some(Trust::Changed) {
-            // Without its own keys, Kuang takes nobody for verified.
-            let kuang = client.encryption().get_user_identity(room.own_user_id()).await.ok().flatten();
-            let has_keys = kuang.is_some_and(|kuang| kuang.is_verified());
-            return Ok(Some(if has_keys { Why::NewKeys } else { Why::Unproven }));
-        }
         // Of a key that is from before the verification, the SDK only knows whose device has sent it. A device never
         // changes its own keys, so its signature of now counts.
         let is_signed = match (&state, &now.sender_device) {
@@ -509,16 +596,4 @@ impl Inner {
             VerificationState::Unverified(_) => Some(Why::Unsigned),
         })
     }
-}
-
-/// Nothing if the store cannot be read.
-async fn trust_in(client: &Client, person: &UserId) -> Option<Trust> {
-    let identity = client.encryption().get_user_identity(person).await.inspect_err(|error| {
-        tracing::error!(%error, "the keys of an owner in Matrix cannot be read");
-    });
-    Some(match identity.ok()? {
-        Some(identity) if identity.is_verified() => Trust::Verified,
-        Some(identity) if identity.was_previously_verified() => Trust::Changed,
-        _ => Trust::Unverified,
-    })
 }

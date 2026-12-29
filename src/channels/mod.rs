@@ -100,9 +100,9 @@ pub struct Verification {
 pub enum Trust {
     /// Every device of the address is answered.
     Unverified,
-    /// Only devices that the owner has signed are answered.
+    /// In encrypted chats, only devices that the owner has signed are answered.
     Verified,
-    /// The address has other keys than those that were verified, so its encrypted messages are declined.
+    /// The address or Kuang has other keys than those that were verified, so it is not answered in encrypted chats.
     Changed,
 }
 

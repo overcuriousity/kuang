@@ -221,9 +221,12 @@ async fn the_emoji_are_shown_with_their_names_and_answered_by_a_click() {
         assert!(!page.contains("They match"));
     }
     channel.verifies(verification(Trust::Verified, Some(Stage::Verified)));
-    has(&g.page("/connections").await, &["only answers devices that you have signed"]);
+    has(
+        &g.page("/connections").await,
+        &["In encrypted chats, Kuang only answers devices that you have signed", "not encrypted"],
+    );
     channel.verifies(verification(Trust::Changed, None));
-    has(&g.page("/connections").await, &["other keys than those"]);
+    has(&g.page("/connections").await, &["keys of this account or of Kuang"]);
 }
 
 /// So that the page changes by itself, and only then.
@@ -320,4 +323,26 @@ async fn the_api_gives_and_does_the_same_for_the_owner_alone() {
     assert_eq!(again.status(), StatusCode::CONFLICT);
     let empty = call(&g.a, "POST", &confirm, &alice, Some(&json!({}))).await;
     assert_eq!(empty.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// The page asks for it every few seconds.
+#[tokio::test]
+async fn how_the_messengers_are_needs_no_database() {
+    let (g, _channel) = connected().await;
+    let alice = oc_kit::identity::users::by_username(&g.a.st.pool, "alice").await.unwrap().unwrap();
+    g.a.st.pool.close().await;
+    let messengers = g.a.st.service.messengers(&alice).unwrap();
+    assert!(matches!(messengers[0].setup, kuang::service::channels::Setup::Running(State::Connected { .. })));
+}
+
+#[tokio::test]
+async fn a_long_text_that_was_not_sent_is_cut_and_the_confirm_link_can_keep_the_focus() {
+    let (g, channel) = connected().await;
+    let parcel = failed(&g, &format!("{} the end", "moss ".repeat(400))).await;
+    channel.is(State::Failing("The keys are missing.".into()), Some("https://example.org/confirm"));
+    let page = g.page("/connections").await;
+    let entry = item(&page, &format!("failed-{parcel}"));
+    assert!(!entry.contains("the end") && entry.contains('…') && entry.len() < 3_000, "{entry}");
+    has(entry, &["href=\"/threads/", "Open the chat"]);
+    has(&page, &["id=\"confirm-matrix\""]);
 }

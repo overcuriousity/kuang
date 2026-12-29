@@ -19,7 +19,7 @@ use super::turn::visible;
 use super::{Ctx, Fields, Id, owners_only, workbench};
 use crate::channels::{ChatKind, Checking, Emoji, Stage, State as Health, Trust};
 use crate::engine::prompt::shown;
-use crate::service::channels::{ChatDetail, Connections, Failed, Messenger, Setup};
+use crate::service::channels::{ChatDetail, Failed, Messenger, Setup};
 use crate::state::AppState;
 use crate::store::ParcelKind;
 use crate::tools::path::one_line;
@@ -85,6 +85,7 @@ struct Checked {
 }
 
 struct MessengerView {
+    key: String,
     name: &'static str,
     state: Html,
     /// With commands in backticks.
@@ -109,6 +110,8 @@ struct FailedView {
     chat: String,
     thread: Option<i64>,
     text: Option<Html>,
+    /// It is only the start, or its lines were put together.
+    is_cut: bool,
     error: String,
     when: Option<String>,
     is_begun: bool,
@@ -148,6 +151,7 @@ fn messenger(messenger: &Messenger, timezone: &str) -> MessengerView {
     };
     let is_web = |address: &String| address.starts_with("https://") || address.starts_with("http://");
     MessengerView {
+        key: messenger.name.title().to_ascii_lowercase(),
         name: messenger.name.title(),
         state,
         sentence: sentence.map(|sentence| pieces(sentence)),
@@ -157,8 +161,8 @@ fn messenger(messenger: &Messenger, timezone: &str) -> MessengerView {
 
 /// The part of the page that changes by itself: the messengers, and the verification if one of them has any. `seen` is
 /// what the page has of both; of the verification nothing is given if that is the same, because it is read out.
-fn live_part(st: &AppState, connections: &Connections, seen: Option<&str>) -> Option<(Html, Option<Html>)> {
-    let all = connections.messengers.iter();
+fn live_part(st: &AppState, messengers: &[Messenger], seen: Option<&str>) -> Option<(Html, Option<Html>)> {
+    let all = messengers.iter();
     let messengers: Vec<_> = all.clone().map(|one| messenger(one, &st.settings.timezone)).collect();
     let mut view = None;
     for verification in all.filter_map(|messenger| messenger.verification.as_ref()) {
@@ -214,6 +218,8 @@ fn chat(chat: &ChatDetail, timezone: &str) -> ChatView {
 
 fn failed(failed: &Failed, timezone: &str) -> FailedView {
     let Failed { parcel, chat, name, text } = failed;
+    let start = text.as_ref().map(|text| one_line(text));
+    let is_cut = start != *text;
     FailedView {
         id: parcel.id,
         what: match parcel.kind {
@@ -227,7 +233,8 @@ fn failed(failed: &Failed, timezone: &str) -> FailedView {
         },
         chat: name.clone(),
         thread: (chat.kind == ChatKind::Owner).then_some(chat.thread),
-        text: text.as_ref().map(|text| visible(&one_line(text))),
+        text: start.map(|start| visible(&start)),
+        is_cut,
         error: parcel.error.clone(),
         when: parcel.failed_at.map(|at| shown(at, timezone, TIME)),
         is_begun: parcel.is_begun,
@@ -237,7 +244,7 @@ fn failed(failed: &Failed, timezone: &str) -> FailedView {
 async fn page(st: &AppState, ctx: &Ctx, refused: Option<String>, notices: Html) -> Result<Response, OcError> {
     let connections = st.service.connections(&ctx.user).await.map_err(owners_only)?;
     let timezone = &st.settings.timezone;
-    let (messengers, verification) = live_part(st, &connections, None).unwrap_or_default();
+    let (messengers, verification) = live_part(st, &connections.messengers, None).unwrap_or_default();
     let body = ConnectionsPage {
         refused: refused.map(|refused| Html::render(&Refused::from(refused))),
         messengers,
@@ -280,8 +287,8 @@ async fn live(
     asked: Result<Query<Seen>, QueryRejection>,
 ) -> Result<Response, OcError> {
     let Query(Seen { seen }) = asked.map_err(|_| OcError::NotFound)?;
-    let connections = st.service.connections(&ctx.user).await.map_err(owners_only)?;
-    Ok(match live_part(&st, &connections, Some(&seen)) {
+    let messengers = st.service.messengers(&ctx.user).map_err(owners_only)?;
+    Ok(match live_part(&st, &messengers, Some(&seen)) {
         Some((messengers, verification)) => {
             Body(format!("{messengers}{}", verification.unwrap_or_default())).into_response()
         }
