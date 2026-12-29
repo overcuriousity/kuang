@@ -278,7 +278,8 @@ fn within(entries: Vec<Entry>, room: u32, missing: Option<&str>) -> ToolOutput {
         }
     }
     if chosen.is_empty() {
-        return ToolOutput::done(TOO_LONG);
+        let parts: Vec<&str> = [Some(TOO_LONG), missing].into_iter().flatten().collect();
+        return ToolOutput::done(parts.join(" "));
     }
     let outside = chosen.iter().any(|entry| entry.outside);
     ToolOutput { text: told(&chosen, most - chosen.len(), missing), ok: true, outside }

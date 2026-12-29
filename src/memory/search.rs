@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 use super::embed::{Embedder, sentence};
@@ -45,6 +46,19 @@ struct Trouble {
     incomparable: HashSet<Indexed>,
 }
 
+/// What is searched for, with its vector once a search has asked for that. One for several searches for the same.
+pub(crate) struct Wanted {
+    text: String,
+    /// Nothing after a failure.
+    vector: OnceCell<Option<Vec<f32>>>,
+}
+
+impl Wanted {
+    pub(crate) fn new(text: impl Into<String>) -> Self {
+        Self { text: text.into(), vector: OnceCell::new() }
+    }
+}
+
 impl Search {
     /// Without an embedder it finds by words alone. `owner` is the username in `app.owner`.
     pub fn new(store: Store, owner: &str, embedder: Option<Arc<Embedder>>) -> Self {
@@ -53,19 +67,27 @@ impl Search {
 
     /// Active ones, the best first.
     pub async fn memories(&self, text: &str, most: usize) -> Result<Vec<Found>, Error> {
-        self.both(Indexed::Memory, text, most, MessageFilter::default()).await
+        self.memories_for(&Wanted::new(text), most).await
+    }
+
+    pub(crate) async fn memories_for(&self, wanted: &Wanted, most: usize) -> Result<Vec<Found>, Error> {
+        self.both(Indexed::Memory, wanted, most, MessageFilter::default()).await
     }
 
     /// Active ones with a version in use, the best first.
     pub async fn skills(&self, text: &str, most: usize) -> Result<Vec<Found>, Error> {
-        self.both(Indexed::Skill, text, most, MessageFilter::default()).await
+        self.skills_for(&Wanted::new(text), most).await
+    }
+
+    pub(crate) async fn skills_for(&self, wanted: &Wanted, most: usize) -> Result<Vec<Found>, Error> {
+        self.both(Indexed::Skill, wanted, most, MessageFilter::default()).await
     }
 
     /// Messages in the owner's conversations, by words alone, the best first. Without answers that a correction has
     /// taken the place of, because they would come back as something that was said and is right.
     /// [`Store::doubted`] says of the others whether a check has found something wrong with them.
     pub async fn messages(&self, text: &str, most: usize, filter: MessageFilter) -> Result<Vec<Found>, Error> {
-        let mut found = self.both(Indexed::Message, text, LIST as usize, filter).await?;
+        let mut found = self.both(Indexed::Message, &Wanted::new(text), LIST as usize, filter).await?;
         let items: Vec<i64> = found.iter().map(|found| found.item).collect();
         let corrected = self.store.taken_back(&items).await?;
         found.retain(|found| !corrected.contains(&found.item));
@@ -78,15 +100,21 @@ impl Search {
         self.store.unindexed(&self.owner, filter).await
     }
 
-    /// The owner's, the best first.
+    /// The owner's, the best first. For the nightly work of stage 6; nothing asks for it before.
     pub async fn runs(&self, text: &str, most: usize) -> Result<Vec<Found>, Error> {
-        self.both(Indexed::Run, text, most, MessageFilter::default()).await
+        self.both(Indexed::Run, &Wanted::new(text), most, MessageFilter::default()).await
     }
 
     /// Only messages are filtered.
-    async fn both(&self, kind: Indexed, text: &str, most: usize, filter: MessageFilter) -> Result<Vec<Found>, Error> {
-        let by_meaning = self.by_meaning(kind, text).await?;
-        let all = words::terms(text);
+    async fn both(
+        &self,
+        kind: Indexed,
+        wanted: &Wanted,
+        most: usize,
+        filter: MessageFilter,
+    ) -> Result<Vec<Found>, Error> {
+        let by_meaning = self.by_meaning(kind, wanted).await?;
+        let all = words::terms(&wanted.text);
         let uncommon = self.store.uncommon(kind, &all).await?;
         let mut by_words = self.by_words(kind, &uncommon, filter).await?;
         // They can be only in what is not looked through, such as a later message.
@@ -107,9 +135,9 @@ impl Search {
     }
 
     /// Nothing when nothing can be compared: then words alone have to do.
-    async fn by_meaning(&self, kind: Indexed, text: &str) -> Result<Option<Vec<i64>>, Error> {
+    async fn by_meaning(&self, kind: Indexed, wanted: &Wanted) -> Result<Option<Vec<i64>>, Error> {
         let Some(embedder) = &self.embedder else { return Ok(None) };
-        if text.trim().is_empty() || self.trouble().not_before.is_some_and(|time| Instant::now() < time) {
+        if wanted.text.trim().is_empty() || self.trouble().not_before.is_some_and(|time| Instant::now() < time) {
             return Ok(None);
         }
         let vectors = match kind {
@@ -121,9 +149,12 @@ impl Search {
         if vectors.is_empty() {
             return Ok(None);
         }
-        let asked = embedder.query(text).await;
-        self.note_answer(asked.as_ref().err());
-        let Ok(wanted) = asked else { return Ok(None) };
+        let ask = async || {
+            let asked = embedder.query(&wanted.text).await;
+            self.note_answer(asked.as_ref().err());
+            asked.ok()
+        };
+        let Some(wanted) = wanted.vector.get_or_init(ask).await else { return Ok(None) };
         let comparable: Vec<_> = vectors.iter().filter(|(_, vector)| vector.len() == wanted.len()).collect();
         self.note_lengths(kind, !comparable.is_empty());
         if comparable.is_empty() {
@@ -131,7 +162,7 @@ impl Search {
         }
         let mut near: Vec<(i64, f32)> = comparable
             .into_iter()
-            .map(|(item, vector)| (*item, similarity(vector, &wanted)))
+            .map(|(item, vector)| (*item, similarity(vector, wanted)))
             .filter(|(_, similarity)| *similarity >= embedder.min_similarity())
             .collect();
         near.sort_by(|(a, near_a), (b, near_b)| near_b.total_cmp(near_a).then(b.cmp(a)));

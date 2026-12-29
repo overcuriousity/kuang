@@ -6,7 +6,7 @@ use crate::engine::advance::{Engine, EngineParts};
 use crate::engine::prompt::{MemoryList, SkillList};
 use crate::engine::scope::Scope;
 use crate::error::Error;
-use crate::memory::search::Found;
+use crate::memory::search::{Found, Wanted};
 use crate::memory::valid::{FEWEST_CHARS, typed};
 use crate::store::memories::{Memory, MemoryFilter, MemoryState};
 use crate::store::skills::{Skill, SkillFilter};
@@ -41,8 +41,9 @@ impl Engine {
         let store = &self.parts.store;
         let (of_memories, of_skills) = (self.lists_memories(scope), self.lists_skills(scope));
         if (of_memories || of_skills) && !store.has_looked_up(run.id).await? {
-            let memories = if of_memories { self.memories_about(run, scope).await? } else { Vec::new() };
-            let skills = if of_skills { self.skills_about(run, scope).await? } else { Vec::new() };
+            let subject = Wanted::new(self.subject(run, scope).await?);
+            let memories = if of_memories { self.memories_about(&subject, run, scope).await? } else { Vec::new() };
+            let skills = if of_skills { self.skills_about(&subject, run, scope).await? } else { Vec::new() };
             store.look_up(run.id, &memories, &skills).await?;
         }
         let memories = if of_memories { store.shown_memories(run.id).await? } else { Vec::new() };
@@ -62,7 +63,7 @@ impl Engine {
 
     /// The numbers of all active memories if there is room for them. Otherwise those come first that have to do with
     /// what the user wrote last, then the newest that the owner has stated, as far as they fit.
-    async fn memories_about(&self, run: &Run, scope: &Scope) -> Result<Vec<i64>, Error> {
+    async fn memories_about(&self, subject: &Wanted, run: &Run, scope: &Scope) -> Result<Vec<i64>, Error> {
         let EngineParts { store, memory, search, .. } = &self.parts;
         let few = self.few_memories().await?;
         if let Some(few) = &few
@@ -71,7 +72,7 @@ impl Engine {
             return Ok(few.iter().map(|memory| memory.id).collect());
         }
         let most = memory.shown.saturating_add(FURTHER);
-        let mut ranked = numbers(run, search.memories(&self.subject(run, scope).await?, most as usize).await);
+        let mut ranked = numbers(run, search.memories_for(subject, most as usize).await);
         ranked.extend(store.newest_stated(most).await?);
         // There are places for these too, only not enough room for all.
         ranked.extend(few.iter().flatten().rev().map(|memory| memory.id));
@@ -89,7 +90,7 @@ impl Engine {
     }
 
     /// As [`Engine::memories_about`]. What the owner has written stands in for what the owner has stated.
-    async fn skills_about(&self, run: &Run, scope: &Scope) -> Result<Vec<i64>, Error> {
+    async fn skills_about(&self, subject: &Wanted, run: &Run, scope: &Scope) -> Result<Vec<i64>, Error> {
         let EngineParts { store, skills, search, .. } = &self.parts;
         let few = self.few_skills().await?;
         if let Some(few) = &few
@@ -98,7 +99,7 @@ impl Engine {
             return Ok(few.iter().map(|skill| skill.id).collect());
         }
         let most = skills.shown.saturating_add(FURTHER);
-        let mut ranked = numbers(run, search.skills(&self.subject(run, scope).await?, most as usize).await);
+        let mut ranked = numbers(run, search.skills_for(subject, most as usize).await);
         ranked.extend(store.newest_skills_of_owner(most).await?);
         ranked.extend(few.iter().flatten().map(|skill| skill.id));
 

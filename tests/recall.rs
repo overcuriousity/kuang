@@ -467,7 +467,14 @@ async fn the_room_is_that_of_the_backend_of_the_thread() {
         .unwrap();
     let told = recall(&f, &run, "tulips have").await;
     assert_eq!(found(&told).len(), 0, "{told}");
-    assert_eq!(told, "What was found is too long to be given here. Tell the user to look at the page Memories.");
+    let too_long = "What was found is too long to be given here. Tell the user to look at the page Memories.";
+    assert_eq!(told, too_long);
+
+    let other = other_thread(&f, f.store.user, "b").await;
+    talk(&f, other, f.first("I have tulips."), "Nice.").await;
+    let missing = "2 earlier messages are not searched yet, because the index is still being made; try again in a few \
+                   minutes.";
+    assert_eq!(recall(&f, &run, "tulips have").await, format!("{too_long} {missing}"));
 }
 
 #[tokio::test]
