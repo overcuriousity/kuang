@@ -279,6 +279,14 @@ impl Bench {
         while job.next(NOW).await.unwrap() != Did::Nothing {}
     }
 
+    /// Has one vector made, or finds that the endpoint is not there.
+    async fn one_vector_at(&self, url: Url) -> Result<Did, Error> {
+        self.index().await;
+        let embeddings = Embeddings { batch: 1, ..embeddings(url) };
+        let embedder = Arc::new(Embedder::new(&embeddings, Redactor::new([])).unwrap());
+        Vectors::new(self.t.store.clone(), embedder, vec![Indexed::Run], self.doubts.clone()).next(NOW).await
+    }
+
     async fn set_vectors(&self, runs: &[i64], vectors: &[[f32; 2]]) {
         for (run, vector) in runs.iter().zip(vectors) {
             self.t.store.set_vector(Indexed::Run, *run, MODEL, vector).await.unwrap();
@@ -1072,8 +1080,64 @@ async fn a_day_after_a_run_has_ended_words_do_for_the_vector_that_is_missing() {
     b.has_embeddings = true;
     b.runs(&SAVES[..3]).await;
     let day = EARLIER + Duration::DAY;
+    b.one_vector_at("http://127.0.0.1:1/v1".parse().unwrap()).await.unwrap_err();
     assert!(!b.job().wants_model(day).await.unwrap());
     assert!(b.job().wants_model(day + Duration::SECOND).await.unwrap());
+}
+
+/// After an update or `/rebuild-index`, all are missing.
+#[tokio::test]
+async fn while_vectors_are_being_made_words_do_for_none_however_old_the_run_is() {
+    let mut b = bench().await;
+    b.has_embeddings = true;
+    b.runs(&SAVES[..3]).await;
+    let late = EARLIER + Duration::days(30);
+    let endpoint = ModelServer::start().await;
+    endpoint.follow(one_meaning);
+    for made in 1..=3 {
+        assert!(!b.job().wants_model(late).await.unwrap(), "{made} is still to be made");
+        assert_eq!(b.one_vector_at(endpoint.url()).await.unwrap(), Did::Something);
+    }
+    assert!(b.job().wants_model(late).await.unwrap());
+
+    b.sql("DELETE FROM vectors WHERE item > ?", 0).await;
+    assert!(!b.job().wants_model(late).await.unwrap());
+    b.one_vector_at("http://127.0.0.1:1/v1".parse().unwrap()).await.unwrap_err();
+    assert!(b.job().wants_model(late).await.unwrap(), "the endpoint is gone");
+    b.one_vector_at(endpoint.url()).await.unwrap();
+    assert!(!b.job().wants_model(late).await.unwrap(), "it is back");
+}
+
+#[tokio::test]
+async fn a_new_owner_has_an_index_of_their_own_runs() {
+    let b = bench().await;
+    let own = b.runs(&SAVES[..2]).await;
+    let guest = add_user(&b.t.pool, "bob").await;
+    let of_guest = b.worker_of(guest, SAVES[2]).await;
+    b.index().await;
+    b.set_vectors(&own, &[[1.0, 0.0]; 2]).await;
+    assert_eq!(b.indexed().await, own);
+    while b.t.store.index_runs("Bob", 2).await.unwrap() {}
+    assert_eq!(b.indexed().await, [of_guest]);
+    assert_eq!(b.t.store.vectors(Indexed::Run, MODEL).await.unwrap(), []);
+    b.index().await;
+    assert_eq!(b.indexed().await, own);
+}
+
+#[tokio::test]
+async fn a_verdict_that_changes_while_runs_are_indexed_is_not_forgotten() {
+    let b = bench().await;
+    let run = b.run(SAVES[0]).await;
+    // While this holds the database, the run can be read but not indexed.
+    let mut tx = b.t.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let store = b.t.store.clone();
+    let indexing = tokio::spawn(async move { while store.index_runs("alice", 2).await.unwrap() {} });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!indexing.is_finished());
+    sqlx::query("UPDATE runs SET verdict = 'not_met' WHERE id = ?").bind(run).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    indexing.await.unwrap();
+    assert_eq!(b.indexed().await, [0; 0]);
 }
 
 #[tokio::test]

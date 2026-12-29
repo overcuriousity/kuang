@@ -44,13 +44,13 @@ pub struct Store {
     /// Here, so that no change that concerns the keeper can be made without it.
     nudge: Nudge,
     /// As `nudge`, for the librarian.
-    to_index: Nudge,
+    librarian_nudge: Nudge,
 }
 
 impl Store {
     /// Only clones of it reach the same keeper and librarian. What is changed through another one is noticed late.
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool, nudge: Nudge::default(), to_index: Nudge::default() }
+        Self { pool, nudge: Nudge::default(), librarian_nudge: Nudge::default() }
     }
 
     /// Has the keeper look at the workers. Whatever changes them through the store does so itself.
@@ -65,11 +65,11 @@ impl Store {
     /// Has the librarian look whether there is something to do. Whatever makes a memory or a skill active, ends a run or
     /// changes its verdict through the store does so itself.
     pub fn nudge_librarian(&self) {
-        self.to_index.nudge();
+        self.librarian_nudge.nudge();
     }
 
     pub(crate) async fn librarian_nudged(&self) {
-        self.to_index.nudged().await;
+        self.librarian_nudge.nudged().await;
     }
 
     /// A deferred transaction that reads and then writes fails at once when another writer got in between.

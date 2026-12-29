@@ -41,6 +41,7 @@ pub struct Memory {
     /// It was written with content from outside in view.
     pub outside: bool,
     pub replaced_by: Option<i64>,
+    /// That has saved it, or in which the owner said what the harvest has made it of.
     pub run_id: Option<i64>,
     /// The owner's own words for it.
     pub quote: Option<String>,
@@ -418,13 +419,6 @@ impl Store {
         .fetch_all(&self.pool)
         .await?)
     }
-
-    /// How many memories wait for the owner's approval.
-    pub async fn count_waiting(&self) -> Result<u32, Error> {
-        Ok(sqlx::query_scalar!(r#"SELECT COUNT(*) AS "count: u32" FROM memories WHERE state = 'waiting'"#)
-            .fetch_one(&self.pool)
-            .await?)
-    }
 }
 
 impl Memory {
@@ -524,11 +518,13 @@ async fn insert(
         Some(Asked { run, message, call }) => (Some(run), Some(message), Some(call)),
         None => (None, None, None),
     };
+    let sameness = sameness(&new.content);
     Ok(sqlx::query!(
-        "INSERT INTO memories (content, state, source, stated, outside, run_id, asked_message, asked_call, quote,
-                               created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO memories (content, sameness, state, source, stated, outside, run_id, asked_message, asked_call,
+                               quote, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         new.content,
+        sameness,
         state,
         new.source,
         new.stated,
@@ -544,20 +540,19 @@ async fn insert(
     .last_insert_rowid())
 }
 
-/// Every memory that says the same but for case, whitespace and the full stop, the newest first. SQLite knows no other
-/// lower case than that of English, so each is compared here.
+/// Every memory that says the same but for case, whitespace and the full stop, the newest first.
 async fn same_as(db: &mut SqliteConnection, content: &str) -> Result<Vec<Memory>, Error> {
     let wanted = sameness(content);
-    let rows = sqlx::query_as!(
+    Ok(sqlx::query_as!(
         Memory,
         r#"SELECT id AS "id!", content, state AS "state: MemoryState", source AS "source: Source",
                   stated AS "stated: bool", outside AS "outside: bool", replaced_by, run_id, quote,
                   created_at AS "created_at: OffsetDateTime"
-           FROM memories ORDER BY id DESC"#
+           FROM memories WHERE sameness = ? ORDER BY id DESC"#,
+        wanted
     )
     .fetch_all(db)
-    .await?;
-    Ok(rows.into_iter().filter(|memory| sameness(&memory.content) == wanted).collect())
+    .await?)
 }
 
 /// What this call has saved before.

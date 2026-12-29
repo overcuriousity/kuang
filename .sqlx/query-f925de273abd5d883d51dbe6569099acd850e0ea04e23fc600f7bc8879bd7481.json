@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT item, vector FROM vectors\n             WHERE kind = 'run' AND model = ? AND item IN (SELECT value FROM json_each(?))",
+  "describe": {
+    "columns": [
+      {
+        "name": "item",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "vectors",
+            "name": "item"
+          }
+        }
+      },
+      {
+        "name": "vector",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "vectors",
+            "name": "vector"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "f925de273abd5d883d51dbe6569099acd850e0ea04e23fc600f7bc8879bd7481"
+}

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", content, state AS \"state: MemoryState\", source AS \"source: Source\",\n                  stated AS \"stated: bool\", outside AS \"outside: bool\", replaced_by, run_id, quote,\n                  created_at AS \"created_at: OffsetDateTime\"\n           FROM memories ORDER BY id DESC",
+  "query": "SELECT id AS \"id!\", content, state AS \"state: MemoryState\", source AS \"source: Source\",\n                  stated AS \"stated: bool\", outside AS \"outside: bool\", replaced_by, run_id, quote,\n                  created_at AS \"created_at: OffsetDateTime\"\n           FROM memories WHERE sameness = ? ORDER BY id DESC",
   "describe": {
     "columns": [
       {
@@ -115,7 +115,7 @@
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 1
     },
     "nullable": [
       false,
@@ -130,5 +130,5 @@
       false
     ]
   },
-  "hash": "0bc3cb29f946220a4e554cb9343a99f917b2d8b19c4235651247ca4a0d52a1b8"
+  "hash": "9352dc884a3a11132ccde3edcd2a66cd4dfbf49175dd46a2616680bfc3fdef03"
 }

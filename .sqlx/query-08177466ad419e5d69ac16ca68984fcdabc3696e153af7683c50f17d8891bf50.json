@@ -1,21 +1,21 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) AS \"count: u32\" FROM memories WHERE state = 'waiting'",
+  "query": "SELECT owner IS ? COLLATE NOCASE AS \"is_theirs!: bool\" FROM index_state",
   "describe": {
     "columns": [
       {
-        "name": "count: u32",
+        "name": "is_theirs!: bool",
         "ordinal": 0,
         "type_info": "Integer",
         "origin": "Expression"
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 1
     },
     "nullable": [
       false
     ]
   },
-  "hash": "f616b203d3024bdabf522337d4b6232a0dc318837c9199c19297a0d75272cce2"
+  "hash": "08177466ad419e5d69ac16ca68984fcdabc3696e153af7683c50f17d8891bf50"
 }

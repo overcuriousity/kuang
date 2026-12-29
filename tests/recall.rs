@@ -195,7 +195,7 @@ async fn another_persons_conversation_is_never_found() {
     // As if they had been the owner's when they were indexed.
     for id in 1..3 {
         let words = "tulips are secret and safe";
-        f.store.store.set_words(kuang::store::index::Indexed::Message, id, words).await.unwrap();
+        support::index_words(&f.store.pool, "messages", id, words).await;
     }
     let run = f.send("go").await;
     assert_eq!(recall(&f, &run, "tulips").await, NOTHING);

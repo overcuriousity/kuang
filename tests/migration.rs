@@ -280,8 +280,9 @@ async fn a_stage_three_database_keeps_everything() {
     let looked_up: Vec<bool> = sqlx::query_scalar("SELECT looked_up FROM runs").fetch_all(&pool).await.unwrap();
     assert_eq!(looked_up, [false, false]);
     // From the first message on, so that earlier conversations are indexed too.
-    let indexed: Vec<(i64, i64)> = sqlx::query_as("SELECT * FROM index_state").fetch_all(&pool).await.unwrap();
-    assert_eq!(indexed, [(1, 0)]);
+    let indexed: Vec<(i64, i64, Option<String>)> =
+        sqlx::query_as("SELECT * FROM index_state").fetch_all(&pool).await.unwrap();
+    assert_eq!(indexed, [(1, 0, None)]);
     assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&pool).await.unwrap().is_empty());
 }
 
@@ -344,6 +345,7 @@ async fn every_reference_names_a_table_that_is_there() {
         ("messages", "run_id", "runs"),
         ("messages", "thread_id", "threads"),
         ("runs", "thread_id", "threads"),
+        ("runs_to_index", "run_id", "runs"),
         ("shown", "run_id", "runs"),
         ("shown", "version_id", "skill_versions"),
         ("skill_reads", "run_id", "runs"),

@@ -1,9 +1,12 @@
 //! What a search looks through: the words of memories, skills, messages and runs, and the vectors of all but messages.
 //! Both can be made again from the rows they are of.
 
+use std::collections::HashMap;
+
 use futures_util::TryStreamExt;
 use serde::Serialize;
 use sqlx::SqliteConnection;
+use sqlx::types::Json;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 
@@ -120,18 +123,51 @@ pub(super) async fn drop_words(db: &mut SqliteConnection, kind: Indexed, item: i
     Ok(())
 }
 
-impl Store {
-    pub async fn set_words(&self, kind: Indexed, item: i64, text: &str) -> Result<(), Error> {
-        set_words(&mut *self.pool.acquire().await?, kind, item, text).await
+async fn empty_words(db: &mut SqliteConnection, kind: Indexed) -> Result<(), Error> {
+    macro_rules! empty {
+        ($table:tt) => {
+            sqlx::query!("INSERT INTO " + $table + " (" + $table + ") VALUES ('delete-all')").execute(db).await?
+        };
     }
+    in_table_of!(kind, empty);
+    Ok(())
+}
 
-    pub async fn drop_words(&self, kind: Indexed, item: i64) -> Result<(), Error> {
-        drop_words(&mut *self.pool.acquire().await?, kind, item).await
+/// Has all messages and runs indexed anew. Rows that are in `runs_to_index` already stay, because their numbers must not
+/// be given again while [`Store::index_runs`] deals with them.
+async fn start_over(db: &mut SqliteConnection) -> Result<(), Error> {
+    empty_words(db, Indexed::Message).await?;
+    empty_words(db, Indexed::Run).await?;
+    sqlx::query!("DELETE FROM vectors WHERE kind = 'run'").execute(&mut *db).await?;
+    sqlx::query!("UPDATE index_state SET last_message = 0").execute(&mut *db).await?;
+    sqlx::query!(
+        "INSERT INTO runs_to_index (run_id) SELECT id FROM runs WHERE verdict = 'met' AND status = 'done' ORDER BY id"
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+impl Store {
+    /// Starts over when the index has the messages and runs of somebody else, because those of a new owner that are
+    /// older than its last one would never be read.
+    async fn index_for(&self, username: &str) -> Result<(), Error> {
+        let is_theirs =
+            sqlx::query_scalar!(r#"SELECT owner IS ? COLLATE NOCASE AS "is_theirs!: bool" FROM index_state"#, username);
+        if is_theirs.fetch_one(&self.pool).await? {
+            return Ok(());
+        }
+        let mut tx = self.write().await?;
+        start_over(&mut tx).await?;
+        sqlx::query!("UPDATE index_state SET owner = ?", username).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Makes the next visible messages in conversations of this user ones that can be found, at most `most` of them.
     /// False when none is left. A message never changes, and what is saved later has a higher id, so each is read once.
     pub async fn index_messages(&self, username: &str, most: u32) -> Result<bool, Error> {
+        self.index_for(username).await?;
         let state = sqlx::query!(
             r#"SELECT last_message, (SELECT COALESCE(MAX(id), 0) FROM messages) AS "newest!: i64" FROM index_state"#
         )
@@ -189,38 +225,34 @@ impl Store {
         Ok(true)
     }
 
-    /// Makes the confirmed runs of this user ones that can be found by what they were for, and takes out those whose
-    /// verdict has changed, at most `most` of each. False when nothing is left to do.
+    /// Makes the confirmed runs of this user ones that can be found by what they were for, and takes out those that are
+    /// no longer confirmed: the next `most` whose verdict has changed. False when nothing is left to do.
     pub async fn index_runs(&self, username: &str, most: u32) -> Result<bool, Error> {
-        let gone = sqlx::query_scalar!(
-            r#"SELECT rowid AS "run!: i64" FROM words_runs w
-               WHERE NOT EXISTS (SELECT 1 FROM confirmed_runs WHERE id = w.rowid AND username = ?1 COLLATE NOCASE)
-               ORDER BY rowid LIMIT ?2"#,
+        self.index_for(username).await?;
+        let changed = sqlx::query!(
+            r#"SELECT q.id AS "id!", q.run_id,
+                      (SELECT aim FROM confirmed_runs WHERE id = q.run_id AND username = ? COLLATE NOCASE) AS "aim: String"
+               FROM runs_to_index q ORDER BY q.id LIMIT ?"#,
             username,
             most
         )
         .fetch_all(&self.pool)
         .await?;
-        let new = sqlx::query!(
-            r#"SELECT id AS "id!: i64", aim AS "aim!: String" FROM confirmed_runs r
-               WHERE username = ?1 COLLATE NOCASE AND NOT EXISTS (SELECT 1 FROM words_runs WHERE rowid = r.id)
-               ORDER BY id LIMIT ?2"#,
-            username,
-            most
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        if gone.is_empty() && new.is_empty() {
+        if changed.is_empty() {
             return Ok(false);
         }
-        // Whatever has changed since they were read is put right the next time.
+        // A verdict that has changed since then has a row of its own.
         let mut tx = self.write().await?;
-        for run in gone {
-            drop_words(&mut tx, Indexed::Run, run).await?;
-            sqlx::query!("DELETE FROM vectors WHERE kind = 'run' AND item = ?", run).execute(&mut *tx).await?;
-        }
-        for run in new {
-            set_words(&mut tx, Indexed::Run, run.id, valid::typed(&run.aim)).await?;
+        for row in changed {
+            if let Some(aim) = row.aim {
+                set_words(&mut tx, Indexed::Run, row.run_id, valid::typed(&aim)).await?;
+            } else {
+                drop_words(&mut tx, Indexed::Run, row.run_id).await?;
+                sqlx::query!("DELETE FROM vectors WHERE kind = 'run' AND item = ?", row.run_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query!("DELETE FROM runs_to_index WHERE id = ?", row.id).execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(true)
@@ -231,18 +263,10 @@ impl Store {
     /// can be counted before.
     pub async fn reset_index(&self) -> Result<(), Error> {
         let mut tx = self.write().await?;
-        for kind in [Indexed::Memory, Indexed::Skill, Indexed::Message, Indexed::Run] {
-            macro_rules! empty {
-                ($table:tt) => {
-                    sqlx::query!("INSERT INTO " + $table + " (" + $table + ") VALUES ('delete-all')")
-                        .execute(&mut *tx)
-                        .await?
-                };
-            }
-            in_table_of!(kind, empty);
-        }
+        start_over(&mut tx).await?;
+        empty_words(&mut tx, Indexed::Memory).await?;
+        empty_words(&mut tx, Indexed::Skill).await?;
         sqlx::query!("DELETE FROM vectors").execute(&mut *tx).await?;
-        sqlx::query!("UPDATE index_state SET last_message = 0").execute(&mut *tx).await?;
         let memories = sqlx::query!(r#"SELECT id AS "id!", content FROM memories WHERE state = 'active'"#)
             .fetch_all(&mut *tx)
             .await?;
@@ -292,9 +316,8 @@ impl Store {
                     WHERE ?4 AND ?5 IS NOT NULL AND state = 'active' AND version_id IS NOT NULL
                       AND NOT EXISTS (SELECT 1 FROM vectors WHERE kind = 'skill' AND item = s.id AND model = ?5)
                  )
-                 + (SELECT COUNT(*) FROM words_runs w
-                    WHERE ?6 AND ?5 IS NOT NULL
-                      AND NOT EXISTS (SELECT 1 FROM vectors WHERE kind = 'run' AND item = w.rowid AND model = ?5)
+                 + (SELECT COUNT(*) FROM (SELECT rowid FROM words_runs WHERE ?6 AND ?5 IS NOT NULL
+                                          EXCEPT SELECT item FROM vectors WHERE kind = 'run' AND model = ?5)
                  ) AS "missing_vectors!: u32",
                  (SELECT COUNT(*) FROM memories WHERE ?3 AND state = 'waiting')
                  + (SELECT COUNT(*) FROM skill_versions v JOIN skills s ON s.id = v.skill_id
@@ -505,7 +528,21 @@ impl Store {
         Ok(rows.into_iter().map(|row| (row.item, numbers(&row.vector))).collect())
     }
 
-    /// Those of the runs of this user.
+    /// Those of these runs.
+    pub(crate) async fn vectors_among(&self, runs: &[i64], model: &str) -> Result<HashMap<i64, Vec<f32>>, Error> {
+        let runs = Json(runs);
+        let rows = sqlx::query!(
+            "SELECT item, vector FROM vectors
+             WHERE kind = 'run' AND model = ? AND item IN (SELECT value FROM json_each(?))",
+            model,
+            runs
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| (row.item, numbers(&row.vector))).collect())
+    }
+
+    /// Those of the runs of this user, however old they are.
     pub(crate) async fn vectors_of_runs(&self, username: &str, model: &str) -> Result<Vec<(i64, Vec<f32>)>, Error> {
         let rows = sqlx::query!(
             "SELECT item, vector FROM vectors v
@@ -555,16 +592,21 @@ impl Store {
             }
             Indexed::Run => {
                 sqlx::query!(
-                    r#"SELECT id AS "id!: i64", aim AS "aim!: String" FROM confirmed_runs r
-                       WHERE EXISTS (SELECT 1 FROM words_runs WHERE rowid = r.id)
-                         AND NOT EXISTS (SELECT 1 FROM vectors WHERE kind = 'run' AND item = r.id AND model = ?)
-                       ORDER BY id LIMIT ?"#,
+                    // Looking for the vector of each run would read all of the vectors.
+                    r#"SELECT run AS "id!: i64", (SELECT aim FROM confirmed_runs WHERE id = run) AS "aim: String"
+                       FROM (SELECT rowid AS run FROM words_runs
+                             EXCEPT SELECT item FROM vectors WHERE kind = 'run' AND model = ?)
+                       ORDER BY run LIMIT ?"#,
                     model,
                     most
                 )
-                .map(|row| (row.id, valid::typed(&row.aim).to_owned()))
+                // One that is no longer confirmed is taken out of the index next.
+                .map(|row| row.aim.map(|aim| (row.id, valid::typed(&aim).to_owned())))
                 .fetch_all(&self.pool)
                 .await?
+                .into_iter()
+                .flatten()
+                .collect()
             }
             // Those never have any.
             Indexed::Message => Vec::new(),

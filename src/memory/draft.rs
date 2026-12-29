@@ -19,7 +19,7 @@ use crate::llm::{Pool, estimate};
 use crate::memory::alike::{Compared, FEWEST_RUNS};
 use crate::memory::asking::{Answer, Asker, NO_ANSWER, Question};
 use crate::memory::embed::Embedder;
-use crate::memory::librarian::{Did, Doubts, Job};
+use crate::memory::librarian::{Did, Doubts, Job, Planned};
 use crate::memory::valid::{self, SkillText, sameness};
 use crate::store::drafts::{Comparable, Confirmed, Drafted, Group, NO_STEPS, Tried};
 use crate::store::index::Indexed;
@@ -30,7 +30,8 @@ use crate::tools::redact::Redactor;
 /// How long a run can be one to learn from, and for how long nothing is made of what is like the runs of a draft. A daily
 /// task would otherwise ask the owner every three days.
 const LONGEST_AGO: Duration = Duration::days(90);
-/// After that, words do for a vector that is missing. An endpoint that is gone for good must not end all drafts.
+/// After that, words do for a vector that is missing while the endpoint does not answer. One that is gone for good must
+/// not end all drafts.
 const LONGEST_WAIT: Duration = Duration::DAY;
 /// Of the skills that are there.
 const MOST_SKILLS: u32 = 100;
@@ -65,6 +66,7 @@ pub struct DraftParts {
 pub struct Drafts {
     parts: DraftParts,
     compared: Arc<Mutex<Compared>>,
+    planned: Planned<Step>,
 }
 
 enum Step {
@@ -75,7 +77,7 @@ enum Step {
 
 impl Drafts {
     pub fn new(parts: DraftParts) -> Self {
-        Self { parts, compared: Arc::default() }
+        Self { parts, compared: Arc::default(), planned: Planned::default() }
     }
 
     /// Runs that a model has failed with come last, so that they do not hold up others.
@@ -99,10 +101,11 @@ impl Drafts {
             return Ok(None);
         }
         let left_out = doubts.left_out(Indexed::Run);
+        let is_gone = doubts.is_endpoint_gone();
         let waits = |run: &Comparable, has_vector: bool| {
             model.is_some()
                 && !has_vector
-                && now - run.ended_at <= LONGEST_WAIT
+                && (!is_gone || now - run.ended_at <= LONGEST_WAIT)
                 && !left_out.contains(&run.confirmed.run)
         };
         if runs.iter().any(|run| waits(run, run.has_vector)) {
@@ -111,7 +114,9 @@ impl Drafts {
         let mut compared = self.compared.clone().lock_owned().await;
         if !compared.is_up_to_date(&runs) {
             let vectors: HashMap<i64, Vec<f32>> = match model {
-                Some(model) => store.vectors_of_runs(owner, model).await?.into_iter().collect(),
+                Some(model) => {
+                    store.vectors_among(&runs.iter().map(|run| run.confirmed.run).collect::<Vec<_>>(), model).await?
+                }
                 None => HashMap::new(),
             };
             if runs.iter().any(|run| waits(run, vectors.contains_key(&run.confirmed.run))) {
@@ -208,12 +213,7 @@ impl Drafts {
     /// As much as each of the backends has room for beside the `taken` tokens and its answer, and half of it after each
     /// time that it was too much or could not be coped with. Nothing if that is too little to learn from.
     fn fitted(&self, evidence: &Evidence, taken: u32, max_tokens: u32, tries: u32) -> Option<String> {
-        let tokens = self.parts.backends.configs().map(|config| {
-            let left = config.context_size.saturating_sub(max_tokens.min(config.max_tokens)).saturating_sub(taken);
-            left.min(config.context_size / 2)
-        });
-        // The reverse of `estimate`.
-        let bytes = tokens.min().unwrap_or_default() as usize * 3;
+        let bytes = self.parts.backends.room(taken, max_tokens);
         let mut chars = (MOST_CHARS.min(bytes) >> tries).max(FEWEST_CHARS);
         loop {
             let text = evidence.text(chars);
@@ -262,11 +262,18 @@ impl Job for Drafts {
     }
 
     async fn wants_model(&self, now: OffsetDateTime) -> Result<bool, Error> {
-        Ok(matches!(self.step(now).await?, Some(Step::Ask(_))))
+        let step = self.step(now).await?;
+        let asks = matches!(step, Some(Step::Ask(_)));
+        self.planned.keep(now, step);
+        Ok(asks)
     }
 
     async fn next(&self, now: OffsetDateTime) -> Result<Did, Error> {
-        match self.step(now).await? {
+        let step = match self.planned.take(now) {
+            Some(step) => step,
+            None => self.step(now).await?,
+        };
+        match step {
             None => return Ok(Did::Nothing),
             Some(Step::Ask(group)) => self.ask(group, now).await?,
             Some(Step::Release(draft)) => self.parts.store.release_draft(draft).await?,

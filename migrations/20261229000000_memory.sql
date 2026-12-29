@@ -1,5 +1,6 @@
 CREATE TABLE memories (
   id INTEGER PRIMARY KEY, content TEXT NOT NULL,
+  sameness TEXT NOT NULL,                -- the content as valid.rs compares it: SQLite knows no lower case but that of English
   state TEXT NOT NULL CHECK (state IN ('waiting','active','replaced','rejected','deleted')),
   source TEXT NOT NULL CHECK (source IN ('owner','chat','worker','harvest','merge','dream','import')),
   stated INTEGER NOT NULL DEFAULT 0,     -- the owner said or wrote it
@@ -11,6 +12,7 @@ CREATE TABLE memories (
   again_at TEXT,                         -- of one that a model has failed with: not compared before
   created_at TEXT NOT NULL, UNIQUE (run_id, asked_message, asked_call));
 CREATE INDEX memories_state ON memories(state, id);
+CREATE INDEX memories_same ON memories(sameness, id);
 
 CREATE TABLE skills (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -28,6 +30,7 @@ CREATE TABLE skill_versions (
 CREATE TABLE skill_reads (
   run_id INTEGER NOT NULL REFERENCES runs(id), version_id INTEGER NOT NULL REFERENCES skill_versions(id),
   PRIMARY KEY (version_id, run_id)) WITHOUT ROWID;
+CREATE INDEX skill_reads_run ON skill_reads(run_id);
 
 CREATE TABLE changes (
   id INTEGER PRIMARY KEY,
@@ -46,6 +49,7 @@ CREATE TABLE shown (             -- what the prompt of a run was given
   version_id INTEGER REFERENCES skill_versions(id), met INTEGER, not_met INTEGER,   -- of a skill, as they were then
   PRIMARY KEY (run_id, kind, item)) WITHOUT ROWID;
 ALTER TABLE runs ADD COLUMN looked_up INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX runs_looked_up ON runs(thread_id, id) WHERE looked_up;
 
 -- One for each kind, so that a word weighs what it weighs among its own. rowid = item. The text is what words.rs makes of it.
 -- Marks are part of a word, because in Thai or Hindi they are its vowels.
@@ -61,8 +65,18 @@ CREATE TABLE vectors (
   kind TEXT NOT NULL CHECK (kind IN ('memory','skill','run')), item INTEGER NOT NULL,
   model TEXT NOT NULL, vector BLOB NOT NULL,   -- f32, little endian, of length 1
   PRIMARY KEY (kind, item)) WITHOUT ROWID;
-CREATE TABLE index_state (one INTEGER PRIMARY KEY CHECK (one = 1), last_message INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX vectors_of ON vectors(kind, model, item);   -- without it, looking for one that is missing reads all of them
+CREATE TABLE index_state (
+  one INTEGER PRIMARY KEY CHECK (one = 1), last_message INTEGER NOT NULL DEFAULT 0,
+  owner TEXT);                             -- whose messages and runs are indexed; NULL before the first time
 INSERT INTO index_state (one) VALUES (1);
+-- The runs that may have to go into the index or out of it. A row for each change and not one for each run, so that a
+-- change is not lost that comes while an earlier one is dealt with.
+CREATE TABLE runs_to_index (id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id));
+-- A trigger, because a verdict is changed in many places. Whoever makes the table `runs` anew has to make it anew too.
+CREATE TRIGGER runs_judged AFTER UPDATE OF verdict, status ON runs
+  WHEN (NEW.verdict = 'met' AND NEW.status = 'done') <> (OLD.verdict = 'met' AND OLD.status = 'done')
+BEGIN INSERT INTO runs_to_index (run_id) VALUES (NEW.id); END;
 
 -- The stretches of a thread that were read, in the order of its runs and in each of its messages: a message queued behind
 -- a run has a lower number than the answer of that run.
@@ -92,7 +106,8 @@ CREATE VIEW confirmed_runs AS
     LEFT JOIN workers w ON w.run_id = r.id LEFT JOIN workflows f ON f.id = w.workflow_id
     WHERE r.verdict = 'met' AND r.status = 'done' AND r.kind IN ('chat','worker'))
   WHERE aim IS NOT NULL AND ltrim(aim, char(10) || ' ') NOT LIKE '<outside source="attachment">%';
-CREATE INDEX runs_confirmed ON runs(thread_id) WHERE verdict = 'met' AND status = 'done';
+-- By the time as a number, because two texts of the same second do not always compare as their times do.
+CREATE INDEX runs_confirmed ON runs(julianday(ended_at)) WHERE verdict = 'met' AND status = 'done';
 
 -- What was made of several runs that were alike.
 CREATE TABLE drafts (

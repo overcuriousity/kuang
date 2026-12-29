@@ -75,6 +75,31 @@ pub trait Job: Send + Sync {
     fn start_over(&self) {}
 }
 
+/// The step that [`Job::wants_model`] has found, for the call of [`Job::next`] with the same time, so that it is looked
+/// for once in each turn.
+pub(super) struct Planned<S>(Mutex<Option<(OffsetDateTime, Option<S>)>>);
+
+impl<S> Default for Planned<S> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<S> Planned<S> {
+    fn kept(&self) -> MutexGuard<'_, Option<(OffsetDateTime, Option<S>)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn keep(&self, now: OffsetDateTime, step: Option<S>) {
+        *self.kept() = Some((now, step));
+    }
+
+    /// Nothing if none was looked for at this time. What is kept can be had once.
+    pub(super) fn take(&self, now: OffsetDateTime) -> Option<Option<S>> {
+        self.kept().take().filter(|(at, _)| *at == now).map(|(_, step)| step)
+    }
+}
+
 /// A [`Job`] that can stand in a list with others.
 pub trait AnyJob: Send + Sync {
     fn name(&self) -> &'static str;
@@ -397,11 +422,24 @@ pub struct Vectors {
 ///
 /// Only in memory, so that a restart, perhaps with other settings, tries all of them once more.
 #[derive(Clone, Default)]
-pub struct Doubts(Arc<Mutex<HashMap<(Indexed, i64), Doubt>>>);
+pub struct Doubts {
+    texts: Arc<Mutex<HashMap<(Indexed, i64), Doubt>>>,
+    is_endpoint_gone: Arc<AtomicBool>,
+}
 
 impl Doubts {
     fn all(&self) -> MutexGuard<'_, HashMap<(Indexed, i64), Doubt>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.texts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the endpoint gave no answer the last time. Otherwise each vector that is missing is made before long, or
+    /// its text is left out.
+    pub(crate) fn is_endpoint_gone(&self) -> bool {
+        self.is_endpoint_gone.load(Ordering::Relaxed)
+    }
+
+    fn note_endpoint(&self, is_gone: bool) {
+        self.is_endpoint_gone.store(is_gone, Ordering::Relaxed);
     }
 
     /// Those of this kind that get no vector until the next start or `/rebuild-index`.
@@ -489,6 +527,7 @@ impl Vectors {
             Ok(vectors) => vectors,
             Err(error) => return Ok(Err(error)),
         };
+        self.doubts.note_endpoint(false);
         let vectors: Vec<_> = texts
             .iter()
             .zip(vectors)
@@ -500,10 +539,23 @@ impl Vectors {
 
     /// An endpoint that takes nothing at all, such as one with another model, says nothing about a text.
     async fn probe(&self) -> Result<(), LlmError> {
-        self.embedder.documents(&[PROBE.to_owned()]).await.map(|_| ())
+        let answer = self.embedder.documents(&[PROBE.to_owned()]).await.map(|_| ());
+        self.doubts.note_endpoint(answer.is_err());
+        answer
     }
 
     async fn blame(&self, error: &LlmError) -> Blame {
+        let blame = self.who_is_to_blame(error).await;
+        match blame {
+            Blame::Text => self.doubts.note_endpoint(false),
+            Blame::Endpoint => self.doubts.note_endpoint(true),
+            // The next request says it.
+            Blame::Unclear => {}
+        }
+        blame
+    }
+
+    async fn who_is_to_blame(&self, error: &LlmError) -> Blame {
         match error {
             LlmError::ContextTooLarge | LlmError::Status(400 | 413 | 422) => Blame::Text,
             LlmError::Unreachable => Blame::Endpoint,
@@ -618,4 +670,22 @@ enum Blame {
 
 fn failure(error: &LlmError) -> Error {
     Error::Endpoint(sentence(error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_is_taken_once_and_only_in_its_own_turn() {
+        let (now, later) = (OffsetDateTime::UNIX_EPOCH, OffsetDateTime::UNIX_EPOCH + time::Duration::NANOSECOND);
+        let planned = Planned::default();
+        assert_eq!(planned.take(now), None);
+        planned.keep(now, Some("ask"));
+        assert_eq!((planned.take(now), planned.take(now)), (Some(Some("ask")), None));
+        planned.keep(now, Some("ask"));
+        assert_eq!((planned.take(later), planned.take(now)), (None, None));
+        planned.keep(now, None);
+        assert_eq!(planned.take(now), Some(None), "that there is nothing to do is an answer too");
+    }
 }

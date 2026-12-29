@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT run AS \"id!: i64\", (SELECT aim FROM confirmed_runs WHERE id = run) AS \"aim: String\"\n                       FROM (SELECT rowid AS run FROM words_runs\n                             EXCEPT SELECT item FROM vectors WHERE kind = 'run' AND model = ?)\n                       ORDER BY run LIMIT ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "vectors",
+            "name": "item"
+          }
+        }
+      },
+      {
+        "name": "aim: String",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "b980adb69e791c3bbaecbcd427c426cd0a44520aebed203c2507ba2ce5ed3e86"
+}

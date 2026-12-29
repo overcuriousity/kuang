@@ -569,6 +569,77 @@ async fn a_reset_between_reading_and_writing_messages_loses_none() {
 }
 
 #[tokio::test]
+async fn a_new_owner_is_read_from_the_first_message_on() {
+    let t = store().await;
+    let guest = add_user(&t.pool, "bob").await;
+    let of_guest = say(&t, guest, "b", &[("user", false, "I like zebras")]).await;
+    let own = say(&t, t.user, "a", &[("user", false, "I like giraffes")]).await;
+    for (owner, ids) in [("alice", &own), ("bob", &of_guest), ("Bob", &of_guest), ("alice", &own)] {
+        finish(&Messages::new(t.store.clone(), owner)).await;
+        assert_eq!(&indexed(&t).await, ids, "{owner}");
+    }
+}
+
+#[tokio::test]
+async fn no_round_of_it_and_no_start_of_a_run_reads_through_all_that_has_ever_run() {
+    // By a part of each query, with what its plan has to have in it. What is not a list, a small table or an index of
+    // words must not be read from its first row to its last.
+    let queries = [
+        ("index_runs", "FROM runs_to_index q", "SEARCH r USING INTEGER PRIMARY KEY"),
+        ("missing_vectors", "FROM words_runs\n", "vectors_of (kind=? AND model=?)"),
+        ("runs_to_draft_from", "AS \"has_vector!: bool\"", "runs_confirmed (<expr>>?)"),
+        ("vectors_among", "AND model = ? AND item IN", "(kind=? AND item=?)"),
+        ("last_looked_up", "AND looked_up ORDER BY", "runs_looked_up (thread_id=?)"),
+        ("same_as", "FROM memories WHERE sameness = ?", "memories_same (sameness=?)"),
+    ];
+    let t = store().await;
+    let mut found = Vec::new();
+    for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.sqlx")).unwrap() {
+        let saved: Value = serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
+        let query = saved["query"].as_str().unwrap();
+        let wanted = queries.iter().find(|(_, part, _)| query.contains(part));
+        let Some((name, _, index)) = wanted else { continue };
+        found.push(*name);
+        let plan = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&t.pool).await.unwrap();
+        let steps: Vec<String> = plan.into_iter().map(|(.., step)| step).collect();
+        assert!(steps.iter().any(|step| step.contains(index)), "{name}: {steps:#?}");
+        let light = ["SCAN q", "SCAN d", "SCAN words_runs", "SCAN (subquery", "SCAN json_each", "SCAN CONSTANT"];
+        let heavy = |step: &&String| step.starts_with("SCAN") && !light.iter().any(|light| step.starts_with(light));
+        assert_eq!(steps.iter().find(heavy), None, "{name}: {steps:#?}");
+    }
+    found.sort_unstable();
+    let mut wanted = queries.map(|(name, ..)| name);
+    wanted.sort_unstable();
+    assert_eq!(found, wanted);
+}
+
+#[tokio::test]
+async fn a_run_asks_once_for_the_vector_of_what_it_is_about() {
+    let server = ModelServer::start().await;
+    server.follow(endpoint);
+    let url = server.url();
+    let f = engine_with(|settings| {
+        (settings.memory.shown, settings.skills.shown) = (1, 1);
+        settings.memory.embeddings = Some(embeddings(url));
+    })
+    .await;
+    let store = &f.store.store;
+    let vector = async |kind, item| store.set_vector(kind, item, "embeddinggemma-300m", &[1.0, 0.0]).await.unwrap();
+    for text in ["The user likes tea.", "Tom is a cat."] {
+        vector(Indexed::Memory, remember(store, text, false).await).await;
+    }
+    for name in ["feed", "groom"] {
+        vector(Indexed::Skill, skill(&f.store.pool, name, "About cats").await).await;
+    }
+    let run = f.send("What about giraffes?").await;
+    f.server.reply(Reply::Text("They are tall.".into()));
+    f.drive(&run).await;
+    let asked: Vec<Value> = server.requests().iter().map(|request| request["input"].clone()).collect();
+    assert_eq!(asked, [json!(["What about giraffes?"])]);
+}
+
+#[tokio::test]
 async fn rebuilding_the_index_changes_no_memory() {
     let (t, server) = (store().await, ModelServer::start().await);
     server.follow(endpoint);

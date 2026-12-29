@@ -187,3 +187,11 @@ pub async fn worker_run(pool: &sqlx::SqlitePool, user: i64, name: &str, status: 
         .unwrap()
         .last_insert_rowid()
 }
+
+/// Writes the words of one item into the table `words_<kind>` as the index has them, for items that nothing else would
+/// put there.
+pub async fn index_words(pool: &sqlx::SqlitePool, kind: &str, item: i64, text: &str) {
+    let sql = format!("INSERT OR REPLACE INTO words_{kind} (rowid, text) VALUES (?, ?)");
+    let words = kuang::memory::words::indexed(text);
+    sqlx::query(sqlx::AssertSqlSafe(sql)).bind(item).bind(words).execute(pool).await.unwrap();
+}

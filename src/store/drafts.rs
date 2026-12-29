@@ -80,21 +80,26 @@ impl Store {
     ) -> Result<Vec<Comparable>, Error> {
         let no_steps = Json(NO_STEPS);
         let rows = sqlx::query!(
-            r#"SELECT r.id AS "id!: i64", r.aim AS "aim!: String", r.task_id AS "task: i64",
-                      r.ended_at AS "ended_at!: OffsetDateTime", d.run_id IS NOT NULL AS "is_used!: bool",
-                      EXISTS (SELECT 1 FROM vectors WHERE kind = 'run' AND item = r.id AND model = ?5)
-                        AS "has_vector!: bool"
-               FROM confirmed_runs r LEFT JOIN draft_runs d ON d.run_id = r.id LEFT JOIN drafts f ON f.id = d.draft_id
-               WHERE r.username = ?1 COLLATE NOCASE AND CASE
-                 WHEN d.run_id IS NOT NULL THEN julianday(f.created_at) >= julianday(?2)
-                 ELSE julianday(r.ended_at) >= julianday(?2)
+            r#"WITH wanted(run, is_used) AS (
+                 SELECT d.run_id, TRUE FROM drafts f JOIN draft_runs d ON d.draft_id = f.id
+                 WHERE julianday(f.created_at) >= julianday(?2)
+                 UNION ALL
+                 SELECT id, FALSE FROM runs r
+                 WHERE verdict = 'met' AND status = 'done' AND julianday(ended_at) >= julianday(?2)
+                   AND NOT EXISTS (SELECT 1 FROM draft_runs WHERE run_id = r.id)
                    AND NOT EXISTS (SELECT 1 FROM skill_reads x JOIN skill_versions v ON v.id = x.version_id
                                    JOIN skills s ON s.id = v.skill_id
                                    WHERE x.run_id = r.id AND s.state = 'active' AND s.version_id IS NOT NULL)
                    -- As `has_run` says it.
                    AND (SELECT COUNT(*) FROM steps
                         WHERE run_id = r.id AND kind = 'tool' AND name NOT IN (SELECT value FROM json_each(?3))
-                          AND (status = 'done' OR name = 'execute_shell' AND status = 'failed' AND outside)) >= ?4 END
+                          AND (status = 'done' OR name = 'execute_shell' AND status = 'failed' AND outside)) >= ?4)
+               SELECT r.id AS "id!: i64", r.aim AS "aim!: String", r.task_id AS "task: i64",
+                      r.ended_at AS "ended_at!: OffsetDateTime", w.is_used AS "is_used!: bool",
+                      r.id IN (SELECT item FROM vectors WHERE kind = 'run' AND model = ?5)
+                        AS "has_vector!: bool"
+               FROM wanted w CROSS JOIN confirmed_runs r ON r.id = w.run
+               WHERE r.username = ?1 COLLATE NOCASE
                ORDER BY r.id DESC"#,
             username,
             since,

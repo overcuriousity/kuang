@@ -131,7 +131,7 @@ async fn an_added_memory_is_active_unless_outside_content_was_in_view() {
     assert_eq!((quoted.state, quoted.stated, quoted.outside), (MemoryState::Active, true, true));
     assert_eq!(quoted.quote.as_deref(), Some("I live near the harbour"));
 
-    assert_eq!(t.store.count_waiting().await.unwrap(), 1);
+    assert_eq!(t.store.waiting().await.unwrap().memories, 1);
     assert_eq!(active(&t.store).await, ["I live near the harbour", TEA]);
     assert_eq!(t.store.memory(99).await.unwrap(), None);
     assert_logged(&t).await;
@@ -381,7 +381,7 @@ async fn a_rejected_memory_can_be_restored() {
     assert!(t.store.reject_memory(waits.id).await.unwrap());
     assert!(!t.store.reject_memory(waits.id).await.unwrap());
     assert_eq!(state(&t.store, waits.id).await, MemoryState::Rejected);
-    assert_eq!(t.store.count_waiting().await.unwrap(), 0);
+    assert_eq!(t.store.waiting().await.unwrap().memories, 0);
 
     // It has still not been approved.
     assert!(t.store.restore_memory(waits.id).await.unwrap());

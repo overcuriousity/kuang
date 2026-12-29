@@ -20,7 +20,7 @@ use oc_kit::config::Secret;
 use serde_json::{Value, json};
 use support::llm::{Waits, nowhere};
 use support::model_server::{ModelServer, Reply};
-use support::{TestStore, add_user, store};
+use support::{TestStore, add_user, index_words, store};
 use time::OffsetDateTime;
 use url::Url;
 
@@ -107,7 +107,7 @@ async fn say(t: &TestStore, user: i64, thread: &str, content: &str) -> i64 {
             .await
             .unwrap()
             .last_insert_rowid();
-    t.store.set_words(Indexed::Message, message, content).await.unwrap();
+    index_words(&t.pool, "messages", message, content).await;
     message
 }
 
@@ -141,7 +141,7 @@ async fn skill(t: &TestStore, name: &str, summary: &str, waits: bool) -> i64 {
             .await
             .unwrap();
     }
-    t.store.set_words(Indexed::Skill, skill, summary).await.unwrap();
+    index_words(&t.pool, "skills", skill, summary).await;
     skill
 }
 
@@ -599,7 +599,7 @@ async fn only_the_owners_runs_are_found() {
     let own = support::worker_run(&t.pool, t.user, "a", "done").await;
     let other = support::worker_run(&t.pool, guest, "b", "done").await;
     for run in [own, other] {
-        t.store.set_words(Indexed::Run, run, "Sort the photos").await.unwrap();
+        index_words(&t.pool, "runs", run, "Sort the photos").await;
         t.store.set_vector(Indexed::Run, run, MODEL, &[1.0, 0.0]).await.unwrap();
     }
     assert_eq!(items(by_words(&t.store).runs("photos", 10).await.unwrap()), [own]);
@@ -740,8 +740,8 @@ async fn skills_and_runs_are_found_by_words_and_by_meaning() {
 
     let sorted = support::worker_run(&t.pool, t.user, "a", "done").await;
     let written = support::worker_run(&t.pool, t.user, "b", "done").await;
-    t.store.set_words(Indexed::Run, sorted, "Sort the photos of the holiday").await.unwrap();
-    t.store.set_words(Indexed::Run, written, "Write a letter").await.unwrap();
+    index_words(&t.pool, "runs", sorted, "Sort the photos of the holiday").await;
+    index_words(&t.pool, "runs", written, "Write a letter").await;
     t.store.set_vector(Indexed::Run, written, MODEL, &[1.0, 0.0]).await.unwrap();
     let mut found = items(search.runs("photos", 10).await.unwrap());
     found.sort_unstable();
@@ -756,7 +756,7 @@ async fn what_has_the_same_number_in_another_kind_stays_apart() {
     let skill = skill(&t, "tea", "Makes tea", false).await;
     let run = support::worker_run(&t.pool, t.user, "a", "done").await;
     sqlx::query("UPDATE runs SET id = 1000 WHERE id = ?").bind(run).execute(&t.pool).await.unwrap();
-    t.store.set_words(Indexed::Run, 1000, "Buy tea").await.unwrap();
+    index_words(&t.pool, "runs", 1000, "Buy tea").await;
     assert_eq!((memory, message, skill), (1, 1, 1));
     let search = by_words(&t.store);
     assert_eq!(memories(&search, "tea").await, [1]);
@@ -764,12 +764,11 @@ async fn what_has_the_same_number_in_another_kind_stays_apart() {
     assert_eq!(items(search.skills("tea", 10).await.unwrap()), [1]);
     assert_eq!(items(search.runs("tea", 10).await.unwrap()), [1000]);
 
-    t.store.drop_words(Indexed::Message, 1).await.unwrap();
-    t.store.drop_words(Indexed::Message, 7).await.unwrap();
+    sqlx::query("DELETE FROM words_messages WHERE rowid = 1").execute(&t.pool).await.unwrap();
     assert_eq!(search.messages("tea", 10, MessageFilter::default()).await.unwrap(), []);
     assert_eq!(memories(&search, "tea").await, [1]);
     // Another text for the same item takes the place of the first.
-    t.store.set_words(Indexed::Skill, 1, "Makes coffee").await.unwrap();
+    index_words(&t.pool, "skills", 1, "Makes coffee").await;
     assert_eq!(search.skills("tea", 10).await.unwrap(), []);
     assert_eq!(items(search.skills("coffee", 10).await.unwrap()), [1]);
 }
