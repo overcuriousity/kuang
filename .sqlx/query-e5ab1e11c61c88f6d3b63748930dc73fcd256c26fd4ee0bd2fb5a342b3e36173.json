@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET verdict = (SELECT COALESCE(c.mark, c.answer) FROM steps s JOIN checks c ON c.step_id = s.id\n                                    WHERE s.run_id = runs.id AND c.question = 'objective'\n                                    ORDER BY s.seq DESC LIMIT 1)\n         WHERE id = ? AND status NOT IN ('failed','cancelled','skipped')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "e5ab1e11c61c88f6d3b63748930dc73fcd256c26fd4ee0bd2fb5a342b3e36173"
+}

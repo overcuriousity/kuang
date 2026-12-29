@@ -9,9 +9,10 @@ use crate::tools::defs::ToolDef;
 pub(crate) const INTERRUPTED: &str = "interrupted";
 const UNKNOWN: &str =
     "The server stopped during this call. It may or may not have happened. Check before repeating it.";
-/// Tool steps count towards no limit, so without this a call that takes the server down would be made for ever. A
-/// translation counts, but would use up all the rounds.
+/// Steps of tools and checks count towards no limit, so without this one that takes the server down would be made for
+/// ever. A translation counts, but would use up all the rounds.
 const ATTEMPTS: u32 = 3;
+const CHECK_GIVEN_UP: &str = "The server stopped three times during this check.";
 const GIVEN_UP: &str = "The server stopped three times during this call, so do not repeat it and try another way.";
 
 /// Gives the threads with a run that has not ended, the one with the oldest such run first. Nothing may be advancing
@@ -35,6 +36,9 @@ async fn close(store: &Store, tools: &[ToolDef], step: &Step) -> Result<(), Erro
     let call = step.call_id.as_deref().filter(|_| matches!(step.kind, StepKind::Tool | StepKind::Translation));
     let repeatable = |tool: &ToolDef| tool.name == step.name && tool.repeatable;
     let (status, output, answer) = match call {
+        None if step.kind == StepKind::Check && is_last_attempt(store, step).await? => {
+            (StepStatus::Unknown, CHECK_GIVEN_UP, None)
+        }
         None => (StepStatus::Failed, INTERRUPTED, None),
         // Without an answer the call stays open, and so it is made again. This one then only says what it has made.
         Some(call) if store.made_by(step.run_id, None, call).await?.is_some() => {
@@ -70,4 +74,10 @@ async fn close(store: &Store, tools: &[ToolDef], step: &Step) -> Result<(), Erro
         tracing::warn!(step = step.id, run = step.run_id, "a step left by the last start was already closed");
     }
     Ok(())
+}
+
+/// Of the check of an answer, which its input names.
+async fn is_last_attempt(store: &Store, step: &Step) -> Result<bool, Error> {
+    let Some(message) = step.input["message"].as_i64() else { return Ok(false) };
+    Ok(store.interrupted_checks(step.run_id, message, INTERRUPTED).await? + 1 >= ATTEMPTS)
 }

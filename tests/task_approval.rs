@@ -50,7 +50,7 @@ async fn run_from(f: &Fixture, from: From) -> Run {
                 .await
                 .unwrap();
             store.fire_due(OffsetDateTime::now_utc() + Duration::days(1), &f.settings).await.unwrap();
-            store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+            store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
             store.delete_task(id).await.unwrap();
             let worker = store.workers_in(f.thread, true).await.unwrap().pop().unwrap().run;
             if from == From::Worker {
@@ -58,7 +58,7 @@ async fn run_from(f: &Fixture, from: From) -> Run {
             }
             f.server.reply(Reply::Text("Planned.".into()));
             assert_eq!(f.drive(&worker).await.status, RunStatus::Done);
-            store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+            store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
             let run = store.next_run(f.thread).await.unwrap().unwrap();
             assert_eq!((run.kind, run.hops, run.outside), (RunKind::Chat, 1, false));
             run
@@ -205,7 +205,7 @@ async fn what_only_shows_a_text_or_makes_less_happen_stays_free() {
             json!({"action": "resume", "task_id": reminder}),
             json!({"action": "list"}),
             json!({"action": "pause", "task_id": acts}),
-            json!({"action": "complete", "task_id": acts, "reason": "Done."}),
+            json!({"action": "complete", "task_id": acts, "reason": "The user said so."}),
             json!({"action": "delete", "task_id": acts}),
         ] {
             assert!(call(&f, &run, &asked).await.is_some(), "{from:?} {asked}");
@@ -240,6 +240,71 @@ async fn nobody_is_asked_about_a_call_that_cannot_be_done() {
         let said = call(&f, &run, &asked).await;
         assert!(said.as_ref().is_some_and(|said| said.starts_with(start)), "{asked}: {said:?}");
     }
+}
+
+/// As [`put`], for a moment that has passed.
+async fn make_past(f: &Fixture, id: i64) {
+    let schedule = Schedule::Once { at: OffsetDateTime::now_utc() - Duration::hours(1) };
+    sqlx::query("UPDATE tasks SET status = 'paused', schedule = ? WHERE id = ?")
+        .bind(serde_json::to_string(&schedule).unwrap())
+        .bind(id)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn nobody_is_asked_about_a_time_that_has_passed_or_one_task_too_many() {
+    const PASSED: &str = "The time of this task has passed; give it a later one.";
+    const FULL: &str = "There are already 100 active tasks; complete or delete some first.";
+    // The settings can ask about every call, also about one of the owner's own chat.
+    let cases = UNTRUSTED.map(|from| (from, None)).into_iter().chain([(From::Chat, Some(Permission::Ask))]);
+    for (from, permission) in cases {
+        let f = engine_with(|s: &mut Settings| s.tools.extend(permission.map(|p| (TOOL.into(), p)))).await;
+        let id = put(&f, TaskMode::AutonomousSilent, "Mail").await;
+        let paused = put(&f, TaskMode::AutonomousSilent, "News").await;
+        let run = run_from(&f, from).await;
+        make_past(&f, paused).await;
+        let once = json!({"schedule_type": "once", "at": "2020-01-01T09:00"});
+        let mut add = autonomous("Post");
+        add.as_object_mut().unwrap().extend(once.as_object().unwrap().clone());
+        let mut update = json!({"action": "update", "task_id": id});
+        update.as_object_mut().unwrap().extend(once.as_object().unwrap().clone());
+        let resume = json!({"action": "resume", "task_id": paused});
+        for (asked, start) in
+            [(&add, "at: That time has passed"), (&update, "at: That time has passed"), (&resume, PASSED)]
+        {
+            let said = call(&f, &run, asked).await;
+            assert!(said.as_ref().is_some_and(|said| said.starts_with(start)), "{from:?} {asked}: {said:?}");
+            assert_eq!(f.steps(&run).await.last().unwrap(), "tool failed");
+        }
+
+        for number in 1..100 {
+            put(&f, TaskMode::Reminder, &format!("Goal {number}")).await;
+        }
+        for asked in [&autonomous("Post"), &resume] {
+            assert_eq!(call(&f, &run, asked).await.as_deref(), Some(FULL), "{from:?} {asked}");
+        }
+        let other = json!({"action": "update", "task_id": id, "at": "10:00"});
+        assert_eq!(call(&f, &run, &other).await, None, "a change needs no room");
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_cannot_be_done_is_not_asked_about_because_of_the_settings_either() {
+    let f = engine_with(|s: &mut Settings| s.tools.extend([(TOOL.into(), Permission::Ask)])).await;
+    let id = put(&f, TaskMode::Reminder, "Tea").await;
+    let run = run_from(&f, From::Chat).await;
+    f.store.store.complete_task(id, "It is drunk.", false).await.unwrap();
+    for (asked, start) in [
+        (json!({"action": "delete", "task_id": 99}), "There is no task 99 in this conversation"),
+        (json!({"action": "pause", "task_id": id}), "Task 1 has been completed; add a new one instead."),
+        (json!({"action": "complete", "task_id": id, "reason": "Done."}), "Say in reason how you know"),
+    ] {
+        let said = call(&f, &run, &asked).await;
+        assert!(said.as_ref().is_some_and(|said| said.starts_with(start)), "{asked}: {said:?}");
+    }
+    assert_eq!(call(&f, &run, &json!({"action": "delete", "task_id": id})).await, None);
 }
 
 #[tokio::test]
@@ -318,12 +383,12 @@ async fn what_the_worker_of_a_task_has_read_does_not_mark_the_task() {
     let store = &f.store.store;
     let day = OffsetDateTime::now_utc() + Duration::days(1);
     store.fire_due(day, &f.settings).await.unwrap();
-    store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
     let worker = store.workers_in(f.thread, true).await.unwrap().pop().unwrap().run;
     f.server.reply(calls(&[("read_file", json!({"path": "a.txt"}))]));
     f.server.reply(Reply::Text("It is dry.".into()));
     assert!(f.drive(&worker).await.outside);
-    store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
     let report = store.next_run(f.thread).await.unwrap().unwrap();
     f.server.reply(Reply::Text("The soil is dry.".into()));
     assert!(f.drive(&report).await.outside, "the report holds what the worker has read");

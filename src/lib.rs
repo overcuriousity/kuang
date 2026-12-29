@@ -1,6 +1,8 @@
 pub mod api;
 pub mod app;
 pub mod background;
+pub mod beside_service;
+pub mod checks;
 pub mod client;
 pub mod commands;
 pub mod config;
@@ -8,11 +10,13 @@ pub mod config_file;
 pub mod db;
 pub mod engine;
 pub mod error;
+pub mod eval;
 pub mod llm;
 #[cfg(feature = "matrix")]
 pub mod matrix;
 pub mod sandbox;
 pub mod service;
+pub mod signals;
 pub mod state;
 pub mod store;
 pub mod streams;

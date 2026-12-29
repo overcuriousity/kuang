@@ -201,6 +201,11 @@ impl Watch {
         let mut question = None;
         for id in self.open.clone() {
             let run = server.run(id).await?;
+            // At once, not only after the look at the workers. Otherwise a line for a call whose run the user has seen
+            // end would still be taken for a decision.
+            for step in run.steps.iter().filter(|step| step.status != "waiting") {
+                self.forget(step.id);
+            }
             if run.status.has_ended() {
                 self.open.remove(&id);
                 return Ok(Some(run));
@@ -356,5 +361,10 @@ pub(super) fn show(screen: &mut Screen, run: &Run) -> Result<(), Error> {
         screen.error(run.error.as_deref().unwrap_or("The run failed; its page on the web says more."));
         return Ok(());
     }
-    screen.print_whole(run.reply.as_ref().map_or("", |reply| &reply.text))
+    let Some(reply) = &run.reply else { return Ok(()) };
+    screen.print_whole(&reply.text)?;
+    if let Some(doubt) = reply.doubt() {
+        screen.notice(&doubt);
+    }
+    Ok(())
 }

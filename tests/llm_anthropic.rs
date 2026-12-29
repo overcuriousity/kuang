@@ -14,7 +14,7 @@ async fn sent(messages: &[Message]) -> Value {
     let server = ModelServer::anthropic().await;
     server.reply(Reply::Text("ok".into()));
     let tools = [tool("read_file"), tool("shell")];
-    let request = Request { system: "Be brief.", messages, tools: &tools, max_tokens: 100 };
+    let request = Request { system: "Be brief.", messages, tools: &tools, max_tokens: 100, schema: None };
     let named = backend("claude", Provider::Anthropic, server.url());
     named.backend.complete(&request, &mut |_| {}).await.unwrap();
     server.requests().remove(0)
@@ -103,7 +103,7 @@ async fn a_question_that_is_asked_once_is_not_marked() {
     let server = ModelServer::anthropic().await;
     server.reply(Reply::Text("ok".into()));
     let messages = [message(Role::User, "Summarise this.")];
-    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100 };
+    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100, schema: None };
     let named = backend("claude", Provider::Anthropic, server.url());
     named.backend.complete(&request, &mut |_| {}).await.unwrap();
     assert!(!server.requests()[0].to_string().contains("cache_control"));

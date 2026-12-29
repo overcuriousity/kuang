@@ -6,12 +6,15 @@ use super::Error;
 use super::config::Login;
 use super::http::Server;
 use super::terminal::{Screen, one_line, safe_json};
+use crate::config::Checks;
 
 #[derive(Deserialize)]
 struct Status {
     version: String,
     backends: Vec<Backend>,
     shell: Shell,
+    /// An older server says nothing of them.
+    checks: Option<Checks>,
     context_used: u32,
     context_size: u32,
     open_runs: u32,
@@ -52,6 +55,7 @@ impl Status {
         }
         let off = self.shell.reason.as_deref().unwrap_or("not available");
         lines.push(format!("Shell: {}", if self.shell.available { "available" } else { off }));
+        lines.extend(self.checks.as_ref().map(|checks| format!("Checks: {}", checks.in_words())));
         lines.push(format!("Context: {} of {} tokens", self.context_used, self.context_size));
         lines.push(format!("Open runs: {}", self.open_runs));
         lines.iter().map(|line| one_line(line) + "\n").collect()

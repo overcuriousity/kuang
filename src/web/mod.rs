@@ -1,5 +1,6 @@
 pub mod account;
 mod chat;
+mod checks;
 pub mod errors;
 mod live;
 pub mod markdown;
@@ -36,6 +37,7 @@ pub fn routes() -> Router<AppState> {
         .merge(live::routes())
         .merge(runs::routes())
         .merge(tasks::routes())
+        .merge(checks::routes())
         .merge(workflows::routes())
         .merge(account::routes())
 }

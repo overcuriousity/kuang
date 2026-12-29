@@ -29,14 +29,14 @@ use crate::commands::TaskAction;
 use crate::error::Error;
 use crate::service::Sent;
 use crate::state::AppState;
-use crate::store::{TaskFilter, TaskStatus};
+use crate::store::{OnlyChecks, TaskFilter, TaskStatus};
 use crate::streams;
 pub use crate::streams::Recheck;
 use crate::tools::path::Envelope;
 use types::{
-    After, AfterRun, CommandReply, Decision, ErrorBody, EventData, EventKind, Latest, Me, MessageView, OpenThread,
-    Queued, RunLine, RunView, SendMessage, SettingChanges, SettingView, StatusQuery, StatusView, TaskArguments,
-    TaskQuery, TaskView, ThreadView, WorkerView, WorkflowView,
+    After, AfterRun, CheckView, ChecksQuery, CommandReply, Decision, ErrorBody, EventData, EventKind, Latest,
+    MarkCheck, Me, MessageView, OpenThread, Queued, RunLine, RunView, SendMessage, SettingChanges, SettingView,
+    StatusOfTasks, StatusQuery, StatusView, TaskArguments, TaskQuery, TaskView, ThreadView, WorkerView, WorkflowView,
 };
 
 /// Requests a minute from one address, and how many of them may come at once.
@@ -54,6 +54,8 @@ send 120 requests a minute, 30 at once; a 429 says in `Retry-After` how many sec
 carries a cookie has to carry this server's `Origin` too. That also holds beside a bearer token, so a client that uses \
 a token should send no cookie, or the write is refused with 403."
     ),
+    // Types that only parameters have are not found by themselves.
+    components(schemas(OnlyChecks, StatusOfTasks)),
     security(("bearer" = []), ("session" = []))
 )]
 struct Doc;
@@ -76,6 +78,8 @@ pub fn router() -> Router<AppState> {
         .routes(routes!(complete_task))
         .routes(routes!(restore_task))
         .routes(routes!(workflow))
+        .routes(routes!(checks))
+        .routes(routes!(mark_check, unmark_check))
         .routes(routes!(cancel_worker))
         .routes(routes!(run))
         .routes(routes!(cancel))
@@ -107,7 +111,7 @@ fn complete(spec: &mut utoipa::openapi::OpenApi) {
         if let Some(read) = &mut item.get {
             declare(read, false);
         }
-        for write in [&mut item.post, &mut item.patch, &mut item.delete].into_iter().flatten() {
+        for write in [&mut item.post, &mut item.put, &mut item.patch, &mut item.delete].into_iter().flatten() {
             declare(write, true);
         }
     }
@@ -401,7 +405,7 @@ async fn tasks(
     if query.status.is_none() {
         tasks.retain(|task| matches!(task.status, TaskStatus::Active | TaskStatus::Paused));
     }
-    Ok(Json(tasks.into_iter().map(|task| TaskView::new(task, st.service.timezone())).collect()))
+    Ok(Json(tasks.into_iter().map(|task| TaskView::new(task, &st.service)).collect()))
 }
 
 /// Add a task to a thread, which is then told of it. A field that is null or empty counts as left out.
@@ -415,7 +419,7 @@ async fn add_task(
     Sends(TaskArguments(args)): Sends<TaskArguments>,
 ) -> Result<(StatusCode, Json<TaskView>), ApiError> {
     let task = st.service.add_task(&user, id, args).await?;
-    Ok((StatusCode::CREATED, Json(TaskView::new(task, st.service.timezone()))))
+    Ok((StatusCode::CREATED, Json(TaskView::new(task, &st.service))))
 }
 
 /// Change a task that is active or paused. What you leave out stays; null and an empty text are refused.
@@ -431,12 +435,12 @@ async fn change_task(
     Sends(TaskArguments(args)): Sends<TaskArguments>,
 ) -> Answer<TaskView> {
     let task = st.service.change_task(&user, id, args).await?;
-    Ok(Json(TaskView::new(task, st.service.timezone())))
+    Ok(Json(TaskView::new(task, &st.service)))
 }
 
 async fn act_on_task(st: &AppState, user: &User, id: i64, action: TaskAction) -> Answer<TaskView> {
     st.service.task_action(user, id, action).await?;
-    Ok(Json(TaskView::new(st.service.task(user, id).await?, st.service.timezone())))
+    Ok(Json(TaskView::new(st.service.task(user, id).await?, &st.service)))
 }
 
 /// Pause a task. A worker that it has started goes on.
@@ -485,7 +489,7 @@ async fn delete_task(
         (status = 422, description = "The thread has too many active tasks.", body = ErrorBody)))]
 async fn restore_task(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<TaskView> {
     let task = st.service.restore_task(&user, id).await?;
-    Ok(Json(TaskView::new(task, st.service.timezone())))
+    Ok(Json(TaskView::new(task, &st.service)))
 }
 
 /// The workers of a thread that are under way and the last 20 that have ended, the oldest first.
@@ -547,6 +551,39 @@ async fn decide(
 ) -> Result<StatusCode, ApiError> {
     st.service.decide(&user, id, decision.allow).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// At most 20 checks of answers and workers, the newest first. For the owner only, and only those of the
+/// owner's own runs.
+#[utoipa::path(get, path = "/checks", params(ChecksQuery),
+    responses((status = 200, body = Vec<CheckView>), (status = 403, body = ErrorBody)))]
+async fn checks(
+    ApiUser(user): ApiUser,
+    State(st): State<AppState>,
+    Query(query): Query<ChecksQuery>,
+) -> Answer<Vec<CheckView>> {
+    let (checks, _) = st.service.checks(&user, &query.filter(), query.before).await?;
+    Ok(Json(checks.into_iter().map(CheckView::from).collect()))
+}
+
+/// Say what the right answer to a check is. For an objective, that also sets the verdict of the worker if it is done.
+#[utoipa::path(put, path = "/checks/{id}/mark", params(("id" = i64, Path)), request_body = MarkCheck,
+    responses((status = 200, body = CheckView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 422, body = ErrorBody)))]
+async fn mark_check(
+    ApiUser(user): ApiUser,
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Sends(mark): Sends<MarkCheck>,
+) -> Answer<CheckView> {
+    Ok(Json(st.service.mark_check(&user, id, Some(mark.answer)).await?.into()))
+}
+
+/// Take your mark of a check back.
+#[utoipa::path(delete, path = "/checks/{id}/mark", params(("id" = i64, Path)),
+    responses((status = 200, body = CheckView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody)))]
+async fn unmark_check(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<CheckView> {
+    Ok(Json(st.service.mark_check(&user, id, None).await?.into()))
 }
 
 /// The server, its model servers and, for a thread, its context.

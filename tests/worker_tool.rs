@@ -71,13 +71,13 @@ async fn context(f: &Fixture, worker: i64) -> Option<String> {
 }
 
 async fn settle(f: &Fixture) {
-    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
 }
 
 /// What the keeper does with the workers it is told to stop.
 async fn stop(f: &Fixture) {
     loop {
-        let changes = f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+        let changes = f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
         if changes.stop.is_empty() {
             return;
         }

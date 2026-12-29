@@ -28,6 +28,8 @@ pub struct Settings {
     pub tools: BTreeMap<String, Permission>,
     pub workers: Workers,
     pub plain_calls: PlainCalls,
+    pub checks: Checks,
+    pub decision: Option<DecisionSettings>,
     /// With the built-in ones.
     #[serde(deserialize_with = "profiles")]
     pub profiles: BTreeMap<String, Profile>,
@@ -49,6 +51,8 @@ impl Default for Settings {
             tools: BTreeMap::new(),
             workers: Workers::default(),
             plain_calls: PlainCalls::default(),
+            checks: Checks::default(),
+            decision: None,
             profiles: built_in_profiles(),
         }
     }
@@ -75,14 +79,21 @@ fn base_url<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Url>, D::Error>
     address("app.backends.base_url", from)
 }
 
+fn decision_url<'de, D: Deserializer<'de>>(from: D) -> Result<Url, D::Error> {
+    parsed_address("app.decision.base_url", &String::deserialize(from)?)
+}
+
 fn searxng_url<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Url>, D::Error> {
     address("app.search.searxng_url", from)
 }
 
-/// The error of `Url` itself repeats the address, which can have a password in it, and does not name the setting.
 fn address<'de, D: Deserializer<'de>>(name: &str, from: D) -> Result<Option<Url>, D::Error> {
-    let parsed = Option::<String>::deserialize(from)?.map(|text| Url::parse(&text)).transpose();
-    parsed.map_err(|e| serde::de::Error::custom(format!("{name} is not a valid address ({e})")))
+    Option::<String>::deserialize(from)?.map(|text| parsed_address(name, &text)).transpose()
+}
+
+/// The error of `Url` itself repeats the address, which can have a password in it, and does not name the setting.
+fn parsed_address<E: serde::de::Error>(name: &str, text: &str) -> Result<Url, E> {
+    Url::parse(text).map_err(|e| E::custom(format!("{name} is not a valid address ({e})")))
 }
 
 fn default_context_size() -> u32 {
@@ -108,6 +119,8 @@ pub struct Roles {
     pub compaction: Vec<String>,
     /// Empty means the same as `base`.
     pub translation: Vec<String>,
+    /// Empty means the same as `base`.
+    pub checks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -190,6 +203,70 @@ pub struct PlainCalls {
     pub enabled: bool,
 }
 
+/// Which questions are asked after an answer.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Checks {
+    /// Whether an answer claims what did not happen.
+    pub answers: bool,
+    /// Whether a worker reached its objective.
+    pub workers: bool,
+    /// Whether the model is told what a check has found, and has one chance to put it right. Otherwise that is only
+    /// marked.
+    pub correct: bool,
+}
+
+impl Checks {
+    /// Which are on.
+    pub fn in_words(&self) -> String {
+        let which = match (self.answers, self.workers) {
+            (true, true) => "of answers and of workers",
+            (true, false) => "of answers only",
+            (false, true) => "of workers only",
+            (false, false) => return "off".to_owned(),
+        };
+        format!("{which}{}", if self.correct { "" } else { ", without corrections" })
+    }
+}
+
+impl Default for Checks {
+    fn default() -> Self {
+        Self { answers: true, workers: true, correct: true }
+    }
+}
+
+/// The model that gives probabilities for the questions of a check.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionSettings {
+    pub format: DecisionFormat,
+    #[serde(deserialize_with = "decision_url")]
+    pub base_url: Url,
+    pub api_key: Option<Secret>,
+    pub model: String,
+    /// Without it, its answers are only saved beside those of the language model.
+    #[serde(default)]
+    pub active: bool,
+    /// The evidence is shortened to this before it is sent.
+    #[serde(default = "default_context_chars")]
+    pub context_chars: usize,
+}
+
+fn default_context_chars() -> usize {
+    24000
+}
+
+const FEWEST_CONTEXT_CHARS: usize = 2000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionFormat {
+    /// `/v1/systemone` of llama.cpp and TypeSafe.
+    Systemone,
+    /// `/v1/decisions` of OpenAI.
+    Decisions,
+}
+
 /// What a worker is for, as far as its tools say so.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -244,6 +321,9 @@ impl Settings {
                     "app.search.searxng_url must not have a user name or password in it; leave that part out.",
                 );
             }
+        }
+        if let Some(decision) = &self.decision {
+            decision.validate()?;
         }
         let Limits { rounds, minutes, tokens } = self.limits;
         for (name, value) in [("rounds", u64::from(rounds)), ("minutes", u64::from(minutes)), ("tokens", tokens)] {
@@ -322,8 +402,10 @@ impl Settings {
         if self.roles.base.is_empty() {
             return refuse("Set app.roles.base to the name of a backend.");
         }
-        let Roles { base, compaction, translation } = &self.roles;
-        for (role, used) in [("base", base), ("compaction", compaction), ("translation", translation)] {
+        let Roles { base, compaction, translation, checks } = &self.roles;
+        for (role, used) in
+            [("base", base), ("compaction", compaction), ("translation", translation), ("checks", checks)]
+        {
             if let Some(name) = used.iter().find(|n| !names.contains(n.as_str())) {
                 return refuse(format!("app.roles.{role} names {name}, which is not in app.backends."));
             }
@@ -356,6 +438,24 @@ impl BackendConfig {
     }
 }
 
+impl DecisionSettings {
+    fn validate(&self) -> Result<(), Error> {
+        if !is_http(&self.base_url) {
+            return refuse("app.decision.base_url must start with http:// or https://.");
+        }
+        if has_login(&self.base_url) {
+            return refuse("app.decision.base_url must not have a user name or password in it; use api_key for a key.");
+        }
+        if self.model.trim().is_empty() {
+            return refuse("Set app.decision.model to the name of a model.");
+        }
+        if self.context_chars < FEWEST_CONTEXT_CHARS {
+            return refuse(format!("Set app.decision.context_chars to a number of at least {FEWEST_CONTEXT_CHARS}."));
+        }
+        Ok(())
+    }
+}
+
 fn is_http(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
 }
@@ -374,7 +474,9 @@ pub fn secrets(cfg: &OcConfig, settings: &Settings) -> Vec<String> {
     settings
         .backends
         .iter()
-        .filter_map(|b| b.api_key.as_ref())
+        .map(|b| &b.api_key)
+        .chain(settings.decision.as_ref().map(|d| &d.api_key))
+        .flatten()
         .chain(oidc)
         // Trimmed, as they are sent.
         .map(|s| s.expose().trim().to_owned())
@@ -390,7 +492,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn secrets_are_the_backend_keys_and_the_oidc_secret() {
+    fn secrets_are_the_keys_of_the_model_servers_and_the_oidc_secret() {
         let backend = |name: &str, api_key: Option<&str>| BackendConfig {
             name: name.into(),
             provider: Provider::Anthropic,
@@ -403,6 +505,14 @@ mod tests {
         };
         let settings = Settings {
             backends: vec![backend("a", Some(" key-a\n")), backend("b", None), backend("c", Some("  "))],
+            decision: Some(DecisionSettings {
+                format: DecisionFormat::Systemone,
+                base_url: "http://127.0.0.1:8080/v1".parse().unwrap(),
+                api_key: Some(Secret::new("key-d\n")),
+                model: "m".into(),
+                active: false,
+                context_chars: default_context_chars(),
+            }),
             ..Settings::default()
         };
         let mut cfg = OcConfig::default();
@@ -414,7 +524,7 @@ mod tests {
             auto_provision: false,
             display_name: "SSO".into(),
         });
-        assert_eq!(secrets(&cfg, &settings), ["key-a", "oidc-secret"]);
+        assert_eq!(secrets(&cfg, &settings), ["key-a", "key-d", "oidc-secret"]);
     }
 
     #[test]

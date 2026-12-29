@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+use kuang::config::{Checks, DecisionSettings, Roles, Settings};
+
 const BACKEND: &str = r#"
 [[app.backends]]
 name = "local"
@@ -69,6 +71,8 @@ fn a_role_must_name_a_configured_backend() {
     assert_refused(&toml, "app.roles.compaction names y, which is not in app.backends.");
     let toml = config("owner = \"alice\"", &format!("{BACKEND}translation = [\"z\"]\n"));
     assert_refused(&toml, "app.roles.translation names z, which is not in app.backends.");
+    let toml = config("owner = \"alice\"", &format!("{BACKEND}checks = [\"w\"]\n"));
+    assert_refused(&toml, "app.roles.checks names w, which is not in app.backends.");
 }
 
 #[test]
@@ -288,4 +292,83 @@ fn a_setting_of_the_workers_out_of_its_range_is_refused() {
         let toml = config("owner = \"alice\"", &format!("{BACKEND}\n[app.workers]\n{key} = {value}"));
         assert_refused(&toml, sentence);
     }
+}
+
+const DECISION: &str = r#"
+[app.decision]
+format = "systemone"
+base_url = "http://127.0.0.1:8080/v1"
+model = "kev-4b"
+"#;
+
+#[test]
+fn a_decision_model_is_optional_and_needs_only_its_format_address_and_model() {
+    let dir = tempdir();
+    let more = format!("{DECISION}api_key = \"k\"\nactive = true\ncontext_chars = 2000\n");
+    for decision in [DECISION.to_owned(), DECISION.replace("systemone", "decisions"), more] {
+        let checks = "[app.checks]\nanswers = false\nworkers = true\n";
+        let out = run(dir.path(), &config("owner = \"alice\"", &format!("{BACKEND}{checks}{decision}")));
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
+fn a_decision_model_that_cannot_be_asked_is_refused() {
+    for (from, to, sentence) in [
+        ("http://", "ftp://", "app.decision.base_url must start with http:// or https://."),
+        ("http://127.0.0.1", "localhost", "app.decision.base_url must start with http:// or https://."),
+        ("\"systemone\"", "\"system_two\"", "`systemone` or `decisions`"),
+        ("kev-4b", " ", "Set app.decision.model to the name of a model."),
+        ("model =", "context_chars = 1999\nmodel =", "Set app.decision.context_chars to a number of at least 2000."),
+        ("model =", "modell =", "modell"),
+        ("base_url = \"http://127.0.0.1:8080/v1\"\n", "", "base_url"),
+    ] {
+        let toml = config("owner = \"alice\"", &format!("{BACKEND}{}", DECISION.replace(from, to)));
+        assert_refused(&toml, sentence);
+    }
+}
+
+#[test]
+fn a_password_in_the_address_of_the_decision_model_is_refused_without_repeating_it() {
+    for (address, sentence) in [
+        ("http://me:hunter2@127.0.0.1", "app.decision.base_url must not have a user name or password in it"),
+        ("http://hunter2@127.0.0.1", "app.decision.base_url must not have a user name or password in it"),
+        ("http://me:hunter2@k.lan:99999", "app.decision.base_url is not a valid address (invalid port number)"),
+    ] {
+        let decision = DECISION.replace("http://127.0.0.1:8080", address);
+        let said = refusal(&config("owner = \"alice\"", &format!("{BACKEND}{decision}")));
+        assert!(said.contains(sentence), "{said}");
+        assert!(!said.contains("hunter2"), "{said}");
+    }
+}
+
+/// The example with all its settings switched on, which are comments there.
+fn example() -> toml::Table {
+    let is_key = |key: &str| key.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+    let is_setting = |text: &&str| text.starts_with('[') || text.split_once(" = ").is_some_and(|(key, _)| is_key(key));
+    let text: String = include_str!("../config.example.toml")
+        .lines()
+        .map(|line| format!("{}\n", line.strip_prefix("# ").filter(is_setting).unwrap_or(line)))
+        .collect();
+    // The files of the keys are not there.
+    text.replace("file://", "").parse().unwrap()
+}
+
+#[test]
+fn the_example_shows_the_settings_of_the_checks_with_their_defaults() {
+    let app = &example()["app"];
+    let keys: Vec<&str> = app["checks"].as_table().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["answers", "correct", "workers"]);
+    assert!(app["roles"].get("checks").is_some());
+    let shown: Settings = app.clone().try_into().unwrap();
+    assert_eq!(shown.checks, Checks::default());
+    assert_eq!(shown.roles.checks, Roles::default().checks);
+
+    let decision = app["decision"].as_table().unwrap().clone();
+    let keys: Vec<&str> = decision.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["active", "api_key", "base_url", "context_chars", "format", "model"]);
+    let needed = decision.into_iter().filter(|(key, _)| ["base_url", "format", "model"].contains(&key.as_str()));
+    let least: DecisionSettings = needed.collect::<toml::Table>().try_into().unwrap();
+    let shown = shown.decision.unwrap();
+    assert_eq!((shown.active, shown.context_chars), (least.active, least.context_chars));
 }

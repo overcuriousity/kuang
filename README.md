@@ -54,11 +54,63 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 - Kuang asks for your yes when a worker, a report or a text from elsewhere may be behind a task that a worker is to do. A task written after such a text is marked as from outside text.
 - A deleted task can be brought back on the Tasks page for 30 days.
 
-`/tasks` lists the tasks of a chat, and `/tasks pause 2` pauses one; `resume`, `complete` and `delete` work the same way.
+`/tasks` lists the tasks of a chat, and `/tasks pause 2` pauses one; `resume`, `complete` and `delete` work the same way. In the terminal, `kuang tasks` lists the active and the paused tasks of all chats; `--all` adds the completed ones, and `--json` is for scripts.
 
-### In the terminal
+## Checks
 
-`kuang tasks` lists the active and the paused tasks of all chats with the time each is due next. `--all` adds the completed ones, and `--json` is for scripts.
+A model can say that it has done what it has not. So a judge is asked about each answer whether it claims a worker, a reminder, a lookup, a written file or a command although no such call ended well, or promises something and stops. The model then gets one chance to put it right, or to say that it was right, and an answer that stays wrong is marked in the chat. A worker is judged by its objective, and its report says when that was not reached or not checked.
+
+- **Cost**: one more request to a model for nearly every answer and every worker, and at least two more for a correction. You read the answer before its check, but your next message waits for the end of the run: at most two minutes for a check, with the correction and its own check on top.
+- **Errors**: the judge is a model too, so it misses false claims and doubts true ones. How often is not known: it has not been measured with real models yet.
+- **Data**: the judge gets parts of the conversation. It is the model that also answers, unless `app.roles.checks` names another. What it was shown is saved with each check, so the database grows, and nothing deletes it yet.
+- `[app.checks]` turns the checks of answers and those of workers off. With `correct = false`, what they find is only marked, a repeated answer is left alone, and a worker is not sent back to its work.
+
+The Checks page, linked from the chat, lists what the judge has said. Mark there whether it was right, or how a worker really ended. A false alarm that you mark as wrong goes from the chat, and your marks are what the judges are measured by. The answers to guests are checked too, but are not on the page.
+
+### A decision model
+
+A decision model gives probabilities instead of text. `systemone` is the API of [TypeSafe](https://docs.typesafe.ai/api), which `llama-server` offers too, and `decisions` is that of [OpenAI](https://developers.openai.com/api/reference/resources/decisions/methods/create).
+
+```toml
+[app.decision]
+format = "systemone"  # or "decisions"
+base_url = "http://127.0.0.1:8090/v1"
+model = "kev-4b"
+```
+
+At first it is only asked beside the language model, which still decides. That is one more request for each check, with the same parts of the conversation. Once active, it decides a question only from a threshold on, which takes at least 50 examples of that question, 20 of them marked by you. For the objective of workers, it also takes at least five answers "not reached", with nine in ten of them right. This proposes thresholds, if the model separates the cases well enough, and saves them:
+
+```sh
+kuang --config config.toml eval checks --judge decision --save
+```
+
+Then add `active = true` and restart Kuang. Questions without a threshold stay with the language model. When the wording of a question changes, through a new version or a file of your own in `prompts/checks/` of the data directory, its threshold and your marks for it no longer count, and you have to mark again.
+
+### Measuring your models
+
+Both commands send many requests, and first say how much there is to do.
+
+```sh
+kuang --config config.toml eval checks
+kuang --config eval.toml eval tasks --checks both
+```
+
+The first counts how often each judge is right about the examples that come with Kuang, which a language model has written, and about the checks that you have marked. Where Kuang runs as a service, it prints the command that reaches the data of that.
+
+The second lets the model do twelve small tasks, with and without checks, and counts how many it gets right. It needs no data and does not run as root, so beside a service give it a configuration of your own, with a key that you can read:
+
+```toml
+[app]
+owner = "you"
+[[app.backends]]
+name = "local"
+provider = "openai"
+base_url = "http://127.0.0.1:11434/v1"
+# api_key = "file:///home/you/model-key"
+model = "qwen3:8b"
+[app.roles]
+base = ["local"]
+```
 
 ## Settings of a thread
 

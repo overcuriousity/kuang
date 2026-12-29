@@ -1,7 +1,9 @@
 //! All SQL lives here. Each change is saved before the engine acts on it.
 
+mod checks;
 mod clean_files;
 mod firing;
+mod measure;
 mod messages;
 mod runs;
 mod settings;
@@ -14,8 +16,10 @@ mod workers;
 
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
+pub use checks::*;
 pub use firing::*;
-pub(crate) use messages::answer;
+pub use measure::*;
+pub(crate) use messages::{answer, final_answer, first_answer_stands};
 pub(crate) use runs::STOPPED_WHILE_RUNNING;
 pub use settings::*;
 pub use settle::*;

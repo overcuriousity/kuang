@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET verdict = 'unknown' WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "fbae2db37dc452b6c13ea53b572064ea80c2d7a893ff91d8daa847144d0f874b"
+}

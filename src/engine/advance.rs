@@ -7,15 +7,16 @@ use time::OffsetDateTime;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{BackendConfig, ContextSettings, Limits, Workers};
+use crate::checks::{DecisionModel, Judges};
+use crate::config::{BackendConfig, Checks, ContextSettings, Limits, Workers};
 use crate::engine::answer::{CONTINUE, TEXT_CUT_OFF, asks_to_go_on};
 use crate::engine::prompt::{Prompts, TaskList, WorkerTexts, is_report};
 use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::llm::{NamedBackend, Pool, Request, estimate_input};
 use crate::store::{
-    Conversation, Message, Notice, Role, Run, RunKind, RunStatus, Step, StepStatus, Store, Summary, TaskFilter,
-    TaskStatus, ToolCall, Worker,
+    Conversation, Message, Notice, Question, Role, Run, RunKind, RunStatus, Step, StepStatus, Store, Summary,
+    TaskFilter, TaskStatus, ToolCall, Worker,
 };
 use crate::tools::Toolbox;
 use crate::tools::defs::{TASK, ToolDef};
@@ -43,6 +44,10 @@ pub struct EngineParts {
     pub compaction: Pool,
     /// Empty means the same as `base`.
     pub translation: Pool,
+    /// Who checks answers. Empty means the same as `base`.
+    pub judging: Pool,
+    pub judges: Judges,
+    pub checks: Checks,
     /// Every configured one, for threads that have one of their own.
     pub backends: Vec<Arc<NamedBackend>>,
     pub plain_calls: bool,
@@ -99,6 +104,10 @@ impl Engine {
         self.parts.path.tools()
     }
 
+    fn texts(&self) -> WorkerTexts {
+        WorkerTexts::new(&self.parts.checks)
+    }
+
     fn frame<'a>(&self, scope: &'a Scope, tasks: Option<TaskList>, time: OffsetDateTime) -> Frame<'a> {
         Frame { scope, base: self.base(scope), tools: self.parts.path.shown(scope), tasks, time }
     }
@@ -146,7 +155,7 @@ impl Engine {
             }
         }
         let tasks = self.active_tasks(scope, run.thread_id).await?;
-        if tasks.as_ref().is_some_and(|tasks| tasks.outside) {
+        if tasks.as_ref().is_some_and(|tasks| !tasks.outside.is_empty()) {
             self.parts.store.mark_outside(run.id).await?;
         }
         let listed = Listed { run: run.id, changed, tasks: tasks.clone() };
@@ -214,15 +223,15 @@ impl Engine {
         let conversation = store.context(&run).await?;
         let own = || conversation.messages.iter().filter(|message| message.run_id == run.id);
         // Before the limits, because nothing is missing from an answer that uses up the last of one.
-        let answered = own().next_back().is_some_and(|m| m.role == Role::Assistant && m.tool_calls.is_empty());
+        let answer = own().next_back().filter(|m| m.role == Role::Assistant && m.tool_calls.is_empty());
         // One that has nothing to say while its workers are open is not asked again before their report, or it would
         // soon fail and they would be stopped with it.
         let silent = own().next_back().is_some_and(|m| m.hidden && m.content == CONTINUE);
-        if (answered || silent) && scope.waits_for_workers() && store.open_children(run.id).await? {
+        if (answer.is_some() || silent) && scope.waits_for_workers() && store.open_children(run.id).await? {
             return self.wait_for_workers(&run).await;
         }
-        if answered {
-            return self.end(&run, RunStatus::Done, None).await;
+        if let Some(answer) = answer {
+            return self.finish(&run, &scope, &conversation, answer.id, cancel).await;
         }
         // Without its tools a worker could only make its result up.
         if let Some(profile) = scope.profile.as_deref().filter(|name| !self.parts.path.has_profile(name)) {
@@ -260,7 +269,8 @@ impl Engine {
         }
         // No call is open here. A text that was cut off is finished first, or its two parts would no longer be one.
         if !is_cut_off(own())
-            && (scope.waits_for_workers() && store.take_reports(run.id).await? || self.extend(&run, &scope).await?)
+            && (scope.waits_for_workers() && store.take_reports(run.id, &self.texts()).await?
+                || self.extend(&run, &scope).await?)
         {
             return self.standing(run.id).await;
         }
@@ -281,7 +291,7 @@ impl Engine {
         self.ask_model(&run, &frame, &conversation, cancel).await
     }
 
-    fn limit_reached(&self, run: &Run, scope: &Scope) -> Option<String> {
+    pub(super) fn limit_reached(&self, run: &Run, scope: &Scope) -> Option<String> {
         if let Some(worker) = &scope.worker {
             let extensions = self.most_extensions(worker);
             if extensions_needed(run, worker) > extensions {
@@ -307,6 +317,11 @@ impl Engine {
         Some(format!("Stopped after {limit} {unit}{plural}.{advice}"))
     }
 
+    /// Whether a worker can only go on if it is given more time.
+    pub(super) fn needs_extension(run: &Run, scope: &Scope) -> bool {
+        scope.worker.as_ref().is_some_and(|worker| extensions_needed(run, worker) > worker.extensions)
+    }
+
     /// One that has had more than the settings now allow keeps them.
     fn most_extensions(&self, worker: &Worker) -> u32 {
         self.parts.workers.extensions.max(worker.extensions)
@@ -322,7 +337,7 @@ impl Engine {
             return Ok(false);
         }
         let left = most - needed;
-        self.parts.store.extend(run.id, needed, WorkerTexts.extended(left)).await
+        self.parts.store.extend(run.id, needed, self.texts().extended(left)).await
     }
 
     /// For a worker that has answered while workers it started are still open or their report is still to be taken.
@@ -332,7 +347,7 @@ impl Engine {
         store.set_status(run.id, RunStatus::Waiting).await?;
         // The last of them may have ended before the run was set to wait, and then nobody would wake it again. In this
         // order, because their report can become due between the two.
-        if store.open_children(run.id).await? && !store.take_reports(run.id).await? {
+        if store.open_children(run.id).await? && !store.take_reports(run.id, &self.texts()).await? {
             return Ok(Advance::Waiting);
         }
         store.set_status(run.id, RunStatus::Running).await?;
@@ -362,7 +377,7 @@ impl Engine {
 
     pub(super) fn request_without_messages<'a>(&self, frame: &'a Frame<'_>, system: &'a str) -> Request<'a> {
         let max_tokens = frame.base.primary().max_tokens;
-        Request { system, messages: &[], tools: &frame.tools, max_tokens }
+        Request { system, messages: &[], tools: &frame.tools, max_tokens, schema: None }
     }
 
     pub(super) async fn end(&self, run: &Run, status: RunStatus, error: Option<&str>) -> Result<Advance, Error> {
@@ -370,8 +385,15 @@ impl Engine {
         self.standing(run.id).await
     }
 
-    /// Ends the run and says so, unless someone else has ended it, who then says it.
+    /// Ends the run and says so, unless someone else has ended it, who then says it. One whose answer was corrected does
+    /// not fail as long as its first answer stands.
     pub(super) async fn end_run(&self, run: &Run, status: RunStatus, error: Option<&str>) -> Result<(), Error> {
+        let (status, error) = if status == RunStatus::Failed && self.parts.store.first_answer_stands(run.id).await? {
+            tracing::warn!(run = run.id, reason = error, "a correction led to no answer, so the first one stands");
+            (RunStatus::Done, None)
+        } else {
+            (status, error)
+        };
         if self.parts.store.end_run(run.id, status, error).await? {
             self.send_ended(run, status, error);
         }
@@ -392,6 +414,16 @@ impl Engine {
     /// Says that the workers or tasks of the chat thread have changed.
     pub(crate) fn send_background(&self, thread: i64) {
         self.parts.events.send(Envelope { thread, run: 0, event: Event::Background });
+    }
+
+    /// For what has changed about an answer that may be long finished.
+    pub(crate) fn send_marked(&self, run: &Run, message: i64, questions: Vec<Question>) {
+        self.send(run, Event::Marked { message, questions });
+    }
+
+    /// Nothing when none is configured.
+    pub(crate) async fn decision_model(&self) -> Result<Option<DecisionModel>, Error> {
+        self.parts.judges.decision_model().await
     }
 
     pub(super) fn send_ended(&self, run: &Run, status: RunStatus, error: Option<&str>) {
@@ -419,6 +451,9 @@ impl Engine {
             | Event::ToolStarted { .. }
             | Event::ToolEnded { .. }
             | Event::ApprovalNeeded { .. }
+            | Event::Checking { .. }
+            | Event::Checked { .. }
+            | Event::Marked { .. }
             | Event::Background => {}
         }
         self.parts.events.send(Envelope { thread: run.thread_id, run: run.id, event });

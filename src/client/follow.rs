@@ -4,7 +4,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use super::http::{Event, Events, Heard, Run, RunStatus, Server, Step};
+use super::http::{self, Event, Events, Heard, Run, RunStatus, Server, Step};
 use super::terminal::{Screen, no_such_question, numbered_answer, typed_line, yes_or_no};
 use super::watch::{self, ASKER, Watch};
 use super::{Error, Outcome};
@@ -48,6 +48,10 @@ pub(super) struct Follower<'a> {
     /// When to look at the earlier runs again, after that alone has failed.
     earlier_at: Option<tokio::time::Instant>,
     earlier_patience: Patience,
+    /// The screen says that the last answer is being checked.
+    checking: bool,
+    /// The last message of which the screen says what a check has found.
+    doubted: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -113,6 +117,8 @@ impl<'a> Follower<'a> {
             deaf: false,
             earlier_at: None,
             earlier_patience: Patience::new(Instant::now()),
+            checking: false,
+            doubted: None,
         }
     }
 
@@ -383,6 +389,7 @@ impl<'a> Follower<'a> {
             }
             Event::DraftDropped => self.text.drop_draft(),
             Event::Reply { message, markdown } => {
+                self.checking = false;
                 if self.gap {
                     self.heard = Some(message);
                     return Ok(true);
@@ -411,10 +418,29 @@ impl<'a> Follower<'a> {
                 self.reach(step, Stage::Waiting, true, line);
                 return Ok(true);
             }
+            // After a gap the run says how the check stands.
+            Event::Checking | Event::Checked { .. } if self.gap => {}
+            Event::Checking => self.check(),
+            // Without a terminal only the last answer is shown, and that is not known yet.
+            Event::Checked { message, questions } if self.screen.live => self.doubt(message, http::doubt(&questions)),
+            Event::Checked { .. } => {}
             Event::Ended => return Ok(true),
             Event::Queued | Event::Started | Event::Background | Event::Unknown => {}
         }
         Ok(false)
+    }
+
+    fn check(&mut self) {
+        if !std::mem::replace(&mut self.checking, true) {
+            self.screen.under_way("Checking the answer");
+        }
+    }
+
+    fn doubt(&mut self, message: i64, doubt: Option<String>) {
+        if let Some(doubt) = doubt.filter(|_| self.doubted != Some(message)) {
+            self.doubted = Some(message);
+            self.screen.notice(&doubt);
+        }
     }
 
     /// Shows how far a call is, unless that is known already.
@@ -502,6 +528,9 @@ impl<'a> Follower<'a> {
             self.finish(outcome, run, answer)?;
             return Ok(Next::End(outcome));
         }
+        if run.steps.last().is_some_and(|step| step.kind == "check" && step.status == "started") {
+            self.check();
+        }
         let waiting = run.steps.iter().find(|step| waits(step));
         Ok(match waiting {
             Some(step) if self.question != Some(Asked { run: self.run, step: step.id }) => Next::Ask(step.id),
@@ -576,6 +605,9 @@ impl<'a> Follower<'a> {
                     self.screen.print_whole(answer)?;
                 }
                 self.screen.end_line();
+                if let Some(reply) = &run.reply {
+                    self.doubt(reply.message, reply.doubt());
+                }
             }
             Outcome::Failed => {
                 let sentence = run.error.as_deref().unwrap_or("The run failed; its page on the web says more.");

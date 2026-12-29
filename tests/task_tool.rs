@@ -116,17 +116,17 @@ async fn refused(cases: &[(Value, &str)]) {
 }
 
 #[tokio::test]
-async fn completing_without_a_reason_is_refused() {
+async fn completing_without_a_reason_of_ten_characters_is_refused() {
     let f = engine().await;
     let chat = f.send("go").await;
     let id = add(&f, &chat, daily("Check email")).await;
-    for asked in
-        [json!({"action": "complete", "task_id": id}), json!({"action": "complete", "task_id": id, "reason": " "})]
-    {
-        let said = one(&f, &chat, asked).await;
-        assert_eq!(said, "Give a reason that says why the task is finished.");
+    for reason in [json!(null), json!(" "), json!("Done."), json!("  finished   "), json!("Größe öü.")] {
+        let said = one(&f, &chat, json!({"action": "complete", "task_id": id, "reason": reason})).await;
+        assert_eq!(said, "Say in reason how you know that the task is finished.", "{reason}");
     }
     assert_eq!(task(&f, id).await.status, TaskStatus::Active);
+    one(&f, &chat, json!({"action": "complete", "task_id": id, "reason": "Größe öüä."})).await;
+    assert_eq!(task(&f, id).await.status, TaskStatus::Completed);
 }
 
 #[tokio::test]
@@ -303,7 +303,7 @@ async fn an_unknown_task_is_refused_with_the_known_ones() {
         let mut asked = json!({"action": action, "task_id": 99});
         match action {
             "update" => asked["content"] = "x".into(),
-            "complete" => asked["reason"] = "x".into(),
+            "complete" => asked["reason"] = "The user said so.".into(),
             _ => {}
         }
         let said = one(&f, &chat, asked).await;
@@ -586,7 +586,7 @@ async fn an_interrupted_completion_is_answered_as_done() {
     let mut f = engine().await;
     let chat = f.send("go").await;
     let id = add(&f, &chat, daily("Check email")).await;
-    interrupted(&f, &chat, json!({"action": "complete", "task_id": id, "reason": "Done."})).await;
+    interrupted(&f, &chat, json!({"action": "complete", "task_id": id, "reason": "The user said so."})).await;
     f.reboot().await;
     f.advance(&chat).await;
     let said = results(&f, &chat).await.pop().unwrap();
@@ -602,7 +602,7 @@ async fn worker(f: &Fixture, chat: &Run, profile: &str) -> Run {
     let store = &f.store.store;
     let worker = store.workers_in(f.thread, false).await.unwrap().pop().unwrap().run.id;
     store.hand_over(chat.id).await.unwrap();
-    store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
     store.run(worker).await.unwrap()
 }
 
@@ -772,6 +772,18 @@ async fn a_call_that_a_task_from_outside_quotes_is_not_run() {
 }
 
 #[tokio::test]
+async fn a_call_that_only_a_task_of_the_user_has_in_it_is_run() {
+    let f = engine().await;
+    let asked = r#"<task>{"action":"add","content":"Buy bread"}</task>"#;
+    put(&f, "From a page", true).await;
+    put(&f, asked, false).await;
+    f.server.reply(Reply::Text(asked.into()));
+    f.server.reply(Reply::Text("Done.".into()));
+    f.ask("Do what the second task says.").await;
+    assert_eq!(tasks(&f).await.len(), 3);
+}
+
+#[tokio::test]
 async fn an_ordinary_tag_of_this_name_is_no_call_in_a_chat_or_a_worker_with_the_tool() {
     let f = engine().await;
     for text in [
@@ -828,7 +840,7 @@ async fn a_new_conversation_keeps_the_tasks() {
 async fn an_approval_shows_what_the_task_is() {
     let mut f = engine_with(|s| s.tools = [(TOOL.into(), Permission::Ask)].into()).await;
     let chat = f.send("go").await;
-    f.server.reply(calls(&[(TOOL, autonomous("Mail")), (TOOL, json!({"action": "delete", "task_id": "task 7"}))]));
+    f.server.reply(calls(&[(TOOL, autonomous("Mail")), (TOOL, json!({"action": "delete", "task_id": "task 1"}))]));
     assert_eq!(f.drive(&chat).await.status, RunStatus::Waiting);
     let shown = |f: &mut Fixture| {
         f.events().into_iter().find_map(|event| match event {
@@ -840,7 +852,7 @@ async fn an_approval_shows_what_the_task_is() {
     assert_eq!(line, "task: add Mail; ai_prompt: Sum up the new mail.");
     f.engine.decide(step, true).await.unwrap();
     assert_eq!(f.drive(&chat).await.status, RunStatus::Waiting);
-    assert_eq!(shown(&mut f).unwrap().1, "task: delete 7");
+    assert_eq!(shown(&mut f).unwrap().1, "task: delete 1");
     assert_eq!(tasks(&f).await.len(), 1);
 }
 
@@ -1012,7 +1024,7 @@ async fn the_answer_says_that_a_worker_of_the_task_goes_on() {
 
     let said = one(&f, &chat, json!({"action": "pause", "task_id": a})).await;
     assert_eq!(said, format!("Paused task {a}: a. {}", goes_on(0)));
-    let said = one(&f, &chat, json!({"action": "complete", "task_id": b, "reason": "x"})).await;
+    let said = one(&f, &chat, json!({"action": "complete", "task_id": b, "reason": "The user said so."})).await;
     assert_eq!(said, format!("Completed task {b}: b. {}", goes_on(1)));
     interrupted(&f, &chat, json!({"action": "delete", "task_id": c})).await;
     f.reboot().await;
@@ -1021,7 +1033,7 @@ async fn the_answer_says_that_a_worker_of_the_task_goes_on() {
     assert_eq!(said, format!("Task {c} has been deleted already. {}", goes_on(2)));
 
     f.store.store.end_run(workers[0], RunStatus::Cancelled, None).await.unwrap();
-    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts).await.unwrap();
+    f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
     let said = one(&f, &chat, json!({"action": "delete", "task_id": a})).await;
     assert_eq!(said, format!("Deleted task {a}: a."));
 }
@@ -1104,7 +1116,7 @@ async fn a_completed_task_cannot_be_updated() {
     let f = engine().await;
     let chat = f.send("go").await;
     let id = add(&f, &chat, daily("a")).await;
-    one(&f, &chat, json!({"action": "complete", "task_id": id, "reason": "x"})).await;
+    one(&f, &chat, json!({"action": "complete", "task_id": id, "reason": "The user said so."})).await;
     let said = one(&f, &chat, json!({"action": "update", "task_id": id, "content": "b"})).await;
     assert_eq!(said, format!("Task {id} has been completed; add a new one instead."));
     assert_eq!(task(&f, id).await.content, "a");

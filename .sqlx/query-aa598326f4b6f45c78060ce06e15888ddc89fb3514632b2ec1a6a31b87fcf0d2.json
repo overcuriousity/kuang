@@ -1,0 +1,249 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.id AS \"id!\", c.run_id AS \"run_id!\", c.step_id AS \"step_id!\", message_id AS \"message_id!\",\n                      question AS \"question!: Question\", wording AS \"wording!\", e.text AS evidence,\n                      outside AS \"outside!: bool\", answer AS \"answer!: CheckAnswer\", judge AS \"judge: Judged\", backend,\n                      language_answer AS \"language_answer: CheckAnswer\",\n                      decision_answer AS \"decision_answer: CheckAnswer\", reason, decision_model,\n                      probabilities AS \"probabilities: Json<BTreeMap<String, f64>>\", corrected AS \"corrected!: bool\",\n                      mark AS \"mark: CheckAnswer\", marked_at AS \"marked_at: OffsetDateTime\",\n                      created_at AS \"created_at!: OffsetDateTime\"\n               FROM judged_checks c JOIN evidence e ON e.id = c.evidence_id WHERE c.id IN (\n                 SELECT id FROM judged_checks\n                 WHERE user_id = ?5 AND question IN (SELECT value FROM json_each(?1)) AND +id < ?2\n                 AND CASE ?3 WHEN 'flagged' THEN answer IN (SELECT value FROM json_each(?6))\n                             WHEN 'unknown' THEN answer = 'unknown'\n                             WHEN 'disagreeing' THEN language_answer <> 'unknown' AND language_answer <> decision_answer\n                             WHEN 'unmarked' THEN mark IS NULL\n                             WHEN 'marked' THEN mark IS NOT NULL\n                             ELSE 1 END\n                 ORDER BY +id DESC LIMIT ?4)\n               ORDER BY c.id DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "run_id!",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "step_id!",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "step_id"
+          }
+        }
+      },
+      {
+        "name": "message_id!",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "message_id"
+          }
+        }
+      },
+      {
+        "name": "question!: Question",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "question"
+          }
+        }
+      },
+      {
+        "name": "wording!",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "wording"
+          }
+        }
+      },
+      {
+        "name": "evidence",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "evidence",
+            "name": "text"
+          }
+        }
+      },
+      {
+        "name": "outside!: bool",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "answer!: CheckAnswer",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "answer"
+          }
+        }
+      },
+      {
+        "name": "judge: Judged",
+        "ordinal": 9,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "judge"
+          }
+        }
+      },
+      {
+        "name": "backend",
+        "ordinal": 10,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "backend"
+          }
+        }
+      },
+      {
+        "name": "language_answer: CheckAnswer",
+        "ordinal": 11,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "language_answer"
+          }
+        }
+      },
+      {
+        "name": "decision_answer: CheckAnswer",
+        "ordinal": 12,
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "name": "reason",
+        "ordinal": 13,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "name": "decision_model",
+        "ordinal": 14,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "decision_model"
+          }
+        }
+      },
+      {
+        "name": "probabilities: Json<BTreeMap<String, f64>>",
+        "ordinal": 15,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "probabilities"
+          }
+        }
+      },
+      {
+        "name": "corrected!: bool",
+        "ordinal": 16,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "corrected"
+          }
+        }
+      },
+      {
+        "name": "mark: CheckAnswer",
+        "ordinal": 17,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "mark"
+          }
+        }
+      },
+      {
+        "name": "marked_at: OffsetDateTime",
+        "ordinal": 18,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "marked_at"
+          }
+        }
+      },
+      {
+        "name": "created_at!: OffsetDateTime",
+        "ordinal": 19,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "aa598326f4b6f45c78060ce06e15888ddc89fb3514632b2ec1a6a31b87fcf0d2"
+}

@@ -216,11 +216,11 @@ fn shortening_never_splits_a_character() {
     assert_eq!(shorten("äö", 1), "ä\n[… 1 characters left out …]\n");
 }
 
-/// Runs `f` on a thread where the kernel seems to have no Landlock, as do the programs it starts.
-fn without_landlock<T: Send + 'static>(f: impl Future<Output = T> + Send + 'static) -> T {
+/// Runs `f` on a thread where the kernel seems to lack a call, also for the programs it starts.
+fn without<T: Send + 'static>(call: i64, f: impl Future<Output = T> + Send + 'static) -> T {
     let run = move || {
         let missing = SeccompAction::Errno(libc::ENOSYS.cast_unsigned());
-        let calls = BTreeMap::from([(libc::SYS_landlock_create_ruleset, Vec::new())]);
+        let calls = BTreeMap::from([(call, Vec::new())]);
         let arch = std::env::consts::ARCH.try_into().unwrap();
         let filter: BpfProgram =
             SeccompFilter::new(calls, SeccompAction::Allow, missing, arch).unwrap().try_into().unwrap();
@@ -231,8 +231,26 @@ fn without_landlock<T: Send + 'static>(f: impl Future<Output = T> + Send + 'stat
 }
 
 #[test]
+fn a_command_that_could_not_be_watched_counts_as_outside_content_because_it_may_have_run() {
+    let done = without(libc::SYS_pidfd_open, async {
+        tools().await.run("execute_shell", json!({"command": "sleep 5"})).await
+    });
+    assert!(done.text.starts_with("The command could not be watched: "), "{}", done.text);
+    assert!(!done.ok && done.outside);
+}
+
+#[tokio::test]
+async fn a_command_that_the_shell_never_got_is_not_said_to_have_run() {
+    // Longer than the kernel lets one argument be.
+    let command = format!("true {}", "x".repeat(200_000));
+    let done = tools().await.run("execute_shell", json!({"command": command})).await;
+    assert!(done.text.starts_with("The command could not be started: "), "{}", done.text);
+    assert!(!done.ok && !done.outside && !done.text.contains("exit code"), "{}", done.text);
+}
+
+#[test]
 fn only_the_web_tools_are_offered_where_nothing_can_be_confined() {
-    let (names, log) = without_landlock(async {
+    let (names, log) = without(libc::SYS_landlock_create_ruleset, async {
         let waits = Waits::record();
         let t = tools_with(&allowing(&[])).await;
         (t.names().iter().map(|n| (*n).to_owned()).collect::<Vec<_>>(), waits.text())

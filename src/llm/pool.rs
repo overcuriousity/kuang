@@ -77,6 +77,15 @@ impl Pool {
         Self { backends: std::iter::once(first).chain(others).cloned().collect() }
     }
 
+    pub fn configs(&self) -> impl Iterator<Item = &BackendConfig> {
+        self.backends.iter().map(|named| &named.config)
+    }
+
+    /// The name and the host of each backend.
+    pub fn hosts(&self) -> impl Iterator<Item = (&str, String)> {
+        self.backends.iter().map(|named| (named.config.name.as_str(), named.backend.host()))
+    }
+
     /// Must not be called on an empty pool.
     pub fn primary(&self) -> &BackendConfig {
         &self.backends[0].config
@@ -122,11 +131,12 @@ async fn ask(
     let req = Request { max_tokens: req.max_tokens.min(named.config.max_tokens), ..*req };
     let mut backoff = FIRST_WAIT;
     let mut waits = 0;
+    let mut refused = false;
     loop {
         let mut shown = false;
         let result = named
             .backend
-            .complete(&req, &mut |text: &str| {
+            .attempt(&req, &mut refused, &mut |text: &str| {
                 shown = true;
                 on(Progress::Delta(text));
             })

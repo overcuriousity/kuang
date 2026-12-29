@@ -1,12 +1,15 @@
 use oc_kit::OcError;
 use serde_json::Value;
-use sqlx::SqliteConnection;
 use sqlx::types::Json;
+use sqlx::{Sqlite, SqliteConnection, Transaction};
 use time::OffsetDateTime;
 
+use super::checks::keep_verdict_of_result;
 use super::messages::{self, insert};
 use super::threads::touch;
-use super::{NewMessage, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, Usage, Verdict};
+use super::{
+    CallResult, NewMessage, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, Usage, Verdict,
+};
 use crate::error::Error;
 
 const NOT_DONE: &str = "Not done: the run was stopped.";
@@ -17,7 +20,7 @@ pub(super) struct Closed {
     run: i64,
     thread: i64,
     /// The ids of the messages saved with the step, in order.
-    messages: Vec<i64>,
+    pub(super) messages: Vec<i64>,
 }
 
 impl Store {
@@ -168,13 +171,20 @@ impl Store {
         Ok(tried.is_some())
     }
 
-    /// Sets the verdict of the newest run that has ended, not counting those that were stopped before they began.
-    /// False when there is none.
+    /// Sets the verdict of the newest run that has ended, not counting those that were stopped before they began, or of
+    /// the one that has answered and is still being checked. False when there is none, and when its answer is being
+    /// corrected: the user has that one before them, but it is not the last word.
     pub async fn rate_last_run(&self, thread: i64, verdict: Verdict) -> Result<bool, Error> {
         let done = sqlx::query!(
-            "UPDATE runs SET verdict = ? WHERE id = (
-               SELECT MAX(id) FROM runs WHERE thread_id = ? AND status IN ('done','failed','cancelled')
-               AND EXISTS (SELECT 1 FROM steps WHERE run_id = runs.id))",
+            "UPDATE runs SET verdict = ?1 WHERE id = (
+               SELECT MAX(id) FROM runs r WHERE thread_id = ?2 AND EXISTS (SELECT 1 FROM steps WHERE run_id = r.id)
+               AND (status IN ('done','failed','cancelled') OR (status IN ('running','waiting') AND (
+                 EXISTS (SELECT 1 FROM steps WHERE run_id = r.id AND corrected)
+                 OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages
+                     WHERE thread_id = ?2 AND run_id = r.id ORDER BY id DESC LIMIT 1)))))
+             AND (status IN ('done','failed','cancelled')
+                  OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages
+                      WHERE thread_id = ?2 AND run_id = runs.id ORDER BY id DESC LIMIT 1))",
             verdict,
             thread
         )
@@ -374,6 +384,7 @@ impl Store {
             backend: None,
             usage: Usage::default(),
             outside: false,
+            corrected: false,
             started_at: now,
             ended_at: None,
         })
@@ -435,6 +446,34 @@ impl Store {
         self.steps_of(run, true).await
     }
 
+    /// What the calls of this tool in the run that have ended well have given, the last first.
+    pub async fn results_of(&self, run: i64, tool: &str) -> Result<Vec<CallResult>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT seq, input AS "input: Json<Value>", output AS "output!" FROM steps
+               WHERE run_id = ? AND kind = 'tool' AND name = ? AND status = 'done' AND output IS NOT NULL
+               ORDER BY seq DESC"#,
+            run,
+            tool
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let result = rows.into_iter().map(|row| CallResult { seq: row.seq, input: row.input.0, output: row.output });
+        Ok(result.collect())
+    }
+
+    /// The tool and input of each call of the run that has ended well after the step with this number.
+    pub async fn calls_done_after(&self, run: i64, seq: i64) -> Result<Vec<(String, Value)>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT name, input AS "input: Json<Value>" FROM steps
+               WHERE run_id = ? AND kind = 'tool' AND status = 'done' AND seq > ?"#,
+            run,
+            seq
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| (row.name, row.input.0)).collect())
+    }
+
     /// Every step of the run, in order.
     pub async fn steps(&self, run: i64) -> Result<Vec<Step>, Error> {
         self.steps_of(run, false).await
@@ -446,6 +485,7 @@ impl Store {
             r#"SELECT id AS "id!", run_id, seq, kind AS "kind: StepKind", status AS "status: StepStatus", name,
                       call_id, input AS "input: Json<Value>", why, output, backend, tokens_in AS "tokens_in: u32",
                       tokens_out AS "tokens_out: u32", outside AS "outside: bool",
+                      corrected AS "corrected: bool",
                       started_at AS "started_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM steps WHERE run_id = ?1 AND (NOT ?2 OR status IN ('waiting','approved','started')) ORDER BY seq"#,
             run,
@@ -527,15 +567,41 @@ impl Store {
     }
 
     /// Closes the run, its unfinished steps and its open tool calls. False when the run had already ended. Only a held
-    /// run can be skipped, and it cannot be done; false for these too.
+    /// run can be skipped, and it cannot be done; false for these too. Only a run that is done keeps its verdict, and
+    /// a worker only one on its result.
     pub async fn end_run(&self, run: i64, status: RunStatus, error: Option<&str>) -> Result<bool, Error> {
+        self.end_open_run(self.write().await?, run, status, error).await
+    }
+
+    /// Ends a run that somebody stops, and gives how, or nothing when it had already ended. While only the check of its
+    /// answer is under way, nothing is missing from it, so it is done.
+    pub async fn stop_run(&self, run: i64) -> Result<Option<RunStatus>, Error> {
+        let mut tx = self.write().await?;
+        let checking = sqlx::query!(
+            r#"SELECT s.id AS "id!" FROM steps s JOIN runs r ON r.id = s.run_id
+               WHERE s.run_id = ? AND r.kind <> 'worker' AND s.kind = 'check' AND s.ended_at IS NULL LIMIT 1"#,
+            run
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let status = if checking.is_some() { RunStatus::Done } else { RunStatus::Cancelled };
+        Ok(self.end_open_run(tx, run, status, None).await?.then_some(status))
+    }
+
+    async fn end_open_run(
+        &self,
+        mut tx: Transaction<'static, Sqlite>,
+        run: i64,
+        status: RunStatus,
+        error: Option<&str>,
+    ) -> Result<bool, Error> {
         if !status.has_ended() {
             return Err(Error::Impossible);
         }
         let now = OffsetDateTime::now_utc();
-        let mut tx = self.write().await?;
         let Some(ended) = sqlx::query!(
-            r#"UPDATE runs SET status = ?1, error = ?2, ended_at = ?3
+            r#"UPDATE runs SET status = ?1, error = ?2, ended_at = ?3,
+                               verdict = CASE ?1 WHEN 'done' THEN verdict ELSE 'unknown' END
                WHERE id = ?4 AND ((status = 'held' AND ?1 <> 'done')
                                   OR (status IN ('queued','running','waiting') AND ?1 <> 'skipped'))
                RETURNING thread_id, outside AS "outside: bool""#,
@@ -549,6 +615,11 @@ impl Store {
         else {
             return Ok(false);
         };
+        if status != RunStatus::Done {
+            sqlx::query!("UPDATE workers SET reason = NULL WHERE run_id = ?", run).execute(&mut *tx).await?;
+        } else if let Some(worker) = find(&mut tx, run).await?.filter(|run| run.kind == RunKind::Worker) {
+            keep_verdict_of_result(&mut tx, &worker).await?;
+        }
         let mut running = sqlx::query_scalar!(
             r#"SELECT call_id AS "call_id!" FROM steps
                WHERE run_id = ? AND kind = 'tool' AND status = 'started' AND ended_at IS NULL AND call_id IS NOT NULL"#,
@@ -606,6 +677,7 @@ pub(super) struct StepRow {
     pub(super) tokens_in: u32,
     pub(super) tokens_out: u32,
     pub(super) outside: bool,
+    pub(super) corrected: bool,
     pub(super) started_at: OffsetDateTime,
     pub(super) ended_at: Option<OffsetDateTime>,
 }
@@ -626,6 +698,7 @@ impl From<StepRow> for Step {
             backend: r.backend,
             usage: Usage { input: r.tokens_in, output: r.tokens_out },
             outside: r.outside,
+            corrected: r.corrected,
             started_at: r.started_at,
             ended_at: r.ended_at,
         }

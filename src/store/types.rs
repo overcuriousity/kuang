@@ -5,6 +5,8 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 
+use super::Flag;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +84,17 @@ pub enum StepStatus {
     Done,
     Failed,
     Unknown,
+}
+
+/// Whether a call with this end was carried out. `outside` says whether its output has content from outside.
+pub(crate) fn has_run(tool: &str, status: StepStatus, outside: bool) -> bool {
+    // A command that fails is one that ran if there is output of it, which is always from outside.
+    status == StepStatus::Done || tool == "execute_shell" && status == StepStatus::Failed && outside
+}
+
+/// As [`has_run`], and also when nobody knows.
+pub(crate) fn may_have_run(tool: &str, status: StepStatus, outside: bool) -> bool {
+    status == StepStatus::Unknown || has_run(tool, status, outside)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
@@ -162,6 +175,8 @@ pub struct Step {
     pub backend: Option<String>,
     pub usage: Usage,
     pub outside: bool,
+    /// It has checked an answer, and that was then corrected.
+    pub corrected: bool,
     pub started_at: OffsetDateTime,
     pub ended_at: Option<OffsetDateTime>,
 }
@@ -177,7 +192,18 @@ pub struct Message {
     pub call_id: Option<String>,
     pub hidden: bool,
     pub outside: bool,
+    /// Hidden, and says what was wrong with the answer before it.
+    pub correction: bool,
     pub created_at: OffsetDateTime,
+}
+
+/// What a call has given.
+#[derive(Debug, Clone)]
+pub struct CallResult {
+    /// The number of its step.
+    pub seq: i64,
+    pub input: Value,
+    pub output: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -198,6 +224,8 @@ pub struct Turn {
     /// Without what they gave back.
     pub steps: Vec<Step>,
     pub begins: Option<Beginning>,
+    /// What checks say of the answer that stands, so nothing of one that was corrected.
+    pub flags: Vec<Flag>,
 }
 
 /// Why the model no longer sees the messages before a turn.

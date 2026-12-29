@@ -92,6 +92,8 @@ pub(super) struct Screen {
     pub(super) live: bool,
     /// Whether somebody can see a question and answer it.
     pub(super) asks: bool,
+    /// Whether somebody can see what is said beside the answer.
+    seen: bool,
     colour: bool,
     cursor: Cursor,
 }
@@ -103,6 +105,7 @@ impl Screen {
         Self {
             live: io::stdout().is_terminal(),
             asks: shown && io::stdin().is_terminal(),
+            seen: shown,
             colour: shown && !set("NO_COLOR") && std::env::var_os("TERM").is_some_and(|term| term != "dumb"),
             cursor: Cursor::LineStart,
         }
@@ -143,6 +146,16 @@ impl Screen {
     pub(super) fn notice(&mut self, text: &str) {
         self.end_line();
         self.tell(&format!("{}\n", self.styled(Style::Dim, &format!("· {}", one_line(text)))));
+    }
+
+    /// What goes on now, for somebody who waits. A file would keep it when it is long over.
+    pub(super) fn under_way(&mut self, text: &str) {
+        if !self.seen {
+            return;
+        }
+        self.end_line();
+        self.tell(&self.styled(Style::Dim, &format!("· {text}")));
+        self.cursor = Cursor::InNotice;
     }
 
     pub(super) fn error(&mut self, sentence: &str) {

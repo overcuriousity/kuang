@@ -1,10 +1,10 @@
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
-use super::messages::MessageRow;
+use super::messages::{MessageRow, final_answer, first_answer_stands};
 use super::runs::StepRow;
 use super::{
-    Beginning, Message, Role, Run, RunKind, RunStatus, Step, StepKind, StepStatus, Store, ToolCall, Turn, Verdict,
+    Beginning, Flag, Message, Role, Run, RunKind, RunStatus, Step, StepKind, StepStatus, Store, ToolCall, Turn, Verdict,
 };
 use crate::error::Error;
 
@@ -42,7 +42,7 @@ impl Store {
             MessageRow,
             r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
                       tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
-                      outside AS "outside: bool", created_at AS "created_at: OffsetDateTime"
+                      outside AS "outside: bool", correction AS "correction: bool", created_at AS "created_at: OffsetDateTime"
                FROM messages WHERE run_id BETWEEN ? AND ? AND thread_id = ? AND role <> 'tool' ORDER BY run_id, id"#,
             first,
             last,
@@ -55,6 +55,7 @@ impl Store {
             r#"SELECT id AS "id!", run_id, seq, kind AS "kind: StepKind", status AS "status: StepStatus", name,
                       call_id, input AS "input: Json<serde_json::Value>", why, NULL AS "output: String", backend,
                       tokens_in AS "tokens_in: u32", tokens_out AS "tokens_out: u32", outside AS "outside: bool",
+                      corrected AS "corrected: bool",
                       started_at AS "started_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM steps WHERE run_id BETWEEN ? AND ? AND run_id IN (SELECT id FROM runs WHERE thread_id = ?)
                ORDER BY run_id, seq"#,
@@ -65,16 +66,23 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         let beginning = self.beginning(thread).await?;
+        let flags = self.flagged(&runs.iter().map(|run| run.id).collect::<Vec<_>>()).await?;
 
         let mut messages = messages.into_iter().map(Message::from).peekable();
         let mut steps = steps.into_iter().map(Step::from).peekable();
         Ok(runs
             .into_iter()
-            .map(|run| Turn {
-                messages: std::iter::from_fn(|| messages.next_if(|message| message.run_id <= run.id)).collect(),
-                steps: std::iter::from_fn(|| steps.next_if(|step| step.run_id <= run.id)).collect(),
-                begins: beginning.filter(|(first, _)| *first == run.id).map(|(_, why)| why),
-                run,
+            .map(|run| {
+                let messages: Vec<Message> =
+                    std::iter::from_fn(|| messages.next_if(|message| message.run_id <= run.id)).collect();
+                let steps: Vec<Step> = std::iter::from_fn(|| steps.next_if(|step| step.run_id <= run.id)).collect();
+                Turn {
+                    flags: standing(&flags, &messages, &steps),
+                    messages,
+                    steps,
+                    begins: beginning.filter(|(first, _)| *first == run.id).map(|(_, why)| why),
+                    run,
+                }
             })
             .collect())
     }
@@ -92,4 +100,15 @@ impl Store {
         .await?;
         Ok(row.map(|row| (row.id, if row.summarised { Beginning::Summarised } else { Beginning::StartedOver })))
     }
+}
+
+/// Those of the last answer in these messages of a run. While a correction is being written, the one before it stands,
+/// until a call has ended well.
+fn standing(flags: &[Flag], messages: &[Message], steps: &[Step]) -> Vec<Flag> {
+    let of_run = |flag: &&Flag| messages.iter().any(|message| message.id == flag.message);
+    if !flags.iter().any(|flag| of_run(&flag)) {
+        return Vec::new();
+    }
+    let answer = final_answer(messages.to_vec(), first_answer_stands(steps)).map(|answer| answer.message);
+    flags.iter().filter(|flag| Some(flag.message) == answer).copied().collect()
 }

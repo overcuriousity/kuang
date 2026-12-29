@@ -32,7 +32,7 @@
     <p class="oc-notice oc-notice--danger">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
     {%- endif %}
     {%- if steps %}
-    <p class="kg-steps"><a class="oc-link--data" id="steps-{{ id }}" href="/runs/{{ id }}">Steps</a></p>
+    <p class="kg-steps"><a class="oc-link--data" id="steps-{{ id }}" href="/runs/{{ id }}">Steps</a>{% if checking %}<span class="oc-muted">Checking the answer</span>{% endif %}</p>
     {%- endif %}
   </div>
 </div>

@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id AS \"run!\", r.outside AS \"outside: bool\", m.id AS \"message!\", t.user_id AS \"user!\"\n               FROM steps s JOIN runs r ON r.id = s.run_id JOIN threads t ON t.id = r.thread_id\n               JOIN messages m ON m.id = json_extract(s.input, '$.message') AND m.run_id = s.run_id\n               WHERE s.id = ? AND s.kind = 'check' AND m.role = 'assistant'",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "message!",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "user!",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "threads",
+            "name": "user_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "b25f70ecef7473132bd32df299628acf08c2d564ee922336b44790f20907c9df"
+}

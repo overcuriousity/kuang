@@ -7,6 +7,7 @@ pub mod llm;
 pub mod model_server;
 pub mod path;
 pub mod sandbox;
+pub mod server;
 pub mod tools;
 
 use std::net::SocketAddr;
@@ -16,7 +17,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{Request, Response, StatusCode, header};
-use kuang::config::{BackendConfig, Provider, Settings};
+use kuang::config::{BackendConfig, Checks, Provider, Settings};
 use kuang::state::AppState;
 use oc_kit::config::OcConfig;
 use tower::ServiceExt;
@@ -31,8 +32,10 @@ pub struct App {
     _place: sandbox::Place,
 }
 
+/// Without checks, which are on otherwise: their requests would take the replies that a test has queued for others.
 pub fn settings() -> Settings {
-    let mut s = Settings { owner: "alice".into(), ..Settings::default() };
+    let checks = Checks { answers: false, workers: false, ..Checks::default() };
+    let mut s = Settings { owner: "alice".into(), checks, ..Settings::default() };
     s.backends.push(BackendConfig {
         name: "local".into(),
         provider: Provider::Openai,

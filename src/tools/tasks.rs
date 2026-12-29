@@ -7,12 +7,12 @@ use time::OffsetDateTime;
 use crate::background::schedule::{LONGEST_INTERVAL, SHORTEST_INTERVAL, Schedule};
 use crate::background::when::{clock, moment};
 use crate::config::Settings;
-use crate::engine::prompt::{quoted, shown, zoned};
+use crate::engine::prompt::{WorkerTexts, quoted, shown, zoned};
 use crate::error::Error;
-use crate::store::{Added, AskedBy, NewTask, Task, TaskChange, TaskFilter, TaskMode, TaskStatus};
+use crate::store::{Added, AskedBy, Finding, NewTask, Task, TaskChange, TaskFilter, TaskMode, TaskStatus};
 use crate::tools::args::{coerce_args, wrong_args};
 use crate::tools::defs::{TASK, ToolDef};
-use crate::tools::path::{flat, without_marks};
+use crate::tools::path::{flat, without_headings, without_marks};
 use crate::tools::workers::{DEFAULT_PROFILE, profiles};
 use crate::tools::{Caller, MAX_CHARS, Refusal, ToolOutput, Toolbox, and, shorten, text_arg};
 
@@ -36,7 +36,9 @@ const FEWEST_CHARS: usize = 15;
 const NO_ACTION: &str = "Give action as one of add, update, complete, pause, resume, delete or list.";
 const NO_TASK_ID: &str = "Give task_id as the number of a task, such as 7.";
 const NO_CONTENT: &str = "Give content that says what the task is.";
-const NO_REASON: &str = "Give a reason that says why the task is finished.";
+const NO_REASON: &str = "Say in reason how you know that the task is finished.";
+/// In characters. A shorter one, such as `done`, says nothing.
+const SHORTEST_REASON: usize = 10;
 const NO_CHANGE: &str = "Say what is to change; give content, a time, execution_mode, ai_prompt or profile.";
 const NO_STATUS: &str = "Give status as one of active, paused, completed or all.";
 const NO_MODE: &str = "Give execution_mode as one of reminder, autonomous_notify or autonomous_silent.";
@@ -159,7 +161,10 @@ impl Asked {
                 }
                 Act::Update(edit)
             }
-            "complete" => Act::Complete(text("reason").ok_or(NO_REASON)?),
+            "complete" => {
+                let reason = text("reason").filter(|reason| reason.chars().count() >= SHORTEST_REASON);
+                Act::Complete(reason.ok_or(NO_REASON)?)
+            }
             "pause" => Act::Pause,
             "resume" => Act::Resume,
             _ => Act::Delete,
@@ -375,7 +380,7 @@ pub(super) fn name_profiles(defs: &mut [ToolDef], settings: &Settings) {
     let mut profile = profiles(settings, &usable);
     if profile["enum"].as_array().is_none_or(Vec::is_empty) {
         if let Some(properties) = def.parameters["properties"].as_object_mut() {
-            properties.remove("profile");
+            properties.shift_remove("profile");
         }
         return;
     }
@@ -396,7 +401,7 @@ impl Toolbox {
             Asked::Add(draft) => self.add_task(draft, thread, caller).await,
             Asked::List(filter) => {
                 let tasks = self.store.tasks_in(thread, filter).await?;
-                Ok(list(tasks, filter, &self.timezone))
+                Ok(list(tasks, filter, &self.timezone, &self.texts))
             }
             Asked::To(id, act) => self.act(id, act, thread, caller).await,
         }
@@ -545,7 +550,7 @@ impl Toolbox {
             (Act::Delete, _) => ("Deleted", store.delete_task(id).await?),
             (Act::Complete(_), TaskStatus::Completed) => return already("has been completed"),
             (_, TaskStatus::Completed | TaskStatus::Deleted) => {
-                return Err(Refusal::State(format!("Task {id} has been completed; add a new one instead.")));
+                return Err(completed(id));
             }
             (Act::Complete(reason), _) => ("Completed", store.complete_task(id, &reason, outside).await?),
             (Act::Pause, TaskStatus::Paused) => return already("is paused"),
@@ -584,6 +589,11 @@ impl Toolbox {
         }
         .into())
     }
+}
+
+/// Such a task can only be deleted.
+pub(super) fn completed(id: i64) -> Refusal {
+    Refusal::State(format!("Task {id} has been completed; add a new one instead."))
 }
 
 fn blank(text: &str) -> bool {
@@ -650,7 +660,7 @@ pub(crate) fn standing(task: &Task, timezone: &str) -> String {
     text
 }
 
-pub(crate) fn list(mut tasks: Vec<Task>, filter: TaskFilter, timezone: &str) -> ToolOutput {
+pub(crate) fn list(mut tasks: Vec<Task>, filter: TaskFilter, timezone: &str, texts: &WorkerTexts) -> ToolOutput {
     if tasks.is_empty() {
         let status = match filter {
             TaskFilter::All => String::new(),
@@ -664,7 +674,7 @@ pub(crate) fn list(mut tasks: Vec<Task>, filter: TaskFilter, timezone: &str) -> 
     tasks.truncate(MOST_LISTED);
     let mut chars = TEXT_CHARS;
     let text = loop {
-        let mut lines: Vec<String> = tasks.iter().map(|task| listed(task, timezone, chars)).collect();
+        let mut lines: Vec<String> = tasks.iter().map(|task| listed(task, timezone, texts, chars)).collect();
         if more > 0 {
             lines.push(format!("… and {more} more."));
         }
@@ -682,7 +692,7 @@ pub(crate) fn list(mut tasks: Vec<Task>, filter: TaskFilter, timezone: &str) -> 
 }
 
 /// With so many characters of each of its texts.
-fn listed(task: &Task, timezone: &str, chars: usize) -> String {
+fn listed(task: &Task, timezone: &str, texts: &WorkerTexts, chars: usize) -> String {
     let text = |text: &str| {
         let text = flat(text);
         let cut = text.char_indices().nth(chars).map(|(end, _)| format!("{}…", &text[..end]));
@@ -705,7 +715,11 @@ fn listed(task: &Task, timezone: &str, chars: usize) -> String {
         lines.push(format!("Fired {} {times}, last on {}.", task.fired, local(last, timezone)));
     }
     if let Some(result) = &task.last_result {
-        let result = format!("Last result: {}", text(result));
+        // The mark around the whole list is that of the reason too.
+        let finding = task.finding.clone().map(|finding| Finding { outside: false, ..finding });
+        let heading = finding.and_then(|finding| texts.heading(&finding));
+        let heading = heading.map(|heading| format!("{heading} ")).unwrap_or_default();
+        let result = format!("Last result: {heading}{}", without_headings(&text(result)));
         match lines.last_mut().filter(|_| task.fired > 0) {
             Some(line) => line.push_str(&format!(" {result}")),
             None => lines.push(result),

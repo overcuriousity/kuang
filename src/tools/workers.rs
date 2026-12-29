@@ -6,10 +6,11 @@ use time::{Duration, OffsetDateTime};
 use crate::background::when::moment;
 use crate::config::Settings;
 use crate::engine::INTERRUPTED;
-use crate::store::{Asker, Known, NewWorker, Parent, RunStatus, Spawned, StepKind, Which};
+use crate::engine::prompt::WorkerTexts;
+use crate::store::{Asker, Known, NewWorker, Parent, RunStatus, Spawned, StepKind, Verdict, Which};
 use crate::tools::args::{WORKER, reference};
 use crate::tools::defs::{ToolDef, WORKER_DELEGATION};
-use crate::tools::path::{marked, one_line, without_marks};
+use crate::tools::path::{flat, marked, one_line, without_marks};
 use crate::tools::{Caller, Refusal, ToolOutput, Toolbox, and, text_arg};
 
 pub(crate) const DEFAULT_PROFILE: &str = "full_worker";
@@ -182,7 +183,7 @@ impl Toolbox {
         let known = self.store.known_workers(asker).await?;
         match asked {
             Asked::Spawn(order) => self.spawn(order, caller, thread, &known).await,
-            Asked::Status => Ok(status(&known, now)),
+            Asked::Status => Ok(status(&known, now, &self.texts)),
             Asked::Cancel(which) => self.cancel(which, thread, &known).await,
         }
     }
@@ -314,7 +315,7 @@ fn recent(known: &[Known]) -> Vec<&Known> {
 }
 
 /// The open ones and the last that have ended.
-pub(crate) fn status(known: &[Known], now: OffsetDateTime) -> ToolOutput {
+pub(crate) fn status(known: &[Known], now: OffsetDateTime, texts: &WorkerTexts) -> ToolOutput {
     let recent = recent(known);
     if recent.is_empty() {
         return ToolOutput::done(NO_WORKERS);
@@ -324,13 +325,29 @@ pub(crate) fn status(known: &[Known], now: OffsetDateTime) -> ToolOutput {
         format!(
             "Worker {}, {}, asked for {} ago: {objective}",
             worker.worker,
-            state(worker.status),
+            result(worker, texts),
             age(now - worker.created_at)
         )
     };
     let lines: Vec<String> = recent.iter().map(line).collect();
     // An objective may have been written with outside content in view.
     ToolOutput { text: lines.join("\n"), ok: true, outside: recent.iter().any(|worker| worker.outside) }
+}
+
+/// As [`state`], with what the check of the result has found. The words in capitals are those of the reports.
+fn result(worker: &Known, texts: &WorkerTexts) -> String {
+    if worker.status != RunStatus::Done {
+        return state(worker.status).to_owned();
+    }
+    let reason =
+        worker.reason.as_deref().map(|reason| format!(" ({})", without_marks(flat(reason).trim_end_matches('.'))));
+    let reason = reason.unwrap_or_default();
+    match worker.verdict {
+        Verdict::Unknown if texts.checks => "done, NOT CHECKED".to_owned(),
+        Verdict::Met | Verdict::Unknown => "done".to_owned(),
+        Verdict::NotMet => format!("NOT CONFIRMED{reason}"),
+        Verdict::Blocked => format!("BLOCKED{reason}"),
+    }
 }
 
 fn state(status: RunStatus) -> &'static str {

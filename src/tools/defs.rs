@@ -165,7 +165,7 @@ pub fn defs() -> Vec<ToolDef> {
                     },
                     "content": text("What the task is, for add and update. A reminder gives it to the user word for word."),
                     "task_id": number("Number of the task, for update, complete, pause, resume and delete."),
-                    "reason": text("Required for complete: what shows that the task is truly finished."),
+                    "reason": text("Required for complete: how you know that the task is truly finished, in at least 10 characters."),
                     "status": {
                         "type": "string",
                         "enum": ["active", "paused", "completed", "all"],

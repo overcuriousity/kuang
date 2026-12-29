@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT CASE WHEN status = 'unknown' THEN output END AS given_up FROM steps\n           WHERE run_id = ? AND kind = 'check' ORDER BY seq DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "given_up",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "a6f63ac5ec64a3bccba664ca9718f217c884e6002ad872561837bcbc355222df"
+}

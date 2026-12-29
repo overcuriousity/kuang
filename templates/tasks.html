@@ -87,6 +87,12 @@
         {%- if let Some(prompt) = task.prompt %}
         <details><summary>What the worker does</summary><p class="kg-text">{{ prompt }}</p></details>
         {%- endif %}
+        {%- if let Some(finding) = task.finding %}
+        <p class="kg-facts oc-secondary"><span>Objective of the last result: {{ finding.words }}</span> <a class="oc-link--data" href="/runs/{{ finding.worker }}">Worker {{ finding.worker }}</a></p>
+        {%- if let Some(reason) = finding.reason %}
+        <p class="kg-text oc-secondary">Reason: {{ reason }}</p>
+        {%- endif %}
+        {%- endif %}
         {%- if let Some(result) = task.result %}
         <details><summary>Last result{% if let Some(last) = task.last %}, from {{ last }}{% endif %}</summary><div class="oc-prose kg-reply">{{ result }}</div></details>
         {%- else if let Some(last) = task.last %}

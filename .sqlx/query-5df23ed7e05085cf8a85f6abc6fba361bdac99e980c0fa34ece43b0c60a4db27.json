@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM runs WHERE status IN ('queued','running','waiting'))\n               OR EXISTS (\n                 SELECT 1 FROM runs r JOIN workers w ON w.run_id = r.id\n                 WHERE r.status = 'held' AND (w.not_before IS NULL OR julianday(w.not_before) <= julianday(?1))\n                 AND NOT EXISTS (SELECT 1 FROM worker_needs n JOIN runs o ON o.id = n.needs\n                                 WHERE n.run_id = r.id AND o.status IN ('held','queued','running','waiting')))\n               -- Its report is still to come.\n               OR EXISTS (\n                 SELECT 1 FROM workflows f WHERE f.status = 'open' AND NOT EXISTS (\n                   SELECT 1 FROM workers w JOIN runs r ON r.id = w.run_id\n                   WHERE w.workflow_id = f.id AND r.status IN ('held','queued','running','waiting')))\n               OR EXISTS (SELECT 1 FROM tasks WHERE status = 'active' AND julianday(next_at) <= julianday(?1))\n               AS \"busy!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "busy!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5df23ed7e05085cf8a85f6abc6fba361bdac99e980c0fa34ece43b0c60a4db27"
+}

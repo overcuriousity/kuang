@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET verdict = ?1 WHERE id = (\n               SELECT MAX(id) FROM runs r WHERE thread_id = ?2 AND EXISTS (SELECT 1 FROM steps WHERE run_id = r.id)\n               AND (status IN ('done','failed','cancelled') OR (status IN ('running','waiting') AND (\n                 EXISTS (SELECT 1 FROM steps WHERE run_id = r.id AND corrected)\n                 OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages\n                     WHERE thread_id = ?2 AND run_id = r.id ORDER BY id DESC LIMIT 1)))))\n             AND (status IN ('done','failed','cancelled')\n                  OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages\n                      WHERE thread_id = ?2 AND run_id = runs.id ORDER BY id DESC LIMIT 1))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "03912a839ce2e6b3598c41a34645d251b72b1ad29c32c86a2b9ec1ab5d8f3122"
+}

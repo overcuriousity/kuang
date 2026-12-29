@@ -2,10 +2,13 @@ use std::fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::time::Duration;
 
 use oc_kit::OcError;
 use rustix::fs::{Access, access};
 use sqlx::SqlitePool;
+use sqlx::migrate::Migrator;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::error::Error;
 
@@ -121,8 +124,49 @@ pub async fn open(data_dir: &Path) -> Result<SqlitePool, Error> {
     create_database(data_dir)?;
     let pool = oc_kit::db::connect(data_dir, FILE).await?;
     oc_kit::db::migrate_kit(&pool).await?;
+    migrations().run(&pool).await.map_err(OcError::internal)?;
+    Ok(pool)
+}
+
+fn migrations() -> Migrator {
     let mut app = sqlx::migrate!("./migrations");
     app.set_ignore_missing(true);
-    app.run(&pool).await.map_err(OcError::internal)?;
+    app
+}
+
+/// What a command may do with a database that a server may be using.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    Read,
+    Write,
+}
+
+/// Opens a database that is there, without bringing it up to date. Refused if it is not that of this version.
+pub async fn open_as_it_is(data_dir: &Path, usage: Use) -> Result<SqlitePool, Error> {
+    let options = SqliteConnectOptions::new()
+        .filename(data_dir.join(FILE))
+        .read_only(usage == Use::Read)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
+    let applied: Vec<i64> =
+        sqlx::query_scalar!(r#"SELECT version AS "version!" FROM _sqlx_migrations WHERE success ORDER BY version"#)
+            .fetch_all(&pool)
+            .await?;
+    let migrations = migrations();
+    let own: Vec<i64> = migrations.iter().map(|migration| migration.version).collect();
+    let data = data_dir.display();
+    if own.iter().any(|version| !applied.contains(version)) {
+        return Err(Error::Config(format!(
+            "The database in {data} is from an older version of Kuang; start the server of this version once, which \
+             brings it up to date."
+        )));
+    }
+    // The migrations of the kit have small numbers.
+    if applied.last() > own.last() {
+        return Err(Error::Config(format!(
+            "The database in {data} is from a newer version of Kuang; run the command with the program of the server."
+        )));
+    }
     Ok(pool)
 }

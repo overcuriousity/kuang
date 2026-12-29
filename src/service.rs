@@ -14,15 +14,17 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::background::keeper::{Keeper, KeeperParts};
+use crate::checks::DecisionModel;
 use crate::commands::{self, Command, Input, TaskAction};
-use crate::config::Settings;
-use crate::engine::prompt::Prompts;
+use crate::config::{Checks, Settings};
+use crate::engine::prompt::{Prompts, WorkerTexts};
 use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
 use crate::llm::NamedBackend;
 use crate::store::{
-    Answer, Asker, Known, Message, NewMessage, Origin, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus,
-    Store, Task, TaskFilter, TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer,
+    Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, Known, Message, NewMessage, Origin, Role,
+    Run, RunStatus, Setting, SettingName, Step, StepStatus, Store, Task, TaskFilter, TaskStatus, Thread,
+    ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer, first_answer_stands,
 };
 use crate::tools::path::{Envelope, marked};
 use crate::tools::tasks::{self, Act};
@@ -33,6 +35,8 @@ const NAME_CHARS: usize = 100;
 /// How many messages or runs one request for a thread gives.
 pub const MESSAGE_PAGE: u32 = 200;
 const TURN_PAGE: u32 = 50;
+/// How many checks one request gives.
+pub const CHECK_PAGE: u32 = 20;
 /// Of the workers in a list.
 const LAST_ENDED: u32 = 20;
 const OWNER_ONLY: &str = "This command is for the owner only.";
@@ -63,6 +67,7 @@ pub struct Status {
     pub backends: Vec<BackendStatus>,
     /// Why commands are off, if they are.
     pub shell: Result<(), String>,
+    pub checks: Checks,
     /// Of the thread asked for, in tokens; zero without one.
     pub context_used: u32,
     pub context_size: u32,
@@ -74,8 +79,12 @@ pub struct Status {
 pub struct RunDetail {
     pub run: Run,
     pub steps: Vec<Step>,
-    /// The answer of the run, as far as the model has given it.
+    /// Why a worker has its verdict, as in [`Service::worker`].
+    pub reason: Option<String>,
+    /// The answer of the run, as far as the model has given it. Nothing while it is being corrected.
     pub reply: Option<Answer>,
+    /// What checks say of that answer.
+    pub flags: Vec<Flag>,
 }
 
 #[derive(Debug, Clone)]
@@ -435,10 +444,20 @@ impl Service {
         self.with_approvals(self.parts.store.recent_workers(thread, 0).await?).await
     }
 
-    /// Nothing when the run is not one of a worker.
+    /// Nothing when the run is not one of a worker. The reason for its verdict is left out as [`Service::tells`] says.
     pub async fn worker(&self, user: &User, run: i64) -> Result<Option<Worker>, Error> {
         self.parts.store.owned_run(user.id, run).await?;
-        self.parts.store.worker(run).await
+        Ok(self.parts.store.worker(run).await?.map(|worker| self.told(worker)))
+    }
+
+    /// Whether a verdict on the result of a worker, and the reason for it, say anything to the owner.
+    pub fn tells(&self, status: RunStatus, verdict: Verdict) -> bool {
+        status == RunStatus::Done && (verdict != Verdict::Unknown || self.parts.settings.checks.workers)
+    }
+
+    fn told(&self, worker: Worker) -> Worker {
+        let tells = self.tells(worker.run.status, worker.run.verdict);
+        Worker { reason: worker.reason.filter(|_| tells), ..worker }
     }
 
     /// What a worker that has ended has answered, or written last.
@@ -467,7 +486,7 @@ impl Service {
                 _ => Vec::new(),
             };
             steps.retain(|step| step.status == StepStatus::Waiting);
-            details.push(WorkerDetail { worker, approval: steps.pop() });
+            details.push(WorkerDetail { worker: self.told(worker), approval: steps.pop() });
         }
         Ok(details)
     }
@@ -520,8 +539,72 @@ impl Service {
         // The run first: an answer is saved before its run ends, so a run that is done is never without it.
         let run = store.owned_run(user.id, run).await?;
         let steps = store.steps(run.id).await?;
-        let reply = answer(store.run_messages(&run).await?);
-        Ok(RunDetail { run, steps, reply })
+        let messages = store.run_messages(&run).await?;
+        // Whoever follows a run relies on there being none while a second answer is written.
+        let reply =
+            if run.status.has_ended() { final_answer(messages, first_answer_stands(&steps)) } else { answer(messages) };
+        let reason = store.worker(run.id).await?.and_then(|worker| self.told(worker).reason);
+        let mut flags = store.flagged(&[run.id]).await?;
+        flags.retain(|flag| reply.as_ref().is_some_and(|reply| reply.message == flag.message));
+        Ok(RunDetail { run, steps, reason, reply, flags })
+    }
+
+    /// At most [`CHECK_PAGE`] of the checks of the owner's own runs that are older than the check `before`, the newest
+    /// first, and whether there are older ones.
+    pub async fn checks(
+        &self,
+        user: &User,
+        filter: &CheckFilter,
+        before: Option<i64>,
+    ) -> Result<(Vec<Check>, bool), Error> {
+        self.check_owner(user)?;
+        let mut checks = self.parts.store.checks(user.id, filter, before, CHECK_PAGE + 1).await?;
+        let older = checks.len() > CHECK_PAGE as usize;
+        checks.truncate(CHECK_PAGE as usize);
+        Ok((checks, older))
+    }
+
+    pub async fn check(&self, user: &User, id: i64) -> Result<Check, Error> {
+        self.check_owner(user)?;
+        self.parts.store.check(user.id, id).await?.ok_or(Error::Kit(OcError::NotFound))
+    }
+
+    pub async fn check_counts(&self, user: &User) -> Result<Vec<CheckCount>, Error> {
+        self.check_owner(user)?;
+        self.parts.store.check_counts(user.id).await
+    }
+
+    /// Those of a run, which a guest has too, and the step that has led to a correction.
+    pub async fn checks_in(&self, user: &User, run: i64) -> Result<(Vec<Found>, Option<i64>), Error> {
+        self.parts.store.owned_run(user.id, run).await?;
+        Ok((self.parts.store.checks_in(run).await?, self.parts.store.correcting_step(run).await?))
+    }
+
+    /// Nothing when none is configured.
+    pub async fn decision_model(&self, user: &User) -> Result<Option<DecisionModel>, Error> {
+        self.check_owner(user)?;
+        self.parts.engine.decision_model().await
+    }
+
+    /// Says what the right answer to a check is, or takes that back, and tells the chat.
+    pub async fn mark_check(&self, user: &User, id: i64, mark: Option<CheckAnswer>) -> Result<Check, Error> {
+        let check = self.check(user, id).await?;
+        let (parts, user) = (self.parts.clone(), user.id);
+        to_the_end(async move {
+            let ServiceParts { store, engine, .. } = &*parts;
+            store.mark_check(user, id, mark).await?;
+            let run = store.run(check.run_id).await?;
+            match store.worker(run.id).await? {
+                Some(worker) => engine.send_background(worker.thread),
+                None => {
+                    let flags = store.flagged(&[run.id]).await?;
+                    let left = flags.iter().filter(|flag| flag.message == check.message_id);
+                    engine.send_marked(&run, check.message_id, left.map(|flag| flag.question).collect());
+                }
+            }
+            store.check(user, id).await?.ok_or(Error::Kit(OcError::NotFound))
+        })
+        .await
     }
 
     /// Queues a message, or carries out a command.
@@ -637,6 +720,7 @@ impl Service {
             } else {
                 Err("Commands are for the owner only.".into())
             },
+            checks: parts.settings.checks.clone(),
             context_used,
             context_size,
             open_runs: parts.store.open_run_count(user.id).await?,
@@ -683,7 +767,10 @@ impl Service {
                 self.check_owner(user)?;
                 match commands::workers_to_cancel(&rest).map_err(unprocessable)? {
                     Some(which) => self.cancel_worker(user, thread, which).await?,
-                    None => workers::status(&self.workers(user, thread).await?, OffsetDateTime::now_utc()).text,
+                    None => {
+                        let texts = WorkerTexts::new(&self.parts.settings.checks);
+                        workers::status(&self.workers(user, thread).await?, OffsetDateTime::now_utc(), &texts).text
+                    }
                 }
             }
             Command::Set(rest) => self.set_command(user, thread, &rest).await?,
@@ -707,7 +794,10 @@ impl Service {
             if tasks.is_empty() {
                 return Ok("There are no active or paused tasks in this thread.".into());
             }
-            return Ok(tasks::list(tasks, TaskFilter::All, &self.parts.settings.timezone).text);
+            let settings = &self.parts.settings;
+            return Ok(
+                tasks::list(tasks, TaskFilter::All, &settings.timezone, &WorkerTexts::new(&settings.checks)).text
+            );
         };
         match self.task_action(user, task, action).await {
             Err(Error::Kit(OcError::NotFound)) => {
@@ -779,6 +869,7 @@ impl fmt::Display for Status {
             writeln!(f, "Backend {name}: {model}, {}", if *reachable { "reachable" } else { "not reachable" })?;
         }
         writeln!(f, "Shell: {}", self.shell.as_ref().map_or_else(String::as_str, |()| "available"))?;
+        writeln!(f, "Checks: {}", self.checks.in_words())?;
         writeln!(f, "Context: {} of {} tokens", self.context_used, self.context_size)?;
         write!(f, "Open runs: {}", self.open_runs)
     }

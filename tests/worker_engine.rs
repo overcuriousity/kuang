@@ -46,7 +46,7 @@ async fn settle(f: &Fixture) -> Changes {
 }
 
 async fn settle_at(f: &Fixture, at: OffsetDateTime) -> Changes {
-    f.store.store.settle(at, &WorkerTexts).await.unwrap()
+    f.store.store.settle(at, &WorkerTexts::default()).await.unwrap()
 }
 
 /// Spawned by the run, handed over and released.

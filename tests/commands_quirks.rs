@@ -96,6 +96,7 @@ async fn status_names_every_backend_without_its_key_and_without_using_tokens() {
         "Backend silent: model-silent, not reachable".into(),
         "Backend claude: model-claude, reachable".into(),
         format!("Shell: {shell}"),
+        "Checks: off".into(),
         format!("Context: {used} of 32768 tokens"),
         "Open runs: 1".into(),
     ];

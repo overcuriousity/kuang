@@ -10,7 +10,7 @@ use crate::background::schedule::Schedule;
 use crate::engine::scope::Scope;
 use crate::store::{Run, RunKind, Task, TaskMode, TaskStatus};
 use crate::tools::path::flat;
-use crate::tools::tasks::{Act, Asked, NOT_POSSIBLE, mode_name};
+use crate::tools::tasks::{Act, Asked, NOT_POSSIBLE, completed, mode_name};
 use crate::tools::workers::DEFAULT_PROFILE;
 use crate::tools::{Refusal, Toolbox};
 
@@ -18,21 +18,27 @@ impl Toolbox {
     /// Why the owner has to be asked about this call of `task`, or nothing if the settings decide. An `Err` is the
     /// answer to a call that cannot be done, about which nobody should be asked. `run` is as it is now, and the times
     /// of the call count from `said_at`. The reason is the same again only for the same task, marks of the run and
-    /// `said_at`: another moment can give a relative time another meaning.
+    /// `said_at`: another moment can give a relative time another meaning. `asks` says that the settings ask about every
+    /// call.
     pub(super) async fn needs_consent(
         &self,
         args: &Map<String, Value>,
         run: &Run,
         scope: &Scope,
         said_at: OffsetDateTime,
+        asks: bool,
     ) -> Result<Option<String>, String> {
-        let Some(origin) = origin(run) else { return Ok(None) };
+        let origin = origin(run);
+        if origin.is_none() && !asks {
+            return Ok(None);
+        }
         let effect = self.effect_to_allow(args, run, scope, said_at).await;
         let effect = effect.map_err(|refusal| refusal.told(run.id, NOT_POSSIBLE).text)?;
-        Ok(effect.map(|effect| format!("{origin} {effect}")))
+        Ok(origin.zip(effect).map(|(origin, effect)| format!("{origin} {effect}")))
     }
 
-    /// What the call does to a task that has a worker act, or would have one.
+    /// What the call does to a task that has a worker act, or would have one. Refuses what the tool would, and with the
+    /// same sentence.
     async fn effect_to_allow(
         &self,
         args: &Map<String, Value>,
@@ -41,24 +47,32 @@ impl Toolbox {
         said_at: OffsetDateTime,
     ) -> Result<Option<String>, Refusal> {
         let when = |schedule: &Schedule| schedule.describe(&self.timezone);
+        let thread = scope.worker.as_ref().map_or(run.thread_id, |worker| worker.thread);
         let (id, act) = match Asked::read(args, said_at, &self.timezone)? {
-            Asked::Add(draft) if draft.mode != TaskMode::Reminder => {
-                self.usable_profile(draft.profile.as_deref())?;
+            Asked::List(_) => return Ok(None),
+            Asked::Add(draft) => {
+                if draft.mode != TaskMode::Reminder {
+                    self.usable_profile(draft.profile.as_deref())?;
+                }
+                self.store.check_add(thread).await?;
+                // It adds only a text to be shown.
+                if draft.mode == TaskMode::Reminder {
+                    return Ok(None);
+                }
                 let when = draft.schedule.as_ref().map(|schedule| format!(", {}", when(schedule)));
                 return Ok(Some(format!("It adds a task that a worker does by itself{}.", when.unwrap_or_default())));
             }
-            Asked::To(id, act @ (Act::Update(_) | Act::Resume)) => (id, act),
-            // These add only a text to be shown, or have less done.
-            Asked::Add(_) | Asked::List(_) | Asked::To(_, Act::Complete(_) | Act::Pause | Act::Delete) => {
-                return Ok(None);
-            }
+            Asked::To(id, act) => (id, act),
         };
-        let thread = scope.worker.as_ref().map_or(run.thread_id, |worker| worker.thread);
-        let task = self.task_in(thread, id, false).await?;
+        let task = self.task_in(thread, id, act == Act::Delete).await?;
         let acts = task.mode != TaskMode::Reminder;
         Ok(match (act, task.status) {
-            (Act::Resume, TaskStatus::Paused) if acts => {
-                Some(format!("It has a worker do task {id} by itself again, which is: {}.", self.in_full(&task)))
+            (Act::Update(_) | Act::Resume | Act::Pause, TaskStatus::Completed) => return Err(completed(id)),
+            (Act::Resume, TaskStatus::Paused) => {
+                self.store.check_resume(id, OffsetDateTime::now_utc(), &self.timezone).await?;
+                acts.then(|| {
+                    format!("It has a worker do task {id} by itself again, which is: {}.", self.in_full(&task))
+                })
             }
             (Act::Update(edit), TaskStatus::Active | TaskStatus::Paused) => {
                 let change = self.usable_change(edit, &task, said_at)?;
@@ -80,7 +94,7 @@ impl Toolbox {
                     }
                 })
             }
-            // The tool says where such a task stands and does nothing.
+            // These have less done, or nothing at all because the task stands so already.
             _ => None,
         })
     }

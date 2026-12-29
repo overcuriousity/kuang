@@ -10,6 +10,7 @@ use crate::engine::prompt::{is_report, summary_text};
 pub use crate::llm::estimate;
 use crate::llm::estimate_message;
 use crate::store::{Message, Role, Summary};
+use crate::tools::path::without_headings;
 use crate::tools::{original_length, shorten};
 
 const LEFT_OUT: &str = "[tool output left out to save space]";
@@ -17,6 +18,8 @@ const LEFT_OUT: &str = "[tool output left out to save space]";
 const OPEN: &str = "<outside source=\"";
 const CLOSE: &str = "</outside>";
 const BLANK_LINE: &str = "\n\n";
+/// Of what `shorten` puts in the place of a middle.
+const NOTICE_END: &str = " characters left out …]\n";
 
 /// In tokens. Less than this says too little to be of use, so it can stay over a budget that is smaller still.
 const SMALLEST: u32 = 64;
@@ -24,12 +27,16 @@ const SMALLEST: u32 = 64;
 const NOTICE: u32 = 16;
 
 /// How many messages a summary can replace: all but the last `keep_recent` and those of `run`, the one under way. The
-/// first message after them is one of the user, so that no call is parted from its result.
+/// first message after them is one of the user, so that no call is parted from its result, and no correction from the
+/// answer that it is about.
 pub(super) fn cut(messages: &[Message], keep_recent: usize, run: Option<i64>) -> usize {
     let earlier = run.map_or(messages.len(), |run| messages.iter().take_while(|m| m.run_id < run).count());
     let end = earlier.min(messages.len().saturating_sub(keep_recent));
     match messages.get(..=end) {
-        Some(messages) => messages.iter().rposition(|m| m.role == Role::User).unwrap_or(0),
+        Some(messages) => {
+            let begins = |m: &Message| m.role == Role::User && !m.correction;
+            messages.iter().rposition(begins).unwrap_or(0)
+        }
         None => end,
     }
 }
@@ -180,7 +187,7 @@ impl Piece<'_> {
 
 /// Outside content keeps its marks or goes with them, or it could no longer be told apart. Every piece is shortened on
 /// its own, so that nothing from outside ends up in the text around it.
-fn shortened_content(content: &str, cap: u32) -> Option<String> {
+pub(crate) fn shortened_content(content: &str, cap: u32) -> Option<String> {
     if estimate(content) <= cap {
         return None;
     }
@@ -255,6 +262,11 @@ fn pieces(content: &str) -> Vec<Piece<'_>> {
     pieces
 }
 
+/// Whether there is outside content in a text that has no unmarked `<outside` in it.
+pub(crate) fn has_marks(text: &str) -> bool {
+    parted(text).is_some()
+}
+
 /// What is before the first outside content, its opening mark with the line break before it, what is in it, and what
 /// comes after its closing mark.
 fn parted(content: &str) -> Option<(&str, &str, &str, &str)> {
@@ -279,6 +291,11 @@ fn shortened(text: &str, cap: u32) -> Option<String> {
     let mut chars = usize::try_from(text.chars().count() as u64 * bytes / text.len() as u64).unwrap_or(usize::MAX);
     loop {
         let short = shorten(text, chars);
+        // What was in the middle of a line can begin one behind the notice.
+        let short = match short.split_once(NOTICE_END) {
+            Some((before, tail)) => format!("{before}{NOTICE_END}{}", without_headings(tail)),
+            None => short,
+        };
         if estimate(&short) <= cap || chars == 0 {
             return Some(short).filter(|short| short.len() < text.len());
         }
@@ -326,6 +343,24 @@ mod tests {
     use crate::tools::path::marked;
 
     #[test]
+    fn no_cut_parts_a_correction_from_the_answer_that_it_is_about() {
+        let message = |role, content: &str, hidden| Message {
+            role,
+            hidden,
+            ..crate::engine::compact::question(content.to_owned())
+        };
+        let messages = [
+            message(Role::User, "Wake me.", false),
+            message(Role::Assistant, "I will.", false),
+            message(Role::User, "At nine.", false),
+            message(Role::Assistant, "It is set.", false),
+            Message { correction: true, ..message(Role::User, "Nothing was set.", true) },
+            message(Role::Assistant, "It is not set.", false),
+        ];
+        assert_eq!((0..6).map(|keep| cut(&messages, keep, None)).collect::<Vec<_>>(), [6, 2, 2, 2, 2, 0]);
+    }
+
+    #[test]
     fn a_history_of_very_many_messages_fits_and_keeps_every_mark_in_pairs() {
         let message = |number: usize| Message {
             id: 0,
@@ -337,6 +372,7 @@ mod tests {
             call_id: None,
             hidden: false,
             outside: true,
+            correction: false,
             created_at: OffsetDateTime::UNIX_EPOCH,
         };
         let messages: Vec<Message> = (0..200).map(message).collect();

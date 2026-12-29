@@ -1,0 +1,57 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.id AS \"check!\", c.message_id AS message, c.question AS \"question: Question\",\n                      c.mark IS NOT NULL AS \"confirmed!: bool\"\n               FROM messages m INDEXED BY messages_run CROSS JOIN checks c INDEXED BY checks_yes ON c.message_id = m.id\n               WHERE m.run_id IN (SELECT value FROM json_each(?)) AND m.role = 'assistant' AND NOT m.hidden\n               AND c.answer = 'yes' AND c.mark IS NOT 'no'\n               ORDER BY m.id, c.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "check!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "message",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "message_id"
+          }
+        }
+      },
+      {
+        "name": "question: Question",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "question"
+          }
+        }
+      },
+      {
+        "name": "confirmed!: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e3034cd03f09136c7ae91eacde7f5d01c02e6ec6a0379d5d39eccbdfda88cdb0"
+}

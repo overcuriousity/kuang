@@ -33,6 +33,8 @@ pub enum Reply {
     Hold(Duration),
     /// Sends the first content of a text answer, goes silent, then finishes it.
     Stall(Duration),
+    /// Sends a space after each such pause, without end.
+    Drip(Duration),
 }
 
 /// What to answer to a request, and after how long.
@@ -47,6 +49,7 @@ struct Inner {
     script: Option<Script>,
     refused: usize,
     requests: Vec<Value>,
+    texts: Vec<String>,
     seen: Vec<(String, HeaderMap)>,
     calls: u32,
     /// Speaks the Anthropic Messages API instead of Chat Completions.
@@ -91,7 +94,9 @@ impl ModelServer {
     async fn serve(anthropic: bool, base: &str) -> Self {
         let inner = Arc::new(Mutex::new(Inner { anthropic, ..Inner::default() }));
         let app = Router::new().fallback(answer).with_state(inner.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Not where the tests start Kuang itself: until that listens on the port that was chosen for it, this server
+        // could be given the same one, and would then be asked in its place.
+        let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
         let url = format!("http://{}{base}", listener.local_addr().unwrap()).parse().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self { url, inner }
@@ -124,6 +129,11 @@ impl ModelServer {
         self.inner.lock().unwrap().requests.clone()
     }
 
+    /// The requests as they came.
+    pub fn texts(&self) -> Vec<String> {
+        self.inner.lock().unwrap().texts.clone()
+    }
+
     /// The largest number of requests that waited for their answer at the same time.
     pub fn most_at_once(&self) -> usize {
         self.inner.lock().unwrap().most_open
@@ -136,6 +146,11 @@ impl ModelServer {
 }
 
 async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response<Body> {
+    if body.is_empty() {
+        // Whether the server is there, which takes none of the replies.
+        inner.lock().unwrap().seen.push((uri.path().to_owned(), headers));
+        return respond(200, "application/json", br#"{"data":[]}"#.to_vec());
+    }
     let open = Open::new(&inner);
     let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let usage = request["stream_options"]["include_usage"] == json!(true);
@@ -145,6 +160,7 @@ async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: Heade
         let broken = if anthropic { broken_blocks(&request) } else { broken_history(&request) };
         let scripted = inner.script.filter(|_| inner.replies.is_empty()).map(|script| script(&request));
         inner.requests.push(request);
+        inner.texts.push(String::from_utf8_lossy(&body).into_owned());
         inner.seen.push((uri.path().to_owned(), headers));
         if let Some(why) = broken {
             inner.refused += 1;
@@ -209,6 +225,13 @@ async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: Heade
             let body = text_events("ok", "stop", usage);
             let at = events_end(&body, if anthropic { 4 } else { 2 });
             paused(body, at, tokio::time::sleep(wait))
+        }
+        Some(Reply::Drip(pause)) => {
+            let drops = futures_util::stream::repeat(()).then(move |()| async move {
+                tokio::time::sleep(pause).await;
+                Ok::<_, std::io::Error>(Bytes::from_static(b" "))
+            });
+            response(200, "application/json", Body::from_stream(drops))
         }
         Some(Reply::Status(status, body)) => {
             let kind = if body.starts_with("data:") { "text/event-stream" } else { "application/json" };

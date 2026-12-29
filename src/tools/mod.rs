@@ -22,6 +22,7 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Permission, Settings};
+use crate::engine::prompt::WorkerTexts;
 use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::sandbox::Sandbox;
@@ -30,6 +31,7 @@ use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::web::Web;
 
+pub(crate) use files::sha256;
 pub use web::is_public;
 
 const MAX_CHARS: usize = 30_000;
@@ -53,6 +55,7 @@ pub struct Toolbox {
     /// The definition of `worker_delegation` for workers, who have fewer profiles to choose from.
     delegation_of_workers: Option<ToolDef>,
     timezone: String,
+    texts: WorkerTexts,
     /// The time of a worker that is given none.
     worker_seconds: u32,
 }
@@ -97,8 +100,9 @@ impl Toolbox {
         let delegation_of_workers = workers::name_profiles(&mut defs, settings);
         // After it, because it can take a tool away.
         tasks::name_profiles(&mut defs, settings);
+        let texts = WorkerTexts::new(&settings.checks);
         let (timezone, worker_seconds) = (settings.timezone.clone(), settings.workers.seconds);
-        Self { store, sandbox, web, defs, redactor, delegation_of_workers, timezone, worker_seconds }
+        Self { store, sandbox, web, defs, redactor, delegation_of_workers, timezone, texts, worker_seconds }
     }
 
     pub fn defs(&self) -> &[ToolDef] {

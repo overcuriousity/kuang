@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT objective, (SELECT reason FROM worker_reasons WHERE run_id = ?1) AS \"reason?: String\"\n           FROM workers WHERE run_id = ?1",
+  "describe": {
+    "columns": [
+      {
+        "name": "objective",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "objective"
+          }
+        }
+      },
+      {
+        "name": "reason?: String",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "cfd64e0279b2e0980bd860df57b0446eaa8b2a9e6409192c4b7e2ab86610e32f"
+}

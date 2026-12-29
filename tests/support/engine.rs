@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kuang::checks::Judges;
 use kuang::config::Settings;
 use kuang::engine::prompt::Prompts;
 use kuang::engine::{Advance, Engine, EngineParts, Runner, recover};
@@ -15,7 +16,7 @@ use kuang::tools::path::{Envelope, Event, Events, ToolPath};
 use kuang::tools::redact::Redactor;
 use oc_kit::config::Secret;
 use oc_kit::identity::users::{self, User};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::broadcast::Receiver;
 use tokio_util::sync::CancellationToken;
 
@@ -65,7 +66,11 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
         let named = |name: &String| backends.iter().find(|b| b.config.name == *name).unwrap().clone();
         Pool::new(names.iter().map(named).collect())
     };
+    let data = place.workspace.parent().unwrap();
     Engine::new(EngineParts {
+        judges: Judges::new(data, settings, store.clone(), redactor.clone()).unwrap(),
+        judging: pool(&settings.roles.checks),
+        checks: settings.checks.clone(),
         store,
         base: pool(&settings.roles.base),
         compaction: pool(&settings.roles.compaction),
@@ -73,7 +78,7 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
         backends: backends.clone(),
         plain_calls: settings.plain_calls.enabled,
         path,
-        prompts: Prompts::load(place.workspace.parent().unwrap()).unwrap(),
+        prompts: Prompts::load(data).unwrap(),
         limits: settings.limits.clone(),
         workers: settings.workers.clone(),
         context: settings.context.clone(),
@@ -263,6 +268,14 @@ pub async fn until(reached: impl Fn() -> bool) {
         assert!(start.elapsed() < Duration::from_secs(10), "it did not happen");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// A text with a call after it that ends in its arguments because the token limit was reached.
+pub fn cut_off_call(text: &str) -> Reply {
+    let call = json!({"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "{\"pa"}});
+    let message = json!({"role": "assistant", "content": text, "tool_calls": [call]});
+    let choice = json!({"index": 0, "finish_reason": "length", "message": message});
+    Reply::Status(200, json!({"choices": [choice]}).to_string())
 }
 
 pub fn calls(calls: &[(&str, Value)]) -> Reply {

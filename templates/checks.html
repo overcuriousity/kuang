@@ -1,0 +1,96 @@
+<div class="kg-page oc-stack">
+  <div class="oc-page-head"><h1 class="oc-text-page">Checks</h1></div>
+  <p class="oc-secondary">A judge asks after an answer whether it claims what did not happen, and after a worker whether it reached its objective. It can be wrong. Your marks say how often it is right.</p>
+  {%- if are_off %}
+  <p class="oc-notice oc-notice--info">{{ Icon::Info }}<span class="oc-notice__text">Checks are off. Turn them on in the configuration, under app.checks.</span></p>
+  {%- endif %}
+  {%- if let Some(decision) = decision %}
+  {{ decision }}
+  {%- endif %}
+  {%- if counts.is_empty() %}
+  <p class="oc-empty">No checks yet. The first one comes with an answer that could claim something.</p>
+  {%- else %}
+  <div class="kg-table" role="region" aria-label="Checks by question" tabindex="0">
+  <table class="kg-counts">
+    <thead><tr><th scope="col">Question</th><th scope="col" class="oc-num">Checks</th><th scope="col" class="oc-num">Found</th><th scope="col" class="oc-num">No answer</th><th scope="col" class="oc-num">Judge was right</th><th scope="col" class="oc-num">Judges agree</th></tr></thead>
+    <tbody>
+    {%- for count in counts %}
+      <tr><th scope="row">{{ count.question }}{% if count.blocked > 0 %}, {{ count.blocked }} blocked{% endif %}</th><td class="oc-num">{{ count.checks }}</td><td class="oc-num">{{ count.found }}</td><td class="oc-num">{{ count.unknown }}</td><td class="oc-num">{{ count.right }}</td><td class="oc-num">{{ count.agreed }}</td></tr>
+    {%- endfor %}
+    </tbody>
+  </table>
+  </div>
+  <form class="oc-row kg-filter" method="get" action="/checks">
+    {%- for filter in filters %}
+    {{ filter }}
+    {%- endfor %}
+    <button type="submit" class="oc-btn">Show</button>
+  </form>
+  {%- if let Some(gone) = gone %}
+  <div class="oc-notice oc-notice--success" id="check-{{ gone.id }}" tabindex="-1" role="status">{{ Icon::Success }}<span class="oc-notice__text">Check {{ gone.id }} is {% if let Some(mark) = gone.mark %}{{ mark }}{% else %}not marked{% endif %}.</span>
+    {%- if gone.mark.is_some() %}
+    <form method="post" action="/checks/{{ gone.id }}/mark">
+      <input type="hidden" name="question" value="{{ asked.question }}">
+      <input type="hidden" name="only" value="{{ asked.only }}">
+      <input type="hidden" name="before" value="{{ asked.before }}">
+      <button type="submit" class="oc-btn" name="answer" value="">Take back<span class="oc-sr-only"> the mark of check {{ gone.id }}</span></button>
+    </form>
+    {%- endif %}
+  </div>
+  {%- endif %}
+  {%- if checks.is_empty() %}
+  <p class="oc-secondary">There are no such checks. <a href="/checks">Show all</a></p>
+  {%- else %}
+  <ul class="kg-tasks" role="list">
+  {%- for check in checks %}
+    <li id="check-{{ check.id }}" tabindex="-1" aria-labelledby="name-{{ check.id }}">
+      <h2 class="kg-check__name" id="name-{{ check.id }}"><span class="kg-task__content">{{ check.label }}</span> {{ check.state }}</h2>
+      <p class="oc-secondary">{{ check.question }}</p>
+      <p class="kg-facts oc-secondary">
+        <span>Check {{ check.id }}</span>
+        <span>{{ check.created }}</span>
+        {%- for judge in check.judges %}
+        <span>{{ judge }}</span>
+        {%- endfor %}
+        {%- if check.outside %}
+        <span>With outside text</span>
+        {%- endif %}
+        <a class="oc-link--data" href="/runs/{{ check.run }}">Run {{ check.run }}</a>
+      </p>
+      {%- if check.corrected %}
+      <p class="oc-secondary">The model was asked to put this right.</p>
+      {%- endif %}
+      {%- if let Some((name, reason)) = check.reason %}
+      <p class="kg-text">{{ name }}: {{ reason }}</p>
+      {%- endif %}
+      <details><summary>Evidence<span class="oc-sr-only"> of check {{ check.id }}</span></summary><pre class="kg-block" tabindex="0">{{ check.evidence }}</pre></details>
+      <form class="kg-buttons kg-marks" method="post" action="/checks/{{ check.id }}/mark">
+        <input type="hidden" name="question" value="{{ asked.question }}">
+        <input type="hidden" name="only" value="{{ asked.only }}">
+        <input type="hidden" name="before" value="{{ asked.before }}">
+        {%- if let Some(mark) = check.mark %}
+        <span class="oc-status oc-status--success kg-marked">{{ Icon::Success.sized(IconSize::Row) }}<span>{{ mark }}</span></span>
+        {%- endif %}
+        {%- for (answer, name) in check.buttons %}
+        <button type="submit" class="oc-btn" name="answer" value="{{ answer }}">{{ name }}<span class="oc-sr-only">, check {{ check.id }}</span></button>
+        {%- endfor %}
+        {%- if check.mark.is_some() %}
+        <button type="submit" class="oc-btn" name="answer" value="">Take back<span class="oc-sr-only"> the mark of check {{ check.id }}</span></button>
+        {%- endif %}
+      </form>
+    </li>
+  {%- endfor %}
+  </ul>
+  {%- endif %}
+  {%- if newest.is_some() || older.is_some() %}
+  <nav class="kg-pages" aria-label="Pages of checks">
+    {%- if let Some(href) = newest %}
+    <a href="{{ href }}">Newest checks</a>
+    {%- endif %}
+    {%- if let Some(href) = older %}
+    <a href="{{ href }}">Older checks</a>
+    {%- endif %}
+  </nav>
+  {%- endif %}
+  {%- endif %}
+</div>

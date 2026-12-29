@@ -1,16 +1,16 @@
 //! What every backend shares: the connection, refusals, the event stream and the sentences for the user.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use oc_kit::config::Secret;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use reqwest::{Response, StatusCode};
 use serde_json::Value;
 use url::Url;
 
-use crate::config::BackendConfig;
 use crate::error::Error;
-use crate::llm::types::LlmError;
+use crate::llm::types::{LlmError, Request};
 
 const CONTEXT_TOO_LARGE_PHRASES: [&str; 11] = [
     "context length",
@@ -41,16 +41,20 @@ pub struct Timeouts {
 pub(super) const TIMEOUTS: Timeouts =
     Timeouts { connect: Duration::from_secs(10), idle: Duration::from_secs(120), total: Duration::from_secs(300) };
 
-/// The address requests go to: `base_url` of the backend, or `default`, followed by `path`.
-pub(super) fn endpoint(backend: &BackendConfig, default: Option<&str>, path: &[&str]) -> Result<Url, Error> {
-    let name = &backend.name;
-    let unusable = || Error::Config(format!("Set base_url for the backend {name} to an http or https address."));
-    let mut url = backend.base_url.clone().or_else(|| default?.parse().ok()).ok_or_else(unusable)?;
-    // Anthropic addresses are often given with the version, so it is not added a second time.
+/// The address requests go to: `base` followed by `path`. `server` is what errors call it.
+pub(super) fn endpoint(server: &str, base: Option<Url>, path: &[&str]) -> Result<Url, Error> {
+    let unusable = || Error::Config(format!("Set base_url for {server} to an http or https address."));
+    let mut url = base.ok_or_else(unusable)?;
+    // Such addresses are often given with the version, so it is not added a second time.
     let versioned = path.first() == Some(&"v1")
         && url.path_segments().and_then(|mut segments| segments.rfind(|s| !s.is_empty())) == Some("v1");
     url.path_segments_mut().map_err(|()| unusable())?.pop_if_empty().extend(&path[usize::from(versioned)..]);
     Ok(url)
+}
+
+/// The header most servers take a key in.
+pub(super) fn bearer(key: &str) -> (HeaderName, String) {
+    (AUTHORIZATION, format!("Bearer {key}"))
 }
 
 pub(super) struct Http {
@@ -58,24 +62,25 @@ pub(super) struct Http {
     url: Url,
     key: Option<Secret>,
     idle: Duration,
+    refuses_schemas: AtomicBool,
+    logs_reasons: bool,
 }
 
 impl Http {
-    /// `key_header` says how this kind of server wants to be given the key.
+    /// `server` is what errors call it; `key_header` says how this kind of server wants to be given the key.
     pub(super) fn new(
-        backend: &BackendConfig,
+        server: &str,
+        key: Option<&Secret>,
         url: Url,
         mut headers: HeaderMap,
         key_header: impl FnOnce(&str) -> (HeaderName, String),
         timeouts: Timeouts,
     ) -> Result<Self, Error> {
-        let name = &backend.name;
-        let key = backend.api_key.as_ref().map(|k| k.expose().trim()).filter(|k| !k.is_empty());
+        let key = key.map(|k| k.expose().trim()).filter(|k| !k.is_empty());
         if let Some(key) = key {
             let (header, value) = key_header(key);
-            let mut value = HeaderValue::from_str(&value).map_err(|_| {
-                Error::Config(format!("The api_key of the backend {name} has characters that cannot be sent."))
-            })?;
+            let mut value = HeaderValue::from_str(&value)
+                .map_err(|_| Error::Config(format!("The api_key of {server} has characters that cannot be sent.")))?;
             value.set_sensitive(true);
             headers.insert(header, value);
         }
@@ -88,8 +93,20 @@ impl Http {
             .connect_timeout(timeouts.connect)
             .timeout(timeouts.total)
             .build()
-            .map_err(|e| Error::Config(format!("Cannot set up the connection for the backend {name}: {e}.")))?;
-        Ok(Self { client, url, key: key.map(Secret::new), idle: timeouts.idle })
+            .map_err(|e| Error::Config(format!("Cannot set up the connection for {server}: {e}.")))?;
+        Ok(Self {
+            client,
+            url,
+            key: key.map(Secret::new),
+            idle: timeouts.idle,
+            refuses_schemas: AtomicBool::new(false),
+            logs_reasons: true,
+        })
+    }
+
+    /// The server's own words about a refusal, which can repeat what it was sent, stay out of the log.
+    pub(super) fn without_reasons(self) -> Self {
+        Self { logs_reasons: false, ..self }
     }
 
     /// The host and port, as a person would name the server.
@@ -119,6 +136,31 @@ impl Http {
             return Err(self.refusal(response).await);
         }
         Ok(Reading { response, idle: self.idle, answering: false })
+    }
+
+    /// Posts the body that `body` makes of a request, without the schema for a server that has refused one before.
+    /// `refused` is kept by the caller for as long as it asks the same again.
+    pub(super) async fn ask(
+        &self,
+        req: &Request<'_>,
+        refused: &mut bool,
+        body: impl Fn(&Request<'_>) -> Value,
+    ) -> Result<Reading, LlmError> {
+        let plain = Request { schema: None, ..*req };
+        if req.schema.is_none() || self.refuses_schemas.load(Ordering::Relaxed) {
+            return self.post(&body(&plain)).await;
+        }
+        if !*refused {
+            match self.post(&body(req)).await {
+                Err(LlmError::Status(400 | 422)) => *refused = true,
+                answered => return answered,
+            }
+        }
+        let reading = self.post(&body(&plain)).await?;
+        // Only now is it known that the schema was the reason.
+        self.refuses_schemas.store(true, Ordering::Relaxed);
+        tracing::warn!(host = self.host(), "the model server takes no schemas; it is asked without them from now on");
+        Ok(reading)
     }
 
     /// An error object that arrived inside an answer.
@@ -165,7 +207,14 @@ impl Http {
         let body = String::from_utf8_lossy(&body);
         // Not the whole body, because some servers repeat the request in it.
         let (kind, reason) = self.named_error(&body);
-        tracing::warn!(status = status.as_u16(), kind, reason, "the model server refused a request");
+        let reason = reason.filter(|_| self.logs_reasons);
+        tracing::warn!(
+            host = self.host(),
+            status = status.as_u16(),
+            kind,
+            reason,
+            "the model server refused a request"
+        );
         match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => LlmError::Unauthorized,
             StatusCode::TOO_MANY_REQUESTS => LlmError::RateLimited { retry_after },

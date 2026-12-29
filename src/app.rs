@@ -14,6 +14,7 @@ use rust_embed::RustEmbed;
 use sqlx::SqlitePool;
 
 use crate::api;
+use crate::checks::Judges;
 use crate::config::{APP, Settings, secrets};
 use crate::engine::prompt::Prompts;
 use crate::engine::{Engine, EngineParts, Runner};
@@ -70,6 +71,9 @@ pub fn service(
         base: pool(&settings.roles.base),
         compaction: pool(&settings.roles.compaction),
         translation: pool(&settings.roles.translation),
+        judging: pool(&settings.roles.checks),
+        judges: Judges::new(data, &settings, store.clone(), redactor.clone())?,
+        checks: settings.checks.clone(),
         backends: backends.clone(),
         plain_calls: settings.plain_calls.enabled,
         path: ToolPath::new(store.clone(), tools, settings.clone(), redactor.clone(), events.clone()),

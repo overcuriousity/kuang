@@ -512,7 +512,7 @@ async fn a_run_that_may_start_no_workers_has_no_limit_of_rounds() {
         panic!("spawned before")
     };
     f.store.store.hand_over(chat.id).await.unwrap();
-    f.store.store.settle(OffsetDateTime::now_utc(), &kuang::engine::prompt::WorkerTexts).await.unwrap();
+    f.store.store.settle(OffsetDateTime::now_utc(), &kuang::engine::prompt::WorkerTexts::default()).await.unwrap();
     let worker = f.store.store.run(worker).await.unwrap();
     assert!(!limited(&rounds(&f, &worker, &files(5)).await));
     assert!(names(&f.server.requests().pop().unwrap()).contains(&WORKER));

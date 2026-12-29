@@ -47,6 +47,8 @@ struct Setup {
     streams: Arc<AtomicUsize>,
     /// How long a request to stop a run takes, in seconds.
     slow_stop: Arc<AtomicUsize>,
+    /// How long a request for the workers takes, in seconds.
+    slow_workers: Arc<AtomicUsize>,
     /// How often a client has been told of the workers, which it asks for last after it has opened a stream.
     looks: Arc<AtomicUsize>,
     /// How many streams of events are open.
@@ -81,6 +83,8 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
     let stream_bytes = Arc::new(AtomicUsize::new(usize::MAX));
     let (streams, slow_stop) = (Arc::new(AtomicUsize::new(usize::MAX)), Arc::new(AtomicUsize::new(0)));
     let (left, opened, slow) = (stream_bytes.clone(), streams.clone(), slow_stop.clone());
+    let slow_workers = Arc::new(AtomicUsize::new(0));
+    let of_slow = slow_workers.clone();
     let looks = Arc::new(AtomicUsize::new(0));
     let looked = looks.clone();
     let open_streams = Arc::new(AtomicUsize::new(0));
@@ -89,7 +93,7 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
     let failing = failing_looks.clone();
     let breaking = from_fn(move |request: Request, next: Next| {
         let (left, opened, slow, looked) = (left.clone(), opened.clone(), slow.clone(), looked.clone());
-        let (of_open, failing) = (of_open.clone(), failing.clone());
+        let (of_open, failing, of_slow) = (of_open.clone(), failing.clone(), of_slow.clone());
         async move {
             let of_runs =
                 request.uri().path().starts_with("/api/v1/threads/") && request.uri().path().ends_with("/runs");
@@ -108,6 +112,9 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
                 opened.store(had - 1, Ordering::SeqCst);
             }
             let of_workers = request.uri().path().ends_with("/workers");
+            if of_workers {
+                tokio::time::sleep(Duration::from_secs(of_slow.load(Ordering::SeqCst) as u64)).await;
+            }
             let response = next.run(request).await;
             looked.fetch_add(usize::from(of_workers), Ordering::SeqCst);
             if response.headers().get(CONTENT_TYPE).is_none_or(|kind| kind != "text/event-stream") {
@@ -140,6 +147,7 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
         stream_bytes,
         streams,
         slow_stop,
+        slow_workers,
         looks,
         open_streams,
         failing_looks,
@@ -487,12 +495,118 @@ async fn a_call_without_an_event_does_not_repeat_the_answer() {
 }
 
 #[tokio::test]
+async fn a_corrected_answer_follows_the_one_that_was_wrong() {
+    let s = setup_with(|s| s.checks.answers = true).await;
+    let queue = || {
+        let wrong = json!({"claimed_task": {"quote": "set the reminder", "verdict": "yes"}});
+        let nothing = json!({"claimed_task": {"quote": "", "verdict": "no"}});
+        s.model.reply(text("I have set the reminder."));
+        s.model.reply(text(&wrong.to_string()));
+        s.model.reply(text("No, I have not set it."));
+        s.model.reply(text(&nothing.to_string()));
+    };
+    queue();
+    let out = s.run(&["chat", "go"], None).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "No, I have not set it.\n"), "{}", stderr(&out));
+    // Whoever gets only the last answer is not told of the first.
+    assert!(!stderr(&out).contains("A check found"), "{}", stderr(&out));
+    queue();
+    let (code, shown) = Terminal::open(&s, "chat go").end().await;
+    // Between them can be a line that says that the answer starts again.
+    assert!(code == 0 && shown.starts_with("I have set the reminder.\n"), "{shown}");
+    assert!(shown.contains(LINE), "{shown}");
+    // Its check can be over before the terminal hears of it.
+    let shown = shown.strip_suffix("· Checking the answer\n").unwrap_or(&shown);
+    assert!(shown.ends_with("\nNo, I have not set it.\n"), "{shown}");
+}
+
+#[tokio::test]
+async fn the_first_answer_is_printed_when_its_correction_fails() {
+    let s = setup_with(|s| s.checks.answers = true).await;
+    let queue = || {
+        let wrong = json!({"claimed_task": {"quote": "set the reminder", "verdict": "yes"}});
+        s.model.reply(text("I have set the reminder."));
+        s.model.reply(text(&wrong.to_string()));
+        s.model.reply(Reply::Status(500, "{}".into()));
+    };
+    queue();
+    let out = s.run(&["chat", "go"], None).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "I have set the reminder.\n"), "{}", stderr(&out));
+    queue();
+    let (code, shown) = Terminal::open(&s, "chat go").end().await;
+    // The answer stands with its claim.
+    assert_eq!((code, shown), (0, format!("I have set the reminder.\n· Checking the answer\n{LINE}")));
+}
+
+const LINE: &str = "· A check found no sign that this was done: a task or reminder was set or changed.\n";
+
+/// What a judge says of the claim to have set a reminder.
+fn claimed() -> Reply {
+    text(&json!({"claimed_task": {"quote": "set the reminder", "verdict": "yes"}}).to_string())
+}
+
+/// The first answer stands, because there is no room for a correction.
+async fn checking() -> Setup {
+    setup_with(|s| {
+        s.checks.answers = true;
+        s.limits.rounds = 1;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_claim_that_a_check_has_found_is_told_below_the_answer() {
+    let s = checking().await;
+    let queue = || {
+        s.model.reply(text("I have set the reminder."));
+        s.model.reply(claimed());
+    };
+    queue();
+    let out = s.run(&["chat", "go"], None).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "I have set the reminder.\n"), "{}", stderr(&out));
+    assert_eq!(stderr(&out), LINE);
+    queue();
+    let (code, shown) = Terminal::open(&s, "chat go").end().await;
+    assert_eq!((code, shown), (0, format!("I have set the reminder.\n· Checking the answer\n{LINE}")));
+}
+
+#[tokio::test]
+async fn a_claim_is_told_once_also_when_the_stream_breaks() {
+    let s = checking().await;
+    for bytes in [0, 300, 700, 900, 1100] {
+        s.stream_bytes.store(bytes, Ordering::SeqCst);
+        s.model.reply(text("I have set the reminder."));
+        s.model.reply(claimed());
+        let (code, shown) = Terminal::open(&s, "chat go").end().await;
+        assert_eq!((code, shown.matches(LINE).count()), (0, 1), "{bytes}: {shown}");
+        // The line about the connection can stand in the middle of it.
+        assert_eq!(shown.matches("reminder.").count(), 1, "{bytes}: {shown}");
+        // The connection can also break after both.
+        assert!(shown.find("reminder.") < shown.find(LINE), "{bytes}: {shown}");
+    }
+}
+
+#[tokio::test]
+async fn a_terminal_says_that_the_answer_is_being_checked() {
+    let s = checking().await;
+    let judged = CancellationToken::new();
+    s.model.reply(text("The museum opens at ten."));
+    s.model.reply(Reply::Once(judged.clone(), "{}".into()));
+    let terminal = Terminal::open(&s, "chat go");
+    terminal.wait_for("The museum opens at ten.\n· Checking the answer").await;
+    judged.cancel();
+    let (code, shown) = terminal.end().await;
+    assert_eq!((code, shown.as_str()), (0, "The museum opens at ten.\n· Checking the answer\n"));
+}
+
+#[tokio::test]
 async fn status_is_for_people_and_for_scripts() {
     let s = setup().await;
     let out = s.run(&["status"], None).await;
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert!(stdout(&out).starts_with("Version: "), "{}", stdout(&out));
     assert!(stdout(&out).contains("\nBackend local: m, reachable\n"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("\nChecks: off\n"), "{}", stdout(&out));
     let out = s.run(&["status", "--json"], None).await;
     let status: Value = serde_json::from_str(stdout(&out)).unwrap();
     assert_eq!(status["backends"][0]["name"], "local");
@@ -733,6 +847,9 @@ provider = "openai"
 model = "m"
 [app.roles]
 base = ["local"]
+[app.checks]
+answers = false
+workers = false
 "#;
 
 /// The real server in its own process, once it answers.
@@ -752,7 +869,7 @@ async fn serve(folder: &Path, port: u16) -> Child {
 async fn an_answer_survives_a_killed_server() {
     let folder = tempfile::tempdir_in("/var/tmp").unwrap();
     let model = ModelServer::start().await;
-    let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let port = support::server::free_address().port();
     let backend = format!("base_url = \"{}\"\nmodel", model.url());
     let config = format!("bind = \"127.0.0.1:{port}\"\n{}", CONFIG.replace("model", &backend));
     std::fs::write(folder.path().join("config.toml"), config).unwrap();
@@ -1380,6 +1497,8 @@ async fn a_question_that_was_settled_while_ctrl_c_stopped_the_answer_is_no_longe
     terminal.type_in("and now?\n");
     let step = number_after(&terminal, 2, "; any other line is a message.\n").await;
     s.slow_stop.store(1, Ordering::SeqCst);
+    // The end of its run says that a call no longer waits, however long the look at the workers takes.
+    s.slow_workers.store(3, Ordering::SeqCst);
     terminal.type_in("\x03");
     terminal.wait_for("· Stopping.\n").await;
     s.model.reply(text("The beans stay."));
@@ -1387,8 +1506,6 @@ async fn a_question_that_was_settled_while_ctrl_c_stopped_the_answer_is_no_longe
     decide_elsewhere(&s, step).await;
     terminal.wait_for("· Stopped.\n> ").await;
     terminal.wait_for("The beans stay.\n> ").await;
-    // The client looks at the workers once a second, and forgets no question before.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
 
     s.model.reply(text("Yes to what?"));
     terminal.type_in(&format!("y {step}\n"));

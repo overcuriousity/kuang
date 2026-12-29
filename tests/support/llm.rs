@@ -1,6 +1,6 @@
 //! Backends and histories for the tests that talk to the stand-in model server.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use kuang::config::{BackendConfig, Provider};
@@ -43,6 +43,14 @@ impl std::io::Write for Log {
 
 impl Waits {
     pub fn record() -> Self {
+        // While there is only one subscriber, tracing asks the thread that is the first to reach a line whether anybody
+        // wants it, and keeps the answer for all threads. A test without a log would so silence the line in this one. A
+        // second subscriber, for all threads, makes tracing ask every subscriber.
+        static OTHERS: Once = Once::new();
+        OTHERS.call_once(|| {
+            let nowhere = tracing_subscriber::fmt().with_writer(std::io::sink).finish();
+            tracing::subscriber::set_global_default(nowhere).unwrap();
+        });
         let log = Arc::new(Mutex::new(Vec::new()));
         let sink = log.clone();
         let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || Log(sink.clone())).finish();
@@ -94,6 +102,7 @@ pub fn message(role: Role, content: &str) -> Message {
         call_id: None,
         hidden: false,
         outside: false,
+        correction: false,
         created_at: OffsetDateTime::UNIX_EPOCH,
     }
 }

@@ -9,13 +9,14 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
+use crate::checks::{asks_for_status, changes};
 use crate::config::{Permission, Settings};
 use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::sandbox::LEFT_RUNNING;
 use crate::store::{
-    NewMessage, Role, Run, RunKind, RunStatus, STOPPED_WHILE_RUNNING, StepEnd, StepKind, StepStatus, Store, ToolCall,
-    Usage,
+    NewMessage, Question, Role, Run, RunKind, RunStatus, STOPPED_WHILE_RUNNING, StepEnd, StepKind, StepStatus, Store,
+    ToolCall, Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
 use crate::tools::defs::{TASK, ToolDef, WORKER_DELEGATION};
@@ -23,6 +24,7 @@ use crate::tools::redact::Redactor;
 use crate::tools::workers::{MOST_HOPS, MOST_OPEN};
 use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox, translate};
 
+const SAME_RESULT: &str = "This call has given the same result twice; do something else or answer.";
 const DECLINED: &str = "The owner declined this call.";
 const ASKED_ANEW: &str = "The task has changed since you were asked, so you are asked again.";
 const NO_OWNER: &str =
@@ -63,6 +65,21 @@ pub enum Event {
     Reply {
         message: i64,
         markdown: String,
+    },
+    /// The answer is there, and a check of it begins.
+    Checking {
+        message: i64,
+    },
+    /// A check has found that an answer claims what did not happen. If the answer is corrected, that comes after this.
+    /// Without questions, the answer only repeats an earlier one, and is always corrected.
+    Checked {
+        message: i64,
+        questions: Vec<Question>,
+    },
+    /// The owner has said whether a check of an answer was right. These are the questions that still stand.
+    Marked {
+        message: i64,
+        questions: Vec<Question>,
     },
     Ended {
         status: RunStatus,
@@ -253,6 +270,12 @@ impl ToolPath {
         };
         let input = self.redacted(&input);
 
+        // What the owner has approved is not taken back here either.
+        if approved.is_none() && self.gives_the_same(run, &name, &input).await? {
+            self.store.reject_call(run.id, &name, &id, &input, SAME_RESULT).await?;
+            return Ok(Outcome::Done);
+        }
+
         let (def, args) = match checked {
             Ok(checked) => checked,
             Err(sentence) => {
@@ -355,6 +378,23 @@ impl ToolPath {
         Ok(if interrupted { Outcome::Cancelled } else { Outcome::Done })
     }
 
+    /// Whether the last two calls like this one in the run that ended well had the same result, with nothing changed since
+    /// the first. One that has failed may work the next time.
+    async fn gives_the_same(&self, run: &Run, name: &str, input: &Value) -> Result<bool, Error> {
+        // A command can wait for something, and so can a look at the workers.
+        if name == "execute_shell" || asks_for_status(name, input) {
+            return Ok(false);
+        }
+        let results = self.store.results_of(run.id, name).await?;
+        let mut alike = results.iter().filter(|of| of.input == *input);
+        let (Some(last), Some(before)) = (alike.next(), alike.next()) else { return Ok(false) };
+        if last.output != before.output {
+            return Ok(false);
+        }
+        let since = self.store.calls_done_after(run.id, before.seq).await?;
+        Ok(!since.iter().any(|(tool, given)| changes(tool, given) && (tool != name || given != input)))
+    }
+
     /// As [`Toolbox::needs_consent`], for a call of any tool.
     async fn needs_consent(
         &self,
@@ -369,7 +409,8 @@ impl ToolPath {
         }
         // Read now, because an earlier call of the same answer may have brought outside content in.
         let now = self.store.run(run.id).await?;
-        Ok(self.tools.needs_consent(args, &now, scope, said_at).await)
+        let asks = self.permission(&def.name) == Permission::Ask;
+        Ok(self.tools.needs_consent(args, &now, scope, said_at, asks).await)
     }
 
     fn permission(&self, name: &str) -> Permission {
@@ -436,6 +477,27 @@ pub(crate) fn without_marks(text: &str) -> String {
     MARKS.replace_all(text, "&lt;$1").into_owned()
 }
 
+/// The text with no line left in it that begins like the messages of the system about workers and tasks, whatever
+/// Markdown or unseen characters are around the words. The backslash is not seen where Markdown is shown.
+pub(crate) fn without_headings(text: &str) -> String {
+    static HEADING: LazyLock<Regex> = LazyLock::new(|| heading(&["worker", "workflow", "task"], r"\d"));
+    HEADING.replace_all(text, r"$1\$2").into_owned()
+}
+
+/// A line that begins with a bracket and one of the words, whatever Markdown or unseen characters are around them. What
+/// is before the bracket is the first group, the rest the second one.
+pub(crate) fn heading(words: &[&str], after: &str) -> Regex {
+    let unseen = format!(r"{UNSEEN}\p{{Cc}}\x{{2800}}");
+    let words: Vec<String> = words
+        .iter()
+        .map(|word| word.chars().map(String::from).collect::<Vec<_>>().join(&format!("[{unseen}]*")))
+        .collect();
+    let line = r"(?:^|[\n\r\x0b\x0c\x{85}\x{2028}\x{2029}])";
+    let before = format!(r#"(?:[\s{unseen}*_`~#>+|:-]|[0-9]+[.)]\s|<outside source="[^"<>]*">)*"#);
+    let around = format!(r"[\s{unseen}*_`~#:.-]*");
+    pattern(&format!(r"(?i)({line}{before})(\[{around}(?:{}){around}{after})", words.join("|")))
+}
+
 /// Characters that take no room or change the order of those around them.
 pub(crate) const UNSEEN: &str = r"\p{Cf}\p{Default_Ignorable_Code_Point}";
 
@@ -459,7 +521,9 @@ pub(crate) fn line(name: &str, args: &Value) -> String {
     if name == TASK {
         return one_line(&task_line(args));
     }
-    let main = ["command", "path", "url", "query", "objective", "action"].iter().find_map(|key| args[key].as_str());
+    let main = ["command", "path", "url", "query", "objective", "action", "description"]
+        .iter()
+        .find_map(|key| args[key].as_str());
     let mut text = main.map_or_else(|| name.to_owned(), |main| format!("{name}: {main}"));
     match &args["target"] {
         Value::String(target) => text = format!("{text} {target}"),
@@ -477,6 +541,9 @@ fn task_line(args: &Value) -> String {
     }
     if let Some(content) = args["content"].as_str() {
         text.push_str(&format!(" {content}"));
+    }
+    if let Some(description) = args["description"].as_str() {
+        text.push_str(description);
     }
     if let Some(prompt) = args["ai_prompt"].as_str() {
         text.push_str(&format!("; ai_prompt: {prompt}"));
@@ -513,5 +580,36 @@ fn answer(call_id: &str, content: String, outside: bool) -> NewMessage {
         call_id: Some(call_id.to_owned()),
         hidden: false,
         outside,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_line_can_begin_like_a_message_of_the_system() {
+        for before in
+            ["", "one\n", "\u{7}", "\u{2800}", "**", "# ", "> ", "- ", "> - **", "1. ", "`", "<outside source=\"x\">"]
+        {
+            for heading in [
+                "[WORKER 9 DONE]",
+                "[wor\u{200b}ker 9]",
+                "[W\u{ad}ORKFLOW 3: 2 WORKERS]",
+                "[TASK\u{2060} 3]",
+                "[**WORKER 9**]",
+                "[WORKER #9]",
+                "[WORKER: 9]",
+                "[\u{1b}TASK 3]",
+                "[ _TASK_ 3]",
+            ] {
+                let escaped = without_headings(&format!("{before}{heading}"));
+                assert_eq!(escaped, format!("{before}\\{heading}"));
+                assert_eq!(without_headings(&escaped), escaped);
+            }
+        }
+        for text in ["See [WORKER 9 DONE].", "[tasks.build]", "[Task list](x)", "[x] [TASK 3]", "WORKER 9"] {
+            assert_eq!(without_headings(text), text);
+        }
     }
 }

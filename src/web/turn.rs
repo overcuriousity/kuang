@@ -7,9 +7,11 @@ use regex::Captures;
 use serde_json::Value;
 use time::OffsetDateTime;
 
+use super::checks::place_of;
 use super::markdown::to_html;
+use crate::checks::doubt;
 use crate::engine::TEXT_CUT_OFF;
-use crate::store::{Beginning, Message, Role, RunStatus, Step, StepKind, StepStatus, Turn};
+use crate::store::{Beginning, Flag, Message, Question, Role, RunStatus, Step, StepKind, StepStatus, Turn};
 use crate::tools::path::{HIDDEN, line, one_line};
 
 const ATTACHMENT: (&str, &str) = ("<outside source=\"attachment\">", "</outside>");
@@ -26,6 +28,8 @@ struct TurnView<'a> {
     /// Where the text of the model goes as it comes in; nothing when it is not the model's turn.
     draft: Option<&'a str>,
     waiting: Option<&'static str>,
+    /// The answer is there, and a judge looks at it.
+    checking: bool,
     stopped: bool,
     error: Option<&'a str>,
     steps: bool,
@@ -57,9 +61,11 @@ struct Activity {
 pub(super) fn turn(turn: &Turn, owner: bool, draft: &str) -> Html {
     let run = &turn.run;
     let open = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
+    let is_answered =
+        turn.messages.last().is_some_and(|last| last.role == Role::Assistant && last.tool_calls.is_empty());
     // Once the answer is saved, what is left of its draft must not show beside it.
     let writes = run.status == RunStatus::Running
-        && turn.messages.last().is_none_or(|last| last.role != Role::Assistant || !last.tool_calls.is_empty())
+        && !is_answered
         && !turn.steps.iter().any(|step| step.kind != StepKind::Model && step.ended_at.is_none());
     let asked = turn.messages.iter().filter(|message| message.role == Role::User && !message.hidden);
     Html::render(&TurnView {
@@ -74,9 +80,11 @@ pub(super) fn turn(turn: &Turn, owner: bool, draft: &str) -> Html {
         draft: writes.then_some(draft),
         waiting: match run.status {
             RunStatus::Queued => Some("Waiting to start"),
-            RunStatus::Running if !waits(&turn.steps) => Some("Working"),
+            // Between the answer and the end of the run nothing may come and go that moves what is below it.
+            RunStatus::Running if !waits(&turn.steps) && !is_answered => Some("Working"),
             _ => None,
         },
+        checking: run.status == RunStatus::Running && is_checking(&turn.steps),
         stopped: run.status == RunStatus::Cancelled,
         error: run.error.as_deref(),
         steps: open || !turn.steps.is_empty(),
@@ -88,12 +96,45 @@ pub(super) fn waits(steps: &[Step]) -> bool {
     steps.iter().any(|step| step.status == StepStatus::Waiting)
 }
 
+pub(super) fn is_checking(steps: &[Step]) -> bool {
+    steps.iter().any(|step| step.kind == StepKind::Check && step.ended_at.is_none())
+}
+
+/// What a check says of an answer, with the way to the check for whoever can mark it.
+#[derive(Template)]
+#[template(
+    source = "<p class=\"oc-notice oc-notice--info\" id=\"mark-{{ message }}\">{{ Icon::Info }}\
+              <span class=\"oc-notice__text\">{{ text }}{% if let Some(place) = place %} \
+              <a id=\"check-of-{{ message }}\" href=\"{{ place }}\">\
+              {% if confirmed %}You have confirmed this.{% else %}Is the check right?{% endif %}</a>{% endif %}</span></p>",
+    ext = "html"
+)]
+struct Line {
+    message: i64,
+    text: String,
+    place: Option<String>,
+    /// Every check that has found something, so nothing is left to be asked.
+    confirmed: bool,
+}
+
+fn line_of(flags: &[Flag], owner: bool) -> Option<Html> {
+    let last = flags.last()?;
+    let unmarked = flags.iter().rfind(|flag| !flag.confirmed);
+    let questions: Vec<Question> = flags.iter().map(|flag| flag.question).collect();
+    let place = owner.then(|| place_of(unmarked.unwrap_or(last).check, "flagged"));
+    Some(Html::render(&Line { message: last.message, text: doubt(&questions), place, confirmed: unmarked.is_none() }))
+}
+
 /// The answers and the calls in the order they came.
 fn parts(turn: &Turn, owner: bool) -> Vec<Html> {
     let mut parts: Vec<(OffsetDateTime, Html)> = Vec::new();
-    for (id, at, text) in answers(&turn.messages) {
+    // The flags name the last message of an answer that was continued.
+    for (id, last, at, text) in answers(&turn.messages) {
         let text = to_html(&text);
-        let html = format!("<div class=\"oc-prose kg-reply\" id=\"message-{id}\">{text}</div>");
+        let mut html = format!("<div class=\"oc-prose kg-reply\" id=\"message-{id}\">{text}</div>");
+        if turn.flags.last().is_some_and(|flag| flag.message == last) {
+            html.extend(line_of(&turn.flags, owner).iter().map(Html::as_str));
+        }
         parts.push((at, Html::raw(html)));
     }
     let is_shown = |step: &&Step| match step.kind {
@@ -110,18 +151,21 @@ fn parts(turn: &Turn, owner: bool) -> Vec<Html> {
     parts.into_iter().map(|(_, html)| html).collect()
 }
 
-/// The id, time and text of each answer. One that was cut off and continued is a single text, or a list or code block
-/// that spans the cut would fall apart.
-fn answers(messages: &[Message]) -> Vec<(i64, OffsetDateTime, String)> {
-    let mut answers: Vec<(i64, OffsetDateTime, String)> = Vec::new();
+/// The first and the last message, the time and the text of each answer. One that was cut off and continued is a
+/// single text, or a list or code block that spans the cut would fall apart.
+fn answers(messages: &[Message]) -> Vec<(i64, i64, OffsetDateTime, String)> {
+    let mut answers: Vec<(i64, i64, OffsetDateTime, String)> = Vec::new();
     let mut continued = false;
     for message in messages {
         match message.role {
             Role::User => continued |= message.hidden && message.content == TEXT_CUT_OFF,
             Role::Assistant if message.content.is_empty() => {}
             Role::Assistant => match answers.last_mut().filter(|_| std::mem::take(&mut continued)) {
-                Some((_, _, text)) => text.push_str(&message.content),
-                None => answers.push((message.id, message.created_at, message.content.clone())),
+                Some((_, last, _, text)) => {
+                    *last = message.id;
+                    text.push_str(&message.content);
+                }
+                None => answers.push((message.id, message.id, message.created_at, message.content.clone())),
             },
             Role::Tool => {}
         }

@@ -81,7 +81,7 @@ summary:hover { color: var(--color-fg-primary); }
 .kg-text { white-space: pre-wrap; }
 .kg-text, .kg-reply { overflow-wrap: anywhere; }
 .kg-draft:empty, .kg-draft:not(:empty) + .kg-waiting { display: none; }
-.kg-steps { font-size: var(--text-micro); color: var(--color-fg-secondary); }
+.kg-steps { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--space-3); font-size: var(--text-micro); color: var(--color-fg-secondary); }
 .kg-divider {
   display: flex;
   align-items: center;
@@ -189,6 +189,12 @@ summary:hover { color: var(--color-fg-primary); }
 .kg-facts, .kg-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); }
 .kg-facts > * { min-width: 0; overflow-wrap: anywhere; }
 .kg-buttons { gap: var(--space-2); align-items: flex-start; }
+.kg-filter { flex-wrap: wrap; gap: var(--space-3); }
+/* What scrolls by itself could otherwise be squeezed to nothing by a long page. */
+.kg-page > .kg-table { flex: none; }
+.kg-check__name { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); font-size: var(--text-ui); font-weight: 400; }
+.kg-marks { align-items: center; }
+.kg-tasks > li > details > .kg-block { margin-top: var(--space-2); }
 .kg-pages { display: flex; gap: var(--space-4); }
 .oc-notice > form { margin-left: auto; }
 .kg-add > form { padding: var(--space-3) 0; }
@@ -235,6 +241,8 @@ form:has([value="interval"]:checked) .kg-for--interval { display: grid; }
   }
   /* Any other display takes the triangle away. */
   summary:not(.oc-btn) { display: list-item; min-height: var(--target-touch); padding: var(--space-3) 0; }
-  .kg-choice > label, .kg-facts > a, .kg-worker__about > a, .kg-worker__for > a, .kg-pages > a, .oc-facts a, .kg-step > a, .kg-ask a { min-height: var(--target-touch); display: inline-flex; align-items: center; }
+  .kg-choice > label, .kg-facts > a, .kg-worker__about > a, .kg-worker__for > a, .kg-pages > a, .kg-run > li > p > a, .oc-facts a, .kg-step > a, .kg-ask a { min-height: var(--target-touch); display: inline-flex; align-items: center; }
   .kg-threads > a { flex: none; }
+  /* On a line of its own, or its height would spread the lines of the sentence before it. */
+  .kg-answer > .oc-notice a { display: flex; align-items: center; min-height: var(--target-touch); }
 }

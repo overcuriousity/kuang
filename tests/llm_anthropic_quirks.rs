@@ -19,7 +19,7 @@ async fn ask(url: Url, messages: &[Message]) -> (Result<Completion, LlmError>, S
     let mut settings = config("claude", Provider::Anthropic, url);
     settings.api_key = Some(Secret::new(KEY));
     let tools = [tool("read_file")];
-    let request = Request { system: "", messages, tools: &tools, max_tokens: 100 };
+    let request = Request { system: "", messages, tools: &tools, max_tokens: 100, schema: None };
     let mut shown = String::new();
     let result = Backend::new(&settings).unwrap().complete(&request, &mut |d: &str| shown.push_str(d)).await;
     (result, shown)
@@ -152,7 +152,7 @@ async fn silence_counts_only_once_content_has_arrived() {
     let settings = config("claude", Provider::Anthropic, server.url());
     let backend = Backend::Anthropic(Anthropic::with_timeouts(&settings, timeouts).unwrap());
     let messages = [message(Role::User, "Hello")];
-    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100 };
+    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100, schema: None };
     let held = backend.complete(&request, &mut |_| {}).await;
     assert_eq!(held.unwrap().content, "ok");
     assert_eq!(backend.complete(&request, &mut |_| {}).await, Err(LlmError::TimedOut));

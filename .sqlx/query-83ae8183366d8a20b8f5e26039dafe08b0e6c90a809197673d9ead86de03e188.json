@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT seq, input AS \"input: Json<Value>\", output AS \"output!\" FROM steps\n               WHERE run_id = ? AND kind = 'tool' AND name = ? AND status = 'done' AND output IS NOT NULL\n               ORDER BY seq DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "seq",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "name": "input: Json<Value>",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "input"
+          }
+        }
+      },
+      {
+        "name": "output!",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "output"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "83ae8183366d8a20b8f5e26039dafe08b0e6c90a809197673d9ead86de03e188"
+}

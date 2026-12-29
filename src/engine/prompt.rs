@@ -5,17 +5,19 @@ use std::path::Path;
 
 use time::OffsetDateTime;
 
+use crate::config::Checks;
 use crate::error::Error;
-use crate::store::{RunStatus, Summary, Task, WorkerState};
+use crate::store::{Finding, RunStatus, Summary, Task, Verdict, WorkerState};
 use crate::tools::defs::{TASK, TOOL_NAMES, ToolDef, WORKER_DELEGATION};
-use crate::tools::path::{marked, one_line, without_marks};
+use crate::tools::path::{flat, marked, one_line, without_headings, without_marks};
 use crate::tools::tasks::standing;
 use crate::tools::{shorten, translate};
 
 /// Of the text that a worker is given from each one it needs.
 const RESULT_CHARS: usize = 8_000;
 const REPORT_CHARS: usize = 30_000;
-const REASON_CHARS: usize = 500;
+/// Of the error of a worker.
+const ERROR_CHARS: usize = 500;
 
 /// In the system prompt.
 const MOST_TASKS: usize = 20;
@@ -164,7 +166,7 @@ impl Prompts {
 }
 
 /// A prompt with places in it that are filled in later, each with what belongs there.
-fn template(path: &Path, built_in: &str, places: &[(&str, &str)]) -> Result<String, Error> {
+pub(crate) fn template(path: &Path, built_in: &str, places: &[(&str, &str)]) -> Result<String, Error> {
     let text = read(path, built_in)?;
     match places.iter().find(|(place, _)| !text.contains(place)) {
         Some((place, what)) => Err(unusable(path, &format!("lacks {place}; add it where {what}"))),
@@ -222,8 +224,8 @@ fn assembled(
 #[derive(Debug, Clone)]
 pub struct TaskList {
     pub text: String,
-    /// One of the tasks may have been written with outside content in view.
-    pub outside: bool,
+    /// What those tasks say that may have been written with outside content in view.
+    pub outside: Vec<String>,
 }
 
 impl TaskList {
@@ -237,25 +239,32 @@ impl TaskList {
                         only when the user asks for it.\n"
                 .to_owned();
         let shown = &tasks[..tasks.len().min(MOST_TASKS)];
+        let mut outside = Vec::new();
         for task in shown {
             // On one line, so that it cannot pass for a part of this prompt.
             let content = quoted(&task.content);
-            let content = if task.outside { marked(&format!("task {}", task.id), &content) } else { content };
+            let content = if task.outside {
+                outside.push(content.clone());
+                marked(&format!("task {}", task.id), &content)
+            } else {
+                content
+            };
             text.push_str(&format!("\n- Task {}{}: {content}", task.id, standing(task, timezone)));
         }
         if tasks.len() > shown.len() {
             text.push_str(&format!("\n… and {} more; use task with action list.", tasks.len() - shown.len()));
         }
-        Some(Self { text, outside: shown.iter().any(|task| task.outside) })
+        Some(Self { text, outside })
     }
 }
 
 /// A summary as a model is given it.
 pub(super) fn summary_text(summary: &Summary) -> String {
-    if summary.outside { marked("summary", &summary.content) } else { summary.content.clone() }
+    let content = without_headings(&summary.content);
+    if summary.outside { marked("summary", &content) } else { content }
 }
 
-fn read(path: &Path, built_in: &str) -> Result<String, Error> {
+pub(crate) fn read(path: &Path, built_in: &str) -> Result<String, Error> {
     let text = match std::fs::read(path) {
         Ok(bytes) => String::from_utf8(bytes).map_err(|_| unusable(path, "is not UTF-8; save it as UTF-8"))?,
         Err(e) if e.kind() == ErrorKind::NotFound => built_in.to_owned(),
@@ -268,7 +277,7 @@ fn read(path: &Path, built_in: &str) -> Result<String, Error> {
     Ok(text.to_owned())
 }
 
-fn unusable(path: &Path, what: &str) -> Error {
+pub(crate) fn unusable(path: &Path, what: &str) -> Error {
     Error::Config(format!("The prompt file {} {what}.", path.display()))
 }
 
@@ -319,7 +328,10 @@ pub(crate) fn shown(time: OffsetDateTime, timezone: &str, form: &str) -> String 
 
 /// What the store tells workers and those who asked for them.
 #[derive(Debug, Clone, Default)]
-pub struct WorkerTexts;
+pub struct WorkerTexts {
+    /// Results are checked, so one without a verdict is told apart.
+    pub checks: bool,
+}
 
 /// What a worker is given to begin with.
 #[derive(Debug)]
@@ -334,13 +346,55 @@ pub struct Opening<'a> {
 }
 
 impl WorkerTexts {
+    pub fn new(checks: &Checks) -> Self {
+        Self { checks: checks.workers }
+    }
+
+    /// The line before the result of a worker that is done. [`without_headings`] lets no result have one like it.
+    /// Nothing when results are not checked and this one was not either.
+    pub(crate) fn heading(&self, finding: &Finding) -> Option<String> {
+        let how = match finding.verdict {
+            Verdict::Unknown if !self.checks => return None,
+            Verdict::Met => "DONE".to_owned(),
+            Verdict::Unknown => "DONE, NOT CHECKED".to_owned(),
+            Verdict::NotMet => match said(finding) {
+                Some(reason) => format!("NOT CONFIRMED: {reason}"),
+                None => "NOT CONFIRMED".to_owned(),
+            },
+            Verdict::Blocked => "BLOCKED".to_owned(),
+        };
+        Some(format!("[WORKER {} {how}]", finding.worker))
+    }
+
+    /// The heading for a worker that goes on from the result. It is told what stood in the way in a line of its own,
+    /// because the heading does not say it.
+    pub(crate) fn heading_with_reason(&self, finding: &Finding) -> Option<String> {
+        let heading = self.heading(finding)?;
+        Some(match said(finding).filter(|_| finding.verdict == Verdict::Blocked) {
+            Some(reason) => format!("{heading}\nReason: {reason}"),
+            None => heading,
+        })
+    }
+
+    /// As [`WorkerTexts::heading`], for a worker that has ended in any way.
+    fn heading_of(&self, worker: &WorkerState) -> Option<String> {
+        let how = match worker.status {
+            RunStatus::Done => return self.heading(&worker.finding()),
+            RunStatus::Cancelled => "CANCELLED",
+            _ => "FAILED",
+        };
+        self.checks.then(|| format!("[WORKER {} {how}]", worker.worker))
+    }
+
     pub fn opening(&self, opening: &Opening<'_>) -> String {
-        let mut parts = vec![opening.objective.to_owned()];
-        parts.extend(opening.context.map(str::to_owned));
+        let mut parts = vec![without_headings(opening.objective)];
+        parts.extend(opening.context.map(without_headings));
         parts.extend(opening.needs.iter().map(|need| match need.result() {
             Some(text) => {
-                let text = passed_on(need, shorten(text, RESULT_CHARS));
-                format!("Result of worker {} ({}):\n{text}", need.worker, quoted(&need.objective))
+                let text = passed_on(need, &shorten(text, RESULT_CHARS));
+                let heading = self.heading_with_reason(&need.finding());
+                let heading = heading.map(|heading| format!("{heading}\n")).unwrap_or_default();
+                format!("{heading}Result of worker {} ({}):\n{text}", need.worker, quoted(&need.objective))
             }
             None => format!("Worker {} ended without a result: {}.", need.worker, reason(need)),
         }));
@@ -360,21 +414,31 @@ impl WorkerTexts {
     pub fn report(&self, workflow: i64, workers: &[WorkerState]) -> String {
         let failed = |worker: &&WorkerState| matches!(worker.status, RunStatus::Failed | RunStatus::Skipped);
         let failures = workers.iter().filter(failed).count();
+        let is_single = workers.len() == 1;
         let mut report = if let [worker] = workers {
-            format!("[WORKER {} {}]", worker.worker, if failures == 0 { "DONE" } else { "FAILED" })
+            let plain = || format!("[WORKER {} {}]", worker.worker, if failures == 0 { "DONE" } else { "FAILED" });
+            self.heading_of(worker).unwrap_or_else(plain)
         } else {
-            let cancelled = match workers.iter().filter(|worker| worker.status == RunStatus::Cancelled).count() {
-                0 => String::new(),
-                count => format!(", {count} CANCELLED"),
-            };
-            format!("[WORKFLOW {workflow}: {} WORKERS, {failures} FAILED{cancelled}]", workers.len())
+            let done = |verdict| workers.iter().filter(|w| w.status == RunStatus::Done && w.verdict == verdict).count();
+            let counts = [
+                ("CANCELLED", workers.iter().filter(|worker| worker.status == RunStatus::Cancelled).count()),
+                ("NOT CONFIRMED", done(Verdict::NotMet)),
+                ("BLOCKED", done(Verdict::Blocked)),
+                ("NOT CHECKED", if self.checks { done(Verdict::Unknown) } else { 0 }),
+            ];
+            let counts = counts.into_iter().filter(|(_, count)| *count > 0);
+            let counts: String = counts.map(|(how, count)| format!(", {count} {how}")).collect();
+            format!("[WORKFLOW {workflow}: {} WORKERS, {failures} FAILED{counts}]", workers.len())
         };
         let share = REPORT_CHARS / workers.len().max(1);
         let mut length = report.chars().count();
         for (index, worker) in workers.iter().enumerate() {
             // The first part shares its room with the line above, and each has a blank line before it.
             let taken = 2 + if index == 0 { length } else { 0 };
-            let part = part(worker, share.saturating_sub(taken));
+            let heading = self.heading_of(worker).filter(|_| !is_single);
+            let heading = heading.map(|heading| format!("{heading}\n")).unwrap_or_default();
+            let room = share.saturating_sub(taken + heading.chars().count());
+            let part = format!("{heading}{}", self.part(worker, room));
             length += part.chars().count() + 2;
             let left = workers.len() - index;
             let rest = format!("\n\n… and {left} more.");
@@ -387,6 +451,41 @@ impl WorkerTexts {
             report.push_str(&part);
         }
         report
+    }
+
+    /// How a worker ended and what it wrote, in at most `room` characters unless the first of these alone takes more.
+    fn part(&self, worker: &WorkerState, room: usize) -> String {
+        let how = match worker.status {
+            RunStatus::Done if worker.text.is_none() => "done, but it wrote nothing.".into(),
+            RunStatus::Done => match worker.verdict {
+                Verdict::Unknown if self.checks => "done, but not checked.".into(),
+                Verdict::Met | Verdict::Unknown => "done.".into(),
+                // The heading says why.
+                Verdict::NotMet if worker.revised => {
+                    format!("not confirmed. Its first result is at /runs/{}.", worker.worker)
+                }
+                Verdict::NotMet => "not confirmed.".into(),
+                Verdict::Blocked => said(&worker.finding())
+                    .map_or_else(|| "blocked.".to_owned(), |reason| format!("blocked: {reason}.")),
+            },
+            RunStatus::Cancelled => "cancelled.".into(),
+            RunStatus::Skipped => format!("{}.", reason(worker)),
+            _ => format!("failed: {}.", reason(worker)),
+        };
+        let head = format!("Worker {} ({}): {how}", worker.worker, quoted(&worker.objective));
+        let Some(text) = &worker.text else { return head };
+        let head = format!("{head}\n{}", if worker.status == RunStatus::Done { "" } else { "It had written: " });
+        let room = room.saturating_sub(head.chars().count());
+        let mut chars = room;
+        loop {
+            let text = passed_on(worker, &shorten(text, chars));
+            // The notice of what is left out and the marks around outside content take room too.
+            let over = text.chars().count().saturating_sub(room);
+            if over == 0 || chars == 0 {
+                return format!("{head}{text}");
+            }
+            chars = chars.saturating_sub(over);
+        }
     }
 
     /// What a worker is told when its time was up, with the number of extensions it can still get.
@@ -406,7 +505,7 @@ impl WorkerTexts {
 }
 
 /// Whether a hidden message is what [`WorkerTexts::report`] gives.
-pub(super) fn is_report(text: &str) -> bool {
+pub(crate) fn is_report(text: &str) -> bool {
     text.starts_with("[WORKER ") || text.starts_with("[WORKFLOW ")
 }
 
@@ -421,7 +520,7 @@ fn notes(worker: i64) -> String {
 
 fn reason(worker: &WorkerState) -> String {
     match (&worker.error, worker.status) {
-        (Some(error), _) => shorten(error.trim_end_matches('.'), REASON_CHARS),
+        (Some(error), _) => without_headings(&shorten(error.trim_end_matches('.'), ERROR_CHARS)),
         (None, RunStatus::Cancelled) => "it was cancelled".into(),
         (None, RunStatus::Done) => "it wrote nothing".into(),
         (None, _) => "the reason is not known".into(),
@@ -429,31 +528,16 @@ fn reason(worker: &WorkerState) -> String {
 }
 
 /// The text of a worker as another model is given it.
-fn passed_on(worker: &WorkerState, text: String) -> String {
+fn passed_on(worker: &WorkerState, text: &str) -> String {
+    // After it was shortened, because what is left out can end where a line then begins.
+    let text = without_headings(text);
     if worker.outside { marked(&format!("worker {}", worker.worker), &text) } else { text }
 }
 
-/// How a worker ended and what it wrote, in at most `room` characters unless the first of these alone takes more.
-fn part(worker: &WorkerState, room: usize) -> String {
-    let how = match worker.status {
-        RunStatus::Done if worker.text.is_none() => "done, but it wrote nothing.".into(),
-        RunStatus::Done => "done.".into(),
-        RunStatus::Cancelled => "cancelled.".into(),
-        RunStatus::Skipped => format!("{}.", reason(worker)),
-        _ => format!("failed: {}.", reason(worker)),
-    };
-    let head = format!("Worker {} ({}): {how}", worker.worker, quoted(&worker.objective));
-    let Some(text) = &worker.text else { return head };
-    let head = format!("{head}\n{}", if worker.status == RunStatus::Done { "" } else { "It had written: " });
-    let room = room.saturating_sub(head.chars().count());
-    let mut chars = room;
-    loop {
-        let text = passed_on(worker, shorten(text, chars));
-        // The notice of what is left out and the marks around outside content take room too.
-        let over = text.chars().count().saturating_sub(room);
-        if over == 0 || chars == 0 {
-            return format!("{head}{text}");
-        }
-        chars = chars.saturating_sub(over);
-    }
+/// The reason for a verdict, which a judge has written who may have read content from outside. In brackets it could end
+/// the heading that it is in.
+fn said(finding: &Finding) -> Option<String> {
+    let reason = without_marks(&flat(finding.reason.as_deref()?)).replace('[', "(").replace(']', ")");
+    let reason = Some(reason.trim_end_matches('.')).filter(|reason| !reason.is_empty())?;
+    Some(if finding.outside { marked("check", reason) } else { reason.to_owned() })
 }
