@@ -7,9 +7,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::advance::{Advance, CANCELLED, Engine, Frame};
 use crate::engine::check::without_unanswered;
-use crate::engine::context::{choose_images, fit};
+use crate::engine::context::{MOST_IMAGES, fit};
 use crate::error::Error;
-use crate::llm::{Completion, Finish, LlmError, PoolError, Progress, Request, estimate_input};
+use crate::llm::{Completion, Finish, LlmError, PoolError, Progress, Request, UNSEEN, estimate_input, without_images};
 use crate::store::skills::SkillVersion;
 use crate::store::{
     Conversation, NewMessage, Role, Run, RunKind, RunStatus, StepEnd, StepKind, StepStatus, ToolCall, Usage,
@@ -110,8 +110,11 @@ impl Engine {
         let mut budget = model.context_size.saturating_sub(fixed).saturating_sub(model.max_tokens);
         let mut retried = false;
         let mut messages = without_unanswered(&conversation.messages, draft.run.id);
-        choose_images(&mut messages, model.images);
-        self.toolbox().files().show(&mut messages).await;
+        if model.images {
+            self.toolbox().files().show(&mut messages, MOST_IMAGES).await;
+        } else {
+            without_images(&mut messages, UNSEEN);
+        }
         loop {
             let messages = fit(messages.clone(), budget);
             let request = Request { messages: &messages, ..request };

@@ -11,11 +11,11 @@ use tokio_util::sync::CancellationToken;
 use crate::checks::{DecisionModel, Judges};
 use crate::config::{self, BackendConfig, Checks, ContextSettings, Limits, Workers};
 use crate::engine::answer::{CONTINUE, TEXT_CUT_OFF, asks_to_go_on};
-use crate::engine::context::choose_images;
+use crate::engine::context::MOST_IMAGES;
 use crate::engine::prompt::{Lists, Prompts, TaskList, WorkerTexts, is_report};
 use crate::engine::scope::Scope;
 use crate::error::Error;
-use crate::llm::{NamedBackend, Pool, Request, estimate_input};
+use crate::llm::{NamedBackend, Pool, Request, UNSEEN, estimate_input, without_images};
 use crate::memory::search::Search;
 use crate::store::{
     Conversation, Message, Notice, Question, Role, Run, RunKind, RunStatus, Step, StepStatus, Store, Summary,
@@ -114,12 +114,8 @@ impl Engine {
         WorkerTexts::new(&self.parts.checks)
     }
 
-    /// `messages` are those that the model is shown.
-    fn frame<'a>(&self, scope: &'a Scope, messages: &[Message], lists: Lists, time: OffsetDateTime) -> Frame<'a> {
-        let base = self.base(scope);
-        // Here and not only where they are asked, because the first one says how much room there is.
-        let base = if has_images(messages) { base.seeing() } else { base };
-        Frame { scope, base, tools: self.parts.path.shown(scope), lists, time }
+    fn frame<'a>(&self, scope: &'a Scope, lists: Lists, time: OffsetDateTime) -> Frame<'a> {
+        Frame { scope, base: self.answering(scope), tools: self.parts.path.shown(scope), lists, time }
     }
 
     /// The backends that answer in a run. One that is no longer configured is left out.
@@ -129,24 +125,25 @@ impl Engine {
         own.map_or_else(|| base.clone(), |own| base.led_by(own))
     }
 
+    /// The backends in the order in which they are asked for an answer. The first one says how much room there is.
+    pub(super) fn answering(&self, scope: &Scope) -> Pool {
+        let base = self.base(scope);
+        if scope.has_images { base.seeing() } else { base }
+    }
+
     /// The backends of another role, which are those that answer unless it has some of its own.
     pub(super) fn role(&self, role: &Pool, scope: &Scope) -> Pool {
         if role.is_empty() { self.base(scope) } else { role.clone() }
     }
 
     /// As the next run of a chat thread would have it.
-    pub(super) async fn chat_frame<'a>(
-        &self,
-        scope: &'a Scope,
-        thread: i64,
-        conversation: &Conversation,
-    ) -> Result<Frame<'a>, Error> {
+    pub(super) async fn chat_frame<'a>(&self, scope: &'a Scope, thread: i64) -> Result<Frame<'a>, Error> {
         let lists = Lists {
             memories: self.expected_memories(scope, thread).await?,
             skills: self.expected_skills(scope, thread).await?,
             tasks: self.active_tasks(scope, thread).await?,
         };
-        Ok(self.frame(scope, &conversation.messages, lists, OffsetDateTime::now_utc()))
+        Ok(self.frame(scope, lists, OffsetDateTime::now_utc()))
     }
 
     fn lists_tasks(&self, scope: &Scope) -> bool {
@@ -185,7 +182,8 @@ impl Engine {
 
     /// Of a chat thread, whichever run of it is next.
     pub(super) async fn chat_scope(&self, thread: i64, conversation: &Conversation) -> Result<Scope, Error> {
-        self.scope_of_chats(thread, self.parts.path.is_owner(&conversation.user)).await
+        let scope = self.scope_of_chats(thread, self.parts.path.is_owner(&conversation.user)).await?;
+        Ok(Scope { has_images: conversation.has_images(), ..scope })
     }
 
     /// False when the step no longer waits for a decision. The caller then has to wake its thread.
@@ -195,15 +193,26 @@ impl Engine {
 
     /// The tokens that a request with the conversation of a chat thread takes, by the estimate that `advance` goes by.
     pub async fn context_used(&self, thread: i64, conversation: &Conversation) -> Result<u32, Error> {
+        Ok(self.context_of(thread, conversation).await?.0)
+    }
+
+    /// The same, and how many there is room for in the model that is asked first about this conversation.
+    pub async fn context_of(&self, thread: i64, conversation: &Conversation) -> Result<(u32, u32), Error> {
         let scope = self.chat_scope(thread, conversation).await?;
-        Ok(self.used(&self.chat_frame(&scope, thread, conversation).await?, conversation))
+        let frame = self.chat_frame(&scope, thread).await?;
+        Ok((self.used(&frame, conversation), frame.base.primary().context_size))
     }
 
     pub(super) fn used(&self, frame: &Frame<'_>, conversation: &Conversation) -> u32 {
         let system = self.system(frame, conversation.summary.as_ref());
         let mut messages = Cow::Borrowed(&conversation.messages);
-        if has_images(&messages) {
-            choose_images(messages.to_mut(), frame.base.primary().images);
+        if frame.scope.has_images {
+            let messages = messages.to_mut();
+            if frame.base.primary().images {
+                self.toolbox().files().expect(messages, MOST_IMAGES);
+            } else {
+                without_images(messages, UNSEEN);
+            }
         }
         estimate_input(&Request { messages: &messages, ..self.request_without_messages(frame, &system) })
     }
@@ -243,8 +252,8 @@ impl Engine {
         if cancel.is_cancelled() {
             return Ok(Advance::Again);
         }
-        let scope = self.scope(&run).await?;
         let conversation = store.context(&run).await?;
+        let scope = Scope { has_images: conversation.has_images(), ..self.scope(&run).await? };
         let own = || conversation.messages.iter().filter(|message| message.run_id == run.id);
         // Before the limits, because nothing is missing from an answer that uses up the last of one.
         let answer = own().next_back().filter(|m| m.role == Role::Assistant && m.tool_calls.is_empty());
@@ -312,7 +321,7 @@ impl Engine {
         };
         let lists = Lists { memories, skills, tasks: self.tasks_of(&run, &scope).await? };
         let time = opening.map_or(run.created_at, |message| message.created_at);
-        let frame = self.frame(&scope, &conversation.messages, lists, time);
+        let frame = self.frame(&scope, lists, time);
         if let Some(part) = self.to_summarise(&run, &frame, &conversation).await? {
             return self.shorten(&run, &scope, &conversation, part, cancel).await;
         }
@@ -522,10 +531,6 @@ fn extensions_needed(run: &Run, worker: &Worker) -> u32 {
 fn is_cut_off<'a>(messages: impl DoubleEndedIterator<Item = &'a Message>) -> bool {
     let last = messages.rev().find(|message| !(message.hidden && message.content == CONTINUE));
     last.is_some_and(|message| message.hidden && message.content == TEXT_CUT_OFF)
-}
-
-fn has_images(messages: &[Message]) -> bool {
-    messages.iter().any(|message| !message.images.is_empty())
 }
 
 fn is_waiting(step: &Step) -> bool {

@@ -118,7 +118,7 @@ impl Engine {
 
     /// In tokens.
     fn room(&self, scope: &Scope, part: u32) -> u32 {
-        self.base(scope).primary().context_size / part
+        self.answering(scope).primary().context_size / part
     }
 
     fn chosen_memories(&self, memories: Vec<Memory>, scope: &Scope) -> Vec<Memory> {

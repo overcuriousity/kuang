@@ -235,8 +235,8 @@ impl Service {
     /// How much of the context the thread fills, in percent. Unlike [`Service::status`], it asks no model server.
     pub async fn context_percent(&self, user: &User, thread: i64) -> Result<u64, Error> {
         self.parts.store.owned_thread(user.id, thread).await?;
-        let used = self.parts.engine.context_used(thread, &self.parts.store.thread_context(thread).await?).await?;
-        let size = self.parts.engine.primary_in(thread, self.is_owner(user)).await?.context_size;
+        let conversation = self.parts.store.thread_context(thread).await?;
+        let (used, size) = self.parts.engine.context_of(thread, &conversation).await?;
         Ok(u64::from(used) * 100 / u64::from(size.max(1)))
     }
 
@@ -720,8 +720,7 @@ impl Service {
         let (context_used, context_size) = match thread {
             Some(thread) => {
                 parts.store.owned_thread(user.id, thread).await?;
-                let used = parts.engine.context_used(thread, &parts.store.thread_context(thread).await?).await?;
-                (used, parts.engine.primary_in(thread, self.is_owner(user)).await?.context_size)
+                parts.engine.context_of(thread, &parts.store.thread_context(thread).await?).await?
             }
             None => (0, parts.engine.context_size()),
         };

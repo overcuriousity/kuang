@@ -15,6 +15,7 @@ use kuang::channels::{Arrived, ChannelName, ChatKind};
 use kuang::config::{BackendConfig, Settings};
 use kuang::engine::Compacted;
 use kuang::files::{Files, scaled};
+use kuang::store::memories::{NewMemory, Source};
 use kuang::store::{NewMessage, Role, Run, RunStatus};
 use serde_json::Value;
 use support::engine::{Fixture, engine_with};
@@ -183,6 +184,40 @@ fn a_grey_photo_is_taken() {
     let mut bytes = Vec::new();
     JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&halves(64, 64).to_luma8()).unwrap();
     assert_eq!(opened(&scaled(&bytes).unwrap().0).dimensions(), (64, 64));
+}
+
+/// A small JPEG that says it has this size, with another kind of frame. `scan` is how many components its first scan has.
+fn frame(kind: u8, side: u16, scan: u8) -> Vec<u8> {
+    let mut bytes = jpeg(16, 16);
+    let at = |bytes: &[u8], marker| bytes.windows(2).position(|pair| pair == [0xff, marker]).unwrap();
+    let sof = at(&bytes, 0xc0);
+    bytes[sof + 1] = kind;
+    bytes[sof + 5..sof + 7].copy_from_slice(&side.to_be_bytes());
+    bytes[sof + 7..sof + 9].copy_from_slice(&side.to_be_bytes());
+    let sos = at(&bytes, 0xda);
+    let selectors: Vec<u8> = bytes[sos + 5..sos + 5 + usize::from(scan) * 2].to_vec();
+    let head = [&[0xff, 0xda, 0, 6 + scan * 2, scan][..], &selectors, &[0, 63, 0]].concat();
+    bytes.splice(sos..sos + 14, head);
+    bytes
+}
+
+#[test]
+fn a_small_file_cannot_make_the_decoder_take_much_memory() {
+    // The pixels alone are within the limit; the coefficients that the decoder keeps of the whole image are not.
+    assert_eq!(refusal(&frame(0xc2, 9000, 3)), TOO_LARGE);
+    assert_eq!(refusal(&frame(0xc0, 9000, 1)), TOO_LARGE);
+    // As the first, with something between two segments that a decoder skips.
+    let odd = frame(0xc2, 9000, 3);
+    assert_eq!(refusal(&[&odd[..20], &[1, 1], &odd[20..]].concat()), TOO_LARGE);
+    for (kind, scan) in [(0xc2, 3), (0xc0, 1)] {
+        let small = scaled(&frame(kind, 16, scan)).map_err(|error| error.to_string());
+        assert_ne!(small, Err(TOO_LARGE.to_owned()));
+    }
+    // The height would only be known at the end.
+    let mut open = jpeg(16, 16);
+    let sof = open.windows(2).position(|pair| pair == [0xff, 0xc0]).unwrap();
+    open[sof + 5..sof + 7].copy_from_slice(&[0, 0]);
+    assert_eq!(refusal(&open), DAMAGED);
 }
 
 // Requests
@@ -435,4 +470,92 @@ async fn a_backend_that_sees_images_answers_where_there_are_some() {
     ask(&f, ChatKind::Guest, "Look.", &[("photo.jpg", jpeg(40, 20))]).await;
     assert_eq!((f.server.requests().len(), other.requests().len()), (1, 1));
     assert_eq!(last_sent(&other).1.len(), 1);
+}
+
+#[tokio::test]
+async fn an_image_that_cannot_be_read_takes_no_place_and_no_tokens() {
+    let f = seeing().await;
+    let photo = encoded(&noise(100, 100), ImageFormat::Jpeg);
+    let mut images: Vec<_> = (1..=5).map(|width| ("n.jpg", jpeg(width * 8, 20))).collect();
+    images.push(("cut.jpg", photo[..photo.len() / 2].to_vec()));
+    ask(&f, ChatKind::Guest, "Look.", &images).await;
+    let (texts, sent) = last_sent(&f.server);
+    assert_eq!(sent.len(), 4);
+    assert!(texts[0].starts_with("Look.\n\n[image n.jpg; no longer shown]\n[image n.jpg]\n"), "{}", texts[0]);
+    assert!(texts[0].ends_with(&format!("[image cut.jpg; {DAMAGED}]")), "{}", texts[0]);
+
+    let f = seeing().await;
+    let used = async |thread| {
+        let conversation = f.store.store.thread_context(thread).await.unwrap();
+        f.engine.context_used(thread, &conversation).await.unwrap()
+    };
+    let before = {
+        let run = ask(&f, ChatKind::Group, "Look.", &[]).await;
+        used(run.thread_id).await
+    };
+    let broken = ask(&f, ChatKind::Guest, "Look.", &images[5..]).await;
+    assert!(used(broken.thread_id).await < before + 200);
+}
+
+#[tokio::test]
+async fn an_image_that_was_refused_is_not_read_again_until_it_is_saved_again() {
+    let mut f = seeing().await;
+    let photo = encoded(&noise(100, 100), ImageFormat::Jpeg);
+    let cut = photo[..photo.len() / 2].to_vec();
+    ask(&f, ChatKind::Guest, "Look.", &[("cut.jpg", cut.clone())]).await;
+    // Nobody does that. It shows whether the file is read.
+    let path = f.place.workspace.parent().unwrap().join("files").join(files(&f).save("x", cut).await.unwrap().sha256);
+    std::fs::write(path, photo).unwrap();
+    ask(&f, ChatKind::Guest, "Again.", &[]).await;
+    assert_eq!(last_sent(&f.server).1.len(), 0);
+    f.restart(|_| {});
+    ask(&f, ChatKind::Guest, "Again.", &[]).await;
+    assert_eq!(last_sent(&f.server).1.len(), 1);
+}
+
+#[tokio::test]
+async fn the_size_of_the_context_is_that_of_the_backend_that_sees_the_images() {
+    let f = fixture(|s| {
+        let large = BackendConfig { name: "large".into(), images: true, context_size: 99_000, ..s.backends[0].clone() };
+        s.backends.push(large);
+        s.roles.base.push("large".into());
+    })
+    .await;
+    let (service, user) = (f.service(), f.user().await);
+    let size = async |thread| service.status(&user, Some(thread)).await.unwrap().context_size;
+    let run = ask(&f, ChatKind::Owner, "Hello.", &[]).await;
+    assert_eq!(size(run.thread_id).await, 32_768);
+    let before = service.context_percent(&user, run.thread_id).await.unwrap();
+    ask(&f, ChatKind::Owner, "Look.", &[("photo.jpg", jpeg(40, 20))]).await;
+    assert_eq!(size(run.thread_id).await, 99_000);
+    assert!(service.context_percent(&user, run.thread_id).await.unwrap() <= before);
+}
+
+#[tokio::test]
+async fn the_memories_in_a_prompt_have_room_by_the_backend_that_sees_the_images() {
+    let f = fixture(|s| {
+        let small = BackendConfig { name: "small".into(), images: true, context_size: 9000, ..s.backends[0].clone() };
+        s.backends.push(small);
+        s.roles.base.push("small".into());
+    })
+    .await;
+    for number in 0..10 {
+        let memory = NewMemory {
+            content: format!("{number} {}", "The owner likes long walks. ".repeat(12)),
+            source: Source::Owner,
+            stated: true,
+            outside: false,
+            quote: None,
+            asked: None,
+        };
+        f.store.store.add_memory(memory, support::now()).await.unwrap();
+    }
+    let given = |f: &Fixture| {
+        let request = f.server.requests().pop().unwrap();
+        request["messages"][0]["content"].as_str().unwrap().matches("The owner likes long walks. The").count()
+    };
+    ask(&f, ChatKind::Owner, "Hello.", &[]).await;
+    let of_large = given(&f);
+    ask(&f, ChatKind::Owner, "Look.", &[("photo.jpg", jpeg(40, 20))]).await;
+    assert!(given(&f) < of_large, "{} {of_large}", given(&f));
 }

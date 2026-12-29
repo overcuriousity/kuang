@@ -303,6 +303,12 @@ pub struct Conversation {
     pub messages: Vec<Message>,
 }
 
+impl Conversation {
+    pub(crate) fn has_images(&self) -> bool {
+        self.messages.iter().any(|message| !message.images.is_empty())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StepEnd {
     pub status: StepStatus,

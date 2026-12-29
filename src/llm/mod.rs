@@ -13,7 +13,7 @@ pub use object::object_in;
 pub use openai::OpenAi;
 pub use pool::{NamedBackend, Pool, PoolError, Progress};
 pub use types::{Completion, Finish, LlmError, OnDelta, Request, estimate};
-pub(crate) use types::{UNSEEN, estimate_input, estimate_message, text_of};
+pub(crate) use types::{UNSEEN, estimate_input, estimate_message, text_of, without_images};
 
 use crate::config::{BackendConfig, Provider};
 use crate::error::Error;
@@ -35,7 +35,7 @@ impl Backend {
         self.attempt(req, &mut false, on_delta).await
     }
 
-    /// One of several attempts at the same request, which share `refused`: whether the schema was refused.
+    /// One of several attempts at the same request, which share `refused`: whether its schema or its images were refused.
     async fn attempt(
         &self,
         req: &Request<'_>,

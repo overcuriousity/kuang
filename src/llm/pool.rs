@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::config::BackendConfig;
 use crate::error::Error;
 use crate::llm::Backend;
-use crate::llm::types::{Completion, LlmError, Request, pictures};
+use crate::llm::types::{Completion, LlmError, Request, has_pictures};
 
 const RATE_LIMIT_WAITS: u32 = 5;
 const FIRST_WAIT: Duration = Duration::from_secs(2);
@@ -127,8 +127,7 @@ impl Pool {
             backend: String::new(),
             host: String::new(),
         };
-        let has_image = req.messages.iter().any(|message| pictures(message).next().is_some());
-        let ordered = if has_image { self.seeing() } else { self.clone() };
+        let ordered = if has_pictures(req.messages) { self.seeing() } else { self.clone() };
         for (position, named) in ordered.backends.iter().enumerate() {
             let name = &named.config.name;
             let has_next = position + 1 < self.backends.len();

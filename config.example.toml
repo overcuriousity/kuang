@@ -41,7 +41,8 @@ passkeys = true
 # context_size = 32768
 # max_tokens = 4096
 # reasoning = false
-# images = false                 # true if the model sees images; without it, it is only told their names
+# images = false                 # true if the model sees images; else it is only told their names. In a chat with
+#                                # images, a backend that sees them is asked first
 
 # [app.roles]
 # base = ["local"]

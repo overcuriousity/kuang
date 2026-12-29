@@ -8,16 +8,15 @@ use serde_json::{Value, json};
 use crate::engine::asks_to_go_on;
 use crate::engine::prompt::{is_report, summary_text};
 pub use crate::llm::estimate;
-use crate::llm::{UNSEEN, estimate_message, text_of};
+use crate::llm::{estimate_message, text_of};
 use crate::store::{ImageRef, Message, Role, Summary, View};
 use crate::tools::path::without_headings;
 use crate::tools::{original_length, shorten};
 
 const LEFT_OUT: &str = "[tool output left out to save space]";
 
-/// Of a conversation, the newest.
-const MOST_IMAGES: usize = 4;
-const TOO_OLD: &str = "no longer shown";
+/// How many a request has, the newest ones of the conversation.
+pub(super) const MOST_IMAGES: usize = 4;
 const NO_SPACE: &str = "left out to save space";
 
 const OPEN: &str = "<outside source=\"";
@@ -30,18 +29,6 @@ const NOTICE_END: &str = " characters left out …]\n";
 const SMALLEST: u32 = 64;
 /// In tokens, what a notice of left out characters takes at most.
 const NOTICE: u32 = 16;
-
-/// Decides which images a request has. The others are only named. `sees` says whether the model does.
-pub(super) fn choose_images(messages: &mut [Message], sees: bool) {
-    let images = messages.iter_mut().rev().flat_map(|message| message.images.iter_mut().rev());
-    for (newer, image) in images.enumerate() {
-        if !sees {
-            image.view = View::Left(UNSEEN.into());
-        } else if newer >= MOST_IMAGES {
-            image.view = View::Left(TOO_OLD.into());
-        }
-    }
-}
 
 /// How many messages a summary can replace: all but the last `keep_recent` and those of `run`, the one under way. The
 /// first message after them is one of the user, so that no call is parted from its result, and no correction from the

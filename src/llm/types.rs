@@ -89,6 +89,19 @@ fn named(image: &ImageRef, sees: bool) -> String {
     without_marks(&format!("[image {}{path}{note}]", image.name))
 }
 
+/// Leaves of the images only their names, with the reason. Those that have one already keep it.
+pub(crate) fn without_images(messages: &mut [Message], reason: &'static str) {
+    for image in messages.iter_mut().flat_map(|message| &mut message.images) {
+        if !matches!(image.view, View::Left(_)) {
+            image.view = View::Left(reason.into());
+        }
+    }
+}
+
+pub(super) fn has_pictures(messages: &[Message]) -> bool {
+    messages.iter().any(|message| pictures(message).next().is_some())
+}
+
 pub(super) fn pictures(message: &Message) -> impl Iterator<Item = &Picture> {
     message.images.iter().filter_map(|image| match &image.view {
         View::Picture(picture) => Some(picture.as_ref()),

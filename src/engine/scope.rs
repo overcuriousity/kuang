@@ -26,6 +26,8 @@ pub struct Scope {
     pub inline_rounds: u32,
     /// The model describes its calls about tasks and workers, and the skills it saves, in plain words.
     pub plain_calls: bool,
+    /// The conversation has images, so a model that sees them is asked first.
+    pub has_images: bool,
 }
 
 impl Scope {
@@ -43,6 +45,7 @@ impl Scope {
             lite: false,
             inline_rounds: 0,
             plain_calls: false,
+            has_images: false,
         }
     }
 

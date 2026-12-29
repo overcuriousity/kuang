@@ -10,7 +10,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::error::Error;
-use crate::llm::types::{LlmError, Request};
+use crate::llm::types::{LlmError, Request, has_pictures, without_images};
 
 const CONTEXT_TOO_LARGE_PHRASES: [&str; 11] = [
     "context length",
@@ -25,6 +25,9 @@ const CONTEXT_TOO_LARGE_PHRASES: [&str; 11] = [
     "prompt is too long",
     "context limit",
 ];
+
+/// Of an image that the server would not take.
+const REFUSED_IMAGE: &str = "this model server has refused it";
 
 const PROBE: Duration = Duration::from_secs(2);
 const ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -138,21 +141,33 @@ impl Http {
     }
 
     pub(crate) async fn post(&self, body: &Value) -> Result<Reading, LlmError> {
-        let response = self.client.post(self.url.clone()).json(body).send().await.map_err(send_error)?;
-        if !response.status().is_success() {
-            return Err(self.refusal(response).await);
+        self.post_with_status(body).await.map_err(|(error, _)| error)
+    }
+
+    /// An error comes with the status, if there was an answer.
+    async fn post_with_status(&self, body: &Value) -> Result<Reading, (LlmError, Option<StatusCode>)> {
+        let sent = self.client.post(self.url.clone()).json(body).send().await;
+        let response = sent.map_err(|error| (send_error(error), None))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err((self.refusal(response).await, Some(status)));
         }
         Ok(Reading { response, idle: self.idle, answering: false })
     }
 
     /// Posts the body that `body` makes of a request, without the schema for a server that has refused one before.
-    /// `refused` is kept by the caller for as long as it asks the same again.
+    /// `refused` is kept by the caller for as long as it asks the same again. If it `sees` images, a request with some
+    /// is made once more without them when the server has refused it.
     pub(super) async fn ask(
         &self,
         req: &Request<'_>,
+        sees: bool,
         refused: &mut bool,
         body: impl Fn(&Request<'_>) -> Value,
     ) -> Result<Reading, LlmError> {
+        if sees && has_pictures(req.messages) {
+            return self.ask_with_images(req, refused, body).await;
+        }
         let plain = Request { schema: None, ..*req };
         if req.schema.is_none() || self.refuses_schemas.load(Ordering::Relaxed) {
             return self.post(&body(&plain)).await;
@@ -168,6 +183,27 @@ impl Http {
         self.refuses_schemas.store(true, Ordering::Relaxed);
         tracing::warn!(host = self.host(), "the model server takes no schemas; it is asked without them from now on");
         Ok(reading)
+    }
+
+    /// No request has both images and a schema. The next one has its images again, because it may have been one of them.
+    async fn ask_with_images(
+        &self,
+        req: &Request<'_>,
+        refused: &mut bool,
+        body: impl Fn(&Request<'_>) -> Value,
+    ) -> Result<Reading, LlmError> {
+        if !*refused {
+            match self.post_with_status(&body(req)).await {
+                // Whether the images are what makes it too large shows without them.
+                Err((LlmError::ContextTooLarge, Some(StatusCode::PAYLOAD_TOO_LARGE)))
+                | Err((LlmError::Status(400 | 415 | 422), _)) => *refused = true,
+                answered => return answered.map_err(|(error, _)| error),
+            }
+            tracing::warn!(host = self.host(), "the model server refused the images; it is asked again without them");
+        }
+        let mut messages = req.messages.to_vec();
+        without_images(&mut messages, REFUSED_IMAGE);
+        self.post(&body(&Request { messages: &messages, ..*req })).await
     }
 
     /// An error object that arrived inside an answer.

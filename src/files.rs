@@ -1,11 +1,12 @@
 //! The files of conversations: how they are named, and where their bytes are kept. What is known of them besides is in
 //! the table `files`.
 
+use std::collections::HashMap;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{Cursor, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use image::codecs::jpeg::JpegEncoder;
@@ -20,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::engine::prompt::zoned;
 use crate::error::Error;
 use crate::sandbox::{Op, Sandbox};
-use crate::store::{Message, NewFile, Picture, View};
+use crate::store::{ImageRef, Message, NewFile, Picture, View};
 use crate::tools::path::{HIDDEN, readable};
 use crate::tools::sha256;
 
@@ -45,6 +46,7 @@ const READABLE_BYTES: u64 = 256_000_000;
 /// One that is larger as PNG than this is a photo more than a drawing.
 const LARGEST_PNG: usize = 1_500_000;
 const JPEG_QUALITY: u8 = 85;
+const TOO_OLD: &str = "no longer shown";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What is known of a file once it is kept.
@@ -72,6 +74,8 @@ pub struct Files {
     writing: Arc<Mutex<()>>,
     /// Held while an image is scaled, because each can take much memory.
     scaling: Arc<tokio::sync::Mutex<()>>,
+    /// Images that no model can be given, by their hash, so that they are not decoded for each request.
+    refused: Arc<Mutex<HashMap<String, ImageError>>>,
 }
 
 /// Why a model is not given an image, in words that go on after its name.
@@ -89,7 +93,7 @@ pub enum ImageError {
 
 impl Files {
     pub fn new(data: &Path) -> Self {
-        Self { folder: data.join(FOLDER), writing: Arc::default(), scaling: Arc::default() }
+        Self { folder: data.join(FOLDER), writing: Arc::default(), scaling: Arc::default(), refused: Arc::default() }
     }
 
     /// Once this returns, the bytes are on the disk.
@@ -103,6 +107,8 @@ impl Files {
         let work = tokio::task::spawn_blocking(move || {
             let (mime, sha256) = (mime_of(&bytes, &name), sha256(&bytes));
             files.write(&sha256, &bytes)?;
+            // What was there before may have been damaged.
+            files.refusals().remove(&sha256);
             Ok(Saved { name, mime, bytes: length, sha256 })
         });
         work.await.map_err(OcError::internal)?.map_err(|error: std::io::Error| OcError::internal(error).into())
@@ -141,47 +147,102 @@ impl Files {
 }
 
 impl Files {
-    /// Reads the images that a model is to be given. One that cannot be read is only named, with the reason.
-    pub(crate) async fn show(&self, messages: &mut [Message]) {
-        for image in messages.iter_mut().flat_map(|message| &mut message.images) {
-            if matches!(image.view, View::Unread) {
-                image.view = match self.picture(&image.sha256).await {
-                    Ok(picture) => View::Picture(Arc::new(picture)),
+    /// Reads the newest `most` images that can be read. The others are only named, with the reason.
+    pub(crate) async fn show(&self, messages: &mut [Message], most: usize) {
+        let mut shown = 0;
+        for image in newest_first(messages) {
+            image.view = if shown == most {
+                View::Left(TOO_OLD.into())
+            } else {
+                match self.picture(&image.sha256).await {
+                    Ok(picture) => {
+                        shown += 1;
+                        View::Picture(Arc::new(picture))
+                    }
                     Err(error) => View::Left(error.to_string().into()),
-                };
+                }
+            };
+        }
+    }
+
+    /// As [`Files::show`], without reading any. One that was never read is taken for one that can be.
+    pub(crate) fn expect(&self, messages: &mut [Message], most: usize) {
+        let mut shown = 0;
+        for image in newest_first(messages) {
+            if shown == most {
+                image.view = View::Left(TOO_OLD.into());
+            } else if let Some(error) = self.refusal(&image.sha256) {
+                image.view = View::Left(error.to_string().into());
+            } else {
+                shown += 1;
             }
         }
     }
 
+    fn refusals(&self) -> MutexGuard<'_, HashMap<String, ImageError>> {
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What is known without reading it.
+    fn refusal(&self, sha256: &str) -> Option<ImageError> {
+        if !self.folder.join(sha256).is_file() {
+            return Some(ImageError::Gone);
+        }
+        self.refusals().get(sha256).copied()
+    }
+
     async fn picture(&self, sha256: &str) -> Result<Picture, ImageError> {
-        let _scaling = self.scaling.lock().await;
-        let (files, sha256) = (self.clone(), sha256.to_owned());
-        let work = tokio::task::spawn_blocking(move || files.scaled_once(&sha256));
-        // It only fails if the decoder has panicked.
-        work.await.unwrap_or(Err(ImageError::Damaged))
+        let (files, name) = (self.clone(), sha256.to_owned());
+        let known = tokio::task::spawn_blocking(move || files.known(&name)).await;
+        if let Ok(Some(known)) = known {
+            return known;
+        }
+        // It goes with the work, which a stop of the run does not end.
+        let scaling = self.scaling.clone().lock_owned().await;
+        let (files, name) = (self.clone(), sha256.to_owned());
+        let work = tokio::task::spawn_blocking(move || {
+            let _scaling = scaling;
+            // Another request may have scaled it meanwhile.
+            files.known(&name).unwrap_or_else(|| files.scale(&name))
+        });
+        work.await.unwrap_or_else(|error| {
+            tracing::error!(sha256, %error, "the decoder of an image has failed");
+            self.refusals().insert(sha256.to_owned(), ImageError::Damaged);
+            Err(ImageError::Damaged)
+        })
+    }
+
+    /// What came of it when it was scaled, if it was.
+    fn known(&self, sha256: &str) -> Option<Result<Picture, ImageError>> {
+        if let Some(error) = self.refusal(sha256) {
+            return Some(Err(error));
+        }
+        let kept = std::fs::read(self.folder.join(scaled_name(sha256))).unwrap_or_default();
+        image_type(&kept).map(|mime| Ok(Picture::new(mime, &kept)))
     }
 
     /// The scaled image stays beside the original, because each request of the conversation needs it again.
-    fn scaled_once(&self, sha256: &str) -> Result<Picture, ImageError> {
-        let original = self.folder.join(sha256);
-        if !original.is_file() {
-            return Err(ImageError::Gone);
-        }
-        let name = format!("{sha256}.scaled");
-        let kept = std::fs::read(self.folder.join(&name)).unwrap_or_default();
-        if let Some(mime) = image_type(&kept) {
-            return Ok(Picture::new(mime, &kept));
-        }
-        let bytes = std::fs::read(original).map_err(|error| {
+    fn scale(&self, sha256: &str) -> Result<Picture, ImageError> {
+        let bytes = std::fs::read(self.folder.join(sha256)).map_err(|error| {
             tracing::warn!(sha256, %error, "an image cannot be read");
             ImageError::Gone
         })?;
-        let (small, mime) = scaled(&bytes)?;
-        if let Err(error) = self.write(&name, &small) {
+        let (small, mime) = scaled(&bytes).inspect_err(|error| {
+            self.refusals().insert(sha256.to_owned(), *error);
+        })?;
+        if let Err(error) = self.write(&scaled_name(sha256), &small) {
             tracing::warn!(sha256, %error, "a scaled image could not be kept");
         }
         Ok(Picture::new(mime, &small))
     }
+}
+
+fn newest_first(messages: &mut [Message]) -> impl Iterator<Item = &mut ImageRef> {
+    messages.iter_mut().rev().flat_map(|message| message.images.iter_mut().rev())
+}
+
+fn scaled_name(sha256: &str) -> String {
+    format!("{sha256}.scaled")
 }
 
 /// An image as a model is given it, and its type: upright, no larger than it can use, and made anew from the pixels
@@ -205,8 +266,14 @@ pub fn scaled(bytes: &[u8]) -> Result<(Vec<u8>, &'static str), ImageError> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(refused)?;
-    // The limits of the decoder leave out the pixels that it gives.
-    if decoder.total_bytes() > READABLE_BYTES {
+    let (width, height) = decoder.dimensions();
+    // A JPEG may say only at its end how high it is, and a decoder then has to be ready for the most.
+    if width == 0 || height == 0 {
+        return Err(ImageError::Damaged);
+    }
+    // The limits of the decoders leave out the pixels that they give, and that for JPEG has none at all.
+    let besides = if is_jpeg { u64::from(width) * u64::from(height) * kept_by_decoder(bytes) } else { 0 };
+    if decoder.total_bytes().saturating_add(besides) > READABLE_BYTES {
         return Err(ImageError::TooLarge);
     }
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
@@ -248,20 +315,51 @@ fn on_white(image: &DynamicImage) -> RgbImage {
     })
 }
 
-/// Whether the end is there. It is looked for behind the metadata, which can have a whole small image in it, and not
-/// only in the last bytes, because some phones put a film behind the photo.
-fn is_whole_jpeg(bytes: &[u8]) -> bool {
+/// How many bytes the decoder `zune-jpeg` keeps for each pixel until it has read the whole JPEG, besides the pixels
+/// themselves. It does so where the colours come one after the other: two bytes for each in a progressive JPEG, four in
+/// any other. Where some colours have fewer pixels it is less than this.
+fn kept_by_decoder(bytes: &[u8]) -> u64 {
+    const PROGRESSIVE: [u8; 2] = [0xc2, 0xca];
+    // Four colours at four bytes each.
+    const MOST: u64 = 16;
+    let (rest, frame) = before_pixels(bytes);
+    match (rest, frame) {
+        (_, Some((kind, colors))) if PROGRESSIVE.contains(&kind) => 2 * u64::from(colors),
+        ([0xff, 0xda, _, _, first, ..], Some((_, colors))) if *first == colors => 0,
+        ([0xff, 0xda, ..], Some((_, colors))) => 4 * u64::from(colors),
+        _ => MOST,
+    }
+}
+
+/// From where the pixels begin, or from where the segments before them can no longer be followed, and the kind of the
+/// frame with the number of its colours.
+fn before_pixels(bytes: &[u8]) -> (&[u8], Option<(u8, u8)>) {
     const FILL: u8 = 0xff;
     const PIXELS: u8 = 0xda;
+    // Between them are three that are something else.
+    const FRAMES: std::ops::RangeInclusive<u8> = 0xc0..=0xcf;
+    const NO_FRAMES: [u8; 3] = [0xc4, 0xc8, 0xcc];
     let mut rest = bytes.get(2..).unwrap_or_default();
+    let mut frame = None;
     while let [0xff, marker, high, low, ..] = rest {
         rest = match *marker {
             FILL => &rest[1..],
             PIXELS => break,
-            _ => rest.get(2 + usize::from(u16::from_be_bytes([*high, *low]))..).unwrap_or_default(),
+            marker => {
+                if FRAMES.contains(&marker) && !NO_FRAMES.contains(&marker) {
+                    frame = rest.get(9).map(|colors| (marker, *colors));
+                }
+                rest.get(2 + usize::from(u16::from_be_bytes([*high, *low]))..).unwrap_or_default()
+            }
         };
     }
-    rest.windows(2).any(|pair| pair == [0xff, 0xd9])
+    (rest, frame)
+}
+
+/// Whether the end is there. It is looked for behind the metadata, which can have a whole small image in it, and not
+/// only in the last bytes, because some phones put a film behind the photo.
+fn is_whole_jpeg(bytes: &[u8]) -> bool {
+    before_pixels(bytes).0.windows(2).any(|pair| pair == [0xff, 0xd9])
 }
 
 fn image_type(bytes: &[u8]) -> Option<&'static str> {
@@ -409,4 +507,28 @@ pub(crate) fn disposition(name: &str, shown: bool) -> String {
     const PLAIN: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
     let how = if shown { "inline" } else { "attachment" };
     format!("{how}; filename*=UTF-8''{}", utf8_percent_encode(name, PLAIN))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stop_does_not_let_a_second_image_in_beside_the_first() {
+        let data = tempfile::tempdir().unwrap();
+        let files = Files::new(data.path());
+        let mut png = Cursor::new(Vec::new());
+        RgbImage::from_fn(5000, 5000, |x, y| Rgb([x as u8, y as u8, 0])).write_to(&mut png, ImageFormat::Png).unwrap();
+        let sha256 = files.save("a.png", png.into_inner()).await.unwrap().sha256;
+
+        let stopped = tokio::time::timeout(Duration::from_millis(20), files.picture(&sha256)).await;
+        assert!(stopped.is_err());
+        assert!(files.scaling.try_lock().is_err());
+        drop(files.scaling.lock().await);
+        assert!(files.folder.join(format!("{sha256}.scaled")).is_file());
+        // What is there needs no turn.
+        let _scaling = files.scaling.lock().await;
+        tokio::time::timeout(Duration::from_secs(20), files.picture(&sha256)).await.unwrap().unwrap();
+    }
 }
