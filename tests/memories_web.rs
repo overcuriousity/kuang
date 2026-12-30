@@ -136,7 +136,7 @@ async fn a_rejected_memory_can_be_brought_back() {
     let page = g.page("/memories?state=rejected").await;
     has(item(&page, &format!("memory-{id}")), &["Rejected", &format!("/memories/{id}/restore")]);
     act(&g, id, "restore").await;
-    assert_eq!(state(&g, id).await, MemoryState::Waiting);
+    assert_eq!(state(&g, id).await, MemoryState::Active);
 }
 
 #[tokio::test]
@@ -420,7 +420,7 @@ async fn undoing_the_approval_of_one_that_took_the_place_of_another_offers_to_un
     assert!(g.store.merge(id, other, &Relation::FirstSaysAll, None, &[id], now()).await.unwrap());
 
     let page = g.done(&format!("/changes/{approved}/undo"), "").await;
-    assert_eq!((state(&g, id).await, state(&g, other).await), (MemoryState::Waiting, MemoryState::Replaced));
+    assert_eq!((state(&g, id).await, state(&g, other).await), (MemoryState::Rejected, MemoryState::Replaced));
     let undone = g.last_change().await;
     has(
         notices(&page),

@@ -1604,8 +1604,8 @@ async fn a_stream_that_is_of_no_more_use_is_closed() {
 }
 
 #[tokio::test]
-async fn the_terminal_says_why_it_asks_what_the_settings_do_not_ask() {
-    let s = setup().await;
+async fn the_terminal_says_who_asks_for_a_change_of_a_task_and_what_it_does() {
+    let s = setup_with(|s| s.tools = asking("task")).await;
     let task = json!({"action": "add", "content": "Mail", "execution_mode": "autonomous_silent",
                       "ai_prompt": "Sum up the new mail.", "schedule_type": "daily", "at": "09:00"});
     let mut terminal = Terminal::open(&s, "chat");

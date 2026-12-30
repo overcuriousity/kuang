@@ -56,7 +56,7 @@ struct Activity {
     tool: String,
     /// The names and values of what the tool is called with.
     input: Vec<(Html, Html)>,
-    /// Why the owner is asked whatever the settings say.
+    /// Who has led to a change of a task besides the owner, and what it does.
     why: Option<Html>,
     owner: bool,
     /// The one that asks, if it is not the chat itself.

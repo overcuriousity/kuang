@@ -102,7 +102,7 @@ pub(super) struct Approval {
     pub(super) step: i64,
     pub(super) line: String,
     pub(super) input: Value,
-    /// Why the owner is asked whatever the settings say.
+    /// Who has led to a change of a task besides the owner, and what it does.
     pub(super) why: Option<String>,
 }
 
