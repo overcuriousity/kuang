@@ -101,7 +101,9 @@ fn model(request: &Value) -> (Duration, Reply) {
     } else if !form["facts"].is_null() {
         json!({"facts": facts(&asked)})
     } else if !form["relation"].is_null() {
-        relation(&asked)
+        json!({"relation": relation(&asked)})
+    } else if !form["text"].is_null() {
+        json!({"text": BOTH})
     } else if !form["documentation"].is_null() {
         if asked.contains("database of the shop") {
             let steps = "1. Run `dump <database>`.\n2. Look at the size of the file.";
@@ -128,7 +130,7 @@ fn facts(transcript: &str) -> Vec<Value> {
     said.map(|(words, fact)| json!({"fact": fact, "quote": words})).collect()
 }
 
-fn relation(asked: &str) -> Value {
+fn relation(asked: &str) -> &'static str {
     let given = |label: &str| -> String {
         let line = asked.lines().find_map(|line| line.strip_prefix(label)).unwrap();
         serde_json::from_str(line).unwrap()
@@ -138,10 +140,10 @@ fn relation(asked: &str) -> Value {
         [(one, other), (other, one)].iter().any(|(one, other)| (first.as_str(), second.as_str()) == (**one, **other))
     };
     match RELATIONS.iter().find(is) {
-        Some((_, _, "both_needed")) => json!({"relation": "both_needed", "text": BOTH}),
-        Some((one, ..)) if *one == first => json!({"relation": "first_says_all", "text": ""}),
-        Some(_) => json!({"relation": "second_says_all", "text": ""}),
-        None => json!({"relation": "different", "text": ""}),
+        Some((_, _, "both_needed")) => "both_needed",
+        Some((one, ..)) if *one == first => "first_says_all",
+        Some(_) => "second_says_all",
+        None => "different",
     }
 }
 
@@ -243,7 +245,7 @@ const VERSION_OF_CHAT: &str = "SELECT COUNT(*) >= 1 FROM skill_versions WHERE so
 const HARVESTED: &str = "SELECT COUNT(*) >= 1 FROM harvests WHERE status = 'done'";
 
 /// What there must never be, whenever the server is killed. Each gives the rows that are half there.
-const HALF_DONE: [(&str, &str); 11] = [
+const HALF_DONE: [(&str, &str); 12] = [
     (
         "a state that the last change has not left",
         "WITH present(kind, item, standing) AS (
@@ -308,6 +310,17 @@ const HALF_DONE: [(&str, &str); 11] = [
                <> (SELECT COUNT(*) FROM decisions WHERE about = 'memory' AND item = m.id)
          UNION ALL SELECT 'answer ' || id FROM decisions
          WHERE about = 'memory' AND (item IS NULL OR item NOT IN (SELECT id FROM memories))",
+    ),
+    (
+        "a merge without the answer of the judge, or an answer that has changed nothing or is there twice",
+        "SELECT merges || ' merges, ' || answers || ' answers' FROM (
+           SELECT (SELECT COUNT(*) FROM changes WHERE what = 'merged') AS merges,
+                  (SELECT COUNT(*) FROM decisions WHERE about = 'pair' AND answer <> 'different') AS answers)
+         WHERE merges <> answers
+         UNION ALL SELECT 'answer ' || id FROM decisions d WHERE about = 'pair' AND answer = 'different'
+           AND NOT EXISTS (SELECT 1 FROM memories WHERE id IN (d.item, d.other) AND compared)
+         UNION ALL SELECT 'answers about ' || item || ' and ' || other FROM decisions WHERE about = 'pair'
+         GROUP BY item, other HAVING COUNT(*) > 1",
     ),
     (
         "a draft without its version or its runs",
@@ -512,8 +525,16 @@ const NO_WORDS_OF_RUNS: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words_run
                                 BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_DECISION_OF_HARVEST: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions WHEN NEW.question = 'lasting'
                                       BEGIN SELECT RAISE(ABORT, 'not yet'); END";
-const REFUSED: [(&str, &str); 10] = [
+const NO_DECISION_OF_MERGE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions
+                                      WHEN NEW.about = 'pair' AND NEW.answer <> 'different'
+                                    BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_DECISION_OF_DIFFERENT: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions
+                                          WHEN NEW.about = 'pair' AND NEW.answer = 'different'
+                                        BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const REFUSED: [(&str, &str); 12] = [
     (NO_DECISION_OF_HARVEST, "harvest"),
+    (NO_DECISION_OF_MERGE, "merges"),
+    (NO_DECISION_OF_DIFFERENT, "merges"),
     (NO_WORDS_OF_RUNS, "runs"),
     (NO_WORDS_OF_MESSAGES, "messages"),
     (NO_STRETCH, "harvest"),

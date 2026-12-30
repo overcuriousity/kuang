@@ -38,7 +38,6 @@ const PROMPT: &str = include_str!("../prompts/merge.txt");
 
 const DOG: &str = "The user has a dog called Bello.";
 const BELLO: &str = "The dog of the user, Bello, is 7 years old.";
-/// Neither has a name, a number or another word that says something and that the other one lacks, so either can go.
 const OWNED: &str = "The user owns the dog Bello.";
 const BOTH: &str = "The user has a dog called Bello, who is 7 years old.";
 
@@ -87,8 +86,21 @@ fn stated(content: &str) -> NewMemory {
     NewMemory { source: Source::Chat, stated: true, ..noted(content) }
 }
 
-fn answer(relation: &str, text: &str) -> Reply {
-    Reply::Text(json!({"relation": relation, "text": text}).to_string())
+fn answer(relation: &str) -> Reply {
+    Reply::Text(json!({"relation": relation}).to_string())
+}
+
+fn sentence(text: &str) -> Reply {
+    Reply::Text(json!({"text": text}).to_string())
+}
+
+/// Whether one sentence is asked for, and not how the two relate.
+fn wants_sentence(request: &Value) -> bool {
+    !request["response_format"]["json_schema"]["schema"]["properties"]["text"].is_null()
+}
+
+fn asked(request: &Value) -> String {
+    request["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_owned()
 }
 
 impl Bench {
@@ -103,10 +115,12 @@ impl Bench {
         let redactor = Redactor::new([KEY.to_owned()]);
         let mut backend = settings().backends.remove(0);
         backend.base_url = Some(url);
+        let backends = Pool::new(vec![Arc::new(NamedBackend::new(&backend).unwrap())]);
         Merges::new(MergeParts {
             store: self.t.store.clone(),
             embedder: Arc::new(Embedder::new(&embeddings, redactor.clone()).unwrap()),
-            backends: Pool::new(vec![Arc::new(NamedBackend::new(&backend).unwrap())]),
+            decider: support::decider(&settings(), backends.clone(), std::path::Path::new("/nowhere"), &self.t.store),
+            backends,
             prompt: PROMPT.to_owned(),
             redactor,
         })
@@ -129,17 +143,35 @@ impl Bench {
         self.t.store.set_vector(Indexed::Memory, id, MODEL, &vector).await.unwrap();
     }
 
-    /// Until the job has nothing left to do; how often the model was asked.
+    /// The model says that both are needed, and writes this for them.
+    fn joins(&self, text: &str) {
+        self.server.reply(answer("both_needed"));
+        self.server.reply(sentence(text));
+    }
+
+    /// How often the model was asked for something else than a sentence.
+    fn asked(&self) -> usize {
+        self.server.requests().iter().filter(|request| !wants_sentence(request)).count()
+    }
+
+    /// Each answer that was saved, with the two that it is about.
+    async fn decisions(&self) -> Vec<(String, i64, i64)> {
+        let sql =
+            "SELECT answer, item, other FROM decisions WHERE question = 'relation' AND about = 'pair' ORDER BY id";
+        sqlx::query_as(sql).fetch_all(&self.t.pool).await.unwrap()
+    }
+
+    /// Until the job has nothing left to do; how often the model was asked how two relate or whether it is there.
     async fn finish(&self) -> usize {
         self.finish_at(NOW).await
     }
 
     async fn finish_at(&self, now: OffsetDateTime) -> usize {
-        let before = self.server.requests().len();
+        let before = self.asked();
         let job = self.job();
         for _ in 0..100 {
             if job.next(now).await.unwrap() == Did::Nothing {
-                return self.server.requests().len() - before;
+                return self.asked() - before;
             }
         }
         panic!("the job does not end");
@@ -167,10 +199,11 @@ impl Bench {
         self.t.store.undo(change, NOW).await.unwrap()
     }
 
-    /// What the model was given beside the prompt, each time.
+    /// The two that the model was asked about, each time.
     fn given(&self) -> Vec<String> {
-        let text = |request: &Value| request["messages"].as_array().unwrap().last().unwrap()["content"].clone();
-        self.server.requests().iter().map(|request| text(request).as_str().unwrap().to_owned()).collect()
+        let requests = self.server.requests();
+        let of = requests.iter().filter(|request| !wants_sentence(request)).map(asked);
+        of.filter_map(|text| Some(text.strip_prefix("[EVIDENCE: the text]\n")?.to_owned())).collect()
     }
 }
 
@@ -186,7 +219,7 @@ async fn all(store: &Store) -> Vec<Memory> {
 async fn both_originals_are_kept_and_undo_brings_them_back() {
     let b = bench().await;
     let (dog, bello) = (b.add(noted(DOG), NORTH).await, b.add(noted(BELLO), NEARLY_NORTH).await);
-    b.server.reply(answer("both_needed", BOTH));
+    b.joins(BOTH);
     assert_eq!(b.finish().await, 1);
 
     let merged = all(&b.t.store).await.pop().unwrap();
@@ -212,12 +245,16 @@ async fn both_originals_are_kept_and_undo_brings_them_back() {
     both.sort_unstable();
     assert_eq!(both, [dog, bello]);
 
-    let request = &b.server.requests()[0];
-    assert_eq!(request["messages"][0]["content"], PROMPT);
-    let schema = &request["response_format"]["json_schema"]["schema"];
+    assert_eq!(b.decisions().await, [("both_needed".to_owned(), dog, bello)]);
+
+    let requests = b.server.requests();
     let relations = json!(["first_says_all", "second_says_all", "both_needed", "different"]);
-    assert_eq!(schema["properties"]["relation"]["enum"], relations);
-    assert!(b.given()[0].starts_with(&format!("First: \"{DOG}\"\nSecond: \"{BELLO}\"\n")), "{}", b.given()[0]);
+    let form = &requests[0]["response_format"]["json_schema"]["schema"]["properties"];
+    assert_eq!(form["relation"]["enum"], relations);
+    let both = format!("First: \"{DOG}\"\nSecond: \"{BELLO}\"\n");
+    assert!(b.given()[0].starts_with(&both), "{}", b.given()[0]);
+    assert_eq!((requests.len(), &requests[1]["messages"][0]["content"]), (2, &json!(PROMPT)));
+    assert!(asked(&requests[1]).starts_with(&both), "{}", asked(&requests[1]));
 }
 
 #[tokio::test]
@@ -225,8 +262,10 @@ async fn one_that_says_all_stays_and_the_other_can_come_back() {
     for (relation, states) in [("first_says_all", [Active, Replaced]), ("second_says_all", [Replaced, Active])] {
         let b = bench().await;
         let ids = [b.add(noted(DOG), NORTH).await, b.add(noted(OWNED), NEARLY_NORTH).await];
-        b.server.reply(answer(relation, "What a small model writes although it should not."));
+        b.server.reply(answer(relation));
         assert_eq!(b.finish().await, 1);
+        assert_eq!(b.server.requests().len(), 1, "no sentence is needed");
+        assert_eq!(b.decisions().await, [(relation.to_owned(), ids[0], ids[1])]);
         assert_eq!(b.states().await, states);
         let (kept, gone) = if states[0] == Active { (ids[0], ids[1]) } else { (ids[1], ids[0]) };
         assert_eq!(b.memory(gone).await.replaced_by, Some(kept));
@@ -237,68 +276,63 @@ async fn one_that_says_all_stays_and_the_other_can_come_back() {
 }
 
 #[tokio::test]
-async fn what_the_owner_stated_is_never_merged_away() {
-    let b = bench().await;
-    // The one that the owner stated stands first, whichever is older.
-    for is_older in [true, false] {
-        for (relation, goes) in [("first_says_all", true), ("second_says_all", false), ("both_needed", false)] {
-            let of = format!("{relation} {is_older}");
-            let (own, other) = (stated(&format!("Own words. {of}")), noted(&format!("A fact. {of}")));
-            let (own, other) = if is_older {
-                let own = b.add(own, NORTH).await;
-                (own, b.add(other, NEARLY_NORTH).await)
-            } else {
-                let other = b.add(other, NEARLY_NORTH).await;
-                (b.add(own, NORTH).await, other)
-            };
-            b.server.reply(answer(relation, &format!("One sentence for both. {of}")));
-            assert_eq!(b.finish().await, 1, "{of}");
-            assert!(b.given().pop().unwrap().starts_with("First: \"Own words."), "{of}");
-            assert_eq!(b.memory(own).await.state, Active, "{of}");
-            assert_eq!(b.memory(other).await.state, if goes { Replaced } else { Active }, "{of}");
-            for id in [own, other] {
-                b.t.store.delete_memory(id).await.unwrap();
+async fn what_the_owner_stated_is_merged_like_any_other() {
+    // Of one that was stated and one that was not, the former stands first, whichever is older.
+    for (is_older_stated, is_newer_stated) in [(true, false), (false, true), (true, true)] {
+        for (relation, states) in [
+            ("first_says_all", [Active, Replaced]),
+            ("second_says_all", [Replaced, Active]),
+            ("both_needed", [Replaced, Replaced]),
+        ] {
+            let b = bench().await;
+            let own = |content, is_stated| NewMemory { stated: is_stated, ..noted(content) };
+            let dog = b.add(own(DOG, is_older_stated), NORTH).await;
+            let bello = b.add(own(BELLO, is_newer_stated), NEARLY_NORTH).await;
+            let pair = if is_older_stated { [dog, bello] } else { [bello, dog] };
+            b.server.reply(answer(relation));
+            b.server.reply(sentence(BOTH));
+            assert_eq!(b.finish().await, 1);
+            assert_eq!([b.memory(pair[0]).await.state, b.memory(pair[1]).await.state], states, "{relation}");
+            assert_eq!(b.decisions().await, [(relation.to_owned(), pair[0], pair[1])]);
+            // Each still says of itself what it is.
+            assert_eq!(b.memory(dog).await.stated, is_older_stated);
+            assert_eq!(b.memory(bello).await.stated, is_newer_stated);
+            if relation == "both_needed" {
+                let merged = all(&b.t.store).await.pop().unwrap();
+                assert_eq!((merged.content.as_str(), merged.stated), (BOTH, is_older_stated && is_newer_stated));
             }
+            assert!(matches!(b.undo(b.last_change().await).await, Undone::Done(_)));
+            assert_eq!(b.states().await[..2], [Active, Active]);
         }
     }
-    // Nothing could change here, so nobody is asked.
-    let own = [b.add(stated(DOG), NORTH).await, b.add(stated(BELLO), NEARLY_NORTH).await];
-    assert!(!b.job().wants_model(NOW).await.unwrap());
-    assert_eq!(b.finish().await, 0);
-    assert!(b.compared().await.ends_with(&own));
 }
 
 #[tokio::test]
 async fn the_store_checks_the_rules_itself() {
     let b = bench().await;
     let both = Relation::BothNeeded(BOTH.into());
-    let (own, own_too) = (b.add_without_vector(stated(DOG)).await, b.add_without_vector(stated(BELLO)).await);
+    let dog = b.add_without_vector(stated(DOG)).await;
     let other = b.add_without_vector(noted("The user has a dog.")).await;
-    let merge =
-        async |first, second, relation: &Relation| b.t.store.merge(first, second, relation, &[], NOW).await.unwrap();
-    for relation in [Relation::Different, Relation::FirstSaysAll, Relation::SecondSaysAll, both.clone()] {
-        assert!(!merge(own, own_too, &relation).await, "{relation:?}");
-    }
+    let gone = b.add_without_vector(noted(BOTH)).await;
+    b.t.store.delete_memory(gone).await.unwrap();
+    let merge = async |first, second, relation: &Relation| {
+        b.t.store.merge(first, second, relation, None, &[], NOW).await.unwrap()
+    };
     for (first, second, relation) in [
-        (own, other, Relation::SecondSaysAll),
-        (other, own, Relation::FirstSaysAll),
-        (own, other, both.clone()),
-        (other, own, both),
+        (dog, other, Relation::Different),
+        // The owner has deleted what it would say.
+        (dog, other, both),
         (other, other, Relation::FirstSaysAll),
         (other, 99, Relation::FirstSaysAll),
+        (gone, other, Relation::FirstSaysAll),
     ] {
         assert!(!merge(first, second, &relation).await, "{first} {second} {relation:?}");
     }
-    assert_eq!(b.states().await, [Active; 3]);
-    let outside = b.add_without_vector(NewMemory { outside: true, ..noted(OWNED) }).await;
-    for (first, second) in [(outside, other), (other, outside)] {
-        assert!(!merge(first, second, &Relation::BothNeeded(BOTH.into())).await, "{first} {second}");
-    }
-    b.t.store.undo(b.last_change().await, NOW).await.unwrap();
-    assert_eq!(b.t.store.changes(9, None).await.unwrap().len(), 5);
-    assert!(merge(other, own, &Relation::SecondSaysAll).await);
-    assert!(!merge(other, own, &Relation::SecondSaysAll).await, "it is no longer active");
-    assert_eq!(b.states().await[..3], [Active, Active, Replaced]);
+    assert_eq!(b.states().await, [Active, Active, Deleted]);
+    assert_eq!(b.t.store.changes(9, None).await.unwrap().len(), 4);
+    assert!(merge(other, dog, &Relation::SecondSaysAll).await);
+    assert!(!merge(other, dog, &Relation::SecondSaysAll).await, "it is no longer active");
+    assert_eq!(b.states().await, [Active, Replaced, Deleted]);
 }
 
 #[tokio::test]
@@ -306,11 +340,12 @@ async fn two_different_likings_stay_two() {
     let b = bench().await;
     let tea = b.add(noted("The user likes green tea."), NORTH).await;
     let coffee = b.add(noted("The user likes black coffee."), NEARLY_NORTH).await;
-    b.server.reply(answer("different", ""));
+    b.server.reply(answer("different"));
     // Each is the nearest of the other, but the question is the same.
     assert_eq!(b.finish().await, 1);
     assert_eq!(b.states().await, [Active, Active]);
     assert_eq!(b.compared().await, [tea, coffee]);
+    assert_eq!(b.decisions().await, [("different".to_owned(), tea, coffee)]);
     assert_eq!(b.t.store.changes(9, None).await.unwrap().len(), 2);
 }
 
@@ -321,7 +356,7 @@ async fn each_is_compared_with_the_nearest_one_and_only_if_that_is_near_enough()
     let near = b.add(noted(DOG), NORTH).await;
     let nearer = b.add(noted("The user has a dog."), NEARLY_NORTH).await;
     let new = b.add(noted(BELLO), [0.936, 0.352]).await;
-    b.server.follow(|_| (std::time::Duration::ZERO, answer("different", "")));
+    b.server.follow(|_| (std::time::Duration::ZERO, answer("different")));
     // The second with the third, which is nearest to the fourth.
     assert_eq!(b.finish().await, 2);
     assert!(b.given()[0].contains(DOG) && b.given()[0].contains("The user has a dog."));
@@ -341,21 +376,16 @@ async fn a_memory_that_was_edited_meanwhile_is_not_merged() {
     enum Meanwhile {
         Edited,
         Deleted,
-        Stated,
     }
-    for (what, is_first) in [
-        (Meanwhile::Edited, true),
-        (Meanwhile::Edited, false),
-        (Meanwhile::Deleted, true),
-        (Meanwhile::Deleted, false),
-        (Meanwhile::Stated, false),
-    ] {
+    for (what, is_first) in
+        [(Meanwhile::Edited, true), (Meanwhile::Edited, false), (Meanwhile::Deleted, true), (Meanwhile::Deleted, false)]
+    {
         let b = bench().await;
         let ids = [b.add(noted(DOG), NORTH).await, b.add(noted(BELLO), NEARLY_NORTH).await];
         let (one, other) = if is_first { (ids[0], ids[1]) } else { (ids[1], ids[0]) };
         let ready = CancellationToken::new();
-        let text = json!({"relation": "both_needed", "text": BOTH}).to_string();
-        b.server.reply(Reply::Once(ready.clone(), text));
+        b.server.reply(Reply::Once(ready.clone(), json!({"relation": "both_needed"}).to_string()));
+        b.server.reply(sentence(BOTH));
         let job = b.job();
         let (did, ()) = tokio::join!(job.next(NOW), async {
             until(|| !b.server.requests().is_empty()).await;
@@ -364,9 +394,6 @@ async fn a_memory_that_was_edited_meanwhile_is_not_merged() {
                     b.t.store.edit_memory(one, "The user has a cat called Bello.", NOW).await.unwrap();
                 }
                 Meanwhile::Deleted => assert!(b.t.store.delete_memory(one).await.unwrap()),
-                Meanwhile::Stated => {
-                    b.t.store.add_memory(stated(&b.memory(one).await.content), NOW).await.unwrap();
-                }
             }
             ready.cancel();
         });
@@ -374,16 +401,14 @@ async fn a_memory_that_was_edited_meanwhile_is_not_merged() {
         let memories = all(&b.t.store).await;
         assert!(memories.iter().all(|memory| memory.source != Source::Merge), "{memories:?}");
         assert_eq!(b.memory(other).await.state, Active);
-        if matches!(what, Meanwhile::Stated) {
-            assert_eq!(b.finish().await, 0);
-            continue;
-        }
+        // The answer was given all the same.
+        assert_eq!(b.decisions().await.len(), 1);
         assert_eq!(b.compared().await, [0; 0], "neither has an answer");
         assert_eq!(b.finish().await, 0, "there is no other");
         // The edited one is another memory, and is compared once it has its vector.
         if let Some(edited) = memories.get(2) {
             b.vector(edited.id, NORTH).await;
-            b.server.reply(answer("different", ""));
+            b.server.reply(answer("different"));
             assert_eq!(b.finish().await, 1);
         }
     }
@@ -394,7 +419,10 @@ async fn an_undone_merge_is_not_made_again() {
     for (relation, second) in [("both_needed", BELLO), ("first_says_all", OWNED)] {
         let b = bench().await;
         let ids = [b.add(noted(DOG), NORTH).await, b.add(noted(second), NEARLY_NORTH).await];
-        b.server.reply(answer(relation, BOTH));
+        b.server.reply(answer(relation));
+        if relation == "both_needed" {
+            b.server.reply(sentence(BOTH));
+        }
         assert_eq!(b.finish().await, 1);
         assert!(matches!(b.undo(b.last_change().await).await, Undone::Done(_)));
         assert_eq!(b.finish().await, 0);
@@ -408,7 +436,7 @@ async fn an_undone_merge_is_not_made_again() {
 
         // A new one leads to a question, but not to the text that was taken back.
         b.add(noted("Bello is 7 years old."), NORTH).await;
-        b.server.reply(answer("both_needed", BOTH));
+        b.joins(BOTH);
         assert_eq!(b.finish().await, 1);
         let merged = all(&b.t.store).await.into_iter().filter(|memory| memory.source == Source::Merge);
         let states: Vec<_> = merged.map(|memory| memory.state).collect();
@@ -424,7 +452,10 @@ async fn a_merge_is_not_undone_once_one_of_its_memories_has_changed() {
             let b = bench().await;
             b.add(noted(DOG), NORTH).await;
             b.add(noted(second), NEARLY_NORTH).await;
-            b.server.reply(answer(relation, BOTH));
+            b.server.reply(answer(relation));
+            if relation == "both_needed" {
+                b.server.reply(sentence(BOTH));
+            }
             b.finish().await;
             let merge = b.last_change().await;
             let kept = all(&b.t.store).await.into_iter().find(|memory| memory.state == Active).unwrap().id;
@@ -448,7 +479,7 @@ async fn a_merge_is_not_undone_while_another_memory_says_the_same() {
     let b = bench().await;
     b.add(noted(DOG), NORTH).await;
     b.add(noted(BELLO), NEARLY_NORTH).await;
-    b.server.reply(answer("both_needed", BOTH));
+    b.joins(BOTH);
     b.finish().await;
     let merge = b.last_change().await;
     b.add_without_vector(stated(DOG)).await;
@@ -469,7 +500,7 @@ async fn a_memory_without_a_vector_waits_and_is_not_compared_again_for_another_m
     assert_eq!(b.finish().await, 0);
     assert_eq!(b.compared().await, [dog], "that one says nothing here");
     b.vector(bello, NEARLY_NORTH).await;
-    b.server.reply(answer("different", ""));
+    b.server.reply(answer("different"));
     assert_eq!(b.finish().await, 1);
 
     for id in [dog, bello] {
@@ -505,128 +536,104 @@ async fn a_merged_text_has_to_be_a_memory_and_short() {
         b.t.store.delete_memory(gone).await.unwrap();
         b.add(noted(first), NORTH).await;
         b.add(noted(second), NEARLY_NORTH).await;
-        b.server.reply(answer("both_needed", &text));
+        b.joins(&text);
         assert_eq!(b.finish().await, 1);
         let expected =
             if is_merged { vec![Deleted, Replaced, Replaced, Active] } else { vec![Deleted, Active, Active] };
         assert_eq!(b.states().await, expected, "{text}");
+        assert_eq!(b.decisions().await.len(), 1);
         assert_eq!(b.finish().await, 0);
     }
 }
 
 #[tokio::test]
-async fn what_came_from_outside_keeps_its_mark() {
-    for is_first in [true, false] {
+async fn what_is_made_of_a_memory_from_outside_has_its_mark() {
+    for (is_older, is_newer) in [(true, false), (false, true), (true, true)] {
         for (relation, states) in [
-            ("both_needed", [Active, Active]),
+            ("both_needed", [Replaced, Replaced]),
             ("first_says_all", [Active, Replaced]),
             ("second_says_all", [Replaced, Active]),
         ] {
             let b = bench().await;
-            let outside = |content, is_marked| NewMemory { outside: is_marked, ..noted(content) };
-            let dog = b.add(outside(DOG, is_first), NORTH).await;
-            let owned = b.add(outside(OWNED, !is_first), NEARLY_NORTH).await;
-            b.server.reply(answer(relation, "The user is the owner of a dog called Bello."));
+            // Both stated, because the one mark says nothing about the other.
+            let outside = |content, is_marked| NewMemory { outside: is_marked, ..stated(content) };
+            let dog = b.add(outside(DOG, is_older), NORTH).await;
+            let bello = b.add(outside(BELLO, is_newer), NEARLY_NORTH).await;
+            b.server.reply(answer(relation));
+            b.server.reply(sentence(BOTH));
             assert_eq!(b.finish().await, 1);
-            assert_eq!(b.states().await, states, "{relation}");
-            assert_eq!((b.memory(dog).await.outside, b.memory(owned).await.outside), (is_first, !is_first));
+            assert_eq!(b.states().await[..2], states, "{relation}");
+            assert_eq!((b.memory(dog).await.outside, b.memory(bello).await.outside), (is_older, is_newer));
+            if relation == "both_needed" {
+                let merged = all(&b.t.store).await.pop().unwrap();
+                assert_eq!((merged.state, merged.stated, merged.outside), (Active, true, true));
+            }
             assert_eq!(b.finish().await, 0);
         }
     }
 }
 
-/// Each as the two memories, the answer about them, and whether something is merged.
-async fn assert_merges(cases: &[(&str, &str, &str, &str, bool)]) {
-    for (first, second, relation, text, is_merged) in cases {
+/// Both originals are kept, so the code does not look for what might be lost.
+#[tokio::test]
+async fn what_the_judge_says_counts_also_if_a_name_or_a_number_goes() {
+    let (home, since) = ("The user works as a nurse in Bonn.", "The user has worked as a nurse since 2019.");
+    for (first, second, relation, text) in [
+        (home, since, "both_needed", "The user has worked as a nurse in Bonn for years."),
+        (home, since, "first_says_all", ""),
+        ("The user likes green tea.", "The user likes black tea.", "second_says_all", ""),
+        (
+            "Die Nutzerin wohnt in Köln am Rhein.",
+            "Die Nutzerin arbeitet in Köln als Ärztin.",
+            "both_needed",
+            "Die Nutzerin wohnt in Köln und arbeitet dort als Ärztin im Krankenhaus.",
+        ),
+        (
+            "ユーザーは2匹の猫を飼っている。",
+            "ユーザーの猫は黒い。",
+            "both_needed",
+            "ユーザーは2匹の黒い猫を飼っている。",
+        ),
+    ] {
         let b = bench().await;
-        let ids = [b.add(noted(first), NORTH).await, b.add(noted(second), NEARLY_NORTH).await];
-        b.server.reply(answer(relation, text));
+        b.add(noted(first), NORTH).await;
+        b.add(noted(second), NEARLY_NORTH).await;
+        b.server.reply(answer(relation));
+        b.server.reply(sentence(text));
         assert_eq!(b.finish().await, 1);
         let changes = b.t.store.changes(1, None).await.unwrap();
-        assert_eq!(changes[0].what == What::Merged, *is_merged, "{first} | {second} | {relation} | {text}");
-        if !is_merged {
-            assert_eq!((b.states().await, b.compared().await), (vec![Active, Active], ids.to_vec()));
-        }
+        assert_eq!(changes[0].what, What::Merged, "{first} | {second} | {relation} | {text}");
     }
 }
 
 #[tokio::test]
-async fn a_merged_text_invents_nothing_and_loses_nothing() {
-    let (home, since) = ("The user works as a nurse in Bonn.", "The user has worked as a nurse since 2019.");
-    let both = "both_needed";
-    assert_merges(&[
-        (home, since, both, "The user has worked as a nurse in Bonn since 2019.", true),
-        (home, since, both, "Since 2019 the user has worked in Bonn as a nurse.", true),
-        // An invented name, also one that is only longer, and an invented number.
-        (home, since, both, "The user has worked as a nurse in Bonn since 2019 for Caritas.", false),
-        (home, since, both, "The user has worked as a nurse in Bonner since 2019 in Bonn.", false),
-        (home, since, both, "The user has worked as a nurse in Bonn since 2019 for 40 hours.", false),
-        // A lost number, a changed one, and a lost name.
-        (home, since, both, "The user has worked as a nurse in Bonn for years.", false),
-        (home, since, both, "The user has worked as a nurse in Bonn since 2018.", false),
-        (home, since, both, "The user has worked as a nurse since 2019.", false),
-        // Two other words are enough to join two sentences.
-        (home, since, both, "The user has been employed as a nurse in Bonn continuously since 2019.", true),
-        (home, since, both, "The user has been employed as a night nurse in Bonn continuously since 2019.", false),
-        ("The user runs 3.5 km.", "The user runs on Mondays.", both, "The user runs 5.3 km on Mondays.", false),
-        ("The user runs 3.5 km.", "The user runs on Mondays.", both, "On Mondays the user runs 3.5 km.", true),
-        ("It has -5 degrees there.", "It is cold there.", both, "It is cold there, 5 degrees.", false),
-    ])
-    .await;
-}
+async fn two_that_are_both_needed_stay_two_without_a_sentence() {
+    let mut b = bench().await;
+    let ids = [b.add(noted(DOG), NORTH).await, b.add(noted(BELLO), NEARLY_NORTH).await];
+    let both = [("both_needed".to_owned(), ids[0], ids[1])];
+    b.server.reply(answer("both_needed"));
+    b.server.reply(Reply::Text("I would rather not.".into()));
+    assert_eq!(b.finish().await, 1);
+    assert_eq!((b.states().await, b.compared().await), (vec![Active, Active], ids.to_vec()));
+    assert_eq!(b.decisions().await, both);
 
-#[tokio::test]
-async fn what_goes_has_no_name_or_number_that_would_be_lost() {
-    let nurse = "The user is a nurse.";
-    let doctor = "The doctor of the user is Dr. Weber.";
-    assert_merges(&[
-        ("The user is a nurse in Bonn.", nurse, "first_says_all", "", true),
-        ("The user is a nurse in Bonn.", nurse, "second_says_all", "", false),
-        ("The user is a nurse since 2019.", nurse, "second_says_all", "", false),
-        (nurse, "The user, a nurse, uses macOS.", "first_says_all", "", false),
-        ("The user has a doctor.", doctor, "first_says_all", "", false),
-        ("Weber is the doctor of the user.", "The doctor is called Weber.", "first_says_all", "", true),
-        ("The user moved in 2019.", "Moved on the 3. May 2019.", "first_says_all", "", false),
-    ])
-    .await;
-}
-
-#[tokio::test]
-async fn what_goes_has_no_other_word_that_the_one_that_stays_has_another_for() {
-    let (green, black) = ("The user likes green tea.", "The user likes black tea.");
-    let nurse = "The user works as a nurse at a hospital in Bonn.";
-    assert_merges(&[
-        (green, black, "first_says_all", "", false),
-        (green, black, "second_says_all", "", false),
-        (nurse, "The user is a teacher.", "first_says_all", "", false),
-        ("The user likes black tea with milk.", black, "first_says_all", "", true),
-        // In whatever form.
-        ("The user often drinks black teas.", "The user drinking black tea.", "first_says_all", "", true),
-        // One that only holds the sentence together, but not two.
-        ("Weber is the doctor of the user.", "The doctor is called Weber.", "first_says_all", "", true),
-        ("Weber is the doctor of the user.", "The strict doctor is called Weber.", "first_says_all", "", false),
-        ("Die Nutzerin mag Tee.", "Die Nutzerin mag schwarzen, starken Tee.", "first_says_all", "", false),
-    ])
-    .await;
-}
-
-#[tokio::test]
-async fn german_and_japanese_memories_are_merged_with_the_same_care() {
-    let (home, work) = ("Die Nutzerin wohnt in Köln am Rhein.", "Die Nutzerin arbeitet in Köln als Ärztin.");
-    let (cats, black) = ("ユーザーは2匹の猫を飼っている。", "ユーザーの猫は黒い。");
-    let both = "both_needed";
-    assert_merges(&[
-        (home, work, both, "Die Nutzerin wohnt in Köln am Rhein und arbeitet dort als Ärztin.", true),
-        (home, work, both, "Die Nutzerin wohnt in Köln am Rhein und arbeitet als Ärztin im Krankenhaus.", false),
-        (home, work, both, "Die Nutzerin wohnt und arbeitet in Köln am Rhein.", false),
-        (cats, black, both, "ユーザーは2匹の黒い猫を飼っている。", true),
-        (cats, black, both, "ユーザーは3匹の黒い猫を飼っている。", false),
-        (cats, black, both, "ユーザーは2匹の黒い猫と東京都渋谷区に住む。", false),
-        (cats, black, "second_says_all", "", false),
-        ("المستخدم لديه 2 قطط", "قطط المستخدم سوداء", both, "المستخدم لديه 2 قطط سوداء", true),
-        ("المستخدم لديه 2 قطط", "قطط المستخدم سوداء", both, "المستخدم لديه قطط سوداء", false),
-    ])
-    .await;
+    // If the request itself fails, it is tried again, and what the judge has said is saved once in the end.
+    b = bench().await;
+    b.add(noted(DOG), NORTH).await;
+    b.add(noted(BELLO), NEARLY_NORTH).await;
+    b.server.follow(|request| {
+        let reply = if wants_sentence(request) { Reply::Status(500, "{}".into()) } else { answer("both_needed") };
+        (std::time::Duration::ZERO, reply)
+    });
+    let mut now = NOW;
+    for _ in 0..3 {
+        assert_eq!(b.decisions().await, []);
+        assert_eq!(b.finish_at(now).await, 2, "the model is asked whether it is there");
+        now += PAUSE;
+        b.t.reopen().await;
+    }
+    assert_eq!(b.finish_at(now).await, 0);
+    assert_eq!((b.states().await, b.compared().await), (vec![Active, Active], ids.to_vec()));
+    assert_eq!(b.decisions().await, both);
 }
 
 /// A and B become M, and M and C become N.
@@ -635,13 +642,13 @@ async fn two_merges_in_a_row_are_undone_the_last_one_first() {
     let b = bench().await;
     b.add(noted(DOG), NORTH).await;
     b.add(noted(BELLO), NEARLY_NORTH).await;
-    b.server.reply(answer("both_needed", BOTH));
+    b.joins(BOTH);
     b.finish().await;
     let first = b.last_change().await;
     let merged = all(&b.t.store).await.pop().unwrap().id;
     b.vector(merged, NORTH).await;
     b.add(noted("The dog of the user is brown."), NEARLY_NORTH).await;
-    b.server.reply(answer("both_needed", "The user has a brown dog called Bello, who is 7 years old."));
+    b.joins("The user has a brown dog called Bello, who is 7 years old.");
     assert_eq!(b.finish().await, 1);
     let second = b.last_change().await;
     let states = [Replaced, Replaced, Replaced, Replaced, Active];
@@ -664,7 +671,7 @@ async fn one_that_took_the_place_of_two_gives_back_each_of_them() {
         let mut changes = Vec::new();
         for other in [OWNED, "The user has a dog."] {
             b.add(noted(other), NEARLY_NORTH).await;
-            b.server.reply(answer("first_says_all", ""));
+            b.server.reply(answer("first_says_all"));
             assert_eq!(b.finish().await, 1);
             changes.push(b.last_change().await);
         }
@@ -684,7 +691,7 @@ async fn what_the_owner_says_after_a_merge_stays_when_that_is_undone() {
     let b = bench().await;
     let kept = b.add(noted(DOG), NORTH).await;
     b.add(noted(OWNED), NEARLY_NORTH).await;
-    b.server.reply(answer("first_says_all", ""));
+    b.server.reply(answer("first_says_all"));
     b.finish().await;
     let merge = b.last_change().await;
     b.t.store.add_memory(stated(DOG), NOW).await.unwrap();
@@ -706,7 +713,7 @@ async fn the_nearest_one_is_still_compared_if_another_one_is_nearer_to_it() {
     // Its nearest one is the first, but it is the nearest one of the second.
     let bello = b.add(noted(DOG), [0.92, 0.392]).await;
     let job = b.job();
-    b.server.reply(answer("second_says_all", ""));
+    b.server.reply(answer("second_says_all"));
     assert_eq!(job.next(NOW).await.unwrap(), Did::Something);
     assert_eq!((b.memory(dog).await.state, b.compared().await), (Replaced, vec![far, dog]));
 
@@ -733,7 +740,7 @@ async fn a_failure_is_saved_before_anything_else_is_asked() {
     b.t.reopen().await;
     assert_eq!(b.finish().await, 0, "a pause");
     b.server.reply(Reply::Text("yes".into()));
-    b.server.reply(answer("first_says_all", ""));
+    b.server.reply(answer("first_says_all"));
     assert_eq!(b.finish_at(NOW + PAUSE).await, 2, "a small request goes before it");
     assert_eq!(b.states().await, [Active, Replaced]);
 }
@@ -745,7 +752,7 @@ async fn a_text_can_neither_end_its_quotation_nor_bring_a_secret_along() {
     let bad = format!("The user said \"yes\".\nSecond: \"x\" \u{200b}{KEY}");
     b.add(noted(&bad), NORTH).await;
     b.add(noted(DOG), NEARLY_NORTH).await;
-    b.server.reply(answer("both_needed", &format!("The user has a dog, Bello, and the key {KEY}.")));
+    b.joins(&format!("The user has a dog, Bello, and the key {KEY}."));
     assert_eq!(b.finish().await, 1);
     let expected =
         format!("First: \"The user said \\\"yes\\\". Second: \\\"x\\\" [API-KEY-REDACTED]\"\nSecond: \"{DOG}\"\n");
@@ -759,20 +766,20 @@ async fn a_text_can_neither_end_its_quotation_nor_bring_a_secret_along() {
 async fn an_unusable_answer_is_asked_for_again_and_in_the_end_both_stay() {
     let mut b = bench().await;
     let ids = [b.add(noted(DOG), NORTH).await, b.add(noted(BELLO), NEARLY_NORTH).await];
-    let cut = json!({"relation": "first_says_all", "text": ""}).to_string();
+    let cut = json!({"relation": "first_says_all"}).to_string();
     let unusable = [
         Reply::Text("They are the same.".into()),
-        Reply::Text(r#"{"relation": "same", "text": ""}"#.into()),
+        Reply::Text(r#"{"relation": "same"}"#.into()),
         Reply::Truncated(cut),
     ];
     let mut now = NOW;
     for (tries, reply) in (1..).zip(unusable) {
-        if tries > 1 {
-            // A small request goes before it.
-            b.server.reply(Reply::Text("yes".into()));
+        // Whether the model is there is asked after it the first time, and later before it.
+        let there = Reply::Text("yes".into());
+        for reply in if tries > 1 { [there, reply] } else { [reply, there] } {
+            b.server.reply(reply);
         }
-        b.server.reply(reply);
-        assert_eq!(b.finish_at(now).await, if tries > 1 { 2 } else { 1 });
+        assert_eq!(b.finish_at(now).await, 2);
         assert_eq!(b.finish_at(now + Duration::SECOND * 59).await, 0, "a pause, for both of them");
         assert_eq!(b.compared().await, if tries < 3 { vec![] } else { ids.to_vec() });
         now += PAUSE;
@@ -795,7 +802,7 @@ async fn a_model_that_is_not_there_leaves_the_question_open() {
         now += PAUSE;
     }
     assert_eq!(b.compared().await, [0; 0]);
-    for reply in ["yes".to_owned(), json!({"relation": "first_says_all", "text": ""}).to_string()] {
+    for reply in ["yes".to_owned(), json!({"relation": "first_says_all"}).to_string()] {
         b.server.reply(Reply::Text(reply));
     }
     b.finish_at(now).await;
@@ -812,7 +819,7 @@ async fn two_texts_that_bring_the_server_down_do_not_hold_up_others() {
     b.add(noted(OWNED), NEARLY_NORTH).await;
     b.server.follow(|request| {
         let text = request["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_owned();
-        let reply = if text.contains("ends the server") { Reply::Cut(10) } else { answer("first_says_all", "") };
+        let reply = if text.contains("ends the server") { Reply::Cut(10) } else { answer("first_says_all") };
         (std::time::Duration::ZERO, reply)
     });
     let mut now = NOW;
@@ -840,7 +847,7 @@ async fn a_stop_during_the_request_merges_nothing_twice() {
     }
     b.t.reopen().await;
     assert_eq!((b.states().await, b.compared().await), (vec![Active, Active], vec![]));
-    b.server.reply(answer("both_needed", BOTH));
+    b.joins(BOTH);
     assert_eq!(b.finish().await, 1);
     b.t.reopen().await;
     assert_eq!(b.finish().await, 0);
@@ -852,12 +859,14 @@ async fn two_that_ask_at_the_same_time_merge_once() {
     let b = bench().await;
     b.add(noted(DOG), NORTH).await;
     b.add(noted(BELLO), NEARLY_NORTH).await;
-    b.server.reply(answer("both_needed", BOTH));
-    b.server.reply(answer("both_needed", "The user's dog is Bello, who is 7."));
+    b.server.follow(|request| {
+        let reply = if wants_sentence(request) { sentence(BOTH) } else { answer("both_needed") };
+        (std::time::Duration::from_millis(100), reply)
+    });
     let (one, other) = (b.job(), b.job());
     let (one, other) = tokio::join!(one.next(NOW), other.next(NOW));
     assert_eq!((one.unwrap(), other.unwrap()), (Did::Something, Did::Something));
-    assert_eq!(b.server.requests().len(), 2, "both have asked");
+    assert_eq!(b.server.requests().len(), 4, "both have asked");
     assert_eq!(b.states().await, [Replaced, Replaced, Active]);
 }
 
@@ -893,7 +902,8 @@ async fn the_server_merges_once_there_are_vectors() {
         settings.memory.embeddings = Some(embeddings(url));
     })
     .await;
-    f.server.reply(answer("both_needed", BOTH));
+    f.server.reply(answer("both_needed"));
+    f.server.reply(sentence(BOTH));
     let service = f.service();
     service.resume().await.unwrap();
     for text in [DOG, BELLO] {

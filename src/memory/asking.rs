@@ -54,7 +54,7 @@ impl Asker<'_> {
         let Question { system, text, schema, max_tokens, tried } = asked;
         // Before the text, because that may end the server, and then nobody could say whose fault it was.
         if tried {
-            self.probe().await.map_err(|error| Error::Endpoint(self.sentence(&error)))?;
+            self.is_there().await?;
         }
         let messages = [question(text)];
         let request = Request { system, messages: &messages, tools: &[], max_tokens, schema: Some(schema) };
@@ -77,6 +77,11 @@ impl Asker<'_> {
             LlmError::ContextTooLarge => self.too_long.to_owned(),
             _ => self.redactor.clean(&error.to_string()),
         }
+    }
+
+    /// An error if the model does not even answer a small request.
+    pub(super) async fn is_there(&self) -> Result<(), Error> {
+        self.probe().await.map_err(|error| Error::Endpoint(self.sentence(&error)))
     }
 
     /// A small request that every model can answer.

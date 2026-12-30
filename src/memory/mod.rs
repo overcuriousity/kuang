@@ -2,7 +2,6 @@
 
 mod alike;
 mod asking;
-mod details;
 pub mod draft;
 pub mod embed;
 pub mod harvest;

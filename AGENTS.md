@@ -46,7 +46,7 @@ A memory is one fact about the owner. A skill is a procedure under a name, with 
   - what a model saves while no outside content is in view, with more conditions, see below.
 - What a judge has said is in `decisions`, saved in the transaction of what it decided. A call that is made again after a kill may ask again, but saves nothing twice.
 - Whether outside content is in view is read when the call is carried out.
-- `stated` means that the owner said or wrote it. No automatic job replaces or merges away such a memory. Automatic jobs do not bring back what was rejected, deleted or replaced either (`Source::is_automatic`).
+- `stated` means that the owner said or wrote it. Such a memory is merged like any other, and undoing the merge brings it back. Automatic jobs do not bring back what was rejected, deleted or replaced (`Source::is_automatic`).
 - `tests/kill_memory.rs` kills the server around all of this and checks each database that is left. What must never be half there is in its list `HALF_DONE`; a new table that belongs to one of these transactions needs an entry.
 
 ### Memories
@@ -110,8 +110,9 @@ The harvest (`src/memory/harvest.rs`):
 The merging (`src/memory/merge.rs`):
 
 - Each active memory is compared once, with the nearest one. `memories.compared` stays when a merge is undone, so that the same two are not asked about again. What an undone merge has said can still come back in other words through a third memory.
-- No new text is made of a memory from outside, because it would lose the mark.
-- `src/memory/details.rs` refuses an answer that invents or loses a name or a number, or by which a memory would go that has a word of five letters or more for which the other one has another. So `likes black tea` stays beside `likes green tea`. It knows a name by its capital letter, so it misses one that begins a sentence, and it does not notice a lost or added "not".
+- The judge is asked `relation`, and its answer is saved in the transaction of the merge, or in that which notes that both stay. Only for `both_needed` is the language model then asked for one sentence (`merge.txt`). Without an answer or a sentence both stay.
+- A new sentence is `stated` only if both were, and `outside` if one was. A memory that stays keeps its own marks, because its text is the same as before.
+- No code compares the texts to refuse a merge. A lost name or number is for the judge to notice and for the owner to undo. Only a sentence that some memory says already, whatever its state is, is not saved, or a merge would bring back what the owner has deleted.
 
 The drafts (`src/memory/draft.rs`):
 

@@ -390,7 +390,7 @@ async fn deleting_a_merged_memory_offers_to_undo_the_merge_instead() {
     let one = add(&g, quoted("in Bonn", "The user lives in Bonn.")).await;
     let other = add(&g, quoted("near the Rhine", "The user lives near the Rhine.")).await;
     let both = Relation::BothNeeded("The user lives in Bonn near the Rhine.".into());
-    assert!(g.store.merge(one, other, &both, &[one, other], now()).await.unwrap());
+    assert!(g.store.merge(one, other, &both, None, &[one, other], now()).await.unwrap());
     let merge = g.last_change().await;
 
     let page = g.page("/memories").await;
@@ -417,7 +417,7 @@ async fn undoing_the_approval_of_one_that_took_the_place_of_another_offers_to_un
     let id = add(&g, from_outside("The user lives in Bonn near the Rhine.")).await;
     act(&g, id, "approve").await;
     let approved = g.last_change().await;
-    assert!(g.store.merge(id, other, &Relation::FirstSaysAll, &[id], now()).await.unwrap());
+    assert!(g.store.merge(id, other, &Relation::FirstSaysAll, None, &[id], now()).await.unwrap());
 
     let page = g.done(&format!("/changes/{approved}/undo"), "").await;
     assert_eq!((state(&g, id).await, state(&g, other).await), (MemoryState::Waiting, MemoryState::Replaced));
@@ -440,7 +440,7 @@ async fn half_of_a_double_undo_changes_nothing() {
     let g = garden().await;
     let one = add(&g, noted("The user lives in Bonn.")).await;
     let other = add(&g, noted("The user lives in Bonn near the Rhine.")).await;
-    assert!(g.store.merge(other, one, &Relation::FirstSaysAll, &[other], now()).await.unwrap());
+    assert!(g.store.merge(other, one, &Relation::FirstSaysAll, None, &[other], now()).await.unwrap());
     act(&g, other, "delete").await;
     let deleted = g.last_change().await;
     // Then the merge would bring back what another one says by now.

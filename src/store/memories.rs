@@ -134,6 +134,9 @@ pub enum Relation {
     BothNeeded(String),
 }
 
+/// What a judge has said about two memories, and which it was told is the first and which the second.
+pub(crate) type JudgedPair<'a> = (&'a Judged, (i64, i64));
+
 /// A memory beside the one that is nearest to it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Beside {
@@ -242,14 +245,16 @@ impl Store {
     }
 
     /// Puts one memory in the place of two, or one of them in the place of the other. All stay, and undoing the change
-    /// brings them back. False, with nothing changed, when one is no longer active, when what the owner has stated would
-    /// go, when some memory, whatever its state is, says the new text already, or when there would be a new text and one
-    /// of the two is from outside. Those in `compared` then count as that, also once the change is undone.
+    /// brings them back. A new text is stated only if both were, and from outside if one was; one that stays keeps its own
+    /// marks, because its text is still the same. False, with nothing saved, when one is no longer active, or when some
+    /// memory, whatever its state is, says the new text already. Those in `compared` then count as that, also once the
+    /// change is undone. `judged` is what a judge has said about the two.
     pub async fn merge(
         &self,
         first: i64,
         second: i64,
         relation: &Relation,
+        judged: Option<&Judged>,
         compared: &[i64],
         now: OffsetDateTime,
     ) -> Result<bool, Error> {
@@ -264,24 +269,21 @@ impl Store {
         };
         let items = match relation {
             _ if first == second => return Ok(false),
-            Relation::FirstSaysAll if !other.stated => into(&one, &other)?,
-            Relation::SecondSaysAll if !one.stated => into(&other, &one)?,
-            // A new sentence would lose the mark.
-            Relation::BothNeeded(text)
-                if ![&one, &other].iter().any(|memory| memory.stated || memory.outside)
-                    && same_as(&mut tx, text).await?.is_empty() =>
-            {
+            Relation::FirstSaysAll => into(&one, &other)?,
+            Relation::SecondSaysAll => into(&other, &one)?,
+            Relation::BothNeeded(text) if same_as(&mut tx, text).await?.is_empty() => {
+                let stated = one.stated && other.stated;
                 let new = NewMemory {
                     content: text.clone(),
                     source: Source::Merge,
-                    stated: false,
-                    outside: false,
+                    stated,
+                    outside: one.outside || other.outside,
                     quote: None,
                     asked: None,
                 };
                 let state = MemoryState::Active;
                 let id = insert(&mut tx, &new, state, now).await?;
-                let standing = Standing { state, stated: false, replaced_by: None };
+                let standing = Standing { state, stated, replaced_by: None };
                 let added = Changed { kind: Kind::Memory, item: id, before: None, after: written(standing)? };
                 vec![replaced(&one, id)?, replaced(&other, id)?, added]
             }
@@ -291,6 +293,9 @@ impl Store {
         record(&mut tx, change, &items).await?;
         for memory in compared {
             sqlx::query!("UPDATE memories SET compared = 1 WHERE id = ?", memory).execute(&mut *tx).await?;
+        }
+        if let Some(judged) = judged {
+            save_relation(&mut tx, judged, (first, second), now).await?;
         }
         tx.commit().await?;
         self.nudge_librarian();
@@ -332,15 +337,33 @@ impl Store {
     }
 
     /// Notes that both stay as they are. Not when one of them is no longer active: then the other one has to be compared
-    /// with what is nearest to it now.
-    pub(crate) async fn set_compared(&self, beside: Beside) -> Result<(), Error> {
-        set_compared(&mut *self.pool.acquire().await?, beside).await
+    /// with what is nearest to it now. What a judge has said about them is saved in any case.
+    pub(crate) async fn set_compared(
+        &self,
+        beside: Beside,
+        judged: Option<JudgedPair<'_>>,
+        now: OffsetDateTime,
+    ) -> Result<(), Error> {
+        let mut tx = self.write().await?;
+        set_compared(&mut tx, beside).await?;
+        if let Some((judged, pair)) = judged {
+            save_relation(&mut tx, judged, pair, now).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Notes that a model gave nothing that can be used about the two. They are compared again after a pause, or both
     /// stay as they are once that has counted the third time. The tries are those of the memory, whichever is the nearest
-    /// one by then, so that no memory can lead to more of them.
-    pub(crate) async fn fail_comparison(&self, beside: Beside, counts: bool, now: OffsetDateTime) -> Result<(), Error> {
+    /// one by then, so that no memory can lead to more of them. `judged` is only saved the third time, because until then
+    /// it decides nothing and is asked for again.
+    pub(crate) async fn fail_comparison(
+        &self,
+        beside: Beside,
+        counts: bool,
+        judged: Option<JudgedPair<'_>>,
+        now: OffsetDateTime,
+    ) -> Result<(), Error> {
         let Beside { memory, nearest, is_mutual } = beside;
         let mut tx = self.write().await?;
         let tries = sqlx::query_scalar!("SELECT tries FROM memories WHERE id = ?", memory).fetch_one(&mut *tx).await?
@@ -358,7 +381,12 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
             }
-            None => set_compared(&mut tx, beside).await?,
+            None => {
+                set_compared(&mut tx, beside).await?;
+                if let Some((judged, pair)) = judged {
+                    save_relation(&mut tx, judged, pair, now).await?;
+                }
+            }
         }
         tx.commit().await?;
         Ok(())
@@ -471,6 +499,15 @@ impl Memory {
     fn standing(&self) -> Standing {
         Standing { state: self.state, stated: self.stated, replaced_by: self.replaced_by }
     }
+}
+
+async fn save_relation(
+    db: &mut SqliteConnection,
+    judged: &Judged,
+    (first, second): (i64, i64),
+    now: OffsetDateTime,
+) -> Result<(), Error> {
+    decisions::save(db, &judged.decided, &judged.wording, About::Pair(first, second), None, now).await
 }
 
 async fn set_compared(db: &mut SqliteConnection, beside: Beside) -> Result<(), Error> {

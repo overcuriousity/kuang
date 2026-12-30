@@ -250,7 +250,7 @@ async fn deleting_a_merged_memory_says_how_the_others_come_back() {
     let s = setup().await;
     let (one, other) = (s.add(noted("The user has a cat.")).await, s.add(noted("The cat is called Mia.")).await);
     let both = Relation::BothNeeded("The user has a cat called Mia.".into());
-    assert!(s.store.merge(one, other, &both, &[one, other], OffsetDateTime::now_utc()).await.unwrap());
+    assert!(s.store.merge(one, other, &both, None, &[one, other], OffsetDateTime::now_utc()).await.unwrap());
     let said = s.client.says(&["memory", "delete", "3"]).await;
     let expected = "Deleted memory 3. `kuang memory undo 4` takes that back.\nMemory 3 had taken the place of memory 1 and \
         memory 2, which are not in use either; that and then `kuang memory undo 3` bring back what was there before \

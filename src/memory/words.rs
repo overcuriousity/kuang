@@ -72,11 +72,6 @@ pub(super) fn start_of(word: &str) -> Option<String> {
     is_cut.then(|| word.chars().take(length - CUT).collect())
 }
 
-/// Whether a search for the one word finds the other. Both are as [`words_at`] gives them.
-pub(super) fn is_start_of(word: &str, other: &str) -> bool {
-    start_of(word).map_or_else(|| word == other, |start| other.starts_with(&start))
-}
-
 /// In quotation marks nothing has a meaning for FTS5, and no run has such a mark in it.
 fn quoted(words: &str) -> String {
     format!("\"{words}\"")
