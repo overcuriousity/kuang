@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE shown SET found = 1\n             WHERE run_id = ? AND kind = ? AND item IN (SELECT value FROM json_each(?)) AND withheld",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "5e624956895c30119c0523e11cf17b5113465ecd18803a968fbd7b7c163d205f"
+}

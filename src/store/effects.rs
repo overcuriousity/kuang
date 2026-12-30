@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use sqlx::types::Json;
-use time::{Duration, OffsetDateTime};
+use time::OffsetDateTime;
 
 use super::asked::count_try;
 use super::changes::Source;
@@ -63,10 +63,10 @@ impl Store {
         Ok(rows.into_iter().map(|row| (row.item, Counts { good: row.good, bad: row.bad })).collect())
     }
 
-    /// How the runs of the last days went whose prompt had a memory or skill from this source, and how those from which one
-    /// was left out. A run of which both is true counts on both sides, and once on each.
-    pub async fn withheld_effect(&self, source: Source, days: u32) -> Result<(Counts, Counts), Error> {
-        let since = OffsetDateTime::now_utc() - Duration::days(days.into());
+    /// How the runs went that have ended since then and whose prompt had a memory or skill from this source, and how those
+    /// from which one was left out. A run of which both is true counts on both sides, and once on each. One that has found
+    /// by itself what was left out counts on neither.
+    pub async fn withheld_effect(&self, source: Source, since: OffsetDateTime) -> Result<(Counts, Counts), Error> {
         let row = sqlx::query!(
             r#"WITH of_source(run, good, withheld) AS (
                  SELECT DISTINCT r.id, r.verdict = 'met', s.withheld
@@ -74,7 +74,8 @@ impl Store {
                  LEFT JOIN memories m ON s.kind = 'memory' AND m.id = s.item
                  LEFT JOIN skill_versions v ON s.kind = 'skill' AND v.id = s.version_id
                  WHERE r.verdict IN ('met','not_met') AND julianday(r.ended_at) >= julianday(?) AND r.kind <> 'nightly'
-                   AND COALESCE(m.source, v.source) = ?)
+                   AND COALESCE(m.source, v.source) = ?
+                   AND NOT EXISTS (SELECT 1 FROM shown f WHERE f.run_id = r.id AND f.found))
                SELECT COUNT(*) FILTER (WHERE good AND NOT withheld) AS "good!: f64",
                       COUNT(*) FILTER (WHERE NOT good AND NOT withheld) AS "bad!: f64",
                       COUNT(*) FILTER (WHERE good AND withheld) AS "good_without!: f64",

@@ -920,6 +920,21 @@ async fn once_the_checks_of_answers_are_on_again_nobody_is_asked_about_the_time_
     assert_eq!(j.times(), 1);
 }
 
+/// What a run used of its memories is asked by another job, which goes on by itself.
+#[tokio::test]
+async fn turning_the_checks_off_closes_only_what_they_ask() {
+    let mut j = judged_with(|settings| settings.checks.afterwards = true).await;
+    let run = j.asked("When does it open?", "At ten.").await;
+    j.execute("INSERT INTO asked_runs (run_id, topic) SELECT run_id, 'used' FROM asked_runs").await;
+    j.f.restart(|settings| settings.checks.answers = false);
+    let service = j.f.service();
+    service.resume().await.unwrap();
+    service.shutdown().await;
+    let sql = "SELECT run_id, topic, done FROM asked_runs ORDER BY topic";
+    let asked: Vec<(i64, String, bool)> = sqlx::query_as(sql).fetch_all(&j.f.store.pool).await.unwrap();
+    assert_eq!(asked, [(run, "answered".into(), true), (run, "used".into(), false)]);
+}
+
 async fn until_met(j: &Judged, run: i64) {
     while j.verdict(run).await != Verdict::Met {
         tokio::time::sleep(Duration::from_millis(10)).await;

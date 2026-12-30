@@ -87,7 +87,10 @@ impl Store {
         );
         if changed.execute(&mut *tx).await?.rows_affected() > 0 {
             sqlx::query!("DELETE FROM follows_open_run").execute(&mut *tx).await?;
-            sqlx::query!("UPDATE asked_runs SET done = 1 WHERE NOT done").execute(&mut *tx).await?;
+            // What a run used is asked by another job.
+            sqlx::query!("UPDATE asked_runs SET done = 1 WHERE NOT done AND topic IN ('follow_up','answered')")
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(())

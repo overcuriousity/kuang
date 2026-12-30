@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE asked_runs SET done = 1 WHERE NOT done AND topic IN ('follow_up','answered')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "d8d1edfeef350a1c6d48afa1429c7a6cc808fa30d96055e2785362b09c3138b5"
+}

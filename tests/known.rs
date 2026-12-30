@@ -8,7 +8,7 @@ use kuang::evolution::odds::Counts;
 use kuang::store::changes::Source;
 use kuang::store::memories::{Added, NewMemory};
 use kuang::store::skills::{AddedVersion, NewVersion};
-use kuang::store::{NewMessage, Run, RunStatus};
+use kuang::store::{NewMessage, Run, RunStatus, Verdict, VerdictSource};
 use serde_json::{Value, json};
 use support::engine::{Fixture, calls, engine_with};
 use support::model_server::Reply;
@@ -16,6 +16,10 @@ use time::{Duration, OffsetDateTime};
 
 const MORE: &str = "You know more about the user than is listed here. NEVER say that you do not know something about the \
                     user only because it is not listed. Look for it with recall first.";
+
+fn now() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+}
 
 /// Leaves out all that may be left out.
 async fn leaving_out() -> Fixture {
@@ -335,11 +339,45 @@ async fn runs_with_something_of_a_source_are_compared_with_those_without() {
     sqlx::query("UPDATE runs SET kind = 'nightly' WHERE id = ?").bind(run).execute(&f.store.pool).await.unwrap();
     given(&f, ended(&f, "met", 1).await, "memory", harvested, true).await;
 
-    let of = async |source, days| f.store.store.withheld_effect(source, days).await.unwrap();
+    let of = async |source, days| f.store.store.withheld_effect(source, now() - Duration::days(days)).await.unwrap();
     let counts = |good, bad| Counts { good, bad };
     assert_eq!(of(Source::Chat, 7).await, (counts(1.0, 1.0), counts(1.0, 1.0)));
     assert_eq!(of(Source::Chat, 9).await, (counts(2.0, 1.0), counts(1.0, 1.0)));
     assert_eq!(of(Source::Harvest, 7).await, (counts(0.0, 0.0), counts(1.0, 0.0)));
+}
+
+/// Otherwise what was left out would seem to be of no use, although the run had it.
+#[tokio::test]
+async fn a_run_that_finds_what_was_left_out_counts_on_neither_side() {
+    let f = engine_with(|_| {}).await;
+    put(&f, "The user has a boat called Moss.", false).await;
+    put_skill(&f, "washing").await;
+    for (tool, asked) in [
+        ("recall", json!({"query": "tea"})),
+        ("recall", json!({"query": "boat"})),
+        ("skill", json!({"action": "read", "skill_name": "washing"})),
+        ("skill", json!({"action": "search", "query": "washing"})),
+    ] {
+        let finds = asked["query"] != "tea";
+        let run = f.send("What do I need?").await;
+        f.server.reply(calls(&[(tool, asked.clone())]));
+        f.advance(&run).await;
+        sqlx::query("UPDATE shown SET withheld = 1 WHERE run_id = ?")
+            .bind(run.id)
+            .execute(&f.store.pool)
+            .await
+            .unwrap();
+        f.advance(&run).await;
+        f.server.reply(Reply::Text("A bucket.".into()));
+        assert_eq!(f.drive(&run).await.status, RunStatus::Done);
+        let judged = f.store.store.judge_run(run.id, VerdictSource::Owner, Some(Verdict::Met), None, None, now());
+        judged.await.unwrap();
+
+        let (with, without) = f.store.store.withheld_effect(Source::Chat, now() - Duration::days(1)).await.unwrap();
+        let expected = Counts { good: if finds { 0.0 } else { 1.0 }, bad: 0.0 };
+        assert_eq!((with, without), (Counts::default(), expected), "{asked}");
+        sqlx::query("DELETE FROM shown WHERE run_id = ?").bind(run.id).execute(&f.store.pool).await.unwrap();
+    }
 }
 
 /// However many runs there are: each query begins at an item, at a thread or at the first of the days.

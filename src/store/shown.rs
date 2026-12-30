@@ -5,7 +5,7 @@ use sqlx::types::Json;
 use time::{Duration, OffsetDateTime};
 
 use super::Store;
-use super::changes::Source;
+use super::changes::{Kind, Source};
 use super::memories::{Memory, MemoryState};
 use super::skills::{Rate, Skill, find, find_version};
 use crate::error::Error;
@@ -149,6 +149,21 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Notes of what was left out of the prompt of the run by chance that the run has found it by itself.
+    pub(crate) async fn note_found(&self, run: i64, kind: Kind, items: &[i64]) -> Result<(), Error> {
+        let items = Json(items);
+        sqlx::query!(
+            "UPDATE shown SET found = 1
+             WHERE run_id = ? AND kind = ? AND item IN (SELECT value FROM json_each(?)) AND withheld",
+            run,
+            kind,
+            items
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
