@@ -176,12 +176,12 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 - What has waited in `outbox` for more than a week (`FORGOTTEN`) is not sent by itself, so that a messenger that comes back after months does not flood its chats. It waits on the Connections page.
 - `Messengers` (`src/channels/running.rs`) starts all of it after `Service::resume`, the courier also without any messenger, because `FORGOTTEN` counts from when it has found something. At the end the two loops stop first, so that it is noted what has gone, then the messengers, which still save what arrives, and then the runner. A stop has 60 seconds in the unit; what is added to it needs a limit of its own.
 - `src/service/channels.rs` is what the owner can do with all this. It knows the messengers that run from `Service::attach`.
-- `signal-cli` loads libraries that it has unpacked, outside of the sandbox. `rpc::clean` and `unpacking_argument` give it the folder `signal/tmp` for that. Whatever the server itself loads or runs must never lie in `/tmp`, the workspace or `write_paths`.
+- `signal-cli` loads libraries that it has unpacked, outside of the sandbox. `rpc::clean` and `unpacking_argument` give it the folder `signal/tmp` for that. For the one call of `check-config` it is a new folder, because root must not load what the service could change. Whatever the server itself loads or runs must never lie in `/tmp`, the workspace or `write_paths`.
 - What keeps a messenger from working is only a state with a sentence, and a warning of `check-config` (`src/channels/check.rs`), which reads and asks but changes and sends nothing. Neither stops the server or an update.
 - A field of a form must not be called like something that htmx calls on the form, such as `matches`, or the page no longer changes by itself.
 - `Channel::readers` is asked before each part that is sent and before typing is shown, because somebody can join at any time. The kind of a chat in the database only says who could read there at first.
 - What fails five times because of an error of Kuang itself is given up in both loops, or it would block its chat for good. The count is only in memory.
-- The courier sends only to chats that are still in the lists (`ChannelParts::is_listed`). What is for another one waits.
+- The courier sends only to chats that are still in the lists (`ChannelParts::is_listed`). What is for another one waits. After a start it also waits until the messenger has been connected (`Connecting`), but not for more than two minutes: a failed attempt takes away the state `sending`, by which a correction knows that something may have gone.
 - A quote counts as from outside unless `Store::is_said_here` finds its words in the thread. A forwarded text always does, and is never a command.
 - The reason in a `SendError` is only for the owner, not for guests or the model.
 - `Store::begin_send` comes right before sending. It drops what was decided or outdated meanwhile.

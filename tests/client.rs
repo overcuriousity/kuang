@@ -183,10 +183,30 @@ impl Setup {
         last["content"].as_str().unwrap().to_owned()
     }
 
+    /// Waits as the client does when there were too many requests, because both come from one address. A build with
+    /// optimisation is fast enough for that.
+    async fn ask(&self, method: &str, uri: &str, body: Option<&Value>) -> axum::response::Response {
+        for _ in 0..40 {
+            let mut request = support::api::request(method, uri, &self.token);
+            request.headers_mut().unwrap().insert("host", self.host.parse().unwrap());
+            let body = match body {
+                Some(body) => {
+                    request = request.header(CONTENT_TYPE, "application/json");
+                    Body::from(body.to_string())
+                }
+                None => Body::empty(),
+            };
+            let res = self.app.send(request.body(body).unwrap()).await;
+            if res.status() != StatusCode::TOO_MANY_REQUESTS {
+                return res;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!("too many requests for 20 seconds");
+    }
+
     async fn json(&self, uri: &str) -> Value {
-        let mut request = support::api::request("GET", uri, &self.token);
-        request.headers_mut().unwrap().insert("host", self.host.parse().unwrap());
-        support::api::json(self.app.send(request.body(Body::empty()).unwrap()).await).await
+        support::api::json(self.ask("GET", uri, None).await).await
     }
 }
 
@@ -1144,9 +1164,7 @@ async fn a_worker_call_is_approved_from_the_chat() {
 /// Declines a call as somebody at another place would.
 async fn decide_elsewhere(s: &Setup, step: i64) {
     let uri = format!("/api/v1/steps/{step}/decision");
-    let mut request = support::api::request("POST", &uri, &s.token).header(CONTENT_TYPE, "application/json");
-    request.headers_mut().unwrap().insert("host", s.host.parse().unwrap());
-    let res = s.app.send(request.body(Body::from(json!({"allow": false}).to_string())).unwrap()).await;
+    let res = s.ask("POST", &uri, Some(&json!({"allow": false}))).await;
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
 }
 
