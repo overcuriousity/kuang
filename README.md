@@ -52,7 +52,7 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 - The times are those of `app.timezone`, which is UTC until you set it.
 - If the server was off, a reminder comes late and says when it was due. Work that is more than a day late is left out.
 - A task whose worker fails five times in a row is paused, and Kuang tells you.
-- Tasks change without a question. After a text from elsewhere, a judge says first whether that text has ordered the work, and then nothing is changed. A task written after such a text is marked as one with text from a web page, a file or a command. With `task = "ask"` under `[app.tools]`, Kuang asks you about every call.
+- Tasks change without a question. After a text from elsewhere, a judge says first whether that text has ordered the work, and then nothing is changed. Without an answer they change. A task written after such a text is marked as one with text from a web page, a file or a command. With `task = "ask"` under `[app.tools]`, Kuang asks you about every call.
 - A deleted task can be brought back on the Tasks page for 30 days.
 
 `/tasks` lists the tasks of a chat, and `/tasks pause 2` pauses one; `resume`, `complete` and `delete` work the same way. In the terminal, `kuang tasks` lists the active and the paused tasks of all chats; `--all` adds the completed ones, and `--json` is for scripts.
@@ -67,9 +67,9 @@ Kuang keeps what will still be true later, in the same database as everything el
 
 The pages Memories and Skills, linked from the chat, show all of it. You can add, edit and delete there, and take back each of the last changes with Undo. What you delete is no longer used, but stays in the database.
 
-Both are used at once, also a new version of a skill that you wrote. When Kuang wants to save one after it has read a web page, a file or the output of a command, a judge is asked first whether the text has ordered it, and then it is not saved. Without an answer it is saved, and its page says that it may come from such a text. The judge is asked even if Kuang quotes you, because the words of yours can be about something else. Kuang follows a skill step by step, so look at those that it has written.
+Both are used at once, also a new version of a skill that you wrote. When Kuang wants to save one after it has read a web page, a file or the output of a command, a judge is asked first whether the text has ordered it, and then it is not saved. Without an answer it is saved, and its page says that it may come from such a text. The judge is asked even if Kuang quotes you, because your words can be about something else. Kuang follows a skill step by step, so look at those that it has written. [SECURITY.md](SECURITY.md) says what can go wrong there, and how to be asked before anything is saved.
 
-What waited for your approval before an update is put in use when the server starts. The log of changes says "by the update", and each can be undone.
+What waited for your approval before the update is put in use when the server starts: each memory, and the newest version of each skill. The log of changes says "by the update", and each can be undone.
 
 In the terminal, `kuang memory` lists the active memories and `kuang skills` the skills:
 
@@ -129,7 +129,7 @@ base_url = "http://127.0.0.1:8090/v1"
 model = "kev-4b"
 ```
 
-It is asked first, with the same parts of the conversation, and its likeliest answer counts. The language model is only asked what it leaves open, or when it does not answer. With `active = false` the language model decides, and the answers of the decision model are only saved beside, so that you can compare them on the Checks page.
+It is asked first, about answers and workers and about what Kuang learns and plans, and its likeliest answer counts. The language model is only asked what it leaves open, or when it does not answer. With `active = false` the language model decides, and the answers of the decision model are only saved beside, so that you can compare them on the Checks page.
 
 Instead of the likeliest answer, a measured threshold can count: the probability from which on enough of its answers are right. It takes at least 50 examples of a question, 20 of them marked by you. For the objective of workers, it also takes at least five answers "not reached", with nine in ten of them right. This proposes thresholds, if the model separates the cases well enough, and saves them:
 

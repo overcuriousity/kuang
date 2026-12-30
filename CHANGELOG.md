@@ -21,7 +21,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - The API has routes for tasks, workers, workflows, the runs and the settings of a thread.
 - Checks: after an answer, a judge is asked whether it claims what did not happen, and after a worker, whether it reached its objective. The model is corrected once, and an answer that stays wrong is marked in the chat. `[app.checks]` turns them off, or with `correct = false` only the corrections, and `app.roles.checks` names another judge.
 - A Checks page, where you see what the judges have said and mark whether they were right. The API has `/checks` for it.
-- `[app.decision]` adds a decision model, which answers the questions of the checks before the language model. Its likeliest answer counts, or a measured threshold. With `active = false` it only answers beside the language model.
+- `[app.decision]` adds a decision model, which is asked before the language model, in the checks and about what Kuang learns and plans. Its likeliest answer counts, or a measured threshold. With `active = false` it only answers beside the language model.
 - `kuang eval checks` measures the judges and proposes thresholds. `kuang eval tasks` lets a model do nineteen small tasks and counts how many it gets right, with checks and without, and with `--memory both` also with memories and skills and without.
 - Tool calls that are written in the form of the Qwen coder models are read.
 - Kuang remembers facts about you. The tool `append_memory` saves them, and each answer is given up to `shown` of them, chosen by your message. After text from elsewhere, a judge says first whether the text has ordered it, and then it is not saved. Without an answer it is saved with a mark, and what is written in a chat that is given it has the mark too. `app.roles.checks` names the judge. `[app.memory] enabled = false` turns this off.
@@ -51,6 +51,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ### Changed
 
+- Nothing that Kuang learns or plans waits for your approval any more, and what stands in for you is a judge. Pages, terminal and API have nothing left to approve or reject there; the removed routes answer 404. With `append_memory`, `skill` or `task` set to `"ask"` in `[app.tools]` you are asked about each call. [SECURITY.md](SECURITY.md) says what a text from elsewhere can do now.
+- `active` under `[app.decision]` is `true` by default. A decision model that you have set up without it decides from now on; `active = false` only compares.
 - After three rounds of tool calls, an answer in the owner's threads gives the rest to a worker. `inline_rounds = 0` under `[app.workers]` keeps it as it was.
 - `kuang chat` shows reports, reminders and questions while it waits at the prompt. A question there is answered with the number of the call, such as `y 38`, and so is one about an earlier message that comes up while you wait for an answer.
 - If you have your own `prompts/base.txt` in the data directory, take over the sections `tasks`, `delegation`, `system events`, `memory` and `skills` from the new one, or the model does not know how to use tasks, workers, memories and skills. Kuang names those that are missing in its log when it starts.

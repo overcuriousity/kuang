@@ -4,6 +4,25 @@ Report vulnerabilities privately through GitHub: **Security → Report a vulnera
 
 Supported: the latest release.
 
+## What a text that Kuang reads can do
+
+Kuang saves memories, skills and tasks without asking you. So a web page, a file or the output of a command can lead to one that lasts: a memory that every later chat is given, a skill that Kuang follows, or a task whose worker acts again and again.
+
+- **What stands against it**: a model is asked whether the text has ordered what is to be saved, and then it is not saved. That model can err, and a text can be written to deceive it. If it does not answer within 15 seconds, or no text from outside is left in view to show it, what is to be saved is saved.
+- **An error of it lasts**: once it has said no about a memory or a task, chats that are given that no longer count as having read a text from elsewhere, and what they save is not judged because of it. The same holds for a task that you give another name or text yourself, so read all of it when you do.
+- **How to see it**: the pages Memories, Skills and Tasks mark what was written after such a text, and link the run that added it. The log of changes on the first two does so too.
+- **How to take it back**: Undo in that log, or `kuang memory undo`. Delete a task, or change it. What was done with it meanwhile stays done.
+- **How to be asked first**:
+
+  ```toml
+  [app.tools]
+  append_memory = "ask"
+  skill = "ask"  # also before one is read
+  task = "ask"
+  ```
+
+  This is about calls in chats and of workers, which then wait for you. Kuang also writes skills by itself, from confirmed work that can have read such a text: `draft = false` under `[app.skills]` turns that off. When it looks for facts in earlier conversations, it leaves out pages, attachments and answers that may follow them.
+
 ## What the messengers protect, and what not
 
 - **Who counts as you**: in Matrix, whoever can sign in to an account in `app.matrix.owners`; in Signal, whoever has the phone or a linked device of a person in `app.signal.owners`. They can do all that you can do in a chat, approvals included.

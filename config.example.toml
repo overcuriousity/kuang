@@ -48,8 +48,8 @@ passkeys = true
 # base = ["local"]
 # compaction = []                # empty: the same as base
 # translation = []               # empty: the same as base; only used with app.plain_calls
-# checks = []                    # who judges answers and workers; empty: the same as base
-# memory = []                    # harvest, merging and drafts of skills; empty: the same as base
+# checks = []                    # who judges answers, workers and what is saved after text from elsewhere; empty: the same as base
+# memory = []                    # harvest, merging and drafts of skills, and who judges them; empty: the same as base
 
 # [app.limits]
 # rounds = 30
@@ -76,6 +76,7 @@ passkeys = true
 
 # [app.tools]                    # allow (default), ask or deny
 # send_file = "ask"              # ask me before a file is put into the chat
+# append_memory = "ask"          # and skill = "ask": before one is saved, also before a skill is read; not about work in the background
 # execute_shell = "ask"          # with `task = "ask"` I am asked about every call and told what it does
 
 # [app.workers]
@@ -93,8 +94,8 @@ passkeys = true
 # workers = true                 # ask whether a worker reached its objective
 # correct = true                 # tell the model once what was found; false: only mark it, and leave a repeated answer alone
 
-# A decision model gives probabilities for the questions of the checks and answers them before the language model. It is
-# sent parts of the conversation.
+# A decision model gives probabilities. It is asked before the language model, in the checks and about what Kuang learns
+# and plans. It is sent parts of the conversation.
 # [app.decision]
 # format = "systemone"           # or "decisions"
 # base_url = "http://127.0.0.1:8090/v1"  # no user name or password in it
