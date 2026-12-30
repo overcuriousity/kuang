@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
@@ -38,6 +38,10 @@ const MOST_QUESTIONS: usize = 400;
 const LABEL: usize = 32;
 /// From which probability on a yes counts when no threshold was measured.
 const LIKELIER: f64 = 0.5;
+/// A decision model that takes this long and then answers nothing hangs.
+const HANGS: Duration = Duration::from_secs(5);
+/// For how long it is not asked then, so that a chat with several questions waits for it once.
+const PAUSE: Duration = Duration::from_secs(5 * 60);
 /// For the language model when only it is measured, where nobody waits.
 const ALONE: Duration = Duration::from_secs(120);
 
@@ -102,6 +106,17 @@ struct Decision {
     /// Otherwise it is only asked to be measured.
     active: bool,
     evidence_chars: usize,
+    not_before: Mutex<Option<Instant>>,
+}
+
+impl Decision {
+    fn is_pausing(&self) -> bool {
+        self.not_before.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|time| Instant::now() < time)
+    }
+
+    fn pause(&self) {
+        *self.not_before.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + PAUSE);
+    }
 }
 
 /// A question as the models know it.
@@ -206,6 +221,7 @@ impl Decider {
                 model: settings.model.clone(),
                 active: settings.active,
                 evidence_chars: settings.context_chars,
+                not_before: Mutex::default(),
             }),
             language,
         })
@@ -292,17 +308,21 @@ impl Decider {
     }
 
     async fn ask_decision(&self, shown: &Shown<'_>, open: &[Named], limit: Duration) -> BTreeMap<String, Decided> {
-        let Some(decision) = self.decision.as_ref().filter(|decision| decision.active && !open.is_empty()) else {
-            return BTreeMap::new();
-        };
+        let usable = |decision: &&Decision| decision.active && !open.is_empty() && !decision.is_pausing();
+        let Some(decision) = self.decision.as_ref().filter(usable) else { return BTreeMap::new() };
         // At the same time, so that all of them together take no longer than one may. Each has the limit for itself, so
         // that a slow one does not take the answers of the others with it.
         let requests = shown.split(open, decision.evidence_chars).into_iter().map(|part| async move {
+            let started = Instant::now();
             let request = self.decide(decision, shown, part);
-            tokio::time::timeout(limit, request).await.unwrap_or_else(|_| {
+            let decided = tokio::time::timeout(limit, request).await.unwrap_or_else(|_| {
                 tracing::warn!(questions = part.len(), "the decision model took too long to decide");
                 BTreeMap::new()
-            })
+            });
+            if decided.is_empty() && started.elapsed() >= HANGS {
+                decision.pause();
+            }
+            decided
         });
         join_all(requests).await.into_iter().flatten().collect()
     }

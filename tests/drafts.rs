@@ -646,6 +646,18 @@ async fn a_daily_task_gives_one_skill_at_most() {
         assert_eq!(b.finish_at(now + Duration::HOUR).await, usize::from(day == 1), "day {day}");
     }
     assert_eq!(b.judge.requests().len(), 1);
+
+    // When that is so long ago that it no longer counts, the judge sees the skill, and a no counts as long again.
+    b.judge.follow(|request| {
+        let is_there = request["messages"][1]["content"].as_str().unwrap().contains("look-at-moss");
+        judged(request, move |name| Some(if is_there && name == "new_skill" { "no" } else { "yes" }))
+    });
+    for day in 21..=150 {
+        let now = start + Duration::days(day);
+        fire(&b, task, now).await;
+        assert_eq!(b.finish_at(now + Duration::HOUR).await, 0, "day {day}");
+    }
+    assert_eq!(b.judge.requests().len(), 2);
     assert_eq!(b.t.store.skills(&Default::default()).await.unwrap().len(), 1);
     assert_eq!(b.versions("look-at-moss").await.len(), 1);
 }
