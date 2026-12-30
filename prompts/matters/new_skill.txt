@@ -1,0 +1,5 @@
+Is there no skill yet for this kind of work? Go by the list of the skills that are there. If the list is empty, answer yes.
+
+Answer no if one of the skills
+- is for the same kind of work, even if it is described in other words
+- differs only in a name, a date or a file

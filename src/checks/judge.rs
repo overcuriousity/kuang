@@ -38,7 +38,7 @@ const EVIDENCE_CHARS: usize = 24_000;
 /// With less, a judge could only guess.
 const FEWEST_CHARS: usize = 2_000;
 /// In tokens, what a request takes around its texts.
-const FRAME: u32 = 64;
+pub(super) const FRAME: u32 = 64;
 
 // A server has its model write the keys of a schema in the order in which they come. The verdict has to be last, so that
 // the model has looked before it judges.
@@ -380,7 +380,7 @@ impl Judges {
 }
 
 /// As much of the evidence as each of the backends has room for, beside the `taken` tokens and its answer.
-fn fitted(evidence: &Evidence, language: &Pool, taken: u32, max_tokens: u32) -> String {
+pub(super) fn fitted(evidence: &Evidence, language: &Pool, taken: u32, max_tokens: u32) -> String {
     let room = |config: &BackendConfig| {
         config.context_size.saturating_sub(max_tokens.min(config.max_tokens)).saturating_sub(taken)
     };
@@ -459,9 +459,13 @@ pub fn likeliest(question: Question, probabilities: &BTreeMap<String, f64>) -> O
     if question != Question::Objective {
         return decide(question, probabilities, 0.5);
     }
-    // Of equal ones the first.
+    most_likely(probabilities)?.parse().ok()
+}
+
+/// Of equal ones the first.
+pub(super) fn most_likely(probabilities: &BTreeMap<String, f64>) -> Option<&str> {
     let first = probabilities.iter().rev().max_by(|(_, one), (_, other)| one.total_cmp(other))?;
-    first.0.parse().ok()
+    Some(first.0)
 }
 
 /// Nothing when a probability is missing.

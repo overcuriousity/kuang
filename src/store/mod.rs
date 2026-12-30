@@ -5,6 +5,7 @@ mod chats;
 mod checks;
 mod clean_files;
 mod collect;
+pub mod decisions;
 pub mod drafts;
 mod files;
 mod firing;

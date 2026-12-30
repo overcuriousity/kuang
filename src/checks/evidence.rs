@@ -322,6 +322,16 @@ fn without_middle(entries: &[Entry], room: usize) -> String {
 }
 
 impl Evidence {
+    /// A text in which marks are real, and what is asked about it, each with its number. Without secrets.
+    pub(super) fn with_items<'a>(text: &str, items: impl Iterator<Item = (usize, &'a str)>) -> Self {
+        let text = Part { label: "the text".to_owned(), body: Body::Marked(text.to_owned()) };
+        let item = |(number, item): (usize, &str)| Part {
+            label: format!("item {number}"),
+            body: Body::Written(item.to_owned()),
+        };
+        Self(std::iter::once(text).chain(items.map(item)).collect())
+    }
+
     /// From a text that was saved with a check. One without any label is an answer.
     pub fn read(text: &str) -> Self {
         #[expect(clippy::expect_used, reason = "the pattern is a constant that the tests use")]

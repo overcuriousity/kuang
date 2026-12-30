@@ -25,7 +25,7 @@ const TASK_CHANGES: [&str; 6] = ["add", "update", "complete", "pause", "resume",
 /// In characters. A longer answer has room for a promise and a question in one sentence.
 const SHORT_ANSWER: usize = 80;
 
-const QUESTIONS: &str = "{questions}";
+pub(super) const QUESTIONS: &str = "{questions}";
 const JUDGE: &str = include_str!("../../prompts/judge.txt");
 
 // A judge can be wrong, and a model that is only told to act then does a second time what it had done. So each of these
@@ -305,12 +305,12 @@ pub struct Wordings {
 }
 
 #[derive(Debug, Clone)]
-struct Wording {
-    text: String,
+pub(super) struct Wording {
+    pub(super) text: String,
     /// The text without the lines that describe the choices.
-    instructions: String,
-    choices: Vec<(String, String)>,
-    hash: String,
+    pub(super) instructions: String,
+    pub(super) choices: Vec<(String, String)>,
+    pub(super) hash: String,
 }
 
 impl Wordings {
@@ -321,7 +321,10 @@ impl Wordings {
         let questions = Question::ALL
             .into_iter()
             .map(|question| {
-                Ok((question, Wording::load(&dir.join("checks").join(format!("{question}.txt")), question)?))
+                let path = dir.join("checks").join(format!("{question}.txt"));
+                let answers = if question == Question::Objective { question.answers() } else { &[] };
+                let choices: Vec<&str> = answers.iter().map(|answer| answer.as_str()).collect();
+                Ok((question, Wording::load(&path, question.wording(), &choices)?))
             })
             .collect::<Result<_, Error>>()?;
         Ok(Self { judge, questions })
@@ -354,24 +357,20 @@ impl Wordings {
 }
 
 impl Wording {
-    fn load(path: &Path, question: Question) -> Result<Self, Error> {
-        let text = read(path, question.wording())?;
+    /// The text has a line for each of `answers`, which are none for a question with yes or no.
+    pub(super) fn load(path: &Path, built_in: &str, answers: &[&str]) -> Result<Self, Error> {
+        let text = read(path, built_in)?;
         let hash = sha256(format!("evidence {FORM}\n{text}").as_bytes())[..16].to_owned();
         let mut instructions: Vec<&str> = text.lines().collect();
         let mut choices = Vec::new();
-        if question == Question::Objective {
-            for answer in question.answers() {
-                let mark = format!("- {answer}:");
-                let line = instructions.iter().position(|line| line.starts_with(&mark));
-                let description = line.map(|line| instructions.remove(line)[mark.len()..].trim());
-                let Some(description) = description.filter(|text| !text.is_empty()) else {
-                    return Err(unusable(
-                        path,
-                        &format!("lacks a line that begins with \"{mark}\" and says when; add it"),
-                    ));
-                };
-                choices.push((answer.to_string(), description.to_owned()));
-            }
+        for answer in answers {
+            let mark = format!("- {answer}:");
+            let line = instructions.iter().position(|line| line.starts_with(&mark));
+            let description = line.map(|line| instructions.remove(line)[mark.len()..].trim());
+            let Some(description) = description.filter(|text| !text.is_empty()) else {
+                return Err(unusable(path, &format!("lacks a line that begins with \"{mark}\" and says when; add it")));
+            };
+            choices.push((answer.to_string(), description.to_owned()));
         }
         let instructions = instructions.join("\n").trim().to_owned();
         if instructions.is_empty() {

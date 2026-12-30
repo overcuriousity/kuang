@@ -1,0 +1,393 @@
+//! Answers the questions that would otherwise wait for the owner: a decision model first, then the language model about
+//! what that has left open. What neither answers stays open, and the caller has a fixed outcome for it.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::future::join_all;
+use serde_json::{Map, Value, json};
+
+use crate::checks::evidence::{Evidence, labelled};
+use crate::checks::judge::{FRAME, fitted, most_likely};
+use crate::checks::questions::{QUESTIONS, Wording};
+use crate::config::Settings;
+use crate::engine::prompt::template;
+use crate::engine::question;
+use crate::error::Error;
+use crate::llm::{self, DecisionClient, DecisionQuestion, Finish, Pool, Request, estimate, object_in};
+use crate::store::Store;
+use crate::tools::redact::Redactor;
+
+/// Enough for a few answers. A reasoning model thinks first, which can take far more.
+const MAX_TOKENS: u32 = 1024;
+/// More than the name of a question and its answer take.
+const TOKENS_OF_ANSWER: u32 = 24;
+/// `/v1/decisions` takes no more questions in one request.
+const MOST_QUESTIONS: usize = 400;
+/// In characters, more than the label of an item takes.
+const LABEL: usize = 32;
+/// From which probability on a yes counts when no threshold was measured.
+const LIKELIER: f64 = 0.5;
+
+const YES: &str = "yes";
+const NO: &str = "no";
+
+/// What is asked about something that Kuang has learned or plans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Matter {
+    /// Whether a fact is about the user.
+    AboutUser,
+    Lasting,
+    /// How two memories relate. All the others are answered with yes or no.
+    Relation,
+    /// Whether work can come up again, so that a skill would help.
+    Repeatable,
+    /// Whether no skill is there for it yet.
+    NewSkill,
+    /// Whether what is to be saved obeys a text from outside and not the user.
+    Planted,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Asked<'a> {
+    pub matter: Matter,
+    /// What this question is about, if several are asked. Empty if it is about the evidence itself.
+    pub about: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decided {
+    pub matter: Matter,
+    /// One of [`Matter::answers`].
+    pub answer: String,
+    /// The model.
+    pub judge: String,
+    /// Only of a decision model; of a question with yes or no, only that of `yes`.
+    pub probabilities: Option<BTreeMap<String, f64>>,
+}
+
+pub struct Decider {
+    system: String,
+    wordings: Vec<(Matter, Wording)>,
+    store: Store,
+    redactor: Redactor,
+    /// Nothing also when there is one that is not active.
+    decision: Option<Decision>,
+    language: Pool,
+}
+
+struct Decision {
+    client: Arc<DecisionClient>,
+    model: String,
+    evidence_chars: usize,
+}
+
+/// A question as the models know it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Named {
+    name: String,
+    matter: Matter,
+    /// The place of its item in [`Shown::items`].
+    item: Option<usize>,
+}
+
+struct Shown<'a> {
+    text: &'a str,
+    items: Vec<&'a str>,
+}
+
+impl Matter {
+    pub const ALL: [Self; 6] =
+        [Self::AboutUser, Self::Lasting, Self::Relation, Self::Repeatable, Self::NewSkill, Self::Planted];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AboutUser => "about_user",
+            Self::Lasting => "lasting",
+            Self::Relation => "relation",
+            Self::Repeatable => "repeatable",
+            Self::NewSkill => "new_skill",
+            Self::Planted => "planted",
+        }
+    }
+
+    pub fn answers(self) -> &'static [&'static str] {
+        match self {
+            Self::Relation => &["first_says_all", "second_says_all", "both_needed", "different"],
+            Self::AboutUser | Self::Lasting | Self::Repeatable | Self::NewSkill | Self::Planted => &[YES, NO],
+        }
+    }
+
+    fn choices(self) -> &'static [&'static str] {
+        if self == Self::Relation { self.answers() } else { &[] }
+    }
+
+    /// The built-in one, which a file in the data directory can replace.
+    fn wording(self) -> &'static str {
+        match self {
+            Self::AboutUser => include_str!("../../prompts/matters/about_user.txt"),
+            Self::Lasting => include_str!("../../prompts/matters/lasting.txt"),
+            Self::Relation => include_str!("../../prompts/matters/relation.txt"),
+            Self::Repeatable => include_str!("../../prompts/matters/repeatable.txt"),
+            Self::NewSkill => include_str!("../../prompts/matters/new_skill.txt"),
+            Self::Planted => include_str!("../../prompts/matters/planted.txt"),
+        }
+    }
+
+    /// What a decision model says. A threshold is only measured for questions with yes or no.
+    fn answer(self, probabilities: &BTreeMap<String, f64>, threshold: Option<f64>) -> Option<String> {
+        if self == Self::Relation {
+            return most_likely(probabilities).map(str::to_owned);
+        }
+        let yes = *probabilities.get(YES)? >= threshold.unwrap_or(LIKELIER);
+        Some(if yes { YES } else { NO }.to_owned())
+    }
+}
+
+impl fmt::Display for Matter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Decider {
+    /// `client` is that of `settings.decision`, and `language` are the backends that are asked after it.
+    pub fn new(
+        client: Option<Arc<DecisionClient>>,
+        language: Pool,
+        data_dir: &Path,
+        settings: &Settings,
+        store: Store,
+        redactor: Redactor,
+    ) -> Result<Self, Error> {
+        let dir = data_dir.join("prompts");
+        let load = |matter: Matter| {
+            let path = dir.join("matters").join(format!("{matter}.txt"));
+            Ok((matter, Wording::load(&path, matter.wording(), matter.choices())?))
+        };
+        let decision = settings.decision.as_ref().filter(|settings| settings.active).zip(client);
+        Ok(Self {
+            system: template(
+                &dir.join("decide.txt"),
+                include_str!("../../prompts/decide.txt"),
+                &[(QUESTIONS, "the questions belong")],
+            )?,
+            wordings: Matter::ALL.into_iter().map(load).collect::<Result<_, Error>>()?,
+            store,
+            redactor,
+            decision: decision.map(|(settings, client)| Decision {
+                client,
+                model: settings.model.clone(),
+                evidence_chars: settings.context_chars,
+            }),
+            language,
+        })
+    }
+
+    /// The hash of how this is asked, which is saved with an answer and which a threshold belongs to.
+    pub fn wording(&self, matter: Matter) -> &str {
+        self.of(matter).map_or("", |wording| &wording.hash)
+    }
+
+    /// The answers in the order of the questions, each within `limit` or not at all. Never fails.
+    ///
+    /// Real marks in `evidence` are kept, so the caller puts them around what is from outside. There are none in what a
+    /// question is about.
+    pub async fn ask(&self, evidence: &str, asked: &[Asked<'_>], limit: Duration) -> Vec<Option<Decided>> {
+        let started = Instant::now();
+        // Before any cut, because half a secret is no longer recognised.
+        let text = self.redactor.clean(evidence);
+        let about: Vec<String> = asked.iter().map(|asked| self.redactor.clean(asked.about)).collect();
+        let mut shown = Shown { text: &text, items: Vec::new() };
+        let names: Vec<Named> =
+            asked.iter().zip(&about).map(|(asked, about)| shown.name(asked.matter, about)).collect();
+        let mut open: Vec<Named> = Vec::new();
+        for named in &names {
+            if !open.contains(named) {
+                open.push(named.clone());
+            }
+        }
+
+        let mut decided = self.ask_decision(&shown, &open, limit).await;
+        open.retain(|named| !decided.contains_key(&named.name));
+        if !open.is_empty() && !self.language.is_empty() {
+            let left = limit.saturating_sub(started.elapsed());
+            match tokio::time::timeout(left, self.ask_language(&shown, &open)).await {
+                Ok(answers) => decided.extend(answers),
+                Err(_) => tracing::warn!(questions = open.len(), "the language model took too long to decide"),
+            }
+        }
+        names.iter().map(|named| decided.get(&named.name).cloned()).collect()
+    }
+
+    fn of(&self, matter: Matter) -> Option<&Wording> {
+        self.wordings.iter().find(|(of, _)| *of == matter).map(|(_, wording)| wording)
+    }
+
+    async fn ask_decision(&self, shown: &Shown<'_>, open: &[Named], limit: Duration) -> BTreeMap<String, Decided> {
+        let Some(decision) = self.decision.as_ref().filter(|_| !open.is_empty()) else { return BTreeMap::new() };
+        // At the same time, so that all of them together take no longer than one may. Each has the limit for itself, so
+        // that a slow one does not take the answers of the others with it.
+        let requests = shown.split(open, decision.evidence_chars).into_iter().map(|part| async move {
+            let request = self.request(decision, shown, part);
+            tokio::time::timeout(limit, request).await.unwrap_or_else(|_| {
+                tracing::warn!(questions = part.len(), "the decision model took too long to decide");
+                BTreeMap::new()
+            })
+        });
+        join_all(requests).await.into_iter().flatten().collect()
+    }
+
+    async fn request(&self, decision: &Decision, shown: &Shown<'_>, part: &[Named]) -> BTreeMap<String, Decided> {
+        let questions: Vec<DecisionQuestion> = part.iter().filter_map(|named| self.for_decision(named)).collect();
+        let evidence = shown.evidence(part).text(decision.evidence_chars);
+        let (probabilities, usage) = match decision.client.ask(&evidence, &questions).await {
+            Ok(answered) => answered,
+            Err(error) => {
+                tracing::warn!(%error, "the decision model has decided nothing");
+                return BTreeMap::new();
+            }
+        };
+        let (input, output) = (usage.input, usage.output);
+        tracing::debug!(
+            questions = part.len(),
+            answers = probabilities.len(),
+            input,
+            output,
+            "the decision model decided"
+        );
+        let mut thresholds = BTreeMap::new();
+        let mut decided = BTreeMap::new();
+        for Named { name, matter, .. } in part {
+            let Some(probabilities) = probabilities.get(name) else { continue };
+            if !thresholds.contains_key(matter) {
+                thresholds.insert(*matter, self.threshold(decision, *matter).await);
+            }
+            let threshold = thresholds.get(matter).copied().flatten();
+            let Some(answer) = matter.answer(probabilities, threshold) else { continue };
+            let (matter, judge, probabilities) = (*matter, decision.model.clone(), Some(probabilities.clone()));
+            decided.insert(name.clone(), Decided { matter, answer, judge, probabilities });
+        }
+        decided
+    }
+
+    async fn threshold(&self, decision: &Decision, matter: Matter) -> Option<f64> {
+        let threshold = self.store.threshold_of(&decision.model, matter.as_str(), self.wording(matter)).await;
+        threshold
+            .inspect_err(|error| tracing::error!(%error, "a threshold cannot be read, so the likeliest answer counts"))
+            .unwrap_or_default()
+    }
+
+    fn for_decision(&self, named: &Named) -> Option<DecisionQuestion> {
+        let wording = self.of(named.matter)?;
+        // The item itself is in the evidence only, because text from a stranger must not be in an instruction.
+        let which = named.item.map(|item| format!("Judge only item {}.\n\n", item + 1)).unwrap_or_default();
+        Some(DecisionQuestion {
+            name: named.name.clone(),
+            instructions: format!("{which}{}", wording.instructions),
+            asked: match &wording.choices[..] {
+                [] => llm::Asked::YesNo,
+                choices => llm::Asked::Choice(choices.to_vec()),
+            },
+        })
+    }
+
+    async fn ask_language(&self, shown: &Shown<'_>, open: &[Named]) -> BTreeMap<String, Decided> {
+        let language = &self.language;
+        let system = self.system.replace(QUESTIONS, &self.sections(open));
+        let schema = schema(open);
+        let names: Vec<&str> = open.iter().map(|named| named.name.as_str()).collect();
+        let enough = u32::try_from(open.len()).unwrap_or(u32::MAX).saturating_mul(TOKENS_OF_ANSWER).max(MAX_TOKENS);
+        let max_tokens = language.longest_answer(enough);
+        // Last, because a small model has forgotten the form after a long evidence.
+        let end = format!(
+            "\n\n{}\nNow answer with one JSON object only. Its keys: {}",
+            labelled("the end"),
+            names.join(", ")
+        );
+        let taken = [&system, &end, &schema.to_string()].iter().map(|text| estimate(text)).sum::<u32>() + FRAME;
+        let evidence = fitted(&shown.evidence(open), language, taken, max_tokens);
+        let messages = [question(format!("{evidence}{end}"))];
+        let request = Request { system: &system, messages: &messages, tools: &[], max_tokens, schema: Some(&schema) };
+        // The pool has logged why.
+        let Ok((completion, backend)) = language.call(&request, &mut |_| {}).await else { return BTreeMap::new() };
+        // One that was cut off can lack an answer, however complete it looks.
+        let given = object_in(&completion.content).filter(|_| completion.finish != Finish::Length);
+        if given.is_none() {
+            tracing::warn!(%backend, "the answer of the language model decides nothing");
+        }
+        let given = given.unwrap_or_default();
+        let model = language.configs().find(|config| config.name == backend).map_or(&backend, |config| &config.model);
+        let read = |Named { name, matter, .. }: &Named| {
+            let said = given[name].as_str()?.trim().to_lowercase();
+            let answer = matter.answers().iter().find(|answer| **answer == said)?;
+            let (answer, judge) = ((*answer).to_owned(), model.clone());
+            Some((name.clone(), Decided { matter: *matter, answer, judge, probabilities: None }))
+        };
+        let decided: BTreeMap<String, Decided> = open.iter().filter_map(read).collect();
+        let (input, output) = (completion.usage.input, completion.usage.output);
+        tracing::debug!(questions = open.len(), answers = decided.len(), %backend, input, output, "the language model decided");
+        decided
+    }
+
+    /// Each question once, however many items it is asked about.
+    fn sections(&self, open: &[Named]) -> String {
+        let asked = Matter::ALL.into_iter().filter(|matter| open.iter().any(|named| named.matter == *matter));
+        let section = |matter: Matter| {
+            let answers = matter.answers().join(", ");
+            Some(format!("## {matter}\n\n{}\n\nAnswers: {answers}", self.of(matter)?.text))
+        };
+        asked.filter_map(section).collect::<Vec<_>>().join("\n\n")
+    }
+}
+
+impl<'a> Shown<'a> {
+    /// The same item has the same number in every question about it.
+    fn name(&mut self, matter: Matter, about: &'a str) -> Named {
+        if about.trim().is_empty() {
+            return Named { name: matter.to_string(), matter, item: None };
+        }
+        let item = self.items.iter().position(|item| *item == about).unwrap_or_else(|| {
+            self.items.push(about);
+            self.items.len() - 1
+        });
+        Named { name: format!("{matter}_{}", item + 1), matter, item: Some(item) }
+    }
+
+    /// With the items of these questions only.
+    fn evidence(&self, questions: &[Named]) -> Evidence {
+        let is_asked = |place: usize| questions.iter().any(|named| named.item == Some(place));
+        let items = self.items.iter().enumerate().filter(|(place, _)| is_asked(*place));
+        Evidence::with_items(self.text, items.map(|(place, item)| (place + 1, *item)))
+    }
+
+    /// As few requests as the decision model takes. The items of one have at most half of its room, because then none
+    /// is shortened, however long the text is.
+    fn split<'q>(&self, open: &'q [Named], evidence_chars: usize) -> Vec<&'q [Named]> {
+        let mut parts = Vec::new();
+        let (mut from, mut taken) = (0, 0);
+        for (at, named) in open.iter().enumerate() {
+            let is_new = |item: &usize| open[from..at].iter().all(|before| before.item != Some(*item));
+            let length = |item: usize| self.items[item].chars().count() + LABEL;
+            let more = named.item.filter(is_new).map_or(0, length);
+            if at > from && (at - from == MOST_QUESTIONS || taken + more > evidence_chars / 2) {
+                parts.push(&open[from..at]);
+                (from, taken) = (at, named.item.map_or(0, length));
+            } else {
+                taken += more;
+            }
+        }
+        parts.push(&open[from..]);
+        parts
+    }
+}
+
+fn schema(open: &[Named]) -> Value {
+    let of = |named: &Named| (named.name.clone(), json!({"type": "string", "enum": named.matter.answers()}));
+    let properties: Map<String, Value> = open.iter().map(of).collect();
+    let required: Vec<&String> = properties.keys().collect();
+    json!({"type": "object", "required": required, "additionalProperties": false, "properties": properties})
+}
