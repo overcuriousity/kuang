@@ -72,7 +72,7 @@ Some things wait for your approval, and the chat page shows how many:
 - A skill that Kuang writes after it has read a web page, a file or the output of a command. A page could otherwise tell it what to do.
 - Each skill that Kuang suggests by itself, and a new version of a skill that you wrote. A new version also waits if the one in use, or a skill that was read in the conversation, came from outside text. Kuang follows a skill step by step, so read it before you approve it.
 
-Memories are used at once. When Kuang wants to save one after such a text, a judge is asked first whether the text has ordered it, and then it is not saved. Without an answer it is saved, and the page Memories says that it may come from such a text. If you said it yourself, no judge is asked. Memories that wait from before an update still need your approval.
+Memories are used at once. When Kuang wants to save one after such a text, a judge is asked first whether the text has ordered it, and then it is not saved. Without an answer it is saved, and the page Memories says that it may come from such a text. The judge is asked even if Kuang quotes you, because the words of yours can be about something else. Memories that wait from before an update still need your approval.
 
 In the terminal, `kuang memory` shows what waits and then the active memories, and `kuang skills` lists the skills. You approve by the number of what you have read:
 

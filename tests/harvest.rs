@@ -657,6 +657,39 @@ async fn what_is_not_about_the_user_or_will_not_last_is_left_out() {
     assert_eq!((b.server.requests().len(), b.memories().await.len()), (1, 1));
 }
 
+/// A judge that is given more than it has room for loses the middle.
+#[tokio::test]
+async fn a_judge_of_a_long_conversation_sees_what_each_fact_was_made_of() {
+    let mut b = bench().await;
+    judged(&mut b, &[]).await;
+    let thread = b.thread("a").await;
+    let long = "Tell me more about the weather. ".repeat(110);
+    for said in ["I live in Bonn.", "Hello.", "My dog is Bello.", "Hello again.", "I work as a nurse."] {
+        b.say(thread, &[User(&format!("{said} {long}")), Kuang(&long)]).await;
+    }
+    // One with a quotation, and two whose words lead to where they are from.
+    b.answers(&[
+        ("The user works as a nurse.", "I work as a nurse"),
+        ("The user has the dog Bello.", ""),
+        ("The user lives in Bonn.", ""),
+    ]);
+    assert_eq!(b.finish(LATER).await, 1);
+
+    assert_eq!(b.memories().await.len(), 3);
+    let requests = b.judge.as_ref().unwrap().requests();
+    let shown: Vec<&str> = requests.iter().map(|request| request["messages"][1]["content"].as_str().unwrap()).collect();
+    // Of 35000 characters, and none about the parts without a fact.
+    assert_eq!(shown.len(), 3);
+    for (shown, (said, fact)) in shown.iter().zip([
+        ("[USER] I live in Bonn.", "The user lives in Bonn."),
+        ("[USER] My dog is Bello.", "The user has the dog Bello."),
+        ("[USER] I work as a nurse.", "The user works as a nurse."),
+    ]) {
+        assert!(shown.contains(said) && shown.contains(fact) && shown.chars().count() < 14_000, "{shown}");
+        assert_eq!(shown.matches("[EVIDENCE: item").count(), 1);
+    }
+}
+
 #[tokio::test]
 async fn facts_are_kept_when_the_judge_talks_nonsense() {
     let mut b = bench().await;

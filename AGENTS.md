@@ -40,7 +40,7 @@ A memory is one fact about the owner. A skill is a procedure under a name, with 
 - The text of a memory or a version never changes. An edit or a merge adds a row and changes the states of the old ones, so a number always stands for the same text.
 - Only `record` (`src/store/changes.rs`) changes a state. In one transaction it sets the state, keeps the words of what is in use and writes one row of `changes` with the states before and after. Undoing needs nothing else, so whatever skips it cannot be undone and is found by no search. `Standing` is saved there as JSON, and a change of its form needs a migration.
 - A prompt has only `active` memories and the version in use of `active` skills, and that version is always an approved one: `record` refuses a change after which it would not be. The same text is never active twice.
-- A new memory is active at once and never `waiting`. One that waits is from before an update; the same text in a new memory takes its place. A judge is asked `planted` (`src/tools/planted.rs`) before a call saves a memory while outside content is in view, unless `valid::quoted_in` has found its quotation in a message that the owner typed. Yes saves nothing. No or no answer saves the model's text, with the mark `outside`.
+- A new memory is active at once and never `waiting`. One that waits is from before an update; the same text in a new memory takes its place. A judge is asked `planted` (`src/tools/planted.rs`) before a call saves a memory while outside content is in view. Yes saves nothing. No or no answer saves the model's text, with the mark `outside`. It is `stated` if `valid::quoted_in` has found its quotation in a message that the owner typed, but after outside content only if the judge said no: a page can come with a true quotation that has nothing to do with the entry.
 - A version of a skill that is `waiting` becomes approved only by the owner. These need no yes:
   - what the owner writes;
   - what a model saves while no outside content is in view, with more conditions, see below.
@@ -103,7 +103,7 @@ The harvest (`src/memory/harvest.rs`):
 
 - It reads the owner's conversations in stretches. The place in a thread is a run and a message in it, not the number of a message alone: one that is queued has a lower number than the answer before it. Only runs that have ended are read.
 - No `planted` is asked about what it finds, so whatever is added to its transcript must have no outside mark, and must not be able to look like a line of somebody else (`without_labels`).
-- The judge is asked `about_user` and `lasting` about all facts of a stretch in one request. A no to either leaves the fact out, and only the answer is saved. A fact without an answer is kept.
+- The judge is asked `about_user` and `lasting` about the facts of a stretch, in one request for each part of at most 12000 characters that has some, because a judge that gets more loses the middle of it. A no to either leaves the fact out, and only the answer is saved. A fact without an answer is kept.
 - A quotation is only kept if it is in the owner's words of the stretch. Without one, the run is the one whose words fit the fact best, and `Store::found_in` gives the conversation, which the page and `recall` show in its place. A fact is never `stated`, because the sentence is the model's.
 - A failure counts against a stretch only when the model would have answered to something else, and the third one passes the stretch over. One that is too much for the model is halved first, and only the shortest counts.
 

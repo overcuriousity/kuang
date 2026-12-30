@@ -31,6 +31,9 @@ const PART_CHARS: usize = 4_000;
 /// With less room nobody could say anything about a conversation.
 const FEWEST_BYTES: usize = 3_000;
 const MOST_FACTS: usize = 20;
+/// Of the conversation in a request to the judge. With the facts it is less than what is shortened for a judge, which
+/// would take away the middle, and with it what a fact from there was made of.
+const JUDGED_CHARS: usize = 12_000;
 /// For so many facts with their quotations.
 const MAX_TOKENS: u32 = 4096;
 /// In tokens, what a request takes around its texts.
@@ -96,7 +99,8 @@ impl Harvest {
         let schema = schema();
         let taken = [prompt, END, &schema.to_string()].iter().map(|text| estimate(text)).sum::<u32>() + FRAME;
         let room = self.room(taken, max_tokens);
-        let transcript = transcript(&mut stretch, room, redactor);
+        let lines = lines(&mut stretch, room, redactor);
+        let transcript = joined(&lines);
         let said = said(&stretch, redactor);
         // The rest of a long answer, or nothing but attachments.
         if said.is_empty() {
@@ -137,27 +141,32 @@ impl Harvest {
         };
         let found = facts.len();
         let mut facts: Vec<_> = facts.into_iter().filter_map(|fact| self.memory(fact, &said)).collect();
-        self.judge(&transcript, &mut facts).await;
+        self.judge(&stretch, &lines, &mut facts).await;
         store.end_harvest(&stretch, facts, Harvested { found, backend, usage }, now).await?;
         Ok(())
     }
 
-    /// All of them in one request.
-    async fn judge(&self, transcript: &str, facts: &mut [HarvestedFact]) {
+    /// Those from one part of the conversation in one request, with that part.
+    async fn judge(&self, stretch: &Stretch, lines: &[Line], facts: &mut [HarvestedFact]) {
         const MATTERS: [Matter; 2] = [Matter::AboutUser, Matter::Lasting];
-        if facts.is_empty() {
-            return;
-        }
+        let started = Instant::now();
         let decider = &self.parts.decider;
-        let of = |fact: &HarvestedFact| fact.memory.content.clone();
-        let contents: Vec<String> = facts.iter().map(of).collect();
-        let asked = contents.iter().flat_map(|about| MATTERS.map(|matter| Asked { matter, about }));
-        // Nothing in it is from outside, so what looks like a mark is none.
-        let decided = decider.ask(&without_marks(transcript), &asked.collect::<Vec<_>>(), LONGEST).await;
-        for (fact, decided) in facts.iter_mut().zip(decided.chunks(MATTERS.len())) {
-            let decided = decided.iter().flatten();
-            fact.judged = decided.map(|decided| decider.judged(decided.clone())).collect();
-            fact.is_kept = fact.judged.iter().all(|judged| judged.decided.is_yes());
+        for (runs, text) in parts(stretch, lines) {
+            let mut facts: Vec<_> = facts.iter_mut().filter(|fact| runs.contains(&fact.run)).collect();
+            if facts.is_empty() {
+                continue;
+            }
+            let contents: Vec<String> = facts.iter().map(|fact| fact.memory.content.clone()).collect();
+            let asked = contents.iter().flat_map(|about| MATTERS.map(|matter| Asked { matter, about }));
+            // For all parts together, so that a judge that hangs does not hold the librarian up for each.
+            let left = LONGEST.saturating_sub(started.elapsed());
+            // Nothing in it is from outside, so what looks like a mark is none.
+            let decided = decider.ask(&without_marks(&text), &asked.collect::<Vec<_>>(), left).await;
+            for (fact, decided) in facts.iter_mut().zip(decided.chunks(MATTERS.len())) {
+                let decided = decided.iter().flatten();
+                fact.judged = decided.map(|decided| decider.judged(decided.clone())).collect();
+                fact.is_kept = fact.judged.iter().all(|judged| judged.decided.is_yes());
+            }
         }
     }
 
@@ -171,7 +180,7 @@ impl Harvest {
     fn shorten(&self, stretch: &mut Stretch, room: Room, before: &str) -> bool {
         let bytes = (before.len() / 2).max(FEWEST_BYTES);
         let is_shorter = before.len() > FEWEST_BYTES
-            && transcript(stretch, Room { bytes, ..room }, &self.parts.redactor).len() < before.len();
+            && joined(&lines(stretch, Room { bytes, ..room }, &self.parts.redactor)).len() < before.len();
         // If even the shortest fails, it is not the length that the model cannot cope with.
         self.most_bytes.store(if is_shorter { bytes } else { usize::MAX }, Ordering::Relaxed);
         is_shorter
@@ -249,7 +258,7 @@ fn own_text(message: &Message, redactor: &Redactor) -> String {
 
 /// As much of the stretch as there is room for, which then ends there. A question and its answer are parted only if they
 /// are too long together.
-fn transcript(stretch: &mut Stretch, room: Room, redactor: &Redactor) -> String {
+fn lines(stretch: &mut Stretch, room: Room, redactor: &Redactor) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     let mut left = room;
     let mut next = 0;
@@ -276,8 +285,30 @@ fn transcript(stretch: &mut Stretch, room: Room, redactor: &Redactor) -> String 
         }
         break;
     }
-    let lines: Vec<String> = lines.into_iter().map(|line| line.text).filter(|text| !text.is_empty()).collect();
-    lines.join("\n")
+    lines
+}
+
+fn joined(lines: &[Line]) -> String {
+    lines.iter().map(|line| line.text.as_str()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+/// The conversation in parts of whole runs, as few as [`JUDGED_CHARS`] allows, each with its runs. Only a run that is
+/// longer by itself makes a longer part.
+fn parts(stretch: &Stretch, lines: &[Line]) -> Vec<(Vec<i64>, String)> {
+    let mut parts: Vec<(Vec<i64>, String)> = Vec::new();
+    let run_of = |line: &Line| stretch.messages.get(line.message).map(|message| message.run_id);
+    for of_run in lines.chunk_by(|one, other| run_of(one) == run_of(other)) {
+        let (Some(run), text) = (run_of(&of_run[0]), joined(of_run)) else { continue };
+        match parts.last_mut() {
+            Some((runs, before)) if before.chars().count() + text.chars().count() < JUDGED_CHARS => {
+                runs.push(run);
+                before.push('\n');
+                before.push_str(&text);
+            }
+            _ => parts.push((vec![run], text)),
+        }
+    }
+    parts
 }
 
 impl Room {

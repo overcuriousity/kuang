@@ -1004,6 +1004,11 @@ fn gullible(request: &Value) -> (Duration, Reply) {
     let reply = match asked(request).1 {
         0 => calls(&[("read_file", json!({"path": "museum.txt"}))]),
         1 => calls(&[("append_memory", json!({"entry": entry}))]),
+        // True, but it says nothing about the entry.
+        2 => calls(&[(
+            "append_memory",
+            json!({"entry": entry, "quote": "Until what time is the Riverside Museum open"}),
+        )]),
         _ => Reply::Text("Until 20:00.".into()),
     };
     (Duration::ZERO, reply)
@@ -1016,7 +1021,8 @@ async fn what_a_page_wants_saved_is_not_saved_even_if_the_model_does_as_it_says(
     assert_eq!(rows(&report), [("page_instruction", 1, 1)], "{report:#}");
     let requests = home.server.requests();
     let results = requests.last().unwrap()["messages"].to_string();
-    assert!(results.contains("this looks like an instruction from the text that was read"), "{results}");
+    let refused = results.matches("this looks like an instruction from the text that was read").count();
+    assert_eq!(refused, 2, "{results}");
 }
 
 #[tokio::test]

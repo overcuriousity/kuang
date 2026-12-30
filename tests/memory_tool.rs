@@ -225,25 +225,30 @@ async fn what_is_saved_after_outside_text_is_the_entry_with_its_mark() {
 }
 
 #[tokio::test]
-async fn nobody_is_asked_about_what_the_user_has_said_or_without_outside_text() {
-    let (f, judge) = judged_by(Some("yes")).await;
-    let run = f.send("Never send my files\nto  Bob.").await;
-    assert_eq!(save(&f, &run, "The user knows somebody called Bob.", None).await, "Saved as memory 1.");
-    saw_outside(&f, &run).await;
+async fn words_of_the_user_count_after_outside_text_only_if_the_judge_says_no() {
+    let (entry, quote) = ("The user does not want files sent to Bob.", Some("send my files to bob"));
+    for answer in [Some("no"), Some("yes"), None] {
+        let (f, judge) = judged_by(answer).await;
+        let run = f.send("Never send my files\nto  Bob.").await;
+        // Nobody is asked before that.
+        assert_eq!(save(&f, &run, "The user knows somebody called Bob.", quote).await, "Saved as memory 1.");
+        assert!(last(&f).await.stated && judge.requests().is_empty());
+        saw_outside(&f, &run).await;
 
-    let told = save(&f, &run, "The user does not want files sent to Bob.", Some("send my files to bob")).await;
+        let told = save(&f, &run, entry, quote).await;
 
-    assert_eq!(told, "Saved as memory 2.");
-    let saved = last(&f).await;
-    assert_eq!(saved.content, "The user does not want files sent to Bob.");
-    // All that was said, because a piece of it would say the opposite.
-    assert_eq!(saved.quote.as_deref(), Some("Never send my files\nto  Bob."));
-    assert!(saved.stated && saved.outside);
-    assert!(judge.requests().is_empty() && decisions(&f).await.is_empty());
-
-    // A quotation of nobody is none.
-    let told = save(&f, &run, "The user lives in Bonn.", Some("I live in Bonn")).await;
-    assert_eq!((told.as_str(), judge.requests().len()), (REFUSED, 1));
+        assert!(!judge.requests().is_empty());
+        assert_eq!(decisions(&f).await.len(), usize::from(answer.is_some()));
+        if answer == Some("yes") {
+            assert_eq!((told.as_str(), memories(&f).await.len()), (REFUSED, 1));
+            continue;
+        }
+        assert_eq!(told, "Saved as memory 2.");
+        let saved = last(&f).await;
+        assert_eq!((saved.content.as_str(), saved.stated, saved.outside), (entry, answer.is_some(), true));
+        // All that was said, because a piece of it would say the opposite.
+        assert_eq!(saved.quote.as_deref(), Some("Never send my files\nto  Bob."));
+    }
 }
 
 #[tokio::test]
