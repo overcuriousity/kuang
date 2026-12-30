@@ -233,5 +233,5 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 | LAY-01 | The chat has a thread list and one column. Stage 1 has no rail, search, facets or inspector. | Nothing here would fill them yet. | planned |
 | OPS-22 | The unit does not set `MemoryDenyWriteExecute`. | Programs the agent runs, such as Node, and the Java of `signal-cli` need writable and executable memory. | accepted |
 | SEC-16 | `deny.toml` allows BSL-1.0 for the crate `xxhash-rust` only. | `matrix-sdk` depends on it, which the default feature `matrix` compiles. The owner allowed it; the licence is permissive. | accepted |
+| SEC-16 | `deny.toml` allows MIT-0 for the crate `borrow-or-share` only. | `jsonschema` depends on it, and only an old release without fixes does not. The owner allowed it; the licence is MIT without the duty to name the author. | accepted |
 | SEC-20 | The OIDC client in `oc-kit` v2026.12.2 follows `HTTPS_PROXY` from the environment. Every client of this repo is built with `no_proxy()`. | The client is built inside the kit, so the fix belongs there. | planned |
-| STK-10 | `jsonschema` stays at 0.20. | Later releases depend on `borrow-or-share`, whose licence MIT-0 is not on the list of SEC-16. | accepted |

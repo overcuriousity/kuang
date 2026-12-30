@@ -19,3 +19,7 @@ workarounds = ["ring", "rustls"]
 # matrix-sdk needs it. The licence is permissive, and allowed for this crate only, as in deny.toml.
 [xxhash-rust]
 accepted = ["BSL-1.0"]
+
+# jsonschema needs it through fluent-uri. The licence is permissive, and allowed for this crate only, as in deny.toml.
+[borrow-or-share]
+accepted = ["MIT-0"]
