@@ -54,9 +54,8 @@ impl Verdicts {
             return Ok(None);
         }
         let steps = store.steps(run.id).await?;
-        let facts = Facts::new(&run, Vec::new(), &steps, &conversation, Vec::new());
-        let facts = facts.map(|facts| Facts { answer: answer.text, message: answer.message, ..facts });
-        Ok(facts.map(|facts| looking_back(&run, &facts, &conversation, redactor)))
+        let facts = Facts::about(answer, &run, Vec::new(), &steps, &conversation, Vec::new());
+        Ok(Some(looking_back(&run, &facts, &conversation, redactor)))
     }
 
     /// The message that has led to the answer. A report follows from the last one before it, and a reminder from none.

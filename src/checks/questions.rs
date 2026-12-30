@@ -9,7 +9,7 @@ use crate::engine::INTERRUPTED;
 use crate::engine::prompt::{is_report, read, template, unusable};
 use crate::error::Error;
 use crate::store::{
-    self, CheckAnswer, Conversation, NewCheck, Question, Role, Run, RunKind, Step, StepKind, StepStatus,
+    self, Answer, CheckAnswer, Conversation, NewCheck, Question, Role, Run, RunKind, Step, StepKind, StepStatus,
 };
 use crate::tools::defs::{APPEND_MEMORY, SEND_FILE, SKILL, TASK, WORKER_DELEGATION};
 use crate::tools::path::marked;
@@ -81,17 +81,30 @@ impl Facts {
         conversation: &Conversation,
         under_way: Vec<String>,
     ) -> Option<Self> {
-        let own = || conversation.messages.iter().filter(|message| message.run_id == run.id);
-        let answer = store::answer(own().cloned().collect())?;
-        Some(Self {
+        let own = conversation.messages.iter().filter(|message| message.run_id == run.id);
+        let answer = store::answer(own.cloned().collect())?;
+        Some(Self::about(answer, run, tools, steps, conversation, under_way))
+    }
+
+    /// With the answer that counts, which need not be the last one after a correction.
+    pub(crate) fn about(
+        answer: Answer,
+        run: &Run,
+        tools: Vec<String>,
+        steps: &[Step],
+        conversation: &Conversation,
+        under_way: Vec<String>,
+    ) -> Self {
+        let mut own = conversation.messages.iter().filter(|message| message.run_id == run.id);
+        Self {
             tools,
             calls: calls(steps),
-            reports: own().any(|message| message.role == Role::User && message.hidden && is_report(&message.content)),
+            reports: own.any(|message| message.role == Role::User && message.hidden && is_report(&message.content)),
             answer: answer.text,
             message: answer.message,
             worker: run.kind == RunKind::Worker,
             under_way,
-        })
+        }
     }
 
     fn offers(&self, tools: &[&str]) -> bool {

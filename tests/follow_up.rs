@@ -396,6 +396,23 @@ async fn only_the_next_message_follows_and_only_what_was_written_after_the_answe
     assert_eq!(j.verdict(second).await, Verdict::Unknown);
 }
 
+/// The first one spoke of an older answer, and the second goes on from that.
+#[tokio::test]
+async fn a_second_message_does_not_follow_the_answer_that_the_first_one_has_passed_over() {
+    let j = judged().await;
+    let mut runs = Vec::new();
+    for (event, price) in [("one", "5"), ("two", "7")] {
+        let run = j.arrives(arrived(event, "What does it cost?", ChatKind::Owner, None)).await.1;
+        j.answer(run, &format!("It costs {price} euros.")).await;
+        runs.push(run);
+    }
+    j.arrives(arrived("three", "No.", ChatKind::Owner, Some(("It costs 5 euros.", Author::Kuang)))).await;
+    j.arrives(arrived("four", "I have seen it in the shop.", ChatKind::Owner, None)).await;
+    j.say("follow_up", "corrects");
+    j.follow().await;
+    assert_eq!((j.verdict(runs[0]).await, j.verdict(runs[1]).await), (Verdict::NotMet, Verdict::Unknown));
+}
+
 #[tokio::test]
 async fn a_message_without_words_and_one_after_a_failure_are_not_asked_about() {
     let j = judged().await;
@@ -530,19 +547,26 @@ async fn a_shortened_context_takes_nothing_from_the_judge() {
 
 #[tokio::test]
 async fn a_corrected_answer_is_judged_as_the_owner_has_it() {
-    let j = judged().await;
-    let run = j.write("Wake me at nine.").await;
-    let first = j.answers(run, "It is set.").await;
-    let store = &j.f.store.store;
-    let input = json!({ "message": first });
-    let step = store.begin_step(run, StepKind::Check, StepStatus::Started, "check", None, &input).await.unwrap();
-    let told = NewMessage { hidden: true, ..message(Role::User, "No call did that.") };
-    assert!(store.end_check(step.id, done(), Vec::new(), None, Some(told)).await.unwrap());
-    j.answer(run, "I could not set it.").await;
-    j.say("answered", "no");
-    j.finish().await;
-    assert!(j.evidence(0).ends_with("[EVIDENCE: the answer to judge]\nI could not set it.\n\n[EVIDENCE: the end]\nNow answer the questions with JSON only."), "{}", j.evidence(0));
-    assert_eq!(j.verdict(run).await, Verdict::NotMet);
+    // Without an answer to the correction, the first one stands.
+    for (second, stands) in [(Some("I could not set it."), "I could not set it."), (None, "It is set.")] {
+        let j = judged().await;
+        let run = j.write("Wake me at nine.").await;
+        let first = j.answers(run, "It is set.").await;
+        let store = &j.f.store.store;
+        let input = json!({ "message": first });
+        let step = store.begin_step(run, StepKind::Check, StepStatus::Started, "check", None, &input).await.unwrap();
+        let told = NewMessage { hidden: true, ..message(Role::User, "No call did that.") };
+        assert!(store.end_check(step.id, done(), Vec::new(), None, Some(told)).await.unwrap());
+        if let Some(second) = second {
+            j.answers(run, second).await;
+        }
+        assert!(store.end_run(run, RunStatus::Done, None).await.unwrap());
+        j.say("answered", "no");
+        j.finish().await;
+        let judged = format!("[EVIDENCE: the answer to judge]\n{stands}\n\n[EVIDENCE: the end]\n");
+        assert!(j.evidence(0).contains(&judged), "{}", j.evidence(0));
+        assert_eq!(j.verdict(run).await, Verdict::NotMet);
+    }
 }
 
 #[tokio::test]
