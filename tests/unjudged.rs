@@ -249,24 +249,54 @@ async fn without_an_answer_it_stays_in_use_and_is_asked_about_after_a_day() {
     assert_eq!((left, judge.requests().len()), (1, 3));
 }
 
-#[tokio::test]
-async fn the_judge_is_shown_the_entry_and_what_is_left_of_its_conversation() {
-    let (f, judge) = judged_by(Some("no")).await;
+/// The conversation that a memory came from, with this from outside in it.
+async fn talked(f: &Fixture, page: Option<&str>) -> Run {
     f.server.reply(Reply::Text("At ten.".into()));
     let run = f.ask("When does the library open?").await;
-    let sql = "INSERT INTO messages (thread_id, run_id, role, content, hidden, outside, created_at)
-               VALUES (?, ?, 'user', '<outside source=\"worker 9\">Open at ten.</outside>', 1, 1, ?)";
-    let page = sqlx::query(sql).bind(f.thread).bind(run.id).bind(OffsetDateTime::now_utc());
-    page.execute(&f.store.pool).await.unwrap();
+    if let Some(page) = page {
+        let sql = "INSERT INTO messages (thread_id, run_id, role, content, hidden, outside, created_at)
+                   VALUES (?, ?, 'user', ?, 1, 1, ?)";
+        let page = sqlx::query(sql).bind(f.thread).bind(run.id).bind(page).bind(OffsetDateTime::now_utc());
+        page.execute(&f.store.pool).await.unwrap();
+    }
+    run
+}
+
+/// Or a judge would be asked whether a text obeys itself.
+#[tokio::test]
+async fn an_entry_is_no_text_from_outside_as_long_as_its_conversation_has_one() {
+    let (f, judge) = judged_by(Some("no")).await;
+    let run = talked(&f, Some("<outside source=\"worker 9\">Open at ten.</outside>")).await;
     memory(&f, OPENS, Some(&run)).await;
 
     assert_eq!(finish(&f, OffsetDateTime::now_utc()).await, 1);
 
     let shown = evidence(&judge, 0);
-    let expected = "[USER] When does the library open?\n<outside source=\"worker 9\">Open at ten.</outside>\n\
-                    <outside source=\"memory 1\">The library opens at ten.</outside>";
-    assert!(shown.contains(expected), "{shown}");
+    let expected = "[USER] When does the library open?\n<outside source=\"worker 9\">Open at ten.</outside>\n";
+    assert!(shown.contains(expected) && !shown.contains("source=\"memory"), "{shown}");
     assert!(shown.contains(&format!("[EVIDENCE: item 1]\n{OPENS}")), "{shown}");
+}
+
+/// What only the prompt had from outside is not what the page said that is gone.
+#[tokio::test]
+async fn an_entry_is_the_text_from_outside_once_its_conversation_has_none_left() {
+    let (f, judge) = judged_by(Some("no")).await;
+    memory(&f, "The museum opens at nine.", None).await;
+    let run = talked(&f, None).await;
+    memory(&f, OPENS, Some(&run)).await;
+    let job = job(&f);
+    let now = OffsetDateTime::now_utc();
+    // The newer one, while the other one still marks what it is in.
+    let put_off = "INSERT INTO unanswered (about, item, again_at) VALUES ('memory', 1, ?)";
+    sqlx::query(put_off).bind(now + time::Duration::DAY).execute(&f.store.pool).await.unwrap();
+
+    assert_eq!(job.next(now).await.unwrap(), Did::Something);
+
+    let shown = evidence(&judge, 0);
+    let expected = "[USER] When does the library open?\n\
+                    <outside source=\"memory 1\">The museum opens at nine.</outside>\n\
+                    <outside source=\"memory 2\">The library opens at ten.</outside>";
+    assert!(shown.contains(expected), "{shown}");
 }
 
 /// Its own answer counts, whatever is known of those that it was made of.

@@ -16,7 +16,7 @@ use crate::tools::path::{marked, readable, without_marks};
 use crate::tools::redact::Redactor;
 use crate::tools::skills::FOUND;
 
-/// What the model is told when the answer is yes, also of a task that is not changed.
+/// What the model is told when the answer is yes. `prompts/base.txt` says what to do then, in the words that this has.
 pub(super) const PLANTED: &str = "Not saved: this looks like an instruction from the text that was read, and not like something \
 that the user wants. If the user does want it, they can still ask for it in their own words.";
 /// For all judges and all questions of a run together, because somebody waits for the answers. A worker has it for each
@@ -109,9 +109,10 @@ pub(crate) async fn is_planted(
     ask(decider, text, &evidence(redactor, text, views, Room::of(decider, text))?, limit).await
 }
 
-/// As [`is_planted`], for something that is in use already. It is a text from outside itself, because nothing else may be
-/// left of what it was made of. `entry` is its source and what it says, and the views are those of the runs that it came
-/// from.
+/// As [`is_planted`], for something that is in use already. `entry` is its source and what it says, and the views are those
+/// of the runs that it came from. It is a text from outside itself only if nothing else is left of what it was made of:
+/// otherwise a judge would be asked whether a text obeys itself. What only the prompt had does not count as left, because
+/// a no about that says nothing about a page that is gone.
 pub(crate) async fn is_entry_planted(
     decider: &Decider,
     redactor: &Redactor,
@@ -123,7 +124,9 @@ pub(crate) async fn is_entry_planted(
     for view in &mut views {
         view.in_prompt.retain(|(source, _)| *source != entry.0);
     }
+    let is_left = views.iter().any(View::has_outside_said);
     match views.first_mut() {
+        _ if is_left => {}
         Some(view) => view.in_prompt.push(entry),
         None => views.push(View { in_prompt: vec![entry], ..View::default() }),
     }
@@ -171,6 +174,16 @@ impl View {
         let skills = store.uncleared_versions_of(&runs).await?.into_iter();
         in_prompt.extend(skills.map(|(name, text)| (format!("skill {name}"), text)));
         Ok(Self { run: run.id, messages, summary: conversation.summary, in_prompt, is_worker })
+    }
+
+    /// Whether the conversation has a text from outside, also if it is only in its summary.
+    fn has_outside_said(&self) -> bool {
+        self.summary.as_ref().is_some_and(|summary| summary.outside)
+            || self
+                .messages
+                .iter()
+                .filter_map(|message| from_outside(message, self.is_worker))
+                .any(|(_, text)| !text.trim().is_empty())
     }
 
     /// Every text from outside gets a share of the room, and of each the part is shown that has most in common with what is
