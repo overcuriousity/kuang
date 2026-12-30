@@ -41,7 +41,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Matrix: write to Kuang from any client, with encryption, in direct chats and in the rooms that you list. Kuang signs in with an account of its own, sets up cross-signing and a backup of its keys, and accepts invitations of people in your lists. `[app.matrix]` sets it up.
 - Signal, the same way, through the program `signal-cli` 0.14.9 or later, which you install yourself. `[app.signal]` sets it up.
 - In both, a chat that only you can read is as good as the web. Guests and groups get the chat, web search and web pages, and nobody else gets an answer. What has arrived is not lost when the server stops, and what cannot be sent is tried again for a day.
-- Verification of Kuang in Matrix by emoji. After it, only devices that you have signed are answered in encrypted chats.
+- Verification of Kuang in Matrix by emoji. After it, Kuang answers you only in encrypted chats, and only on devices that you have signed.
 - A Connections page, and `kuang connections`: how the messengers are, their chats, the verification, and what was not sent, to send again or discard. The API has `/connections`. `/status`, `kuang status` and the status in the API have a line for each messenger that is set up.
 - Images from Matrix and Signal are shown to the model, if `images = true` is set for its backend. Other files are put into `inbox` in the workspace.
 - Voice messages from Matrix and Signal are transcribed by the server in `[app.transcription]`. `ffmpeg` makes a WAV of them first if it is installed.
