@@ -1,0 +1,5 @@
+What is to become of this task? A worker does it by itself at set times, and its last runs have all missed their aim. Go by what the runs have in common.
+
+- continue: The reason will pass by itself, or it was another one each time, such as a server that was down for a while. The text of the task is good as it is.
+- rewrite: The aim can be reached, but the text of the task leads to the wrong thing, leaves out what the worker has to know, or is unclear, and the results show what it should say.
+- pause: The runs cannot reach the aim, whatever the text says: something is gone, or the owner has to do or decide something first. Also if it is not clear.

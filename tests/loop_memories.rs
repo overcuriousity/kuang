@@ -72,15 +72,12 @@ async fn state(f: &Fixture, memory: i64) -> MemoryState {
 }
 
 /// Loop, item, act, what was measured and the change.
-type Acted = (String, Option<i64>, String, Value, Option<i64>);
+type Acted<M = Value> = (String, Option<i64>, String, M, Option<i64>);
 
 async fn acts(f: &Fixture) -> Vec<Acted> {
     let sql = "SELECT loop, item, act, measured, change_id FROM acts ORDER BY id";
-    let rows: Vec<(String, Option<i64>, String, String, Option<i64>)> =
-        sqlx::query_as(sql).fetch_all(&f.store.pool).await.unwrap();
-    rows.into_iter()
-        .map(|(of, item, act, m, change)| (of, item, act, serde_json::from_str(&m).unwrap(), change))
-        .collect()
+    let rows: Vec<Acted<sqlx::types::Json<Value>>> = sqlx::query_as(sql).fetch_all(&f.store.pool).await.unwrap();
+    rows.into_iter().map(|(of, item, act, measured, change)| (of, item, act, measured.0, change)).collect()
 }
 
 #[tokio::test]
@@ -358,7 +355,7 @@ async fn no_round_reads_all_runs() {
     let queries = [
         ("the next one", "SELECT item FROM to_weigh", "to_weigh USING PRIMARY KEY (loop=?)"),
         ("its uses", "WITH used AS", "SEARCH e USING PRIMARY KEY (kind=? AND item=? AND run_id>?)"),
-        ("who was retired", "h.by = 'regulator'", "SEARCH c USING"),
+        ("who was retired", "h.by = 'regulator' AND h.what = 'deleted'", "SEARCH c USING"),
     ];
     support::assert_plans(&queries, &["SCAN w VIRTUAL TABLE"]).await;
 }

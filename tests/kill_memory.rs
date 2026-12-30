@@ -982,7 +982,13 @@ async fn memories_and_skills_survive_a_kill_at_any_moment() {
 const UNJUDGED: [(&str, bool); 2] = [("Look at the heating", false), ("Send the letters", true)];
 
 /// What there must never be of what a judge was asked about by the librarian, whenever the server is killed.
-const HALF_JUDGED: [(&str, &str); 6] = [
+const HALF_JUDGED: [(&str, &str); 7] = [
+    (
+        "a task that a judge has paused without its row in the log, or the reverse",
+        "SELECT 'task ' || id FROM tasks t WHERE (status = 'paused') <> EXISTS (
+           SELECT 1 FROM changed c JOIN changes h ON h.id = c.change_id
+           WHERE c.kind = 'task' AND c.item = t.id AND h.by = 'judge' AND h.what = 'rejected')",
+    ),
     (
         "a memory or a version that was judged without what comes of it, or the reverse",
         "WITH entries(about, item, is_rejected) AS (
@@ -997,7 +1003,8 @@ const HALF_JUDGED: [(&str, &str); 6] = [
            SELECT (SELECT COUNT(*) FROM memories WHERE state = 'rejected')
                     + (SELECT COUNT(*) FROM skill_versions WHERE state = 'rejected') AS rejected,
                   (SELECT COUNT(DISTINCT change_id) FROM changed
-                   WHERE change_id IN (SELECT id FROM changes WHERE by = 'judge' AND what = 'rejected')) AS logged)
+                   WHERE change_id IN (SELECT id FROM changes WHERE by = 'judge' AND what = 'rejected')
+                     AND kind <> 'task') AS logged)
          WHERE rejected <> logged",
     ),
     (

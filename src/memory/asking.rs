@@ -24,33 +24,33 @@ pub(crate) struct Asker<'a> {
     pub(crate) too_long: &'static str,
 }
 
-pub(super) struct Question<'a> {
-    pub(super) system: &'a str,
-    pub(super) text: String,
-    pub(super) schema: &'a Value,
-    pub(super) max_tokens: u32,
+pub(crate) struct Question<'a> {
+    pub(crate) system: &'a str,
+    pub(crate) text: String,
+    pub(crate) schema: &'a Value,
+    pub(crate) max_tokens: u32,
     /// A request with this text has failed before.
-    pub(super) tried: bool,
+    pub(crate) tried: bool,
 }
 
-pub(super) struct Answer {
+pub(crate) struct Answer {
     /// Without secrets. Nothing if there was none, or if the answer was cut off, because it can then end within a text.
-    pub(super) object: Option<Value>,
-    pub(super) backend: String,
-    pub(super) usage: Usage,
+    pub(crate) object: Option<Value>,
+    pub(crate) backend: String,
+    pub(crate) usage: Usage,
 }
 
 /// To be saved before [`Asker::is_about_the_text`], which can end in the middle: then it is known the next time that this
 /// text has failed.
-pub(super) struct Failure {
-    pub(super) error: LlmError,
-    pub(super) sentence: String,
-    pub(super) backend: Option<String>,
+pub(crate) struct Failure {
+    pub(crate) error: LlmError,
+    pub(crate) sentence: String,
+    pub(crate) backend: Option<String>,
 }
 
 impl Asker<'_> {
     /// An error when the text was tried before and the model is not there now, which says nothing about the text.
-    pub(super) async fn ask(&self, asked: Question<'_>) -> Result<Result<Answer, Failure>, Error> {
+    pub(crate) async fn ask(&self, asked: Question<'_>) -> Result<Result<Answer, Failure>, Error> {
         let Question { system, text, schema, max_tokens, tried } = asked;
         // Before the text, because that may end the server, and then nobody could say whose fault it was.
         if tried {

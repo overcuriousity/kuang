@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT u.username, t.counted_run FROM tasks t JOIN threads h ON h.id = t.thread_id\n           JOIN oc_users u ON u.id = h.user_id\n         WHERE t.id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "username",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "oc_users",
+            "name": "username"
+          }
+        }
+      },
+      {
+        "name": "counted_run",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "counted_run"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "06e1116ba1057e282dd4143aa6bf126518e13ad13e8b72217dfcc99b816df2d1"
+}

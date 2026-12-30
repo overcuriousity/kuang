@@ -147,7 +147,7 @@ impl Store {
 }
 
 impl TaskRow {
-    fn subject(&self) -> Subject {
+    pub(super) fn subject(&self) -> Subject {
         let Self { id, thread_id, mode, status, .. } = *self;
         Subject { id, thread_id, content: self.content.clone(), mode, outside: self.is_uncleared(), status }
     }

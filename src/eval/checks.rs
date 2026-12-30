@@ -91,7 +91,10 @@ impl Topic {
 
     /// With more than one answer that is no yes, or more than one that is none.
     fn has_several(self) -> bool {
-        matches!(self, Self::Check(Question::Objective | Question::FollowUp) | Self::Matter(Matter::Relation))
+        matches!(
+            self,
+            Self::Check(Question::Objective | Question::FollowUp) | Self::Matter(Matter::Relation | Matter::MissedTask)
+        )
     }
 }
 
@@ -316,7 +319,7 @@ struct Row {
     own: usize,
     right: usize,
     /// Of the objective, `met` counts as yes and the two others as no; of a relation, `different` as no and the three
-    /// others as yes.
+    /// others as yes; of a missed task, `continue` as no.
     wrong_yes: usize,
     wrong_no: usize,
     /// `not_met` and `blocked` taken for each other, or two of the relations that count as yes.
@@ -666,7 +669,7 @@ impl<F: AsyncFnMut(&Example) -> Result<Answer, (String, LlmError)>> Asking<F> {
 }
 
 fn is_yes(answer: &str) -> bool {
-    !["no", "not_met", "blocked", "different", "corrects", "repeats", "other"].contains(&answer)
+    !["no", "not_met", "blocked", "different", "corrects", "repeats", "other", "continue"].contains(&answer)
 }
 
 /// The examples of the questions that were asked about all of theirs, each with what was said to it.
@@ -784,6 +787,11 @@ fn written(report: &Report, save: bool) -> String {
     if has(&|topic| topic == Topic::Matter(Matter::Relation)) {
         text.push_str(
             "\nOf relation, different counts as no and the others as yes. Mixed up are these taken for each other.\n",
+        );
+    }
+    if has(&|topic| topic == Topic::Matter(Matter::MissedTask)) {
+        text.push_str(
+            "\nOf missed_task, continue counts as no. Mixed up are rewrite and pause taken for each other.\n",
         );
     }
     if has(&|topic| matches!(topic, Topic::Check(_)) && topic != objective) {

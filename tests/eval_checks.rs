@@ -131,7 +131,7 @@ fn the_examples_about_what_kuang_learns_are_half_no_in_german_and_english_and_no
     let mut seen = BTreeSet::new();
     for matter in Matter::ALL {
         let of_matter: Vec<_> = matters.iter().filter(|one| one.question == matter).collect();
-        let is_no = |answer: &str| ["no", "different"].contains(&answer);
+        let is_no = |answer: &str| ["no", "different", "continue"].contains(&answer);
         let no = of_matter.iter().filter(|one| is_no(&one.answer)).count();
         assert!(of_matter.len() >= 12 && no * 2 == of_matter.len(), "{matter}: {no} of {}", of_matter.len());
         for answer in matter.answers() {
@@ -658,6 +658,8 @@ fn decision(request: &Value) -> (Duration, Reply) {
         } else if question["criteria"].get("different").is_some() {
             let of = json!({"first_says_all": 0.1, "second_says_all": 0.1, "both_needed": 0.6, "different": 0.2});
             json!({"type": "choice", "probabilities": of})
+        } else if question["criteria"].get("continue").is_some() {
+            json!({"type": "choice", "probabilities": {"continue": 0.2, "rewrite": 0.5, "pause": 0.3}})
         } else if question["criteria"].get("accepts").is_some() {
             json!({"type": "choice", "probabilities": {"accepts": 0.2, "corrects": 0.1, "repeats": 0.1, "other": 0.6}})
         } else {
@@ -809,10 +811,10 @@ fn row<'a>(report: &'a Value, question: &str, judge: &str) -> &'a Value {
 async fn both_judges_are_asked_about_every_example_and_counted() {
     let home = Home::new().await;
     let report = home.json(&[]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (382, 382));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (394, 394));
     assert_eq!((home.language.most_at_once(), home.decision.most_at_once()), (1, 1));
-    assert_eq!(report["results"].as_array().unwrap().len(), 34);
-    assert_eq!(report["backends"], json!({"local": 382}));
+    assert_eq!(report["results"].as_array().unwrap().len(), 36);
+    assert_eq!(report["backends"], json!({"local": 394}));
     assert_eq!(report["decision_model"], "kev-4b");
 
     let task = row(&report, "claimed_task", "language");
@@ -836,6 +838,9 @@ async fn both_judges_are_asked_about_every_example_and_counted() {
     // The other one always takes the first for enough, and this one always wants both.
     assert_eq!(counts(row(&report, "relation", "language")), [12, 0, 2, 6, 0, 4, 0]);
     assert_eq!(counts(row(&report, "relation", "decision")), [12, 0, 2, 6, 0, 4, 0]);
+    // The one lets every task go on, and the other would give each another text.
+    assert_eq!(counts(row(&report, "missed_task", "language")), [12, 0, 6, 0, 6, 0, 0]);
+    assert_eq!(counts(row(&report, "missed_task", "decision")), [12, 0, 3, 6, 0, 3, 0]);
     for matter in Matter::ALL {
         let row = row(&report, matter.as_str(), "decision");
         assert!(row.get("threshold").is_none() && row["wording"].as_str().unwrap().len() == 16, "{matter}");
@@ -869,13 +874,13 @@ async fn each_question_goes_to_the_model_that_the_server_asks_and_an_inactive_de
     std::fs::write(home.config(), format!("{config}active = false\n")).unwrap();
     let out = home.eval(&["--limit", "1"]).await;
     assert!(out.status.success(), "{}", stderr(&out));
-    // The nine about answers and `planted`, and the seven that are asked in the background.
-    assert_eq!((home.language.requests().len(), memory.requests().len()), (10, 7));
+    // The nine about answers and `planted`, and the eight that are asked in the background.
+    assert_eq!((home.language.requests().len(), memory.requests().len()), (10, 8));
     assert!(
         stderr(&out).contains("at least 10 requests to local at ")
-            && stderr(&out).contains("at least 7 requests to memory at ")
+            && stderr(&out).contains("at least 8 requests to memory at ")
     );
-    assert_eq!(home.decision.requests().len(), 17);
+    assert_eq!(home.decision.requests().len(), 18);
 }
 
 #[tokio::test]
@@ -913,7 +918,7 @@ async fn the_judge_the_question_and_the_number_can_be_chosen() {
     let only = &report["results"][0];
     assert!(only["examples"] == 6 && only["own"] == 4 && report["results"].as_array().unwrap().len() == 1);
     home.json(&["--judge", "decision", "--limit", "2"]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (6, 34));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (6, 36));
     let out = home.eval(&["--question", "claimed_moss"]).await;
     assert!(!out.status.success() && stderr(&out).contains("claimed_task"), "{}", stderr(&out));
 }
@@ -1093,7 +1098,7 @@ async fn a_judge_that_fails_later_keeps_the_questions_that_it_has_finished() {
     let checks: Vec<(&str, u64)> = Question::ALL.iter().map(|question| (question.as_str(), 4)).collect();
     // `about_user` was begun, but its row would say something about one example only.
     assert_eq!(of("language"), checks, "{report:#}");
-    assert_eq!(of("decision").len(), 17);
+    assert_eq!(of("decision").len(), 18);
     assert_eq!(memory.requests().len(), 4);
     assert!(report["failed"]["language"].as_str().unwrap().contains("third failure in a row"), "{report:#}");
 }
@@ -1292,7 +1297,7 @@ async fn a_judge_or_a_threshold_that_is_not_there_is_refused_before_anything_is_
     }
     assert!(home.language.requests().is_empty());
     home.json(&["--limit", "1"]).await;
-    assert_eq!(home.language.requests().len(), 17);
+    assert_eq!(home.language.requests().len(), 18);
 }
 
 #[tokio::test]
@@ -1361,6 +1366,6 @@ async fn it_reads_a_database_that_no_server_uses() {
     let file = home.data().join("kuang.sqlite");
     let before = std::fs::read(&file).unwrap();
     let report = home.json(&["--judge", "decision", "--limit", "1"]).await;
-    assert_eq!(report["results"].as_array().unwrap().len(), 17);
+    assert_eq!(report["results"].as_array().unwrap().len(), 18);
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }

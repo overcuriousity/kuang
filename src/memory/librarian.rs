@@ -22,6 +22,7 @@ use crate::config::Settings;
 use crate::error::Error;
 use crate::evolution::effects::{EffectParts, Effects};
 use crate::evolution::loops::memories::{Memories, Sources};
+use crate::evolution::loops::tasks::{Tasks, TasksParts};
 use crate::evolution::verdicts::{VerdictParts, Verdicts};
 use crate::llm::LlmError;
 use crate::service::ServiceParts;
@@ -173,6 +174,18 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
         if settings.decision.as_ref().is_some_and(|decision| decision.active) {
             jobs.push(boxed(Sources::new(store.clone())));
         }
+    }
+    if settings.evolution.enabled {
+        jobs.push(boxed(Tasks::new(TasksParts {
+            store: store.clone(),
+            owner: settings.owner.trim().to_owned(),
+            decider: parts.decider.clone(),
+            backends: parts.remembering.clone(),
+            prompt: parts.prompts.task_rewrite.clone(),
+            redactor: parts.redactor.clone(),
+            engine: parts.engine.clone(),
+            timezone: settings.timezone.clone(),
+        })));
     }
     if kinds.contains(&Indexed::Message) {
         jobs.push(boxed(Messages::new(store.clone(), &settings.owner)));

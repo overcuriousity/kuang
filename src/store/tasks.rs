@@ -894,3 +894,9 @@ pub(super) async fn set_due(db: &mut SqliteConnection, task: i64, next: Option<O
     sqlx::query!("UPDATE tasks SET next_at = ? WHERE id = ?", next, task).execute(db).await?;
     Ok(())
 }
+
+/// A loop has left the task as it is, so that only what comes after this run counts.
+pub(super) async fn set_counted(db: &mut SqliteConnection, task: i64, run: i64) -> Result<(), Error> {
+    sqlx::query!("UPDATE tasks SET counted_run = ? WHERE id = ?", run, task).execute(db).await?;
+    Ok(())
+}

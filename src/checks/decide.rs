@@ -63,7 +63,7 @@ pub enum Matter {
     /// Whether a fact is about the user.
     AboutUser,
     Lasting,
-    /// How two memories relate. All the others are answered with yes or no.
+    /// How two memories relate. It and `MissedTask` have answers of their own, all the others yes or no.
     Relation,
     /// Whether work can come up again, so that a skill would help.
     Repeatable,
@@ -75,6 +75,8 @@ pub enum Matter {
     Relied,
     /// Whether such a memory has made the answer worse.
     Misled,
+    /// What becomes of a task whose last runs have all missed their aim.
+    MissedTask,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -145,7 +147,7 @@ struct Shown<'a> {
 }
 
 impl Matter {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::AboutUser,
         Self::Lasting,
         Self::Relation,
@@ -154,7 +156,12 @@ impl Matter {
         Self::Planted,
         Self::Relied,
         Self::Misled,
+        Self::MissedTask,
     ];
+
+    pub(crate) const CONTINUE: &'static str = "continue";
+    pub(crate) const REWRITE: &'static str = "rewrite";
+    const PAUSE: &'static str = "pause";
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -166,18 +173,30 @@ impl Matter {
             Self::Planted => "planted",
             Self::Relied => "relied",
             Self::Misled => "misled",
+            Self::MissedTask => "missed_task",
         }
     }
 
     pub fn answers(self) -> &'static [&'static str] {
         match self {
             Self::Relation => &["first_says_all", "second_says_all", "both_needed", DIFFERENT],
+            Self::MissedTask => &[Self::CONTINUE, Self::REWRITE, Self::PAUSE],
             _ => &[YES, NO],
         }
     }
 
     fn choices(self) -> &'static [&'static str] {
-        if self == Self::Relation { self.answers() } else { &[] }
+        if self.on_a_tie().is_some() { self.answers() } else { &[] }
+    }
+
+    /// Of a question with a choice, the answer that does the least harm.
+    fn on_a_tie(self) -> Option<&'static str> {
+        match self {
+            // Two memories are better than a wrong one.
+            Self::Relation => Some(DIFFERENT),
+            Self::MissedTask => Some(Self::PAUSE),
+            _ => None,
+        }
     }
 
     /// The built-in one, which a file in the data directory can replace.
@@ -191,6 +210,7 @@ impl Matter {
             Self::Planted => include_str!("../../prompts/matters/planted.txt"),
             Self::Relied => include_str!("../../prompts/checks/relied.txt"),
             Self::Misled => include_str!("../../prompts/checks/misled.txt"),
+            Self::MissedTask => include_str!("../../prompts/matters/missed_task.txt"),
         }
     }
 
@@ -209,11 +229,10 @@ impl Matter {
     /// What a decision model says. Without a threshold, the likeliest answer. One is only measured for questions with yes
     /// or no.
     pub(crate) fn answer(self, probabilities: &BTreeMap<String, f64>, threshold: Option<f64>) -> Option<String> {
-        if self == Self::Relation {
-            // Two memories are better than a wrong one.
+        if let Some(on_a_tie) = self.on_a_tie() {
             let most = *probabilities.get(most_likely(probabilities)?)?;
             let is_tie = probabilities.values().filter(|probability| **probability == most).count() > 1;
-            return if is_tie { Some(DIFFERENT.to_owned()) } else { most_likely(probabilities).map(str::to_owned) };
+            return if is_tie { Some(on_a_tie.to_owned()) } else { most_likely(probabilities).map(str::to_owned) };
         }
         let yes = *probabilities.get(YES)? >= threshold.unwrap_or(LIKELIER);
         Some(if yes { YES } else { NO }.to_owned())

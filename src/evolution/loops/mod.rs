@@ -6,3 +6,4 @@
 //! about the same thing.
 
 pub mod memories;
+pub mod tasks;

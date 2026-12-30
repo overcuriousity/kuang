@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id AS \"id!\", r.verdict IN ('not_met','blocked') AS \"missed!: bool\"\n           FROM workflows f JOIN workers w ON w.workflow_id = f.id JOIN runs r ON r.id = w.run_id\n           WHERE f.task_id = ? AND w.parent_run IS NULL AND r.id > ? AND r.status = 'done' AND r.verdict <> 'unknown'\n           ORDER BY f.id DESC LIMIT ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "missed!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "858b27bbdad6c222aabe5c62f38ca8f9f016e8b4447a9d65c29e18c5ca388a09"
+}
