@@ -4,7 +4,7 @@ use sqlx::SqliteConnection;
 use time::{Duration, OffsetDateTime, UtcOffset};
 
 use super::messages::insert;
-use super::tasks::{TaskRow, find, read};
+use super::tasks::{PLANTED_TASK, TaskRow, find, read};
 use super::threads::touch;
 use super::workers::spawn_in;
 use super::{
@@ -373,6 +373,25 @@ pub(super) async fn pause_failing(
         task.content
     );
     tell(db, task, text, now).await.map(Some)
+}
+
+/// Pauses a task that a judge says a text from outside has ordered, and tells the owner, who would not know otherwise why
+/// it is no longer done.
+pub(super) async fn pause_planted(
+    db: &mut SqliteConnection,
+    task: TaskRow,
+    now: OffsetDateTime,
+) -> Result<Changes, Error> {
+    let id = task.id;
+    sqlx::query!("UPDATE tasks SET status = 'paused', reason = ? WHERE id = ?", PLANTED_TASK, id)
+        .execute(&mut *db)
+        .await?;
+    let text = format!(
+        "Task {id} is paused, because a judge says that a text from outside has ordered it. Resume it on the page Tasks or \
+         with /tasks resume {id} if you want it: {}",
+        task.content
+    );
+    tell(db, &task.subject(), text, now).await
 }
 
 /// What others need to know of a task. It can be read also when the times of the task cannot.

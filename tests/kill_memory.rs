@@ -982,7 +982,7 @@ async fn memories_and_skills_survive_a_kill_at_any_moment() {
 const UNJUDGED: [(&str, bool); 2] = [("Look at the heating", false), ("Send the letters", true)];
 
 /// What there must never be of what a judge was asked about by the librarian, whenever the server is killed.
-const HALF_JUDGED: [(&str, &str); 4] = [
+const HALF_JUDGED: [(&str, &str); 6] = [
     (
         "a memory or a version that was judged without what comes of it, or the reverse",
         "WITH entries(about, item, is_rejected) AS (
@@ -1003,10 +1003,23 @@ const HALF_JUDGED: [(&str, &str); 4] = [
     (
         "a task that was judged without what comes of it, or the reverse",
         "SELECT 'task ' || id FROM tasks t
-         WHERE (status = 'paused') <> EXISTS (
-                 SELECT 1 FROM decisions WHERE about = 'task' AND item = t.id AND answer = 'yes')
+         WHERE (status = 'paused') <> (mode <> 'reminder' AND EXISTS (
+                 SELECT 1 FROM decisions WHERE about = 'task' AND item = t.id AND answer = 'yes'))
             OR (reason IS NOT NULL) <> (status = 'paused')
             OR cleared <> EXISTS (SELECT 1 FROM decisions WHERE about = 'task' AND item = t.id AND answer = 'no')",
+    ),
+    (
+        "a pause that the owner was not told of, or was told of twice",
+        "SELECT paused || ' paused, ' || told || ' told' FROM (
+           SELECT (SELECT COUNT(*) FROM tasks WHERE status = 'paused') AS paused,
+                  (SELECT COUNT(*) FROM messages m JOIN runs r ON r.id = m.run_id
+                   WHERE r.kind = 'notice' AND m.role = 'assistant' AND m.content LIKE '% is paused, %') AS told)
+         WHERE paused <> told",
+    ),
+    (
+        "a task with a yes that would be asked about again",
+        "SELECT 'task ' || item FROM decisions d WHERE about = 'task' AND answer = 'yes' AND NOT EXISTS (
+           SELECT 1 FROM unanswered WHERE about = 'task' AND item = d.item AND tries >= 3)",
     ),
     (
         "an entry that was judged twice",
@@ -1014,7 +1027,7 @@ const HALF_JUDGED: [(&str, &str); 4] = [
     ),
 ];
 
-const NO_ANSWER_OF: [&str; 7] = [
+const NO_ANSWER_OF: [&str; 9] = [
     "CREATE TRIGGER refuse BEFORE INSERT ON decisions WHEN NEW.about = 'memory' AND NEW.answer = 'yes'
      BEGIN SELECT RAISE(ABORT, 'not yet'); END",
     "CREATE TRIGGER refuse BEFORE INSERT ON decisions WHEN NEW.about = 'skill' AND NEW.answer = 'yes'
@@ -1027,6 +1040,11 @@ const NO_ANSWER_OF: [&str; 7] = [
      BEGIN SELECT RAISE(ABORT, 'not yet'); END",
     // The version is rejected by then, but still in use.
     "CREATE TRIGGER refuse BEFORE INSERT ON changed WHEN NEW.kind = 'skill'
+     BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    // The task is paused by then, and the first message of the notice is there.
+    "CREATE TRIGGER refuse BEFORE INSERT ON messages WHEN NEW.content LIKE '% is paused, %'
+     BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    "CREATE TRIGGER refuse BEFORE INSERT ON unanswered WHEN NEW.tries = 3
      BEGIN SELECT RAISE(ABORT, 'not yet'); END",
     "CREATE TRIGGER refuse BEFORE UPDATE OF status ON tasks WHEN NEW.status = 'paused'
      BEGIN SELECT RAISE(ABORT, 'not yet'); END",
@@ -1060,17 +1078,19 @@ async fn from_before(server: &Server) {
             };
             assert!(matches!(store.add_version(version, now).await.unwrap(), AddedVersion::New(_)));
         }
-        let task = NewTask {
-            thread,
-            content: (*text).into(),
-            schedule: None,
-            mode: TaskMode::Reminder,
-            prompt: None,
-            profile: None,
-            outside: true,
-            asked: None,
-        };
-        assert!(matches!(store.add_task(task, now, "UTC").await.unwrap(), AddedTask::New(_)));
+        for mode in [TaskMode::AutonomousSilent, TaskMode::Reminder] {
+            let task = NewTask {
+                thread,
+                content: (*text).into(),
+                schedule: None,
+                mode,
+                prompt: None,
+                profile: None,
+                outside: true,
+                asked: None,
+            };
+            assert!(matches!(store.add_task(task, now, "UTC").await.unwrap(), AddedTask::New(_)));
+        }
     }
     pool.close().await;
 }
@@ -1107,7 +1127,7 @@ async fn killed_while_judging(trigger: Option<&'static str>, after: Duration) {
     server.change("DROP TRIGGER IF EXISTS refuse").await;
 
     let mut last = server.start().await;
-    server.until("SELECT COUNT(*) >= 6 FROM decisions").await;
+    server.until("SELECT COUNT(*) >= 8 FROM decisions").await;
     // Time for something to be done a second time.
     tokio::time::sleep(Duration::from_millis(200)).await;
     last.kill().unwrap();
@@ -1119,14 +1139,14 @@ async fn killed_while_judging(trigger: Option<&'static str>, after: Duration) {
     for (sql, expected) in [
         (
             "SELECT about || ' ' || answer FROM decisions ORDER BY 1",
-            vec!["memory no", "memory yes", "skill no", "skill yes", "task no", "task yes"],
+            vec!["memory no", "memory yes", "skill no", "skill yes", "task no", "task no", "task yes", "task yes"],
         ),
         ("SELECT state FROM memories ORDER BY id", vec!["active", "rejected"]),
         (
             "SELECT s.name || ' ' || version FROM skills s JOIN skill_versions v ON v.id = s.version_id ORDER BY 1",
             vec!["skill-0 2", "skill-1 1"],
         ),
-        ("SELECT status FROM tasks ORDER BY id", vec!["active", "paused"]),
+        ("SELECT status FROM tasks ORDER BY id", vec!["active", "active", "paused", "active"]),
     ] {
         assert_eq!(texts(&pool, sql).await, expected, "{about}");
     }

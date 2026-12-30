@@ -1,12 +1,14 @@
 //! Asks a judge about what is in use, came from outside and has no answer yet, because it is from before an update or
 //! because nobody answered when it was saved. Until then it marks each run that is given it.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
 use time::OffsetDateTime;
 
 use crate::checks::Decider;
+use crate::engine::Engine;
 use crate::error::Error;
 use crate::memory::asking::{LONGEST, NO_ANSWER};
 use crate::memory::librarian::{Did, Job, Planned};
@@ -21,6 +23,8 @@ pub struct UnjudgedParts {
     /// As the librarian asks it.
     pub decider: Arc<Decider>,
     pub redactor: Redactor,
+    /// Tells the chat of a task that it is paused.
+    pub engine: Arc<Engine>,
     pub timezone: String,
     /// Whether memories are in use.
     pub memories: bool,
@@ -42,6 +46,8 @@ struct Told {
     asked: String,
     /// The runs that it came from.
     runs: Vec<i64>,
+    /// Whether these are all.
+    is_known: bool,
 }
 
 impl Unjudged {
@@ -61,6 +67,7 @@ impl Unjudged {
                 text: memory.content.clone(),
                 asked: memory.content.clone(),
                 runs: Vec::from_iter(memory.run_id),
+                is_known: memory.run_id.is_some(),
             },
             Entry::Version(versioned) => {
                 let (name, version) = (versioned.skill.name.clone(), &versioned.version);
@@ -71,19 +78,24 @@ impl Unjudged {
                     Some(run) => vec![run],
                     None => self.parts.store.drafted_from(version.id).await?,
                 };
-                Told { source, asked: text.clone(), text, runs }
+                Told { source, asked: text.clone(), text, is_known: !runs.is_empty(), runs }
             }
-            Entry::Task(task) => Told {
-                source: format!("task {}", task.id),
-                text: [Some(&task.content), task.prompt.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                asked: told_to_judge(task, &self.parts.timezone),
-                runs: Vec::from_iter(task.asked_run),
-            },
+            Entry::Task(task) => {
+                let parts = [Some(task.content_run), task.prompt.as_ref().map(|_| task.prompt_run)];
+                let parts: Vec<Option<i64>> = parts.into_iter().flatten().collect();
+                Told {
+                    source: format!("task {}", task.id),
+                    text: [Some(&task.content), task.prompt.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    asked: told_to_judge(task, &self.parts.timezone),
+                    runs: BTreeSet::from_iter(parts.iter().flatten().copied()).into_iter().collect(),
+                    is_known: parts.iter().all(Option::is_some),
+                }
+            }
         })
     }
 }
@@ -108,14 +120,21 @@ impl Job for Unjudged {
             None => self.entry(now).await?,
         };
         let Some(entry) = entry else { return Ok(Did::Nothing) };
-        let UnjudgedParts { store, decider, redactor, .. } = &self.parts;
-        let Told { source, text, asked, runs } = self.told(&entry).await?;
+        let UnjudgedParts { store, decider, redactor, engine, .. } = &self.parts;
+        let Told { source, text, asked, runs, is_known } = self.told(&entry).await?;
         let mut views = Vec::with_capacity(runs.len());
         for run in runs {
             views.push(View::of(store, &store.run(run).await?).await?);
         }
-        let judged = is_entry_planted(decider, redactor, &asked, (source.clone(), text), views, LONGEST).await;
-        store.end_judging(&entry, judged.as_ref(), now + started.elapsed()).await?;
+        let entry_text = (source.clone(), text);
+        let judged = is_entry_planted(decider, redactor, &asked, entry_text, views, is_known, LONGEST).await;
+        let changes = store.end_judging(&entry, judged.as_ref(), now + started.elapsed()).await?;
+        for notice in &changes.notices {
+            engine.send_notice(notice);
+        }
+        for thread in changes.touched {
+            engine.send_background(thread);
+        }
         match judged {
             Some(judged) => {
                 let planted = judged.decided.is_yes();

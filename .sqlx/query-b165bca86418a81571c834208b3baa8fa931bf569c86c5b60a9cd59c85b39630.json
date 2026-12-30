@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", thread_id, content, status AS \"status: TaskStatus\", schedule, mode AS \"mode: TaskMode\",\n                  prompt, profile, outside AS \"outside: bool\", cleared AS \"cleared: bool\",\n                  result_outside AS \"result_outside: bool\", next_at AS \"next_at: OffsetDateTime\",\n                  fired AS \"fired: u32\", failures AS \"failures: u32\",\n                  last_fired_at AS \"last_fired_at: OffsetDateTime\", last_result, result_worker,\n                      (SELECT verdict FROM runs WHERE id = result_worker) AS \"result_verdict?: Verdict\",\n                      (SELECT reason FROM worker_reasons WHERE run_id = result_worker) AS \"result_reason?: String\",\n                      reason, asked_run,\n                  asked_message, asked_call, created_at AS \"created_at: OffsetDateTime\",\n                  ended_at AS \"ended_at: OffsetDateTime\", deleted_at AS \"deleted_at: OffsetDateTime\"\n           FROM tasks WHERE id = ?",
+  "query": "SELECT id AS \"id!\", thread_id, content, status AS \"status: TaskStatus\", schedule, mode AS \"mode: TaskMode\",\n                  prompt, profile, outside AS \"outside: bool\", cleared AS \"cleared: bool\",\n                  result_outside AS \"result_outside: bool\", next_at AS \"next_at: OffsetDateTime\",\n                  fired AS \"fired: u32\", failures AS \"failures: u32\",\n                  last_fired_at AS \"last_fired_at: OffsetDateTime\", last_result, result_worker,\n                      (SELECT verdict FROM runs WHERE id = result_worker) AS \"result_verdict?: Verdict\",\n                      (SELECT reason FROM worker_reasons WHERE run_id = result_worker) AS \"result_reason?: String\",\n                      reason, content_run, prompt_run, asked_run,\n                  asked_message, asked_call, created_at AS \"created_at: OffsetDateTime\",\n                  ended_at AS \"ended_at: OffsetDateTime\", deleted_at AS \"deleted_at: OffsetDateTime\"\n           FROM tasks WHERE id = ?",
   "describe": {
     "columns": [
       {
@@ -219,8 +219,30 @@
         }
       },
       {
-        "name": "asked_run",
+        "name": "content_run",
         "ordinal": 20,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "content_run"
+          }
+        }
+      },
+      {
+        "name": "prompt_run",
+        "ordinal": 21,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "prompt_run"
+          }
+        }
+      },
+      {
+        "name": "asked_run",
+        "ordinal": 22,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -231,7 +253,7 @@
       },
       {
         "name": "asked_message",
-        "ordinal": 21,
+        "ordinal": 23,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -242,7 +264,7 @@
       },
       {
         "name": "asked_call",
-        "ordinal": 22,
+        "ordinal": 24,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -253,7 +275,7 @@
       },
       {
         "name": "created_at: OffsetDateTime",
-        "ordinal": 23,
+        "ordinal": 25,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -264,7 +286,7 @@
       },
       {
         "name": "ended_at: OffsetDateTime",
-        "ordinal": 24,
+        "ordinal": 26,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -275,7 +297,7 @@
       },
       {
         "name": "deleted_at: OffsetDateTime",
-        "ordinal": 25,
+        "ordinal": 27,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -312,10 +334,12 @@
       true,
       true,
       true,
+      true,
+      true,
       false,
       true,
       true
     ]
   },
-  "hash": "6d209046ba80555b17c62b36e02ab016559057e5b7e274f6b9d2e122e39762b6"
+  "hash": "b165bca86418a81571c834208b3baa8fa931bf569c86c5b60a9cd59c85b39630"
 }

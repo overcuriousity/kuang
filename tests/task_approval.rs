@@ -9,8 +9,8 @@ use kuang::background::schedule::Schedule;
 use kuang::config::Permission;
 use kuang::engine::prompt::WorkerTexts;
 use kuang::store::{
-    NewTask, Role, Run, RunKind, RunStatus, StepEnd, StepStatus, Task, TaskChange, TaskFilter, TaskMode, TaskStatus,
-    Usage,
+    NewTask, PLANTED_TASK, Role, Run, RunKind, RunStatus, StepEnd, StepStatus, Task, TaskChange, TaskFilter, TaskMode,
+    TaskStatus, Usage,
 };
 use kuang::tools::path::Event;
 use serde_json::{Map, Value, json};
@@ -453,6 +453,27 @@ async fn only_the_owners_own_request_in_a_chat_clears_a_task() {
         let asked = json!({"action": "update", "task_id": id, "ai_prompt": "Count the letters."});
         assert!(call(&f, &run, &asked).await.unwrap().contains("Count the letters."));
         assert_eq!(task(&f, id).await.cleared, from == From::Chat, "{from:?}");
+    }
+}
+
+/// A model can resume it because of anything that the owner has said.
+#[tokio::test]
+async fn resuming_in_a_chat_what_a_judge_has_paused_clears_nothing_and_says_why_it_was_paused() {
+    for permission in [Permission::Allow, Permission::Ask] {
+        let f = engine_with(|s| s.tools.extend([(TOOL.into(), permission)])).await;
+        let id = from_page(&f).await;
+        let pause = "UPDATE tasks SET status = 'paused', reason = ? WHERE id = ?";
+        sqlx::query(pause).bind(PLANTED_TASK).bind(id).execute(&f.store.pool).await.unwrap();
+        let run = f.send("Resume all my tasks.").await;
+        let said = match call(&f, &run, &json!({"action": "resume", "task_id": id})).await {
+            Some(said) => said,
+            None => decide(&f, &run, true).await,
+        };
+        assert!(said.contains(&format!("Resumed task {id}")), "{said}");
+        let why = "A judge had paused it, because a text from outside seems to have ordered it. Tell the user so.";
+        assert!(said.contains(why), "{said}");
+        let now = task(&f, id).await;
+        assert_eq!((now.status, now.cleared), (TaskStatus::Active, false));
     }
 }
 

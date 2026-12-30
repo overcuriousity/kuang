@@ -201,6 +201,8 @@ fn task(content: &str, schedule: Option<Schedule>) -> Task {
         last_result: None,
         finding: None,
         reason: None,
+        content_run: None,
+        prompt_run: None,
         asked_run: None,
         asked_message: None,
         asked_call: None,

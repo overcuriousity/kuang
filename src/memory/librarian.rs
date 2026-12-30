@@ -151,6 +151,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             store: store.clone(),
             decider: parts.decider.clone(),
             redactor: parts.redactor.clone(),
+            engine: parts.engine.clone(),
             timezone: settings.timezone.clone(),
             memories: settings.memory.enabled,
             skills: settings.skills.enabled,

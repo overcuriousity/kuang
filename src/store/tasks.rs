@@ -71,6 +71,10 @@ pub struct Task {
     pub finding: Option<Finding>,
     /// Why it was completed, or why it was paused if nobody asked for that.
     pub reason: Option<String>,
+    /// The one that last gave it its content.
+    pub content_run: Option<i64>,
+    /// The same of its prompt.
+    pub prompt_run: Option<i64>,
     pub asked_run: Option<i64>,
     pub asked_message: Option<i64>,
     pub asked_call: Option<String>,
@@ -132,6 +136,8 @@ pub struct TaskChange {
     pub outside: bool,
     /// The owner alone has asked for it, so another text of what is to be done clears the task.
     pub by_owner: bool,
+    /// The run that has made it, if one has.
+    pub run: Option<i64>,
 }
 
 impl JudgedTask {
@@ -186,9 +192,9 @@ impl Store {
         let schedule = task.schedule.as_ref().map(saved_form).transpose()?;
         let cleared = is_approved || judged.is_some_and(Judged::clears);
         let id = sqlx::query!(
-            "INSERT INTO tasks (thread_id, content, schedule, mode, prompt, profile, outside, cleared, next_at, asked_run,
-                                asked_message, asked_call, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (thread_id, content, schedule, mode, prompt, profile, outside, cleared, next_at, content_run,
+                                prompt_run, asked_run, asked_message, asked_call, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             task.thread,
             task.content,
             schedule,
@@ -198,6 +204,8 @@ impl Store {
             task.outside,
             cleared,
             next,
+            run,
+            run,
             run,
             message,
             call,
@@ -237,6 +245,10 @@ impl Store {
         let gives_work = if has_prompt { change.prompt.is_some() } else { change.content.is_some() };
         let unjudged = if is_same { task.cleared } else { change.by_owner && (task.cleared || gives_work) };
         let cleared = judged.map_or(unjudged, |of| of.judged.clears());
+        let by_run = |is_same: bool, before: Option<i64>| if is_same { before } else { change.run };
+        let content_run = by_run(change.content.as_ref().is_none_or(|new| *new == task.content), task.content_run);
+        let prompt_run = by_run(change.prompt.as_ref().is_none_or(|new| *new == task.prompt), task.prompt_run);
+        let is_other = !is_same || change.mode.is_some_and(|mode| mode != task.mode);
         let content = change.content.unwrap_or(task.content);
         let mode = change.mode.unwrap_or(task.mode);
         let prompt = change.prompt.unwrap_or(task.prompt);
@@ -246,7 +258,7 @@ impl Store {
         let profile = change.profile.unwrap_or(task.profile);
         sqlx::query!(
             "UPDATE tasks SET content = ?, schedule = ?, next_at = ?, mode = ?, prompt = ?, profile = ?,
-                              outside = outside OR ?, cleared = ?
+                              outside = outside OR ?, cleared = ?, content_run = ?, prompt_run = ?
              WHERE id = ?",
             content,
             task.schedule,
@@ -256,10 +268,15 @@ impl Store {
             profile,
             change.outside,
             cleared,
+            content_run,
+            prompt_run,
             id
         )
         .execute(&mut *tx)
         .await?;
+        if is_other {
+            ask_again(&mut tx, id).await?;
+        }
         save_answer(&mut tx, judged.map(|of| (&of.judged, of.run)), id, now).await?;
         tx.commit().await?;
         Ok(self.changed(true))
@@ -301,8 +318,8 @@ impl Store {
         self.resume(id, judged, false, now, timezone).await
     }
 
-    /// As [`Store::resume_task`], because the owner wants it, who has read why it was paused. So one that a judge has paused
-    /// is cleared: it would be paused again otherwise.
+    /// As [`Store::resume_task`], by the owner's own hand and not through a model, so that they have read why it was paused.
+    /// So one that a judge has paused is cleared.
     pub(crate) async fn resume_for_owner(&self, id: i64, now: OffsetDateTime, timezone: &str) -> Result<bool, Error> {
         self.resume(id, None, true, now, timezone).await
     }
@@ -515,7 +532,7 @@ impl Store {
                       last_fired_at AS "last_fired_at: OffsetDateTime", last_result, result_worker,
                       (SELECT verdict FROM runs WHERE id = result_worker) AS "result_verdict?: Verdict",
                       (SELECT reason FROM worker_reasons WHERE run_id = result_worker) AS "result_reason?: String",
-                      reason, asked_run, asked_message,
+                      reason, content_run, prompt_run, asked_run, asked_message,
                       asked_call, created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime",
                       deleted_at AS "deleted_at: OffsetDateTime"
                FROM tasks
@@ -567,6 +584,12 @@ async fn save_answer(
 ) -> Result<(), Error> {
     let Some((judged, run)) = judged else { return Ok(()) };
     decisions::save(db, judged, About::Task(Some(task)), Some(run), now).await
+}
+
+/// It does something else now, so that what a judge has said or not said about it no longer counts.
+async fn ask_again(db: &mut SqliteConnection, task: i64) -> Result<(), Error> {
+    sqlx::query!("DELETE FROM unanswered WHERE about = 'task' AND item = ?", task).execute(db).await?;
+    Ok(())
 }
 
 async fn check_room(db: &mut SqliteConnection, thread: i64) -> Result<(), Error> {
@@ -635,6 +658,8 @@ pub(super) struct TaskRow {
     pub(super) result_verdict: Option<Verdict>,
     pub(super) result_reason: Option<String>,
     pub(super) reason: Option<String>,
+    pub(super) content_run: Option<i64>,
+    pub(super) prompt_run: Option<i64>,
     pub(super) asked_run: Option<i64>,
     pub(super) asked_message: Option<i64>,
     pub(super) asked_call: Option<String>,
@@ -681,6 +706,8 @@ impl From<TaskRow> for Task {
             last_result: r.last_result,
             finding,
             reason: r.reason,
+            content_run: r.content_run,
+            prompt_run: r.prompt_run,
             asked_run: r.asked_run,
             asked_message: r.asked_message,
             asked_call: r.asked_call,
@@ -717,7 +744,7 @@ pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Ta
                   last_fired_at AS "last_fired_at: OffsetDateTime", last_result, result_worker,
                       (SELECT verdict FROM runs WHERE id = result_worker) AS "result_verdict?: Verdict",
                       (SELECT reason FROM worker_reasons WHERE run_id = result_worker) AS "result_reason?: String",
-                      reason, asked_run,
+                      reason, content_run, prompt_run, asked_run,
                   asked_message, asked_call, created_at AS "created_at: OffsetDateTime",
                   ended_at AS "ended_at: OffsetDateTime", deleted_at AS "deleted_at: OffsetDateTime"
            FROM tasks WHERE id = ?"#,

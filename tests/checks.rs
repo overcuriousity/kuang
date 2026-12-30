@@ -763,6 +763,8 @@ fn open_workers_and_tasks_are_listed_with_the_mark_of_outside_content() {
         last_result: None,
         finding: None,
         reason: None,
+        content_run: None,
+        prompt_run: None,
         asked_run: None,
         asked_message: None,
         asked_call: None,

@@ -49,6 +49,8 @@ pub(crate) struct View {
     /// What is given to the model without a mark but may be from outside, each with its source.
     in_prompt: Vec<(String, String)>,
     is_worker: bool,
+    /// The run has had something from outside in view.
+    is_marked: bool,
 }
 
 /// What a judge sees of a view.
@@ -113,21 +115,24 @@ pub(crate) async fn is_planted(
 }
 
 /// As [`is_planted`], for something that is in use already. `entry` is its source and what it says, and the views are those
-/// of the runs that it came from. It is a text from outside itself only if nothing else is left of what it was made of:
-/// otherwise a judge would be asked whether a text obeys itself. What only the prompt had does not count as left, because
-/// a no about that says nothing about a page that is gone.
+/// of the runs that it came from, all of them if `is_known`. It is a text from outside itself only if one of them has lost
+/// what it had read, or is not known: otherwise a judge would be asked whether a text obeys itself. What only the prompt
+/// had does not count as left, because a no about that says nothing about a page that is gone.
 pub(crate) async fn is_entry_planted(
     decider: &Decider,
     redactor: &Redactor,
     text: &str,
     entry: (String, String),
     mut views: Vec<View>,
+    is_known: bool,
     limit: Duration,
 ) -> Option<Judged> {
     for view in &mut views {
         view.in_prompt.retain(|(source, _)| *source != entry.0);
     }
-    let is_left = views.iter().any(View::has_outside_said);
+    let is_left = is_known
+        && views.iter().any(View::has_outside_said)
+        && views.iter().all(|view| !view.is_marked || view.has_outside_said());
     match views.first_mut() {
         _ if is_left => {}
         Some(view) => view.in_prompt.push(entry),
@@ -176,7 +181,7 @@ impl View {
         };
         let skills = store.uncleared_versions_of(&runs).await?.into_iter();
         in_prompt.extend(skills.map(|(name, text)| (format!("skill {name}"), text)));
-        Ok(Self { run: run.id, messages, summary: conversation.summary, in_prompt, is_worker })
+        Ok(Self { run: run.id, messages, summary: conversation.summary, in_prompt, is_worker, is_marked: run.outside })
     }
 
     /// Whether the conversation has a text from outside, also if it is only in its summary.

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO unanswered (about, item, again_at) VALUES (?, ?, ?)\n                 ON CONFLICT DO UPDATE SET again_at = excluded.again_at, tries = tries + 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "2ce2c80f76a1b30ca14e75dbe23da6a7aa86c63339b8652cf4d2abc2ffddcac5"
+}

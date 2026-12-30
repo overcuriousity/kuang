@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM unanswered WHERE about = 'task' AND item = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "4a699e17cc3dfbc6fde85ee873a35179bc94b9119e26b95e718cd86a5c1be6c1"
+}
