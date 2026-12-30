@@ -112,6 +112,17 @@ impl Store {
         Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.id, row.content)).collect())
     }
 
+    /// What all tasks and memories say that have the mark `outside`, also those that are cleared or deleted: a call that
+    /// is written there is a quotation all the same.
+    pub(crate) async fn marked_texts(&self) -> Result<Vec<String>, Error> {
+        let rows = sqlx::query_scalar!(
+            r#"SELECT content AS "text!" FROM tasks WHERE outside
+               UNION SELECT prompt FROM tasks WHERE outside AND prompt IS NOT NULL
+               UNION SELECT content FROM memories WHERE outside"#
+        );
+        Ok(rows.fetch_all(&self.pool).await?)
+    }
+
     /// The skills that the run was given, in their order, each with the version and the rate that it had then. What
     /// happens while a run works must not change its prompt. Without those that are no longer in use, and those whose
     /// version was taken back.

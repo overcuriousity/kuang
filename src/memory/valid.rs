@@ -87,7 +87,7 @@ pub fn skill(name: &str, summary: &str, documentation: &str) -> Result<SkillText
     if [summary, documentation].iter().any(|text| text.contains('\0')) {
         return Err("This text is garbled; write the skill again.");
     }
-    // What is approved has to be what is read.
+    // What the owner sees has to be what a model reads.
     let (summary, documentation) = (readable(summary), readable_lines(documentation));
     let (name, documentation) = (name.trim(), documentation.trim());
     if !NAME.is_match(name) {

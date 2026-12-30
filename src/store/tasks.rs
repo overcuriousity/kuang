@@ -447,16 +447,6 @@ impl Store {
         Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.id, row.content)).collect())
     }
 
-    /// What all tasks say that have the mark, also those that are cleared or deleted: a call that is written there is a
-    /// quotation all the same.
-    pub(crate) async fn texts_of_marked_tasks(&self) -> Result<Vec<String>, Error> {
-        let rows = sqlx::query_scalar!(
-            r#"SELECT content AS "text!" FROM tasks WHERE outside
-               UNION SELECT prompt FROM tasks WHERE outside AND prompt IS NOT NULL"#
-        );
-        Ok(rows.fetch_all(&self.pool).await?)
-    }
-
     /// As [`Store::tasks_in`], from all threads of the user.
     pub async fn tasks_of(&self, user: i64, filter: TaskFilter) -> Result<Vec<Task>, Error> {
         self.tasks(None, Some(user), filter).await

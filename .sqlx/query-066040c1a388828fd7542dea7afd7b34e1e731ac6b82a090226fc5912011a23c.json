@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT content AS \"text!\" FROM tasks WHERE outside\n               UNION SELECT prompt FROM tasks WHERE outside AND prompt IS NOT NULL",
+  "query": "SELECT content AS \"text!\" FROM tasks WHERE outside\n               UNION SELECT prompt FROM tasks WHERE outside AND prompt IS NOT NULL\n               UNION SELECT content FROM memories WHERE outside",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       true
     ]
   },
-  "hash": "a7fff7cc42e74503d92d83534a436a7ec35a58783cf48d1e93ad34f05cc275c3"
+  "hash": "066040c1a388828fd7542dea7afd7b34e1e731ac6b82a090226fc5912011a23c"
 }

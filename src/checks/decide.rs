@@ -1,5 +1,5 @@
-//! Answers the questions that would otherwise wait for the owner: a decision model first, then the language model about
-//! what that has left open. What neither answers stays open, and the caller has a fixed outcome for it.
+//! Answers the questions about what Kuang learns and plans: a decision model first, then the language model about what
+//! that has left open. What neither answers stays open, and the caller has a fixed outcome for it.
 
 use std::collections::BTreeMap;
 use std::fmt;
