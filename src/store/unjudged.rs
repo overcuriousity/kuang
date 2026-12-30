@@ -11,10 +11,10 @@ use super::skills::{self, Versioned};
 use super::{Changes, Store, Task, TaskMode, firing, tasks};
 use crate::error::Error;
 
-/// After which it is asked about again if nobody gave an answer.
+/// After which it is asked about again if nobody gave an answer. Each time it is twice as long.
 const PAUSE: Duration = Duration::DAY;
-/// Without an answer. Each is a request, and most judges that say nothing three times never will.
-const MOST_TRIES: i64 = 3;
+/// Without an answer. The last pause is over a year long, so that a judge that is away for weeks costs nothing but time.
+const MOST_TRIES: i64 = 10;
 
 #[derive(Debug, Clone)]
 pub(crate) enum Entry {
@@ -99,7 +99,8 @@ impl Store {
 
     /// Saves what a judge has said about it, with what comes of it: after a no it marks nothing any more, and after a yes a
     /// memory or a version is rejected and a task of a worker paused, which the owner is told. A yes about a reminder
-    /// changes nothing. Without an answer that can be used, it is due again after a day, but not after the third time.
+    /// changes nothing. Without an answer that can be used, it is due again after a day, then after
+    /// two, four and so on.
     /// Nothing is saved if it is no longer as it was judged.
     pub(crate) async fn end_judging(
         &self,
@@ -110,7 +111,9 @@ impl Store {
         let mut tx = self.write().await?;
         let (about, item, _) = entry.about().parts();
         let Some(judged) = judged.filter(|judged| judged.clears() || judged.decided.is_yes()) else {
-            let again_at = (now + PAUSE).to_offset(UtcOffset::UTC);
+            let tries = sqlx::query_scalar!("SELECT tries FROM unanswered WHERE about = ? AND item = ?", about, item);
+            let tries = tries.fetch_optional(&mut *tx).await?.unwrap_or(0).clamp(0, MOST_TRIES);
+            let again_at = (now + PAUSE * 2_f64.powi(tries as i32)).to_offset(UtcOffset::UTC);
             sqlx::query!(
                 "INSERT INTO unanswered (about, item, again_at) VALUES (?, ?, ?)
                  ON CONFLICT DO UPDATE SET again_at = excluded.again_at, tries = tries + 1",

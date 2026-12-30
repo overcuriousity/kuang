@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT tries FROM unanswered WHERE about = ? AND item = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "tries",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "unanswered",
+            "name": "tries"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7cfcbbe1081e6469fc47971d40d50d3acfe13ea6b80d31153d9edc61105b11b8"
+}

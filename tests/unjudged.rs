@@ -402,16 +402,17 @@ async fn an_entry_is_the_text_from_outside_if_any_of_its_conversations_has_lost_
 }
 
 #[tokio::test]
-async fn after_three_days_without_an_answer_nobody_is_asked_again() {
+async fn without_an_answer_it_is_asked_again_after_ever_longer_pauses() {
     let (f, judge) = judged_by(None).await;
     let now = OffsetDateTime::now_utc();
     memory(&f, OPENS, None).await;
     let job = job(&f);
-    for day in 0..3 {
-        assert!(job.next(now + time::Duration::days(day) * 1.1).await.is_err(), "{day}");
+    let after = |hours| now + time::Duration::hours(hours);
+    for (hours, is_asked) in [(0, true), (23, false), (25, true), (72, false), (74, true), (169, false), (171, true)] {
+        let did = job.next(after(hours)).await;
+        assert_eq!(did.is_err(), is_asked, "{hours}");
     }
-    assert_eq!(job.next(now + time::Duration::days(30)).await.unwrap(), Did::Nothing);
-    assert_eq!(judge.requests().len(), 3);
+    assert_eq!(judge.requests().len(), 4);
     assert!(marks(&f).await);
 }
 
