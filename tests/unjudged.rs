@@ -6,14 +6,16 @@ mod support;
 
 use std::time::Duration;
 
+use kuang::checks::{Decided, Matter};
 use kuang::commands::TaskAction;
 use kuang::llm::{NamedBackend, Pool};
 use kuang::memory::librarian::{Did, Job};
 use kuang::memory::unjudged::{Unjudged, UnjudgedParts};
 use kuang::store::changes::{Source, Undone, What};
+use kuang::store::decisions::Judged;
 use kuang::store::memories::{Added, Asked, MemoryState, NewMemory, Relation};
 use kuang::store::skills::{AddedVersion, NewVersion, SkillVersion, VersionState};
-use kuang::store::{NewTask, PLANTED_TASK, Run, Task, TaskChange, TaskMode, TaskStatus};
+use kuang::store::{JudgedTask, NewTask, PLANTED_TASK, Run, Task, TaskChange, TaskMode, TaskStatus};
 use kuang::tools::path::Event;
 use kuang::tools::redact::Redactor;
 use serde_json::{Value, json};
@@ -231,6 +233,23 @@ async fn a_task_that_a_judge_says_yes_to_is_paused_and_told_until_the_owner_resu
     assert_eq!(told(&f).await.len(), 1);
 }
 
+/// The judge that is asked about the model's call may not see what has ordered the task.
+#[tokio::test]
+async fn a_no_about_resuming_what_a_judge_has_paused_clears_nothing() {
+    let (f, _) = judged_by(Some("yes")).await;
+    let now = OffsetDateTime::now_utc();
+    let id = task(&f, TaskMode::AutonomousSilent).await;
+    assert_eq!(finish(&f, now).await, 1);
+    let paused = get(&f, id).await;
+    let decided = Decided { matter: Matter::Planted, answer: "no".into(), judge: "small".into(), probabilities: None };
+    let judged = Judged { decided, wording: "w".into(), left_out: false };
+    let run = f.send("Resume all my tasks.").await.id;
+    let judged = JudgedTask { judged, run, content: paused.content, prompt: paused.prompt };
+    assert!(f.store.store.resume_task(id, Some(&judged), now, "UTC").await.unwrap());
+    let resumed = get(&f, id).await;
+    assert_eq!((resumed.status, resumed.cleared), (TaskStatus::Active, false));
+}
+
 /// It only says something, so the owner is not to miss it because of a judge.
 #[tokio::test]
 async fn a_yes_about_a_reminder_changes_nothing() {
@@ -413,6 +432,10 @@ async fn without_an_answer_it_is_asked_again_after_ever_longer_pauses() {
         assert_eq!(did.is_err(), is_asked, "{hours}");
     }
     assert_eq!(judge.requests().len(), 4);
+    for day in [30, 100, 200, 400, 800, 1600] {
+        assert!(job.next(after(day * 24)).await.is_err(), "{day}");
+    }
+    assert_eq!(job.next(after(24 * 10_000)).await.unwrap(), Did::Nothing);
     assert!(marks(&f).await);
 }
 

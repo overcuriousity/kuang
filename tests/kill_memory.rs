@@ -1019,7 +1019,7 @@ const HALF_JUDGED: [(&str, &str); 6] = [
     (
         "a task with a yes that would be asked about again",
         "SELECT 'task ' || item FROM decisions d WHERE about = 'task' AND answer = 'yes' AND NOT EXISTS (
-           SELECT 1 FROM unanswered WHERE about = 'task' AND item = d.item AND tries >= 3)",
+           SELECT 1 FROM unanswered WHERE about = 'task' AND item = d.item AND tries >= 10)",
     ),
     (
         "an entry that was judged twice",
@@ -1044,7 +1044,7 @@ const NO_ANSWER_OF: [&str; 9] = [
     // The task is paused by then, and the first message of the notice is there.
     "CREATE TRIGGER refuse BEFORE INSERT ON messages WHEN NEW.content LIKE '% is paused, %'
      BEGIN SELECT RAISE(ABORT, 'not yet'); END",
-    "CREATE TRIGGER refuse BEFORE INSERT ON unanswered WHEN NEW.tries = 3
+    "CREATE TRIGGER refuse BEFORE INSERT ON unanswered WHEN NEW.tries = 10
      BEGIN SELECT RAISE(ABORT, 'not yet'); END",
     "CREATE TRIGGER refuse BEFORE UPDATE OF status ON tasks WHEN NEW.status = 'paused'
      BEGIN SELECT RAISE(ABORT, 'not yet'); END",

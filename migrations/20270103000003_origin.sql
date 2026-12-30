@@ -12,5 +12,5 @@ UPDATE tasks SET
                   CASE WHEN json_valid(c.value ->> 'arguments') THEN (c.value ->> 'arguments') ->> 'ai_prompt' END) LIMIT 1)
   WHERE asked_run IS NOT NULL;
 
--- How often a judge was asked and gave nothing that can be used. After the third time nobody is asked again.
+-- How often a judge was asked and gave nothing that can be used. After the tenth time nobody is asked again.
 ALTER TABLE unanswered ADD COLUMN tries INTEGER NOT NULL DEFAULT 1;

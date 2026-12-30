@@ -13,7 +13,7 @@ use crate::error::Error;
 
 /// After which it is asked about again if nobody gave an answer. Each time it is twice as long.
 const PAUSE: Duration = Duration::DAY;
-/// Without an answer. The last pause is over a year long, so that a judge that is away for weeks costs nothing but time.
+/// Without an answer. The pauses add up to over a year, so that a judge that is away for weeks costs nothing but time.
 const MOST_TRIES: i64 = 10;
 
 #[derive(Debug, Clone)]
