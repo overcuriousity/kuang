@@ -3,6 +3,7 @@
 
 mod asking;
 pub mod effects;
+pub mod loops;
 pub mod odds;
 pub mod rules;
 pub mod verdicts;

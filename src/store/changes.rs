@@ -30,6 +30,8 @@ pub enum Source {
     Update,
     /// Of changes only: it has rejected what a text from outside had ordered.
     Judge,
+    /// Of changes only: a loop of Kuang that acts by what it has counted.
+    Regulator,
 }
 
 impl Source {
@@ -37,7 +39,9 @@ impl Source {
     pub(super) fn is_automatic(self) -> bool {
         match self {
             Self::Owner | Self::Chat | Self::Worker | Self::Import => false,
-            Self::Harvest | Self::Merge | Self::Draft | Self::Dream | Self::Update | Self::Judge => true,
+            Self::Harvest | Self::Merge | Self::Draft | Self::Dream | Self::Update | Self::Judge | Self::Regulator => {
+                true
+            }
         }
     }
 }
@@ -117,6 +121,10 @@ impl NewChange {
 
     pub(super) fn by_judge(what: What, now: OffsetDateTime) -> Self {
         Self { what, by: Source::Judge, run: None, undoes: None, now }
+    }
+
+    pub(super) fn by_regulator(what: What, now: OffsetDateTime) -> Self {
+        Self { what, by: Source::Regulator, run: None, undoes: None, now }
     }
 
     pub(super) fn by_update(what: What, now: OffsetDateTime) -> Self {

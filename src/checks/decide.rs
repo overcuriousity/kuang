@@ -18,11 +18,13 @@ use crate::config::Settings;
 use crate::engine::prompt::template;
 use crate::engine::question;
 use crate::error::Error;
+use crate::evolution::rules::SOURCE_STEP;
 use crate::llm::{
     self, DecisionClient, DecisionQuestion, Finish, LlmError, Pool, PoolError, Request, estimate, object_in,
 };
 use crate::memory::asking::Asker;
 use crate::store::Store;
+use crate::store::changes::Source;
 use crate::store::decisions::Judged;
 use crate::tools::redact::Redactor;
 
@@ -41,6 +43,8 @@ const MOST_QUESTIONS: usize = 400;
 const LABEL: usize = 32;
 /// From which probability on a yes counts when no threshold was measured.
 const LIKELIER: f64 = 0.5;
+/// No source is so bad that a threshold comes nearer to 0 or 1.
+const LOWEST: f64 = 0.05;
 /// A decision model that takes this long and then answers nothing hangs.
 const HANGS: Duration = Duration::from_secs(5);
 /// For how long it is not asked then, so that a chat with several questions waits for it once.
@@ -195,6 +199,13 @@ impl Matter {
         if matches!(self, Self::Relied | Self::Misled) { "checks" } else { "matters" }
     }
 
+    /// So many steps away from the measured threshold, towards saving less. It never gets so far that no answer counts.
+    fn stricter(self, threshold: f64, steps: u32) -> f64 {
+        let moved = SOURCE_STEP * f64::from(steps);
+        // Here a yes keeps something from being saved.
+        if self == Self::Planted { (threshold - moved).max(LOWEST) } else { (threshold + moved).min(1.0 - LOWEST) }
+    }
+
     /// What a decision model says. Without a threshold, the likeliest answer. One is only measured for questions with yes
     /// or no.
     pub(crate) fn answer(self, probabilities: &BTreeMap<String, f64>, threshold: Option<f64>) -> Option<String> {
@@ -259,6 +270,26 @@ impl Decider {
     /// With how it was asked for, to be saved.
     pub fn judged(&self, decided: Decided) -> Judged {
         Judged { wording: self.wording(decided.matter).to_owned(), decided, left_out: false }
+    }
+
+    /// The answer about something from a source whose memories have harmed: a yes to save it takes a higher probability
+    /// then, and a yes that keeps it from being saved a lower one. The answer of a language model stays, because it has no
+    /// probability.
+    pub(crate) async fn for_source(&self, source: Source, decided: Decided) -> Decided {
+        let Some((decision, probabilities)) = self.decision.as_ref().zip(decided.probabilities.as_ref()) else {
+            return decided;
+        };
+        let steps = self.store.strictness(source).await;
+        let steps = steps
+            .inspect_err(|error| tracing::error!(%error, "how strict to be cannot be read, so it is as usual"))
+            .unwrap_or_default();
+        if steps == 0 {
+            return decided;
+        }
+        let threshold = self.threshold(decision, decided.matter).await.unwrap_or(LIKELIER);
+        let threshold = decided.matter.stricter(threshold, steps);
+        let answer = decided.matter.answer(probabilities, Some(threshold));
+        Decided { answer: answer.unwrap_or_else(|| decided.answer.clone()), ..decided }
     }
 
     /// In characters, how long the evidence of one question can be so that no judge has to be given a shortened one.

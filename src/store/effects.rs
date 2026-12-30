@@ -2,14 +2,19 @@
 
 use std::collections::HashMap;
 
+use oc_kit::OcError;
+use serde_json::json;
+use sqlx::SqliteConnection;
 use sqlx::types::Json;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
+use super::acts::{self, Loop, NewAct};
 use super::asked::count_try;
-use super::changes::Source;
-use super::{Asking, Store};
+use super::changes::{Source, What};
+use super::{Asking, Store, memories};
 use crate::error::Error;
-use crate::evolution::odds::Counts;
+use crate::evolution::odds::{Counts, Rates, better};
+use crate::evolution::rules::{Act, Measured, Rule, SOURCE_CERTAINTY, SOURCE_DAYS, SOURCE_FEWEST, SOURCE_MOST_STEPS};
 
 /// What a run did with a memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +24,13 @@ pub(crate) struct Effect {
     pub(crate) misled: bool,
     /// The model and the hash of the wording, of each of the two answers.
     pub(crate) judge: String,
+}
+
+/// What is known of a memory since it was last retired.
+struct Uses {
+    measured: Measured,
+    /// The newest run among them.
+    last_run: i64,
 }
 
 impl Store {
@@ -63,6 +75,69 @@ impl Store {
         Ok(rows.into_iter().map(|row| (row.item, Counts { good: row.good, bad: row.bad })).collect())
     }
 
+    /// Weighs the next memory of which something new is known, and retires it if the rule holds. False if there is none.
+    /// What it was retired for before does not count again, so one that somebody has brought back has another chance.
+    pub(crate) async fn weigh_memory(&self, rule: &Rule, now: OffsetDateTime) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        let Some(memory) = acts::next_to_weigh(&mut tx, Loop::Memories).await? else { return Ok(false) };
+        acts::weighed(&mut tx, Loop::Memories, memory).await?;
+        if let Some(retired) = memories::retired(&mut tx, memory).await? {
+            let Uses { measured, last_run } = uses(&mut tx, memory, rule).await?;
+            if rule.is_met(&measured) {
+                let mut saved = serde_json::to_value(measured).map_err(OcError::internal)?;
+                saved["last_run"] = last_run.into();
+                let act = NewAct { of: Loop::Memories, item: Some(memory), act: rule.act, measured: &saved };
+                acts::save(&mut tx, act, Some((What::Deleted, &[retired])), now).await?;
+                tracing::info!(memory, "a memory that harms more often than it helps is retired");
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// By how many steps saving from this source is stricter.
+    pub(crate) async fn strictness(&self, source: Source) -> Result<u32, Error> {
+        let steps = sqlx::query_scalar!(r#"SELECT steps AS "steps: u32" FROM stricter WHERE source = ?"#, source);
+        Ok(steps.fetch_optional(&self.pool).await?.unwrap_or(0))
+    }
+
+    /// Makes saving from this source one step stricter if runs with something from it do worse than those from which that
+    /// was left out, and takes a step back if they do better. Only runs since the last step count.
+    pub(crate) async fn weigh_source(&self, source: Source, now: OffsetDateTime) -> Result<(), Error> {
+        let before = sqlx::query!(
+            r#"SELECT steps AS "steps: u32", since AS "since: OffsetDateTime" FROM stricter WHERE source = ?"#,
+            source
+        );
+        let before = before.fetch_optional(&self.pool).await?;
+        let steps = before.as_ref().map_or(0, |before| before.steps);
+        let earliest = now - Duration::days(SOURCE_DAYS.into());
+        let since = before.map_or(earliest, |before| before.since.max(earliest));
+        let (with, without) = self.withheld_effect(source, since).await?;
+        if [with, without].iter().any(|counts| counts.good + counts.bad < f64::from(SOURCE_FEWEST)) {
+            return Ok(());
+        }
+        let (harms, helps) = (better(with, without), better(without, with));
+        let (act, steps, certainty) = if harms >= SOURCE_CERTAINTY && steps < SOURCE_MOST_STEPS {
+            (Act::Stricter, steps + 1, harms)
+        } else if helps >= SOURCE_CERTAINTY && steps > 0 {
+            (Act::Looser, steps - 1, helps)
+        } else {
+            return Ok(());
+        };
+        let measured = json!({
+            "source": source, "steps": steps, "good": with.good, "bad": with.bad, "good_without": without.good,
+            "bad_without": without.bad, "line": SOURCE_CERTAINTY, "certainty": certainty,
+        });
+        let mut tx = self.write().await?;
+        sqlx::query!("INSERT OR REPLACE INTO stricter (source, steps, since) VALUES (?, ?, ?)", source, steps, now)
+            .execute(&mut *tx)
+            .await?;
+        acts::save(&mut tx, NewAct { of: Loop::Sources, item: None, act, measured: &measured }, None, now).await?;
+        tx.commit().await?;
+        tracing::info!(?source, steps, "how strict saving from this source is has changed");
+        Ok(())
+    }
+
     /// How the runs went that have ended since then and whose prompt had a memory or skill from this source, and how those
     /// from which one was left out. A run of which both is true counts on both sides, and once on each. One that has found
     /// by itself what was left out counts on neither.
@@ -88,4 +163,25 @@ impl Store {
         let with = Counts { good: row.good, bad: row.bad };
         Ok((with, Counts { good: row.good_without, bad: row.bad_without }))
     }
+}
+
+/// As [`Store::usefulness`] counts. A use is one that says something for the memory or against it.
+async fn uses(db: &mut SqliteConnection, memory: i64, rule: &Rule) -> Result<Uses, Error> {
+    let row = sqlx::query!(
+        r#"WITH used AS (
+             SELECT r.id, e.relied AND r.verdict = 'met' AS good,
+                    CASE WHEN e.misled THEN 1.0 WHEN e.relied AND r.verdict = 'not_met' THEN 0.5 ELSE 0.0 END AS bad,
+                    r.verdict_source IN ('owner','code') AS is_exact
+             FROM effects e CROSS JOIN runs r ON r.id = e.run_id
+             WHERE e.kind = 'memory' AND e.item = ?1 AND r.verdict <> 'unknown' AND e.run_id > (
+               SELECT COALESCE(MAX(measured ->> 'last_run'), 0) FROM acts WHERE loop = 'memories' AND item = ?1))
+           SELECT COUNT(*) AS "uses!: u32", COALESCE(SUM(good), 0) AS "good!: f64", COALESCE(SUM(bad), 0) AS "bad!: f64",
+                  COUNT(*) FILTER (WHERE is_exact) AS "exact!: u32", COALESCE(MAX(id), 0) AS "last_run!: i64"
+           FROM used WHERE good OR bad > 0"#,
+        memory
+    );
+    let row = row.fetch_one(db).await?;
+    let rates = Rates::together(&[(Rates::EXACT, row.exact), (Rates::ASSUMED, row.uses - row.exact)]);
+    let measured = rule.measured(row.uses, Counts { good: row.good, bad: row.bad }, rates);
+    Ok(Uses { measured, last_run: row.last_run })
 }

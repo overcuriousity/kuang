@@ -1,15 +1,38 @@
 //! When a loop acts. The starting values that decide this stand here, as data, so that saved ones can take their place.
 //! Those of what is measured, such as how many runs are asked about on a day, stand with what measures it.
 
+use serde::Serialize;
+
 use super::odds::{Counts, Rates, below, line_seen};
 
-/// What a loop does once its rule holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a loop does, as it is saved too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
 pub enum Act {
     /// Takes a memory out of use.
     Retire,
     /// Puts another version of a skill in use: an earlier one that is better, or else a revision.
     Replace,
+    /// Asks for more certainty before something is saved from a source.
+    Stricter,
+    /// Takes one step of that back.
+    Looser,
+    /// Leaves a task as it is for now.
+    Continue,
+    /// Gives a task another text.
+    Rewrite,
+    Pause,
+}
+
+/// What a rule was asked with and how certain that makes it, as it is saved with the act.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Measured {
+    pub uses: u32,
+    pub good: f64,
+    pub bad: f64,
+    /// Moved by the errors of whoever has judged.
+    pub line: f64,
+    pub certainty: f64,
 }
 
 /// Acts once it is certain enough that the true share of good outcomes is below the line.
@@ -29,7 +52,17 @@ impl Rule {
     /// `uses` is not always the sum of the counts, because an outcome can count half. `rates` are those of whoever
     /// has judged the outcomes.
     pub fn holds(&self, uses: u32, counts: Counts, rates: Rates) -> bool {
-        uses >= self.fewest && below(counts.good, counts.bad, line_seen(self.line, rates)) >= self.certainty
+        self.is_met(&self.measured(uses, counts, rates))
+    }
+
+    /// As for [`Rule::holds`].
+    pub fn measured(&self, uses: u32, Counts { good, bad }: Counts, rates: Rates) -> Measured {
+        let line = line_seen(self.line, rates);
+        Measured { uses, good, bad, line, certainty: below(good, bad, line) }
+    }
+
+    pub fn is_met(&self, measured: &Measured) -> bool {
+        measured.uses >= self.fewest && measured.certainty >= self.certainty
     }
 }
 
@@ -53,6 +86,19 @@ pub const SOURCE_CERTAINTY: f64 = 0.9;
 
 /// How far that threshold moves each time.
 pub const SOURCE_STEP: f64 = 0.1;
+
+/// It moves so many times at most. After that, nearly nothing would be saved from the source any more, and nothing could
+/// show that it has become better.
+pub const SOURCE_MOST_STEPS: u32 = 3;
+
+/// With fewer runs on one of the sides there is nothing to compare.
+pub const SOURCE_FEWEST: u32 = 4;
+
+/// The runs of so many days are compared.
+pub const SOURCE_DAYS: u32 = 28;
+
+/// How often they are.
+pub const SOURCE_REST_HOURS: u32 = 24;
 
 /// A task is paused after so many failed runs in a row.
 pub const TASK_FAILED_IN_A_ROW: u32 = 5;

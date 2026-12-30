@@ -112,7 +112,7 @@ pub(super) async fn log(st: &AppState, ctx: &Ctx, area: Area, from: Option<i64>)
             None if change.by == Source::Update && change.what == What::Approved => {
                 "Put in use by the update".to_owned()
             }
-            None => format!("{} by {}", verb(change.what), who(change.by)),
+            None => format!("{} by {}", done_by(change.what, change.by), who(change.by)),
         },
         created: shown(change.created_at, &st.settings.timezone, "%Y-%m-%d %H:%M"),
         run: change.run_id,
@@ -170,6 +170,11 @@ fn verb(what: What) -> &'static str {
     }
 }
 
+/// As [`verb`], with the word for what only a loop does.
+fn done_by(what: What, by: Source) -> &'static str {
+    if by == Source::Regulator && what == What::Deleted { "Retired" } else { verb(what) }
+}
+
 fn who(by: Source) -> &'static str {
     match by {
         Source::Owner => "you",
@@ -179,6 +184,7 @@ fn who(by: Source) -> &'static str {
         Source::Import => "an import",
         Source::Update => "the update",
         Source::Judge => "a judge",
+        Source::Regulator => "Kuang, by how its runs went",
     }
 }
 
@@ -195,6 +201,7 @@ pub(super) fn origin(source: Source) -> &'static str {
         Source::Import => "Imported",
         Source::Update => "From the update",
         Source::Judge => "From a judge",
+        Source::Regulator => "From a loop",
     }
 }
 

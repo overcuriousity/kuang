@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT item FROM to_weigh WHERE loop = ? ORDER BY item LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "item",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "to_weigh",
+            "name": "item"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6064f7a5a2facce072527690b2106f80201cf6648436ea6c02f6b8a55b164d0d"
+}

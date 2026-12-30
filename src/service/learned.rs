@@ -51,6 +51,8 @@ pub struct MemoryDetail {
     pub instead_of: Vec<Memory>,
     /// The merge that has put it there. Undoing that brings them back.
     pub merge: Option<i64>,
+    /// A loop has taken it out of use, because it harmed more often than it helped.
+    pub is_retired: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -203,10 +205,12 @@ impl Service {
         let ids: Vec<i64> = memories.iter().map(|memory| memory.id).collect();
         let (gone, merges) = (self.parts.store.replaced_by(&ids).await?, self.parts.store.merges_into(&ids).await?);
         let found_in = self.parts.store.found_in(&ids).await?;
+        let retired = self.parts.store.retired_among(&ids).await?;
         let detail = |memory: Memory| MemoryDetail {
             found_in: found_in.iter().find(|place| place.memory == memory.id).cloned(),
             instead_of: gone.iter().filter(|gone| gone.replaced_by == Some(memory.id)).cloned().collect(),
             merge: merges.iter().find(|merge| merge.memory == memory.id).map(|merge| merge.change),
+            is_retired: retired.contains(&memory.id),
             memory,
         };
         Ok(memories.into_iter().map(detail).collect())

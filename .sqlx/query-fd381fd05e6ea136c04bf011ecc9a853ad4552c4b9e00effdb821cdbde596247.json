@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO acts (loop, item, act, measured, change_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "fd381fd05e6ea136c04bf011ecc9a853ad4552c4b9e00effdb821cdbde596247"
+}

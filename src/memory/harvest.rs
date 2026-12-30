@@ -163,8 +163,11 @@ impl Harvest {
             // Nothing in it is from outside, so what looks like a mark is none.
             let decided = decider.ask(&without_marks(&text), &asked.collect::<Vec<_>>(), left).await;
             for (fact, decided) in facts.iter_mut().zip(decided.chunks(MATTERS.len())) {
-                let decided = decided.iter().flatten();
-                fact.judged = decided.map(|decided| decider.judged(decided.clone())).collect();
+                fact.judged.clear();
+                for decided in decided.iter().flatten() {
+                    let decided = decider.for_source(Source::Harvest, decided.clone()).await;
+                    fact.judged.push(decider.judged(decided));
+                }
                 fact.is_kept = fact.judged.iter().all(|judged| judged.decided.is_yes());
             }
         }

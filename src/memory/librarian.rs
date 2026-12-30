@@ -21,6 +21,7 @@ use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
 use crate::error::Error;
 use crate::evolution::effects::{EffectParts, Effects};
+use crate::evolution::loops::memories::{Memories, Sources};
 use crate::evolution::verdicts::{VerdictParts, Verdicts};
 use crate::llm::LlmError;
 use crate::service::ServiceParts;
@@ -165,6 +166,12 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
         if settings.memory.enabled {
             let (decider, redactor) = (parts.decider.clone(), parts.redactor.clone());
             jobs.push(boxed(Effects::new(EffectParts { store: store.clone(), decider, redactor, owner })));
+        }
+    }
+    if settings.evolution.enabled && settings.memory.enabled {
+        jobs.push(boxed(Memories::new(store.clone())));
+        if settings.decision.as_ref().is_some_and(|decision| decision.active) {
+            jobs.push(boxed(Sources::new(store.clone())));
         }
     }
     if kinds.contains(&Indexed::Message) {

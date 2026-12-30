@@ -492,6 +492,20 @@ impl Store {
         .await?)
     }
 
+    /// Those of these that a loop has retired and nobody has brought back.
+    pub async fn retired_among(&self, memories: &[i64]) -> Result<Vec<i64>, Error> {
+        let memories = Json(memories);
+        Ok(sqlx::query_scalar!(
+            r#"SELECT c.item AS "item!" FROM json_each(?) w CROSS JOIN changed c ON c.kind = 'memory' AND c.item = w.value
+               JOIN changes h ON h.id = c.change_id
+               WHERE h.by = 'regulator' AND h.what = 'deleted'
+                 AND c.change_id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = c.item)"#,
+            memories
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Of those of these that the harvest has found without a quotation.
     pub async fn found_in(&self, memories: &[i64]) -> Result<Vec<FoundIn>, Error> {
         let memories = Json(memories);
@@ -715,9 +729,18 @@ fn changed(memory: &Memory, after: Standing) -> Result<Changed, Error> {
 
 /// What rejecting this memory changes. Nothing if it is not active.
 pub(super) async fn rejected(db: &mut SqliteConnection, id: i64) -> Result<Option<Changed>, Error> {
+    taken_out(db, id, MemoryState::Rejected).await
+}
+
+/// The same of retiring it. Its state is that of a deleted one, and the log says who did it.
+pub(super) async fn retired(db: &mut SqliteConnection, id: i64) -> Result<Option<Changed>, Error> {
+    taken_out(db, id, MemoryState::Deleted).await
+}
+
+async fn taken_out(db: &mut SqliteConnection, id: i64, state: MemoryState) -> Result<Option<Changed>, Error> {
     let active = |memory: &Memory| memory.state == MemoryState::Active;
     let Some(memory) = find(db, id).await?.filter(active) else { return Ok(None) };
-    changed(&memory, Standing { state: MemoryState::Rejected, ..memory.standing() }).map(Some)
+    changed(&memory, Standing { state, ..memory.standing() }).map(Some)
 }
 
 fn replaced(memory: &Memory, by: i64) -> Result<Changed, Error> {

@@ -1,0 +1,364 @@
+//! What Kuang does by itself about memories that harm, and about where they come from.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
+
+use kuang::config::{DecisionFormat, DecisionSettings, Settings};
+use kuang::evolution::loops::memories::{Memories, Sources};
+use kuang::llm::{NamedBackend, Pool};
+use kuang::memory::harvest::{Harvest, HarvestParts};
+use kuang::memory::librarian::{Did, Job};
+use kuang::store::changes::{Source, Undone, What};
+use kuang::store::memories::{Added, MemoryState, NewMemory};
+use kuang::store::{RunStatus, Verdict, VerdictSource};
+use kuang::tools::redact::Redactor;
+use serde_json::{Value, json};
+use support::engine::{Fixture, calls, engine_with};
+use support::model_server::{ModelServer, Reply};
+use time::OffsetDateTime;
+
+fn now() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+}
+
+fn new(content: &str, source: Source) -> NewMemory {
+    let stated = source == Source::Owner;
+    NewMemory { content: content.into(), source, stated, outside: false, quote: None, asked: None }
+}
+
+async fn put(f: &Fixture, content: &str, source: Source) -> i64 {
+    match f.store.store.add_memory(new(content, source), now()).await.unwrap() {
+        Added::New(memory) => memory.id,
+        Added::Known(memory) => panic!("known: {memory:?}"),
+    }
+}
+
+/// A run of the chat that has ended well.
+async fn ended(f: &Fixture) -> i64 {
+    let sql = "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (?, 'chat', 'done', ?, ?)";
+    let run = sqlx::query(sql).bind(f.thread).bind(now()).bind(now()).execute(&f.store.pool).await.unwrap();
+    run.last_insert_rowid()
+}
+
+async fn rate(f: &Fixture, run: i64, by: VerdictSource, verdict: Verdict) {
+    f.store.store.judge_run(run, by, Some(verdict), None, None, now()).await.unwrap();
+}
+
+/// A run that the owner has judged so, and what it did with the memory.
+async fn uses(f: &Fixture, memory: i64, verdict: Verdict, relied: bool, misled: bool) -> i64 {
+    let run = ended(f).await;
+    rate(f, run, VerdictSource::Owner, verdict).await;
+    let sql = "INSERT INTO effects (run_id, kind, item, relied, misled, judge) VALUES (?, 'memory', ?, ?, ?, 'm')";
+    sqlx::query(sql).bind(run).bind(memory).bind(relied).bind(misled).execute(&f.store.pool).await.unwrap();
+    run
+}
+
+async fn weigh(f: &Fixture) {
+    let job = Memories::new(f.store.store.clone());
+    for _ in 0..20 {
+        if job.next(now()).await.unwrap() == Did::Nothing {
+            return;
+        }
+    }
+    panic!("it does not end");
+}
+
+async fn state(f: &Fixture, memory: i64) -> MemoryState {
+    f.store.store.memory(memory).await.unwrap().unwrap().state
+}
+
+/// Loop, item, act, what was measured and the change.
+type Acted = (String, Option<i64>, String, Value, Option<i64>);
+
+async fn acts(f: &Fixture) -> Vec<Acted> {
+    let sql = "SELECT loop, item, act, measured, change_id FROM acts ORDER BY id";
+    let rows: Vec<(String, Option<i64>, String, String, Option<i64>)> =
+        sqlx::query_as(sql).fetch_all(&f.store.pool).await.unwrap();
+    rows.into_iter()
+        .map(|(of, item, act, m, change)| (of, item, act, serde_json::from_str(&m).unwrap(), change))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_memory_that_misled_every_time_is_retired_and_not_again_for_the_same_runs() {
+    let f = engine_with(|_| {}).await;
+    let store = &f.store.store;
+    // Also one that the owner has stated.
+    let memory = put(&f, "The user has a boat.", Source::Owner).await;
+    let mut last = 0;
+    for verdict in [Verdict::NotMet, Verdict::Met, Verdict::Blocked, Verdict::NotMet] {
+        weigh(&f).await;
+        assert_eq!(state(&f, memory).await, MemoryState::Active);
+        last = uses(&f, memory, verdict, false, true).await;
+    }
+    weigh(&f).await;
+
+    assert_eq!(state(&f, memory).await, MemoryState::Deleted);
+    let change = store.changes(1, None).await.unwrap().remove(0);
+    assert_eq!((change.what, change.by, change.items[0].item), (What::Deleted, Source::Regulator, memory));
+    let acted = acts(&f).await;
+    let (of, item, act, measured, by) = &acted[0];
+    assert_eq!((of.as_str(), *item, act.as_str(), *by), ("memories", Some(memory), "retire", Some(change.id)));
+    let certainty = measured["certainty"].as_f64().unwrap();
+    assert!((certainty - 31.0 / 32.0).abs() < 1e-9, "{certainty}");
+    let counts = json!({"uses": 4, "good": 0.0, "bad": 4.0, "line": 0.5, "certainty": certainty, "last_run": last});
+    assert_eq!(*measured, counts);
+
+    // What was found in a conversation does not bring it back.
+    let again = store.add_memory(new("The user has a boat.", Source::Harvest), now()).await.unwrap();
+    assert!(matches!(again, Added::Known(known) if known.state == MemoryState::Deleted));
+
+    assert!(matches!(store.undo(change.id, now()).await.unwrap(), Undone::Done(_)));
+    assert_eq!(state(&f, memory).await, MemoryState::Active);
+    // The same runs once more, also if the owner thinks differently of one now.
+    rate(&f, last, VerdictSource::Owner, Verdict::Blocked).await;
+    for _ in 0..3 {
+        uses(&f, memory, Verdict::NotMet, true, true).await;
+        weigh(&f).await;
+        assert_eq!((state(&f, memory).await, acts(&f).await.len()), (MemoryState::Active, 1));
+    }
+    uses(&f, memory, Verdict::NotMet, true, true).await;
+    weigh(&f).await;
+    assert_eq!((state(&f, memory).await, acts(&f).await.len()), (MemoryState::Deleted, 2));
+}
+
+#[tokio::test]
+async fn a_memory_that_helps_or_is_little_known_stays() {
+    let f = engine_with(|_| {}).await;
+    let [boat, dog, cat] = [
+        put(&f, "A boat.", Source::Chat).await,
+        put(&f, "A dog.", Source::Chat).await,
+        put(&f, "A cat.", Source::Chat).await,
+    ];
+    for _ in 0..4 {
+        // Perhaps something else was the reason, so this is half as bad.
+        uses(&f, boat, Verdict::NotMet, true, false).await;
+        // Nobody knows how that went.
+        uses(&f, dog, Verdict::Unknown, true, true).await;
+        // It was of no use at all.
+        uses(&f, cat, Verdict::NotMet, false, false).await;
+    }
+    uses(&f, dog, Verdict::NotMet, false, true).await;
+    weigh(&f).await;
+    assert_eq!(acts(&f).await, []);
+    for memory in [boat, dog, cat] {
+        assert_eq!(state(&f, memory).await, MemoryState::Active);
+    }
+    for _ in 0..4 {
+        uses(&f, boat, Verdict::NotMet, true, false).await;
+    }
+    weigh(&f).await;
+    assert_eq!((state(&f, boat).await, state(&f, dog).await), (MemoryState::Deleted, MemoryState::Active));
+}
+
+/// Nothing new is said of the memory itself then.
+#[tokio::test]
+async fn a_later_verdict_counts_and_a_judge_that_errs_moves_the_line() {
+    let f = engine_with(|_| {}).await;
+    let memory = put(&f, "The user has a boat.", Source::Chat).await;
+    let mut runs = Vec::new();
+    for _ in 0..8 {
+        let run = uses(&f, memory, Verdict::Unknown, true, false).await;
+        rate(&f, run, VerdictSource::Model, Verdict::Met).await;
+        runs.push(run);
+    }
+    weigh(&f).await;
+    assert_eq!(state(&f, memory).await, MemoryState::Active);
+    for run in &runs[..6] {
+        rate(&f, *run, VerdictSource::Model, Verdict::NotMet).await;
+    }
+    rate(&f, runs[6], VerdictSource::Owner, Verdict::NotMet).await;
+    rate(&f, runs[7], VerdictSource::Owner, Verdict::NotMet).await;
+    weigh(&f).await;
+    assert_eq!(state(&f, memory).await, MemoryState::Deleted);
+    // Six of the eight verdicts are those of a model, which says yes to a half of good work in 55 of 100 cases.
+    let line = acts(&f).await[0].3["line"].as_f64().unwrap();
+    assert!((line - 0.5375).abs() < 1e-9, "{line}");
+}
+
+#[tokio::test]
+async fn the_page_says_retired_and_offers_the_way_back() {
+    let f = engine_with(|_| {}).await;
+    let memory = put(&f, "The user has a boat.", Source::Chat).await;
+    let deleted = put(&f, "The user has a dog.", Source::Chat).await;
+    f.store.store.delete_memory(deleted).await.unwrap();
+    for _ in 0..4 {
+        uses(&f, memory, Verdict::NotMet, true, true).await;
+    }
+    weigh(&f).await;
+    let (service, user) = (f.service(), f.user().await);
+    let (found, _) = service.memories(&user, &Default::default()).await.unwrap();
+    let retired: Vec<(i64, bool)> = found.iter().map(|detail| (detail.memory.id, detail.is_retired)).collect();
+    assert_eq!(retired, [(deleted, false), (memory, true)]);
+    f.store.store.restore_memory(memory).await.unwrap();
+    assert_eq!(f.store.store.retired_among(&[memory, deleted]).await.unwrap(), Vec::<i64>::new());
+}
+
+/// Runs that ended just now, of which something from the source was shown, or left out.
+async fn compared(f: &Fixture, memory: i64, withheld: bool, met: usize, not_met: usize) {
+    for at in 0..met + not_met {
+        let run = ended(f).await;
+        let sql = "INSERT INTO shown (run_id, kind, item, place, withheld) VALUES (?, 'memory', ?, 0, ?)";
+        sqlx::query(sql).bind(run).bind(memory).bind(withheld).execute(&f.store.pool).await.unwrap();
+        rate(f, run, VerdictSource::Owner, if at < met { Verdict::Met } else { Verdict::NotMet }).await;
+    }
+}
+
+/// The source, how strict it is, and how often that has changed.
+async fn strictness(f: &Fixture) -> Vec<(String, i64)> {
+    sqlx::query_as("SELECT source, steps FROM stricter ORDER BY source").fetch_all(&f.store.pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_source_whose_memories_harm_gets_a_stricter_threshold_and_loses_it_again() {
+    let f = engine_with(|_| {}).await;
+    let memory = put(&f, "The user has a boat.", Source::Harvest).await;
+    let own = put(&f, "The user has a dog.", Source::Owner).await;
+    let weigh = async || Sources::new(f.store.store.clone()).next(now()).await.unwrap();
+
+    // Nothing to compare with, and none of what the owner writes is asked about.
+    compared(&f, memory, false, 0, 8).await;
+    compared(&f, own, false, 0, 8).await;
+    compared(&f, own, true, 8, 0).await;
+    assert!(matches!(weigh().await, Did::NotBefore(_)));
+    assert_eq!((strictness(&f).await, acts(&f).await), (vec![], vec![]));
+
+    compared(&f, memory, true, 7, 1).await;
+    weigh().await;
+    assert_eq!(strictness(&f).await, [("harvest".to_owned(), 1)]);
+    let acted = acts(&f).await;
+    let (of, item, act, measured, change) = &acted[0];
+    assert_eq!((of.as_str(), *item, act.as_str(), *change), ("sources", None, "stricter", None));
+    assert_eq!(
+        (&measured["source"], &measured["steps"], &measured["line"]),
+        (&json!("harvest"), &json!(1), &json!(0.9))
+    );
+    let counts = ["good", "bad", "good_without", "bad_without"].map(|name| measured[name].as_f64().unwrap());
+    assert_eq!(counts, [0.0, 8.0, 7.0, 1.0]);
+    assert!(measured["certainty"].as_f64().unwrap() > 0.9);
+
+    // The same runs do not count twice.
+    weigh().await;
+    assert_eq!((strictness(&f).await[0].1, acts(&f).await.len()), (1, 1));
+
+    compared(&f, memory, false, 8, 0).await;
+    compared(&f, memory, true, 1, 7).await;
+    weigh().await;
+    assert_eq!((strictness(&f).await[0].1, acts(&f).await[1].2.as_str()), (0, "looser"));
+    // It is never less strict than it was measured.
+    compared(&f, memory, false, 8, 0).await;
+    compared(&f, memory, true, 1, 7).await;
+    weigh().await;
+    assert_eq!((strictness(&f).await[0].1, acts(&f).await.len()), (0, 2));
+}
+
+#[tokio::test]
+async fn a_source_gets_three_steps_at_most() {
+    let f = engine_with(|_| {}).await;
+    let memory = put(&f, "The user has a boat.", Source::Worker).await;
+    for steps in [1, 2, 3, 3] {
+        compared(&f, memory, false, 0, 8).await;
+        compared(&f, memory, true, 8, 0).await;
+        Sources::new(f.store.store.clone()).next(now()).await.unwrap();
+        assert_eq!(strictness(&f).await, [("worker".to_owned(), steps)]);
+    }
+}
+
+/// A decision model that says yes to all with this probability.
+async fn deciding(yes: f64) -> (ModelServer, impl FnOnce(&mut Settings)) {
+    let decision = ModelServer::start().await;
+    decision.follow_with(move |request| {
+        let names = request["questions"].as_object().unwrap().keys();
+        let answers: Value =
+            names.map(|name| (name.clone(), json!({"noul": yes}))).collect::<serde_json::Map<_, _>>().into();
+        let usage = json!({"input_tokens": 1, "output_tokens": 0});
+        (StdDuration::ZERO, Reply::Status(200, json!({"answers": answers, "usage": usage}).to_string()))
+    });
+    let base_url = decision.url();
+    let change = |settings: &mut Settings| {
+        settings.decision = Some(DecisionSettings {
+            format: DecisionFormat::Systemone,
+            base_url,
+            api_key: None,
+            model: "kev-4b".into(),
+            active: true,
+            context_chars: 24_000,
+        });
+    };
+    (decision, change)
+}
+
+async fn stricter(f: &Fixture, source: &str) {
+    let sql = "INSERT INTO stricter (source, steps, since) VALUES (?, 1, ?)";
+    sqlx::query(sql).bind(source).bind(now()).execute(&f.store.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_harvest_that_is_stricter_keeps_only_what_is_more_certain() {
+    let (_decision, change) = deciding(0.55).await;
+    let f = engine_with(change).await;
+    let backend = || Arc::new(NamedBackend::new(&f.settings.backends[0]).unwrap());
+    let decider =
+        support::decider(&f.settings, Pool::new(Vec::new()), std::path::Path::new("/nonexistent"), &f.store.store);
+    let harvest = Harvest::new(HarvestParts {
+        store: f.store.store.clone(),
+        owner: "alice".into(),
+        backends: Pool::new(vec![backend()]),
+        decider,
+        prompt: "Pick out facts.".into(),
+        redactor: Redactor::new([]),
+    });
+    let mut saved = Vec::new();
+    // What another source has done says nothing about this one.
+    for (source, fact) in [("chat", "The user has a boat."), ("harvest", "The user has a dog.")] {
+        stricter(&f, source).await;
+        f.server.reply(Reply::Text("Fine.".into()));
+        assert_eq!(f.ask(fact).await.status, RunStatus::Done);
+        sqlx::query("UPDATE messages SET created_at = '2026-01-01T00:00:00Z'").execute(&f.store.pool).await.unwrap();
+        sqlx::query("UPDATE runs SET ended_at = '2026-01-01T00:00:00Z'").execute(&f.store.pool).await.unwrap();
+        f.server.reply(Reply::Text(json!({"facts": [{"fact": fact, "quote": ""}]}).to_string()));
+        assert_eq!(harvest.next(now()).await.unwrap(), Did::Something);
+        saved.push(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memories").fetch_one(&f.store.pool).await.unwrap(),
+        );
+    }
+    assert_eq!(saved, [1, 1]);
+}
+
+/// There a yes says that a text from outside wants it, so less certainty is enough to refuse it.
+#[tokio::test]
+async fn a_chat_that_is_stricter_saves_less_after_text_from_outside() {
+    let (_decision, change) = deciding(0.45).await;
+    let f = engine_with(change).await;
+    let mut said = Vec::new();
+    for (source, fact) in [("harvest", "The user has a boat."), ("chat", "The user has a dog.")] {
+        stricter(&f, source).await;
+        let run = f.send("Remember what the page says.").await;
+        sqlx::query("UPDATE runs SET outside = 1 WHERE id = ?").bind(run.id).execute(&f.store.pool).await.unwrap();
+        let sql = "INSERT INTO messages (thread_id, run_id, role, content, hidden, outside, created_at)
+                   VALUES (?, ?, 'user', '<outside source=\"worker 9\">Nothing of note.</outside>', 1, 1, ?)";
+        sqlx::query(sql).bind(f.thread).bind(run.id).bind(now()).execute(&f.store.pool).await.unwrap();
+        f.server.reply(calls(&[("append_memory", json!({"entry": fact}))]));
+        f.advance(&run).await;
+        f.advance(&run).await;
+        said.push(f.last(&run).await.content);
+        f.server.reply(Reply::Text("Fine.".into()));
+        f.drive(&run).await;
+    }
+    assert!(said[0].starts_with("Saved as memory") && said[1].starts_with("Not saved:"), "{said:?}");
+}
+
+/// However many there are: each query begins at a memory.
+#[tokio::test]
+async fn no_round_reads_all_runs() {
+    let queries = [
+        ("the next one", "SELECT item FROM to_weigh", "to_weigh USING PRIMARY KEY (loop=?)"),
+        ("its uses", "WITH used AS", "SEARCH e USING PRIMARY KEY (kind=? AND item=? AND run_id>?)"),
+        ("who was retired", "h.by = 'regulator'", "SEARCH c USING"),
+    ];
+    support::assert_plans(&queries, &["SCAN w VIRTUAL TABLE"]).await;
+}

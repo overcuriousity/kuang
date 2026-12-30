@@ -21,6 +21,17 @@ impl Rates {
 
     /// Of any other judge, as long as its own are not known.
     pub const ASSUMED: Self = Self { accepts_good: 0.9, catches_bad: 0.8 };
+
+    /// Of several judges together, each with how many outcomes it has judged.
+    pub fn together(judges: &[(Self, u32)]) -> Self {
+        let all: f64 = judges.iter().map(|(_, count)| f64::from(*count)).sum();
+        if all == 0.0 {
+            return Self::EXACT;
+        }
+        let mean =
+            |of: fn(&Self) -> f64| judges.iter().map(|(rates, count)| of(rates) * f64::from(*count)).sum::<f64>() / all;
+        Self { accepts_good: mean(|rates| rates.accepts_good), catches_bad: mean(|rates| rates.catches_bad) }
+    }
 }
 
 /// P(p < `line`) for p ~ Beta(1 + `good`, 1 + `bad`), so without any count each share is equally likely.
@@ -193,6 +204,14 @@ mod tests {
     fn a_judge_that_errs_moves_the_line() {
         assert!((line_seen(0.5, Rates { accepts_good: 0.9, catches_bad: 0.8 }) - 0.55).abs() < 1e-12);
         assert!((line_seen(0.3, Rates::EXACT) - 0.3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn several_judges_weigh_as_much_as_they_have_judged() {
+        let rates = Rates::together(&[(Rates::EXACT, 1), (Rates::ASSUMED, 3)]);
+        assert!((rates.accepts_good - 0.925).abs() < 1e-12 && (rates.catches_bad - 0.85).abs() < 1e-12, "{rates:?}");
+        assert_eq!(Rates::together(&[(Rates::EXACT, 2), (Rates::ASSUMED, 0)]), Rates::EXACT);
+        assert_eq!(Rates::together(&[]), Rates::EXACT);
     }
 
     #[test]

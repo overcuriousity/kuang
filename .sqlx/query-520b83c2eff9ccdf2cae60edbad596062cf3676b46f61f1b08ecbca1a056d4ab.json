@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT steps AS \"steps: u32\" FROM stricter WHERE source = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "steps: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "stricter",
+            "name": "steps"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "520b83c2eff9ccdf2cae60edbad596062cf3676b46f61f1b08ecbca1a056d4ab"
+}
