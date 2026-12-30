@@ -26,14 +26,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings # repo-specific
 
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install --yes ffmpeg # repo-specific
+      - run: ffmpeg -hide_banner -encoders | grep libopus # repo-specific
       - run: cargo test --workspace --locked
-      - run: cargo test --locked --features matrix --test matrix
+        env:
+          KUANG_NEEDS_FFMPEG: "1" # repo-specific
+
+  # Against a real homeserver, which runs only here. It is not on the runner before, so it is fetched by hash.
+  test-matrix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sh scripts/test-matrix.sh # repo-specific
 
   # The filter of system calls differs from that of x86_64. The sandbox needs Linux 6.12; on an older
   # kernel the tests fail and say so.
@@ -105,19 +119,9 @@ jobs:
           name: ${{ env.BIN }}-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/${{ env.BIN }}
           if-no-files-found: error
-      # The binary does not start the Matrix channel yet, so the linker drops it; the test binary keeps it.
-      - run: cargo zigbuild --release --locked --features matrix --target ${{ matrix.target }} --bin "$BIN" --test matrix
-      - name: Check that the Matrix builds are statically linked
+      - name: Check that the binary is statically linked # repo-specific
         run: |
-          dir="target/${{ matrix.target }}/release"
-          probe=$(find "$dir/deps" -maxdepth 1 -type f -executable -name 'matrix-*')
-          [ -n "$probe" ] || { echo "The Matrix test binary was not built."; exit 1; }
-          for bin in "$dir/$BIN" $probe; do
-            file "$bin"
-            file "$bin" | grep -Eq 'statically linked|static-pie linked'
-          done
-      - name: Run the static Matrix test
+          file "target/${{ matrix.target }}/release/$BIN"
+          file "target/${{ matrix.target }}/release/$BIN" | grep -Eq 'statically linked|static-pie linked'
+      - run: ./target/${{ matrix.target }}/release/"$BIN" --version # repo-specific
         if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: |
-          find target/x86_64-unknown-linux-musl/release/deps -maxdepth 1 -type f -executable -name 'matrix-*' |
-            while read -r probe; do "$probe"; done

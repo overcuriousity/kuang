@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use super::format::{Styled, cut_for_signal, styled};
 use super::{Arrived, Channel, ChannelName, ChatKind, Media, Part, SendError, State};
 use crate::background::looping::{Looping, guarded};
-use crate::beside_service::quoted;
+use crate::beside_service::{AS_THE_SERVICE, is_the_service, quoted};
 use crate::config::{self, TrustNewIdentities};
 use crate::error::Error;
 use crate::service::Service;
@@ -41,11 +41,13 @@ use held::{Held, Message};
 use rpc::{Complaint, End, NoResult, Process, Rpc, Said};
 use wire::{Doubt, Envelope, Failure, Given, Incoming, People, Person, Refusal, Status};
 
+pub(super) use rpc::clean;
+
 pub use rpc::become_program;
 
 const SIGNAL: ChannelName = ChannelName::Signal;
 /// Below the data directory.
-const FOLDER: &str = "signal";
+pub(super) const FOLDER: &str = "signal";
 /// Below the folder of `signal-cli`, which puts there what has come with messages.
 const ATTACHMENTS: &str = "attachments";
 /// How long the program may take until it answers for the first time. Java starts slowly on a small machine.
@@ -238,8 +240,7 @@ impl Inner {
 
     /// A command for `signal-cli` that the owner can copy.
     fn command(&self, rest: &str) -> String {
-        let (program, folder) = (self.config.command.display().to_string(), self.folder.display().to_string());
-        format!("{} --config {} -a {} {rest}", quoted(&program), quoted(&folder), self.config.account)
+        command_line(&self.config, &self.folder, is_the_service(), rest)
     }
 
     /// Of a group it is not always known who.
@@ -309,15 +310,9 @@ impl Inner {
     }
 
     fn why(&self, end: End, complaint: Option<Complaint>) -> String {
-        let program = self.config.command.display();
         match (complaint, end) {
-            (_, End::NotFound) => format!(
-                "The program {program} was not found; install signal-cli 0.14.9 or later, or set app.signal.command to \
-                 its path."
-            ),
-            (_, End::NotRunnable) => {
-                format!("The program {program} may not be run; check app.signal.command and its permissions.")
-            }
+            (_, End::NotFound) => not_found(&self.config.command),
+            (_, End::NotRunnable) => not_runnable(&self.config.command),
             (Some(Complaint::NotRegistered), _) => format!(
                 "The number {} is not registered with signal-cli; stop Kuang, register it with `{}` and `{}`, and start \
                  Kuang again.",
@@ -417,11 +412,8 @@ impl Inner {
                 return Err(Broken::Said(sentence.to_owned()));
             }
         };
-        // As in `0.14.12-SNAPSHOT`.
-        let digits = |part: &str| part.split(|c: char| !c.is_ascii_digit()).next().and_then(|part| part.parse().ok());
-        let numbers: Vec<u32> = version.split('.').map_while(digits).collect();
-        if !numbers.is_empty() && numbers[..] < OLDEST[..] {
-            return Err(Broken::Said(format!("signal-cli {version} is too old; install version 0.14.9 or later.")));
+        if let Some(sentence) = too_old(&version) {
+            return Err(Broken::Said(sentence));
         }
         self.ask_directory(rpc).await;
         match timeout(SETUP_LIMIT, rpc.call("subscribeReceive", json!({}))).await {
@@ -883,6 +875,34 @@ impl<'a> To<'a> {
             Self::Group(group) => json!({ "groupId": group }),
         }
     }
+}
+
+/// A command for `signal-cli` that the owner can copy. Whatever another user than the one of the service writes into the
+/// folder, the service cannot read.
+pub(super) fn command_line(config: &config::Signal, folder: &Path, of_service: bool, rest: &str) -> String {
+    let (program, folder) = (config.command.display().to_string(), folder.display().to_string());
+    let around = if of_service { format!("{AS_THE_SERVICE} ") } else { String::new() };
+    format!("{around}{} --config {} -a {} {rest}", quoted(&program), quoted(&folder), config.account)
+}
+
+pub(super) fn not_found(program: &Path) -> String {
+    format!(
+        "The program {} was not found; install signal-cli 0.14.9 or later, or set app.signal.command to its path.",
+        program.display()
+    )
+}
+
+pub(super) fn not_runnable(program: &Path) -> String {
+    format!("The program {} may not be run; check app.signal.command and its permissions.", program.display())
+}
+
+/// Nothing for a version that can be used, or cannot be read.
+pub(super) fn too_old(version: &str) -> Option<String> {
+    // As in `0.14.12-SNAPSHOT`.
+    let digits = |part: &str| part.split(|c: char| !c.is_ascii_digit()).next().and_then(|part| part.parse().ok());
+    let numbers: Vec<u32> = version.split('.').map_while(digits).collect();
+    let is_too_old = !numbers.is_empty() && numbers[..] < OLDEST[..];
+    is_too_old.then(|| format!("signal-cli {version} is too old; install version 0.14.9 or later."))
 }
 
 /// Also when it was there before with other permissions.

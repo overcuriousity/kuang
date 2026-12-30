@@ -62,13 +62,29 @@ The state directory holds the workspace too, which has no size limit, so each up
 
 The installer refuses to install an older version over a newer one ("downgrade from Y to X"), because an older binary would start on a newer database schema. It also stops with "already at X" for the same version if the service is healthy. `KUANG_FORCE=1` overrides both. If the installed version is not running or does not answer, the installer says so, then backs it up and updates it all the same.
 
-The check runs as root, outside the service. It uses the unit's `Environment=` lines, so drop-in overrides count. It does not read `EnvironmentFile=`, and a secret file it cannot read (such as one under `/run/credentials/`) is skipped. A setting that comes only from there is first tested when the service starts, and a failure then triggers the rollback. A `_FILE` variable for a setting that is not a secret, such as `KUANG__BIND_FILE`, must point at a file root can read, or the check fails.
+The check runs as root, outside the service. With Matrix or Signal in the config, it asks the homeserver whether it is there and `signal-cli` for its version. What is wrong with these is a warning and does not stop the update. It uses the unit's `Environment=` lines, so drop-in overrides count. It does not read `EnvironmentFile=`, and a secret file it cannot read (such as one under `/run/credentials/`) is skipped. A setting that comes only from there is first tested when the service starts, and a failure then triggers the rollback. A `_FILE` variable for a setting that is not a secret, such as `KUANG__BIND_FILE`, must point at a file root can read, or the check fails.
 
 After a rollback, the data the new version left is kept as `/var/lib/private/kuang.failed.<backup name>`; delete it by hand once you no longer need it.
 
 If the rollback itself fails, the installer leaves the service stopped and disabled and names the backup directory. To go back by hand, stop the service, then copy from a backup directory: `kuang` to the installed binary (`/usr/local/bin/kuang` by default, `<prefix>/bin/kuang` with `--prefix`), `kuang.service` to `/etc/systemd/system/`, and `state` to `/var/lib/private/kuang` (`cp -a`, after moving the current one aside). Then run `systemctl daemon-reload` and `systemctl enable --now kuang`.
 
+The keys of Matrix and Signal are in the state directory. After an older state is restored, messages that came in between may be impossible to read, and some may be answered again.
+
 An interrupted or failed first install is finished by running the same command again. Once the service runs or has data, that is an update.
+
+## What Kuang connects to
+
+Nothing but what you configure, and none of it through a proxy of the environment. Without an entry here, there is no connection.
+
+| Setting | Host |
+|---|---|
+| `app.backends`, `app.decision`, `app.memory.embeddings`, `app.transcription` | the one in `base_url`; for `provider = "anthropic"` without one, `api.anthropic.com` |
+| `app.search` | the one in `searxng_url`; with `duckduckgo = true` also `api.duckduckgo.com` |
+| `auth.oidc` | the issuer, and what that names; this one does follow `HTTPS_PROXY` |
+| `app.matrix` | the one in `homeserver`. It makes the connections to other homeservers |
+| `app.signal` | by way of `signal-cli`: `chat`, `storage`, `cdn`, `cdn2`, `cdn3`, `cdsi` and `svr2` below `signal.org` |
+
+The tool `fetch_url` also connects to the addresses that the model or a guest gives it, and commands to whatever they like; `[app.tools]` and `[app.sandbox]` turn these off. Without internet, a homeserver and a transcription server in your own network work, and Signal does not.
 
 ## Installer variables
 

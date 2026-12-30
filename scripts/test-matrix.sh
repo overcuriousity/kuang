@@ -1,11 +1,12 @@
 #!/bin/sh
 # Runs tests/matrix_live.rs against a real homeserver: Synapse from PyPI, in a temporary folder and on localhost only.
-# It is a tool for this test and is not shipped. Needs python3 with venv, and curl. KUANG_TEST_SYNAPSE_VERSION picks
-# another version. Arguments go to the tests, such as the name of one.
+# It is a tool for this test and is not shipped. Needs python3.12 or later with venv, and curl. Its version and those of
+# what it needs are in synapse-requirements.txt. Arguments go to the tests, such as the name of one.
 set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd)
-version=${KUANG_TEST_SYNAPSE_VERSION:-1.167.1}
+requirements=$here/scripts/synapse-requirements.txt
+version=$(sed -n 's/^matrix-synapse==\([^ ]*\).*/\1/p' "$requirements")
 work=$(mktemp -d /var/tmp/kuang-synapse.XXXXXX)
 control=$work/synapse
 trap '[ ! -x "$control" ] || "$control" stop; rm -rf "$work"' EXIT
@@ -13,7 +14,8 @@ trap 'exit 1' HUP INT TERM
 
 began=$(date +%s)
 python3 -m venv "$work/venv"
-"$work/venv/bin/pip" install --quiet --disable-pip-version-check "matrix-synapse==$version"
+"$work/venv/bin/pip" install --quiet --disable-pip-version-check \
+  --require-hashes --only-binary :all: -r "$requirements"
 port=$("$work/venv/bin/python" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 secret=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 url=http://127.0.0.1:$port

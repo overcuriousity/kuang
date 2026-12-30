@@ -106,6 +106,13 @@ base = ["local"]
         self.run(server).await
     }
 
+    /// As [`Server::start`], with one more variable.
+    pub async fn start_with(&self, name: &str, value: &str) -> Running {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_kuang"));
+        server.env_remove("INVOCATION_ID").env_remove("SYSTEMD_EXEC_PID").env(name, value);
+        self.run(server).await
+    }
+
     /// With what systemd gives to a service. `pid` is the process it has started, in the words of a shell that becomes
     /// the server and so keeps its own number.
     pub async fn start_under_systemd(&self, pid: &str) -> Running {

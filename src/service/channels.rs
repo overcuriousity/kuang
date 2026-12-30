@@ -198,6 +198,15 @@ impl Service {
         Ok([ChannelName::Matrix, ChannelName::Signal].map(|name| self.messenger(name)).into())
     }
 
+    /// The configured ones, and how each is.
+    pub(super) fn running(&self, user: &User) -> Result<Vec<(ChannelName, State)>, Error> {
+        let running = |messenger: Messenger| match messenger.setup {
+            Setup::Running(state) => Some((messenger.name, state)),
+            Setup::Missing(_) => None,
+        };
+        Ok(self.messengers(user)?.into_iter().filter_map(running).collect())
+    }
+
     fn messenger(&self, name: ChannelName) -> Messenger {
         let channel = self.channel(name);
         let setup = match &channel {

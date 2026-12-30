@@ -4,6 +4,7 @@ use serde::Deserialize;
 
 use super::Error;
 use super::config::Login;
+use super::connections::{state_in_words, title};
 use super::http::Server;
 use super::terminal::{Screen, one_line, safe_json};
 use crate::config::Checks;
@@ -21,6 +22,16 @@ struct Status {
     open_runs: u32,
     /// An older server says nothing of it.
     memory: Option<Learned>,
+    /// An older server says nothing of them.
+    #[serde(default)]
+    messengers: Vec<Messenger>,
+}
+
+#[derive(Deserialize)]
+struct Messenger {
+    name: String,
+    state: String,
+    about: Option<String>,
 }
 
 /// Each server says what it knows of it.
@@ -69,6 +80,10 @@ impl Status {
         lines.push(format!("Open runs: {}", self.open_runs));
         if let Some(Learned { memories, skills, waiting }) = self.memory {
             lines.push(format!("Memory: {}", in_words(memories, skills, waiting)));
+        }
+        for Messenger { name, state, about } in &self.messengers {
+            let about = about.as_ref().map(|about| format!(". {about}")).unwrap_or_default();
+            lines.push(format!("{}: {}{about}", title(name), state_in_words(state)));
         }
         lines.iter().map(|line| one_line(line) + "\n").collect()
     }

@@ -38,6 +38,14 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - The tool `send_file` gives you a file from the workspace, of up to 25 MB, in your own conversations. The chat page shows images and offers every other file as a download, `kuang chat` names each file and `kuang file` saves it. The API has `/files/{id}`, and a run lists its `files`. They are kept in `files` in the data directory, so include that in your backups. `send_file = "ask"` under `[app.tools]` asks you before each one.
 - A check asks whether an answer claims to have sent a file that was not sent.
 - `/memory` says how many memories and skills there are and whether search by meaning works, and `/rebuild-index` makes the search index again. After the update, earlier messages are indexed in the background.
+- Matrix: write to Kuang from any client, with encryption, in direct chats and in the rooms that you list. Kuang signs in with an account of its own, sets up cross-signing and a backup of its keys, and accepts invitations of people in your lists. `[app.matrix]` sets it up.
+- Signal, the same way, through the program `signal-cli` 0.14.9 or later, which you install yourself. `[app.signal]` sets it up.
+- In both, a chat that only you can read is as good as the web. Guests and groups get the chat, web search and web pages, and nobody else gets an answer. What has arrived is not lost when the server stops, and what cannot be sent is tried again for a day.
+- Verification of Kuang in Matrix by emoji. After it, only devices that you have signed are answered in encrypted chats.
+- A Connections page, and `kuang connections`: how the messengers are, their chats, the verification, and what was not sent, to send again or discard. The API has `/connections`. `/status`, `kuang status` and the status in the API have a line for each messenger that is set up.
+- Images from Matrix and Signal are shown to the model, if `images = true` is set for its backend. Other files are put into `inbox` in the workspace.
+- Voice messages from Matrix and Signal are transcribed by the server in `[app.transcription]`. `ffmpeg` makes a WAV of them first if it is installed.
+- `check-config` warns when `signal-cli`, its account, `ffmpeg` or the homeserver is missing.
 - The logo 况: in the top bar, as the icon of the browser tab and of a bookmark on the home screen, and in the terminal client.
 
 ### Changed
@@ -51,6 +59,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - A call that has ended well twice with the same result is refused the third time, and an answer that repeats an earlier one although something else was asked is corrected, unless you asked to have it again.
 - If something goes wrong after a correction, the run counts as done with its first answer. If the model may have done something by then, the run has failed, and says why.
 - A tool call that stands in full in a text from elsewhere does not run when the model repeats it, also if its characters are written in another way there.
+- The binary is larger, because it has Matrix in it. A build with `--no-default-features` leaves it out.
+- The systemd unit gives a stop 60 seconds.
 - `/new` also ends the workers of the conversation before.
 - The first start after the update takes a while on a large database, because it rewrites the tables of runs and messages.
 

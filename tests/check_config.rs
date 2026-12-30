@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -500,8 +501,121 @@ fn assert_each_refused(section: &str, cases: &[(&str, &str, &str)]) {
 #[test]
 fn a_messenger_needs_only_its_account_and_an_owner() {
     let dir = tempdir();
-    let out = run(dir.path(), &config("owner = \"alice\"", &format!("{BACKEND}{MATRIX}{SIGNAL}{TRANSCRIPTION}")));
+    // Nothing listens there.
+    let matrix = MATRIX.replace("https://matrix.example.org", "http://127.0.0.1:1");
+    let out = run(dir.path(), &config("owner = \"alice\"", &format!("{BACKEND}{matrix}{SIGNAL}{TRANSCRIPTION}")));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// The lines of a check that passes, each without `Warning: `.
+fn warnings(dir: &Path, app: &str) -> Vec<String> {
+    let out = run(dir, &config("owner = \"alice\"", &format!("{BACKEND}{app}")));
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{said}");
+    assert!(String::from_utf8(out.stdout).unwrap().starts_with("bind="));
+    said.lines().map(|line| line.strip_prefix("Warning: ").unwrap_or_else(|| panic!("{said}")).to_owned()).collect()
+}
+
+/// One that only knows its version and notes how it was called.
+fn signal_cli(dir: &Path, says: &str) -> String {
+    let program = dir.join("signal-cli");
+    let script = format!("#!/bin/sh\necho \"$*\" >>'{}'\n{says}\n", dir.join("calls").display());
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    SIGNAL.replace("[app.signal]", &format!("[app.signal]\ncommand = \"{}\"", program.display()))
+}
+
+fn register(dir: &Path, is_registered: bool) {
+    let folder = dir.join("data/signal/data");
+    std::fs::create_dir_all(&folder).unwrap();
+    let accounts =
+        r#"{"accounts":[{"path":"123","environment":"LIVE","number":"+4915112345678","uuid":null}],"version":2}"#;
+    std::fs::write(folder.join("accounts.json"), accounts).unwrap();
+    std::fs::write(folder.join("123"), format!("{{\"registered\":{is_registered}}}")).unwrap();
+}
+
+#[test]
+fn check_config_looks_for_signal_cli_and_its_account() {
+    let dir = tempdir();
+    let missing = SIGNAL.replace("[app.signal]", "[app.signal]\ncommand = \"no-signal-cli\"");
+    let unregistered = format!(
+        "The number +4915112345678 is not registered with signal-cli; register it with `signal-cli --config {} -a \
+         +4915112345678 register`. The README has more.",
+        dir.path().join("data/signal").display()
+    );
+    let found = warnings(dir.path(), &missing);
+    let not_found = "The program no-signal-cli was not found; install signal-cli 0.14.9 or later, or set \
+                     app.signal.command to its path.";
+    assert_eq!(found, [not_found.to_owned(), unregistered.replace("`signal-cli", "`no-signal-cli")]);
+
+    let app = signal_cli(dir.path(), "echo signal-cli 0.14.8");
+    let program = dir.path().join("signal-cli").display().to_string();
+    let unregistered = unregistered.replace("`signal-cli", &format!("`{program}"));
+    let old = "signal-cli 0.14.8 is too old; install version 0.14.9 or later.".to_owned();
+    assert_eq!(warnings(dir.path(), &app), [old, unregistered.clone()]);
+    assert!(!dir.path().join("data").exists());
+
+    register(dir.path(), false);
+    let app = signal_cli(dir.path(), "echo signal-cli 0.14.11");
+    assert_eq!(warnings(dir.path(), &app), [unregistered]);
+    register(dir.path(), true);
+    assert_eq!(warnings(dir.path(), &app), Vec::<String>::new());
+    let app = signal_cli(dir.path(), "echo no java >&2; exit 1");
+    assert_eq!(
+        warnings(dir.path(), &app),
+        [format!("{program} --version does not work; start it by hand to see why.")]
+    );
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(calls.lines().all(|call| call == "--version"), "{calls}");
+}
+
+#[tokio::test]
+#[cfg(feature = "matrix")]
+async fn check_config_asks_the_homeserver_without_signing_in() {
+    use std::io::{Read, Write};
+    let dir = tempdir();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let app = MATRIX.replace("https://matrix.example.org", &address);
+    let answers = [
+        ("200 OK", r#"{"versions":["v1.11"]}"#),
+        ("404 Not Found", "nothing"),
+        ("200 OK", "<html>"),
+        ("302 Found\r\nLocation: https://matrix.example.org", ""),
+    ];
+    let count = answers.len();
+    let server = std::thread::spawn(move || {
+        answers.map(|(status, body)| {
+            let mut stream = listener.accept().unwrap().0;
+            let mut request = [0; 4096];
+            let length = stream.read(&mut request).unwrap();
+            let answer =
+                format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(answer.as_bytes()).unwrap();
+            String::from_utf8_lossy(&request[..length]).into_owned()
+        })
+    });
+    let not_one = format!("{address} does not answer as a homeserver of Matrix does; check app.matrix.homeserver.");
+    assert_eq!(warnings(dir.path(), &app), Vec::<String>::new());
+    for _ in 1..count {
+        assert_eq!(warnings(dir.path(), &app), std::slice::from_ref(&not_one));
+    }
+    for request in server.join().unwrap() {
+        assert!(request.starts_with("GET /_matrix/client/versions HTTP/1.1\r\n"), "{request}");
+        assert!(!request.to_lowercase().contains("authorization") && !request.contains("kuang"), "{request}");
+    }
+    let gone =
+        format!("The homeserver {address} cannot be reached; check app.matrix.homeserver and the connection to it.");
+    assert_eq!(warnings(dir.path(), &app), [gone]);
+}
+
+#[test]
+fn check_config_looks_for_the_program_that_converts_recordings() {
+    let is_there = ["/usr/local/bin", "/usr/bin", "/bin"].iter().any(|dir| Path::new(dir).join("ffmpeg").exists());
+    let found = warnings(tempdir().path(), TRANSCRIPTION);
+    let missing = "The program ffmpeg was not found, so recordings are sent to the server as they have come, and not \
+                   every server can read them.";
+    assert_eq!(found, if is_there { vec![] } else { vec![missing.to_owned()] });
 }
 
 #[test]

@@ -8,6 +8,8 @@ use time::OffsetDateTime;
 use utoipa::openapi::{RefOr, Schema};
 use utoipa::{IntoParams, PartialSchema, ToSchema};
 
+use super::connections::StateView;
+use crate::channels::ChannelName;
 use crate::config::Checks;
 use crate::service::{self, RunDetail, Service, WorkerDetail};
 use crate::store::index::IndexStatus;
@@ -729,6 +731,16 @@ pub(super) struct StatusView {
     pub(super) open_runs: u32,
     /// Nothing for a guest, and when memory and skills are off.
     pub(super) memory: Option<IndexStatus>,
+    /// Those that are configured. Nothing for a guest.
+    pub(super) messengers: Vec<MessengerStatusView>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct MessengerStatusView {
+    pub(super) name: ChannelName,
+    pub(super) state: StateView,
+    /// What is wrong or what you may want to do.
+    pub(super) about: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -764,6 +776,10 @@ pub(super) struct ShellView {
 
 impl From<service::Status> for StatusView {
     fn from(s: service::Status) -> Self {
+        let messenger = |(name, health)| {
+            let (state, about) = StateView::of(health);
+            MessengerStatusView { name, state, about }
+        };
         let backend = |b: service::BackendStatus| BackendView { name: b.name, model: b.model, reachable: b.reachable };
         Self {
             version: s.version,
@@ -774,6 +790,7 @@ impl From<service::Status> for StatusView {
             context_size: s.context_size,
             open_runs: s.open_runs,
             memory: s.memory,
+            messengers: s.messengers.into_iter().map(messenger).collect(),
         }
     }
 }

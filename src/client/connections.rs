@@ -121,16 +121,24 @@ fn shown(connections: &Connections, page: &str) -> String {
     text
 }
 
+/// Of a messenger, as people write it.
+pub(super) fn title(name: &str) -> &str {
+    match name {
+        "matrix" => "Matrix",
+        "signal" => "Signal",
+        name => name,
+    }
+}
+
+pub(super) fn state_in_words(state: &str) -> &str {
+    if state == "failing" { "does not work" } else { state }
+}
+
 fn about(messenger: &Messenger, timezone: &str, page: &str) -> String {
-    let name = match messenger.name.as_str() {
-        "matrix" => "Matrix".to_owned(),
-        "signal" => "Signal".to_owned(),
-        name => one_line(name),
-    };
+    let name = one_line(title(&messenger.name));
     let state = match messenger.connected_since {
         Some(since) => format!("connected since {}", local(since, timezone)),
-        None if messenger.state == "failing" => "does not work".to_owned(),
-        None => one_line(&messenger.state),
+        None => one_line(state_in_words(&messenger.state)),
     };
     let mut lines = vec![format!("{name}: {state}")];
     lines.extend(messenger.about.as_deref().map(one_line));

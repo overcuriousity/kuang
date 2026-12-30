@@ -38,7 +38,7 @@ struct ConnectionsView {
 
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-enum StateView {
+pub(super) enum StateView {
     /// It is not configured.
     Off,
     Starting,
@@ -123,14 +123,27 @@ struct FailedView {
     failed_at: Option<OffsetDateTime>,
 }
 
+impl StateView {
+    /// With what is wrong or what the owner may want to do.
+    pub(super) fn of(health: Health) -> (Self, Option<String>) {
+        match health {
+            Health::Starting => (Self::Starting, None),
+            Health::Connected { hint, .. } => (Self::Connected, hint),
+            Health::Failing(sentence) => (Self::Failing, Some(sentence)),
+        }
+    }
+}
+
 impl From<Messenger> for MessengerView {
     fn from(messenger: Messenger) -> Self {
         let Messenger { name, setup, confirm_at, verification, chats } = messenger;
-        let (state, connected_since, about) = match setup {
-            Setup::Missing(sentence) => (StateView::Off, None, Some(sentence)),
-            Setup::Running(Health::Starting) => (StateView::Starting, None, None),
-            Setup::Running(Health::Connected { since, hint }) => (StateView::Connected, Some(since), hint),
-            Setup::Running(Health::Failing(sentence)) => (StateView::Failing, None, Some(sentence)),
+        let connected_since = match &setup {
+            Setup::Running(Health::Connected { since, .. }) => Some(*since),
+            _ => None,
+        };
+        let (state, about) = match setup {
+            Setup::Missing(sentence) => (StateView::Off, Some(sentence)),
+            Setup::Running(health) => StateView::of(health),
         };
         let verification = verification.unwrap_or_default();
         let people = verification.people.into_iter().map(|(address, trust)| PersonView { address, trust });

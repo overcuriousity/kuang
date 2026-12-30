@@ -51,6 +51,21 @@ pub fn become_program(parent: u32, command: &[OsString]) -> ExitCode {
     ExitCode::from(if error.kind() == ErrorKind::NotFound { NOT_FOUND } else { NOT_RUNNABLE })
 }
 
+/// Leaves only what the program needs in its environment, because that of Kuang can have secrets.
+pub(in crate::channels) fn clean(command: &mut Command, home: &Path) {
+    let inherited = |name| std::env::var_os(name);
+    command.env_clear();
+    command.env("PATH", inherited("PATH").unwrap_or_else(|| PATH.into()));
+    command.env("HOME", inherited("HOME").unwrap_or_else(|| home.into()));
+    // Java reads and writes in the encoding of the locale.
+    command.env("LANG", "C.UTF-8");
+    for name in ["JAVA_HOME", "TMPDIR"] {
+        if let Some(value) = inherited(name) {
+            command.env(name, value);
+        }
+    }
+}
+
 /// What the program has complained of, as far as something helps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Complaint {
@@ -87,18 +102,9 @@ pub(super) enum End {
 impl Process {
     /// `exe` is Kuang itself.
     pub fn start(exe: &Path, program: &Path, args: &[OsString], home: &Path) -> io::Result<Self> {
-        let inherited = |name| std::env::var_os(name);
         let mut command = Command::new(exe);
-        command.arg("signal-run").arg(std::process::id().to_string()).arg("--").arg(program).args(args).env_clear();
-        command.env("PATH", inherited("PATH").unwrap_or_else(|| PATH.into()));
-        command.env("HOME", inherited("HOME").unwrap_or_else(|| home.into()));
-        // Java reads and writes in the encoding of the locale.
-        command.env("LANG", "C.UTF-8");
-        for name in ["JAVA_HOME", "TMPDIR"] {
-            if let Some(value) = inherited(name) {
-                command.env(name, value);
-            }
-        }
+        command.arg("signal-run").arg(std::process::id().to_string()).arg("--").arg(program).args(args);
+        clean(&mut command, home);
         // In a group of its own, so that a Ctrl+C for the server does not end it before its last lines are saved.
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
         let mut child = command.kill_on_drop(true).spawn()?;

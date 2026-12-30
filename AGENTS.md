@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Kuang is a cybernetically evolving inference harness with one owner, used through a web chat and a terminal client.
+Kuang is a cybernetically evolving inference harness with one owner, used through a web chat, a terminal client, Matrix and Signal.
 
 ## Rules
 
@@ -174,7 +174,9 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 - A messenger is a `Channel` and gives what it has received to `Service::arrived`, which drops what is from nobody in a list. After an error it has to give the same messages again.
 - `Inbox` (`src/channels/inbox.rs`) makes runs and answers to commands of `received`, `Courier` (`src/channels/courier.rs`) sends what is in `outbox`. Both work for 8 chats at once and for each chat in its order. Only `/stop`, `/allow` and `/deny` (`commands::overtakes`) do not wait while the first message of their chat has files or recordings to be fetched or transcribed: they have lanes of their own (`Store::overtaking`), so that a server that never answers cannot hold them. Both lanes can come to the same command, so it has to be harmless when it is done twice. Whoever adds something for them has to nudge them in the store.
 - What has waited in `outbox` for more than a week (`FORGOTTEN`) is not sent by itself, so that a messenger that comes back after months does not flood its chats. It waits on the Connections page.
-- `src/service/channels.rs` is what the owner can do with all this. It knows the messengers that run from `Service::attach`; whoever starts or stops them calls that.
+- `Messengers` (`src/channels/running.rs`) starts all of it after `Service::resume`, the courier also without any messenger, because `FORGOTTEN` counts from when it has found something. At the end the two loops stop first, so that it is noted what has gone, then the messengers, which still save what arrives, and then the runner. A stop has 60 seconds in the unit; what is added to it needs a limit of its own.
+- `src/service/channels.rs` is what the owner can do with all this. It knows the messengers that run from `Service::attach`.
+- What keeps a messenger from working is only a state with a sentence, and a warning of `check-config` (`src/channels/check.rs`), which reads and asks but changes and sends nothing. Neither stops the server or an update.
 - A field of a form must not be called like something that htmx calls on the form, such as `matches`, or the page no longer changes by itself.
 - `Channel::readers` is asked before each part that is sent and before typing is shown, because somebody can join at any time. The kind of a chat in the database only says who could read there at first.
 - What fails five times because of an error of Kuang itself is given up in both loops, or it would block its chat for good. The count is only in memory.
@@ -217,7 +219,8 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 - `cargo clippy --all-targets --all-features -- -D warnings`
 - `cargo sqlx prepare` after changing a query; commit `.sqlx/`.
 - `cargo deny check`
-- `scripts/test-matrix.sh` after changing `src/channels/matrix`: the ignored tests against a real Synapse, which it gets from PyPI.
+- `scripts/test-matrix.sh` after changing `src/channels/matrix`: the ignored tests against a real Synapse, which it gets from PyPI by the hashes in `scripts/synapse-requirements.txt`.
+- `KUANG_NEEDS_FFMPEG=1 cargo test --test voice` fails without `ffmpeg`; otherwise its tests are skipped then.
 
 ## Deviations
 
@@ -225,7 +228,7 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 |---|---|---|---|
 | INT-01 | Tasks deleted more than 30 days ago are no longer listed, but stay in the database. | Purging them comes with the nightly work of stage 6. | planned |
 | LAY-01 | The chat has a thread list and one column. Stage 1 has no rail, search, facets or inspector. | Nothing here would fill them yet. | planned |
-| OPS-22 | The unit does not set `MemoryDenyWriteExecute`. | Programs the agent runs, such as Node, need writable and executable memory. | accepted |
-| SEC-16 | `deny.toml` allows BSL-1.0 for the crate `xxhash-rust` only. | `matrix-sdk` depends on it, which the default feature `matrix` compiles. The owner allowed it; the licence is permissive. | planned |
+| OPS-22 | The unit does not set `MemoryDenyWriteExecute`. | Programs the agent runs, such as Node, and the Java of `signal-cli` need writable and executable memory. | accepted |
+| SEC-16 | `deny.toml` allows BSL-1.0 for the crate `xxhash-rust` only. | `matrix-sdk` depends on it, which the default feature `matrix` compiles. The owner allowed it; the licence is permissive. | accepted |
 | SEC-20 | The OIDC client in `oc-kit` v2026.12.2 follows `HTTPS_PROXY` from the environment. Every client of this repo is built with `no_proxy()`. | The client is built inside the kit, so the fix belongs there. | planned |
 | STK-10 | `jsonschema` stays at 0.20. | Later releases depend on `borrow-or-share`, whose licence MIT-0 is not on the list of SEC-16. | accepted |

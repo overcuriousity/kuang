@@ -46,7 +46,8 @@ use matrix_sdk_crypto::CollectStrategy;
 use oc_kit::identity::users;
 use serde_json::{Value, json};
 use support::engine::{Fixture, calls, engine_with};
-use support::model_server::Reply;
+use support::model_server::{ModelServer, Reply};
+use support::server::{Server, UNCHECKED};
 use tokio::task::JoinHandle;
 
 const PASSWORD: &str = "pw-of-the-live-test";
@@ -474,6 +475,41 @@ async fn encrypted_text_goes_both_ways_and_on_after_a_restart() {
     let id = UserId::parse(&kuang.id).unwrap();
     let devices = alice.client.encryption().get_user_devices(&id).await.unwrap();
     assert!(devices.devices().all(|device| device.is_cross_signed_by_owner()) && devices.devices().count() == 1);
+}
+
+/// As a program of its own, with everything else that it does.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn the_server_itself_answers_and_goes_on_after_a_restart() {
+    let (alice, id) = (Person::new("alice").await, register("kuang"));
+    let model = ModelServer::start().await;
+    let config = format!(
+        "{UNCHECKED}[app.matrix]\nhomeserver = '{}'\nuser_id = '{id}'\npassword = '{PASSWORD}'\nowners = ['{}']\n",
+        homeserver(),
+        alice.id
+    );
+    let server = Server::with(&model, &config).await;
+    let mut running = server.start().await;
+    let room = alice.room(&[&id], true, true).await;
+    alice.joined_by(&room, &id).await;
+    model.reply(Reply::Text("Hello Alice.".into()));
+    alice.say(&room, "Hello").await;
+    alice.reads("Hello Alice.").await;
+    model.reply(Reply::Text("I have read it.".into()));
+    let info = AttachmentInfo::File(BaseFileInfo { size: Some(5u32.into()) });
+    alice.attach(&room, "notes.txt", "text/plain", b"notes", info, "Read this").await;
+    alice.reads("I have read it.").await;
+    let messengers = server.ask("status", None).await["messengers"].clone();
+    assert_eq!(messengers, json!([{"name": "matrix", "state": "connected", "about": null}]));
+
+    assert!(Command::new("kill").arg(running.id().to_string()).status().unwrap().success());
+    let ended = tokio::task::spawn_blocking(move || running.wait().unwrap());
+    assert!(tokio::time::timeout(PATIENCE, ended).await.unwrap().unwrap().success());
+    model.reply(Reply::Text("Yes.".into()));
+    alice.say(&room, "Are you there?").await;
+    let _running = server.start().await;
+    alice.reads("Yes.").await;
+    assert_eq!((alice.count("Hello Alice."), alice.unread.load(Ordering::SeqCst)), (1, 0));
 }
 
 /// As many clients do it: the first message goes out right after the invitation.

@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 
+/// Whether a program is where the sandbox looks for it.
+pub(crate) fn is_installed(program: &str) -> bool {
+    child::PATH.split(':').any(|folder| std::path::Path::new(folder).join(program).is_file())
+}
+
 pub use policy::{Policy, Unavailable, unavailable, unconfinable};
 pub(crate) use run::KEEP;
 pub use run::{Finished, Sandbox};

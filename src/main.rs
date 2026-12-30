@@ -8,6 +8,8 @@ use std::time::Duration;
 use axum::Router;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
+use kuang::channels::check;
+use kuang::channels::running::Messengers;
 use kuang::channels::signal;
 use kuang::config::{APP, GUESTS, Settings};
 use kuang::config_file::{deployment, read, settings};
@@ -127,7 +129,7 @@ async fn start(cli: Cli) -> ExitCode {
 async fn run(cli: Cli) -> Result<ExitCode, Error> {
     let config = cli.config.as_deref();
     match cli.command.unwrap_or(Command::Serve) {
-        Command::CheckConfig => check_config(config).map(|()| ExitCode::SUCCESS),
+        Command::CheckConfig => check_config(config).await.map(|()| ExitCode::SUCCESS),
         Command::Serve => {
             // First, because a signal that comes before this ends the process as if it had crashed.
             let stopping = stop_on_signal(Hangup::Ends)?;
@@ -185,7 +187,7 @@ fn confinement(cfg: &OcConfig, settings: &Settings, config: Option<&Path>) -> Re
     policy::build(&settings.sandbox, &data.join("workspace"), &protected)
 }
 
-fn check_config(config: Option<&Path>) -> Result<(), Error> {
+async fn check_config(config: Option<&Path>) -> Result<(), Error> {
     let cfg = read(config, true)?;
     let settings = settings(&cfg)?;
     confinement(&cfg, &settings, config)?;
@@ -196,6 +198,10 @@ fn check_config(config: Option<&Path>) -> Result<(), Error> {
              create it with `{}`.",
             add_owner(&settings)
         );
+    }
+    let (data, of_service) = beside_service::data_of_server(&cfg, config);
+    for warning in check::warnings(&settings, &data, of_service).await {
+        eprintln!("Warning: {warning}");
     }
     println!("bind={}\npublic_url={}", cfg.bind, deployment(&cfg)?.origin);
     Ok(())
@@ -239,6 +245,8 @@ struct Ready {
     router: Router,
     service: Service,
     origin: String,
+    data: PathBuf,
+    exe: PathBuf,
     /// Held until the server has stopped; the port alone does not stop one that listens elsewhere.
     _lock: File,
 }
@@ -258,19 +266,20 @@ async fn prepare(config: Option<&Path>) -> Result<Ready, Error> {
     let policy = confinement(&cfg, &settings, config)?;
     let exe = std::env::current_exe()
         .map_err(|e| Error::Config(format!("The program file of Kuang cannot be found: {e}.")))?;
-    let sandbox = Sandbox::new(exe, policy, data.join("workspace"));
+    let sandbox = Sandbox::new(exe.clone(), policy, data.join("workspace"));
     let pool = db::open(&data).await?;
     owner_exists(&cfg, &settings, &pool).await?;
     let settings = Arc::new(settings);
     let service = app::service(&cfg, settings.clone(), &data, pool.clone(), sandbox)?;
     let (router, _) = app::build(&cfg, settings, pool, service.clone()).await?;
-    Ok(Ready { listener, router, service, origin, _lock: lock })
+    Ok(Ready { listener, router, service, origin, data, exe, _lock: lock })
 }
 
 async fn serve(ready: Ready, stopping: CancellationToken) -> Result<ExitCode, Error> {
-    let Ready { listener, router, service, origin, _lock } = ready;
+    let Ready { listener, router, service, origin, data, exe, _lock } = ready;
     // Only now, so that a start that fails has begun nothing.
     service.resume().await?;
+    let messengers = Messengers::start(service.clone(), &data, exe);
     tracing::info!("Listening on {origin}");
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     spawn_watchdog();
@@ -285,6 +294,7 @@ async fn serve(ready: Ready, stopping: CancellationToken) -> Result<ExitCode, Er
     }
     ending.cancel();
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
+    messengers.shutdown().await;
     service.shutdown().await;
     // Not for longer, because a page that follows a thread keeps its connection open.
     match tokio::time::timeout(LAST_REQUESTS, server).await {
@@ -349,6 +359,8 @@ mod tests {
         let blocks = blocks("toml");
         assert!(blocks.len() >= 3);
         for block in blocks {
+            // The service has it, and nothing here.
+            let block = block.replace("file:///run/credentials/kuang.service/matrix-password", "password");
             let app = block.parse::<toml::Table>().unwrap()["app"].clone();
             let settings: Settings = app.try_into().unwrap();
             if !settings.owner.is_empty() {

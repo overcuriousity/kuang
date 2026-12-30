@@ -1,10 +1,12 @@
 //! What Kuang and a messenger hand to each other.
 
+pub mod check;
 pub mod courier;
 pub mod format;
 pub mod inbox;
 #[cfg(feature = "matrix")]
 pub mod matrix;
+pub mod running;
 pub mod signal;
 mod typing;
 
@@ -300,6 +302,18 @@ pub enum MediaKind {
 pub enum Parcel {
     Text { markdown: String },
     File { file: i64, caption: String },
+}
+
+impl State {
+    /// For the status, which has no room for more.
+    pub fn in_words(&self) -> String {
+        match self {
+            Self::Starting => "starting".to_owned(),
+            Self::Connected { hint: None, .. } => "connected".to_owned(),
+            Self::Connected { hint: Some(hint), .. } => format!("connected. {hint}"),
+            Self::Failing(sentence) => format!("does not work. {sentence}"),
+        }
+    }
 }
 
 impl ChannelName {

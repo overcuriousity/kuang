@@ -462,6 +462,8 @@ async fn the_messengers_are_listed_with_what_the_owner_can_do() {
     let off = "Signal: off\n  Not set up. To write to Kuang from Signal, fill in [app.signal] in config.toml and start \
                Kuang again.\n";
     assert_eq!(said, format!("Matrix: starting\n{off}"));
+    let status = s.client.says(&["status"]).await;
+    assert!(status.ends_with("\nMatrix: starting\n") && !status.contains("Signal"), "{status}");
 
     let channel = FakeChannel::new(ChannelName::Matrix);
     let since = time::macros::datetime!(2026-12-29 10:00 UTC);
@@ -482,9 +484,12 @@ async fn the_messengers_are_listed_with_what_the_owner_can_do() {
         )
     );
     assert_eq!(channel.answers(), []);
+    let status = s.client.says(&["status"]).await;
+    assert!(status.ends_with("\nMatrix: connected. Look[2J at this.\n"), "{status}");
     let said = s.client.says(&["connections", "--json"]).await;
     assert_eq!(serde_json::from_str::<Value>(&said).unwrap(), s.json("/connections").await);
 
     s.client.login(&token(&s.app, "eve").await).await;
     assert!(s.client.fails(&["connections"]).await.contains("do not have access"));
+    assert!(!s.client.says(&["status"]).await.contains("Matrix"));
 }

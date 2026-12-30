@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::background::keeper::{Keeper, KeeperParts};
-use crate::channels::{Channel, ChannelName};
+use crate::channels::{Channel, ChannelName, State};
 use crate::checks::DecisionModel;
 use crate::commands::{self, Command, Input, TaskAction};
 use crate::config::{Checks, Settings};
@@ -90,6 +90,8 @@ pub struct Status {
     pub open_runs: u32,
     /// Nothing for a guest, and when memory and skills are off.
     pub memory: Option<IndexStatus>,
+    /// Those that are configured. None for a guest.
+    pub messengers: Vec<(ChannelName, State)>,
 }
 
 #[derive(Debug, Clone)]
@@ -771,6 +773,7 @@ impl Service {
             context_size,
             open_runs: parts.store.open_run_count(user.id).await?,
             memory: if self.is_owner(user) { self.index_status().await? } else { None },
+            messengers: if self.is_owner(user) { self.running(user)? } else { Vec::new() },
         })
     }
 
@@ -993,6 +996,9 @@ impl fmt::Display for Status {
         write!(f, "Open runs: {}", self.open_runs)?;
         if let Some(memory) = &self.memory {
             write!(f, "\nMemory: {}", memory.in_words())?;
+        }
+        for (name, state) in &self.messengers {
+            write!(f, "\n{}: {}", name.title(), state.in_words())?;
         }
         Ok(())
     }
