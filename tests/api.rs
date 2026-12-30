@@ -964,7 +964,7 @@ async fn hand_over(a: &App, user: i64) {
 #[tokio::test]
 async fn the_status_says_which_checks_are_on() {
     for (correct, line) in [(true, "of answers only"), (false, "of answers only, without corrections")] {
-        let checks = Checks { answers: true, workers: false, correct, learned: false };
+        let checks = Checks { answers: true, workers: false, correct, learned: false, afterwards: false };
         let a = app_with(OcConfig::default(), |s| s.checks = checks).await;
         let token = token(&a, "alice").await;
         let status = json(get(&a, "/api/v1/status", &token).await).await;

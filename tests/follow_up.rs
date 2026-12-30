@@ -403,7 +403,7 @@ async fn a_message_without_words_and_one_after_a_failure_are_not_asked_about() {
     let files = "<outside source=\"attachment\">[file a.pdf (application/pdf, 3 bytes), saved as in/a.pdf]</outside>";
     let next = j.write(files).await;
     j.answers(next, "I have it.").await;
-    assert!(j.f.store.store.end_run(next, RunStatus::Failed, Some("It broke.".into())).await.unwrap());
+    assert!(j.f.store.store.end_run(next, RunStatus::Failed, Some("It broke.")).await.unwrap());
     j.write("Thanks!").await;
     j.follow().await;
     assert!(j.judge.requests().is_empty());
