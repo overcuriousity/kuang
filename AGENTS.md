@@ -40,10 +40,8 @@ A memory is one fact about the owner. A skill is a procedure under a name, with 
 - The text of a memory or a version never changes. An edit or a merge adds a row and changes the states of the old ones, so a number always stands for the same text.
 - Only `record` (`src/store/changes.rs`) changes a state. In one transaction it sets the state, keeps the words of what is in use and writes one row of `changes` with the states before and after. Undoing needs nothing else, so whatever skips it cannot be undone and is found by no search. `Standing` is saved there as JSON, and a change of its form needs a migration.
 - A prompt has only `active` memories and the version in use of `active` skills, and that version is always an approved one: `record` refuses a change after which it would not be. The same text is never active twice.
-- A new memory is active at once and never `waiting`. One that waits is from before an update; the same text in a new memory takes its place. A judge is asked `planted` (`src/tools/planted.rs`) before a call saves a memory while outside content is in view. Yes saves nothing. No or no answer saves the model's text, with the mark `outside`. It is `stated` if `valid::quoted_in` has found its quotation in a message that the owner typed, but after outside content only if the judge said no: a page can come with a true quotation that has nothing to do with the entry.
-- A version of a skill that is `waiting` becomes approved only by the owner. These need no yes:
-  - what the owner writes;
-  - what a model saves while no outside content is in view, with more conditions, see below.
+- A new memory is active at once and never `waiting`. One that waits is from before an update; the same text in a new memory takes its place. A judge is asked `planted` (`src/tools/planted.rs`) before a call saves a memory or a skill while outside content is in view. Yes saves nothing. No or no answer saves the model's text, with the mark `outside`. It is `stated` if `valid::quoted_in` has found its quotation in a message that the owner typed, but after outside content only if the judge said no: a page can come with a true quotation that has nothing to do with the entry.
+- The same holds for a version of a skill: it is in use at once, whoever wrote it. One that waits is from before an update, and becomes approved by the owner or when the same text is saved again.
 - What a judge has said is in `decisions`, saved in the transaction of what it decided. A call that is made again after a kill may ask again, but saves nothing twice.
 - Whether outside content is in view is read when the call is carried out.
 - `stated` means that the owner said or wrote it. Such a memory is merged like any other, and undoing the merge brings it back. Automatic jobs do not bring back what was rejected, deleted or replaced (`Source::is_automatic`).
@@ -58,11 +56,11 @@ A memory is one fact about the owner. A skill is a procedure under a name, with 
 
 ### Skills
 
-- What is read is text that the model is meant to follow, and has no outside mark. That is why more of it waits. Hidden characters go when a version is saved (`valid::skill`), so that the owner approves what a model reads.
-- A draft always waits. Another version that the owner has not written waits if outside content was in view, if the version in use is the owner's, or if outside content went into the version in use or into one that the conversation has read. A chat and all of its workers are one conversation. The version in use stays meanwhile.
-- An approved version keeps `outside`. Reading it does not mark the run, but a call that is quoted from it does not run (`Store::versions_from_outside`), also once the approval is undone, and what is written after it waits and is `outside` too.
+- What is read is text that the model is meant to follow, and has no outside mark. Hidden characters go when a version is saved (`valid::skill`), so that the owner sees what a model reads.
+- A version is `outside` if outside content was in view, or, unless the owner wrote it, if such content went into the version in use or into one that the conversation has read. A chat and all of its workers are one conversation. The judge is only asked about content that is in view, because a skill that was read has no mark for it to go by.
+- A version keeps `outside`. Reading it does not mark the run, but a call that is quoted from it does not run (`Store::versions_from_outside`), also once the version is undone, and what is written after it is `outside` too.
 - When the owner saves the text that a model has saved, that version becomes the owner's. So the source of a version is part of its standing in the log.
-- A deleted skill that a new version brings back does not have its earlier text while that waits, and is deleted again if it is rejected.
+- A deleted skill that a new version brings back does not have its earlier text. If that version waits from before an update, the skill is deleted again when it is rejected.
 - The rate comes from `runs.verdict` alone, over the runs that have read the version in use and have not saved a newer one.
 - What a description in plain words is translated to may have no command, option, path or number that the description does not have (`src/tools/invented.rs`).
 
@@ -117,10 +115,13 @@ The merging (`src/memory/merge.rs`):
 The drafts (`src/memory/draft.rs`):
 
 - The view `confirmed_runs` says which runs were confirmed and what each was for. It cuts off what `objective` in `src/store/firing.rs` adds to the text of a task, at the first sentence of that. A change of this sentence concerns the view too.
-- A draft takes the newest confirmed run that at least two earlier ones are like. Runs of one task are alike; others are by their vectors or else by their words (`src/memory/alike.rs`), but one whose words are all in `COMMON`, such as "continue", is like no other.
-- Each run is in one draft at most (`draft_runs`), also when there was nothing to learn. A run that is like one of a draft of the last 90 days, or that has read a skill in use, is left out, or a daily task would ask the owner every three days.
+- A draft takes the newest confirmed run with at least three tool calls. Up to two earlier ones that are like it are shown to the model that writes. Runs of one task are alike; others are by their vectors or else by their words (`src/memory/alike.rs`), but one whose words are all in `COMMON`, such as "continue", is like no other.
+- The judge is asked `repeatable` and `new_skill` first, in one request about the newest run (`work` in `src/checks/evidence.rs`, in the form of `evals/matters.jsonl`). It sees the skills in use, the nearest first. Both have to be yes. Otherwise `Store::skip_draft` notes that run alone, also when there was no answer although the model is there. The answers are saved with whatever is saved about the runs next, so a draft that is tried again is not judged again.
+- A draft from a run that had outside content in view is asked `planted` before it is saved. Yes saves only the answer.
+- Each run is in one draft at most (`draft_runs`), also when there was nothing to learn. A run that is like one of a draft of the last 90 days, or that has read a skill in use, is left out, or a daily task would give a skill each day. One that is only noted because no judge answered (`failed` without a try) leaves nothing out.
+- At most 20 times on a UTC day a model is asked for a skill. A draft that a judge has said no to has no `backend` and does not count.
 - With embeddings, all drafts wait while any run that could be drafted from lacks its vector, because only that may say that the run is like one that was drafted from. Texts that the endpoint refuses do not count (`Doubts::left_out`). While the endpoint gives no answer, words decide about runs that ended more than a day ago (`Doubts::is_endpoint_gone`).
-- `Store::end_draft` checks again in its transaction, because the model was asked before it: whether all runs are still confirmed and in no other draft, and whether the owner has meanwhile deleted the skill of that name or one with that text, or rejected the text. Then nothing is written.
+- `Store::end_draft` checks again in its transaction, because the model was asked before it: whether all runs are still confirmed and in no other draft, and whether there is a skill of that name by now, deleted or not, or the owner has deleted one with that text or rejected the text. Then no skill is written.
 - `Compared` keeps what was found when runs were compared. It has to give what comparing all of them anew gives; its test does both.
 - What a draft is shown is made by `experience` in `src/checks/evidence.rs`, by the rules for judges.
 

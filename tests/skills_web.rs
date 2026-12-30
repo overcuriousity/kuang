@@ -190,7 +190,8 @@ async fn the_reason_for_waiting_is_the_one_that_holds() {
     }
     sqlx::query("UPDATE runs SET verdict = 'met'").execute(&g.a.st.pool).await.unwrap();
     let confirmed = runs.iter().rev().map(|run| Confirmed { run: *run, aim: "Clean up".into() });
-    let group = Group { owner: "alice".into(), runs: confirmed.collect(), draft: None, tries: 0 };
+    let (owner, confirmed) = ("alice".into(), confirmed.collect());
+    let group = Group { owner, runs: confirmed, draft: None, tries: 0, is_wanted: true, judged: Vec::new() };
     let text = kuang::memory::valid::skill("cleaning", "Cleans", "Sweep.").unwrap();
     let drafted = g.store.end_draft(&group, Some(text), "local", Usage::default(), now()).await.unwrap();
     assert!(matches!(drafted, Drafted::Saved(_)), "{drafted:?}");

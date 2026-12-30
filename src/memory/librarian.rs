@@ -182,6 +182,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             embedder: embedder.clone(),
             doubts,
             backends: parts.remembering.clone(),
+            decider: parts.decider.clone(),
             prompt: parts.prompts.draft.clone(),
             redactor: parts.redactor.clone(),
         })));

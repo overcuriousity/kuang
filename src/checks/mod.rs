@@ -8,8 +8,8 @@ mod questions;
 mod repeats;
 
 pub use decide::{Asked, Decided, Decider, Matter};
-pub(crate) use evidence::experience;
 pub use evidence::{Evidence, evidence, under_way};
+pub(crate) use evidence::{experience, work};
 pub(crate) use judge::decide;
 pub use judge::{DecisionModel, Judgement, Judges, likeliest};
 pub use questions::{Call, Facts, Wordings, correction, doubt};

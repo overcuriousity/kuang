@@ -106,7 +106,7 @@ pub fn evidence(
     Evidence(parts.into_iter().map(|(label, body)| Part { label: label.to_owned(), body }).collect())
 }
 
-/// What a model is given that is to learn from several runs: the lines about what is there already, then of each run what
+/// What a model is given that is to learn from one run or several: the lines about what is there already, then of each run what
 /// it was for and its calls, and last what is asked. No judge is given this, so it is no concern of [`FORM`].
 pub(crate) fn experience(
     known: Vec<String>,
@@ -131,6 +131,30 @@ pub(crate) fn experience(
     }
     parts.push(Part { label: "what to answer".to_owned(), body: Body::Written(asked.to_owned()) });
     Evidence(parts)
+}
+
+/// What a judge is given that says whether a skill is to be drafted from a piece of work. In the form of the examples in
+/// `evals/matters.jsonl`. `known` are the lines about the skills that are there, the nearest first, of which as many are
+/// shown as there is room for.
+pub(crate) fn work(known: &[String], aim: &str, calls: &[Call], redactor: &Redactor) -> String {
+    const KNOWN: usize = 4_000;
+    const AIM: usize = 2_000;
+    const CALLS: usize = 6_000;
+    let mut left = KNOWN;
+    let mut skills: Vec<String> = Vec::new();
+    for line in known {
+        let line = format!("- {}", without_marks(&flat(&redactor.clean(line))));
+        let taken = length(&line) + 1;
+        if taken > left {
+            break;
+        }
+        left -= taken;
+        skills.push(line);
+    }
+    let skills = if skills.is_empty() { "None.".to_owned() } else { skills.join("\n") };
+    let aim = Body::Written(redactor.clean(aim)).render(AIM);
+    let calls = Body::Listed(calls.iter().map(|call| entry(call, true, redactor)).collect(), None).render(CALLS);
+    format!("The skills that are there:\n{skills}\n\nWhat the work was for:\n{aim}\n\nThe tool calls:\n{calls}")
 }
 
 fn earlier_calls(run: &Run, conversation: &Conversation, redactor: &Redactor) -> Body {

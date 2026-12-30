@@ -6,7 +6,7 @@ mod html;
 pub mod invented;
 pub mod memory;
 pub mod path;
-mod planted;
+pub(crate) mod planted;
 pub mod redact;
 pub mod rescue;
 mod send_file;

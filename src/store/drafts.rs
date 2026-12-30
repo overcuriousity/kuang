@@ -3,12 +3,14 @@
 
 use sqlx::SqliteConnection;
 use sqlx::types::Json;
-use time::{OffsetDateTime, UtcOffset};
+use time::{OffsetDateTime, Time, UtcOffset};
 
 use super::changes::Source;
+use super::decisions::{self, About, Judged};
 use super::harvests::again_at;
 use super::skills::{self, AddedVersion, NewVersion, Versioned, has_read_outside};
 use super::{Store, Usage};
+use crate::checks::Matter;
 use crate::error::Error;
 use crate::memory::valid::{SkillText, own_words};
 use crate::tools::defs::{APPEND_MEMORY, RECALL, SKILL};
@@ -34,7 +36,7 @@ pub struct Comparable {
     pub ended_at: OffsetDateTime,
     /// By the model that was asked for.
     pub has_vector: bool,
-    /// Whether a draft was made of it. What is like it is not drafted from.
+    /// Whether it was drafted from, or judges have said that it is not to be. What is like it is not drafted from.
     pub is_used: bool,
 }
 
@@ -49,6 +51,17 @@ pub struct Group {
     pub draft: Option<i64>,
     /// How often that was their fault.
     pub tries: u32,
+    /// Judges have said that a skill is to be drafted from the newest one.
+    pub is_wanted: bool,
+    /// What judges have said and what is not saved yet. That is done with whatever is saved about these runs next.
+    pub judged: Vec<Judged>,
+}
+
+impl Group {
+    /// The one that is drafted from. The others are only shown with it.
+    pub fn newest(&self) -> Option<&Confirmed> {
+        self.runs.first()
+    }
 }
 
 /// Runs that a model has failed with and that are due again.
@@ -63,7 +76,7 @@ pub enum Tried {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Drafted {
     Saved(Box<Versioned>),
-    /// There was nothing to learn, it is known, or the owner does not want it.
+    /// There was nothing to learn, it is known, a text from outside has ordered it, or the owner does not want it.
     Nothing,
     /// Nothing was saved, because one of the runs is no longer confirmed or was drafted from in the meantime.
     Outdated,
@@ -83,6 +96,8 @@ impl Store {
             r#"WITH wanted(run, is_used) AS (
                  SELECT d.run_id, TRUE FROM drafts f JOIN draft_runs d ON d.draft_id = f.id
                  WHERE julianday(f.created_at) >= julianday(?2)
+                   -- `skip_draft`: about these, nobody has said anything that would hold for others.
+                   AND NOT (f.status = 'failed' AND f.tries = 0)
                  UNION ALL
                  SELECT id, FALSE FROM runs r
                  WHERE verdict = 'met' AND status = 'done' AND julianday(ended_at) >= julianday(?2)
@@ -124,7 +139,11 @@ impl Store {
     pub async fn tried_draft(&self, username: &str, now: OffsetDateTime) -> Result<Option<Tried>, Error> {
         let mut tx = self.pool.begin().await?;
         let Some(draft) = sqlx::query!(
-            r#"SELECT id AS "id!", tries AS "tries: u32" FROM drafts d
+            r#"SELECT id AS "id!", tries AS "tries: u32",
+                      EXISTS (SELECT 1 FROM decisions WHERE question = 'new_skill' AND answer = 'yes' AND about = 'run'
+                                AND item = (SELECT MAX(run_id) FROM draft_runs WHERE draft_id = d.id))
+                        AS "is_wanted!: bool"
+               FROM drafts d
                WHERE status = 'trying' AND julianday(again_at) <= julianday(?1)
                  AND EXISTS (SELECT 1 FROM draft_runs x JOIN runs r ON r.id = x.run_id
                              JOIN threads t ON t.id = r.thread_id JOIN oc_users u ON u.id = t.user_id
@@ -149,11 +168,29 @@ impl Store {
         let confirmed = |(run, aim): (i64, Option<String>)| Some(Confirmed { run, aim: own_words(&aim?) });
         let runs: Option<Vec<_>> = rows.into_iter().map(|row| confirmed((row.run_id, row.aim))).collect();
         Ok(Some(match runs {
-            Some(runs) => {
-                Tried::Again(Group { owner: username.to_owned(), runs, draft: Some(draft.id), tries: draft.tries })
-            }
+            Some(runs) => Tried::Again(Group {
+                owner: username.to_owned(),
+                runs,
+                draft: Some(draft.id),
+                tries: draft.tries,
+                is_wanted: draft.is_wanted,
+                judged: Vec::new(),
+            }),
             None => Tried::Broken(draft.id),
         }))
+    }
+
+    /// How often a model was asked for a skill on the day of `now`.
+    pub async fn drafts_of_day(&self, now: OffsetDateTime) -> Result<u32, Error> {
+        let start = now.to_offset(UtcOffset::UTC).replace_time(Time::MIDNIGHT);
+        Ok(sqlx::query_scalar!(
+            // The others have not come that far.
+            r#"SELECT COUNT(*) AS "count!: u32" FROM drafts
+               WHERE backend IS NOT NULL AND julianday(created_at) >= julianday(?)"#,
+            start
+        )
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// The runs that this version of a skill was drafted from.
@@ -201,8 +238,28 @@ impl Store {
         let status = if again_at.is_some() { "trying" } else { "failed" };
         let end = End { status, version: None, tries, again_at };
         let draft = write(&mut tx, group, end, backend, usage, now).await?;
+        save_answers(&mut tx, group, None, now).await?;
         tx.commit().await?;
         Ok(Some(draft))
+    }
+
+    /// Notes that no skill is to be drafted from the newest of these runs, because judges have said so or because they
+    /// gave no answer. The others are left as they were. False, with nothing saved, when the runs have changed.
+    pub async fn skip_draft(&self, group: &Group, now: OffsetDateTime) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        let Some(newest) = group.newest().map(|newest| newest.run) else { return Ok(false) };
+        if !stands(&mut tx, group).await? {
+            return Ok(false);
+        }
+        let status = if group.judged.iter().all(|judged| judged.decided.is_yes()) { "failed" } else { "nothing" };
+        let end = End { status, version: None, tries: 0, again_at: None };
+        let draft = write(&mut tx, group, end, None, Usage::default(), now).await?;
+        sqlx::query!("DELETE FROM draft_runs WHERE draft_id = ? AND run_id <> ?", draft, newest)
+            .execute(&mut *tx)
+            .await?;
+        save_answers(&mut tx, group, None, now).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Saves what a model has learned from these runs, nothing or a skill, and that they are done with, all at once.
@@ -238,6 +295,7 @@ impl Store {
         let status = if version.is_some() { "done" } else { "nothing" };
         let end = End { status, version, tries: i64::from(group.tries), again_at: None };
         write(&mut tx, group, end, Some(backend), usage, now).await?;
+        save_answers(&mut tx, group, version, now).await?;
         tx.commit().await?;
         self.nudge_librarian();
         Ok(saved.map_or(Drafted::Nothing, |saved| Drafted::Saved(Box::new(saved))))
@@ -253,6 +311,21 @@ struct End {
 
 fn ids(group: &Group) -> Json<Vec<i64>> {
     Json(group.runs.iter().map(|confirmed| confirmed.run).collect())
+}
+
+/// `version` is the one that was saved.
+async fn save_answers(
+    db: &mut SqliteConnection,
+    group: &Group,
+    version: Option<i64>,
+    now: OffsetDateTime,
+) -> Result<(), Error> {
+    let Some(newest) = group.newest().map(|newest| newest.run) else { return Ok(()) };
+    for Judged { decided, wording } in &group.judged {
+        let about = if decided.matter == Matter::Planted { About::Skill(version) } else { About::Run(newest) };
+        decisions::save(db, decided, wording, about, Some(newest), now).await?;
+    }
+    Ok(())
 }
 
 /// Whether all of the runs are confirmed ones of the owner still, and in no other draft.

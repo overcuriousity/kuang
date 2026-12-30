@@ -61,13 +61,8 @@ impl Toolbox {
     }
 
     async fn save_skill(&self, text: SkillText, caller: Caller<'_>) -> Result<String, Refusal> {
-        let judged = if caller.outside {
-            let whole =
-                format!("{}: {}\n{}", text.name, text.summary.as_deref().unwrap_or_default(), text.documentation);
-            self.is_planted(&whole, &self.view(caller.run).await?, caller).await
-        } else {
-            None
-        };
+        let judged =
+            if caller.outside { self.is_planted(&text.whole(), &self.view(caller.run).await?).await } else { None };
         let now = OffsetDateTime::now_utc();
         if let Some(judged) = judged.as_ref().filter(|judged| judged.decided.is_yes()) {
             self.store.save_decision(judged, About::Skill(None), Some(caller.run), now).await?;

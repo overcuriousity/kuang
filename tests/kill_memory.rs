@@ -37,6 +37,9 @@ const HEATING: &str = "The heating of the user is checked in May.";
 const KEY_IN_BOX: &str = "The radiator key is in the blue box.";
 const SINGS: &str = "The user sings in a choir on Fridays.";
 
+/// Confirmed work that a judge says no skill is to be drafted from.
+const SPEECH: &str = "Write a speech for the birthday of my mother";
+
 /// The words of the owner in earlier conversations, and what a harvest makes of them.
 const FACTS: [(&str, &str); 7] = [
     ("My dog is called Bello and sleeps a lot.", DOG),
@@ -93,10 +96,12 @@ fn model(request: &Value) -> (Duration, Reply) {
     let form = &request["response_format"]["json_schema"]["schema"]["properties"];
     let wait = Duration::from_millis(if form.is_null() { 50 } else { 120 });
     let is_judge = |form: &Map<String, Value>| {
-        form.keys().all(|name| ["about_user_", "lasting_", "planted_"].iter().any(|matter| name.starts_with(matter)))
+        let matters = ["about_user_", "lasting_", "planted_", "repeatable", "new_skill"];
+        form.keys().all(|name| matters.iter().any(|matter| name.starts_with(matter)))
     };
     let answer = if let Some(form) = form.as_object().filter(|form| is_judge(form)) {
-        let answer = |name: &String| (name.clone(), if name.starts_with("planted_") { "no" } else { "yes" }.into());
+        let is_no = |name: &str| name.starts_with("planted_") || name == "repeatable" && asked.contains(SPEECH);
+        let answer = |name: &String| (name.clone(), if is_no(name) { "no" } else { "yes" }.into());
         form.keys().map(answer).collect::<Map<_, _>>().into()
     } else if !form["facts"].is_null() {
         json!({"facts": facts(&asked)})
@@ -186,7 +191,7 @@ async fn earlier(server: &Server) {
     let long = format!("{}\n{}{}", words(3), "This line says nothing about anybody.\n".repeat(1500), words(4));
     let saves = ["shop", "library", "museum"].map(|of| format!("Save the database of the {of} to the archive"));
     let waters = ["garden", "yard", "greenhouse"].map(|of| format!("Water the tomatoes behind the {of}"));
-    let work = saves.into_iter().chain(waters).collect();
+    let work = saves.into_iter().chain(waters).chain([SPEECH.to_owned()]).collect();
     let threads: [(&str, Vec<String>, bool); 4] = [
         ("old home", vec![words(0), words(1), words(2)], false),
         ("old letter", vec![long, words(5)], false),
@@ -201,6 +206,10 @@ async fn earlier(server: &Server) {
                        VALUES (?1, 'chat', 'done', ?2, ?3, ?3)";
             let run = sqlx::query(run).bind(thread).bind(verdict).bind(at).execute(&pool).await.unwrap();
             let run = run.last_insert_rowid();
+            // So what is drafted from it is judged as well.
+            if text.contains("database of the museum") {
+                sqlx::query("UPDATE runs SET outside = 1 WHERE id = ?").bind(run).execute(&pool).await.unwrap();
+            }
             for (role, content) in [("user", text.as_str()), ("assistant", "I see.")] {
                 let message =
                     "INSERT INTO messages (thread_id, run_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)";
@@ -234,7 +243,7 @@ const SETTLED: &str = "SELECT
     AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.name LIKE 'old %' AND NOT EXISTS (
         SELECT 1 FROM harvests WHERE thread_id = t.id AND status = 'done' AND chars_read IS NULL
           AND last_message = (SELECT MAX(id) FROM messages WHERE thread_id = t.id)))
-    AND 2 = (SELECT COUNT(*) FROM drafts WHERE status IN ('done','nothing'))
+    AND 3 = (SELECT COUNT(*) FROM drafts WHERE status IN ('done','nothing'))
     AND NOT EXISTS (SELECT 1 FROM memories WHERE state = 'active' AND NOT compared)
     AND NOT EXISTS (SELECT 1 FROM skills WHERE version_id IS NOT NULL
                       AND id NOT IN (SELECT item FROM vectors WHERE kind = 'skill'))
@@ -245,7 +254,7 @@ const VERSION_OF_CHAT: &str = "SELECT COUNT(*) >= 1 FROM skill_versions WHERE so
 const HARVESTED: &str = "SELECT COUNT(*) >= 1 FROM harvests WHERE status = 'done'";
 
 /// What there must never be, whenever the server is killed. Each gives the rows that are half there.
-const HALF_DONE: [(&str, &str); 13] = [
+const HALF_DONE: [(&str, &str); 14] = [
     (
         "a state that the last change has not left",
         "WITH present(kind, item, standing) AS (
@@ -332,9 +341,19 @@ const HALF_DONE: [(&str, &str); 13] = [
     (
         "a draft without its version or its runs",
         "SELECT 'draft ' || id FROM drafts d
-         WHERE (status = 'done') <> (version_id IS NOT NULL) OR 3 <> (SELECT COUNT(*) FROM draft_runs WHERE draft_id = d.id)
+         WHERE (status = 'done') <> (version_id IS NOT NULL)
+            -- One that a judge has said no to has its own run alone.
+            OR CASE WHEN backend IS NULL THEN 1 ELSE 3 END <> (SELECT COUNT(*) FROM draft_runs WHERE draft_id = d.id)
          UNION ALL SELECT 'version ' || id FROM skill_versions v
          WHERE source = 'draft' AND 1 <> (SELECT COUNT(*) FROM drafts WHERE version_id = v.id)",
+    ),
+    (
+        "a draft without the two answers of the judge, or the reverse",
+        "SELECT 'draft ' || id FROM drafts d
+         WHERE 2 <> (SELECT COUNT(*) FROM decisions WHERE about = 'run'
+                       AND item = (SELECT MAX(run_id) FROM draft_runs WHERE draft_id = d.id))
+         UNION ALL SELECT 'answer ' || id FROM decisions
+         WHERE about = 'run' AND item NOT IN (SELECT MAX(run_id) FROM draft_runs GROUP BY draft_id)",
     ),
     (
         "a memory that was replaced by nothing",
@@ -426,7 +445,7 @@ async fn assert_done_once(pool: &SqlitePool, about: &str) {
     let answers = "SELECT content FROM messages WHERE role = 'tool' AND content LIKE '%says that already%'";
     assert_eq!(texts(pool, answers).await, Vec::<String>::new(), "{about}");
     let drafts = "SELECT status FROM drafts ORDER BY 1";
-    assert_eq!(texts(pool, drafts).await, ["done", "nothing"], "{about}");
+    assert_eq!(texts(pool, drafts).await, ["done", "nothing", "nothing"], "{about}");
     let runs = "SELECT 'run ' || id FROM (SELECT rowid AS id FROM words_runs UNION ALL SELECT id FROM confirmed_runs
                                           UNION ALL SELECT item FROM vectors WHERE kind = 'run')
                 GROUP BY id HAVING COUNT(*) <> 3";
@@ -506,6 +525,7 @@ const NO_DECISION_OF_CHAT: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisi
                                    BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_DECISION_OF_SKILL: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions
                                       WHEN NEW.question = 'planted' AND NEW.about = 'skill'
+                                        AND (SELECT source FROM skill_versions WHERE id = NEW.item) = 'chat'
                                     BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const REFUSED_TO_CHAT: [(&str, &str); 6] = [
     (NO_DECISION_OF_CHAT, NO_ANSWER_OF_JUDGED),
@@ -547,7 +567,22 @@ const NO_DECISION_OF_MERGE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decis
 const NO_DECISION_OF_DIFFERENT: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions
                                           WHEN NEW.about = 'pair' AND NEW.answer = 'different'
                                         BEGIN SELECT RAISE(ABORT, 'not yet'); END";
-const REFUSED: [(&str, &str); 12] = [
+const NO_DECISION_OF_DRAFT: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions
+                                      WHEN NEW.about = 'run' AND NEW.question = 'new_skill'
+                                        AND (SELECT backend FROM drafts ORDER BY id DESC LIMIT 1) IS NOT NULL
+                                    BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_DECISION_OF_SKIPPED: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions
+                                        WHEN NEW.about = 'run' AND NEW.question = 'new_skill'
+                                          AND (SELECT backend FROM drafts ORDER BY id DESC LIMIT 1) IS NULL
+                                      BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_DECISION_OF_DRAFTED: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions
+                                        WHEN NEW.about = 'skill'
+                                          AND (SELECT source FROM skill_versions WHERE id = NEW.item) = 'draft'
+                                      BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const REFUSED: [(&str, &str); 15] = [
+    (NO_DECISION_OF_DRAFT, "drafts"),
+    (NO_DECISION_OF_SKIPPED, "drafts"),
+    (NO_DECISION_OF_DRAFTED, "drafts"),
     (NO_DECISION_OF_HARVEST, "harvest"),
     (NO_DECISION_OF_MERGE, "merges"),
     (NO_DECISION_OF_DIFFERENT, "merges"),
@@ -593,7 +628,7 @@ async fn standing(pool: &SqlitePool) -> BTreeSet<&'static str> {
         ("a chat at work", at_work),
         ("some harvested", (1..5).contains(&harvests)),
         ("some merged", (1..3).contains(&merges)),
-        ("one draft", drafts == 1),
+        ("one draft", (1..3).contains(&drafts)),
         ("a chat after a harvest", at_work && harvests > 0),
     ];
     states.into_iter().filter(|(_, is)| *is).map(|(name, _)| name).collect()

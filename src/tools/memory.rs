@@ -54,7 +54,7 @@ impl Toolbox {
         let quote = view.as_ref().and_then(|view| valid::quoted_in(quote, &view.messages));
         let quote = quote.map(|words| self.redactor.clean_hidden(&words));
         let judged = match &view {
-            Some(view) if caller.outside => self.is_planted(&content, view, caller).await,
+            Some(view) if caller.outside => self.is_planted(&content, view).await,
             _ => None,
         };
         let now = OffsetDateTime::now_utc();

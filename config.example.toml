@@ -127,7 +127,7 @@ passkeys = true
 # [app.skills]
 # enabled = true                 # false: no tool skill, no list in prompts, and no drafts
 # shown = 20                     # skills listed in a prompt at most, in a twentieth of context_size; 0: none, only a search finds them
-# draft = true                   # suggest a skill once three confirmed runs were for nearly the same; asks the model of roles.memory
+# draft = true                   # write a skill from a confirmed run, if a judge says that it is worth it; asks the model of roles.memory
 
 # Matrix: write to Kuang from any client. Whoever is in none of the lists gets no answer.
 # [app.matrix]

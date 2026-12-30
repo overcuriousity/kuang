@@ -62,17 +62,14 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 Kuang keeps what will still be true later, in the same database as everything else:
 
 - **Memories**: facts about you, such as where you live or how you like your answers. Kuang saves them in the chat, and also looks for them in the background in conversations that have been quiet for a while. Each says where it came from.
-- **Skills**: how something is done, step by step. Kuang saves them in the chat, and suggests one once three pieces of work that were alike, with at least three tool calls each, were confirmed, by a check of a worker or by your `/good`.
+- **Skills**: how something is done, step by step. Kuang saves them in the chat, and writes one by itself after work with at least three tool calls that was confirmed, by a check of a worker or by your `/good`. A judge says first whether such work can come up again and whether there is a skill for it already.
 - **Your earlier messages** can be searched, by you and by Kuang.
 
 The pages Memories and Skills, linked from the chat, show all of it. You can add, edit and delete there, and take back each of the last changes with Undo. What you delete is no longer used, but stays in the database.
 
-Some things wait for your approval, and the chat page shows how many:
+Both are used at once, also a new version of a skill that you wrote. When Kuang wants to save one after it has read a web page, a file or the output of a command, a judge is asked first whether the text has ordered it, and then it is not saved. Without an answer it is saved, and its page says that it may come from such a text. The judge is asked even if Kuang quotes you, because the words of yours can be about something else. Kuang follows a skill step by step, so look at those that it has written.
 
-- A skill that Kuang writes after it has read a web page, a file or the output of a command. A page could otherwise tell it what to do.
-- Each skill that Kuang suggests by itself, and a new version of a skill that you wrote. A new version also waits if the one in use, or a skill that was read in the conversation, came from outside text. Kuang follows a skill step by step, so read it before you approve it.
-
-Memories are used at once. When Kuang wants to save one after such a text, a judge is asked first whether the text has ordered it, and then it is not saved. Without an answer it is saved, and the page Memories says that it may come from such a text. The judge is asked even if Kuang quotes you, because the words of yours can be about something else. Memories that wait from before an update still need your approval.
+What waits from before an update still needs your approval, and the chat page shows how much that is.
 
 In the terminal, `kuang memory` shows what waits and then the active memories, and `kuang skills` lists the skills. You approve by the number of what you have read:
 

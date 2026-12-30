@@ -211,7 +211,7 @@ pub(super) fn similarity(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Reciprocal rank fusion: the scores of the two searches have nothing in common, but their ranks do.
-fn fused<const N: usize>(lists: [Vec<i64>; N], most: usize) -> Vec<Found> {
+pub(super) fn fused<const N: usize>(lists: [Vec<i64>; N], most: usize) -> Vec<Found> {
     let mut scores: HashMap<i64, f64> = HashMap::new();
     for list in lists {
         for (item, rank) in list.into_iter().zip(1_u32..) {
