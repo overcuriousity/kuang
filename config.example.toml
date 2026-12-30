@@ -147,7 +147,8 @@ passkeys = true
 #                                # Write to Kuang once, and the Connections page names the ACI
 # guests = []                    # as for Matrix
 # groups = []                    # IDs of groups, as signal-cli lists them
-# trust_new_identities = "on-first-use"  # nothing is sent to someone with a changed key until you confirm it; "always": it is
+# trust_new_identities = "on-first-use"  # nothing is sent to someone with a changed key until you confirm it; "always": it is,
+#                                # and whoever takes over the number of an owner can do all that the owner can
 
 # Writes down voice messages from Matrix and Signal. Any server with /v1/audio/transcriptions is sent the recordings,
 # as WAV if the program ffmpeg is installed, which whisper.cpp needs.

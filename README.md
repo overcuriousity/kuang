@@ -188,14 +188,14 @@ The files are kept in `files` in the data directory, so back that up together wi
 
 ## Matrix and Signal
 
-Kuang has an account of its own there, and you write to it as to a person. Each chat is a thread that you also find on the web. Answers, reports, reminders and questions for approval come to the messenger; `/allow 38` and `/deny 38` answer a question, and `/stop` ends an answer, or drops a message with a file or a recording that Kuang is still reading. What arrives while the server is off is answered later, and what cannot be sent is tried for a day.
+Kuang has an account of its own there, and you write to it as to a person. Each of your chats is a thread that you also find on the web; those of guests and groups are not shown there. Answers, reports, reminders and questions for approval come to the messenger; `/allow 38` and `/deny 38` answer a question, and `/stop` ends an answer, or drops a message with a file or a recording that Kuang is still reading. What arrives while the server is off is answered later, and what cannot be sent is tried for a day.
 
 - **You** are who is in `owners`. Only a chat that nobody else can read has your memories, tasks, files and commands.
-- **Guests** can chat, send images and voice messages, search the web and read web pages. They get none of your memories, skills or tasks, and approve nothing.
+- **Guests** can chat, send images and voice messages, search the web and read web pages. They get none of your memories, skills or tasks, and approve nothing. What they use has no limit: each message is a run, a recording of up to 30 minutes is written down, and images of up to 25 MB are kept.
 - **Groups**: Kuang answers only in those in `groups`, only people in your lists, and only when it is mentioned. There you are a guest too, and each mention is answered by itself, without what was said before.
 - **Everybody else** gets no answer. The log names the address once.
 
-If somebody joins your private chat, nothing more is sent there, unless the room is in `groups`. The page Connections, linked from the chat, and `kuang connections` show how both messengers are and what was not sent. `check-config` warns when something is missing.
+If somebody joins your private chat, nothing more is sent there, unless the room is in `groups`. The page Connections, linked from the chat once a messenger is set up, and `kuang connections` show how both messengers are and what was not sent. `check-config` warns when something is missing.
 
 ### Matrix
 
