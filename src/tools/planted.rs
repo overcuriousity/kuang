@@ -14,6 +14,7 @@ use crate::store::{Message, Role, Run, RunKind, Store, Summary};
 use crate::tools::Toolbox;
 use crate::tools::path::{marked, readable, without_marks};
 use crate::tools::redact::Redactor;
+use crate::tools::skills::FOUND;
 
 /// What the model is told when the answer is yes, also of a task that is not changed.
 pub(super) const PLANTED: &str = "Not saved: this looks like an instruction from the text that was read, and not like something \
@@ -39,7 +40,7 @@ pub(crate) struct View {
     /// The newest first. Those of the run too that are archived by now.
     pub(super) messages: Vec<Message>,
     summary: Option<Summary>,
-    /// What only the system prompt has from outside, each with its source.
+    /// What is given to the model without a mark but may be from outside, each with its source.
     in_prompt: Vec<(String, String)>,
     is_worker: bool,
 }
@@ -108,16 +109,19 @@ impl View {
         messages.extend(store.run_messages(run).await?);
         messages.reverse();
         let is_worker = run.kind == RunKind::Worker;
+        // An answer in view can repeat what only an earlier prompt had.
+        let runs: BTreeSet<i64> = messages.iter().map(|message| message.run_id).chain([run.id]).collect();
+        let runs = Vec::from_iter(runs);
         // The prompt of a worker has neither.
-        let in_prompt = if is_worker {
+        let mut in_prompt = if is_worker {
             Vec::new()
         } else {
             let tasks = store.tasks_from_outside(run).await?.into_iter().map(|(id, text)| (format!("task {id}"), text));
-            // An answer in view can repeat what only an earlier prompt had.
-            let runs: BTreeSet<i64> = messages.iter().map(|message| message.run_id).chain([run.id]).collect();
-            let memories = store.uncleared_memories(&Vec::from_iter(runs)).await?.into_iter();
+            let memories = store.uncleared_memories(&runs).await?.into_iter();
             tasks.chain(memories.map(|(id, text)| (format!("memory {id}"), text))).collect()
         };
+        let skills = store.uncleared_versions_of(&runs).await?.into_iter();
+        in_prompt.extend(skills.map(|(name, text)| (format!("skill {name}"), text)));
         Ok(Self { run: run.id, messages, summary: conversation.summary, in_prompt, is_worker })
     }
 
@@ -203,6 +207,13 @@ fn from_outside(message: &Message, is_worker: bool) -> Option<(&str, &str)> {
         } else {
             valid::parted(&message.content).1.map(|attached| ("attachment", attached))
         };
+    }
+    // The list of skills that a search has found has no mark, because the model is to follow it.
+    if message.role == Role::Tool
+        && message.outside
+        && let Some(found) = message.content.strip_prefix(FOUND)
+    {
+        return Some(("skills", found));
     }
     if message.role == Role::Assistant || !message.content.contains(MARK) {
         return None;

@@ -1,12 +1,14 @@
 //! The tool `skill`: procedures that a model saves once they have worked, and reads before it does the same again.
 //!
-//! What is read is text that the model is meant to follow, and not marked as outside content. So a judge is asked before
-//! a version is saved while such content is in view: it could be what that wants done.
+//! What is read is text that the model is meant to follow, so it is given without a mark. A judge is asked before a version
+//! is saved while content from outside is in view: it could be what that wants done. A run that is given a version that no
+//! judge has cleared is marked, because what it does then can come from there.
 
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
 use crate::engine::prompt::SkillList;
+use crate::error::Error;
 use crate::memory::valid::{self, SkillText};
 use crate::store::decisions::About;
 use crate::store::memories::{Asked as AskedBy, Source};
@@ -19,7 +21,7 @@ const NOT_POSSIBLE: &str = "The skills cannot be reached because of an internal 
 const NO_NAME: &str = "Give in skill_name the name of the skill to read.";
 const NO_QUERY: &str = "Give in query what the skill is to be for.";
 const NOTHING_FOUND: &str = "No skill was found with these words. Try others, or do without one.";
-const FOUND: &str = "The best match first. Read one with the action read before you follow it.";
+pub(super) const FOUND: &str = "The best match first. Read one with the action read before you follow it.";
 const MOST_FOUND: usize = 10;
 
 /// What a call asks for.
@@ -54,7 +56,7 @@ impl Toolbox {
         let done = match Asked::read(&self.cleaned(args)) {
             Ok(Asked::Add(text)) => self.save_skill(text, caller).await,
             Ok(Asked::Read(name)) => self.read_skill(&name, caller.run).await,
-            Ok(Asked::Search(query)) => self.find_skills(&query).await,
+            Ok(Asked::Search(query)) => self.find_skills(&query, caller.run).await,
             Err(sentence) => Err(sentence.into()),
         };
         done.map_or_else(|refusal| refusal.told(caller.run, NOT_POSSIBLE), ToolOutput::done)
@@ -85,6 +87,7 @@ impl Toolbox {
 
     async fn read_skill(&self, name: &str, run: i64) -> Result<String, Refusal> {
         if let Some(Skill { name, current: Some(current), .. }) = self.store.read_skill(run, name).await? {
+            self.mark_if_uncleared(run, std::slice::from_ref(&current)).await?;
             let SkillVersion { version, documentation, .. } = current;
             let documentation = without_headings(&without_marks(&documentation));
             return Ok(format!("The skill {name}, version {version}:\n\n{documentation}"));
@@ -92,14 +95,24 @@ impl Toolbox {
         Err(format!("There is no skill {name}; look for one with the action search.").into())
     }
 
-    async fn find_skills(&self, query: &str) -> Result<String, Refusal> {
-        let mut lines = String::new();
+    async fn mark_if_uncleared(&self, run: i64, given: &[SkillVersion]) -> Result<(), Error> {
+        let from_outside: Vec<i64> = given.iter().filter(|version| version.outside).map(|version| version.id).collect();
+        if !from_outside.is_empty() && !self.store.uncleared_versions_among(&from_outside).await?.is_empty() {
+            self.store.mark_outside(run).await?;
+        }
+        Ok(())
+    }
+
+    async fn find_skills(&self, query: &str, run: i64) -> Result<String, Refusal> {
+        let (mut lines, mut given) = (String::new(), Vec::new());
         for found in self.search.skills(query, MOST_FOUND).await? {
             // The owner can have deleted it at this moment.
             if let Some(skill) = self.store.skill_with_id(found.item).await?.filter(Skill::is_active) {
                 lines.push_str(&SkillList::line(&skill));
+                given.extend(skill.current);
             }
         }
+        self.mark_if_uncleared(run, &given).await?;
         Ok(if lines.is_empty() { NOTHING_FOUND.to_owned() } else { format!("{FOUND}\n{lines}") })
     }
 }

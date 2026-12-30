@@ -59,8 +59,8 @@ pub struct SkillVersion {
     pub documentation: String,
     pub state: VersionState,
     pub source: Source,
-    /// It was written with content from outside in view, or after a version that was. That stays so when the owner
-    /// takes over its text.
+    /// It was written with content from outside in view, or after a version that was and that nobody had cleared. That
+    /// stays so when the owner takes over its text.
     pub outside: bool,
     pub run_id: Option<i64>,
     pub created_at: OffsetDateTime,
@@ -413,9 +413,13 @@ pub(super) async fn add(
 
     let waiting: Vec<&SkillVersion> =
         versions.iter().filter(|version| is_active && version.waits()).filter(same).collect();
-    let follows_outside = in_use.iter().chain(waiting.iter().copied()).any(|version| version.outside)
+    let follows_outside = waiting.iter().any(|version| version.outside)
+        || match &in_use {
+            Some(current) => is_uncleared(db, current.id).await?,
+            None => false,
+        }
         || match &new.asked {
-            Some(asked) => has_read_outside(db, &[asked.run]).await?,
+            Some(asked) => has_read_uncleared(db, &[asked.run]).await?,
             None => false,
         };
     // What a model writes after it has read such a text can be that text again. What the owner writes is the owner's.
@@ -469,9 +473,16 @@ async fn taken_over(
     versioned(db, version.id).await
 }
 
-/// Whether the conversation of one of these runs has read a version from outside. A chat and all of its workers are one
+/// Whether it may say what a text from outside wants.
+async fn is_uncleared(db: &mut SqliteConnection, version: i64) -> Result<bool, Error> {
+    let uncleared =
+        sqlx::query_scalar!(r#"SELECT EXISTS (SELECT 1 FROM uncleared_versions WHERE id = ?) AS "is!: bool""#, version);
+    Ok(uncleared.fetch_one(db).await?)
+}
+
+/// Whether the conversation of one of these runs has read a version that is not cleared. A chat and all of its workers are one
 /// conversation, because what the chat knows is told to them, and what they answer comes back into it.
-pub(super) async fn has_read_outside(db: &mut SqliteConnection, runs: &[i64]) -> Result<bool, Error> {
+pub(super) async fn has_read_uncleared(db: &mut SqliteConnection, runs: &[i64]) -> Result<bool, Error> {
     let runs = Json(runs);
     Ok(sqlx::query_scalar!(
         r#"WITH these(id) AS (SELECT value FROM json_each(?)),
@@ -483,9 +494,9 @@ pub(super) async fn has_read_outside(db: &mut SqliteConnection, runs: &[i64]) ->
                   SELECT id FROM chats
                   UNION SELECT r.thread_id FROM workflows f JOIN workers w ON w.workflow_id = f.id
                         JOIN runs r ON r.id = w.run_id WHERE f.thread_id IN chats)
-           SELECT EXISTS (SELECT 1 FROM skill_versions v JOIN skill_reads x ON x.version_id = v.id
-                          JOIN runs r ON r.id = x.run_id
-                          WHERE v.outside AND r.thread_id IN conversations) AS "read!: bool""#,
+           SELECT EXISTS (SELECT 1 FROM skill_reads x JOIN runs r ON r.id = x.run_id
+                          WHERE r.thread_id IN conversations
+                            AND x.version_id IN (SELECT id FROM uncleared_versions)) AS "read!: bool""#,
         runs
     )
     .fetch_one(db)

@@ -112,6 +112,40 @@ impl Store {
         Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.id, row.content)).collect())
     }
 
+    /// Those of these versions of skills that may say what a text from outside wants, as the view `uncleared_versions`
+    /// has them.
+    pub(crate) async fn uncleared_versions_among(&self, versions: &[i64]) -> Result<Vec<i64>, Error> {
+        let versions = Json(versions);
+        Ok(sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM uncleared_versions WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id"#,
+            versions
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Those uncleared versions that these runs had in their list or have read, each as the name of its skill and what the
+    /// runs know of it.
+    pub(crate) async fn uncleared_versions_of(&self, runs: &[i64]) -> Result<Vec<(String, String)>, Error> {
+        let runs = Json(runs);
+        let rows = sqlx::query!(
+            r#"WITH these(id) AS (SELECT value FROM json_each(?)),
+                    given(version, was_read) AS (
+                      SELECT version_id, FALSE FROM shown WHERE kind = 'skill' AND run_id IN these
+                      UNION ALL SELECT version_id, TRUE FROM skill_reads WHERE run_id IN these)
+               SELECT s.name AS "name!", v.summary AS "summary!", v.documentation AS "documentation!",
+                      MAX(g.was_read) AS "was_read!: bool"
+               FROM given g JOIN skill_versions v ON v.id = g.version JOIN skills s ON s.id = v.skill_id
+               WHERE v.id IN (SELECT id FROM uncleared_versions) GROUP BY v.id ORDER BY v.id"#,
+            runs
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let known = |documentation: String, was_read: bool| if was_read { documentation } else { String::new() };
+        let text = |summary: String, rest: String| format!("{summary}\n{rest}").trim_end().to_owned();
+        Ok(rows.into_iter().map(|row| (row.name, text(row.summary, known(row.documentation, row.was_read)))).collect())
+    }
+
     /// What all tasks and memories say that have the mark `outside`, also those that are cleared or deleted: a call that
     /// is written there is a quotation all the same.
     pub(crate) async fn marked_texts(&self) -> Result<Vec<String>, Error> {

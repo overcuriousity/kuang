@@ -8,7 +8,7 @@ use time::{OffsetDateTime, Time, UtcOffset};
 use super::changes::Source;
 use super::decisions::{self, About, Judged};
 use super::harvests::again_at;
-use super::skills::{self, AddedVersion, NewVersion, Versioned, has_read_outside};
+use super::skills::{self, AddedVersion, NewVersion, Versioned, has_read_uncleared};
 use super::{Store, Usage};
 use crate::checks::Matter;
 use crate::error::Error;
@@ -388,7 +388,7 @@ async fn is_outside(db: &mut SqliteConnection, group: &Group) -> Result<bool, Er
     )
     .fetch_one(&mut *db)
     .await?;
-    Ok(is_marked || has_read_outside(db, &group.runs.iter().map(|run| run.run).collect::<Vec<_>>()).await?)
+    Ok(is_marked || has_read_uncleared(db, &group.runs.iter().map(|run| run.run).collect::<Vec<_>>()).await?)
 }
 
 /// Whether there is a skill of this name, which a draft neither changes nor brings back, or whether the owner has deleted

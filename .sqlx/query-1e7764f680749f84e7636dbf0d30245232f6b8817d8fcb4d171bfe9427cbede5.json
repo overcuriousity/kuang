@@ -1,0 +1,57 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH these(id) AS (SELECT value FROM json_each(?)),\n                    given(version, was_read) AS (\n                      SELECT version_id, FALSE FROM shown WHERE kind = 'skill' AND run_id IN these\n                      UNION ALL SELECT version_id, TRUE FROM skill_reads WHERE run_id IN these)\n               SELECT s.name AS \"name!\", v.summary AS \"summary!\", v.documentation AS \"documentation!\",\n                      MAX(g.was_read) AS \"was_read!: bool\"\n               FROM given g JOIN skill_versions v ON v.id = g.version JOIN skills s ON s.id = v.skill_id\n               WHERE v.id IN (SELECT id FROM uncleared_versions) GROUP BY v.id ORDER BY v.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "name!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "summary!",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "summary"
+          }
+        }
+      },
+      {
+        "name": "documentation!",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "documentation"
+          }
+        }
+      },
+      {
+        "name": "was_read!: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "1e7764f680749f84e7636dbf0d30245232f6b8817d8fcb4d171bfe9427cbede5"
+}
