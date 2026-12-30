@@ -5,19 +5,21 @@ use time::OffsetDateTime;
 use super::threads::touch;
 use super::workers::drop_in;
 use super::{
-    Answer, Conversation, Message, NewMessage, Role, Run, Step, StepEnd, StepKind, Store, Summary, ToolCall,
+    Answer, Conversation, Message, NewMessage, Role, Run, Step, StepEnd, StepKind, Store, Summary, ToolCall, files,
     may_have_run, runs,
 };
 use crate::engine::{TEXT_CUT_OFF, asks_to_go_on};
 use crate::error::Error;
 
 impl Store {
-    /// What the model sees in this run: a message queued behind it is left out.
+    /// What the model sees in this run: a message queued behind it is left out, and in a thread whose runs are alone all
+    /// that is not its own.
     pub async fn context(&self, run: &Run) -> Result<Conversation, Error> {
         self.conversation(run.thread_id, run.id).await
     }
 
-    /// The whole thread, with what is still queued in it.
+    /// The whole thread, with what is still queued in it. Of one whose runs are alone it has no messages, because the
+    /// next run is given none of those that are there.
     pub async fn thread_context(&self, thread: i64) -> Result<Conversation, Error> {
         self.conversation(thread, i64::MAX).await
     }
@@ -93,10 +95,16 @@ impl Store {
         )
         .fetch_one(&mut *tx)
         .await?;
+        let alone = sqlx::query_scalar!(r#"SELECT alone AS "alone: bool" FROM threads WHERE id = ?"#, thread)
+            .fetch_one(&mut *tx)
+            .await?;
+        // Whoever writes in a group is not shown what others have asked there.
+        let first_run = if alone { last_run } else { 0 };
         let summary = sqlx::query_as!(
             Summary,
-            r#"SELECT content, outside AS "outside: bool" FROM summaries WHERE thread_id = ? AND active"#,
-            thread
+            r#"SELECT content, outside AS "outside: bool" FROM summaries WHERE thread_id = ? AND active AND NOT ?"#,
+            thread,
+            alone
         )
         .fetch_optional(&mut *tx)
         .await?;
@@ -105,13 +113,20 @@ impl Store {
             r#"SELECT id AS "id!", thread_id, run_id, role AS "role: Role", content,
                       tool_calls AS "tool_calls: Json<Vec<ToolCall>>", call_id, hidden AS "hidden: bool",
                       outside AS "outside: bool", correction AS "correction: bool", created_at AS "created_at: OffsetDateTime"
-               FROM messages WHERE thread_id = ? AND run_id <= ? AND archived_at IS NULL ORDER BY run_id, id"#,
+               FROM messages WHERE thread_id = ? AND run_id BETWEEN ? AND ? AND archived_at IS NULL
+               ORDER BY run_id, id"#,
             thread,
+            first_run,
             last_run
         )
         .fetch_all(&mut *tx)
         .await?;
-        let messages = rows.into_iter().map(Message::from).collect();
+        let mut messages: Vec<Message> = rows.into_iter().map(Message::from).collect();
+        for (of, image) in files::images_between(&mut tx, thread, first_run, last_run).await? {
+            if let Some(message) = messages.iter_mut().find(|message| message.id == of) {
+                message.images.push(image);
+            }
+        }
         Ok(Conversation { user, summary, messages })
     }
 
@@ -194,28 +209,37 @@ impl Store {
     /// Archives the conversation, drops its workers and queues the first run of a new one. Nothing is changed, and
     /// nothing returned, while a run of the thread has not ended.
     pub async fn start_over(&self, thread: i64, first: NewMessage) -> Result<Option<Run>, Error> {
-        let now = OffsetDateTime::now_utc();
         let mut tx = self.write().await?;
-        let open = sqlx::query!(
-            r#"SELECT id AS "id!" FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting') LIMIT 1"#,
-            thread
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        if open.is_some() {
-            return Ok(None);
-        }
-        sqlx::query!("UPDATE messages SET archived_at = ? WHERE thread_id = ? AND archived_at IS NULL", now, thread)
-            .execute(&mut *tx)
-            .await?;
-        drop_summary(&mut tx, thread).await?;
-        drop_in(&mut tx, thread).await?;
-        let run = runs::queue(&mut tx, thread, &first, 0, now).await?;
-        touch(&mut tx, thread, now).await?;
+        let Some(run) = start_over(&mut tx, thread, &first).await? else { return Ok(None) };
         tx.commit().await?;
         self.nudge();
         Ok(Some(run))
     }
+}
+
+pub(super) async fn start_over(
+    db: &mut SqliteConnection,
+    thread: i64,
+    first: &NewMessage,
+) -> Result<Option<Run>, Error> {
+    let now = OffsetDateTime::now_utc();
+    let open = sqlx::query!(
+        r#"SELECT id AS "id!" FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting') LIMIT 1"#,
+        thread
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+    if open.is_some() {
+        return Ok(None);
+    }
+    sqlx::query!("UPDATE messages SET archived_at = ? WHERE thread_id = ? AND archived_at IS NULL", now, thread)
+        .execute(&mut *db)
+        .await?;
+    drop_summary(db, thread).await?;
+    drop_in(db, thread).await?;
+    let run = runs::queue(db, thread, first, 0, now).await?;
+    touch(db, thread, now).await?;
+    Ok(Some(run))
 }
 
 pub(super) struct MessageRow {
@@ -245,6 +269,7 @@ impl From<MessageRow> for Message {
             hidden: r.hidden,
             outside: r.outside,
             correction: r.correction,
+            images: Vec::new(),
             created_at: r.created_at,
         }
     }

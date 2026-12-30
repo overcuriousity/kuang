@@ -2,6 +2,8 @@
 
 mod chat;
 mod config;
+mod connections;
+mod file;
 mod follow;
 mod http;
 mod memory;
@@ -12,6 +14,7 @@ pub mod terminal;
 mod watch;
 
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Subcommand;
@@ -44,11 +47,25 @@ pub enum Command {
         thread: Option<String>,
         message: Option<String>,
     },
+    /// Save a file that came with a conversation. Nothing is ever written over.
+    File {
+        /// The number of the file, which `kuang chat` shows.
+        id: i64,
+        /// The place for it, or a folder, instead of its own name in the current one.
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
     /// List the active and the paused tasks of all threads. For the owner only.
     Tasks {
         /// List the completed ones too.
         #[arg(long)]
         all: bool,
+        /// Print the answer of the server as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show how Matrix and Signal are, with their chats and what was not sent. For the owner only.
+    Connections {
         /// Print the answer of the server as JSON.
         #[arg(long)]
         json: bool,
@@ -151,7 +168,9 @@ async fn carry_out(command: Command) -> Result<Outcome, Error> {
             interrupts.guard(login(&url, allow_plain_http)).await?;
         }
         Command::Logout => logout()?,
+        Command::File { id, output } => interrupts.guard(file::file(id, output)).await?,
         Command::Tasks { all, json } => interrupts.guard(tasks::tasks(all, json)).await?,
+        Command::Connections { json } => interrupts.guard(connections::connections(json)).await?,
         Command::Memory { action, json } => interrupts.guard(memory::memory(action, json)).await?,
         Command::Skills { action, json } => interrupts.guard(skills::skills(action, json)).await?,
         Command::Status { json } => interrupts.guard(status::status(json)).await?,

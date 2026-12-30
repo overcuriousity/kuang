@@ -4,6 +4,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use super::file;
 use super::http::{self, Event, Events, Heard, Run, RunStatus, Server, Step};
 use super::terminal::{Screen, no_such_question, numbered_answer, typed_line, yes_or_no};
 use super::watch::{self, ASKER, Watch};
@@ -615,6 +616,8 @@ impl<'a> Follower<'a> {
             }
             Outcome::Cancelled => self.screen.notice("Stopped."),
         }
+        // Also when the run has failed later, because they are given.
+        file::tell(self.screen, &run.files);
         Ok(())
     }
 }

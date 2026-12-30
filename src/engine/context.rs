@@ -8,12 +8,16 @@ use serde_json::{Value, json};
 use crate::engine::asks_to_go_on;
 use crate::engine::prompt::{is_report, summary_text};
 pub use crate::llm::estimate;
-use crate::llm::estimate_message;
-use crate::store::{Message, Role, Summary};
+use crate::llm::{estimate_message, text_of};
+use crate::store::{ImageRef, Message, Role, Summary, View};
 use crate::tools::path::without_headings;
 use crate::tools::{original_length, shorten};
 
 const LEFT_OUT: &str = "[tool output left out to save space]";
+
+/// How many a request has, the newest ones of the conversation.
+pub(super) const MOST_IMAGES: usize = 4;
+const NO_SPACE: &str = "left out to save space";
 
 const OPEN: &str = "<outside source=\"";
 const CLOSE: &str = "</outside>";
@@ -52,8 +56,12 @@ pub(super) fn history(prior: Option<&Summary>, messages: &[Message], room: u32) 
     let frames = messages.iter().map(|m| 6 * (1 + m.tool_calls.len())).sum::<usize>();
     let taken = estimate(&parts[0]).saturating_add(u32::try_from(frames).unwrap_or(u32::MAX));
     // Other hidden messages are the server's own and say nothing about the conversation.
-    let told = messages.iter().filter(|m| !m.hidden || is_report(&m.content)).cloned().collect();
-    for message in fit(told, room.saturating_sub(taken)) {
+    let told = messages.iter().filter(|m| !m.hidden || is_report(&m.content)).cloned();
+    let told = told.map(|message| {
+        let content = text_of(&message, true).into_owned();
+        Message { content, images: Vec::new(), ..message }
+    });
+    for message in fit(told.collect(), room.saturating_sub(taken)) {
         let speaker = match message.role {
             Role::User if message.hidden => "REPORT",
             Role::User => "USER",
@@ -116,6 +124,9 @@ pub fn fit(mut messages: Vec<Message>, budget: u32) -> Vec<Message> {
     }
 
     let newest = messages.iter().rposition(|m| m.role == Role::User && !m.hidden);
+    for (_, message) in messages.iter_mut().enumerate().filter(|(index, _)| Some(*index) != newest) {
+        leave_images(message, &mut total, budget);
+    }
     // Every round starts from these, so that a notice counts all that is gone and no cut is made of a cut.
     let original = messages.clone();
     let mut cap = u32::try_from(budget / 2).unwrap_or(u32::MAX).max(SMALLEST);
@@ -139,10 +150,23 @@ pub fn fit(mut messages: Vec<Message>, budget: u32) -> Vec<Message> {
     if total > budget
         && let Some(message) = newest.and_then(|index| messages.get_mut(index))
     {
+        leave_images(message, &mut total, budget);
         let room = budget.saturating_sub(total - size(message));
         *message = shortened_message(message, u32::try_from(room).unwrap_or(u32::MAX).max(SMALLEST));
     }
     messages
+}
+
+/// Until `total` is within `budget`, the oldest first.
+fn leave_images(message: &mut Message, total: &mut u64, budget: u64) {
+    let is_shown = |image: &ImageRef| !matches!(image.view, View::Left(_));
+    while *total > budget
+        && let Some(at) = message.images.iter().position(is_shown)
+    {
+        let before = size(message);
+        message.images[at].view = View::Left(NO_SPACE.into());
+        *total = *total - before + size(message);
+    }
 }
 
 fn size(message: &Message) -> u64 {
@@ -373,6 +397,7 @@ mod tests {
             hidden: false,
             outside: true,
             correction: false,
+            images: Vec::new(),
             created_at: OffsetDateTime::UNIX_EPOCH,
         };
         let messages: Vec<Message> = (0..200).map(message).collect();

@@ -9,10 +9,29 @@ use crate::config::APP;
 use crate::error::Error;
 use crate::sandbox::policy;
 
+/// What stands before a command that is to have the user and the data directory of the service.
+pub const AS_THE_SERVICE: &str = "systemd-run --pty --wait -p DynamicUser=yes -p User=kuang -p StateDirectory=kuang";
+const DATA_OF_SERVICE: &str = "/var/lib/kuang";
+
+/// Whether systemd has given this process its data directory.
+pub fn is_the_service() -> bool {
+    std::env::var_os("STATE_DIRECTORY").is_some()
+}
+
+/// The data directory of the server that this config is for, and whether that is the one of the service, which only its
+/// unit can use.
+pub fn data_of_server(cfg: &OcConfig, config: Option<&Path>) -> (PathBuf, bool) {
+    let root = rustix::process::geteuid().is_root();
+    if cfg.data_dir.is_none() && !is_the_service() && not_of_this_user(config, root).is_some() {
+        return (DATA_OF_SERVICE.into(), true);
+    }
+    (cfg.data_dir(APP), is_the_service())
+}
+
 /// An error if there is no database in `data` because the server that this config is for has it elsewhere. An account
 /// in a database that the server does not use would look as if it had been created.
 pub fn belongs_here(cfg: &OcConfig, data: &Path, config: Option<&Path>) -> Result<(), Error> {
-    let named = cfg.data_dir.is_some() || std::env::var_os("STATE_DIRECTORY").is_some();
+    let named = cfg.data_dir.is_some() || is_the_service();
     let root = rustix::process::geteuid().is_root();
     if let Some(reason) = not_of_this_user(config, root).filter(|_| !named) {
         let (data, command) = (data.display(), in_the_unit(config));
@@ -20,7 +39,7 @@ pub fn belongs_here(cfg: &OcConfig, data: &Path, config: Option<&Path>) -> Resul
             "There is no database in {data}, and {reason}; run this instead:\n{command}"
         )));
     }
-    let in_unit = std::env::var_os("STATE_DIRECTORY").is_some();
+    let in_unit = is_the_service();
     // While the service runs, root can read its credentials too, so being readable proves nothing for them.
     let of_service = |key: &Path| key.starts_with("/run/credentials");
     let foreign = |key: &PathBuf| File::open(key).is_err() || (of_service(key) && !in_unit);
@@ -64,7 +83,7 @@ fn in_the_unit(config: Option<&Path>) -> String {
         // systemd puts variables into the arguments, whatever the shell has quoted.
         words.push(quoted(&word.replace('$', "$$")));
     }
-    format!("systemd-run --pty --wait -p DynamicUser=yes -p User={APP} -p StateDirectory={APP} {}", words.join(" "))
+    format!("{AS_THE_SERVICE} {}", words.join(" "))
 }
 
 /// As one word for the shell.

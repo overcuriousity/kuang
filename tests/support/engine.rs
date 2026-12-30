@@ -7,6 +7,8 @@ use kuang::checks::Judges;
 use kuang::config::Settings;
 use kuang::engine::prompt::Prompts;
 use kuang::engine::{Advance, Engine, EngineParts, Runner, recover};
+use kuang::files::Files;
+use kuang::llm::transcribe::Transcriber;
 use kuang::llm::{NamedBackend, Pool};
 use kuang::memory::embed::Embedder;
 use kuang::memory::search::Search;
@@ -37,6 +39,10 @@ pub struct Fixture {
     pub thread: i64,
     /// Whether the services take themselves for started by systemd.
     pub supervised: bool,
+    /// What makes a WAV of recordings. Nothing does unless a test sets it.
+    pub converter: &'static str,
+    /// How long a server for recordings may take besides their length, if not as long as usual.
+    pub patience: Option<Duration>,
     sender: Events,
     events: Receiver<Envelope>,
 }
@@ -55,14 +61,27 @@ pub async fn engine_with(change: impl FnOnce(&mut Settings)) -> Fixture {
     let events = sender.subscribe();
     let thread = store.store.thread(store.user, Some("a"), Origin::Web).await.unwrap().id;
     let engine = Arc::new(build(&store, &place, &settings, &sender));
-    Fixture { engine, server, store, place, settings, thread, supervised: false, sender, events }
+    Fixture {
+        engine,
+        server,
+        store,
+        place,
+        settings,
+        thread,
+        supervised: false,
+        converter: "no-ffmpeg",
+        patience: None,
+        sender,
+        events,
+    }
 }
 
 fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events) -> Engine {
     let store = store.store.clone();
     let redactor = Redactor::new([KEY.to_owned()]);
     let search = Arc::new(Search::new(store.clone(), &settings.owner, embedder(settings)));
-    let tools = Toolbox::new(store.clone(), search.clone(), place.sandbox.clone(), settings, redactor.clone());
+    let tools =
+        Toolbox::new(store.clone(), search.clone(), place.sandbox.clone(), files(place), settings, redactor.clone());
     let path = ToolPath::new(store.clone(), tools, settings.clone().into(), redactor.clone(), events.clone());
     let backends: Vec<_> = settings.backends.iter().map(|b| Arc::new(NamedBackend::new(b).unwrap())).collect();
     let pool = |names: &[String]| {
@@ -94,6 +113,10 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
     })
 }
 
+fn files(place: &Place) -> Files {
+    Files::new(place.workspace.parent().unwrap())
+}
+
 fn embedder(settings: &Settings) -> Option<Arc<Embedder>> {
     let redactor = Redactor::new([KEY.to_owned()]);
     settings.memory.embeddings.as_ref().map(|settings| Arc::new(Embedder::new(settings, redactor).unwrap()))
@@ -117,16 +140,26 @@ impl Fixture {
         let remembering = backends.iter().filter(|backend| asked.contains(&backend.config.name)).cloned().collect();
         Service::new(ServiceParts {
             store: self.store.store.clone(),
+            files: files(&self.place),
             engine: self.engine.clone(),
             runner: Runner::start(self.engine.clone(), open_threads),
             settings: Arc::new(self.settings.clone()),
             prompts: Prompts::load(self.place.workspace.parent().unwrap()).unwrap(),
             backends,
             embedder: embedder(&self.settings),
+            transcriber: self.transcriber(),
             remembering: Pool::new(remembering),
             redactor: Redactor::new([KEY.to_owned()]),
             shell: self.place.sandbox.shell_available().map_err(|reason| reason.to_string()),
             supervised: self.supervised,
+        })
+    }
+
+    fn transcriber(&self) -> Option<Transcriber> {
+        let made = Transcriber::new(self.settings.transcription.as_ref()?).unwrap().with_converter(self.converter);
+        Some(match self.patience {
+            Some(patience) => made.with_patience(patience),
+            None => made,
         })
     }
 

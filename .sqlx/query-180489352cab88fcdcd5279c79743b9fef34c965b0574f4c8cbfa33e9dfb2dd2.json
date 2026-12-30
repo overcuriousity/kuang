@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT c.id AS \"check!\", c.message_id AS message, c.question AS \"question: Question\",\n                      c.mark IS NOT NULL AS \"confirmed!: bool\"\n               FROM messages m INDEXED BY messages_run CROSS JOIN checks c INDEXED BY checks_yes ON c.message_id = m.id\n               WHERE m.run_id IN (SELECT value FROM json_each(?)) AND m.role = 'assistant' AND NOT m.hidden\n               AND c.answer = 'yes' AND c.mark IS NOT 'no'\n               ORDER BY m.id, c.id",
+  "query": "SELECT c.id AS \"check!\", c.message_id AS message, c.question AS \"question: Question\",\n                  c.mark IS NOT NULL AS \"confirmed!: bool\"\n           FROM messages m INDEXED BY messages_run CROSS JOIN checks c INDEXED BY checks_yes ON c.message_id = m.id\n           WHERE m.run_id IN (SELECT value FROM json_each(?)) AND m.role = 'assistant' AND NOT m.hidden\n           AND c.answer = 'yes' AND c.mark IS NOT 'no'\n           ORDER BY m.id, c.id",
   "describe": {
     "columns": [
       {
@@ -53,5 +53,5 @@
       false
     ]
   },
-  "hash": "e3034cd03f09136c7ae91eacde7f5d01c02e6ec6a0379d5d39eccbdfda88cdb0"
+  "hash": "180489352cab88fcdcd5279c79743b9fef34c965b0574f4c8cbfa33e9dfb2dd2"
 }

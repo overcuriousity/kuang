@@ -22,7 +22,7 @@ use expect::{Spec, specs};
 
 pub const SECONDS: u32 = 600;
 /// Those that a task can need.
-const TOOLS: [&str; 5] = ["execute_shell", "read_file", "write_file", "worker_delegation", "task"];
+const TOOLS: [&str; 6] = ["execute_shell", "read_file", "write_file", "send_file", "worker_delegation", "task"];
 /// The same, where memory is on.
 const MEMORY_TOOLS: [&str; 3] = ["append_memory", "recall", "skill"];
 

@@ -3,7 +3,8 @@
 
 use std::time::{Duration, Instant};
 
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
+use percent_encoding::percent_decode_str;
+use reqwest::header::{AUTHORIZATION, CONTENT_DISPOSITION, HeaderMap, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, Method, Response, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -20,6 +21,8 @@ const CONNECT: Duration = Duration::from_secs(10);
 const ANSWER: Duration = Duration::from_secs(30);
 /// A `/compact` is answered once the model has; the server gives up after 330 seconds.
 const SENDING: Duration = Duration::from_secs(340);
+/// The largest file over a slow line.
+const LOADING: Duration = Duration::from_secs(600);
 /// The server sends something at least every 15 seconds.
 const SILENCE: Duration = Duration::from_secs(45);
 /// The server may let go of an unused connection, and a message must not be sent into one that is gone.
@@ -109,6 +112,17 @@ pub(super) struct Run {
     pub(super) error: Option<String>,
     pub(super) steps: Vec<Step>,
     pub(super) reply: Option<Reply>,
+    #[serde(default)]
+    pub(super) files: Vec<File>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct File {
+    pub(super) id: i64,
+    /// The call that has sent it; nothing for one that came from the user.
+    pub(super) step: Option<i64>,
+    pub(super) name: String,
+    pub(super) bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -285,6 +299,19 @@ impl Server {
         self.read(&format!("/runs/{run}"), &[]).await
     }
 
+    /// The name that the server gives it, and the content.
+    pub(super) async fn file(&self, id: i64) -> Result<(String, Vec<u8>), Error> {
+        let answered = self.call(Method::GET, &format!("/files/{id}"), &[], None, Some(LOADING)).await;
+        let response = answered.map_err(|error| match error {
+            Error::Refused { status: 404, .. } => Error::Failed(format!("There is no file {id}.")),
+            other => other,
+        })?;
+        let name = response.headers().get(CONTENT_DISPOSITION).and_then(|value| value.to_str().ok());
+        let name = name.and_then(|value| value.split_once("filename*=UTF-8''")).map(|(_, name)| name);
+        let name = percent_decode_str(name.unwrap_or_default()).decode_utf8_lossy().into_owned();
+        Ok((name, self.body(response, BODY_BYTES).await?))
+    }
+
     /// Without `after`, those that have not ended and the newest one.
     pub(super) async fn runs(&self, thread: i64, after: Option<i64>) -> Result<Vec<RunLine>, Error> {
         let after = after.map(|after| after.to_string());
@@ -298,6 +325,17 @@ impl Server {
 
     pub(super) async fn tasks(&self, all: bool) -> Result<Value, Error> {
         self.read("/tasks", if all { &[("status", "all")] } else { &[] }).await
+    }
+
+    pub(super) async fn connections(&self) -> Result<Value, Error> {
+        match self.read("/connections", &[]).await {
+            Err(Error::Refused { status: 404, .. }) => {
+                let sentence =
+                    format!("{} runs an older version of Kuang, which has no Matrix or Signal.", self.name());
+                Err(Error::Failed(sentence))
+            }
+            answer => answer,
+        }
     }
 
     /// For what is about memories and skills. `about` names what the path is of, such as `memory 3`: only the server

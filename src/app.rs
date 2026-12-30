@@ -21,6 +21,8 @@ use crate::config::{APP, Settings, secrets};
 use crate::engine::prompt::Prompts;
 use crate::engine::{Engine, EngineParts, Runner};
 use crate::error::Error;
+use crate::files::Files;
+use crate::llm::transcribe::Transcriber;
 use crate::llm::{NamedBackend, Pool};
 use crate::memory::embed::Embedder;
 use crate::memory::search::Search;
@@ -38,7 +40,7 @@ use crate::web::SentKeys;
 #[derive(RustEmbed)]
 #[folder = "assets/"]
 #[exclude = "*.test.mjs"]
-struct Files;
+struct Assets;
 
 /// For the routes under a thread. A `/compact` is answered only once the model has, and a model server is given up
 /// after five minutes.
@@ -46,6 +48,17 @@ const THREADS_TIMEOUT: Duration = Duration::from_secs(330);
 
 /// How many events a page or a client may fall behind.
 const EVENTS: usize = 1024;
+
+/// What is logged for a value of `RUST_LOG`. The SDK of Matrix has addresses and requests in lines of every level, so it
+/// says nothing unless it is named or everything is wanted.
+pub fn log_filter(wanted: Option<&str>) -> String {
+    let wanted = wanted.map(str::trim).filter(|wanted| !wanted.is_empty()).unwrap_or("info");
+    let is_wanted = |rule: &str| {
+        let rule = rule.trim().to_lowercase();
+        rule.starts_with("matrix_sdk") || rule == "debug" || rule == "trace"
+    };
+    if wanted.split(',').any(is_wanted) { wanted.to_owned() } else { format!("{wanted},matrix_sdk=off") }
+}
 
 /// Puts together what works on the threads. Nothing begins before `Service::resume`.
 pub fn service(
@@ -55,7 +68,7 @@ pub fn service(
     pool: SqlitePool,
     sandbox: Sandbox,
 ) -> Result<Service, Error> {
-    let store = Store::new(pool);
+    let store = Store::new(pool).owned_by(&settings.owner);
     let redactor = Redactor::new(secrets(cfg, &settings));
     let events = Events::new(EVENTS);
     let prompts = Prompts::load(data)?;
@@ -71,8 +84,10 @@ pub fn service(
     };
     let embedder = settings.memory.embeddings.as_ref().map(|settings| Embedder::new(settings, redactor.clone()));
     let embedder = embedder.transpose()?.map(Arc::new);
+    let transcriber = settings.transcription.as_ref().map(Transcriber::new).transpose()?;
     let search = Arc::new(Search::new(store.clone(), &settings.owner, embedder.clone()));
-    let tools = Toolbox::new(store.clone(), search.clone(), sandbox, &settings, redactor.clone());
+    let files = Files::new(data);
+    let tools = Toolbox::new(store.clone(), search.clone(), sandbox, files.clone(), &settings, redactor.clone());
     let engine = Arc::new(Engine::new(EngineParts {
         store: store.clone(),
         base: pool(&settings.roles.base),
@@ -101,12 +116,14 @@ pub fn service(
     let supervised = std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == std::process::id().to_string());
     Ok(Service::new(ServiceParts {
         store,
+        files,
         engine,
         runner,
         settings,
         prompts,
         backends,
         embedder,
+        transcriber,
         remembering,
         redactor,
         shell,
@@ -168,5 +185,5 @@ async fn icon(State(st): State<AppState>, name: &str, kind: &'static str) -> Res
 
 fn assets() -> &'static (&'static AssetSet, Router) {
     static ASSETS: OnceLock<(&'static AssetSet, Router)> = OnceLock::new();
-    ASSETS.get_or_init(|| app_assets::<Files>("_kuang"))
+    ASSETS.get_or_init(|| app_assets::<Assets>("_kuang"))
 }

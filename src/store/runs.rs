@@ -18,7 +18,7 @@ pub(crate) const STOPPED_WHILE_RUNNING: &str =
 
 pub(super) struct Closed {
     run: i64,
-    thread: i64,
+    pub(super) thread: i64,
     /// The ids of the messages saved with the step, in order.
     pub(super) messages: Vec<i64>,
 }
@@ -246,10 +246,11 @@ impl Store {
         Ok(self.changed(done.rows_affected() == 1))
     }
 
-    /// Nudges the keeper if something was changed, which it passes on.
+    /// Nudges the keeper and the courier if something was changed, which it passes on.
     pub(super) fn changed(&self, changed: bool) -> bool {
         if changed {
             self.nudge();
+            self.courier_nudge.nudge();
         }
         changed
     }
@@ -273,21 +274,22 @@ impl Store {
     }
 
     /// How many answers of the run before the last one had a call that was really made, of a tool other than these.
-    pub async fn rounds_of_calls(&self, run: i64, except: [&str; 5]) -> Result<u32, Error> {
-        let [one, two, three, four, five] = except;
+    pub async fn rounds_of_calls(&self, run: i64, except: [&str; 6]) -> Result<u32, Error> {
+        let [one, two, three, four, five, six] = except;
         Ok(sqlx::query_scalar!(
             r#"SELECT COUNT(DISTINCT (SELECT MAX(m.seq) FROM steps m
                                       WHERE m.run_id = t.run_id AND m.kind = 'model' AND m.seq < t.seq)) AS "count: u32"
                FROM steps t
                WHERE t.run_id = ?1 AND t.kind = 'tool' AND t.ended_at IS NOT NULL AND NOT t.refused
-                     AND t.name NOT IN (?2, ?3, ?4, ?5, ?6)
+                     AND t.name NOT IN (?2, ?3, ?4, ?5, ?6, ?7)
                      AND t.seq < (SELECT MAX(seq) FROM steps WHERE run_id = ?1 AND kind = 'model')"#,
             run,
             one,
             two,
             three,
             four,
-            five
+            five,
+            six
         )
         .fetch_one(&self.pool)
         .await?)
@@ -512,6 +514,24 @@ impl Store {
         Ok(self.changed(done.rows_affected() == 1))
     }
 
+    /// What was decided about a call that a messenger has asked about. Nothing when it cannot be told from what has
+    /// become of it.
+    pub(crate) async fn decision(&self, step: i64, declined: &str) -> Result<Option<bool>, Error> {
+        let step = sqlx::query!(
+            r#"SELECT status AS "status: StepStatus", output FROM steps s WHERE id = ? AND kind = 'tool'
+               AND EXISTS (SELECT 1 FROM chats c CROSS JOIN outbox o ON o.chat_id = c.id
+                           WHERE o.kind = 'approval' AND o.item = s.id)"#,
+            step
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(step.and_then(|step| match step.status {
+            StepStatus::Approved | StepStatus::Started | StepStatus::Done | StepStatus::Unknown => Some(true),
+            StepStatus::Failed if step.output.as_deref() == Some(declined) => Some(false),
+            StepStatus::Failed | StepStatus::Waiting => None,
+        }))
+    }
+
     /// False when the step is not approved or its run has ended, so that the call must not be run.
     pub async fn start_step(&self, step: i64) -> Result<bool, Error> {
         let done = sqlx::query!(
@@ -568,6 +588,8 @@ impl Store {
         let closed = close_step(&mut tx, step, end, messages, decline).await?;
         tx.commit().await?;
         self.changed(decline.is_some() && closed.is_some());
+        // An answer can be among the messages.
+        self.courier_nudge.nudge();
         Ok(closed)
     }
 

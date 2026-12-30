@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT content, outside AS \"outside: bool\" FROM summaries WHERE thread_id = ? AND active",
+  "query": "SELECT content, role = 'user' AS \"is_user!: bool\" FROM messages INDEXED BY messages_spoken\n             WHERE thread_id = ? AND NOT hidden AND role <> 'tool' AND NOT outside",
   "describe": {
     "columns": [
       {
@@ -9,21 +9,16 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "summaries",
+            "table": "messages",
             "name": "content"
           }
         }
       },
       {
-        "name": "outside: bool",
+        "name": "is_user!: bool",
         "ordinal": 1,
         "type_info": "Integer",
-        "origin": {
-          "Table": {
-            "table": "summaries",
-            "name": "outside"
-          }
-        }
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -34,5 +29,5 @@
       false
     ]
   },
-  "hash": "2360076f5ca2c37a7987a4c9d3cc3975875ebefb10ec8951f9488a2de01e382b"
+  "hash": "c63334afe1f49bb752282d65eb79da552925a8e5af2f1c9d28555ee9534f0265"
 }

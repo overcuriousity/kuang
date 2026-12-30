@@ -1,0 +1,105 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", kind AS \"kind: ParcelKind\", content AS \"content: Json<Parcel>\",\n                          part AS \"part: u32\", tries AS \"tries: u32\", next_at AS \"next_at: OffsetDateTime\",\n                          created_at AS \"created_at: OffsetDateTime\",\n                          kind = 'approval' AND NOT EXISTS\n                            (SELECT 1 FROM steps s WHERE s.id = item AND s.status = 'waiting') AS \"is_settled!: bool\"\n                   FROM outbox WHERE chat_id = ? AND state IN ('waiting','sending') ORDER BY id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "kind: ParcelKind",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "content: Json<Parcel>",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "content"
+          }
+        }
+      },
+      {
+        "name": "part: u32",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "part"
+          }
+        }
+      },
+      {
+        "name": "tries: u32",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "tries"
+          }
+        }
+      },
+      {
+        "name": "next_at: OffsetDateTime",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "next_at"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "is_settled!: bool",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "eb74985d0e41567031c8f341b724d55d9d72cd35219263bc545b4566fb04fe9f"
+}

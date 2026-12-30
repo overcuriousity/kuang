@@ -12,6 +12,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - A deleted task can be brought back at once with Undo, and for 30 days from the Tasks page.
 - `kuang tasks` lists the tasks of all threads.
 - Commands in a conversation: `/tasks`, `/workers`, `/set` and `/restart`. `/restart` needs the systemd service and systemd 248 or later.
+- `/stop` ends the answer that is under way. `/allow 38` and `/deny 38` answer a call that waits for the owner, by its number.
 - Settings for each thread: model server, language, without workers, rounds of tool calls in an answer, and calls in plain words.
 - Kuang asks you before a worker, or an answer that no message of yours led to or that may follow text from elsewhere, adds, changes or resumes a task that a worker does by itself. No setting turns this off, and the question gives its reason. If the task has changed by the time you say yes, you are asked again.
 - Tasks written after reading text from elsewhere are marked on the Tasks page, in `/tasks` and in `kuang tasks`.
@@ -20,7 +21,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Checks: after an answer, a judge is asked whether it claims what did not happen, and after a worker, whether it reached its objective. The model is corrected once, and an answer that stays wrong is marked in the chat. `[app.checks]` turns them off, or with `correct = false` only the corrections, and `app.roles.checks` names another judge.
 - A Checks page, where you see what the judges have said and mark whether they were right. The API has `/checks` for it.
 - `[app.decision]` adds a decision model, which at first only answers beside the language model. With `active = true` it decides the questions for which it has a threshold.
-- `kuang eval checks` measures the judges and proposes thresholds. `kuang eval tasks` lets a model do eighteen small tasks and counts how many it gets right, with checks and without, and with `--memory both` also with memories and skills and without.
+- `kuang eval checks` measures the judges and proposes thresholds. `kuang eval tasks` lets a model do nineteen small tasks and counts how many it gets right, with checks and without, and with `--memory both` also with memories and skills and without.
 - Tool calls that are written in the form of the Qwen coder models are read.
 - Kuang remembers facts about you. The tool `append_memory` saves them, and each answer is given up to `shown` of them, chosen by your message. After text from elsewhere, only your own words are saved at once; anything else waits for your approval. `[app.memory] enabled = false` turns this off.
 - The tool `recall` looks through memories and all your earlier messages, so Kuang finds again what a summary or `/new` has taken out of view. Workers and guests do not have it.
@@ -34,7 +35,17 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `kuang memory` lists the memories that wait for your approval, whole and with the reason, and then the active ones. It also searches, adds, approves, rejects and deletes, and `kuang memory changes` and `kuang memory undo` take back what was changed. `kuang skills` lists and shows skills, approves and rejects versions and puts another one in use. Approving takes the number of what you have read, for a skill that of the version. With `--in-use`, as `kuang skills show` prints it, nothing is approved if another version has come into use since.
 - The API has routes for memories, skills, their changes and the search, and `kuang status` and the status in the API say how many memories and skills there are and how many wait.
 - The page of a run lists the memories and skills that it was given.
+- The tool `send_file` gives you a file from the workspace, of up to 25 MB, in your own conversations. The chat page shows images and offers every other file as a download, `kuang chat` names each file and `kuang file` saves it. The API has `/files/{id}`, and a run lists its `files`. They are kept in `files` in the data directory, so include that in your backups. `send_file = "ask"` under `[app.tools]` asks you before each one.
+- A check asks whether an answer claims to have sent a file that was not sent.
 - `/memory` says how many memories and skills there are and whether search by meaning works, and `/rebuild-index` makes the search index again. After the update, earlier messages are indexed in the background.
+- Matrix: write to Kuang from any client, with encryption, in direct chats and in the rooms that you list. Kuang signs in with an account of its own, sets up cross-signing and a backup of its keys, and accepts invitations of people in your lists. `[app.matrix]` sets it up.
+- Signal, the same way, through the program `signal-cli` 0.14.9 or later, which you install yourself. `[app.signal]` sets it up.
+- In both, a chat that only you can read is as good as the web. Guests and groups get the chat, web search and web pages, and nobody else gets an answer. What has arrived is not lost when the server stops, and what cannot be sent is tried again for a day.
+- Verification of Kuang in Matrix by emoji. After it, Kuang answers you only in encrypted chats, and only on devices that you have signed.
+- A Connections page, and `kuang connections`: how the messengers are, their chats, the verification, and what was not sent, to send again or discard. The API has `/connections`. `/status`, `kuang status` and the status in the API have a line for each messenger that is set up.
+- Images from Matrix and Signal are shown to the model, if `images = true` is set for its backend. Other files are put into `inbox` in the workspace.
+- Voice messages from Matrix and Signal are transcribed by the server in `[app.transcription]`. `ffmpeg` makes a WAV of them first if it is installed.
+- `check-config` warns when `signal-cli`, its account, `ffmpeg` or the homeserver is missing.
 - The logo 况: in the top bar, as the icon of the browser tab and of a bookmark on the home screen, and in the terminal client.
 
 ### Changed
@@ -48,6 +59,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - A call that has ended well twice with the same result is refused the third time, and an answer that repeats an earlier one although something else was asked is corrected, unless you asked to have it again.
 - If something goes wrong after a correction, the run counts as done with its first answer. If the model may have done something by then, the run has failed, and says why.
 - A tool call that stands in full in a text from elsewhere does not run when the model repeats it, also if its characters are written in another way there.
+- The binary is larger, because it has Matrix in it. A build with `--no-default-features` leaves it out.
+- The systemd unit gives a stop 60 seconds.
 - `/new` also ends the workers of the conversation before.
 - The first start after the update takes a while on a large database, because it rewrites the tables of runs and messages.
 

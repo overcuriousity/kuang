@@ -1,9 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use kuang::config::{Checks, DecisionSettings, Embeddings, Memory, Roles, Settings};
+use kuang::config::{Checks, DecisionSettings, Embeddings, Memory, Roles, Settings, TrustNewIdentities};
 
 const BACKEND: &str = r#"
 [[app.backends]]
@@ -22,6 +23,10 @@ fn tempdir() -> tempfile::TempDir {
 }
 
 fn run(dir: &Path, toml: &str) -> Output {
+    checked(dir, toml).output().unwrap()
+}
+
+fn checked(dir: &Path, toml: &str) -> Command {
     let file = dir.join("config.toml");
     std::fs::write(&file, toml).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kuang"));
@@ -30,7 +35,8 @@ fn run(dir: &Path, toml: &str) -> Output {
             cmd.env_remove(k);
         }
     }
-    cmd.env("KUANG__DATA_DIR", dir.join("data")).arg("--config").arg(&file).arg("check-config").output().unwrap()
+    cmd.env("KUANG__DATA_DIR", dir.join("data")).arg("--config").arg(&file).arg("check-config");
+    cmd
 }
 
 fn config(app: &str, rest: &str) -> String {
@@ -278,6 +284,8 @@ fn a_profile_with_an_unknown_tool_is_refused_at_the_start() {
     assert_refused(&toml, "app.profiles.reader names reed, which is not a tool; use one of execute_shell,");
     let toml = with("[app.profiles.reader]\ntools = [\"read_file\", \"recall\"]");
     assert_refused(&toml, "app.profiles.reader names recall, which no worker can use; leave it out.");
+    let toml = with("[app.profiles.reader]\ntools = [\"send_file\", \"read_file\"]");
+    assert_refused(&toml, "app.profiles.reader names send_file, which no worker can use; leave it out.");
     let toml = with("[app.profiles.reader]\ntools = []");
     assert_refused(&toml, "Give app.profiles.reader at least one tool.");
     let toml = with("[app.profiles.reader]\ntools = [\"read_file\"]\nsecnds = 3");
@@ -467,4 +475,323 @@ fn the_example_shows_the_settings_of_memory_and_skills_with_their_defaults() {
     let shown = shown.memory.embeddings.unwrap();
     let defaults = |e: &Embeddings| (e.batch, e.max_chars, e.min_similarity, e.merge_similarity);
     assert_eq!(defaults(&shown), defaults(&least));
+}
+
+const MATRIX: &str = r#"
+[app.matrix]
+homeserver = "https://matrix.example.org"
+user_id = "@kuang:example.org"
+owners = ["@alice:example.org"]
+"#;
+
+const SIGNAL: &str = r#"
+[app.signal]
+account = "+4915112345678"
+owners = ["+4915187654321", "0a1b2c3d-0000-4000-8000-00000000000f"]
+"#;
+
+const TRANSCRIPTION: &str = r#"
+[app.transcription]
+base_url = "http://127.0.0.1:8082/v1"
+model = "whisper-1"
+"#;
+
+fn assert_each_refused(section: &str, cases: &[(&str, &str, &str)]) {
+    for (from, to, sentence) in cases {
+        assert!(section.contains(from), "{from}");
+        assert_refused(&config("owner = \"alice\"", &format!("{BACKEND}{}", section.replace(from, to))), sentence);
+    }
+}
+
+#[test]
+fn a_messenger_needs_only_its_account_and_an_owner() {
+    let dir = tempdir();
+    // Nothing listens there.
+    let matrix = MATRIX.replace("https://matrix.example.org", "http://127.0.0.1:1");
+    let out = run(dir.path(), &config("owner = \"alice\"", &format!("{BACKEND}{matrix}{SIGNAL}{TRANSCRIPTION}")));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// The lines of a check that passes, each without `Warning: `.
+fn warnings(dir: &Path, app: &str) -> Vec<String> {
+    warnings_of(&mut checked(dir, &config("owner = \"alice\"", &format!("{BACKEND}{app}"))))
+}
+
+fn warnings_of(command: &mut Command) -> Vec<String> {
+    let out = command.output().unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{said}");
+    assert!(String::from_utf8(out.stdout).unwrap().starts_with("bind="));
+    said.lines().map(|line| line.strip_prefix("Warning: ").unwrap_or_else(|| panic!("{said}")).to_owned()).collect()
+}
+
+/// One that only knows its version and notes how it was called.
+fn signal_cli(dir: &Path, says: &str) -> String {
+    let program = dir.join("signal-cli");
+    let script = format!("#!/bin/sh\necho \"$*\" >>'{}'\n{says}\n", dir.join("calls").display());
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    SIGNAL.replace("[app.signal]", &format!("[app.signal]\ncommand = \"{}\"", program.display()))
+}
+
+fn register(dir: &Path, is_registered: bool) {
+    let folder = dir.join("data/signal/data");
+    std::fs::create_dir_all(&folder).unwrap();
+    let accounts =
+        r#"{"accounts":[{"path":"123","environment":"LIVE","number":"+4915112345678","uuid":null}],"version":2}"#;
+    std::fs::write(folder.join("accounts.json"), accounts).unwrap();
+    std::fs::write(folder.join("123"), format!("{{\"registered\":{is_registered}}}")).unwrap();
+}
+
+#[test]
+fn check_config_looks_for_signal_cli_and_its_account() {
+    let dir = tempdir();
+    let missing = SIGNAL.replace("[app.signal]", "[app.signal]\ncommand = \"no-signal-cli\"");
+    let unregistered = format!(
+        "The number +4915112345678 is not registered with signal-cli; register it with `signal-cli --config {} -a \
+         +4915112345678 register`. The README has more.",
+        dir.path().join("data/signal").display()
+    );
+    let found = warnings(dir.path(), &missing);
+    let not_found = "The program no-signal-cli was not found; install signal-cli 0.14.9 or later, or set \
+                     app.signal.command to its path.";
+    assert_eq!(found, [not_found.to_owned(), unregistered.replace("`signal-cli", "`no-signal-cli")]);
+
+    let app = signal_cli(dir.path(), "echo signal-cli 0.14.8");
+    let program = dir.path().join("signal-cli").display().to_string();
+    let unregistered = unregistered.replace("`signal-cli", &format!("`{program}"));
+    let old = "signal-cli 0.14.8 is too old; install version 0.14.9 or later.".to_owned();
+    assert_eq!(warnings(dir.path(), &app), [old, unregistered.clone()]);
+    assert!(!dir.path().join("data").exists());
+
+    register(dir.path(), false);
+    let app = signal_cli(dir.path(), "echo signal-cli 0.14.11");
+    assert_eq!(warnings(dir.path(), &app), [unregistered]);
+    register(dir.path(), true);
+    assert_eq!(warnings(dir.path(), &app), Vec::<String>::new());
+    let app = signal_cli(dir.path(), "echo no java >&2; exit 1");
+    assert_eq!(
+        warnings(dir.path(), &app),
+        [format!("{program} --version does not work; start it by hand to see why.")]
+    );
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(calls.lines().all(|call| call == "--version"), "{calls}");
+}
+
+#[test]
+fn check_config_says_where_signal_cli_must_not_be() {
+    let dir = tempdir();
+    register(dir.path(), true);
+    let workspace = dir.path().join("data/workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let app = signal_cli(&workspace, "echo signal-cli 0.14.11");
+    let program = workspace.join("signal-cli");
+    let changeable = format!(
+        "Commands of the agent can change {}, which Kuang runs outside of the sandbox; move it, such as into /opt.",
+        program.display()
+    );
+    assert_eq!(warnings(dir.path(), &app), std::slice::from_ref(&changeable));
+    // By a link too, and by one that commands can point elsewhere.
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&program, &link).unwrap();
+    let by = |link: &Path| SIGNAL.replace("[app.signal]", &format!("[app.signal]\ncommand = \"{}\"", link.display()));
+    assert_eq!(warnings(dir.path(), &by(&link)), std::slice::from_ref(&changeable));
+    signal_cli(dir.path(), "echo signal-cli 0.14.11");
+    let open = workspace.join("link");
+    std::os::unix::fs::symlink(dir.path().join("signal-cli"), &open).unwrap();
+    let of_link = changeable.replace("workspace/signal-cli", "workspace/link");
+    assert_eq!(warnings(dir.path(), &by(&open)), std::slice::from_ref(&of_link));
+    let (start, end) = (dir.path().join("start"), dir.path().join("end"));
+    std::os::unix::fs::symlink(&open, &start).unwrap();
+    std::os::unix::fs::symlink(&start, &end).unwrap();
+    assert_eq!(warnings(dir.path(), &by(&end)), [of_link]);
+
+    let app = SIGNAL.replace("[app.signal]", "[app.signal]\ncommand = \"/home/you/signal-cli\"");
+    let mut service = checked(dir.path(), &config("owner = \"alice\"", &format!("{BACKEND}{app}")));
+    let hidden = "The service cannot see /home/you/signal-cli, because it is in a home directory; move it, such as into \
+                  /opt.";
+    assert_eq!(warnings_of(service.env("STATE_DIRECTORY", dir.path().join("data"))), [hidden]);
+}
+
+#[test]
+fn in_the_unit_its_own_environment_counts() {
+    let dir = tempdir();
+    register(dir.path(), true);
+    signal_cli(dir.path(), "echo signal-cli 0.14.11; echo \"$JAVA_HOME\" >\"$0\".java");
+    let app = SIGNAL.replace("[app.signal]", "[app.signal]\ncommand = \"signal-cli\"");
+    let mut service = checked(dir.path(), &config("owner = \"alice\"", &format!("{BACKEND}{app}")));
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    service.env("STATE_DIRECTORY", dir.path().join("data")).env("PATH", path).env("JAVA_HOME", "/opt/java");
+    assert_eq!(warnings_of(&mut service), Vec::<String>::new());
+    assert_eq!(std::fs::read_to_string(dir.path().join("signal-cli.java")).unwrap(), "/opt/java\n");
+}
+
+#[test]
+fn check_config_changes_nothing_and_says_what_it_cannot_read() {
+    let dir = tempdir();
+    let app = signal_cli(dir.path(), "echo signal-cli 0.14.11; stat -c '%n %a' \"$TMPDIR\" >\"$0\".tmp");
+    register(dir.path(), true);
+    assert_eq!(warnings(dir.path(), &app), Vec::<String>::new());
+    let folder = dir.path().join("data/signal");
+    let unpacked = std::fs::read_to_string(dir.path().join("signal-cli.tmp")).unwrap();
+    // The service, or a command of its agent, could change what is unpacked in a folder of its own.
+    let (place, mode) = unpacked.trim_end().split_once(' ').unwrap();
+    assert_eq!(mode, "700");
+    assert_ne!(Path::new(place), folder.join("tmp"));
+    assert!(!Path::new(place).exists() && !folder.join("tmp").exists());
+
+    std::fs::write(folder.join("data/accounts.json"), "{").unwrap();
+    let unknown = format!(
+        "Whether +4915112345678 is registered with signal-cli could not be checked, because its files in {} cannot be \
+         read.",
+        folder.display()
+    );
+    assert_eq!(warnings(dir.path(), &app), [unknown]);
+}
+
+#[test]
+#[cfg(feature = "matrix")]
+fn check_config_wants_a_password_or_a_session_for_matrix() {
+    let dir = tempdir();
+    // Nothing listens there.
+    let matrix = MATRIX.replace("https://matrix.example.org", "http://127.0.0.1:1");
+    let sentence = "Kuang has to sign in to Matrix; set app.matrix.password. Later the saved session is enough.";
+    let has = |app: &str| warnings(dir.path(), app).iter().any(|line| line == sentence);
+    assert!(has(&matrix) && !has(&format!("{matrix}password = \"pw\"\n")));
+    std::fs::create_dir_all(dir.path().join("data/matrix")).unwrap();
+    std::fs::write(dir.path().join("data/matrix/session.json"), "{}").unwrap();
+    assert!(!has(&matrix));
+}
+
+#[tokio::test]
+#[cfg(feature = "matrix")]
+async fn check_config_asks_the_homeserver_without_signing_in() {
+    use std::io::{Read, Write};
+    let dir = tempdir();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let app = MATRIX.replace("https://matrix.example.org", &address) + "password = \"pw\"\n";
+    let answers = [
+        ("200 OK", r#"{"versions":["v1.11"]}"#),
+        ("404 Not Found", "nothing"),
+        ("200 OK", "<html>"),
+        ("302 Found\r\nLocation: https://matrix.example.org", ""),
+    ];
+    let count = answers.len();
+    let server = std::thread::spawn(move || {
+        answers.map(|(status, body)| {
+            let mut stream = listener.accept().unwrap().0;
+            let mut request = [0; 4096];
+            let length = stream.read(&mut request).unwrap();
+            let answer =
+                format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(answer.as_bytes()).unwrap();
+            String::from_utf8_lossy(&request[..length]).into_owned()
+        })
+    });
+    let not_one = format!("{address} does not answer as a homeserver of Matrix does; check app.matrix.homeserver.");
+    assert_eq!(warnings(dir.path(), &app), Vec::<String>::new());
+    for _ in 1..count {
+        assert_eq!(warnings(dir.path(), &app), std::slice::from_ref(&not_one));
+    }
+    for request in server.join().unwrap() {
+        assert!(request.starts_with("GET /_matrix/client/versions HTTP/1.1\r\n"), "{request}");
+        assert!(!request.to_lowercase().contains("authorization") && !request.contains("kuang"), "{request}");
+    }
+    let gone =
+        format!("The homeserver {address} cannot be reached; check app.matrix.homeserver and the connection to it.");
+    assert_eq!(warnings(dir.path(), &app), [gone]);
+}
+
+#[test]
+fn check_config_looks_for_the_program_that_converts_recordings() {
+    let is_there = ["/usr/local/bin", "/usr/bin", "/bin"].iter().any(|dir| Path::new(dir).join("ffmpeg").exists());
+    let found = warnings(tempdir().path(), TRANSCRIPTION);
+    let missing = "The program ffmpeg was not found, so recordings are sent to the server as they have come, and not \
+                   every server can read them.";
+    assert_eq!(found, if is_there { vec![] } else { vec![missing.to_owned()] });
+}
+
+#[test]
+fn a_messenger_without_an_owner_is_refused() {
+    let nobody = "Add your own Matrix ID to app.matrix.owners, or nobody can write to Kuang there.";
+    let owners = "owners = [\"@alice:example.org\"]";
+    assert_each_refused(MATRIX, &[(owners, "owners = []", nobody), (owners, "", nobody)]);
+    let nobody = "Add your own number or ACI to app.signal.owners, or nobody can write to Kuang there.";
+    let owners = "owners = [\"+4915187654321\", \"0a1b2c3d-0000-4000-8000-00000000000f\"]";
+    assert_each_refused(SIGNAL, &[(owners, "owners = []", nobody), (owners, "", nobody)]);
+}
+
+#[test]
+fn a_messenger_that_cannot_be_used_is_refused() {
+    let no_id = "app.matrix.owners has alice, which is not a Matrix ID";
+    assert_each_refused(
+        MATRIX,
+        &[
+            ("https://", "ftp://", "app.matrix.homeserver must start with http:// or https://."),
+            ("https://", "https://me:hunter2@", "app.matrix.homeserver must not have a user name or password in it"),
+            ("@kuang:example.org", "kuang", "Set app.matrix.user_id to the Matrix ID of Kuang"),
+            ("@alice:example.org", "alice", no_id),
+            ("owners =", "guests = [\"@bob\"]\nowners =", "app.matrix.guests has @bob, which is not a Matrix ID"),
+            ("@alice", "@Alice", "app.matrix.owners has @Alice:example.org, which has capital letters"),
+            ("@kuang:example", "@kuang:Example", "Set app.matrix.user_id to the Matrix ID of Kuang in small letters"),
+            ("@alice", "@kuang", "app.matrix.owners has the account of Kuang itself; it is not to answer itself."),
+            (
+                "owners =",
+                "guests = [\"@kuang:example.org\"]\nowners =",
+                "app.matrix.guests has the account of Kuang itself",
+            ),
+            ("owners =", "groups = [\"#all:example.org\"]\nowners =", "app.matrix.groups has #all:example.org"),
+            ("owners =", "ownrs = []\nowners =", "ownrs"),
+        ],
+    );
+    assert_each_refused(
+        SIGNAL,
+        &[
+            ("+4915112345678", "015112345678", "Set app.signal.account to the number of Kuang"),
+            ("+4915187654321", "+49 151 87654321", "app.signal.owners has +49 151 87654321, which is neither"),
+            ("0a1b2c3d", "0A1B2C3D", "nor an ACI in small letters"),
+            ("+4915187654321", "+4915112345678", "app.signal.owners has the account of Kuang itself; it is not to"),
+            ("owners =", "command = \"\"\nowners =", "Set app.signal.command to the program signal-cli."),
+            ("owners =", "groups = [\"\"]\nowners =", "app.signal.groups has an empty entry"),
+            ("owners =", "trust_new_identities = \"never\"\nowners =", "on-first-use"),
+        ],
+    );
+    assert_each_refused(
+        TRANSCRIPTION,
+        &[
+            ("http://", "ftp://", "app.transcription.base_url must start with http:// or https://."),
+            ("http://", "http://me:hunter2@", "app.transcription.base_url must not have a user name or password"),
+            ("whisper-1", " ", "Set app.transcription.model to the name of a model."),
+            ("model =", "max_minutes = 0\nmodel =", "Set app.transcription.max_minutes to a number from 1 to 120."),
+            ("model =", "max_minutes = 121\nmodel =", "Set app.transcription.max_minutes to a number from 1 to 120."),
+        ],
+    );
+}
+
+#[test]
+fn the_account_of_the_guests_cannot_be_the_owner() {
+    assert_refused(&config("owner = \"(Guests)\"", BACKEND), "app.owner cannot be (guests)");
+}
+
+#[test]
+fn the_example_shows_the_settings_of_the_messengers_with_their_defaults() {
+    let app = &example()["app"];
+    let keys = |name: &str| app[name].as_table().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys("matrix"), ["groups", "guests", "homeserver", "owners", "password", "user_id"]);
+    assert_eq!(keys("signal"), ["account", "command", "groups", "guests", "owners", "trust_new_identities"]);
+    assert_eq!(keys("transcription"), ["api_key", "base_url", "language", "max_minutes", "model"]);
+    let shown: Settings = app.clone().try_into().unwrap();
+    shown.validate().unwrap();
+    let least: Settings = toml::from_str(&format!("{MATRIX}{SIGNAL}{TRANSCRIPTION}").replace("[app.", "[")).unwrap();
+    let signal = |settings: &Settings| {
+        let signal = settings.signal.clone().unwrap();
+        (signal.command, signal.guests, signal.groups, signal.trust_new_identities)
+    };
+    assert_eq!(signal(&shown), signal(&least));
+    assert_eq!(signal(&least).3, TrustNewIdentities::OnFirstUse);
+    let matrix = |settings: &Settings| settings.matrix.clone().map(|matrix| (matrix.guests, matrix.groups));
+    assert_eq!(matrix(&shown), matrix(&least));
+    let minutes = |settings: &Settings| settings.transcription.as_ref().map(|t| t.max_minutes);
+    assert_eq!((minutes(&shown), minutes(&least)), (Some(30), Some(30)));
 }

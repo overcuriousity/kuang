@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.thread_id FROM received r JOIN chats c ON c.id = r.chat_id WHERE r.id = ? AND r.state = 'new'",
+  "describe": {
+    "columns": [
+      {
+        "name": "thread_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "thread_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "982dd7d38d34e1a34b106228a4a73b0c7e2d4c0cf717aa40cd0d09f677b55667"
+}

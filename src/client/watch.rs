@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::Error;
+use super::file;
 use super::follow::Patience;
 use super::http::{Event, Events, Heard, PAGE, Run, RunStatus, Server};
 use super::terminal::Screen;
@@ -345,9 +346,11 @@ impl Watch {
 
 /// Whether there is anything in it to tell.
 pub(super) fn says_something(run: &Run) -> bool {
+    let has_sent = run.files.iter().any(|file| file.step.is_some());
     match run.status {
-        RunStatus::Done => run.reply.as_ref().is_some_and(|reply| !reply.text.trim().is_empty()),
+        RunStatus::Done => has_sent || run.reply.as_ref().is_some_and(|reply| !reply.text.trim().is_empty()),
         RunStatus::Failed => true,
+        RunStatus::Cancelled => has_sent,
         _ => false,
     }
 }
@@ -359,12 +362,14 @@ pub(super) fn show(screen: &mut Screen, run: &Run) -> Result<(), Error> {
     if run.status == RunStatus::Failed {
         screen.notice("Kuang could not tell you what came of its work in the background.");
         screen.error(run.error.as_deref().unwrap_or("The run failed; its page on the web says more."));
-        return Ok(());
+    } else if run.status == RunStatus::Cancelled {
+        screen.notice("An answer was stopped after it had sent this:");
+    } else if let Some(reply) = &run.reply {
+        screen.print_whole(&reply.text)?;
+        if let Some(doubt) = reply.doubt() {
+            screen.notice(&doubt);
+        }
     }
-    let Some(reply) = &run.reply else { return Ok(()) };
-    screen.print_whole(&reply.text)?;
-    if let Some(doubt) = reply.doubt() {
-        screen.notice(&doubt);
-    }
+    file::tell(screen, &run.files);
     Ok(())
 }

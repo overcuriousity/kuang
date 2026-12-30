@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Kuang is a cybernetically evolving inference harness with one owner, used through a web chat and a terminal client.
+Kuang is a cybernetically evolving inference harness with one owner, used through a web chat, a terminal client, Matrix and Signal.
 
 ## Rules
 
@@ -139,6 +139,80 @@ A check is a step of the run whose answer it is about, made after the answer and
 - Evidence of a guest's run is not for the owner: whatever reads `checks` for a person names `user_id`.
 - `tests/support` switches the checks off, because most tests count requests or queue replies. Tests about checks switch them on.
 
+## Files
+
+`src/files.rs` names files and keeps their bytes under their hash in `<data_dir>/files`; the table `files` says which message or call each belongs to.
+
+- A name from elsewhere goes through `safe_name` wherever it is used for a file or shown, also in the terminal client, which does not trust the server with it. `mime_of` goes by the content; the name alone never makes something an image.
+- Bytes are saved first and the row later, in the transaction that needs it: `Store::accept` for a message, `Store::end_step_with_file` for a call. So a kill leaves at most bytes that nobody refers to, and a repeated call saves the same ones again.
+- Only `respond` in `src/web/files.rs` gives a file to a browser or a client. An image keeps its type; everything else is `application/octet-stream` and a download. Do not send a file as `text/html`: the kit then puts the policy of the pages in the place of the file's own, and a script in it would run as this server.
+- The images of a message are in `Message.images`, but only where a model is asked (`Store::context`, `Store::thread_context`). `Files::show` reads the newest that a request has, and `fit` leaves some out if there is no room. In such a conversation a backend that sees images is asked first, so whatever asks how much room there is goes by `Engine::answering`. All others are named by `text_of` in `src/llm/types.rs`. Whatever shows a message to another model uses that too, and sends no image.
+- No image goes to a model as it is: `scaled` makes it anew from its pixels, because the metadata of a photo says where it was taken. It counts the memory that `zune-jpeg` takes, which `image` does not limit; read `before_pixels` before you update either. The result stays as `<sha256>.scaled` beside the original, so whatever deletes a file has to delete both.
+- What goes into the workspace goes through the sandbox (`put_into_inbox`), because a command may have made a link of a folder.
+
+## A new tool
+
+- `src/tools/defs.rs`: its name in `TOOL_NAMES`, its definition and its flags. `read_only` also says that a cancelled call has certainly done nothing, `repeatable` that one can be made again after a restart.
+- `src/tools/mod.rs`: when it can be used, and the call itself.
+- `src/tools/path.rs`: `may_use` and `GUEST_TOOLS` for who has it, `NOT_FOR_WORKERS` if its calls are no work that a worker could do, `line` if its main argument has a new name. A tool that no worker has is refused in a profile by `src/config.rs`.
+- `src/checks/questions.rs`: whether a call clears or opens a question (`LOOKUPS`, `CHANGES`, `Question::open`), and `changes` if it can make another call give something else.
+- `src/store/drafts.rs`: `NO_STEPS` if with it a run only manages Kuang itself, so that its calls are no step of a skill.
+- `prompts/base.txt` if the model has to be told when to use it, and `src/tools/translate.rs` if small models get its arguments wrong.
+- `src/eval/tasks.rs` and a task in `evals/tasks.toml`; `config.example.toml` and `README.md`.
+
+## Matrix and Signal
+
+Each chat of a messenger has a thread (`chats`). What arrives is saved in `received` before anything is done with it, and what goes out in `outbox` before it is sent. So neither has to be passed on in memory, and a kill between two steps loses nothing.
+
+- `Store::receive` saves messages and the position after them in one transaction. A chat whose readers have changed is another chat, with another thread.
+- The chats of the owner belong to `app.owner`, and `Store::owned_by` tells the store who that is. All others belong to the account `(guests)`, which nobody may be able to sign in to: a new way to sign in has to refuse it, and to be known to `guests_account` in `src/store/chats.rs`.
+- `Store::collect` finds what a chat is to be told, so nobody else puts answers, approvals or failures into `outbox`. It makes the whole text, with "Correction:" or the question from the web before it, because a retry has to send the same. If its answer says `unfinished`, it has to be called again.
+- `Store::next_parcel` drops an approval that was decided elsewhere before it had gone.
+- `chats.told_run` is the last run that needs no more looks, and only passes runs that have ended, because a reminder can have a higher number than a run under way. `chats.told_message` only saves looking at a run that has said nothing new. That nothing is told twice is up to the unique key of `outbox`.
+- `Arrived` and `Parcel` in `src/channels/mod.rs` are saved as JSON. A change of their form needs a migration.
+- In a thread with `threads.alone`, the thread of a group, the model sees only the messages of the present run.
+- A messenger is a `Channel` and gives what it has received to `Service::arrived`, which drops what is from nobody in a list. After an error it has to give the same messages again.
+- `Inbox` (`src/channels/inbox.rs`) makes runs and answers to commands of `received`, `Courier` (`src/channels/courier.rs`) sends what is in `outbox`. Both work for 8 chats at once and for each chat in its order. Only `/stop`, `/allow` and `/deny` (`commands::overtakes`) do not wait while the first message of their chat takes long (`Arrived::takes_long`), because it has files or recordings to be fetched or transcribed or is `/compact`: they have lanes of their own (`Store::overtaking`), so that a server that never answers cannot hold them. Both lanes can come to the same command, so it has to be harmless when it is done twice. A `/stop` while no run is open drops that first message: `Store::to_stop_for` declines it and answers the command in one transaction, and only then `Service::give_up` ends what is being done with it. So whatever is done with a message can be dropped anywhere, and must not mind that the message is done with by then. Whoever adds something for them has to nudge them in the store.
+- What has waited in `outbox` for more than a week (`FORGOTTEN`) is not sent by itself, so that a messenger that comes back after months does not flood its chats. It waits on the Connections page.
+- `Messengers` (`src/channels/running.rs`) starts all of it after `Service::resume`, the courier also without any messenger, because `FORGOTTEN` counts from when it has found something. At the end the two loops stop first, so that it is noted what has gone, then the messengers, which still save what arrives, and then the runner. A stop has 60 seconds in the unit; what is added to it needs a limit of its own.
+- `src/service/channels.rs` is what the owner can do with all this. It knows the messengers that run from `Service::attach`.
+- `signal-cli` loads libraries that it has unpacked, outside of the sandbox. `rpc::clean` and `unpacking_argument` give it the folder `signal/tmp` for that. For the one call of `check-config` it is a new folder, because root must not load what the service could change. Whatever the server itself loads or runs must never lie in `/tmp`, the workspace or `write_paths`.
+- What keeps a messenger from working is only a state with a sentence, and a warning of `check-config` (`src/channels/check.rs`), which reads and asks but changes and sends nothing. Neither stops the server or an update.
+- A field of a form must not be called like something that htmx calls on the form, such as `matches`, or the page no longer changes by itself.
+- `Channel::readers` is asked before each part that is sent and before typing is shown, because somebody can join at any time. The kind of a chat in the database only says who could read there at first.
+- What fails five times because of an error of Kuang itself is given up in both loops, or it would block its chat for good. The count is only in memory.
+- The courier sends only to chats that are still in the lists (`ChannelParts::is_listed`). What is for another one waits. After a start it also waits until the messenger has been connected (`Connecting`), but not for more than two minutes: a failed attempt takes away the state `sending`, by which a correction knows that something may have gone.
+- A quote counts as from outside unless `Store::is_said_here` finds its words in the thread. A forwarded text always does, and is never a command.
+- The reason in a `SendError` is only for the owner, not for guests or the model.
+- `Store::begin_send` comes right before sending. It drops what was decided or outdated meanwhile.
+- The text of a voice message is the user's own words, unless it was forwarded. It is kept in `received.heard` until the message is done with, so that no recording is transcribed twice because something else has to wait or fails. Whoever looks for the owner's words in a message uses `valid::own_words`, which leaves out the marks before them. The recording of the owner is kept like a file, but the model is not told of it; that of a guest is not kept. `Channel::forget` deletes what the messenger itself has kept of a message that is done with; for Signal that is `signal/attachments`, where each start of the program also sweeps what is older than a day and belongs to no message that waits, such as the file of a message that `/stop` dropped between two tries.
+- `ffmpeg` reads recordings that anybody can have made, so it runs as `Op::Filter`: without the workspace, the network or a place to write, whatever `app.sandbox` allows.
+- What came with a message stands at the end of its text in `<outside source="attachment">`, also what it quotes: nothing from there on counts as the user's words.
+- A command is noted as done together with its answer. `/new` and `/restart` need more care, see `Service::obey`.
+- `format.rs` writes each HTML tag itself and escapes everything else. The same text always gives the same parts, because only the number of those that have gone is saved.
+- Signal (`src/channels/signal`) is the program `signal-cli` as a process of its own. It forgets a message once it has printed it, so each line is saved before the next one is read, as a message or in `signal/waiting.jsonl`, and nothing may ask the program for something and wait for the answer while a line is dealt with. Messages are subscribed to only once the directory was asked who has the listed numbers (`--receive-mode manual`), because what is dropped as from a stranger does not come again.
+- For somebody whom `signal-cli` does not know yet, `getUserStatus` gives the PNI and does not say so. Only the sender of what comes has an ACI for certain; whoever mentions somebody chooses the UUID (`People::see`). So as long as a listed number was not seen with its ACI, a message from an unknown ACI waits (`held.rs`) while the directory is asked again, a few times at most. What comes later in the same chat waits behind it. A group waits `GROUP_LIMIT` at most; a private chat waits as long as the directory cannot be reached.
+- The program is started through `kuang signal-run`, which makes the kernel kill it when the server ends in any way. Start it only from a thread of the runtime, because the kernel goes by the thread.
+- The address of a Signal chat is the ACI if it is known. `Store::readdress` finds a chat again that was made when only the number was.
+- What `signal-cli` says can have numbers in it, so it is only logged at debug, and the owner gets sentences of our own.
+- Matrix (`src/channels/matrix`) syncs from the position in `channel_state`, never from that of the SDK, which is noted before anybody has seen the messages and is deleted at each start. The SDK gives a response only once, so it is kept until its messages are saved with the position after them. The same sync again after a kill is harmless for the keys. If the SDK itself fails, it can have noted the position by then, so the session ends.
+- Strangers can send what makes the SDK fail at a whole sync, which would come again for ever: a message to the device or an event whose type is no text, or an invitation that cannot be read. If it had given out the rooms of the response by then, they are taken from there (`finish`). If not, the session ends, and the next one first gives the same response to the stores of the SDK without its handlers, and piece by piece if they fail too (`rescue.rs`). Only the pieces that cannot be read are left out, and a room with such a piece is read with `/messages`. A fault of the disk or the network never leads to that: `is_of_content` names what does. Register no event handlers of Kuang, because they are not called then.
+- A Matrix message without its key waits `KEY_LIMIT`, and what comes after it in its room waits behind it (`Held` in `sync.rs`). This is only in memory: the saved position stays before the oldest one that waits, so after a stop all of it comes again, and `received` tells what is known. Each sync looks for the key itself, in the store and in the backup, because the handler of the SDK is not always called. If it does not come, `Store::receive_unread` notes the message as declined and tells the chat, once an hour. An error of the backup does not mean that the key is missing, so the message then waits `IN_DOUBT` times as long. Time in which the homeserver or the disk fails does not count. How long each one has waited is kept across sessions (`Inner::waiting`), with the pause after a sync that the SDK could not read, or whoever sends such things could make the wait endless.
+- Files of Matrix are fetched by Kuang itself (`media.rs`), because the SDK reads as much as the server gives. They are sent under a transaction made of the outbox row and the content, so a file that is uploaded again after a stop is shown once. A caption that is too long for one message goes on in texts after the file, which the courier does for every messenger.
+- Clients write numbers in the details of a file that the types of ruma do not take, and with encryption no server refuses them. `message.rs` then reads the message again without these details. If that does not help, the chat is told, once an hour.
+- In a direct room, Matrix messages are read back to the invitation of Kuang, because clients send the first one together with it; in a group only to its join. Only an event that is not encrypted says where Kuang has joined or was invited (`own_step`): in an encrypted one its sender has written the type and the key.
+- Never call `Room::leave()` of the SDK: it also leaves the rooms that a room names as those before it, without end if a room names itself, and in an invitation nobody has checked that. `Inner::leave` in `rooms.rs` sends the request for the one room. The SDK is told only between two syncs (`settle`): a new invitation to the same room can come while the answer is under way, and what is noted after it would hide it for good. For that, `Doors` counts the invitations to each room that the SDK has saved (`count`, right after a sync), and `settle` runs after the messages of the sync are saved, because it asks the homeserver. A room without a count is not answered: the SDK knows of a new room before it has saved who has invited to it. So the count goes when the SDK forgets the room, to which the next invitation is new again. Each invitation that fails rests by itself.
+- Only an answer with a Matrix error code is one of the homeserver. Anything else, also a plain 404, comes from a proxy and is tried again.
+- `readers` of Matrix asks the server for the state of the room each time. What was synced can be half a minute old.
+- `matrix/session.json`, `matrix/store` and `matrix/recovery-key` belong together: keys of another device are deleted before a new session is saved, and the recovery key brings back what they could read. The SDK takes its new cross-signing keys for known before the server has them, so `is_published` asks. A new device has the old room keys only in the backup, so that is deleted only if it is certain that its key is lost (`is_unusable`), never because a request has failed. After a sign-in that led to nothing comes a long rest, because each one makes a device.
+- The owner verifies Kuang from their client (`verify.rs`), and only `Inner::answer`, the click on the page, says that the emoji are the same. The SDK keeps all of it in memory, so it ends with the session, and it looks at the time only when something for the device comes, so Kuang does that itself. For this it needs the `OlmMachine`, which only the hidden `ClientBuilder::base_client` gives.
+- What anybody else sends for a verification is ended without an answer (`silence`). The exception is what the SDK cancels by itself before Kuang sees it: two requests at once, a `start` that does not fit, and what comes with a sync that the SDK fails at (`finish`).
+- Once an owner has verified Kuang, `Inner::why_not` declines what comes from them without encryption, in any room, or from a device that they have not signed, and everything if they or Kuang have other keys than then. An owner who never verified is answered as before. `channel_state.verified` keeps who was verified, because a lost store forgets it. The SDK does not judge the key of a message again after a verification, so look at the account and the device as they are now.
+- The SDK logs addresses at every level. `app::log_filter` silences it unless `RUST_LOG` names it or is `debug` or `trace`.
+- The futures of the SDK are very large. Those of a session are boxed, or a debug build fills the stack of a worker.
+- `tests/kill_channels.rs` kills the server around all of this, with stand-ins for both messengers that keep what they were given. What must never be half there is in its list `HALF_DONE`, and each transaction of more than one write that takes or sends a message has a trigger in `REFUSED` that stops it part way; a new table or transaction needs an entry. What `signal-cli` has printed and Kuang has not saved when it is killed is lost, which the test counts and writes again.
+- No query of an idle round may read all messages or runs; a test in `tests/channels_store.rs` looks at the plans.
+
 ## Commands
 
 - `cargo test`
@@ -147,6 +221,9 @@ A check is a step of the run whose answer it is about, made after the answer and
 - `cargo clippy --all-targets --all-features -- -D warnings`
 - `cargo sqlx prepare` after changing a query; commit `.sqlx/`.
 - `cargo deny check`
+- `scripts/test-matrix.sh` after changing `src/channels/matrix`: the ignored tests against a real Synapse, which it gets from PyPI by the hashes in `scripts/synapse-requirements.txt`.
+- `KUANG_KILLS=5 cargo test --test kill_channels` makes five times as many kills at random.
+- `KUANG_NEEDS_FFMPEG=1 cargo test --test voice` fails without `ffmpeg`; otherwise its tests are skipped then.
 
 ## Deviations
 
@@ -154,7 +231,7 @@ A check is a step of the run whose answer it is about, made after the answer and
 |---|---|---|---|
 | INT-01 | Tasks deleted more than 30 days ago are no longer listed, but stay in the database. | Purging them comes with the nightly work of stage 6. | planned |
 | LAY-01 | The chat has a thread list and one column. Stage 1 has no rail, search, facets or inspector. | Nothing here would fill them yet. | planned |
-| OPS-22 | The unit does not set `MemoryDenyWriteExecute`. | Programs the agent runs, such as Node, need writable and executable memory. | accepted |
-| SEC-16 | `deny.toml` allows BSL-1.0 for the crate `xxhash-rust` only. | `matrix-sdk` depends on it, and only the optional feature `matrix` compiles it. The owner allowed it; the licence is permissive. | planned |
+| OPS-22 | The unit does not set `MemoryDenyWriteExecute`. | Programs the agent runs, such as Node, and the Java of `signal-cli` need writable and executable memory. | accepted |
+| SEC-16 | `deny.toml` allows BSL-1.0 for the crate `xxhash-rust` only. | `matrix-sdk` depends on it, which the default feature `matrix` compiles. The owner allowed it; the licence is permissive. | accepted |
+| SEC-16 | `deny.toml` allows MIT-0 for the crate `borrow-or-share` only. | `jsonschema` depends on it, and only an old release without fixes does not. The owner allowed it; the licence is MIT without the duty to name the author. | accepted |
 | SEC-20 | The OIDC client in `oc-kit` v2026.12.2 follows `HTTPS_PROXY` from the environment. Every client of this repo is built with `no_proxy()`. | The client is built inside the kit, so the fix belongs there. | planned |
-| STK-10 | `jsonschema` stays at 0.20. | Later releases depend on `borrow-or-share`, whose licence MIT-0 is not on the list of SEC-16. | accepted |

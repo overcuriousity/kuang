@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use kuang::config::{BackendConfig, Provider};
 use kuang::llm::NamedBackend;
-use kuang::store::{Message, Role, ToolCall};
+use kuang::store::{ImageRef, Message, Picture, Role, ToolCall, View};
 use kuang::tools::defs::ToolDef;
 use serde_json::json;
 use time::OffsetDateTime;
@@ -78,11 +78,27 @@ pub fn config(name: &str, provider: Provider, url: Url) -> BackendConfig {
         context_size: 32768,
         max_tokens: 4096,
         reasoning: false,
+        images: false,
     }
 }
 
 pub fn backend(name: &str, provider: Provider, url: Url) -> Arc<NamedBackend> {
     Arc::new(NamedBackend::new(&config(name, provider, url)).unwrap())
+}
+
+/// One whose model sees images.
+pub fn seeing(name: &str, provider: Provider, url: Url) -> Arc<NamedBackend> {
+    Arc::new(NamedBackend::new(&BackendConfig { images: true, ..config(name, provider, url) }).unwrap())
+}
+
+/// An image that has been read.
+pub fn picture(name: &str) -> ImageRef {
+    ImageRef {
+        name: name.into(),
+        sha256: String::new(),
+        workspace_path: Some(format!("inbox/{name}")),
+        view: View::Picture(Arc::new(Picture::new("image/png", b"abc"))),
+    }
 }
 
 /// An address where nothing listens.
@@ -103,6 +119,7 @@ pub fn message(role: Role, content: &str) -> Message {
         hidden: false,
         outside: false,
         correction: false,
+        images: Vec::new(),
         created_at: OffsetDateTime::UNIX_EPOCH,
     }
 }

@@ -1,0 +1,81 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id AS \"id!\", r.chat_id AS chat, c.channel AS \"channel: ChannelName\", c.kind AS \"kind: ChatKind\",\n                      json_extract(CASE WHEN json_valid(r.content) THEN r.content END, '$.text') AS \"text: String\",\n                      f.content AS first\n               FROM received r INDEXED BY received_new JOIN chats c ON c.id = r.chat_id JOIN received f\n                 ON f.id = (SELECT id FROM received INDEXED BY received_new\n                            WHERE chat_id = r.chat_id AND state = 'new' ORDER BY id LIMIT 1)\n               WHERE r.state = 'new' AND f.id < r.id AND (?1 IS NULL OR r.chat_id = ?1)\n                 AND json_extract(CASE WHEN json_valid(r.content) THEN r.content END, '$.forwarded') = 0\n                 AND json_array_length(CASE WHEN json_valid(r.content) THEN r.content END, '$.media') = 0\n               ORDER BY r.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "chat",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "chat_id"
+          }
+        }
+      },
+      {
+        "name": "channel: ChannelName",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "channel"
+          }
+        }
+      },
+      {
+        "name": "kind: ChatKind",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "text: String",
+        "ordinal": 4,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "first",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "content"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "4c9492ea7548484b743c08b20229c851b261b552f0e2ad215a61678f4f21b9fd"
+}

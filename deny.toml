@@ -31,7 +31,11 @@ allow = [
 ]
 # matrix-sdk needs this crate through growable-bloom-filter, and no feature or version avoids it.
 # BSL-1.0 is permissive; it is allowed for this crate only.
-exceptions = [{ crate = "xxhash-rust", allow = ["BSL-1.0"] }]
+# jsonschema needs borrow-or-share through fluent-uri. MIT-0 is MIT without the duty to name the author.
+exceptions = [
+  { crate = "xxhash-rust", allow = ["BSL-1.0"] },
+  { crate = "borrow-or-share", allow = ["MIT-0"] },
+]
 
 [bans]
 multiple-versions = "warn"

@@ -1,10 +1,11 @@
 //! What every interface calls. It checks who may do what.
 
+pub mod channels;
 pub mod learned;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use oc_kit::OcError;
 use oc_kit::identity::users::User;
@@ -16,25 +17,31 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::background::keeper::{Keeper, KeeperParts};
+use crate::channels::{Channel, ChannelName, State};
 use crate::checks::DecisionModel;
 use crate::commands::{self, Command, Input, TaskAction};
 use crate::config::{Checks, Settings};
 use crate::engine::prompt::{Prompts, WorkerTexts};
 use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
+use crate::files::Files;
+use crate::llm::transcribe::Transcriber;
 use crate::llm::{NamedBackend, Pool};
 use crate::memory::embed::Embedder;
 use crate::memory::librarian::{self, Librarian, LibrarianParts};
 use crate::store::index::IndexStatus;
 use crate::store::{
-    Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, Known, Message, NewMessage, Origin, Role,
-    Run, RunStatus, Setting, SettingName, Step, StepStatus, Store, Task, TaskFilter, TaskStatus, Thread,
-    ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer, first_answer_stands,
+    Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, KeptFile, Known, Message, NOTHING_TO_STOP,
+    NewMessage, Origin, Received, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus, Stopping, Store, Task,
+    TaskFilter, TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer,
+    first_answer_stands,
 };
-use crate::tools::path::{Envelope, marked};
+use crate::tools::path::{DECLINED, Envelope, marked};
 use crate::tools::redact::Redactor;
 use crate::tools::tasks::{self, Act};
 use crate::tools::workers;
+
+pub(crate) use self::channels::{MOST_STRANGERS, Why};
 
 const ATTACHMENT_CHARS: usize = 200_000;
 const NAME_CHARS: usize = 100;
@@ -46,6 +53,7 @@ pub const CHECK_PAGE: u32 = 20;
 /// Of the workers in a list.
 const LAST_ENDED: u32 = 20;
 const OWNER_ONLY: &str = "This command is for the owner only.";
+const NO_ATTACHMENT: &str = "A command takes no attachment, so send the two one after the other.";
 const RESTARTS: &str = "Kuang restarts now and is back in a moment.";
 const NO_SYSTEMD: &str = "Kuang does not run under systemd here, so restart it yourself.";
 /// Kept as the reason of a task that a person has completed.
@@ -81,12 +89,16 @@ pub struct Status {
     pub open_runs: u32,
     /// Nothing for a guest, and when memory and skills are off.
     pub memory: Option<IndexStatus>,
+    /// Those that are configured. None for a guest.
+    pub messengers: Vec<(ChannelName, State)>,
 }
 
 #[derive(Debug, Clone)]
 pub struct RunDetail {
     pub run: Run,
     pub steps: Vec<Step>,
+    /// Those of its messages and those that it has sent.
+    pub files: Vec<KeptFile>,
     /// Why a worker has its verdict, as in [`Service::worker`].
     pub reason: Option<String>,
     /// The answer of the run, as far as the model has given it. Nothing while it is being corrected.
@@ -104,6 +116,7 @@ pub struct WorkerDetail {
 
 pub struct ServiceParts {
     pub store: Store,
+    pub files: Files,
     pub engine: Arc<Engine>,
     pub runner: Runner,
     pub settings: Arc<Settings>,
@@ -112,6 +125,8 @@ pub struct ServiceParts {
     pub backends: Vec<Arc<NamedBackend>>,
     /// Nothing when none is configured.
     pub embedder: Option<Arc<Embedder>>,
+    /// Nothing when none is configured.
+    pub transcriber: Option<Transcriber>,
     /// Those that the librarian asks: the ones of the role `memory`, or of `base` if that has none.
     pub remembering: Pool,
     pub redactor: Redactor,
@@ -130,13 +145,20 @@ pub struct Service {
     closing: CancellationToken,
     /// Cancelled once somebody has asked for a restart.
     restarting: CancellationToken,
+    /// Those that are in no list of a messenger and are in the log already.
+    strangers: Arc<Mutex<HashSet<(ChannelName, String)>>>,
+    /// Those that run. They have the service too, so they are let go of before it ends.
+    channels: Arc<Mutex<Vec<Arc<dyn Channel>>>>,
+    /// The received messages that something is being done with and that a `/stop` can drop.
+    preparing: Arc<Mutex<HashMap<i64, CancellationToken>>>,
 }
 
 impl Service {
     pub fn new(parts: ServiceParts) -> Self {
         let (closing, restarting) = (CancellationToken::new(), CancellationToken::new());
         let (keeper, librarian) = (Arc::default(), Arc::default());
-        Self { parts: Arc::new(parts), keeper, librarian, closing, restarting }
+        let (strangers, channels, preparing) = (Arc::default(), Arc::default(), Arc::default());
+        Self { parts: Arc::new(parts), keeper, librarian, closing, restarting, strangers, channels, preparing }
     }
 
     pub fn is_owner(&self, user: &User) -> bool {
@@ -231,8 +253,8 @@ impl Service {
     /// How much of the context the thread fills, in percent. Unlike [`Service::status`], it asks no model server.
     pub async fn context_percent(&self, user: &User, thread: i64) -> Result<u64, Error> {
         self.parts.store.owned_thread(user.id, thread).await?;
-        let used = self.parts.engine.context_used(thread, &self.parts.store.thread_context(thread).await?).await?;
-        let size = self.parts.engine.primary_in(thread, self.is_owner(user)).await?.context_size;
+        let conversation = self.parts.store.thread_context(thread).await?;
+        let (used, size) = self.parts.engine.context_of(thread, &conversation).await?;
         Ok(u64::from(used) * 100 / u64::from(size.max(1)))
     }
 
@@ -521,11 +543,20 @@ impl Service {
 
     /// Asks for a restart and gives what to tell the user. Requests that are under way are still answered.
     pub fn restart(&self, user: &User) -> Result<String, Error> {
+        let reply = self.may_restart(user, "")?;
+        self.restarting.cancel();
+        Ok(reply)
+    }
+
+    /// What to say when the restart is asked for. `rest` is what follows the command.
+    fn may_restart(&self, user: &User, rest: &str) -> Result<String, Error> {
         self.check_owner(user)?;
+        if !rest.is_empty() {
+            return Err(unprocessable(commands::alone("restart")));
+        }
         if !self.parts.supervised {
             return Err(unprocessable(NO_SYSTEMD.to_owned()));
         }
-        self.restarting.cancel();
         Ok(RESTARTS.to_owned())
     }
 
@@ -554,6 +585,7 @@ impl Service {
         // The run first: an answer is saved before its run ends, so a run that is done is never without it.
         let run = store.owned_run(user.id, run).await?;
         let steps = store.steps(run.id).await?;
+        let files = store.files_of_run(&run).await?;
         let messages = store.run_messages(&run).await?;
         // Whoever follows a run relies on there being none while a second answer is written.
         let reply =
@@ -561,7 +593,16 @@ impl Service {
         let reason = store.worker(run.id).await?.and_then(|worker| self.told(worker).reason);
         let mut flags = store.flagged(&[run.id]).await?;
         flags.retain(|flag| reply.as_ref().is_some_and(|reply| reply.message == flag.message));
-        Ok(RunDetail { run, steps, reason, reply, flags })
+        Ok(RunDetail { run, steps, files, reason, reply, flags })
+    }
+
+    /// A file in a thread of the user, without its content.
+    pub async fn file(&self, user: &User, id: i64) -> Result<KeptFile, Error> {
+        self.parts.store.file(user.id, id).await
+    }
+
+    pub async fn content(&self, file: &KeptFile) -> Result<Vec<u8>, Error> {
+        self.parts.files.read(&file.sha256).await
     }
 
     /// At most [`CHECK_PAGE`] of the checks of the owner's own runs that are older than the check `before`, the newest
@@ -630,16 +671,10 @@ impl Service {
         match commands::parse(text) {
             Input::Refused(sentence) => return Ok(Sent::Reply(sentence)),
             Input::Command(_) if attachment.is_some() => {
-                return Ok(Sent::Reply("A command takes no attachment, so send the two one after the other.".into()));
+                return Ok(Sent::Reply(NO_ATTACHMENT.to_owned()));
             }
             Input::Command(command) => {
-                return match self.command(user, thread, command).await {
-                    Err(Error::Kit(OcError::Forbidden)) => Ok(Sent::Reply(OWNER_ONLY.to_owned())),
-                    Err(Error::Kit(OcError::Unprocessable(sentence)) | Error::TaskState(sentence)) => {
-                        Ok(Sent::Reply(sentence))
-                    }
-                    done => done,
-                };
+                return refusal_as_reply(self.command(user, thread, command, None).await);
             }
             Input::Message => {}
         }
@@ -706,8 +741,7 @@ impl Service {
         let (context_used, context_size) = match thread {
             Some(thread) => {
                 parts.store.owned_thread(user.id, thread).await?;
-                let used = parts.engine.context_used(thread, &parts.store.thread_context(thread).await?).await?;
-                (used, parts.engine.primary_in(thread, self.is_owner(user)).await?.context_size)
+                parts.engine.context_of(thread, &parts.store.thread_context(thread).await?).await?
             }
             None => (0, parts.engine.context_size()),
         };
@@ -740,6 +774,7 @@ impl Service {
             context_size,
             open_runs: parts.store.open_run_count(user.id).await?,
             memory: if self.is_owner(user) { self.index_status().await? } else { None },
+            messengers: if self.is_owner(user) { self.running(user)? } else { Vec::new() },
         })
     }
 
@@ -771,12 +806,24 @@ impl Service {
         self.closing.cancel();
     }
 
-    async fn command(&self, user: &User, thread: i64, command: Command) -> Result<Sent, Error> {
+    /// `received` is the message with the command, if it has come from a messenger.
+    async fn command(
+        &self,
+        user: &User,
+        thread: i64,
+        command: Command,
+        received: Option<&Received>,
+    ) -> Result<Sent, Error> {
         let reply = match command {
             Command::New => {
                 let service = self.clone();
-                return to_the_end(async move { service.start_over(thread).await }).await;
+                return to_the_end(async move { service.start_over(thread, None).await }).await;
             }
+            Command::Stop => self.stop_command(thread, received).await?,
+            Command::Allow(rest) => self.decide_command(user, &rest, true, received.is_some()).await?,
+            Command::Deny(rest) => self.decide_command(user, &rest, false, received.is_some()).await?,
+            // Dropped with the message if a `/stop` comes.
+            Command::Compact if received.is_some() => self.compact(thread).await?,
             Command::Compact => {
                 let service = self.clone();
                 // It takes as long as the model does, and a client may give up before that.
@@ -813,15 +860,60 @@ impl Service {
                 to_the_end(async move { service.rebuild_index().await }).await?
             }
             Command::Restart(rest) => {
-                self.check_owner(user)?;
-                if !rest.is_empty() {
-                    return Err(unprocessable(commands::alone("restart")));
-                }
-                self.restart(user)?
+                let reply = self.may_restart(user, &rest)?;
+                self.restarting.cancel();
+                reply
             }
             Command::Commands => commands::list(self.is_owner(user)),
         };
         Ok(Sent::Reply(reply))
+    }
+
+    async fn stop_command(&self, thread: i64, received: Option<&Received>) -> Result<String, Error> {
+        let ServiceParts { store, runner, .. } = &*self.parts;
+        let run = match received {
+            Some(received) => match store.to_stop_for(received, thread).await? {
+                Stopping::Run(run) => run,
+                Stopping::Told { reply, dropped } => {
+                    if let Some(dropped) = dropped {
+                        self.give_up(dropped);
+                    }
+                    return Ok(reply.to_owned());
+                }
+            },
+            None => match store.next_run(thread).await? {
+                Some(run) => run.id,
+                None => return Ok(NOTHING_TO_STOP.to_owned()),
+            },
+        };
+        let others = store.open_runs_in(thread).await?.into_iter().filter(|other| *other != run).count();
+        runner.cancel(run).await?;
+        Ok(match others {
+            0 => "Stopped.".to_owned(),
+            1 => "Stopped. One more answer is to come.".to_owned(),
+            others => format!("Stopped. {others} more answers are to come."),
+        })
+    }
+
+    /// With `may_repeat`, the same decision once more is answered as the first time, because a messenger's command is
+    /// done again after a kill.
+    async fn decide_command(&self, user: &User, rest: &str, allow: bool, may_repeat: bool) -> Result<String, Error> {
+        self.check_owner(user)?;
+        let (name, decided) = if allow { ("allow", "allowed") } else { ("deny", "declined") };
+        let call = commands::call(name, rest).map_err(unprocessable)?;
+        let mut done = self.decide(user, call, allow).await;
+        if may_repeat
+            && matches!(done, Err(Error::RunEnded | Error::Kit(OcError::Conflict(_))))
+            && self.parts.store.decision(call, DECLINED).await? == Some(allow)
+        {
+            done = Ok(());
+        }
+        match done {
+            Ok(()) => Ok(format!("Call {call} is {decided}.")),
+            Err(Error::Kit(OcError::NotFound)) => Ok(format!("There is no call {call} that waits for you.")),
+            Err(error @ (Error::RunEnded | Error::Kit(OcError::Conflict(_)))) => Ok(error.to_string()),
+            Err(error) => Err(error),
+        }
     }
 
     async fn tasks_command(&self, user: &User, thread: i64, rest: &str) -> Result<String, Error> {
@@ -856,7 +948,8 @@ impl Service {
         Ok(format!("{} is now {value} ({source}).{effect}", name.as_str()))
     }
 
-    async fn start_over(&self, thread: i64) -> Result<Sent, Error> {
+    /// `received` is the message that asks for it, if it has come from a messenger.
+    async fn start_over(&self, thread: i64, received: Option<i64>) -> Result<Sent, Error> {
         let parts = &self.parts;
         // The newest first, so that none of those behind a cancelled run starts.
         for run in parts.store.open_runs_in(thread).await?.into_iter().rev() {
@@ -866,7 +959,11 @@ impl Service {
         }
         let language = parts.store.settings(thread).await?.language.unwrap_or_else(|| parts.settings.language.clone());
         let seed = message(parts.prompts.seed(&language).to_owned(), true, false);
-        let Some(run) = parts.store.start_over(thread, seed).await? else {
+        let run = match received {
+            Some(received) => parts.store.start_over_for(received, seed).await?,
+            None => parts.store.start_over(thread, seed).await?,
+        };
+        let Some(run) = run else {
             return Err(OcError::Conflict("Another message came in just now; send /new again.".into()).into());
         };
         parts.engine.send_queued(&run);
@@ -913,7 +1010,19 @@ impl fmt::Display for Status {
         if let Some(memory) = &self.memory {
             write!(f, "\nMemory: {}", memory.in_words())?;
         }
+        for (name, state) in &self.messengers {
+            write!(f, "\n{}: {}", name.title(), state.in_words())?;
+        }
         Ok(())
+    }
+}
+
+/// What a command refuses is its answer.
+fn refusal_as_reply(done: Result<Sent, Error>) -> Result<Sent, Error> {
+    match done {
+        Err(Error::Kit(OcError::Forbidden)) => Ok(Sent::Reply(OWNER_ONLY.to_owned())),
+        Err(Error::Kit(OcError::Unprocessable(sentence)) | Error::TaskState(sentence)) => Ok(Sent::Reply(sentence)),
+        done => done,
     }
 }
 

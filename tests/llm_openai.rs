@@ -7,6 +7,8 @@ use std::time::Duration;
 use kuang::config::{BackendConfig, Provider};
 use kuang::llm::{Backend, Completion, Finish, LlmError, OpenAi, Request, Timeouts};
 use kuang::store::{Message, Role};
+use serde_json::json;
+use support::llm::{message, picture, seeing};
 use support::model_server::{ModelServer, Reply};
 use time::OffsetDateTime;
 
@@ -25,6 +27,7 @@ async fn ask(server: &ModelServer) -> (Result<Completion, LlmError>, Vec<String>
                 context_size: 32768,
                 max_tokens: 4096,
                 reasoning: false,
+                images: false,
             },
             timeouts,
         )
@@ -41,6 +44,7 @@ async fn ask(server: &ModelServer) -> (Result<Completion, LlmError>, Vec<String>
         hidden: false,
         outside: false,
         correction: false,
+        images: Vec::new(),
         created_at: OffsetDateTime::UNIX_EPOCH,
     }];
     let request = Request { system: "Be brief.", messages: &messages, tools: &[], max_tokens: 100, schema: None };
@@ -157,4 +161,24 @@ async fn silence_after_the_answer_started_times_out() {
     let server = ModelServer::start().await;
     server.reply(Reply::Stall(IDLE * 3));
     assert_eq!(ask(&server).await.0, Err(LlmError::TimedOut));
+}
+
+#[tokio::test]
+async fn an_image_is_a_part_of_the_message_of_the_user() {
+    let server = ModelServer::start().await;
+    server.reply(Reply::Text("ok".into()));
+    let mut first = message(Role::User, "What is this?");
+    first.images.push(picture("photo.png"));
+    let messages = [first, message(Role::User, "Be quick.")];
+    let request = Request { system: "", messages: &messages, tools: &[], max_tokens: 100, schema: None };
+    let named = seeing("local", Provider::Openai, server.url());
+    named.backend.complete(&request, &mut |_: &str| {}).await.unwrap();
+    assert_eq!(
+        server.requests()[0]["messages"],
+        json!([{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}},
+            {"type": "text", "text": "What is this?\n\n[image photo.png, saved as inbox/photo.png]"},
+            {"type": "text", "text": "Be quick."},
+        ]}])
+    );
 }

@@ -1,5 +1,6 @@
 //! One step of a run at a time, decided from what is saved, so that a restart is just another call.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -10,10 +11,11 @@ use tokio_util::sync::CancellationToken;
 use crate::checks::{DecisionModel, Judges};
 use crate::config::{self, BackendConfig, Checks, ContextSettings, Limits, Workers};
 use crate::engine::answer::{CONTINUE, TEXT_CUT_OFF, asks_to_go_on};
+use crate::engine::context::MOST_IMAGES;
 use crate::engine::prompt::{Lists, Prompts, TaskList, WorkerTexts, is_report};
 use crate::engine::scope::Scope;
 use crate::error::Error;
-use crate::llm::{NamedBackend, Pool, Request, estimate_input};
+use crate::llm::{NamedBackend, Pool, Request, UNSEEN, estimate_input, without_images};
 use crate::memory::search::Search;
 use crate::store::{
     Conversation, Message, Notice, Question, Role, Run, RunKind, RunStatus, Step, StepStatus, Store, Summary,
@@ -113,7 +115,7 @@ impl Engine {
     }
 
     fn frame<'a>(&self, scope: &'a Scope, lists: Lists, time: OffsetDateTime) -> Frame<'a> {
-        Frame { scope, base: self.base(scope), tools: self.parts.path.shown(scope), lists, time }
+        Frame { scope, base: self.answering(scope), tools: self.parts.path.shown(scope), lists, time }
     }
 
     /// The backends that answer in a run. One that is no longer configured is left out.
@@ -121,6 +123,12 @@ impl Engine {
         let EngineParts { base, backends, .. } = &self.parts;
         let own = scope.backend.as_ref().and_then(|name| backends.iter().find(|named| named.config.name == *name));
         own.map_or_else(|| base.clone(), |own| base.led_by(own))
+    }
+
+    /// The backends in the order in which they are asked for an answer. The first one says how much room there is.
+    pub(super) fn answering(&self, scope: &Scope) -> Pool {
+        let base = self.base(scope);
+        if scope.has_images { base.seeing() } else { base }
     }
 
     /// The backends of another role, which are those that answer unless it has some of its own.
@@ -174,7 +182,8 @@ impl Engine {
 
     /// Of a chat thread, whichever run of it is next.
     pub(super) async fn chat_scope(&self, thread: i64, conversation: &Conversation) -> Result<Scope, Error> {
-        self.scope_of_chats(thread, self.parts.path.is_owner(&conversation.user)).await
+        let scope = self.scope_of_chats(thread, self.parts.path.is_owner(&conversation.user)).await?;
+        Ok(Scope { has_images: conversation.has_images(), ..scope })
     }
 
     /// False when the step no longer waits for a decision. The caller then has to wake its thread.
@@ -184,13 +193,28 @@ impl Engine {
 
     /// The tokens that a request with the conversation of a chat thread takes, by the estimate that `advance` goes by.
     pub async fn context_used(&self, thread: i64, conversation: &Conversation) -> Result<u32, Error> {
+        Ok(self.context_of(thread, conversation).await?.0)
+    }
+
+    /// The same, and how many there is room for in the model that is asked first about this conversation.
+    pub async fn context_of(&self, thread: i64, conversation: &Conversation) -> Result<(u32, u32), Error> {
         let scope = self.chat_scope(thread, conversation).await?;
-        Ok(self.used(&self.chat_frame(&scope, thread).await?, conversation))
+        let frame = self.chat_frame(&scope, thread).await?;
+        Ok((self.used(&frame, conversation), frame.base.primary().context_size))
     }
 
     pub(super) fn used(&self, frame: &Frame<'_>, conversation: &Conversation) -> u32 {
         let system = self.system(frame, conversation.summary.as_ref());
-        estimate_input(&Request { messages: &conversation.messages, ..self.request_without_messages(frame, &system) })
+        let mut messages = Cow::Borrowed(&conversation.messages);
+        if frame.scope.has_images {
+            let messages = messages.to_mut();
+            if frame.base.primary().images {
+                self.toolbox().files().expect(messages, MOST_IMAGES);
+            } else {
+                without_images(messages, UNSEEN);
+            }
+        }
+        estimate_input(&Request { messages: &messages, ..self.request_without_messages(frame, &system) })
     }
 
     pub fn context_size(&self) -> u32 {
@@ -228,8 +252,8 @@ impl Engine {
         if cancel.is_cancelled() {
             return Ok(Advance::Again);
         }
-        let scope = self.scope(&run).await?;
         let conversation = store.context(&run).await?;
+        let scope = Scope { has_images: conversation.has_images(), ..self.scope(&run).await? };
         let own = || conversation.messages.iter().filter(|message| message.run_id == run.id);
         // Before the limits, because nothing is missing from an answer that uses up the last of one.
         let answer = own().next_back().filter(|m| m.role == Role::Assistant && m.tool_calls.is_empty());
@@ -296,7 +320,8 @@ impl Engine {
             known = self.known_in(&run, &scope) => known?,
         };
         let lists = Lists { memories, skills, tasks: self.tasks_of(&run, &scope).await? };
-        let frame = self.frame(&scope, lists, opening.map_or(run.created_at, |message| message.created_at));
+        let time = opening.map_or(run.created_at, |message| message.created_at);
+        let frame = self.frame(&scope, lists, time);
         if let Some(part) = self.to_summarise(&run, &frame, &conversation).await? {
             return self.shorten(&run, &scope, &conversation, part, cancel).await;
         }

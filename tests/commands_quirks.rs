@@ -36,6 +36,9 @@ fn a_command_is_known_in_any_case_and_only_on_its_own() {
         ("/STATUS", Command::Status),
         ("/good", Command::Good),
         ("/bad", Command::Bad),
+        ("/stop", Command::Stop),
+        ("/Allow 38", Command::Allow("38".into())),
+        ("/deny  38", Command::Deny("38".into())),
         ("/commands", Command::Commands),
     ] {
         assert_eq!(parse(text), Input::Command(command), "{text}");
@@ -281,7 +284,8 @@ async fn only_the_owner_is_offered_the_tools_that_open_the_workspace() {
             "task",
             "append_memory",
             "recall",
-            "skill"
+            "skill",
+            "send_file"
         ]
     );
     assert_eq!(offered(guest), ["search_web", "fetch_url"]);

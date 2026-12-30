@@ -54,6 +54,8 @@ struct Chat {
     /// Another thread has something new.
     unread: bool,
     owner: bool,
+    /// There is a messenger, or something is left of one.
+    connections: bool,
     /// Some answers are checked, and this user may see how.
     checks: bool,
     memories: Option<Entry>,
@@ -236,6 +238,7 @@ async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: O
         threads: threads.collect(),
         unread: !unread.is_empty(),
         owner,
+        connections: owner && st.service.has_connections().await?,
         checks: owner && (st.settings.checks.answers || st.settings.checks.workers),
         settings: SettingsForm { fields: setting_fields(st, user, id, &typed).await?, refused },
         turns,

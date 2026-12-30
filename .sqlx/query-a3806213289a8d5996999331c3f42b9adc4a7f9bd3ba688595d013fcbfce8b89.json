@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT chat_id, content AS \"content: Json<Arrived>\", tries AS \"tries: u32\", heard AS \"heard: Json<Heard>\",\n                      next_at AS \"next_at: OffsetDateTime\", created_at AS \"created_at: OffsetDateTime\"\n               FROM received WHERE id = ? AND state = 'new'",
+  "describe": {
+    "columns": [
+      {
+        "name": "chat_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "chat_id"
+          }
+        }
+      },
+      {
+        "name": "content: Json<Arrived>",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "content"
+          }
+        }
+      },
+      {
+        "name": "tries: u32",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "tries"
+          }
+        }
+      },
+      {
+        "name": "heard: Json<Heard>",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "heard"
+          }
+        }
+      },
+      {
+        "name": "next_at: OffsetDateTime",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "next_at"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "a3806213289a8d5996999331c3f42b9adc4a7f9bd3ba688595d013fcbfce8b89"
+}

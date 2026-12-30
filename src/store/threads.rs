@@ -1,4 +1,5 @@
 use oc_kit::OcError;
+use oc_kit::identity::users::{self, User};
 use sqlx::SqliteConnection;
 use time::OffsetDateTime;
 
@@ -86,6 +87,15 @@ impl Store {
         .ok_or(Error::Kit(OcError::NotFound))
     }
 
+    /// Whoever the thread belongs to, unless the account is disabled.
+    pub(crate) async fn user_of(&self, thread: i64) -> Result<Option<User>, Error> {
+        let user = sqlx::query_scalar!("SELECT user_id FROM threads WHERE id = ?", thread)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(Error::Kit(OcError::NotFound))?;
+        Ok(users::by_id(&self.pool, user).await?)
+    }
+
     /// The chat threads of the user in which there is something after the last message that they have seen.
     pub async fn unread_threads(&self, user: i64) -> Result<Vec<i64>, Error> {
         Ok(sqlx::query_scalar!(
@@ -123,7 +133,12 @@ async fn free_name(db: &mut SqliteConnection, user: i64, now: OffsetDateTime) ->
         now.hour(),
         now.minute()
     );
-    let mut name = base.clone();
+    unused_name(db, user, &base).await
+}
+
+/// This name, or with a number after it when the user has a thread of that name.
+pub(super) async fn unused_name(db: &mut SqliteConnection, user: i64, base: &str) -> Result<String, Error> {
+    let mut name = base.to_owned();
     let mut n = 1;
     while sqlx::query!("SELECT id FROM threads WHERE user_id = ? AND name = ? AND origin <> 'worker'", user, name)
         .fetch_optional(&mut *db)

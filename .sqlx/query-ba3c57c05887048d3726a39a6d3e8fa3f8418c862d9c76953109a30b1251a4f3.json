@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.id AS \"id!\" FROM steps s WHERE s.run_id = ? AND s.kind = 'check'\n           -- The end of a run leaves an open step as unknown too, but without an output.\n           AND (s.status = 'done' OR (s.status = 'unknown' AND s.output IS NOT NULL))\n           AND json_extract(s.input, '$.message') = ? LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ba3c57c05887048d3726a39a6d3e8fa3f8418c862d9c76953109a30b1251a4f3"
+}

@@ -1,0 +1,13 @@
+<ul class="kg-tasks" role="list" id="kg-messengers" hx-get="/connections/live?seen={{ seen }}" hx-trigger="every {{ every }}s" hx-swap="outerHTML">
+{%- for messenger in messengers %}
+  <li>
+    <div class="kg-item"><h2 class="oc-text-section">{{ messenger.name }}</h2>{{ messenger.state }}</div>
+    {%- if let Some(sentence) = messenger.sentence %}
+    <p class="kg-text">{% for (is_code, piece) in sentence %}{% if *is_code %}<code>{{ piece }}</code>{% else %}{{ piece }}{% endif %}{% endfor %}</p>
+    {%- endif %}
+    {%- if let Some(address) = messenger.confirm_at %}
+    <p><a id="confirm-{{ messenger.key }}" href="{{ address }}" target="_blank" rel="noopener noreferrer">Confirm it in a new tab</a>. Kuang goes on by itself then.</p>
+    {%- endif %}
+  </li>
+{%- endfor %}
+</ul>

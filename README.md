@@ -1,12 +1,13 @@
 # <img src=".github/logo.svg" width="40" height="40" align="top" alt="况"> Kuang
 
-A cybernetically evolving inference harness. You run it on your own server and use it through a web chat and a terminal client. It runs commands, edits files and reads the web with a model you choose. One binary is both the server and the client; the data is one SQLite file.
+A cybernetically evolving inference harness. You run it on your own server and use it through a web chat, a terminal client, Matrix and Signal. It runs commands, edits files and reads the web with a model you choose. One binary is both the server and the client; the data is one folder with an SQLite file.
 
 ## Needs
 
 - Linux 6.12 or later with Landlock switched on, x86_64 or aarch64. On an older kernel the chat and the web tools work, but commands and the file tools stay off unless `allow_weaker` is set.
 - A model server that speaks the OpenAI or the Anthropic API.
 - systemd for the service; a reverse proxy for https.
+- For Signal the program `signal-cli`, and for voice messages `ffmpeg` and a server that transcribes.
 
 ## Install
 
@@ -149,7 +150,7 @@ kuang --config eval.toml eval tasks --memory both
 
 The first counts how often each judge is right about the examples that come with Kuang, which a language model has written, and about the checks that you have marked. Where Kuang runs as a service, it prints the command that reaches the data of that.
 
-The second lets the model do eighteen small tasks, with and without checks, and counts how many it gets right. The third does the same with and without memories and skills; four of the tasks need memory, so they are expected to fail without. Your own memories are not used. Both need no data and do not run as root, so beside a service give them a configuration of your own, with a key that you can read:
+The second lets the model do nineteen small tasks, with and without checks, and counts how many it gets right. The third does the same with and without memories and skills; four of the tasks need memory, so they are expected to fail without. Your own memories are not used. Both need no data and do not run as root, so beside a service give them a configuration of your own, with a key that you can read:
 
 ```toml
 [app]
@@ -173,6 +174,93 @@ A thread can differ from the configuration. `/set` lists its settings, `/set inl
 - `lite`: `on` leaves workers out, so everything is done in the answer itself. Tasks still use them.
 - `inline_rounds`: rounds of tool calls in an answer before the rest goes to a worker; 0 is no limit.
 - `plain_calls`: `on` lets the model describe tasks, workers and new skills in plain words, which a second request turns into a call. It helps small models that get many arguments wrong.
+
+## Files
+
+Ask for a file of the workspace, and Kuang gives it to you in the chat, as it is at that moment and with at most 25 MB. The page shows PNG, JPEG, GIF and WebP images; every other file is a download. The terminal names a file and how to save it, which never writes over another one:
+
+```sh
+kuang file 3
+kuang file 3 --output reports/
+```
+
+The files are kept in `files` in the data directory, so back that up together with the database. Workers and guests cannot send files.
+
+## Matrix and Signal
+
+Kuang has an account of its own there, and you write to it as to a person. Each of your chats is a thread that you also find on the web; those of guests and groups are not shown there. Answers, reports, reminders and questions for approval come to the messenger; `/allow 38` and `/deny 38` answer a question, and `/stop` ends an answer, or drops a message with a file or a recording that Kuang is still reading. What arrives while the server is off is answered later, and what cannot be sent is tried for a day.
+
+- **You** are who is in `owners`. Only a chat that nobody else can read has your memories, tasks, files and commands.
+- **Guests** can chat, send images and voice messages, search the web and read web pages. They get none of your memories, skills or tasks, and approve nothing. What they use has no limit: each message is a run, a recording of up to 30 minutes is written down, and images of up to 25 MB are kept.
+- **Groups**: Kuang answers only in those in `groups`, only people in your lists, and only when it is mentioned. There you are a guest too, and each mention is answered by itself, without what was said before.
+- **Everybody else** gets no answer. The log names the address once.
+
+If somebody joins your private chat, nothing more is sent there, unless the room is in `groups`. The page Connections, linked from the chat once a messenger is set up, and `kuang connections` show how both messengers are and what was not sent. `check-config` warns when something is missing.
+
+### Matrix
+
+1. Create an account for Kuang on your homeserver, and hand its password to the service:
+
+   ```sh
+   sudo sh -c "umask 077; mkdir -p /etc/kuang/credentials; systemd-ask-password >/etc/kuang/credentials/matrix-password"
+   sudo systemctl edit kuang   # add these two lines:
+   # [Service]
+   # LoadCredential=matrix-password:/etc/kuang/credentials/matrix-password
+   ```
+
+2. Add this to `/etc/kuang/config.toml` and run `sudo systemctl restart kuang`:
+
+   ```toml
+   [app.matrix]
+   homeserver = "https://matrix.example.org"  # what your client connects to
+   user_id = "@kuang:example.org"
+   password = "file:///run/credentials/kuang.service/matrix-password"
+   owners = ["@you:example.org"]
+   ```
+
+3. Start an encrypted chat with Kuang, which accepts your invitation. Then verify it: open its profile in your client, choose to verify it, and compare the emoji with those on the page Connections within a minute. From then on, Kuang only answers devices that you have signed, and you only in encrypted chats. Do this from each address in `owners`.
+
+### Signal
+
+1. Install [signal-cli](https://github.com/AsamK/signal-cli/releases) 0.14.9 or later where the service can read it, such as in `/opt` with a link in `/usr/local/bin`, and not in a home directory. The native build needs nothing else, the other one Java 25.
+2. Register a number that is for Kuang only. The first command needs a [captcha](https://signalcaptchas.org/registration/generate.html), the second one the code that comes by SMS:
+
+   ```sh
+   signal() { sudo systemd-run --pty --wait -p DynamicUser=yes -p User=kuang -p StateDirectory=kuang signal-cli --config /var/lib/kuang/signal -a +4915112345678 "$@"; }
+   signal register --captcha "signalcaptcha://..."
+   signal verify 123456
+   signal updateProfile --given-name Kuang
+   ```
+
+3. Add this to `/etc/kuang/config.toml` and run `sudo systemctl restart kuang`:
+
+   ```toml
+   [app.signal]
+   account = "+4915112345678"
+   owners = ["+4915187654321"]
+   ```
+
+If you hide your number in Signal, Kuang may not know you by it. The page Connections then names the ID to put into `owners`. `signal listGroups` shows the IDs for `groups`. Stop Kuang before you use `signal-cli`, because only one can use the account at a time. For an install without the service, `check-config` names the command to register. If Kuang is killed at the very moment in which `signal-cli` hands over a message, that message can be lost.
+
+### Images and voice messages
+
+`images = true` for a backend says that its model sees images. It then gets the last four of a chat, scaled down and without their metadata; another model is told their names only.
+
+Voice messages need a server with `/v1/audio/transcriptions`, such as whisper.cpp, and `ffmpeg`, which makes the WAV that most of them want. What you have said counts as your own words.
+
+```toml
+[app.transcription]
+base_url = "http://127.0.0.1:8082/v1"
+model = "whisper-1"
+```
+
+### Who can read what
+
+- Whoever is in a room or group reads what Kuang writes there, and in Matrix whoever joins later may too. In a room without encryption, the homeserver can read all of it. The page marks such chats.
+- Kuang keeps all messages of a chat, also those of guests, unencrypted in its database, and sends them to your model server. Messages that disappear in Signal do not disappear there.
+- Signal tells everybody who writes to Kuang that the message has arrived, also those who get no answer.
+
+[SECURITY.md](SECURITY.md) says what verification covers.
 
 ## What commands can do
 

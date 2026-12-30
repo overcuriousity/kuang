@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO files (thread_id, message_id, step_id, name, mime, bytes, sha256, workspace_path, created_at)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": []
+  },
+  "hash": "b74d090d2e265bf5f504039779024d0eed78563e73ca9cea3874cba5ecf9bbcd"
+}

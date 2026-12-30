@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE received SET heard = ? WHERE id = ? AND state = 'new'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "b408f107d599eb68f9efe3c944740dd1f6dc0266cd0bc75d37abc2340409a74e"
+}

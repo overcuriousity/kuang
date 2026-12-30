@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use crate::config::BackendConfig;
 use crate::error::Error;
 use crate::llm::http::{Http, Reading, TIMEOUTS, Timeouts, bad, endpoint, field, take_lines};
-use crate::llm::types::{Completion, Finish, LlmError, OnDelta, Request, completion, estimate, estimate_input};
+use crate::llm::types::{
+    Completion, Finish, LlmError, OnDelta, Request, Tries, completion, estimate, estimate_input, pictures, text_of,
+};
 use crate::store::{Message, Role, ToolCall, Usage};
 
 const BASE_URL: &str = "https://api.anthropic.com";
@@ -17,6 +19,7 @@ const API_VERSION: &str = "2026-10-21";
 pub struct Anthropic {
     http: Http,
     model: String,
+    images: bool,
 }
 
 impl Anthropic {
@@ -32,7 +35,7 @@ impl Anthropic {
         let api_key = |key: &str| (HeaderName::from_static("x-api-key"), key.to_owned());
         let http =
             Http::new(&server, backend.api_key.as_ref(), url, HeaderMap::from_iter([version]), api_key, timeouts)?;
-        Ok(Self { http, model: backend.model.clone() })
+        Ok(Self { http, model: backend.model.clone(), images: backend.images })
     }
 
     pub(super) fn host(&self) -> String {
@@ -43,14 +46,13 @@ impl Anthropic {
         self.http.reachable(1).await
     }
 
-    /// `refused` says whether the server has refused the schema of this request before.
     pub(super) async fn attempt(
         &self,
         req: &Request<'_>,
-        refused: &mut bool,
+        tries: &mut Tries,
         on_delta: OnDelta<'_>,
     ) -> Result<Completion, LlmError> {
-        let reading = self.http.ask(req, refused, |req| self.body(req)).await?;
+        let reading = self.http.ask(req, self.images, tries, |req| self.body(req)).await?;
         let answer = self.read(reading, on_delta).await?;
         let ending = self.ending(answer.reason.as_deref())?;
         answer.finish(req, ending)
@@ -58,7 +60,7 @@ impl Anthropic {
 
     fn body(&self, req: &Request<'_>) -> Value {
         let mark = json!({"type": "ephemeral"});
-        let mut messages = wire_messages(req.messages);
+        let mut messages = wire_messages(req.messages, self.images);
         // Without a system prompt it is a question on its own, which no later request begins with.
         if !req.system.is_empty()
             && let Some(block) = messages.last_mut().and_then(last_with_content)
@@ -151,14 +153,21 @@ impl Anthropic {
 }
 
 /// The API wants turns that alternate and start and end with the user; tool results are part of the user's turn.
-fn wire_messages(messages: &[Message]) -> Vec<Value> {
+fn wire_messages(messages: &[Message], sees: bool) -> Vec<Value> {
     let mut wire: Vec<(&str, Vec<Value>)> = Vec::new();
     let mut ids = CallIds::default();
     for message in messages {
-        let text = Some(&message.content).filter(|t| !t.trim().is_empty());
+        let text = Some(text_of(message, sees)).filter(|t| !t.trim().is_empty());
         let text = text.map(|t| json!({"type": "text", "text": t}));
         let (role, blocks): (_, Vec<Value>) = match message.role {
-            Role::User => ("user", text.into_iter().collect()),
+            Role::User => {
+                let images = pictures(message).filter(|_| sees).map(|picture| {
+                    let source = json!({"type": "base64", "media_type": picture.mime, "data": picture.base64});
+                    json!({"type": "image", "source": source})
+                });
+                // The documentation advises this order.
+                ("user", images.chain(text).collect())
+            }
             Role::Assistant => {
                 ids.open.clear();
                 let calls = message.tool_calls.iter().map(|call| tool_use(call, ids.take(&call.id)));

@@ -30,6 +30,7 @@ fn config(url: Url) -> BackendConfig {
         context_size: 32768,
         max_tokens: 4096,
         reasoning: false,
+        images: false,
     }
 }
 
@@ -267,6 +268,7 @@ fn message(role: Role, content: &str, tool_calls: Vec<ToolCall>, call_id: Option
         hidden: false,
         outside: false,
         correction: false,
+        images: Vec::new(),
         created_at: OffsetDateTime::UNIX_EPOCH,
     }
 }

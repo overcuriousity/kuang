@@ -282,7 +282,7 @@ fn within(entries: Vec<Entry>, room: u32, missing: Option<&str>) -> ToolOutput {
         return ToolOutput::done(parts.join(" "));
     }
     let outside = chosen.iter().any(|entry| entry.outside);
-    ToolOutput { text: told(&chosen, most - chosen.len(), missing), ok: true, outside }
+    ToolOutput { text: told(&chosen, most - chosen.len(), missing), ok: true, outside, file: None }
 }
 
 fn told(entries: &[Entry], left_out: usize, missing: Option<&str>) -> String {

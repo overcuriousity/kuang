@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.id AS \"chat!\", s.id AS \"step!\", s.name AS \"tool!\", s.input AS \"input!: Json<Value>\", s.why,\n                  w.run_id AS \"worker?\"\n           FROM runs r INDEXED BY runs_open CROSS JOIN steps s ON s.run_id = r.id\n           LEFT JOIN workers w ON w.run_id = r.id LEFT JOIN workflows f ON f.id = w.workflow_id\n           JOIN chats c ON c.thread_id = COALESCE(f.thread_id, r.thread_id)\n           WHERE r.status IN ('queued','running','waiting') AND s.status = 'waiting' AND c.kind = 'owner'\n           AND (?1 IS NULL OR c.id = ?1)\n           AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.chat_id = c.id AND o.kind = 'approval' AND o.item = s.id)\n           ORDER BY s.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "chat!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "step!",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "tool!",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "input!: Json<Value>",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "input"
+          }
+        }
+      },
+      {
+        "name": "why",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "why"
+          }
+        }
+      },
+      {
+        "name": "worker?",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null,
+      null,
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "fb13ee13d1c8d1a4f6e5e28bfa2e490f722ca9b403b620084121346e784f02dd"
+}

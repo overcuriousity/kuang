@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT verified AS \"verified: Json<Vec<String>>\" FROM channel_state WHERE channel = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "verified: Json<Vec<String>>",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "channel_state",
+            "name": "verified"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "aa09719bc7adabcf5166f13dba65e9675873204fbf533a7496342b45c611ee1c"
+}

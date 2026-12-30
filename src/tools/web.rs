@@ -360,7 +360,7 @@ async fn within_limits<T>(
 
 fn outcome(done: Result<String, String>) -> ToolOutput {
     let ok = done.is_ok();
-    ToolOutput { text: done.unwrap_or_else(|sentence| sentence), ok, outside: true }
+    ToolOutput { text: done.unwrap_or_else(|sentence| sentence), ok, outside: true, file: None }
 }
 
 impl Hit {

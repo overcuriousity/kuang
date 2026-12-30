@@ -5,12 +5,17 @@ use ipnet::IpNet;
 use oc_kit::config::{OcConfig, Secret};
 use serde::{Deserialize, Deserializer};
 use url::Url;
+use uuid::Uuid;
 
+use crate::channels::{Arrived, ChannelName, ChatKind};
 use crate::error::Error;
-use crate::tools::defs::{RECALL, TOOL_NAMES};
+use crate::tools::defs::{RECALL, SEND_FILE, TOOL_NAMES};
 
 /// Also the API token prefix.
 pub const APP: &str = "kuang";
+
+/// The account that has the chats of everyone but the owner in a messenger. Nobody can sign in to it.
+pub const GUESTS: &str = "(guests)";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -32,6 +37,9 @@ pub struct Settings {
     pub decision: Option<DecisionSettings>,
     pub memory: Memory,
     pub skills: Skills,
+    pub matrix: Option<Matrix>,
+    pub signal: Option<Signal>,
+    pub transcription: Option<Transcription>,
     /// With the built-in ones.
     #[serde(deserialize_with = "profiles")]
     pub profiles: BTreeMap<String, Profile>,
@@ -57,6 +65,9 @@ impl Default for Settings {
             decision: None,
             memory: Memory::default(),
             skills: Skills::default(),
+            matrix: None,
+            signal: None,
+            transcription: None,
             profiles: built_in_profiles(),
         }
     }
@@ -77,6 +88,9 @@ pub struct BackendConfig {
     pub max_tokens: u32,
     #[serde(default)]
     pub reasoning: bool,
+    /// Whether its model sees images.
+    #[serde(default)]
+    pub images: bool,
 }
 
 fn base_url<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Url>, D::Error> {
@@ -89,6 +103,14 @@ fn decision_url<'de, D: Deserializer<'de>>(from: D) -> Result<Url, D::Error> {
 
 fn embeddings_url<'de, D: Deserializer<'de>>(from: D) -> Result<Url, D::Error> {
     parsed_address("app.memory.embeddings.base_url", &String::deserialize(from)?)
+}
+
+fn homeserver_url<'de, D: Deserializer<'de>>(from: D) -> Result<Url, D::Error> {
+    parsed_address("app.matrix.homeserver", &String::deserialize(from)?)
+}
+
+fn transcription_url<'de, D: Deserializer<'de>>(from: D) -> Result<Url, D::Error> {
+    parsed_address("app.transcription.base_url", &String::deserialize(from)?)
 }
 
 fn searxng_url<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Url>, D::Error> {
@@ -366,6 +388,77 @@ impl Default for Skills {
     }
 }
 
+/// Whoever is in none of the lists gets no answer.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Matrix {
+    #[serde(deserialize_with = "homeserver_url")]
+    pub homeserver: Url,
+    /// The account of Kuang.
+    pub user_id: String,
+    /// Needed for the first sign-in, and when the server no longer takes the saved session.
+    pub password: Option<Secret>,
+    #[serde(default)]
+    pub owners: Vec<String>,
+    #[serde(default)]
+    pub guests: Vec<String>,
+    /// The rooms in which Kuang answers whoever is in one of the other lists.
+    #[serde(default)]
+    pub groups: Vec<String>,
+}
+
+/// Whoever is in none of the lists gets no answer.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Signal {
+    /// The number of Kuang.
+    pub account: String,
+    #[serde(default = "default_command")]
+    pub command: PathBuf,
+    #[serde(default)]
+    pub owners: Vec<String>,
+    #[serde(default)]
+    pub guests: Vec<String>,
+    /// The groups in which Kuang answers whoever is in one of the other lists.
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub trust_new_identities: TrustNewIdentities,
+}
+
+fn default_command() -> PathBuf {
+    "signal-cli".into()
+}
+
+/// What to do when somebody has a new identity key, as after a new phone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrustNewIdentities {
+    /// Nothing is sent to them until the owner has confirmed the new key.
+    #[default]
+    OnFirstUse,
+    Always,
+}
+
+/// The model that writes down voice messages.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transcription {
+    #[serde(deserialize_with = "transcription_url")]
+    pub base_url: Url,
+    pub api_key: Option<Secret>,
+    pub model: String,
+    /// Sent only if it is set.
+    pub language: Option<String>,
+    /// Longer recordings are declined. At most 120, because all of the sound is held in memory.
+    #[serde(default = "default_max_minutes")]
+    pub max_minutes: u32,
+}
+
+fn default_max_minutes() -> u32 {
+    30
+}
+
 /// What a worker is for, as far as its tools say so.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -404,6 +497,11 @@ impl Settings {
         if self.owner.trim().is_empty() {
             return refuse("Set app.owner to your username.");
         }
+        if self.is_owner(GUESTS) {
+            return refuse(format!(
+                "app.owner cannot be {GUESTS}, which is the account of the guests; use another name."
+            ));
+        }
         if jiff::tz::TimeZoneDatabase::bundled().get(&self.timezone).is_err() {
             return refuse(format!(
                 "app.timezone {} is not a known time zone; use a name such as Europe/Berlin.",
@@ -426,6 +524,15 @@ impl Settings {
         }
         if let Some(embeddings) = &self.memory.embeddings {
             embeddings.validate()?;
+        }
+        if let Some(matrix) = &self.matrix {
+            matrix.validate()?;
+        }
+        if let Some(signal) = &self.signal {
+            signal.validate()?;
+        }
+        if let Some(transcription) = &self.transcription {
+            transcription.validate()?;
         }
         let Limits { rounds, minutes, tokens } = self.limits;
         for (name, value) in [("rounds", u64::from(rounds)), ("minutes", u64::from(minutes)), ("tokens", tokens)] {
@@ -458,8 +565,8 @@ impl Settings {
             if profile.tools.is_empty() {
                 return refuse(format!("Give app.profiles.{name} at least one tool."));
             }
-            if profile.tools.iter().any(|tool| tool == RECALL) {
-                return refuse(format!("app.profiles.{name} names {RECALL}, which no worker can use; leave it out."));
+            if let Some(tool) = profile.tools.iter().find(|tool| [RECALL, SEND_FILE].contains(&tool.as_str())) {
+                return refuse(format!("app.profiles.{name} names {tool}, which no worker can use; leave it out."));
             }
             if let Some(tool) = profile.tools.iter().find(|tool| !TOOL_NAMES.contains(&tool.as_str())) {
                 return refuse(format!(
@@ -484,6 +591,29 @@ impl Settings {
 
     pub fn profile_names(&self) -> Vec<&str> {
         self.profiles.keys().map(String::as_str).collect()
+    }
+
+    /// Whether somebody in the lists of the messenger has written this, in a chat that Kuang answers in.
+    pub fn admits(&self, channel: ChannelName, message: &Arrived) -> bool {
+        let person = if message.kind == ChatKind::Owner { ChatKind::Owner } else { ChatKind::Guest };
+        self.lists(channel, person, &message.address, &message.sender)
+            && (message.kind != ChatKind::Group || self.lists(channel, ChatKind::Group, &message.address, ""))
+    }
+
+    /// Whether a chat of this kind still belongs to somebody in the lists: a group by its address, any other one by the
+    /// `sender` who has written there.
+    pub(crate) fn lists(&self, channel: ChannelName, kind: ChatKind, address: &str, sender: &str) -> bool {
+        let lists = match channel {
+            ChannelName::Matrix => self.matrix.as_ref().map(|m| (&m.owners, &m.guests, &m.groups)),
+            ChannelName::Signal => self.signal.as_ref().map(|s| (&s.owners, &s.guests, &s.groups)),
+        };
+        let Some((owners, guests, groups)) = lists else { return false };
+        let is_in = |list: &[String], entry: &str| list.iter().any(|listed| listed == entry);
+        match kind {
+            ChatKind::Owner => is_in(owners, sender),
+            ChatKind::Guest => is_in(owners, sender) || is_in(guests, sender),
+            ChatKind::Group => is_in(groups, address.strip_prefix("group:").unwrap_or(address)),
+        }
     }
 
     /// Usernames are the same whatever their case, as in the table of users.
@@ -601,6 +731,123 @@ impl Embeddings {
     }
 }
 
+impl Matrix {
+    fn validate(&self) -> Result<(), Error> {
+        if !is_http(&self.homeserver) {
+            return refuse("app.matrix.homeserver must start with http:// or https://.");
+        }
+        if has_login(&self.homeserver) {
+            return refuse(
+                "app.matrix.homeserver must not have a user name or password in it; use app.matrix.password.",
+            );
+        }
+        if !is_matrix_id(&self.user_id) {
+            return refuse(
+                "Set app.matrix.user_id to the Matrix ID of Kuang in small letters, such as @kuang:example.org.",
+            );
+        }
+        if self.owners.is_empty() {
+            return refuse("Add your own Matrix ID to app.matrix.owners, or nobody can write to Kuang there.");
+        }
+        for (name, people) in [("owners", &self.owners), ("guests", &self.guests)] {
+            if let Some(person) = people.iter().find(|person| person.contains(char::is_uppercase)) {
+                return refuse(format!(
+                    "app.matrix.{name} has {person}, which has capital letters; write it in small ones, as Matrix does."
+                ));
+            }
+            if people.contains(&self.user_id) {
+                return refuse(itself("matrix", name));
+            }
+            if let Some(person) = people.iter().find(|person| !is_matrix_id(person)) {
+                return refuse(format!(
+                    "app.matrix.{name} has {person}, which is not a Matrix ID; use one such as @you:example.org."
+                ));
+            }
+        }
+        if let Some(room) = self.groups.iter().find(|room| !room.starts_with('!')) {
+            return refuse(format!(
+                "app.matrix.groups has {room}, which is not the ID of a room; use the one that begins with an \
+                 exclamation mark, from the settings of the room."
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What is written in another way would let nobody in.
+fn is_matrix_id(text: &str) -> bool {
+    let parts = text.strip_prefix('@').and_then(|rest| rest.split_once(':'));
+    let is_odd = |c: char| c.is_whitespace() || c.is_uppercase();
+    parts.is_some_and(|(name, server)| !name.is_empty() && !server.is_empty()) && !text.contains(is_odd)
+}
+
+fn itself(messenger: &str, list: &str) -> String {
+    format!("app.{messenger}.{list} has the account of Kuang itself; it is not to answer itself.")
+}
+
+impl Signal {
+    fn validate(&self) -> Result<(), Error> {
+        if !is_number(&self.account) {
+            return refuse(
+                "Set app.signal.account to the number of Kuang with its country code, such as +4915112345678.",
+            );
+        }
+        if self.command.as_os_str().is_empty() {
+            return refuse("Set app.signal.command to the program signal-cli.");
+        }
+        if self.owners.is_empty() {
+            return refuse("Add your own number or ACI to app.signal.owners, or nobody can write to Kuang there.");
+        }
+        for (name, people) in [("owners", &self.owners), ("guests", &self.guests)] {
+            if people.contains(&self.account) {
+                return refuse(itself("signal", name));
+            }
+            if let Some(person) = people.iter().find(|person| !is_number(person) && !is_aci(person)) {
+                return refuse(format!(
+                    "app.signal.{name} has {person}, which is neither a number such as +4915112345678 nor an ACI in \
+                     small letters."
+                ));
+            }
+        }
+        if self.groups.iter().any(|group| group.trim().is_empty()) {
+            return refuse("app.signal.groups has an empty entry; use the IDs of groups.");
+        }
+        Ok(())
+    }
+}
+
+/// With the country code and nothing between the digits, as Signal gives it.
+fn is_number(text: &str) -> bool {
+    text.strip_prefix('+').is_some_and(|digits| {
+        (7..=15).contains(&digits.len()) && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// In the one form in which Signal gives it.
+fn is_aci(text: &str) -> bool {
+    Uuid::parse_str(text).is_ok_and(|aci| aci.to_string() == text)
+}
+
+impl Transcription {
+    fn validate(&self) -> Result<(), Error> {
+        if !is_http(&self.base_url) {
+            return refuse("app.transcription.base_url must start with http:// or https://.");
+        }
+        if has_login(&self.base_url) {
+            return refuse(
+                "app.transcription.base_url must not have a user name or password in it; use api_key for a key.",
+            );
+        }
+        if self.model.trim().is_empty() {
+            return refuse("Set app.transcription.model to the name of a model.");
+        }
+        if !(1..=120).contains(&self.max_minutes) {
+            return refuse("Set app.transcription.max_minutes to a number from 1 to 120.");
+        }
+        Ok(())
+    }
+}
+
 fn is_http(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
 }
@@ -622,6 +869,8 @@ pub fn secrets(cfg: &OcConfig, settings: &Settings) -> Vec<String> {
         .map(|b| &b.api_key)
         .chain(settings.decision.as_ref().map(|d| &d.api_key))
         .chain(settings.memory.embeddings.as_ref().map(|e| &e.api_key))
+        .chain(settings.matrix.as_ref().map(|m| &m.password))
+        .chain(settings.transcription.as_ref().map(|t| &t.api_key))
         .flatten()
         .chain(oidc)
         // Trimmed, as they are sent.
@@ -638,7 +887,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn secrets_are_the_keys_of_the_model_servers_and_the_oidc_secret() {
+    fn secrets_are_all_configured_keys_and_passwords() {
         let backend = |name: &str, api_key: Option<&str>| BackendConfig {
             name: name.into(),
             provider: Provider::Anthropic,
@@ -648,6 +897,7 @@ mod tests {
             context_size: default_context_size(),
             max_tokens: default_max_tokens(),
             reasoning: false,
+            images: false,
         };
         let settings = Settings {
             backends: vec![backend("a", Some(" key-a\n")), backend("b", None), backend("c", Some("  "))],
@@ -663,6 +913,15 @@ mod tests {
                 "[embeddings]\nbase_url = \"http://127.0.0.1:8081/v1\"\nmodel = \"m\"\napi_key = \" key-e \"",
             )
             .unwrap(),
+            matrix: Some(
+                toml::from_str(
+                    "homeserver = \"https://m.example.org\"\nuser_id = \"@k:example.org\"\npassword = \"pw-m\\n\"",
+                )
+                .unwrap(),
+            ),
+            transcription: Some(
+                toml::from_str("base_url = \"http://127.0.0.1:8082/v1\"\nmodel = \"m\"\napi_key = \"key-t\"").unwrap(),
+            ),
             ..Settings::default()
         };
         let mut cfg = OcConfig::default();
@@ -674,7 +933,7 @@ mod tests {
             auto_provision: false,
             display_name: "SSO".into(),
         });
-        assert_eq!(secrets(&cfg, &settings), ["key-a", "key-d", "key-e", "oidc-secret"]);
+        assert_eq!(secrets(&cfg, &settings), ["key-a", "key-d", "key-e", "pw-m", "key-t", "oidc-secret"]);
     }
 
     #[test]

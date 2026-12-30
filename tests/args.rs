@@ -166,3 +166,11 @@ fn a_blank_text_for_an_argument_of_another_kind_counts_as_not_given() {
     let def = defs().into_iter().find(|def| def.name == "task").unwrap();
     assert!(check_args(&def, json!({"action": ""}).as_object().unwrap()).is_err());
 }
+
+#[test]
+fn a_value_that_is_not_allowed_is_answered_with_all_that_are() {
+    let mut def = shell();
+    def.parameters["properties"]["path"] = json!({"type": "string", "enum": ["a", "b", "c", "d", "e"]});
+    let error = check_args(&def, &object(json!({"path": "f"}))).unwrap_err();
+    assert!(error.contains(r#"'path': value is not one of ["a","b","c","d","e"]"#), "{error}");
+}

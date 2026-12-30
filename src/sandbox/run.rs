@@ -54,7 +54,7 @@ impl Sandbox {
         unconfinable(kernel_abi() as i32, self.policy.allow_weaker).map_or(Ok(()), Err)
     }
 
-    /// `stdin` is the content for `Op::Write`; other operations ignore it.
+    /// `stdin` is the content for `Op::Write` and `Op::Add`, and the input of `Op::Filter`; other operations ignore it.
     /// Dropping the future stops the operation too.
     pub async fn run(
         &self,
@@ -63,14 +63,16 @@ impl Sandbox {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<Finished, Error> {
-        if matches!(op, Op::Shell { .. }) {
+        if matches!(op, Op::Shell { .. } | Op::Filter { .. }) {
             self.shell_available().map_err(|e| Failure::from(e.to_string()))?;
         }
         tokio::fs::create_dir_all(&self.workspace)
             .await
             .map_err(|e| Failure::from(format!("The workspace cannot be created: {e}.")))?;
         let mut out = match op {
-            Op::Read { max_bytes, .. } => Kept::new(usize::try_from(max_bytes).unwrap_or(usize::MAX), 0),
+            Op::Read { max_bytes, .. } | Op::Filter { max_bytes, .. } => {
+                Kept::new(usize::try_from(max_bytes).unwrap_or(usize::MAX), 0)
+            }
             _ => Kept::new(KEEP, KEEP),
         };
         let mut err = Kept::new(KEEP, KEEP);
@@ -128,7 +130,8 @@ impl Sandbox {
 
     /// The length comes first, so that the supervisor can tell the end of the message from a closed pipe.
     fn message(&self, op: Op, content: &[u8]) -> Result<Vec<u8>, Error> {
-        let request = Request { policy: self.policy.clone(), workspace: self.workspace.clone(), op };
+        let policy = if matches!(op, Op::Filter { .. }) { self.policy.of_a_filter() } else { self.policy.clone() };
+        let request = Request { policy, workspace: self.workspace.clone(), op };
         let line = serde_json::to_vec(&request)
             .map_err(|e| Failure::from(format!("The operation cannot be passed to the sandbox: {e}.")))?;
         let length = (line.len() + 1 + content.len()) as u64;

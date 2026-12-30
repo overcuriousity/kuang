@@ -69,7 +69,8 @@ async fn search_is_absent_until_configured() {
             "task",
             "append_memory",
             "recall",
-            "skill"
+            "skill",
+            "send_file"
         ]
     );
     let called = without.run("search_web", json!({"query": "x"})).await;

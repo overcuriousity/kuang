@@ -6,7 +6,7 @@ use kuang::config::Provider;
 use kuang::llm::Request;
 use kuang::store::{Message, Role};
 use serde_json::{Value, json};
-use support::llm::{backend, calling, message, result, tool};
+use support::llm::{backend, calling, message, picture, result, seeing, tool};
 use support::model_server::{ModelServer, Reply};
 
 /// What the server received for this history.
@@ -107,4 +107,23 @@ async fn a_question_that_is_asked_once_is_not_marked() {
     let named = backend("claude", Provider::Anthropic, server.url());
     named.backend.complete(&request, &mut |_| {}).await.unwrap();
     assert!(!server.requests()[0].to_string().contains("cache_control"));
+}
+
+#[tokio::test]
+async fn an_image_is_a_block_before_the_text() {
+    let server = ModelServer::anthropic().await;
+    server.reply(Reply::Text("ok".into()));
+    let mut messages = [message(Role::User, "What is this?")];
+    messages[0].images.push(picture("photo.png"));
+    let request = Request { system: "Be brief.", messages: &messages, tools: &[], max_tokens: 100, schema: None };
+    let named = seeing("claude", Provider::Anthropic, server.url());
+    named.backend.complete(&request, &mut |_| {}).await.unwrap();
+    assert_eq!(
+        server.requests()[0]["messages"][0]["content"],
+        json!([
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "YWJj"}},
+            {"type": "text", "text": "What is this?\n\n[image photo.png, saved as inbox/photo.png]",
+             "cache_control": {"type": "ephemeral"}},
+        ])
+    );
 }

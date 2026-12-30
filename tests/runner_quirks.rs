@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use kuang::config::Permission;
 use kuang::engine::Runner;
-use kuang::store::{RunStatus, StepStatus};
+use kuang::store::{Origin, RunStatus, StepStatus};
 use kuang::tools::path::Event;
 use serde_json::json;
 use support::engine::{Fixture, calls, engine, engine_with, failed, run_id, until};
@@ -166,6 +166,11 @@ async fn a_run_that_cannot_be_saved_fails_and_the_thread_goes_on() {
     let run = f.ended(lost).await;
 
     assert!(failed(&run).starts_with("The database could not be used."), "{:?}", run.error);
+    let eve = f.user_named("eve").await;
+    let hers = service.open_thread(&eve, None, Origin::Web).await.unwrap().id;
+    f.server.reply(Reply::Text("Lost.".into()));
+    let run = run_id(service.send(&eve, hers, "one", None).await.unwrap());
+    assert_eq!(failed(&f.ended(run).await), "An error in Kuang stopped this answer; send the message again.");
     sqlx::query("DROP TRIGGER no_answers").execute(&f.store.pool).await.unwrap();
     f.server.reply(Reply::Text("Saved.".into()));
     let next = run_id(service.send(&alice, f.thread, "two", None).await.unwrap());

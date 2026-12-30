@@ -8,6 +8,7 @@ pub mod memory;
 pub mod path;
 pub mod redact;
 pub mod rescue;
+mod send_file;
 mod shell;
 pub mod skills;
 pub mod tasks;
@@ -28,10 +29,11 @@ use crate::config::{Permission, Settings};
 use crate::engine::prompt::WorkerTexts;
 use crate::engine::scope::Scope;
 use crate::error::Error;
+use crate::files::Files;
 use crate::memory::search::Search;
 use crate::sandbox::Sandbox;
-use crate::store::{Made, Store};
-use crate::tools::defs::{APPEND_MEMORY, RECALL, SKILL, TASK, ToolDef, WORKER_DELEGATION};
+use crate::store::{Made, NewFile, Store};
+use crate::tools::defs::{APPEND_MEMORY, RECALL, SEND_FILE, SKILL, TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::web::Web;
 
@@ -47,12 +49,15 @@ pub struct ToolOutput {
     pub ok: bool,
     /// The text holds content that did not come from the user or from the agent itself.
     pub outside: bool,
+    /// Its bytes are kept, but only the end of the step gives it to the user.
+    pub file: Option<NewFile>,
 }
 
 pub struct Toolbox {
     store: Store,
     search: Arc<Search>,
     sandbox: Sandbox,
+    files: Files,
     web: Option<Web>,
     defs: Vec<ToolDef>,
     /// Applied before a text is shortened, because a secret cut in two is no longer recognised.
@@ -83,7 +88,22 @@ pub struct Caller<'a> {
 }
 
 impl Toolbox {
-    pub fn new(store: Store, search: Arc<Search>, sandbox: Sandbox, settings: &Settings, redactor: Redactor) -> Self {
+    pub(crate) fn files(&self) -> &Files {
+        &self.files
+    }
+
+    pub(crate) fn sandbox(&self) -> &Sandbox {
+        &self.sandbox
+    }
+
+    pub fn new(
+        store: Store,
+        search: Arc<Search>,
+        sandbox: Sandbox,
+        files: Files,
+        settings: &Settings,
+        redactor: Redactor,
+    ) -> Self {
         let web = Web::new(settings, redactor.clone())
             .inspect_err(|error| tracing::error!(%error, "the web tools are off because no connection can be set up"))
             .ok();
@@ -92,12 +112,12 @@ impl Toolbox {
             .inspect_err(|reason| tracing::warn!(%reason, "not every tool is available"))
             .is_ok();
         // A tool that always fails would confuse small models.
-        let files = sandbox.files_available().is_ok();
+        let confined = sandbox.files_available().is_ok();
         let mut defs = defs::defs();
         defs.retain(|def| {
             let usable = match def.name.as_str() {
                 "execute_shell" => shell,
-                "read_file" | "write_file" => files,
+                "read_file" | "write_file" | SEND_FILE => confined,
                 "search_web" => web.as_ref().is_some_and(Web::can_search),
                 "fetch_url" => web.is_some(),
                 APPEND_MEMORY | RECALL => settings.memory.enabled,
@@ -111,7 +131,19 @@ impl Toolbox {
         tasks::name_profiles(&mut defs, settings);
         let texts = WorkerTexts::new(&settings.checks);
         let (timezone, worker_seconds) = (settings.timezone.clone(), settings.workers.seconds);
-        Self { store, search, sandbox, web, defs, redactor, delegation_of_workers, timezone, texts, worker_seconds }
+        Self {
+            store,
+            search,
+            sandbox,
+            files,
+            web,
+            defs,
+            redactor,
+            delegation_of_workers,
+            timezone,
+            texts,
+            worker_seconds,
+        }
     }
 
     pub fn defs(&self) -> &[ToolDef] {
@@ -145,6 +177,7 @@ impl Toolbox {
             ("write_file", _) => self.write_file(&args, caller.outside, cancel).await,
             ("search_web", Some(web)) => web.search_web(&args, caller.scope.owner, cancel).await,
             ("fetch_url", Some(web)) => web.fetch_url(&args, caller.scope.owner, cancel).await,
+            (SEND_FILE, _) => self.send_file(&args, cancel).await,
             (WORKER_DELEGATION, _) => self.worker_delegation(&args, caller).await,
             (TASK, _) => self.task(&args, caller).await,
             (APPEND_MEMORY, _) => self.append_memory(&args, caller).await,
@@ -260,11 +293,11 @@ fn and<T: AsRef<str>>(words: &[T]) -> String {
 
 impl ToolOutput {
     fn done(text: impl Into<String>) -> Self {
-        Self { text: text.into(), ok: true, outside: false }
+        Self { text: text.into(), ok: true, outside: false, file: None }
     }
 
     fn failed(sentence: impl Into<String>) -> Self {
-        Self { text: sentence.into(), ok: false, outside: false }
+        Self { text: sentence.into(), ok: false, outside: false, file: None }
     }
 }
 

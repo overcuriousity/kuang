@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO channel_state (channel, position) VALUES (?, ?)\n                 ON CONFLICT (channel) DO UPDATE SET position = excluded.position",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "874e3cf96d533b3b3ab62f52dc602101653da3ecd20c1e7bb392aa73018606ba"
+}

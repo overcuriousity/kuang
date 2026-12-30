@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -7,7 +8,10 @@ use std::time::Duration;
 use axum::Router;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
-use kuang::config::{APP, Settings};
+use kuang::channels::check;
+use kuang::channels::running::Messengers;
+use kuang::channels::signal;
+use kuang::config::{APP, GUESTS, Settings};
 use kuang::config_file::{deployment, read, settings};
 use kuang::sandbox::{self, Sandbox, policy};
 use kuang::service::Service;
@@ -57,6 +61,14 @@ enum Command {
     /// Confine this process, then do the operation.
     #[command(hide = true)]
     SandboxExec,
+    /// Become a program that ends with this one's parent.
+    #[command(hide = true)]
+    SignalRun {
+        /// The process of that parent.
+        parent: u32,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -79,6 +91,7 @@ fn main() -> ExitCode {
     match cli.command {
         Some(Command::SandboxRun) => sandbox::child::supervise(),
         Some(Command::SandboxExec) => sandbox::child::confined(),
+        Some(Command::SignalRun { parent, command }) => signal::become_program(parent, &command),
         // Before the log is set up, so that nothing the client does ends up in one.
         Some(Command::Client(command)) => {
             if cli.config.is_some() {
@@ -93,8 +106,12 @@ fn main() -> ExitCode {
 
 #[tokio::main]
 async fn start(cli: Cli) -> ExitCode {
+    let wanted = std::env::var(EnvFilter::DEFAULT_ENV).ok();
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_new(app::log_filter(wanted.as_deref()))
+                .unwrap_or_else(|_| EnvFilter::new(app::log_filter(None))),
+        )
         .with_writer(std::io::stderr)
         .init();
     match run(cli).await {
@@ -112,7 +129,7 @@ async fn start(cli: Cli) -> ExitCode {
 async fn run(cli: Cli) -> Result<ExitCode, Error> {
     let config = cli.config.as_deref();
     match cli.command.unwrap_or(Command::Serve) {
-        Command::CheckConfig => check_config(config).map(|()| ExitCode::SUCCESS),
+        Command::CheckConfig => check_config(config).await.map(|()| ExitCode::SUCCESS),
         Command::Serve => {
             // First, because a signal that comes before this ends the process as if it had crashed.
             let stopping = stop_on_signal(Hangup::Ends)?;
@@ -122,9 +139,12 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 ready = prepare(config) => serve(ready?, stopping.clone()).await,
             }
         }
-        Command::SandboxRun | Command::SandboxExec | Command::Client(_) => Err(Error::Impossible),
+        Command::SandboxRun | Command::SandboxExec | Command::SignalRun { .. } | Command::Client(_) => {
+            Err(Error::Impossible)
+        }
         Command::Eval(command) => eval::run(config, command).await.map(|()| ExitCode::SUCCESS),
         Command::User(UserCommand::Add { username, admin, display_name }) => {
+            may_sign_in(&username)?;
             let (pool, data) = open(config).await?;
             let pw = password::generate(20);
             let name = display_name.unwrap_or_else(|| username.clone());
@@ -133,6 +153,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             Ok(ExitCode::SUCCESS)
         }
         Command::User(UserCommand::SetPassword { username }) => {
+            may_sign_in(&username)?;
             let (pool, data) = open(config).await?;
             let Some(user) = users::by_username(&pool, &username).await? else {
                 return Err(OcError::BadRequest(format!(
@@ -148,6 +169,17 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
     }
 }
 
+/// Whoever could sign in as the guests would read what all of them have written.
+fn may_sign_in(username: &str) -> Result<(), Error> {
+    if username.trim().eq_ignore_ascii_case(GUESTS) {
+        return Err(OcError::BadRequest(format!(
+            "{GUESTS} is the account of the guests in Matrix and Signal, and nobody can sign in to it; use another name."
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 fn confinement(cfg: &OcConfig, settings: &Settings, config: Option<&Path>) -> Result<policy::Policy, Error> {
     let data = cfg.data_dir(APP);
     let mut protected = policy::protected(&data, config);
@@ -155,7 +187,7 @@ fn confinement(cfg: &OcConfig, settings: &Settings, config: Option<&Path>) -> Re
     policy::build(&settings.sandbox, &data.join("workspace"), &protected)
 }
 
-fn check_config(config: Option<&Path>) -> Result<(), Error> {
+async fn check_config(config: Option<&Path>) -> Result<(), Error> {
     let cfg = read(config, true)?;
     let settings = settings(&cfg)?;
     confinement(&cfg, &settings, config)?;
@@ -166,6 +198,10 @@ fn check_config(config: Option<&Path>) -> Result<(), Error> {
              create it with `{}`.",
             add_owner(&settings)
         );
+    }
+    let (data, of_service) = beside_service::data_of_server(&cfg, config);
+    for warning in check::warnings(&settings, &data, of_service).await {
+        eprintln!("Warning: {warning}");
     }
     println!("bind={}\npublic_url={}", cfg.bind, deployment(&cfg)?.origin);
     Ok(())
@@ -209,6 +245,8 @@ struct Ready {
     router: Router,
     service: Service,
     origin: String,
+    data: PathBuf,
+    exe: PathBuf,
     /// Held until the server has stopped; the port alone does not stop one that listens elsewhere.
     _lock: File,
 }
@@ -228,19 +266,20 @@ async fn prepare(config: Option<&Path>) -> Result<Ready, Error> {
     let policy = confinement(&cfg, &settings, config)?;
     let exe = std::env::current_exe()
         .map_err(|e| Error::Config(format!("The program file of Kuang cannot be found: {e}.")))?;
-    let sandbox = Sandbox::new(exe, policy, data.join("workspace"));
+    let sandbox = Sandbox::new(exe.clone(), policy, data.join("workspace"));
     let pool = db::open(&data).await?;
     owner_exists(&cfg, &settings, &pool).await?;
     let settings = Arc::new(settings);
     let service = app::service(&cfg, settings.clone(), &data, pool.clone(), sandbox)?;
     let (router, _) = app::build(&cfg, settings, pool, service.clone()).await?;
-    Ok(Ready { listener, router, service, origin, _lock: lock })
+    Ok(Ready { listener, router, service, origin, data, exe, _lock: lock })
 }
 
 async fn serve(ready: Ready, stopping: CancellationToken) -> Result<ExitCode, Error> {
-    let Ready { listener, router, service, origin, _lock } = ready;
+    let Ready { listener, router, service, origin, data, exe, _lock } = ready;
     // Only now, so that a start that fails has begun nothing.
     service.resume().await?;
+    let messengers = Messengers::start(service.clone(), &data, exe);
     tracing::info!("Listening on {origin}");
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     spawn_watchdog();
@@ -255,6 +294,7 @@ async fn serve(ready: Ready, stopping: CancellationToken) -> Result<ExitCode, Er
     }
     ending.cancel();
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
+    messengers.shutdown().await;
     service.shutdown().await;
     // Not for longer, because a page that follows a thread keeps its connection open.
     match tokio::time::timeout(LAST_REQUESTS, server).await {
@@ -319,6 +359,8 @@ mod tests {
         let blocks = blocks("toml");
         assert!(blocks.len() >= 3);
         for block in blocks {
+            // The service has it, and nothing here.
+            let block = block.replace("file:///run/credentials/kuang.service/matrix-password", "password");
             let app = block.parse::<toml::Table>().unwrap()["app"].clone();
             let settings: Settings = app.try_into().unwrap();
             if !settings.owner.is_empty() {

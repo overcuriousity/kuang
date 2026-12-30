@@ -6,10 +6,13 @@ use crate::store::Which;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     New,
+    Stop,
     Compact,
     Status,
     Good,
     Bad,
+    Allow(String),
+    Deny(String),
     Tasks(String),
     Workers(String),
     Set(String),
@@ -37,7 +40,7 @@ pub enum TaskAction {
 }
 
 /// For the owner, and for a guest if there is something in it for one.
-const LIST: [(&str, Option<&str>); 12] = {
+const LIST: [(&str, Option<&str>); 15] = {
     const fn same(line: &str) -> (&str, Option<&str>) {
         (line, Some(line))
     }
@@ -46,10 +49,13 @@ const LIST: [(&str, Option<&str>); 12] = {
             "/new: start an empty conversation in this thread and end the workers of the old one",
             Some("/new: start an empty conversation in this thread"),
         ),
+        same("/stop: stop the answer that is under way"),
         same("/compact: summarise the older part of the conversation"),
         same("/status: show the version, the model servers and the context"),
         same("/good: say that the last answer was right"),
         same("/bad: say that the last answer was wrong"),
+        ("/allow: allow a call that waits for you, by its number, such as /allow 38", None),
+        ("/deny: decline a call that waits for you, by its number, such as /deny 38", None),
         (
             "/tasks: list the tasks of this thread; /tasks pause 7 changes one, also with resume, complete or delete",
             None,
@@ -90,6 +96,8 @@ pub fn parse(text: &str) -> Input {
     }
     let (name, rest) = (name.to_lowercase(), rest.trim());
     let command = match name.as_str() {
+        "allow" => return Input::Command(Command::Allow(rest.to_owned())),
+        "deny" => return Input::Command(Command::Deny(rest.to_owned())),
         "tasks" => return Input::Command(Command::Tasks(rest.to_owned())),
         "workers" => return Input::Command(Command::Workers(rest.to_owned())),
         "set" => return Input::Command(Command::Set(rest.to_owned())),
@@ -97,6 +105,7 @@ pub fn parse(text: &str) -> Input {
         "rebuild-index" => return Input::Command(Command::RebuildIndex(rest.to_owned())),
         "restart" => return Input::Command(Command::Restart(rest.to_owned())),
         "new" => Command::New,
+        "stop" => Command::Stop,
         "compact" => Command::Compact,
         "status" => Command::Status,
         "good" => Command::Good,
@@ -109,6 +118,12 @@ pub fn parse(text: &str) -> Input {
         return Input::Refused(alone(&name));
     }
     Input::Command(command)
+}
+
+/// Whether the text is a command that does not wait for the messages before it while one of these is prepared: what it is
+/// about goes on meanwhile.
+pub fn overtakes(text: &str) -> bool {
+    matches!(parse(text), Input::Command(Command::Stop | Command::Allow(_) | Command::Deny(_)))
 }
 
 /// The refusal of text after a command that takes none.
@@ -132,6 +147,11 @@ pub fn task_action(text: &str) -> Result<Option<(TaskAction, i64)>, String> {
         _ => return Err(TASKS.into()),
     };
     Ok(Some((action, id(number).ok_or(TASKS)?)))
+}
+
+/// What follows `/allow` or `/deny`, which is the number of a call.
+pub fn call(name: &str, text: &str) -> Result<i64, String> {
+    id(text).ok_or_else(|| format!("Send /{name} with the number of the call, such as /{name} 38."))
 }
 
 /// What follows `/workers`: those to cancel, or nothing for the list.

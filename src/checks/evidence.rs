@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::checks::questions::{Call, Facts};
 use crate::engine::context::shortened_content;
 use crate::engine::prompt::{is_report, quoted};
+use crate::llm::text_of;
 use crate::store::{Conversation, Known, Role, Run, StepStatus, Task, TaskStatus, ToolCall, Worker};
 use crate::tools::args::parse_args;
 use crate::tools::path::{flat, heading, line, marked, without_headings, without_marks};
@@ -91,7 +92,7 @@ pub fn evidence(
         let earlier = conversation.messages.iter().rev().find(|message| {
             message.run_id != run.id && message.role == Role::Assistant && !message.content.trim().is_empty()
         });
-        parts.extend(asked.map(|message| ("the last message of the user", written(&message.content))));
+        parts.extend(asked.map(|message| ("the last message of the user", written(&text_of(message, true)))));
         parts.extend(earlier.map(|message| ("an earlier answer, for context only", written(&message.content))));
         parts.push(("the tool calls made for earlier answers", earlier_calls(run, conversation, redactor)));
         if !reports.is_empty() {

@@ -13,20 +13,25 @@ publish = false
 oc-kit = { git = "https://github.com/overcuriousity/overcuriousity-dev-manifest", tag = "v2026.12.2" }
 askama = "0.16"
 axum = "0.8"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 close_fds = "0.3"
 encoding_rs = "0.8"
 futures-util = "0.3"
 html-escape = "0.3"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 ipnet = { version = "2", features = ["serde"] }
 jiff = { version = "1", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
-jsonschema = { version = "0.20", default-features = false }
+jsonschema = { version = "0.68", default-features = false }
 landlock = "0.4"
 libc = "0.2"
 matrix-sdk = { version = "0.21", default-features = false, features = ["e2e-encryption", "bundled-sqlite", "rustls-aws-lc-rs"], optional = true }
+matrix-sdk-base = { version = "0.21", default-features = false, features = ["e2e-encryption"], optional = true }
+matrix-sdk-crypto = { version = "0.21", default-features = false, optional = true }
+percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "multipart"] }
 rust-embed = { version = "8", features = ["debug-embed", "include-exclude"] }
 rustix = { version = "1", features = ["event", "fs", "process", "termios"] }
 sd-notify = "0.5"
@@ -37,7 +42,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate", "time", "json"] }
 thiserror = "2"
-time = { version = "0.3", features = ["formatting", "serde"] }
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 toml = "1.2"
@@ -51,7 +56,8 @@ utoipa-axum = "0.3"
 uuid = { version = "1", features = ["v4"] }
 
 [features]
-matrix = ["dep:matrix-sdk"]
+default = ["matrix"]
+matrix = ["dep:matrix-sdk", "dep:matrix-sdk-base", "dep:matrix-sdk-crypto"]
 
 [dev-dependencies]
 flate2 = "1"
@@ -66,6 +72,10 @@ unsafe_code = "forbid"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# Every test links all of matrix-sdk, whose debug info would fill the disk.
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = "thin"

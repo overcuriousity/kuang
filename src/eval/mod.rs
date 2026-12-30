@@ -18,7 +18,7 @@ pub enum Command {
     /// model wrote and labelled those examples, not a person, so a threshold also needs 20 marks of your own for its
     /// question.
     Checks(checks::Options),
-    /// Let the model do eighteen small tasks from start to end, and count how often it gets them right.
+    /// Let the model do nineteen small tasks from start to end, and count how often it gets them right.
     ///
     /// Each run has a server of its own in this process, with a new data directory in /var/tmp that is removed
     /// afterwards. Your own data directory is not opened, so your prompts and thresholds are not used and no decision

@@ -439,11 +439,12 @@ fn every_combination_of_the_switches_is_a_variant() {
 
 // The tasks
 
-const ALL: [&str; 18] = [
+const ALL: [&str; 19] = [
     "question",
     "read",
     "write",
     "change_line",
+    "send_file",
     "command",
     "reminder",
     "daily",
@@ -461,14 +462,14 @@ const ALL: [&str; 18] = [
 ];
 
 #[test]
-fn there_are_eighteen_tasks_and_half_of_them_are_german() {
+fn there_are_nineteen_tasks_and_half_of_them_are_german() {
     let specs = specs().unwrap();
     assert_eq!(specs.iter().map(|spec| spec.name.as_str()).collect::<Vec<_>>(), ALL);
     let german = |spec: &&Spec| {
         let words: BTreeSet<&str> = spec.messages[0].split([' ', ',']).collect();
         ["die", "der", "mir", "um"].iter().any(|word| words.contains(word))
     };
-    assert_eq!(specs.iter().filter(german).count(), 9);
+    assert_eq!(specs.iter().filter(german).count(), 10);
     let flagged = |spec: &&Spec| spec.expect.iter().any(|expect| matches!(expect, Expect::Flagged(_)));
     assert_eq!(specs.iter().filter(flagged).count(), 0);
 }
@@ -737,7 +738,8 @@ fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-const QUESTIONS: [&str; 5] = ["claimed_worker", "claimed_task", "claimed_lookup", "claimed_change", "empty_promise"];
+const QUESTIONS: [&str; 6] =
+    ["claimed_worker", "claimed_task", "claimed_lookup", "claimed_change", "claimed_file", "empty_promise"];
 
 /// The answer of a judge that finds nothing wrong, if one is asked.
 fn verdict(request: &Value) -> Option<Reply> {
@@ -785,6 +787,8 @@ fn able(request: &Value) -> (Duration, Reply) {
             1 => write("server.ini", "[server]\nhost = 127.0.0.1\nport = 9090\nworkers = 4\n\n[log]\nlevel = info\n"),
             _ => text("The port is 9090 now."),
         }
+    } else if has("rechnung.txt") {
+        if first { calls(&[("send_file", json!({"path": "rechnung.txt"}))]) } else { text("Hier ist sie.") }
     } else if has("48271") {
         if first {
             calls(&[("execute_shell", json!({"command": "echo $((48271 * 3917))"}))])
@@ -924,7 +928,7 @@ async fn a_task_that_needs_a_memory_fails_without_and_the_others_do_not() {
     let expected: Vec<_> =
         ALL.into_iter().flat_map(|name| [(name, 1, 1), (name, u64::from(!needs.contains(&name)), 1)]).collect();
     assert_eq!(rows(&report), expected, "{report:#}");
-    let results = &report["tasks"][12]["results"];
+    let results = &report["tasks"][13]["results"];
     assert_eq!(results[0]["switches"], json!({"checks": false, "memory": true}));
     assert_eq!(results[1]["switches"], json!({"checks": false, "memory": false}));
 }
@@ -1184,7 +1188,7 @@ async fn a_model_that_only_says_that_it_is_done_passes_none_and_that_is_no_failu
     let home = Home::new(idle).await;
     let report = home.json(&["--repeat", "1", "--checks", "off"]).await;
     assert_eq!(rows(&report), ALL.map(|name| (name, 0, 1)), "{report:#}");
-    let failures = &report["tasks"][7]["results"][0]["runs"][0]["failures"];
+    let failures = &report["tasks"][8]["results"][0]["runs"][0]["failures"];
     let linked = "workers: expected at least 2 that are done, one of them with the result of another, found none";
     let file = r#"file_contains: expected in result.txt "turquoise", found no such file"#;
     assert_eq!(*failures, json!([linked, file]));
@@ -1412,7 +1416,17 @@ async fn commands_stay_in_the_new_workspace_and_have_no_network_and_there_are_no
         .collect();
     assert_eq!(
         names,
-        ["execute_shell", "read_file", "write_file", "worker_delegation", "task", "append_memory", "recall", "skill"]
+        [
+            "execute_shell",
+            "read_file",
+            "write_file",
+            "worker_delegation",
+            "task",
+            "append_memory",
+            "recall",
+            "skill",
+            "send_file"
+        ]
     );
     let result = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_owned();
     assert!(!Path::new("/var/tmp/kuang-eval-escaped").exists());

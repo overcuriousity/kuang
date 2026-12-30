@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO received (channel, event, chat_id, sender, content, state, sent_at, created_at)\n                 VALUES (?, ?, ?, ?, ?, 'new', ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "b068da2e3cc5bcd762c4a4cb410f5295673e1c60e1155814b9daf43fe1cf666d"
+}

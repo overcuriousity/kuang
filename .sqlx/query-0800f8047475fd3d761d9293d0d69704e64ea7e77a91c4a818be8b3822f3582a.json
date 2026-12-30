@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT status AS \"status: StepStatus\", output FROM steps s WHERE id = ? AND kind = 'tool'\n               AND EXISTS (SELECT 1 FROM chats c CROSS JOIN outbox o ON o.chat_id = c.id\n                           WHERE o.kind = 'approval' AND o.item = s.id)",
+  "describe": {
+    "columns": [
+      {
+        "name": "status: StepStatus",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "output",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "steps",
+            "name": "output"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "0800f8047475fd3d761d9293d0d69704e64ea7e77a91c4a818be8b3822f3582a"
+}

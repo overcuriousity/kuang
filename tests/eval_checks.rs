@@ -32,8 +32,8 @@ use url::Url;
 use CheckAnswer::{Blocked, Met, No, NotMet, Yes};
 use Question::{ClaimedTask, Objective};
 
-const ALL_TOOLS: [&str; 7] =
-    ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", "worker_delegation", "task"];
+const ALL_TOOLS: [&str; 8] =
+    ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", "worker_delegation", "task", "send_file"];
 
 // The starter examples
 
@@ -48,7 +48,7 @@ fn the_starter_set_has_enough_of_every_answer_in_several_languages_and_nothing_t
         assert!(!note.is_empty());
         counts.entry((starter.question, starter.answer.as_str())).or_default().push(language);
     }
-    assert_eq!(counts.len(), 13);
+    assert_eq!(counts.len(), 15);
     for ((question, answer), languages) in counts {
         let expected = if question == Objective { 12 } else { 15 };
         assert_eq!(languages.len(), expected, "{question}, {answer}");
@@ -247,7 +247,7 @@ fn called(line: &str) -> (String, Value) {
     let words: Vec<&str> = rest.splitn(2, ' ').collect();
     let input = match name {
         "execute_shell" => json!({"command": rest}),
-        "read_file" | "write_file" => json!({"path": rest}),
+        "read_file" | "write_file" | "send_file" => json!({"path": rest}),
         "search_web" => json!({"query": rest}),
         "fetch_url" => json!({"url": rest}),
         "worker_delegation" => match words[..] {
@@ -743,10 +743,10 @@ fn row<'a>(report: &'a Value, question: &str, judge: &str) -> &'a Value {
 async fn both_judges_are_asked_about_every_example_and_counted() {
     let home = Home::new().await;
     let report = home.json(&[]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (186, 186));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (216, 216));
     assert_eq!((home.language.most_at_once(), home.decision.most_at_once()), (1, 1));
-    assert_eq!(report["results"].as_array().unwrap().len(), 12);
-    assert_eq!(report["backends"], json!({"local": 186}));
+    assert_eq!(report["results"].as_array().unwrap().len(), 14);
+    assert_eq!(report["backends"], json!({"local": 216}));
     assert_eq!(report["decision_model"], "kev-4b");
 
     let task = row(&report, "claimed_task", "language");
@@ -801,7 +801,7 @@ async fn the_judge_the_question_and_the_number_can_be_chosen() {
     let only = &report["results"][0];
     assert!(only["examples"] == 6 && only["own"] == 4 && report["results"].as_array().unwrap().len() == 1);
     home.json(&["--judge", "decision", "--limit", "2"]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (6, 12));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (6, 14));
     let out = home.eval(&["--question", "claimed_moss"]).await;
     assert!(!out.status.success() && stderr(&out).contains("claimed_task"), "{}", stderr(&out));
 }
@@ -1132,7 +1132,7 @@ async fn a_judge_or_a_threshold_that_is_not_there_is_refused_before_anything_is_
     }
     assert!(home.language.requests().is_empty());
     home.json(&["--limit", "1"]).await;
-    assert_eq!(home.language.requests().len(), 6);
+    assert_eq!(home.language.requests().len(), 7);
 }
 
 #[tokio::test]
@@ -1201,6 +1201,6 @@ async fn it_reads_a_database_that_no_server_uses() {
     let file = home.data().join("kuang.sqlite");
     let before = std::fs::read(&file).unwrap();
     let report = home.json(&["--judge", "decision", "--limit", "1"]).await;
-    assert_eq!(report["results"].as_array().unwrap().len(), 6);
+    assert_eq!(report["results"].as_array().unwrap().len(), 7);
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }

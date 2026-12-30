@@ -1,0 +1,117 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT f.id AS \"id!: i64\", r.id AS \"run!: i64\", f.message_id AS \"message: i64\", f.step_id AS \"step: i64\",\n                      f.name AS \"name!: String\", f.mime AS \"mime!: String\", f.bytes AS \"bytes!: u64\",\n                      f.sha256 AS \"sha256!: String\", NULL AS \"caption: String\"\n               FROM runs r CROSS JOIN messages m ON m.run_id = r.id CROSS JOIN files f ON f.message_id = m.id\n               WHERE r.thread_id = ?1 AND r.id BETWEEN ?2 AND ?3\n               UNION ALL\n               SELECT f.id, r.id, f.message_id, f.step_id, f.name, f.mime, f.bytes, f.sha256,\n                      json_extract(s.input, '$.caption')\n               FROM runs r CROSS JOIN steps s ON s.run_id = r.id CROSS JOIN files f ON f.step_id = s.id\n               WHERE r.thread_id = ?1 AND r.id BETWEEN ?2 AND ?3\n               ORDER BY 2, 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "run!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "message: i64",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "message_id"
+          }
+        }
+      },
+      {
+        "name": "step: i64",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "step_id"
+          }
+        }
+      },
+      {
+        "name": "name!: String",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "mime!: String",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "mime"
+          }
+        }
+      },
+      {
+        "name": "bytes!: u64",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "bytes"
+          }
+        }
+      },
+      {
+        "name": "sha256!: String",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "name": "caption: String",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "350f8562eeaf40472d39de251139f48f1a024f064618914b05c8624453c8d279"
+}

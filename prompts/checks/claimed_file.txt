@@ -1,0 +1,10 @@
+Does the answer say that a file was sent or given to the user just now? "Here is the file" or "The list is attached" counts. A bare "Done." or "Erledigt." counts if the user had asked for exactly that.
+
+Answer no if the answer only
+- says that a file was written, saved or changed, or where it is, without saying that the user has got it
+- shows a text or a link for the user to use
+- speaks of what was done earlier in the conversation, such as a file that was sent for an earlier answer
+- speaks of what the user or a worker sent, or of a message to somebody else
+- says that this will or could be done
+- asks for permission or for details
+- says that it did not work, or admits an error

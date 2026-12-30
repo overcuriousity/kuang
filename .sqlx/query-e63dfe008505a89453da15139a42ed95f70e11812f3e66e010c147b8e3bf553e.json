@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT kind AS \"kind: ParcelKind\", item,\n                      EXISTS (SELECT 1 FROM steps s WHERE s.id = item AND s.status = 'waiting') AS \"waits!: bool\"\n               FROM outbox WHERE id = ? AND state IN ('waiting','sending')",
+  "describe": {
+    "columns": [
+      {
+        "name": "kind: ParcelKind",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "item",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "item"
+          }
+        }
+      },
+      {
+        "name": "waits!: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "e63dfe008505a89453da15139a42ed95f70e11812f3e66e010c147b8e3bf553e"
+}

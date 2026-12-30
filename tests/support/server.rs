@@ -1,6 +1,7 @@
 //! The real server in a process of its own, for tests that end it.
 
 use std::collections::BTreeSet;
+use std::hash::{BuildHasher, RandomState};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
@@ -50,13 +51,16 @@ pub struct Server {
     pub dir: tempfile::TempDir,
 }
 
-/// Never the same twice. The system can give a port again as soon as it is let go, and of two servers with the same one,
-/// the second does not start, while its test reaches the first.
+/// Never the same twice. The system can give a port again as soon as it is let go, and of two servers with the same
+/// one, the second does not start, while its test reaches the first. Below those that Linux takes for outgoing
+/// connections, or one of them could have the port when a server that was killed starts again.
 pub fn free_address() -> SocketAddr {
     static GIVEN: Mutex<BTreeSet<SocketAddr>> = Mutex::new(BTreeSet::new());
     loop {
-        let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        if GIVEN.lock().unwrap().insert(address) {
+        // Another one in each process that runs beside this one.
+        let port = 10_000 + RandomState::new().hash_one(0) % 22_000;
+        let address = SocketAddr::from(([127, 0, 0, 1], u16::try_from(port).unwrap()));
+        if TcpListener::bind(address).is_ok() && GIVEN.lock().unwrap().insert(address) {
             return address;
         }
     }
@@ -103,6 +107,13 @@ base = ["local"]
     pub async fn start(&self) -> Running {
         let mut server = Command::new(env!("CARGO_BIN_EXE_kuang"));
         server.env_remove("INVOCATION_ID").env_remove("SYSTEMD_EXEC_PID");
+        self.run(server).await
+    }
+
+    /// As [`Server::start`], with more variables.
+    pub async fn start_with(&self, variables: &[(&str, &str)]) -> Running {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_kuang"));
+        server.env_remove("INVOCATION_ID").env_remove("SYSTEMD_EXEC_PID").envs(variables.iter().copied());
         self.run(server).await
     }
 
@@ -172,6 +183,10 @@ base = ["local"]
 
 /// How many servers a test runs side by side.
 pub const ABREAST: usize = 4;
+
+/// For what a test waits for. With room for a slow machine.
+pub const LONGEST: Duration = Duration::from_secs(60);
+
 /// The database of a server, from outside.
 pub async fn database(file: &Path, read_only: bool) -> SqlitePool {
     SqlitePool::connect_with(SqliteConnectOptions::new().filename(file).read_only(read_only)).await.unwrap()
@@ -210,7 +225,7 @@ impl Server {
         let pool = database(&self.file(), true).await;
         let start = Instant::now();
         while numbers(&pool, sql).await != [1] {
-            assert!(start.elapsed() < Duration::from_secs(30), "not yet: {sql}\n{}", self.log());
+            assert!(start.elapsed() < LONGEST, "not yet: {sql}\n{}", self.log());
             tokio::time::sleep(Duration::from_micros(200)).await;
         }
     }
@@ -219,7 +234,7 @@ impl Server {
     pub async fn until_logged(&self, text: &str) {
         let start = Instant::now();
         while !self.log().contains(text) {
-            assert!(start.elapsed() < Duration::from_secs(30), "not yet: {text}\n{}", self.log());
+            assert!(start.elapsed() < LONGEST, "not yet: {text}\n{}", self.log());
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }

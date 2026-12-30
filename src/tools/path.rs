@@ -19,20 +19,20 @@ use crate::store::{
     ToolCall, Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
-use crate::tools::defs::{APPEND_MEMORY, RECALL, SKILL, TASK, ToolDef, WORKER_DELEGATION};
+use crate::tools::defs::{APPEND_MEMORY, RECALL, SEND_FILE, SKILL, TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
 use crate::tools::workers::{MOST_HOPS, MOST_OPEN};
 use crate::tools::{CANCELLED, Caller, ToolOutput, Toolbox, translate};
 
 const SAME_RESULT: &str = "This call has given the same result twice; do something else or answer.";
-const DECLINED: &str = "The owner declined this call.";
+pub(crate) const DECLINED: &str = "The owner declined this call.";
 const ASKED_ANEW: &str = "The task has changed since you were asked, so you are asked again.";
 const NO_OWNER: &str =
     "This call needs the approval of the owner, who is not part of this conversation; go on without it.";
 /// The others would open the workspace, the tasks, the memories and the skills of the owner.
 const GUEST_TOOLS: [&str; 2] = ["search_web", "fetch_url"];
 /// Calls of these are the business of the chat itself, however many rounds it has made.
-const NOT_FOR_WORKERS: [&str; 5] = [WORKER_DELEGATION, TASK, APPEND_MEMORY, RECALL, SKILL];
+const NOT_FOR_WORKERS: [&str; 6] = [WORKER_DELEGATION, TASK, APPEND_MEMORY, RECALL, SKILL, SEND_FILE];
 const LINE_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +150,8 @@ impl ToolPath {
             && (tool != WORKER_DELEGATION || scope.can_start_workers())
             // One that reads pages is better off without what the owner has said.
             && (tool != RECALL || scope.kind != RunKind::Worker)
+            // The user reads what the chat says, and a worker has no place there to put a file.
+            && (tool != SEND_FILE || scope.kind != RunKind::Worker)
             && self.permission(tool) != Permission::Deny
     }
 
@@ -376,7 +378,12 @@ impl ToolPath {
         }
         let content = if outside { marked(&def.name, &text) } else { text.clone() };
         let end = ended(status, text, outside, elapsed);
-        if !self.store.end_step(step, end, vec![answer(&id, content, outside)]).await? {
+        let messages = vec![answer(&id, content, outside)];
+        let saved = match output.file.filter(|_| status == StepStatus::Done) {
+            Some(file) => self.store.end_step_with_file(step, end, messages, &file).await?,
+            None => self.store.end_step(step, end, messages).await?,
+        };
+        if !saved {
             return Ok(Outcome::Cancelled);
         }
         self.send(run, Event::ToolEnded { step, ok: status == StepStatus::Done });
@@ -469,6 +476,10 @@ impl ToolPath {
     }
 }
 
+/// Before what the user has said in a recording, which counts as typed.
+pub(crate) const VOICE: &str = "[Voice message] ";
+/// In the place of what the user has said when nobody knows it.
+pub(crate) const UNHEARD: &str = "[Voice message that could not be transcribed]";
 /// What [`marked`] puts around an attachment. In a message of a user, that follows what was typed.
 pub(crate) const ATTACHMENT: (&str, &str) = ("<outside source=\"attachment\">", "</outside>");
 

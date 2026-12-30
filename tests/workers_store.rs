@@ -1080,12 +1080,14 @@ async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
         let plan = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
         let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&f.t.pool).await.unwrap();
         for (.., step) in plan {
-            // A list that the query is given is no table.
-            let light = [" INDEX runs_", " INDEX workflows_open", "json_each"].iter().any(|part| step.contains(part));
+            // A list that the query is given is no table, and `received_new` has only what nothing was done with yet.
+            let light = [" INDEX runs_", " INDEX workflows_open", " INDEX received_new", "json_each"]
+                .iter()
+                .any(|part| step.contains(part));
             assert!(!step.starts_with("SCAN") || light, "{step}: {query}");
         }
     }
-    assert_eq!(naming_one, 11);
+    assert_eq!(naming_one, 18);
     found.sort_unstable();
     let mut wanted = of_runs.map(|(name, _)| name);
     wanted.sort_unstable();

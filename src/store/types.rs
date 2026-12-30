@@ -1,11 +1,15 @@
+use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 
-use super::Flag;
+use super::{Flag, KeptFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
@@ -194,7 +198,42 @@ pub struct Message {
     pub outside: bool,
     /// Hidden, and says what was wrong with the answer before it.
     pub correction: bool,
+    /// Those that came with it. Only what a model is asked with has them.
+    pub images: Vec<ImageRef>,
     pub created_at: OffsetDateTime,
+}
+
+/// An image that the user has sent, without its bytes.
+#[derive(Debug, Clone)]
+pub struct ImageRef {
+    pub name: String,
+    pub sha256: String,
+    /// Where tools find it, if it is there for them.
+    pub workspace_path: Option<String>,
+    pub view: View,
+}
+
+/// What a request has of an image besides its name.
+#[derive(Debug, Clone)]
+pub enum View {
+    /// Not read yet.
+    Unread,
+    Picture(Arc<Picture>),
+    /// Nothing, and why.
+    Left(Cow<'static, str>),
+}
+
+/// An image as a model is sent it.
+#[derive(Debug, Clone)]
+pub struct Picture {
+    pub mime: &'static str,
+    pub base64: String,
+}
+
+impl Picture {
+    pub fn new(mime: &'static str, bytes: &[u8]) -> Self {
+        Self { mime, base64: STANDARD.encode(bytes) }
+    }
 }
 
 /// What a call has given.
@@ -224,6 +263,8 @@ pub struct Turn {
     /// Without what they gave back.
     pub steps: Vec<Step>,
     pub begins: Option<Beginning>,
+    /// Those of its messages and those that its calls have sent.
+    pub files: Vec<KeptFile>,
     /// What checks say of the answer that stands, so nothing of one that was corrected.
     pub flags: Vec<Flag>,
 }
@@ -260,6 +301,12 @@ pub struct Conversation {
     pub user: String,
     pub summary: Option<Summary>,
     pub messages: Vec<Message>,
+}
+
+impl Conversation {
+    pub(crate) fn has_images(&self) -> bool {
+        self.messages.iter().any(|message| !message.images.is_empty())
+    }
 }
 
 #[derive(Debug, Clone)]

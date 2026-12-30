@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM chats c\n               WHERE EXISTS (SELECT 1 FROM runs r\n                             WHERE r.thread_id = c.thread_id AND r.ended_at IS NOT NULL AND r.id > c.told_run)\n               OR EXISTS (SELECT 1 FROM runs r JOIN messages m ON m.run_id = r.id\n                          WHERE r.thread_id = c.thread_id AND r.status IN ('queued','running','waiting')\n                          AND m.id > c.told_message)",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5c8de6e99e3e9fd42237b77b0797d959f1ec17f01d6887048901deabf1611f13"
+}

@@ -10,7 +10,7 @@ use super::harvests::again_at;
 use super::skills::{self, AddedVersion, NewVersion, Versioned, has_read_outside};
 use super::{Store, Usage};
 use crate::error::Error;
-use crate::memory::valid::{SkillText, typed};
+use crate::memory::valid::{SkillText, own_words};
 use crate::tools::defs::{APPEND_MEMORY, RECALL, SKILL};
 
 /// The tools with which a run only manages Kuang itself. Their calls are no step of the work.
@@ -109,14 +109,15 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?;
-        let runs = rows.into_iter().map(|row| Comparable {
-            confirmed: Confirmed { run: row.id, aim: typed(&row.aim).to_owned() },
+        let comparable = rows.into_iter().map(|row| Comparable {
+            confirmed: Confirmed { run: row.id, aim: own_words(&row.aim) },
             task: row.task,
             ended_at: row.ended_at,
             has_vector: row.has_vector,
             is_used: row.is_used,
         });
-        Ok(runs.collect())
+        // The others are not in the index either, so their vectors would be waited for in vain.
+        Ok(comparable.filter(|run| !run.confirmed.aim.is_empty()).collect())
     }
 
     /// The next runs of this user that a model has failed with, once their pause is over.
@@ -145,7 +146,7 @@ impl Store {
         )
         .fetch_all(&mut *tx)
         .await?;
-        let confirmed = |(run, aim): (i64, Option<String>)| Some(Confirmed { run, aim: typed(&aim?).to_owned() });
+        let confirmed = |(run, aim): (i64, Option<String>)| Some(Confirmed { run, aim: own_words(&aim?) });
         let runs: Option<Vec<_>> = rows.into_iter().map(|row| confirmed((row.run_id, row.aim))).collect();
         Ok(Some(match runs {
             Some(runs) => {

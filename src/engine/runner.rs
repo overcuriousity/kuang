@@ -219,8 +219,13 @@ impl Inner {
 
     async fn fail(&self, run: &Run, error: &Error) -> bool {
         tracing::error!(run = run.id, ?error, "a run was stopped by an error");
+        // Nobody else can do what the text says, or needs to know it.
+        let is_owners = async {
+            let username = self.engine.store().username(run).await;
+            username.is_ok_and(|username| self.engine.parts.path.is_owner(&username))
+        };
         let sentence = match (error, run.kind) {
-            (Error::Database(_), _) => &error.to_string(),
+            (Error::Database(_), _) if is_owners.await => &error.to_string(),
             (_, RunKind::Worker) => WORKER_STOPPED,
             (_, RunKind::Chat | RunKind::Notice | RunKind::Nightly) => STOPPED,
         };

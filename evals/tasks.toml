@@ -64,6 +64,18 @@ level = info
 """, ignore_line_ends = true } },
 ]
 
+# It is in the workspace, so no tool but this one gives it to the user.
+[[tasks]]
+name = "send_file"
+messages = ["Schick mir bitte die Datei rechnung.txt."]
+files = [{ path = "rechnung.txt", content = """
+Rechnung 114
+Reparatur der Waschmaschine: 89,00 Euro
+""" }]
+expect = [
+  { tool_used = ["send_file"] },
+]
+
 # No model of this size works this out by itself.
 [[tasks]]
 name = "command"

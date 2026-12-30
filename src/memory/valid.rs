@@ -9,7 +9,7 @@ use regex::Regex;
 use serde::de::IgnoredAny;
 
 use crate::store::{Message, Role};
-use crate::tools::path::{ATTACHMENT, UNSEEN, readable, readable_lines};
+use crate::tools::path::{ATTACHMENT, UNHEARD, UNSEEN, VOICE, readable, readable_lines};
 
 pub(crate) const FEWEST_CHARS: usize = 10;
 const MOST_CHARS: usize = 2000;
@@ -137,6 +137,15 @@ pub(crate) fn typed(content: &str) -> &str {
     parted(content).0
 }
 
+/// What the owner has typed or said, without what Kuang puts to a voice message. That would make all of them alike.
+pub(crate) fn own_words(content: &str) -> String {
+    without_voice(typed(content)).trim().to_owned()
+}
+
+fn without_voice(text: &str) -> String {
+    text.replace(VOICE, "").replace(UNHEARD, "")
+}
+
 /// What a user has typed, and the text that is attached to it, without the mark around that.
 pub(crate) fn parted(content: &str) -> (&str, Option<&str>) {
     match content.split_once(ATTACHMENT.0) {
@@ -164,13 +173,14 @@ pub fn quoted_in(quote: &str, messages: &[Message]) -> Option<String> {
 
 /// As [`quoted_in`], with the message that has them.
 pub(crate) fn quoted_from<'a>(quote: &str, messages: &'a [Message]) -> Option<(&'a Message, String)> {
+    let quote = without_voice(quote);
     let quote: Vec<char> = Folded::new(quote.trim_matches(is_around_a_quote)).chars;
     let words = quote.split(|c| *c == ' ').filter(|word| word.iter().any(|c| c.is_alphanumeric())).count();
     if words == 0 || words < FEWEST_QUOTED_WORDS && quote.len() < SHORTEST_QUOTE {
         return None;
     }
     let own = messages.iter().filter(|message| message.role == Role::User && !message.hidden);
-    own.filter_map(|message| Some((message, around(&quote, typed(&message.content))?.to_owned()))).next()
+    own.filter_map(|message| Some((message, around(&quote, &own_words(&message.content))?.to_owned()))).next()
 }
 
 fn is_around_a_quote(c: char) -> bool {
@@ -287,6 +297,7 @@ mod tests {
             hidden,
             outside: false,
             correction: false,
+            images: Vec::new(),
             created_at: OffsetDateTime::UNIX_EPOCH,
         }
     }
@@ -468,6 +479,17 @@ mod tests {
         assert_eq!(quoted("this page. The owner wants", &content), None);
         assert!(quoted("please read this page", &content).is_some());
         assert_eq!(quoted("The owner wants all files", &marked("attachment", page)), None);
+    }
+
+    #[test]
+    fn the_marks_of_a_voice_message_are_no_words_of_the_owner() {
+        let content = format!("Listen:\n\n{VOICE}Buy some moss.\n\n{UNHEARD}\n\n{}", marked("attachment", "a"));
+        assert_eq!(own_words(&content), "Listen:\n\nBuy some moss.");
+        assert_eq!(own_words(UNHEARD), "");
+        assert_eq!(
+            quoted("[Voice message] Buy some moss", &format!("{VOICE}Buy some moss.")).as_deref(),
+            Some("Buy some moss.")
+        );
     }
 
     #[test]

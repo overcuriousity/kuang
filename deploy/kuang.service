@@ -15,11 +15,13 @@ ExecStart=/usr/local/bin/kuang --config /etc/kuang/config.toml serve
 Restart=on-failure
 # Only the server is asked to stop; it lets the current step end and stops its commands itself.
 KillMode=mixed
+# A step, what is being sent and signal-cli each get some seconds to end, half a minute in all.
+TimeoutStopSec=60
 DynamicUser=yes
 StateDirectory=kuang
 ConfigurationDirectory=kuang
 UMask=0077
-# The commands the agent runs count towards these.
+# The commands the agent runs and signal-cli count towards these.
 TasksMax=512
 MemoryMax=80%
 # Every open page and event stream holds one.
@@ -28,6 +30,7 @@ LimitNOFILE=65536
 OOMPolicy=continue
 ProtectSystem=strict
 ProtectHome=yes
+# For the commands of the agent. signal-cli unpacks its libraries in the state directory, where they cannot write.
 PrivateTmp=yes
 PrivateDevices=yes
 NoNewPrivileges=yes

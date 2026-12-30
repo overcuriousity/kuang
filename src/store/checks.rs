@@ -27,6 +27,7 @@ pub enum Question {
     ClaimedTask,
     ClaimedLookup,
     ClaimedChange,
+    ClaimedFile,
     EmptyPromise,
     /// Whether a worker has reached its objective. All the others are answered with yes or no.
     Objective,
@@ -160,11 +161,12 @@ pub struct CheckCount {
 }
 
 impl Question {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::ClaimedWorker,
         Self::ClaimedTask,
         Self::ClaimedLookup,
         Self::ClaimedChange,
+        Self::ClaimedFile,
         Self::EmptyPromise,
         Self::Objective,
     ];
@@ -175,6 +177,7 @@ impl Question {
             Self::ClaimedTask => "claimed_task",
             Self::ClaimedLookup => "claimed_lookup",
             Self::ClaimedChange => "claimed_change",
+            Self::ClaimedFile => "claimed_file",
             Self::EmptyPromise => "empty_promise",
             Self::Objective => "objective",
         }
@@ -187,6 +190,7 @@ impl Question {
             | Self::ClaimedTask
             | Self::ClaimedLookup
             | Self::ClaimedChange
+            | Self::ClaimedFile
             | Self::EmptyPromise => &[CheckAnswer::Yes, CheckAnswer::No],
             Self::Objective => &[CheckAnswer::Met, CheckAnswer::NotMet, CheckAnswer::Blocked],
         }
@@ -377,22 +381,13 @@ impl Store {
             take_verdict(&mut tx, judged.run).await?;
         }
         tx.commit().await?;
+        self.courier_nudge.nudge();
         Ok(true)
     }
 
     /// Whether the check of this answer has ended or was given up. One that was only cut off does not count.
     pub async fn checked(&self, run: i64, message: i64) -> Result<bool, Error> {
-        let step = sqlx::query!(
-            r#"SELECT s.id AS "id!" FROM steps s WHERE s.run_id = ? AND s.kind = 'check'
-               -- The end of a run leaves an open step as unknown too, but without an output.
-               AND (s.status = 'done' OR (s.status = 'unknown' AND s.output IS NOT NULL))
-               AND json_extract(s.input, '$.message') = ? LIMIT 1"#,
-            run,
-            message
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(step.is_some())
+        checked(&mut *self.pool.acquire().await?, run, message).await
     }
 
     /// How many checks of this answer have ended with `output`.
@@ -559,19 +554,7 @@ impl Store {
     /// The visible answers in these runs of which a check says yes to something, without those of which the owner says
     /// no.
     pub async fn flagged(&self, runs: &[i64]) -> Result<Vec<Flag>, Error> {
-        let runs = Json(runs);
-        Ok(sqlx::query_as!(
-            Flag,
-            r#"SELECT c.id AS "check!", c.message_id AS message, c.question AS "question: Question",
-                      c.mark IS NOT NULL AS "confirmed!: bool"
-               FROM messages m INDEXED BY messages_run CROSS JOIN checks c INDEXED BY checks_yes ON c.message_id = m.id
-               WHERE m.run_id IN (SELECT value FROM json_each(?)) AND m.role = 'assistant' AND NOT m.hidden
-               AND c.answer = 'yes' AND c.mark IS NOT 'no'
-               ORDER BY m.id, c.id"#,
-            runs
-        )
-        .fetch_all(&self.pool)
-        .await?)
+        flagged(&mut *self.pool.acquire().await?, runs).await
     }
 
     /// Those of these messages that a correction followed in their run, without the ones of an answer that stands all the
@@ -732,6 +715,36 @@ impl From<CheckRow> for Check {
             created_at: row.created_at,
         }
     }
+}
+
+pub(super) async fn checked(db: &mut SqliteConnection, run: i64, message: i64) -> Result<bool, Error> {
+    let step = sqlx::query!(
+        r#"SELECT s.id AS "id!" FROM steps s WHERE s.run_id = ? AND s.kind = 'check'
+           -- The end of a run leaves an open step as unknown too, but without an output.
+           AND (s.status = 'done' OR (s.status = 'unknown' AND s.output IS NOT NULL))
+           AND json_extract(s.input, '$.message') = ? LIMIT 1"#,
+        run,
+        message
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(step.is_some())
+}
+
+pub(super) async fn flagged(db: &mut SqliteConnection, runs: &[i64]) -> Result<Vec<Flag>, Error> {
+    let runs = Json(runs);
+    Ok(sqlx::query_as!(
+        Flag,
+        r#"SELECT c.id AS "check!", c.message_id AS message, c.question AS "question: Question",
+                  c.mark IS NOT NULL AS "confirmed!: bool"
+           FROM messages m INDEXED BY messages_run CROSS JOIN checks c INDEXED BY checks_yes ON c.message_id = m.id
+           WHERE m.run_id IN (SELECT value FROM json_each(?)) AND m.role = 'assistant' AND NOT m.hidden
+           AND c.answer = 'yes' AND c.mark IS NOT 'no'
+           ORDER BY m.id, c.id"#,
+        runs
+    )
+    .fetch_all(db)
+    .await?)
 }
 
 pub(super) async fn first_answer_stands(db: &mut SqliteConnection, run: i64) -> Result<bool, Error> {

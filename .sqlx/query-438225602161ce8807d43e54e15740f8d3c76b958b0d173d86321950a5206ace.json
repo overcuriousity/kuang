@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT m.run_id AS \"run?\" FROM received r LEFT JOIN messages m ON m.id = r.message_id\n               WHERE r.id = ? AND r.state = 'new'",
+  "describe": {
+    "columns": [
+      {
+        "name": "run?",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "438225602161ce8807d43e54e15740f8d3c76b958b0d173d86321950a5206ace"
+}

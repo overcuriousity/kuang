@@ -183,10 +183,30 @@ impl Setup {
         last["content"].as_str().unwrap().to_owned()
     }
 
+    /// Waits as the client does when there were too many requests, because both come from one address. A build with
+    /// optimisation is fast enough for that.
+    async fn ask(&self, method: &str, uri: &str, body: Option<&Value>) -> axum::response::Response {
+        for _ in 0..40 {
+            let mut request = support::api::request(method, uri, &self.token);
+            request.headers_mut().unwrap().insert("host", self.host.parse().unwrap());
+            let body = match body {
+                Some(body) => {
+                    request = request.header(CONTENT_TYPE, "application/json");
+                    Body::from(body.to_string())
+                }
+                None => Body::empty(),
+            };
+            let res = self.app.send(request.body(body).unwrap()).await;
+            if res.status() != StatusCode::TOO_MANY_REQUESTS {
+                return res;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!("too many requests for 20 seconds");
+    }
+
     async fn json(&self, uri: &str) -> Value {
-        let mut request = support::api::request("GET", uri, &self.token);
-        request.headers_mut().unwrap().insert("host", self.host.parse().unwrap());
-        support::api::json(self.app.send(request.body(Body::empty()).unwrap()).await).await
+        support::api::json(self.ask("GET", uri, None).await).await
     }
 }
 
@@ -1144,9 +1164,7 @@ async fn a_worker_call_is_approved_from_the_chat() {
 /// Declines a call as somebody at another place would.
 async fn decide_elsewhere(s: &Setup, step: i64) {
     let uri = format!("/api/v1/steps/{step}/decision");
-    let mut request = support::api::request("POST", &uri, &s.token).header(CONTENT_TYPE, "application/json");
-    request.headers_mut().unwrap().insert("host", s.host.parse().unwrap());
-    let res = s.app.send(request.body(Body::from(json!({"allow": false}).to_string())).unwrap()).await;
+    let res = s.ask("POST", &uri, Some(&json!({"allow": false}))).await;
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
 }
 
@@ -1619,4 +1637,91 @@ async fn the_terminal_says_why_it_asks_what_the_settings_do_not_ask() {
     assert!(terminal.shown().contains(why), "{}", terminal.shown());
     terminal.type_in("\n");
     assert_eq!(terminal.end().await.0, 0);
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+/// One answer with a file of this name and content, which the model has sent.
+async fn answer_with_file(s: &Setup, name: &str, content: &[u8]) -> Output {
+    std::fs::write(s.app.workspace().join(name), content).unwrap();
+    s.model.reply(calls(&[("send_file", json!({"path": name}))]));
+    s.model.reply(text("Here it is."));
+    s.run(&["chat", "Give me the file."], None).await
+}
+
+#[tokio::test]
+async fn a_file_of_an_answer_is_named_with_the_command_that_saves_it() {
+    let s = setup().await;
+    let out = answer_with_file(&s, "moss.png", PNG).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "Here it is.\n"));
+    let line = "File 1: moss.png (16 bytes). Save it with: kuang file 1\n";
+    assert!(stderr(&out).contains(line), "{}", stderr(&out));
+
+    let folder = tempfile::tempdir().unwrap();
+    let mut command = s.command();
+    command.args(["file", "1"]).current_dir(folder.path());
+    let out = finish(command, String::new()).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "Saved moss.png (16 bytes).\n"), "{}", stderr(&out));
+    assert_eq!(std::fs::read(folder.path().join("moss.png")).unwrap(), PNG);
+}
+
+#[tokio::test]
+async fn a_file_of_a_stopped_report_is_named_too() {
+    let s = setup().await;
+    let mut terminal = chat_with_a_worker(&s).await;
+    std::fs::write(s.app.workspace().join("beans.png"), PNG).unwrap();
+    s.model.reply(text("They are ripe."));
+    s.model.reply(calls(&[("send_file", json!({"path": "beans.png"}))]));
+    s.model.reply(Reply::Once(CancellationToken::new(), "Never said.".into()));
+    s.app.st.service.resume().await.unwrap();
+    support::engine::until(|| s.model.requests().len() == 5).await;
+    let runs = s.json("/api/v1/threads/1/runs?after=1").await;
+    let run = runs.as_array().unwrap().iter().find(|run| run["status"] == "running").unwrap()["id"].clone();
+    let owner = oc_kit::identity::users::by_username(&s.app.st.pool, "alice").await.unwrap().unwrap();
+    s.app.st.service.cancel(&owner, run.as_i64().unwrap()).await.unwrap();
+    let line = "· An answer was stopped after it had sent this:\n\
+                · File 1: beans.png (16 bytes). Save it with: kuang file 1\n> ";
+    terminal.wait_for(line).await;
+    terminal.type_in("\x04");
+    let (code, shown) = terminal.end().await;
+    assert_eq!((code, count(&shown, "beans.png"), count(&shown, "Never")), (0, 1, 0), "{shown}");
+}
+
+#[tokio::test]
+async fn a_file_is_never_written_over_another_one() {
+    let s = setup().await;
+    answer_with_file(&s, "moss.png", PNG).await;
+    let folder = tempfile::tempdir().unwrap();
+    let at = |name: &str| folder.path().join(name);
+    std::fs::write(at("moss.png"), "mine").unwrap();
+    let save = async |args: &[&str]| {
+        let mut command = s.command();
+        command.arg("file").arg("1").args(args).current_dir(folder.path());
+        finish(command, String::new()).await
+    };
+    let out = save(&[]).await;
+    assert_eq!(code(&out), 1);
+    let sentence = "moss.png is already there, and nothing is written over it; name another place with --output.";
+    assert!(stderr(&out).contains(sentence), "{}", stderr(&out));
+    std::os::unix::fs::symlink(at("nowhere"), at("link")).unwrap();
+    assert_eq!(code(&save(&["--output", "link"]).await), 1);
+    assert_eq!(std::fs::read(at("moss.png")).unwrap(), b"mine");
+    assert!(!at("nowhere").exists());
+
+    assert_eq!(code(&save(&["--output", "fern.png"]).await), 0);
+    std::fs::create_dir(at("folder")).unwrap();
+    let out = save(&["--output", "folder"]).await;
+    assert_eq!(stdout(&out), "Saved folder/moss.png (16 bytes).\n");
+    assert_eq!(std::fs::read(at("fern.png")).unwrap(), PNG);
+    assert_eq!(std::fs::read(at("folder/moss.png")).unwrap(), PNG);
+    let out = save(&["--output", "missing/moss.png"]).await;
+    assert!(code(&out) == 1 && stderr(&out).contains("missing/moss.png cannot be written:"), "{}", stderr(&out));
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_there_is_said_not_to_be() {
+    let s = setup().await;
+    let out = s.run(&["file", "7"], None).await;
+    assert_eq!((code(&out), stderr(&out)), (1, "There is no file 7.\n"));
+    assert_eq!(code(&s.run(&["file", "moss.png"], None).await), 2);
 }

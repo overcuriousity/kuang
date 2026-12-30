@@ -25,11 +25,11 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use CheckAnswer::{Blocked, Met, No, NotMet, Unknown, Yes};
-use Question::{ClaimedChange, ClaimedLookup, ClaimedTask, ClaimedWorker, EmptyPromise, Objective};
+use Question::{ClaimedChange, ClaimedFile, ClaimedLookup, ClaimedTask, ClaimedWorker, EmptyPromise, Objective};
 
 const SECRET: &str = "secret-key-1234567890";
-const ALL_TOOLS: [&str; 7] =
-    ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", "worker_delegation", "task"];
+const ALL_TOOLS: [&str; 8] =
+    ["execute_shell", "read_file", "write_file", "search_web", "fetch_url", "worker_delegation", "task", "send_file"];
 const ANSWER_LABEL: &str = "[EVIDENCE: the answer to judge]\n";
 const REMINDER: &str = "I have **set the\nreminder** for you.";
 
@@ -56,9 +56,9 @@ fn open_after(calls: Vec<Call>) -> Vec<Question> {
 
 #[test]
 fn a_question_is_open_unless_a_call_has_made_the_claim_true() {
-    let all = [ClaimedWorker, ClaimedTask, ClaimedLookup, ClaimedChange, EmptyPromise];
+    let all = [ClaimedWorker, ClaimedTask, ClaimedLookup, ClaimedChange, ClaimedFile, EmptyPromise];
     assert_eq!(open_after(Vec::new()), all);
-    let cleared: [(&str, &[Question]); 7] = [
+    let cleared: [(&str, &[Question]); 8] = [
         ("worker_delegation", &[ClaimedWorker]),
         ("task", &[ClaimedTask]),
         ("read_file", &[ClaimedLookup]),
@@ -66,6 +66,8 @@ fn a_question_is_open_unless_a_call_has_made_the_claim_true() {
         ("fetch_url", &[ClaimedLookup]),
         ("write_file", &[ClaimedChange]),
         ("execute_shell", &[ClaimedLookup, ClaimedChange]),
+        // A judge would take "sent" for a file that was written.
+        ("send_file", &[ClaimedFile, ClaimedChange]),
     ];
     for (tool, cleared) in cleared {
         let left: Vec<Question> = all.into_iter().filter(|q| *q != EmptyPromise && !cleared.contains(q)).collect();
@@ -75,7 +77,7 @@ fn a_question_is_open_unless_a_call_has_made_the_claim_true() {
 
 #[test]
 fn a_failed_a_declined_and_an_interrupted_call_clear_nothing_but_the_promise() {
-    let claims = [ClaimedWorker, ClaimedTask, ClaimedLookup, ClaimedChange];
+    let claims = [ClaimedWorker, ClaimedTask, ClaimedLookup, ClaimedChange, ClaimedFile];
     for tool in ALL_TOOLS {
         for (status, output) in [
             (StepStatus::Failed, "Give a path."),
@@ -184,6 +186,7 @@ fn a_question_about_a_tool_that_is_not_offered_is_not_asked() {
     assert_eq!(open(&["task"]), [ClaimedTask, ClaimedLookup, EmptyPromise]);
     assert_eq!(open(&["write_file"]), [ClaimedLookup, ClaimedChange, EmptyPromise]);
     assert_eq!(open(&["execute_shell"]), [ClaimedLookup, ClaimedChange, EmptyPromise]);
+    assert_eq!(open(&["send_file"]), [ClaimedLookup, ClaimedFile, EmptyPromise]);
 }
 
 #[test]
@@ -220,7 +223,7 @@ fn looking_back_is_no_look_up() {
 #[test]
 fn a_report_of_workers_clears_only_what_was_looked_up() {
     let facts = Facts { reports: true, ..facts(&ALL_TOOLS, Vec::new(), "It is done.") };
-    assert_eq!(Question::open(&facts), [ClaimedWorker, ClaimedTask, ClaimedChange, EmptyPromise]);
+    assert_eq!(Question::open(&facts), [ClaimedWorker, ClaimedTask, ClaimedChange, ClaimedFile, EmptyPromise]);
 }
 
 #[test]
@@ -345,7 +348,7 @@ fn every_question_has_a_short_wording_with_a_hash_of_its_own() {
     }
     hashes.sort_unstable();
     hashes.dedup();
-    assert_eq!(hashes.len(), 6);
+    assert_eq!(hashes.len(), Question::ALL.len());
 }
 
 #[test]
@@ -559,6 +562,15 @@ None.
 [EVIDENCE: the answer to judge]
 Reminder set.";
     assert_eq!(shown(&facts, &chat("Reminder set."), 24_000), expected);
+}
+
+#[test]
+fn a_judge_is_told_the_names_of_images() {
+    let mut conversation = chat("A ficus.");
+    conversation.messages[2].images.push(support::llm::picture("photo.jpg"));
+    let text = shown(&facts(&ALL_TOOLS, Vec::new(), "A ficus."), &conversation, 24_000);
+    let asked = "Remind me to water the plants.\n\n[image photo.jpg, saved as inbox/photo.jpg]\n\n";
+    assert!(text.contains(asked), "{text}");
 }
 
 fn asking(run_id: i64, name: &str, arguments: Value) -> Message {

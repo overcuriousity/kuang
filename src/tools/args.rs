@@ -1,6 +1,7 @@
 //! Reading and checking the arguments of a tool call.
 
 use jsonschema::ValidationError;
+use jsonschema::error::ValidationErrorKind;
 use serde_json::{Map, Value};
 
 use crate::tools::defs::ToolDef;
@@ -164,10 +165,7 @@ pub(super) fn wrong_args(def: &ToolDef, args: &Map<String, Value>) -> Result<Vec
     let validator = jsonschema::validator_for(&schema)
         .map_err(|_| format!("The tool {} cannot be used; choose another one.", def.name))?;
     let args = Value::Object(coerce_args(def, args));
-    let mut wrong: Vec<String> = match validator.validate(&args) {
-        Ok(()) => Vec::new(),
-        Err(errors) => errors.map(|error| described(def, &error)).collect(),
-    };
+    let mut wrong: Vec<String> = validator.iter_errors(&args).map(|error| described(def, &error)).collect();
     wrong.extend(too_large(def, &args));
     Ok(wrong)
 }
@@ -193,11 +191,13 @@ fn too_large(def: &ToolDef, args: &Value) -> Vec<String> {
 fn described(def: &ToolDef, error: &ValidationError<'_>) -> String {
     let message = error.to_string();
     // The value is left out, so that a long or secret one is not repeated back.
-    let message = match message.strip_prefix(&error.instance.to_string()) {
-        Some(rest) => format!("value{rest}"),
-        None => message,
+    let message = match (error.kind(), message.strip_prefix(&error.instance().to_string())) {
+        // The library names only the first values, and the model needs all to choose one.
+        (ValidationErrorKind::Enum { options }, _) => format!("value is not one of {options}"),
+        (_, Some(rest)) => format!("value{rest}"),
+        (_, None) => message,
     };
-    match error.instance_path.to_string().trim_start_matches('/') {
+    match error.instance_path().to_string().trim_start_matches('/') {
         "" => message,
         field => {
             let name = field.split('/').next().unwrap_or_default();

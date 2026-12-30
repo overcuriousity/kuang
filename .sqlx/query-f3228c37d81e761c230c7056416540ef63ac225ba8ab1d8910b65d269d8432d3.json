@@ -1,0 +1,117 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.id AS \"id!\", c.channel AS \"channel: ChannelName\", c.address, c.kind AS \"kind: ChatKind\",\n                      c.thread_id AS thread, t.name, w.count AS \"waiting: u32\", o.error AS \"error?\",\n                      o.next_at AS \"next_at?: OffsetDateTime\"\n               FROM chats c JOIN threads t ON t.id = c.thread_id\n               LEFT JOIN (SELECT chat_id, MIN(id) AS first, COUNT(*) AS count FROM outbox\n                          WHERE state IN ('waiting','sending') GROUP BY chat_id) w ON w.chat_id = c.id\n               LEFT JOIN outbox o ON o.id = w.first\n               ORDER BY c.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "channel: ChannelName",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "channel"
+          }
+        }
+      },
+      {
+        "name": "address",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "address"
+          }
+        }
+      },
+      {
+        "name": "kind: ChatKind",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "thread",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "chats",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "name",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "threads",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "waiting: u32",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "error?",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "error"
+          }
+        }
+      },
+      {
+        "name": "next_at?: OffsetDateTime",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "next_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "f3228c37d81e761c230c7056416540ef63ac225ba8ab1d8910b65d269d8432d3"
+}

@@ -220,6 +220,7 @@ pub(crate) fn question(content: String) -> Message {
         hidden: false,
         outside: false,
         correction: false,
+        images: Vec::new(),
         created_at: OffsetDateTime::UNIX_EPOCH,
     }
 }

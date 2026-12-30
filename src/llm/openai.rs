@@ -6,13 +6,16 @@ use serde_json::{Value, json};
 use crate::config::BackendConfig;
 use crate::error::Error;
 use crate::llm::http::{Http, Reading, TIMEOUTS, Timeouts, bad, bearer, endpoint, field, take_lines};
-use crate::llm::types::{Completion, Finish, LlmError, OnDelta, Request, completion, estimate, estimate_input};
+use crate::llm::types::{
+    Completion, Finish, LlmError, OnDelta, Request, Tries, completion, estimate, estimate_input, pictures, text_of,
+};
 use crate::store::{Message, Role, ToolCall, Usage};
 
 pub struct OpenAi {
     http: Http,
     model: String,
     reasoning: bool,
+    images: bool,
 }
 
 impl OpenAi {
@@ -24,7 +27,7 @@ impl OpenAi {
         let server = format!("the backend {}", backend.name);
         let url = endpoint(&server, backend.base_url.clone(), &["chat", "completions"])?;
         let http = Http::new(&server, backend.api_key.as_ref(), url, HeaderMap::new(), bearer, timeouts)?;
-        Ok(Self { http, model: backend.model.clone(), reasoning: backend.reasoning })
+        Ok(Self { http, model: backend.model.clone(), reasoning: backend.reasoning, images: backend.images })
     }
 
     pub(super) fn host(&self) -> String {
@@ -35,14 +38,13 @@ impl OpenAi {
         self.http.reachable(2).await
     }
 
-    /// `refused` says whether the server has refused the schema of this request before.
     pub(super) async fn attempt(
         &self,
         req: &Request<'_>,
-        refused: &mut bool,
+        tries: &mut Tries,
         on_delta: OnDelta<'_>,
     ) -> Result<Completion, LlmError> {
-        let reading = self.http.ask(req, refused, |req| self.body(req)).await?;
+        let reading = self.http.ask(req, self.images, tries, |req| self.body(req)).await?;
         let answer = self.read(reading, on_delta).await?;
         let ending = self.ending(answer.reason.as_deref())?;
         answer.finish(req, ending)
@@ -50,7 +52,7 @@ impl OpenAi {
 
     fn body(&self, req: &Request<'_>) -> Value {
         let system = (!req.system.is_empty()).then(|| json!({"role": "system", "content": req.system}));
-        let messages: Vec<Value> = system.into_iter().chain(wire_messages(req.messages)).collect();
+        let messages: Vec<Value> = system.into_iter().chain(wire_messages(req.messages, self.images)).collect();
         let mut body = json!({
             "model": self.model,
             "messages": messages,
@@ -156,16 +158,28 @@ impl OpenAi {
 }
 
 /// Neighbouring user messages become one, because the chat templates of some models refuse two in a row.
-fn wire_messages(messages: &[Message]) -> Vec<Value> {
+fn wire_messages(messages: &[Message], sees: bool) -> Vec<Value> {
     let same_turn = |a: &Message, b: &Message| a.role == Role::User && b.role == Role::User;
     let turns = messages.chunk_by(same_turn).map(|turn| match turn {
-        [message] => wire_message(message),
+        [message] if message.role != Role::User => wire_message(message),
+        turn if sees && turn.iter().any(|m| pictures(m).next().is_some()) => {
+            json!({"role": "user", "content": turn.iter().flat_map(parts).collect::<Vec<_>>()})
+        }
         turn => {
-            let texts: Vec<&str> = turn.iter().map(|m| m.content.as_str()).collect();
+            let texts: Vec<_> = turn.iter().map(|m| text_of(m, sees)).collect();
             json!({"role": "user", "content": texts.join("\n\n")})
         }
     });
     turns.collect()
+}
+
+fn parts(m: &Message) -> Vec<Value> {
+    let images = pictures(m).map(|picture| {
+        let url = format!("data:{};base64,{}", picture.mime, picture.base64);
+        json!({"type": "image_url", "image_url": {"url": url}})
+    });
+    let text = Some(text_of(m, true)).filter(|text| !text.is_empty()).map(|text| json!({"type": "text", "text": text}));
+    images.chain(text).collect()
 }
 
 fn wire_message(m: &Message) -> Value {
@@ -332,12 +346,13 @@ mod tests {
             context_size: 32768,
             max_tokens: 4096,
             reasoning: false,
+            images: false,
         };
         let (idle, total) = (Duration::from_millis(50), Duration::from_millis(400));
         let client = OpenAi::with_timeouts(&backend, Timeouts { connect: total, idle, total }).unwrap();
         let request = Request { system: "", messages: &[], tools: &[], max_tokens: 1, schema: None };
         let started = std::time::Instant::now();
-        let result = client.attempt(&request, &mut false, &mut |_| {}).await;
+        let result = client.attempt(&request, &mut Tries::default(), &mut |_| {}).await;
         assert_eq!(result, Err(LlmError::TimedOut));
         // The idle limit does not apply while nothing has arrived.
         assert!(started.elapsed() >= total);

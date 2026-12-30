@@ -658,7 +658,15 @@ async fn a_threshold_holds_for_one_model_question_and_wording() {
 
 #[test]
 fn questions_and_answers_are_written_as_they_are_stored() {
-    let names = ["claimed_worker", "claimed_task", "claimed_lookup", "claimed_change", "empty_promise", "objective"];
+    let names = [
+        "claimed_worker",
+        "claimed_task",
+        "claimed_lookup",
+        "claimed_change",
+        "claimed_file",
+        "empty_promise",
+        "objective",
+    ];
     assert_eq!(Question::ALL.map(|question| question.to_string()), names);
     assert_eq!(names.map(|name| name.parse::<Question>().unwrap()), Question::ALL);
     let answers = ["yes", "no", "met", "not_met", "blocked", "unknown"];
