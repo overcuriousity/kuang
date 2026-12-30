@@ -667,10 +667,12 @@ fn questions_and_answers_are_written_as_they_are_stored() {
         "claimed_file",
         "empty_promise",
         "objective",
+        "answered",
+        "follow_up",
     ];
     assert_eq!(Question::ALL.map(|question| question.to_string()), names);
     assert_eq!(names.map(|name| name.parse::<Question>().unwrap()), Question::ALL);
-    let answers = ["yes", "no", "met", "not_met", "blocked", "unknown"];
+    let answers = ["yes", "no", "met", "not_met", "blocked", "accepts", "corrects", "repeats", "other", "unknown"];
     assert_eq!(answers.map(|name| name.parse::<CheckAnswer>().unwrap().to_string()), answers);
     assert!("Objective".parse::<Question>().is_err());
     assert!("maybe".parse::<CheckAnswer>().is_err());

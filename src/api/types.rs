@@ -246,10 +246,10 @@ pub(super) struct RunView {
     pub(super) id: i64,
     pub(super) thread: i64,
     pub(super) status: RunStatus,
-    /// Of a worker, whether it has reached its objective; of an answer to you, your rating.
+    /// Of a worker, whether it has reached its objective; of an answer to you, whether it did what you had asked for.
     pub(super) verdict: Verdict,
     /// Why a worker that is done has its verdict. It is the text of a model, or that of Kuang when the result was not
-    /// checked. Nothing once you have said yourself how it went.
+    /// checked. Nothing where another verdict than that of the model counts.
     pub(super) reason: Option<String>,
     /// No message of yours has led to it: it is a notice, or it answers a report of workers.
     pub(super) unasked: bool,

@@ -398,6 +398,7 @@ async fn every_reference_names_a_table_that_is_there() {
     let found: BTreeSet<_> = found.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())).collect();
     let expected = [
         ("acts", "change_id", "changes"),
+        ("asked_runs", "message_id", "messages"),
         ("asked_runs", "run_id", "runs"),
         ("cases", "run_id", "runs"),
         ("changed", "change_id", "changes"),

@@ -263,7 +263,7 @@ async fn only_the_owner_judges_a_run_that_has_failed_or_was_cancelled() {
 }
 
 #[tokio::test]
-async fn the_reason_of_the_judge_is_only_that_of_its_own_verdict() {
+async fn the_reason_of_the_judge_is_shown_only_with_a_verdict_that_agrees_with_it() {
     let t = store().await;
     let run = worker(&t).await;
     let reason = async || -> Option<String> { t.store.worker(run).await.unwrap().unwrap().reason };
@@ -274,7 +274,8 @@ async fn the_reason_of_the_judge_is_only_that_of_its_own_verdict() {
     for source in &SOURCES[..3] {
         for verdict in [Verdict::NotMet, Verdict::Met] {
             t.store.judge_run(run, *source, Some(verdict), None, None, NOW).await.unwrap();
-            assert_eq!(reason().await, None, "{source:?} {verdict:?}");
+            let shown = (verdict == Verdict::NotMet).then_some("No hole.");
+            assert_eq!(reason().await.as_deref(), shown, "{source:?} {verdict:?}");
         }
         t.store.judge_run(run, *source, None, None, None, NOW).await.unwrap();
         assert_eq!(reason().await.as_deref(), Some("No hole."), "{source:?}");
