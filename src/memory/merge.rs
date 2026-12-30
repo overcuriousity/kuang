@@ -39,7 +39,7 @@ pub struct MergeParts {
     pub store: Store,
     pub embedder: Arc<Embedder>,
     pub backends: Pool,
-    /// Asks the same backends.
+    /// Asks the decision model first, if there is one, and then the same backends.
     pub decider: Arc<Decider>,
     /// The whole system prompt for the one sentence that takes the place of two.
     pub prompt: String,

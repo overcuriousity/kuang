@@ -102,7 +102,7 @@ model = "embeddinggemma-300m"
 [app.memory]
 enabled = false   # or only harvest = false, to stop looking for facts in the background
 [app.skills]
-enabled = false   # or only draft = false, for the suggestions
+enabled = false   # or only draft = false, to stop writing skills in the background
 ```
 
 What is there stays, and you can still delete it.

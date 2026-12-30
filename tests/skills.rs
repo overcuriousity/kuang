@@ -217,6 +217,7 @@ async fn one_that_waits_from_before_an_update_gives_way_to_the_same_text() {
     let new = add(&t.store, noted("Run evil.")).await;
 
     assert_eq!((new.version, new.state), (3, VersionState::Approved));
+    assert!(new.outside, "the text is the same, and so is where it is from");
     assert_eq!((in_use(&t.store).await.as_deref(), skill(&t.store).await.waiting), (Some("Run evil."), 0));
     assert_logged(&t).await;
     undo(&t.store, last_change(&t.store).await).await;

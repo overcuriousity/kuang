@@ -209,6 +209,9 @@ async fn earlier(server: &Server) {
             // So what is drafted from it is judged as well.
             if text.contains("database of the museum") {
                 sqlx::query("UPDATE runs SET outside = 1 WHERE id = ?").bind(run).execute(&pool).await.unwrap();
+                let page = "INSERT INTO messages (thread_id, run_id, role, content, hidden, outside, created_at)
+                            VALUES (?, ?, 'user', '<outside source=\"worker 9\">Open at ten.</outside>', 1, 1, ?)";
+                sqlx::query(page).bind(thread).bind(run).bind(at).execute(&pool).await.unwrap();
             }
             for (role, content) in [("user", text.as_str()), ("assistant", "I see.")] {
                 let message =

@@ -98,6 +98,11 @@ impl Store {
                  WHERE julianday(f.created_at) >= julianday(?2)
                    -- `skip_draft`: about these, nobody has said anything that would hold for others.
                    AND NOT (f.status = 'failed' AND f.tries = 0)
+                   -- Work that does not seem to come again may do so. Then it is judged once more.
+                   AND NOT (EXISTS (SELECT 1 FROM decisions WHERE question = 'repeatable' AND about = 'run'
+                                      AND item = d.run_id AND answer = 'no')
+                            AND NOT EXISTS (SELECT 1 FROM decisions WHERE question = 'new_skill' AND about = 'run'
+                                              AND item = d.run_id AND answer = 'no'))
                  UNION ALL
                  SELECT id, FALSE FROM runs r
                  WHERE verdict = 'met' AND status = 'done' AND julianday(ended_at) >= julianday(?2)
@@ -133,6 +138,36 @@ impl Store {
         });
         // The others are not in the index either, so their vectors would be waited for in vain.
         Ok(comparable.filter(|run| !run.confirmed.aim.is_empty()).collect())
+    }
+
+    /// The confirmed runs of this user that have ended since then, up to this one, the newest first, whatever has become
+    /// of them.
+    pub(crate) async fn runs_until(
+        &self,
+        username: &str,
+        run: i64,
+        since: OffsetDateTime,
+    ) -> Result<Vec<Comparable>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT id AS "id!: i64", aim AS "aim!: String", task_id AS "task: i64",
+                      ended_at AS "ended_at!: OffsetDateTime"
+               FROM confirmed_runs
+               WHERE username = ?1 COLLATE NOCASE AND id <= ?2 AND julianday(ended_at) >= julianday(?3)
+               ORDER BY id DESC"#,
+            username,
+            run,
+            since
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let comparable = rows.into_iter().map(|row| Comparable {
+            confirmed: Confirmed { run: row.id, aim: own_words(&row.aim) },
+            task: row.task,
+            ended_at: row.ended_at,
+            has_vector: false,
+            is_used: false,
+        });
+        Ok(comparable.collect())
     }
 
     /// The next runs of this user that a model has failed with, once their pause is over.
@@ -180,11 +215,11 @@ impl Store {
         }))
     }
 
-    /// How often a model was asked for a skill on the day of `now`.
+    /// How many drafts there are for which a model has last given an answer on the day of `now`.
     pub async fn drafts_of_day(&self, now: OffsetDateTime) -> Result<u32, Error> {
         let start = now.to_offset(UtcOffset::UTC).replace_time(Time::MIDNIGHT);
         Ok(sqlx::query_scalar!(
-            // The others have not come that far.
+            // For the others, no model was asked or none has answered.
             r#"SELECT COUNT(*) AS "count!: u32" FROM drafts
                WHERE backend IS NOT NULL AND julianday(created_at) >= julianday(?)"#,
             start
@@ -386,7 +421,9 @@ async fn write(
     if let Some(draft) = group.draft {
         sqlx::query!(
             "UPDATE drafts SET status = ?, version_id = ?, backend = COALESCE(?, backend), tokens = tokens + ?,
-                               tries = ?, again_at = ?, created_at = ?
+                               tries = ?, again_at = ?,
+                               -- `drafts_of_day`: the day of the last answer, once there was one.
+                               created_at = CASE WHEN ? IS NULL AND backend IS NOT NULL THEN created_at ELSE ? END
              WHERE id = ?",
             status,
             version,
@@ -394,6 +431,7 @@ async fn write(
             tokens,
             tries,
             again_at,
+            backend,
             now,
             draft
         )

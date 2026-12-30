@@ -119,11 +119,13 @@ impl Toolbox {
         });
 
         let room = caller.context_size / PART_OF_CONTEXT;
-        let found_in = self.store.found_in(&memories.iter().map(|memory| memory.id).collect::<Vec<_>>()).await?;
+        let ids: Vec<i64> = memories.iter().map(|memory| memory.id).collect();
+        let found_in = self.store.found_in(&ids).await?;
+        let uncleared = self.store.uncleared_among(&ids).await?;
         let memories = memories.iter().map(|memory| {
             let place = found_in.iter().find(|place| place.memory == memory.id).map(origin).unwrap_or_default();
             let line = format!("{}{place}", MemoryList::line(memory));
-            Entry { is_memory: true, line, outside: memory.outside }
+            Entry { is_memory: true, line, outside: uncleared.iter().any(|(id, _)| *id == memory.id) }
         });
         let entries = taking_turns(messages.into_iter(), memories);
         if entries.is_empty() {

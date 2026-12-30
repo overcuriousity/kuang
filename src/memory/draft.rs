@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 use crate::checks::{Asked, Call, Decider, Evidence, Matter, calls, experience, work};
 use crate::error::Error;
 use crate::llm::{Pool, estimate};
-use crate::memory::alike::Compared;
+use crate::memory::alike::{Compared, like};
 use crate::memory::asking::{Answer, Asker, LONGEST, NO_ANSWER, Question};
 use crate::memory::embed::Embedder;
 use crate::memory::librarian::{Did, Doubts, Job, Planned};
@@ -39,6 +39,8 @@ const LONGEST_AGO: Duration = Duration::days(90);
 const LONGEST_WAIT: Duration = Duration::DAY;
 /// On one day.
 const MOST_DRAFTS: u32 = 20;
+/// Of the runs before that a judge is shown.
+const MOST_EARLIER: usize = 5;
 /// Of the skills that are there.
 const MOST_SKILLS: usize = 100;
 
@@ -64,7 +66,7 @@ pub struct DraftParts {
     /// The same as those of the job that makes the vectors.
     pub doubts: Doubts,
     pub backends: Pool,
-    /// Asks the same backends.
+    /// Asks the decision model first, if there is one, and then the same backends.
     pub decider: Arc<Decider>,
     /// The whole system prompt.
     pub prompt: String,
@@ -171,10 +173,9 @@ impl Drafts {
         let Answer { object, backend, usage } = match asker.ask(asked).await? {
             Ok(answer) => answer,
             Err(failure) => {
-                let backend = failure.backend.as_deref();
                 if !tried {
                     group.draft =
-                        store.fail_draft(&group, false, backend, Usage::default(), now + started.elapsed()).await?;
+                        store.fail_draft(&group, false, None, Usage::default(), now + started.elapsed()).await?;
                     if group.draft.is_none() {
                         return Ok(());
                     }
@@ -182,7 +183,7 @@ impl Drafts {
                 }
                 let counts = tried || asker.is_about_the_text(&failure).await;
                 let why = &failure.sentence;
-                self.give_up(&group, counts, why, backend, Usage::default(), now + started.elapsed()).await?;
+                self.give_up(&group, counts, why, None, Usage::default(), now + started.elapsed()).await?;
                 return if counts { Ok(()) } else { Err(Error::Endpoint(failure.sentence)) };
             }
         };
@@ -227,7 +228,8 @@ impl Drafts {
         if tried {
             self.asker().is_there().await?;
         }
-        let evidence = work(&self.skills_near(&newest).await?, &newest.aim, &self.calls(newest.run).await?, redactor);
+        let (known, earlier) = (self.skills_near(&newest).await?, self.earlier(&newest, now).await?);
+        let evidence = work(&known, &newest.aim, &earlier, &self.calls(newest.run).await?, redactor);
         let asked = [Matter::Repeatable, Matter::NewSkill].map(|matter| Asked { matter, about: "" });
         let answers = decider.ask(&evidence, &asked, LONGEST).await;
         let judged: Vec<Judged> = answers.into_iter().flatten().map(|decided| decider.judged(decided)).collect();
@@ -251,18 +253,42 @@ impl Drafts {
         Ok(false)
     }
 
+    /// The latest runs before this one that were for the same kind of work, each as its day and what it was for. Also
+    /// those that judges have said no to, because work that comes again is worth a skill.
+    async fn earlier(&self, newest: &Confirmed, now: OffsetDateTime) -> Result<Vec<String>, Error> {
+        let DraftParts { store, owner, embedder, .. } = &self.parts;
+        let mut runs = store.runs_until(owner, newest.run, now - LONGEST_AGO).await?;
+        let Some(place) = runs.iter().position(|run| run.confirmed.run == newest.run) else { return Ok(Vec::new()) };
+        let own = runs.remove(place);
+        let vectors = match embedder {
+            Some(embedder) => {
+                let ids: Vec<i64> = runs.iter().chain([&own]).map(|run| run.confirmed.run).collect();
+                store.vectors_among(&ids, embedder.model()).await?
+            }
+            None => HashMap::new(),
+        };
+        // A chat must not wait for it.
+        let like = tokio::task::spawn_blocking(move || like(&own, runs, &vectors, MOST_EARLIER));
+        let like = like.await.map_err(|error| OcError::internal(format!("comparing runs has failed: {error}")))?;
+        Ok(like.into_iter().map(|run| format!("{}: {}", run.ended_at.date(), run.confirmed.aim)).collect())
+    }
+
     /// Nothing if none of the runs had a text from outside in view, or if there is no answer.
     async fn is_planted(&self, text: &SkillText, group: &Group) -> Result<Option<Judged>, Error> {
         let DraftParts { store, decider, redactor, .. } = &self.parts;
-        let mut views = Vec::new();
+        let mut runs = Vec::with_capacity(group.runs.len());
         for Confirmed { run, .. } in &group.runs {
-            let run = store.run(*run).await?;
-            if run.outside {
-                views.push(View::of(store, &run).await?);
-            }
+            runs.push(store.run(*run).await?);
         }
-        if views.is_empty() {
+        if !runs.iter().any(|run| run.outside) {
             return Ok(None);
+        }
+        let mut views = Vec::new();
+        for (place, run) in runs.iter().enumerate() {
+            // Always the newest one, because it says what the user has asked for.
+            if place == 0 || run.outside {
+                views.push(View::of(store, run).await?);
+            }
         }
         Ok(is_planted(decider, redactor, &text.whole(), &views, LONGEST).await)
     }

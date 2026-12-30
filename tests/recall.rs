@@ -200,6 +200,29 @@ async fn a_memory_with_an_outside_origin_marks_the_run() {
     assert!(told.contains("Memories:\n- The user's tulips are red."), "{told}");
 }
 
+/// As in the prompt.
+#[tokio::test]
+async fn a_memory_that_a_judge_has_cleared_does_not_mark_the_run() {
+    let f = engine_with(|s| s.memory.shown = 0).await;
+    for (content, answer) in [("The tulips are red.", "no"), ("The roses are white.", "yes")] {
+        let id = put(&f, content, true).await;
+        sqlx::query(
+            "INSERT INTO decisions (question, about, item, answer, judge, kind, wording, created_at)
+             VALUES ('planted', 'memory', ?, ?, 'small', 'language', 'w', '2026-12-10T12:00:00Z')",
+        )
+        .bind(id)
+        .bind(answer)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    }
+    let run = f.send("go").await;
+    let (told, outside) = call(&f, &run, json!({"query": "tulips"})).await;
+    assert!(!outside && told.contains("Memories:\n- The tulips are red."), "{told}");
+    let (told, outside) = call(&f, &run, json!({"query": "roses"})).await;
+    assert!(outside && told.contains("Memories:\n- The roses are white."), "{told}");
+}
+
 #[tokio::test]
 async fn another_persons_conversation_is_never_found() {
     let f = engine().await;

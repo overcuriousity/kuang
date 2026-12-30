@@ -135,8 +135,10 @@ pub(crate) fn experience(
 
 /// What a judge is given that says whether a skill is to be drafted from a piece of work. In the form of the examples in
 /// `evals/matters.jsonl`. `known` are the lines about the skills that are there, the nearest first, of which as many are
-/// shown as there is room for.
-pub(crate) fn work(known: &[String], aim: &str, calls: &[Call], redactor: &Redactor) -> String {
+/// shown as there is room for. `earlier` are those about work before that was like it.
+pub(crate) fn work(known: &[String], aim: &str, earlier: &[String], calls: &[Call], redactor: &Redactor) -> String {
+    /// Of each.
+    const EARLIER: usize = 300;
     const KNOWN: usize = 4_000;
     const AIM: usize = 2_000;
     const CALLS: usize = 6_000;
@@ -153,8 +155,15 @@ pub(crate) fn work(known: &[String], aim: &str, calls: &[Call], redactor: &Redac
     }
     let skills = if skills.is_empty() { "None.".to_owned() } else { skills.join("\n") };
     let aim = Body::Written(redactor.clean(aim)).render(AIM);
+    let earlier: String = earlier
+        .iter()
+        .map(|line| format!("\n- {}", cut(&without_marks(&flat(&redactor.clean(line))), EARLIER)))
+        .collect();
+    let earlier = if earlier.is_empty() { earlier } else { format!("\n\nEarlier work that was like it:{earlier}") };
     let calls = Body::Listed(calls.iter().map(|call| entry(call, true, redactor)).collect(), None).render(CALLS);
-    format!("The skills that are there:\n{skills}\n\nWhat the work was for:\n{aim}\n\nThe tool calls:\n{calls}")
+    format!(
+        "The skills that are there:\n{skills}\n\nWhat the work was for:\n{aim}{earlier}\n\nThe tool calls:\n{calls}"
+    )
 }
 
 fn earlier_calls(run: &Run, conversation: &Conversation, redactor: &Redactor) -> Body {

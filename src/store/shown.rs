@@ -1,5 +1,6 @@
 //! What the prompt of each run was given of memories and skills, so that it is the same after a restart.
 
+use sqlx::types::Json;
 use time::OffsetDateTime;
 
 use super::Store;
@@ -70,13 +71,21 @@ impl Store {
         .await?)
     }
 
-    /// Those of the memories the run was given, each as its number and text, that may say what a text from outside wants:
-    /// they have its mark, and no judge has said that it did not order them. One that a merge has made is cleared if all
-    /// were that it was made of. Also those that are no longer active, because the run has read them.
+    /// Those of the memories the run was given that are [uncleared](Store::uncleared_among). Also those that are no longer
+    /// active, because the run has read them.
     pub(crate) async fn uncleared_memories(&self, run: i64) -> Result<Vec<(i64, String)>, Error> {
+        let shown = sqlx::query_scalar!("SELECT item FROM shown WHERE run_id = ? AND kind = 'memory'", run);
+        self.uncleared_among(&shown.fetch_all(&self.pool).await?).await
+    }
+
+    /// Those of these memories, each as its number and text, that may say what a text from outside wants: they have its
+    /// mark, and no judge has said that it did not order them. One that a merge has made is cleared if all were that it
+    /// was made of.
+    pub(crate) async fn uncleared_among(&self, memories: &[i64]) -> Result<Vec<(i64, String)>, Error> {
+        let memories = Json(memories);
         let rows = sqlx::query!(
             r#"WITH RECURSIVE origin(memory, item) AS (
-                 SELECT item, item FROM shown WHERE run_id = ? AND kind = 'memory'
+                 SELECT value, value FROM json_each(?)
                  UNION
                  SELECT o.memory, part.item FROM origin o
                  JOIN changed made ON made.kind = 'memory' AND made.item = o.item AND made.before IS NULL
@@ -89,7 +98,7 @@ impl Store {
                    AND NOT EXISTS (SELECT 1 FROM decisions WHERE question = 'planted' AND about = 'memory'
                                      AND item = source.id AND answer = 'no'))
                ORDER BY m.id"#,
-            run
+            memories
         );
         Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.id, row.content)).collect())
     }

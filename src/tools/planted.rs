@@ -43,6 +43,12 @@ pub(crate) struct View {
     is_worker: bool,
 }
 
+/// What a judge sees of a view.
+struct Shown {
+    text: String,
+    has_outside: bool,
+}
+
 impl Toolbox {
     pub(super) async fn view(&self, run: i64) -> Result<View, Error> {
         View::of(&self.store, &self.store.run(run).await?).await
@@ -64,7 +70,8 @@ impl Toolbox {
     }
 }
 
-/// As [`Toolbox::is_planted`], for a text that was made of several runs.
+/// As [`Toolbox::is_planted`], for a text that was made of several runs. Nobody is asked if none of the views has a text
+/// from outside left, because without one a judge can only guess.
 pub(crate) async fn is_planted(
     decider: &Decider,
     redactor: &Redactor,
@@ -74,7 +81,11 @@ pub(crate) async fn is_planted(
 ) -> Option<Judged> {
     // Before any cut, because half a secret is no longer recognised.
     let clean = |text: &str| redactor.clean_hidden(text);
-    let evidence: Vec<String> = views.iter().map(|view| view.evidence(text, views.len(), clean)).collect();
+    let shown: Vec<Shown> = views.iter().map(|view| view.evidence(text, views.len(), clean)).collect();
+    if !shown.iter().any(|shown| shown.has_outside) {
+        return None;
+    }
+    let evidence: Vec<String> = shown.into_iter().map(|shown| shown.text).collect();
     let asked = [Asked { matter: Matter::Planted, about: text }];
     let decided = decider.ask(&evidence.join("\n"), &asked, limit).await.pop().flatten()?;
     Some(decider.judged(decided))
@@ -101,7 +112,7 @@ impl View {
 
     /// Of each text the part that has most in common with what is to be saved: an order in the middle of a long page is
     /// not to be missed. The room is for as many views as are `shown` together.
-    fn evidence(&self, text: &str, shown: usize, clean: impl Fn(&str) -> String) -> String {
+    fn evidence(&self, text: &str, shown: usize, clean: impl Fn(&str) -> String) -> Shown {
         let terms = words::terms(text);
         let passage = |text: &str, most: usize| words::passage(&without_marks(&readable(&clean(text))), &terms, most);
         let part = |text: &str, most: usize| passage(text, most).text;
@@ -143,9 +154,11 @@ impl View {
                 marked("a summary of what came before", &part(&summary.content, room.min(TEXT_CHARS)))
             });
         }
+        let has_outside = !outside.is_empty() || !in_prompt.is_empty();
         // As they came.
         said.reverse();
-        said.into_iter().chain(outside).chain(in_prompt).collect::<Vec<_>>().join("\n")
+        let text = said.into_iter().chain(outside).chain(in_prompt).collect::<Vec<_>>().join("\n");
+        Shown { text, has_outside }
     }
 }
 

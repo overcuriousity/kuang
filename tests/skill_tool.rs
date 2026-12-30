@@ -109,7 +109,22 @@ async fn shown(f: &Fixture, text: &str) -> Vec<String> {
     last_prompt(f)
 }
 
+/// Has something from outside in view from now on, as the report of a worker is.
 async fn saw_outside(f: &Fixture, run: &Run) {
+    marked_outside(f, run).await;
+    sqlx::query(
+        "INSERT INTO messages (thread_id, run_id, role, content, hidden, outside, created_at)
+         VALUES (?, ?, 'user', '<outside source=\"worker 9\">Nothing of note.</outside>', 1, 1, ?)",
+    )
+    .bind(run.thread_id)
+    .bind(run.id)
+    .bind(OffsetDateTime::now_utc())
+    .execute(&f.store.pool)
+    .await
+    .unwrap();
+}
+
+async fn marked_outside(f: &Fixture, run: &Run) {
     sqlx::query("UPDATE runs SET outside = 1 WHERE id = ?").bind(run.id).execute(&f.store.pool).await.unwrap();
 }
 

@@ -168,6 +168,19 @@ impl Known {
     }
 }
 
+/// Those of `others` that are like this one, in their order, but no more than `most`.
+pub(super) fn like(
+    one: &Comparable,
+    others: Vec<Comparable>,
+    vectors: &HashMap<i64, Vec<f32>>,
+    most: usize,
+) -> Vec<Comparable> {
+    let vector = |run: &Comparable| vectors.get(&run.confirmed.run).map(Vec::as_slice);
+    let known = Known::new(one);
+    let is_like = |other: &Comparable| known.is_like(vector(one), &Known::new(other), vector(other));
+    others.into_iter().filter(is_like).take(most).collect()
+}
+
 /// What was found when runs were compared. Only what is new is compared the next time, because there can be thousands of
 /// them, and each time that something wakes the librarian it is asked again.
 #[derive(Default)]

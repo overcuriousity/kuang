@@ -482,7 +482,9 @@ pub(super) async fn add(
         return Ok(AddedVersion::Known(Versioned { skill, version: version.clone() }));
     }
 
-    let follows_outside = in_use.as_ref().is_some_and(|version| version.outside)
+    let waiting: Vec<&SkillVersion> =
+        versions.iter().filter(|version| is_active && version.waits()).filter(same).collect();
+    let follows_outside = in_use.iter().chain(waiting.iter().copied()).any(|version| version.outside)
         || match &new.asked {
             Some(asked) => has_read_outside(db, &[asked.run]).await?,
             None => false,
@@ -508,7 +510,7 @@ pub(super) async fn add(
     };
     let mut items = vec![added];
     // There is nothing left for the owner to decide about one from before an update with the same text.
-    for waiting in versions.iter().filter(|version| is_active && version.waits()).filter(same) {
+    for waiting in waiting {
         items.push(changed_version(waiting, VersionState::Approved, waiting.source)?);
     }
     match &there {
