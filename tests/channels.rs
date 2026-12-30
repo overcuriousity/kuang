@@ -886,6 +886,8 @@ async fn a_stop_ends_a_compaction_that_is_under_way() {
         w.arrive(vec![from(OWN, event, text)]).await;
         w.channel.told(OWN, event.parse().unwrap()).await;
     }
+    // An answer can go out before its run has ended, and until then nothing is shortened.
+    w.rests().await;
     w.f.server.reply(Reply::Slow(Duration::from_secs(60)));
     w.arrive(vec![from(OWN, "3", "/compact"), from(OWN, "4", "/tasks")]).await;
     until(|| w.f.server.requests().len() == 3).await;

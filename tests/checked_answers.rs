@@ -1098,7 +1098,9 @@ async fn a_correction_without_an_answer_is_not_sent_with_later_messages() {
         for reply in [text(CLAIM), claimed_task("set the reminder"), text("It is not set."), nothing()] {
             f.server.reply(reply);
         }
-        f.ask("Is it set?").await;
+        // The stop has woken the runner, which would work on a run that the test drives by itself at the same time.
+        let ask = async |text: &str| f.ended(run_id(service.send(&alice, f.thread, text, None).await.unwrap())).await;
+        ask("Is it set?").await;
         let requests = f.server.requests();
         let asked = requests[4]["messages"].as_array().unwrap();
         assert_eq!(asked.last().unwrap()["content"], "Is it set?");
@@ -1107,7 +1109,7 @@ async fn a_correction_without_an_answer_is_not_sent_with_later_messages() {
         assert_eq!(requests[6]["messages"].as_array().unwrap().last().unwrap()["content"], CORRECTION);
         f.server.reply(text("Bye."));
         f.server.reply(nothing());
-        f.ask("Bye.").await;
+        ask("Bye.").await;
         assert!(f.server.requests()[8].to_string().contains("You said that"));
     }
 }
