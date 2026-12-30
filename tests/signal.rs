@@ -1390,6 +1390,48 @@ async fn many_messages_of_one_stranger_cost_no_more_questions_than_one() {
     assert_eq!(w.asked("getUserStatus").len(), 1 + 4);
 }
 
+#[tokio::test]
+async fn strangers_who_take_turns_are_each_named_once() {
+    const MALLORY_ACI: &str = "88888888-8888-4888-8888-888888888888";
+    let log = Waits::record();
+    let w = with_a_pni().await;
+    let from = |aci: &str, at| envelope(Some(aci), None, at, json!({"message": "Hi"}));
+    let named = |aci: &str| log.text().matches(aci).count();
+    for n in 0..3 {
+        w.say(&from(EVE_ACI, SENT_AT + 2 * n));
+        w.say(&from(MALLORY_ACI, SENT_AT + 2 * n + 1));
+        until(|| named(EVE_ACI) >= 1 && named(MALLORY_ACI) >= 1).await;
+    }
+    assert_eq!(w.made_of(&[]).await, []);
+    assert_eq!((named(EVE_ACI), named(MALLORY_ACI)), (1, 1), "{}", log.text());
+}
+
+#[tokio::test]
+async fn it_is_asked_once_who_kuang_is_however_many_are_mentioned() {
+    let log = Waits::record();
+    let mut w = quiet().await;
+    w.write("numbers", &json!({KUANG: HER_PNI, ALICE: ALICE_ACI, BOB: BOB_ACI}).to_string());
+    w.start();
+    w.connected().await;
+    let mentions = |n: i64| {
+        let aci = format!("77777777-7777-4777-8777-{n:012}");
+        let mut question = in_garden(SENT_AT + n, "there?", &json!({"uuid": aci, "start": 0, "length": 1}));
+        (question["sourceUuid"], question["sourceNumber"]) = (ALICE_ACI.into(), ALICE.into());
+        question
+    };
+    let left_out = || log.text().matches("the ACI of Kuang is not known").count();
+    let before = w.asked("getUserStatus").len();
+    w.say(&mentions(0));
+    until(|| left_out() == 1).await;
+    // Each of them is in the log, although nobody asks for it any more.
+    for n in 1..4 {
+        w.say(&mentions(n));
+    }
+    until(|| left_out() == 4).await;
+    assert_eq!(w.asked("getUserStatus").len() - before, 4);
+    assert_eq!(w.saved().await, []);
+}
+
 /// Somebody who hides the number asks Kuang in the group.
 fn hidden_in_garden(at: i64, text: &str) -> Value {
     let mut message = in_garden(at, text, &mention(KUANG_ACI, 0));

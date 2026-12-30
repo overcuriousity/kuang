@@ -17,7 +17,7 @@ use crate::store::{Chat, FailedParcel, KnownChat, NewFile, NewMessage, Received}
 use crate::tools::path::flat;
 
 /// Whoever wants to fill the memory with new names stops being named in the log.
-const MOST_STRANGERS: usize = 1_000;
+pub(crate) const MOST_STRANGERS: usize = 1_000;
 
 #[cfg(feature = "matrix")]
 const UNREAD: &str = "I could not decrypt a message, because its key has not arrived. Please send it again.";

@@ -36,9 +36,9 @@ use crate::background::looping::{Looping, growing, guarded};
 use crate::beside_service::{AS_THE_SERVICE, is_the_service, quoted};
 use crate::config::{self, TrustNewIdentities};
 use crate::error::Error;
-use crate::service::{Service, Why};
+use crate::service::{MOST_STRANGERS, Service, Why};
 use crate::store::Chat;
-use held::{Held, Message};
+use held::{Held, Message, WHO_IS_KUANG};
 use rpc::{Complaint, End, NoResult, Process, Rpc, Said, UNPACKED};
 use wire::{Doubt, Envelope, Failure, Given, Incoming, People, Person, Refusal, Status};
 
@@ -103,6 +103,8 @@ struct Inner {
     /// Whether the directory has answered.
     is_asked: Mutex<bool>,
     held: Mutex<Held>,
+    /// The strangers that the log has named.
+    named: Mutex<HashSet<String>>,
     /// A message has begun to wait.
     has_held: Notify,
     health: Mutex<Health>,
@@ -166,6 +168,7 @@ impl Signal {
             config,
             people: Mutex::new(people),
             is_asked: Mutex::new(false),
+            named: Mutex::default(),
             has_held: Notify::new(),
             health: Mutex::default(),
             link: Mutex::default(),
@@ -507,7 +510,7 @@ impl Inner {
         let doubt = envelope.doubt(&lock(&self.people))?;
         let held = lock(&self.held);
         let is_stranger = doubt.sender.as_ref().is_some_and(|aci| held.is_unknown(aci));
-        let is_for_others = !doubt.mentioned.is_empty() && doubt.mentioned.iter().all(|aci| held.is_unknown(aci));
+        let is_for_others = doubt.is_perhaps_for_kuang && held.is_unknown(WHO_IS_KUANG);
         (!is_stranger && !is_for_others).then_some(doubt)
     }
 
@@ -583,7 +586,7 @@ impl Inner {
             if doubt.is_none() {
                 self.leave_out(&incoming.envelope);
             }
-            message.unclear = doubt.map(Doubt::acis).unwrap_or_default();
+            message.unclear = doubt.map(Doubt::questions).unwrap_or_default();
             if !message.unclear.is_empty() || !self.take(&incoming, stopping).await {
                 chats.insert(message.chat.clone());
                 left.push(message);
@@ -607,9 +610,13 @@ impl Inner {
             );
             return;
         };
-        let is_new = lock(&self.health).unknown.replace(aci.clone()).as_ref() != Some(&aci);
+        lock(&self.health).unknown = Some(aci.clone());
         // Otherwise the service names who it was.
-        if is_new && lock(&self.held).is_unknown(&aci) {
+        if !lock(&self.held).is_unknown(&aci) {
+            return;
+        }
+        let mut named = lock(&self.named);
+        if named.len() < MOST_STRANGERS && named.insert(aci.clone()) {
             tracing::info!(
                 aci,
                 "somebody who hides the number has written and is in no list; add this ACI to app.signal.owners if it is \
@@ -658,7 +665,7 @@ impl Inner {
             self.settle(None, stopping).await;
         }
         if let Some(chat) = envelope.chat() {
-            let unclear = self.doubt(envelope).map(Doubt::acis).unwrap_or_default();
+            let unclear = self.doubt(envelope).map(Doubt::questions).unwrap_or_default();
             let is_for_kuang = envelope.message(&lock(&self.people)).is_some();
             let (waits, has_room) = {
                 let mut held = lock(&self.held);
@@ -670,9 +677,7 @@ impl Inner {
             if waits {
                 self.settle(Some(&chat), stopping).await;
             }
-            if self.doubt(envelope).is_some() {
-                self.leave_out(envelope);
-            }
+            self.leave_out(envelope);
         }
         self.take(incoming, stopping).await;
     }

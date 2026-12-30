@@ -41,7 +41,7 @@ use crate::tools::redact::Redactor;
 use crate::tools::tasks::{self, Act};
 use crate::tools::workers;
 
-pub(crate) use self::channels::Why;
+pub(crate) use self::channels::{MOST_STRANGERS, Why};
 
 const ATTACHMENT_CHARS: usize = 200_000;
 const NAME_CHARS: usize = 100;

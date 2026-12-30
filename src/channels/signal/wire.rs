@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
+use super::held::WHO_IS_KUANG;
 use crate::channels::{Arrived, Author, ChatKind, Media, MediaKind, Quoted};
 
 /// A long text comes in such a file too, but the message has all of it.
@@ -285,13 +286,14 @@ struct Group {
 /// Of what it depends whether a message is for Kuang, as long as the directory may have given the PNI for it.
 pub(super) struct Doubt {
     pub sender: Option<String>,
-    /// One of them may be Kuang.
-    pub mentioned: Vec<String>,
+    /// Somebody is mentioned who may be Kuang.
+    pub is_perhaps_for_kuang: bool,
 }
 
 impl Doubt {
-    pub fn acis(self) -> Vec<String> {
-        self.sender.into_iter().chain(self.mentioned).collect()
+    /// What the directory is asked for.
+    pub fn questions(self) -> Vec<String> {
+        self.sender.into_iter().chain(self.is_perhaps_for_kuang.then(|| WHO_IS_KUANG.to_owned())).collect()
     }
 }
 
@@ -333,21 +335,23 @@ impl Envelope {
         if !is_known && (sender.number.is_some() || !people.is_anybody_unseen()) {
             return None;
         }
-        let mut mentioned = Vec::new();
+        let mut is_perhaps_for_kuang = false;
         if let Some(group) = &data.group_info {
             if !people.groups.contains(&group.group_id) {
                 return None;
             }
             if !self.mentioned().any(|person| people.is_kuang(&person)) {
-                let may_be_kuang = |person: &Person| person.number.is_none() && people.listed(person).is_none();
-                mentioned = self.mentioned().filter(may_be_kuang).filter_map(|person| person.aci).collect();
-                if people.seen.contains(&people.account) || mentioned.is_empty() {
+                let may_be_kuang = |person: Person| {
+                    person.number.is_none() && person.aci.is_some() && people.listed(&person).is_none()
+                };
+                is_perhaps_for_kuang = self.mentioned().any(may_be_kuang);
+                if people.seen.contains(&people.account) || !is_perhaps_for_kuang {
                     return None;
                 }
             }
         }
         let sender = if is_known { None } else { Some(sender.aci?) };
-        (sender.is_some() || !mentioned.is_empty()).then_some(Doubt { sender, mentioned })
+        (sender.is_some() || is_perhaps_for_kuang).then_some(Doubt { sender, is_perhaps_for_kuang })
     }
 
     pub fn sender(&self) -> Person {

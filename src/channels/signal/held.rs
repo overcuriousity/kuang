@@ -12,6 +12,9 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 const FILE: &str = "waiting.jsonl";
+/// What is asked for a mention of somebody who may be Kuang, in the place of an ACI. The answer is the same whoever is
+/// mentioned.
+pub(super) const WHO_IS_KUANG: &str = "";
 /// How often the directory is asked for one ACI: 0 s, 1 s, 2 s and 4 s after its first message.
 const MOST_ASKS: u32 = 4;
 /// Anybody can write to Kuang, and the directory answers only so many questions.
@@ -24,7 +27,7 @@ const LONGEST_LINE: usize = 256 << 10;
 pub(super) struct Held {
     file: PathBuf,
     messages: Vec<Message>,
-    /// By the ACI. As long as messages wait for it, and for a while once it has stayed unknown.
+    /// By the ACI, or for [`WHO_IS_KUANG`]. As long as messages wait for it, and for a while once it has stayed unknown.
     questions: HashMap<String, Questions>,
     /// When the directory was asked for messages that waited.
     asked: VecDeque<Instant>,
@@ -33,15 +36,15 @@ pub(super) struct Held {
 pub(super) struct Message {
     pub line: Vec<u8>,
     pub chat: String,
-    /// The ACIs that the directory may know more of. Without any, it waits only for one before it in its chat.
+    /// The ACIs that the directory may know more of, or [`WHO_IS_KUANG`]. Without any, it waits only for one before it in its chat.
     pub unclear: Vec<String>,
     came: Instant,
 }
 
 struct Questions {
     count: u32,
-    /// The first of them, or when it is due.
-    first: Instant,
+    last: Instant,
+    next: Instant,
 }
 
 impl Message {
@@ -56,8 +59,15 @@ impl Message {
 }
 
 impl Questions {
-    fn next(&self) -> Instant {
-        self.first + self.count.checked_sub(1).map_or(Duration::ZERO, |more| Duration::from_secs(1) * 2_u32.pow(more))
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { count: 0, last: now, next: now }
+    }
+
+    fn count(&mut self, now: Instant) {
+        (self.count, self.last) = (self.count + 1, now);
+        // From now on, because without the network it can be long ago that this one was due.
+        self.next = now + Duration::from_secs(1) * 2_u32.pow(self.count.saturating_sub(2));
     }
 
     fn are_over(&self) -> bool {
@@ -105,11 +115,11 @@ impl Held {
     fn arrange(&mut self) {
         let unclear: HashSet<&String> = self.messages.iter().flat_map(|message| &message.unclear).collect();
         self.questions.retain(|aci, questions| match questions.are_over() {
-            true => questions.first.elapsed() < WHILE,
+            true => questions.last.elapsed() < WHILE,
             false => unclear.contains(aci),
         });
         for aci in unclear {
-            self.questions.entry(aci.clone()).or_insert_with(|| Questions { count: 0, first: Instant::now() });
+            self.questions.entry(aci.clone()).or_insert_with(Questions::new);
         }
     }
 
@@ -130,7 +140,7 @@ impl Held {
     /// written since.
     pub fn due(&self) -> Vec<String> {
         let now = Instant::now();
-        let due = self.questions.iter().filter(|(_, questions)| !questions.are_over() && questions.next() <= now);
+        let due = self.questions.iter().filter(|(_, questions)| !questions.are_over() && questions.next <= now);
         due.map(|(aci, _)| aci.clone()).collect()
     }
 
@@ -139,9 +149,7 @@ impl Held {
         let now = Instant::now();
         for aci in due {
             if let Some(questions) = self.questions.get_mut(aci) {
-                // Without the network, the first one can be long ago.
-                questions.first = if questions.count == 0 { now } else { questions.first };
-                questions.count += 1;
+                questions.count(now);
             }
         }
         if !due.is_empty() {
@@ -151,7 +159,7 @@ impl Held {
 
     /// When the directory is to be asked. Nothing if no message needs it.
     pub fn next_ask(&self) -> Option<Instant> {
-        self.questions.values().filter(|questions| !questions.are_over()).map(Questions::next).min()
+        self.questions.values().filter(|questions| !questions.are_over()).map(|questions| questions.next).min()
     }
 
     pub fn may_ask(&mut self) -> bool {
@@ -163,7 +171,7 @@ impl Held {
 
     /// The directory was asked often enough.
     pub fn is_unknown(&self, aci: &str) -> bool {
-        self.questions.get(aci).is_some_and(|questions| questions.are_over() && questions.first.elapsed() < WHILE)
+        self.questions.get(aci).is_some_and(|questions| questions.are_over() && questions.last.elapsed() < WHILE)
     }
 }
 
@@ -232,6 +240,25 @@ mod tests {
         // The first is over, and nobody waits for the second any more.
         held.put(Vec::new());
         assert!(held.is_unknown("a") && held.next_ask().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_pauses_between_the_questions_stay_when_there_was_no_network() {
+        let mut held = Held::new(Path::new("signal"));
+        held.add(message("a"));
+        let mut pauses = Vec::new();
+        for asked in 0..MOST_ASKS {
+            // None of the questions gets there for an hour.
+            tokio::time::advance(if asked == 1 { WHILE } else { Duration::ZERO }).await;
+            let due = held.due();
+            assert_eq!(due, ["a"]);
+            held.count(&due);
+            let Some(next) = held.next_ask() else { break };
+            pauses.push(next.saturating_duration_since(Instant::now()).as_secs());
+            tokio::time::advance(next.saturating_duration_since(Instant::now())).await;
+        }
+        assert_eq!(pauses, [1, 1, 2]);
+        assert!(held.is_unknown("a"));
     }
 
     #[test]
