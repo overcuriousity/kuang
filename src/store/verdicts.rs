@@ -41,23 +41,45 @@ pub(super) async fn judge(
 ) -> Result<Verdict, Error> {
     if source == VerdictSource::Owner {
         // So that no thumb takes this away when it goes.
-        forget_thumbs(db, run).await?;
+        forget_words(db, run).await?;
+        if let Some(verdict) = verdict.filter(|verdict| *verdict != Verdict::Unknown) {
+            sqlx::query!("INSERT INTO owner_words (run_id, verdict, created_at) VALUES (?, ?, ?)", run, verdict, now)
+                .execute(&mut *db)
+                .await?;
+        }
     }
     put(db, run, source, verdict, judge, message, now).await
 }
 
-/// Of the owner, who goes on having the thumbs that are there.
+/// Of the owner, who goes on having the thumbs that are there. Without one, what the owner has said before them counts.
 pub(super) async fn judge_by_thumb(
     db: &mut SqliteConnection,
     run: i64,
-    verdict: Option<Verdict>,
+    thumb: Option<Verdict>,
     now: OffsetDateTime,
 ) -> Result<(), Error> {
+    let verdict = if thumb.is_some() {
+        thumb
+    } else {
+        sqlx::query_scalar!(r#"SELECT verdict AS "verdict: Verdict" FROM owner_words WHERE run_id = ?"#, run)
+            .fetch_optional(&mut *db)
+            .await?
+    };
     put(db, run, VerdictSource::Owner, verdict, None, None, now).await?;
     Ok(())
 }
 
-async fn forget_thumbs(db: &mut SqliteConnection, run: i64) -> Result<(), Error> {
+/// Whether the owner has said something of the run in another way than with a thumb, at this time or later.
+pub(super) async fn has_said_since(db: &mut SqliteConnection, run: i64, since: OffsetDateTime) -> Result<bool, Error> {
+    let said = sqlx::query_scalar!(
+        r#"SELECT created_at AS "created_at: OffsetDateTime" FROM owner_words WHERE run_id = ?"#,
+        run
+    );
+    Ok(said.fetch_optional(db).await?.is_some_and(|said| said >= since))
+}
+
+async fn forget_words(db: &mut SqliteConnection, run: i64) -> Result<(), Error> {
+    sqlx::query!("DELETE FROM owner_words WHERE run_id = ?", run).execute(&mut *db).await?;
     sqlx::query!("DELETE FROM thumbs WHERE run_id = ?", run).execute(db).await?;
     Ok(())
 }
@@ -99,7 +121,7 @@ async fn put(
 /// Of a run whose answer is no longer the one that was judged.
 pub(super) async fn forget(db: &mut SqliteConnection, run: i64) -> Result<(), Error> {
     sqlx::query!("DELETE FROM verdicts WHERE run_id = ?", run).execute(&mut *db).await?;
-    forget_thumbs(db, run).await?;
+    forget_words(db, run).await?;
     take_highest(db, run).await?;
     Ok(())
 }

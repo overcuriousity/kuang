@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM received\n                   WHERE channel = (SELECT channel FROM chats WHERE id = ?1) AND event = ?2 AND chat_id = ?1 AND sender = ?3",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d60c33c208ec79528ea6f77306dc5d26c6d2e1c876836e766b2e4f35b6625ec3"
+}

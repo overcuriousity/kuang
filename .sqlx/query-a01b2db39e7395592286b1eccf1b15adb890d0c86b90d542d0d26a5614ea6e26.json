@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT verdict AS \"verdict: Verdict\" FROM owner_words WHERE run_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "verdict: Verdict",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "owner_words",
+            "name": "verdict"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a01b2db39e7395592286b1eccf1b15adb890d0c86b90d542d0d26a5614ea6e26"
+}

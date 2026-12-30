@@ -77,6 +77,15 @@ CREATE TABLE thumbs (
   up INTEGER NOT NULL);
 CREATE INDEX thumbs_run ON thumbs(run_id);
 CREATE INDEX thumbs_event ON thumbs(event);
+-- What the owner has said with a command or a mark, which counts again when no thumb is left. It deletes those before it.
+CREATE TABLE owner_words (
+  run_id INTEGER PRIMARY KEY REFERENCES runs(id), verdict TEXT NOT NULL, created_at TEXT NOT NULL);
+INSERT INTO owner_words SELECT run_id, verdict, created_at FROM verdicts WHERE source = 'owner';
+-- Reactions at what is not in `sent_parts`, while something is on its way to the chat that can turn out to be that.
+CREATE TABLE early_reactions (
+  received_id INTEGER PRIMARY KEY REFERENCES received(id), chat_id INTEGER NOT NULL REFERENCES chats(id),
+  event TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX early_reactions_chat ON early_reactions(chat_id, event);
 CREATE TABLE judge_rates (
   judge TEXT NOT NULL, question TEXT NOT NULL, wording TEXT NOT NULL,
   good_accepted REAL NOT NULL, good REAL NOT NULL, bad_caught REAL NOT NULL, bad REAL NOT NULL,

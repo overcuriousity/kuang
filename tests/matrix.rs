@@ -2057,6 +2057,8 @@ impl World {
         let key = format!("kuang-{parcel}-0");
         let sent = self.matrix().send(&chat(room, kind), &key, Part::Text("Moss.")).await.unwrap().unwrap();
         assert!(self.f.store.store.sent_part(parcel, Some(&sent)).await.unwrap());
+        // Or a reaction at anything could be at what is on its way.
+        assert!(self.f.store.store.sent(parcel).await.unwrap());
         sent
     }
 

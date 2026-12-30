@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT e.received_id AS \"received!\", e.created_at AS \"since: OffsetDateTime\", r.content\n           FROM early_reactions e JOIN received r ON r.id = e.received_id\n           WHERE e.chat_id = ? AND e.event = ? ORDER BY e.received_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "received!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "early_reactions",
+            "name": "received_id"
+          }
+        }
+      },
+      {
+        "name": "since: OffsetDateTime",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "early_reactions",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "content",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "received",
+            "name": "content"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "abc4c25de68d574ddd8a13fdff3a40c5b072b27f4c735790a96da740bba47867"
+}

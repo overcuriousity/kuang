@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "DELETE FROM thumbs WHERE received_id =\n                       (SELECT id FROM received WHERE event = ? AND chat_id = ? AND sender = ?) RETURNING run_id",
+  "query": "DELETE FROM thumbs WHERE event = ?\n                   AND EXISTS (SELECT 1 FROM received r WHERE r.id = thumbs.received_id AND r.chat_id = ? AND r.sender = ?)\n                 RETURNING run_id",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "9be7881bde793e7ac67d6a9449617ea0e3ae237b7f8e47986b11578a72558357"
+  "hash": "48647bb493ae9039ba61d1deb09a5ce5f57ce6ddb918e31f5dee7e4708f1514c"
 }

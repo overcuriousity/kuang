@@ -415,6 +415,13 @@ impl Homeserver {
         self.inner.lock().unwrap().confirm = confirm;
     }
 
+    /// As what a text was sent.
+    pub fn event_of(&self, body: &str) -> Option<String> {
+        let inner = self.inner.lock().unwrap();
+        let sent = inner.sent.values().find(|sent| sent["content"]["body"] == body)?;
+        Some(sent["id"].as_str().unwrap().to_owned())
+    }
+
     /// What was sent to rooms: the room and the content.
     pub fn sent(&self) -> Vec<(String, Value)> {
         let inner = self.inner.lock().unwrap();

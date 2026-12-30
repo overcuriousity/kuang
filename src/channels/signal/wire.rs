@@ -260,12 +260,16 @@ struct Reacted {
 }
 
 impl Reacted {
+    /// Of the message that it is at.
+    fn author(&self) -> Person {
+        Person::new(self.target_author_uuid.as_ref(), self.target_author_number.as_ref())
+    }
+
     /// Nothing for one at a message of somebody else. Each person has one at a message, so any other emoji has taken the
     /// place of a thumb.
     fn reaction(&self, people: &People) -> Option<Reaction> {
-        let author = Person::new(self.target_author_uuid.as_ref(), self.target_author_number.as_ref());
         let to = self.target_sent_timestamp.to_string();
-        people.is_kuang(&author).then(|| match Reaction::thumb(&self.emoji).filter(|_| !self.is_remove) {
+        people.is_kuang(&self.author()).then(|| match Reaction::thumb(&self.emoji).filter(|_| !self.is_remove) {
             Some(up) => Reaction::Given { to, up },
             None => Reaction::Taken { to },
         })
@@ -310,7 +314,7 @@ struct Group {
 /// Of what it depends whether a message is for Kuang, as long as the directory may have given the PNI for it.
 pub(super) struct Doubt {
     pub sender: Option<String>,
-    /// Somebody is mentioned who may be Kuang.
+    /// Somebody who may be Kuang is mentioned, or has written what a reaction is at.
     pub is_perhaps_for_kuang: bool,
 }
 
@@ -322,9 +326,13 @@ impl Doubt {
 }
 
 impl Data {
+    fn reacted(&self) -> Option<Reacted> {
+        serde_json::from_value(self.reaction.clone()?).ok()
+    }
+
     /// What somebody has said with an emoji of a message of Kuang.
     fn reaction(&self, people: &People) -> Option<Reaction> {
-        serde_json::from_value::<Reacted>(self.reaction.clone()?).ok()?.reaction(people)
+        self.reacted()?.reaction(people)
     }
 
     /// A reaction, a change or an answer to a story asks Kuang for nothing.
@@ -354,29 +362,33 @@ impl Envelope {
 
     /// Nothing if it is clear whom the message is from and for.
     pub fn doubt(&self, people: &People) -> Option<Doubt> {
-        let data = self.data_message.as_ref().filter(|data| data.is_message())?;
+        let data = self.data_message.as_ref()?;
         let sender = self.sender();
+        let reacted = data.reacted();
         let has_text = data.message.as_ref().is_some_and(|text| !text.trim().is_empty());
-        if people.is_kuang(&sender) || !has_text && data.attachments.as_ref().is_none_or(Vec::is_empty) {
+        let has_content = has_text || data.attachments.as_ref().is_some_and(|files| !files.is_empty());
+        if people.is_kuang(&sender) || reacted.is_none() && !(data.is_message() && has_content) {
             return None;
         }
         let is_known = people.listed(&sender).is_some();
         if !is_known && (sender.number.is_some() || !people.is_anybody_unseen()) {
             return None;
         }
+        if data.group_info.as_ref().is_some_and(|group| !people.groups.contains(&group.group_id)) {
+            return None;
+        }
+        // Whom it has to be about to be for Kuang. In a chat with one person each message is.
+        let about: Option<Vec<Person>> = match &reacted {
+            Some(reacted) => Some(vec![reacted.author()]),
+            None => data.group_info.is_some().then(|| self.mentioned().collect()),
+        };
         let mut is_perhaps_for_kuang = false;
-        if let Some(group) = &data.group_info {
-            if !people.groups.contains(&group.group_id) {
+        if let Some(about) = about.filter(|about| !about.iter().any(|person| people.is_kuang(person))) {
+            let may_be_kuang =
+                |person: &Person| person.number.is_none() && person.aci.is_some() && people.listed(person).is_none();
+            is_perhaps_for_kuang = about.iter().any(may_be_kuang);
+            if people.seen.contains(&people.account) || !is_perhaps_for_kuang {
                 return None;
-            }
-            if !self.mentioned().any(|person| people.is_kuang(&person)) {
-                let may_be_kuang = |person: Person| {
-                    person.number.is_none() && person.aci.is_some() && people.listed(&person).is_none()
-                };
-                is_perhaps_for_kuang = self.mentioned().any(may_be_kuang);
-                if people.seen.contains(&people.account) || !is_perhaps_for_kuang {
-                    return None;
-                }
             }
         }
         let sender = if is_known { None } else { Some(sender.aci?) };

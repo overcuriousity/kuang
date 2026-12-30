@@ -1172,6 +1172,14 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
         ("last_sender", "SELECT sender FROM received"),
         ("drop_unsent", "ended_at = ?\n         WHERE chat_id = ? AND kind = 'answer'"),
         ("was_sent", "OR part > 0"),
+        ("given_thumb", "OR EXISTS (SELECT 1 FROM outbox o WHERE o.chat_id = c.id"),
+        ("known_reaction", "'$.reaction') IS NOT NULL"),
+        ("undone", "AND event = ?2 AND chat_id = ?1 AND sender = ?3"),
+        ("undone_thumb", "DELETE FROM thumbs WHERE received_id ="),
+        ("taken_thumb", "DELETE FROM thumbs WHERE event ="),
+        ("newest_thumb", "AS \"up: bool\" FROM thumbs WHERE run_id"),
+        ("is_unfinished", "AS \"is_unfinished!: bool\""),
+        ("early_reactions", "FROM early_reactions e"),
     ];
     let f = fixture().await;
     let mut found = Vec::new();
@@ -1185,6 +1193,7 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
         for (.., step) in plan {
             // There are as many chats as people, and these indexes have only what is open.
             let few = format!("{step} ").starts_with("SCAN c ")
+                || step == "SCAN CONSTANT ROW"
                 || ["INDEX received_new", "INDEX outbox_open", "INDEX runs_open"].iter().any(|i| step.contains(i));
             assert!(!step.starts_with("SCAN") || few, "{name}: {step}");
             // From some number on, which is most of the table when the chat has been quiet for long.

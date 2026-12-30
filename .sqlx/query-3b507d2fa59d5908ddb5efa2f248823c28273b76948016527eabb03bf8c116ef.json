@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO early_reactions (received_id, chat_id, event, created_at) VALUES (?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "3b507d2fa59d5908ddb5efa2f248823c28273b76948016527eabb03bf8c116ef"
+}
