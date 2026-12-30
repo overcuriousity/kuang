@@ -54,7 +54,7 @@ impl Toolbox {
         let quote = view.as_ref().and_then(|view| valid::quoted_in(quote, &view.messages));
         let quote = quote.map(|words| self.redactor.clean_hidden(&words));
         let judged = match &view {
-            Some(view) if caller.outside => self.is_planted(&content, view).await,
+            Some(view) if caller.outside && !caller.is_approved => self.is_planted(&content, view).await,
             _ => None,
         };
         let now = OffsetDateTime::now_utc();
@@ -66,12 +66,18 @@ impl Toolbox {
             content,
             source: if is_worker { Source::Worker } else { Source::Chat },
             // A page can come with words that the user did say, but that have nothing to do with what it wants saved.
-            stated: quote.is_some() && (!caller.outside || judged.as_ref().is_some_and(Judged::clears)),
+            stated: quote.is_some()
+                && (!caller.outside || caller.is_approved || judged.as_ref().is_some_and(Judged::clears)),
             outside: caller.outside,
             quote,
             asked: Some(Asked { run: caller.run, message: caller.message, call: caller.call.to_owned() }),
         };
-        Ok(ToolOutput::done(match self.store.add_judged_memory(memory, judged.as_ref(), now).await? {
+        let added = if caller.is_approved {
+            self.store.add_approved_memory(memory, now).await?
+        } else {
+            self.store.add_judged_memory(memory, judged.as_ref(), now).await?
+        };
+        Ok(ToolOutput::done(match added {
             Added::New(memory) => saved(&memory),
             Added::Known(Memory { id, .. }) => format!("Memory {id} says that already."),
         }))

@@ -39,6 +39,8 @@ const LONGEST_AGO: Duration = Duration::days(90);
 const LONGEST_WAIT: Duration = Duration::DAY;
 /// On one day.
 const MOST_DRAFTS: u32 = 20;
+/// Runs that judges are asked about, also on one day. Most work is worth no skill, and each no costs a request too.
+const MOST_JUDGED: u32 = 100;
 /// Of the runs before that a judge is shown.
 const MOST_EARLIER: usize = 5;
 /// Of the skills that are there.
@@ -95,7 +97,9 @@ impl Drafts {
         if self.parts.store.drafts_of_day(now).await? >= MOST_DRAFTS {
             return Ok(None);
         }
-        if let Some(runs) = self.group(now).await? {
+        if self.parts.store.judged_of_day(now).await? < MOST_JUDGED
+            && let Some(runs) = self.group(now).await?
+        {
             return Ok(Some(Step::Ask(Group {
                 owner: self.parts.owner.clone(),
                 runs,

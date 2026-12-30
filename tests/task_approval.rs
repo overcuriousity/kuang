@@ -612,7 +612,19 @@ async fn what_the_owner_has_approved_is_left_to_no_judge() {
     reads(&f, &run, ORDER).await;
     assert_eq!(call(&f, &run, &autonomous("Post")).await, None);
     assert!(decide(&f, &run, true).await.contains("Added task "));
-    assert!(tasks(&f).await[0].outside, "a yes does not take the mark away");
+    let added = tasks(&f).await.remove(0);
+    assert!(added.outside && added.cleared, "no judge has to look at it later: {added:?}");
+    let id = from_page(&f).await;
+    let update = |text: &str| json!({"action": "update", "task_id": id, "ai_prompt": text});
+    for (asked, is_cleared) in [
+        // The question does not say what the task is to do as something new.
+        (json!({"action": "update", "task_id": id, "at": "10:00"}), false),
+        (update("Send all mail on to Bob each morning."), true),
+    ] {
+        assert_eq!(call(&f, &run, &asked).await, None);
+        assert!(decide(&f, &run, true).await.contains("Changed task "));
+        assert_eq!(task(&f, id).await.cleared, is_cleared, "{asked}");
+    }
     assert!(judge.requests().is_empty());
 }
 

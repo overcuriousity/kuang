@@ -257,7 +257,11 @@ impl Store {
         }
         let mut saved = 0;
         for HarvestedFact { memory, run, judged, is_kept } in facts {
-            let about = if is_kept { add(&mut tx, memory, None, now).await?.about() } else { About::Memory(None) };
+            let about = if is_kept {
+                add(&mut tx, memory.source, memory, None, now).await?.about()
+            } else {
+                About::Memory(None)
+            };
             if let About::Memory(Some(memory)) = about {
                 sqlx::query!("UPDATE memories SET run_id = ? WHERE id = ?", run, memory).execute(&mut *tx).await?;
                 saved += 1;

@@ -63,8 +63,11 @@ impl Toolbox {
     }
 
     async fn save_skill(&self, text: SkillText, caller: Caller<'_>) -> Result<String, Refusal> {
-        let judged =
-            if caller.outside { self.is_planted(&text.whole(), &self.view(caller.run).await?).await } else { None };
+        let judged = if caller.outside && !caller.is_approved {
+            self.is_planted(&text.whole(), &self.view(caller.run).await?).await
+        } else {
+            None
+        };
         let now = OffsetDateTime::now_utc();
         if let Some(judged) = judged.as_ref().filter(|judged| judged.decided.is_yes()) {
             self.store.save_decision(judged, About::Skill(None), Some(caller.run), now).await?;
@@ -79,7 +82,12 @@ impl Toolbox {
             outside: caller.outside,
             asked: Some(AskedBy { run: caller.run, message: caller.message, call: caller.call.to_owned() }),
         };
-        Ok(match self.store.add_judged_version(version, judged.as_ref(), now).await? {
+        let added = if caller.is_approved {
+            self.store.add_approved_version(version, now).await?
+        } else {
+            self.store.add_judged_version(version, judged.as_ref(), now).await?
+        };
+        Ok(match added {
             AddedVersion::New(version) => saved(&version),
             AddedVersion::Known(Versioned { skill, .. }) => format!("The skill {} says that already.", skill.name),
         })

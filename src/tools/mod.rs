@@ -18,8 +18,9 @@ mod web;
 pub mod workers;
 
 use std::borrow::Cow;
-use std::collections::HashSet;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use oc_kit::OcError;
 use regex::Regex;
@@ -60,8 +61,8 @@ pub struct Toolbox {
     store: Store,
     /// Asks the backends of the role `checks`.
     decider: Arc<Decider>,
-    /// The runs for which a judge gave no answer. Their next calls are not to wait for it again.
-    unjudged: Mutex<HashSet<i64>>,
+    /// How long runs that go on have waited for judges.
+    waited: Mutex<HashMap<i64, Duration>>,
     search: Arc<Search>,
     sandbox: Sandbox,
     files: Files,
@@ -105,6 +106,11 @@ impl Toolbox {
         &self.sandbox
     }
 
+    /// To be called once the run has ended.
+    pub(crate) fn forget(&self, run: i64) {
+        self.waited.lock().unwrap_or_else(PoisonError::into_inner).remove(&run);
+    }
+
     pub fn new(
         store: Store,
         search: Arc<Search>,
@@ -144,7 +150,7 @@ impl Toolbox {
         Self {
             store,
             decider,
-            unjudged: Mutex::default(),
+            waited: Mutex::default(),
             search,
             sandbox,
             files,

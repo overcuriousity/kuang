@@ -162,6 +162,26 @@ impl Store {
         judged: Option<&Judged>,
         now: OffsetDateTime,
     ) -> Result<AddedVersion, Error> {
+        self.add_version_by(version.source, version, judged, now).await
+    }
+
+    /// As [`Store::add_version`], for a call that the owner has approved. The change is the owner's then, which clears
+    /// the version.
+    pub(crate) async fn add_approved_version(
+        &self,
+        version: NewVersion,
+        now: OffsetDateTime,
+    ) -> Result<AddedVersion, Error> {
+        self.add_version_by(Source::Owner, version, None, now).await
+    }
+
+    async fn add_version_by(
+        &self,
+        by: Source,
+        version: NewVersion,
+        judged: Option<&Judged>,
+        now: OffsetDateTime,
+    ) -> Result<AddedVersion, Error> {
         let mut tx = self.write().await?;
         if let Some(asked) = &version.asked
             && let Some(before) = saved_by(&mut tx, asked.run, asked.message, &asked.call).await?
@@ -169,7 +189,7 @@ impl Store {
             return Ok(AddedVersion::New(before));
         }
         let run = version.asked.as_ref().map(|asked| asked.run);
-        let added = add(&mut tx, version, now).await?;
+        let added = add(&mut tx, by, version, now).await?;
         if let Some(judged) = judged {
             decisions::save(&mut tx, judged, added.about(), run, now).await?;
         }
@@ -379,6 +399,7 @@ impl SkillVersion {
 /// For a transaction that saves more than the version.
 pub(super) async fn add(
     db: &mut SqliteConnection,
+    by: Source,
     new: NewVersion,
     now: OffsetDateTime,
 ) -> Result<AddedVersion, Error> {
@@ -453,7 +474,7 @@ pub(super) async fn add(
     }
     let run = new.asked.as_ref().map(|asked| asked.run);
     let what = if is_active { What::Edited } else { What::Added };
-    record(db, NewChange { what, by: new.source, run, undoes: None, now }, &items).await?;
+    record(db, NewChange { what, by, run, undoes: None, now }, &items).await?;
     versioned(db, version).await.map(AddedVersion::New)
 }
 

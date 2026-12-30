@@ -106,6 +106,18 @@ pub(crate) enum By {
     Work,
     /// Maybe a text from outside.
     Outside,
+    /// The same, but the owner was asked about it and has said yes.
+    Approved,
+}
+
+impl By {
+    fn is_outside(self) -> bool {
+        matches!(self, Self::Outside | Self::Approved)
+    }
+
+    fn is_owner(self) -> bool {
+        matches!(self, Self::Owner | Self::Approved)
+    }
 }
 
 impl Asked {
@@ -504,7 +516,7 @@ impl Toolbox {
         caller: Caller<'_>,
     ) -> Result<ToolOutput, Refusal> {
         let asked = AskedBy { run: caller.run, message: caller.message, call: caller.call.to_owned() };
-        let id = self.save_task(draft, thread, caller.outside, Some(asked), judged).await?;
+        let id = self.save_task(draft, thread, Some((asked, caller)), judged).await?;
         Ok(self.added(id).await?)
     }
 
@@ -512,18 +524,20 @@ impl Toolbox {
         &self,
         draft: Draft,
         thread: i64,
-        outside: bool,
-        asked: Option<AskedBy>,
+        asked: Option<(AskedBy, Caller<'_>)>,
         judged: Option<&JudgedTask>,
     ) -> Result<i64, Refusal> {
         if draft.mode != TaskMode::Reminder {
             self.usable_profile(draft.profile.as_deref())?;
         }
         let Draft { content, schedule, mode, prompt, profile } = draft;
+        let (outside, is_approved) =
+            asked.as_ref().map_or((false, false), |(_, caller)| (caller.outside, caller.is_approved));
+        let asked = asked.map(|(asked, _)| asked);
         let task = NewTask { thread, content, schedule, mode, prompt, profile, outside, asked };
         let (Added::New(id) | Added::Already(id)) = self
             .store
-            .add_judged_task(task, judged.map(|of| &of.judged), OffsetDateTime::now_utc(), &self.timezone)
+            .add_judged_task(task, judged.map(|of| &of.judged), is_approved, OffsetDateTime::now_utc(), &self.timezone)
             .await?;
         Ok(id)
     }
@@ -532,7 +546,7 @@ impl Toolbox {
     pub(crate) async fn add_for_user(&self, thread: i64, args: Map<String, Value>) -> Result<i64, Refusal> {
         let now = OffsetDateTime::now_utc();
         match self.read_for_user("add", None, args, now)? {
-            Asked::Add(draft) => self.save_task(draft, thread, false, None, None).await,
+            Asked::Add(draft) => self.save_task(draft, thread, None, None).await,
             Asked::List(_) | Asked::To(..) => Err(Error::Impossible.into()),
         }
     }
@@ -610,8 +624,8 @@ impl Toolbox {
     ) -> Result<ToolOutput, Refusal> {
         let task = self.task_in(thread, id, act == Act::Delete).await?;
         let by = if caller.outside {
-            By::Outside
-        } else if led_by(&self.store.run(caller.run).await?).is_none() {
+            if caller.is_approved { By::Approved } else { By::Outside }
+        } else if caller.is_approved || led_by(&self.store.run(caller.run).await?).is_none() {
             By::Owner
         } else {
             By::Work
@@ -664,16 +678,16 @@ impl Toolbox {
             (_, TaskStatus::Completed | TaskStatus::Deleted) => {
                 return Err(completed(id));
             }
-            (Act::Complete(reason), _) => ("Completed", store.complete_task(id, &reason, by == By::Outside).await?),
+            (Act::Complete(reason), _) => ("Completed", store.complete_task(id, &reason, by.is_outside()).await?),
             (Act::Pause, TaskStatus::Paused) => return already("is paused"),
             (Act::Pause, TaskStatus::Active) => ("Paused", store.pause_task(id).await?),
             (Act::Resume, TaskStatus::Active) => return already("is active"),
-            (Act::Resume, TaskStatus::Paused) if by == By::Owner => {
+            (Act::Resume, TaskStatus::Paused) if by.is_owner() => {
                 ("Resumed", store.resume_for_owner(id, now, timezone).await?)
             }
             (Act::Resume, TaskStatus::Paused) => ("Resumed", store.resume_task(id, judged, now, timezone).await?),
             (Act::Update(edit), _) => {
-                let (outside, by_owner) = (by == By::Outside, by == By::Owner);
+                let (outside, by_owner) = (by.is_outside(), by.is_owner());
                 let change = TaskChange { outside, by_owner, ..self.usable_change(edit, task, said_at)? };
                 effect = effects(&change, task);
                 ("Changed", store.change_task(id, change, judged, now, timezone).await?)

@@ -538,6 +538,40 @@ async fn a_judge_that_hangs_holds_a_chat_up_for_15_seconds_at_most() {
     assert_eq!(judge.requests().len(), 2);
 }
 
+/// Each answer is in time, but not all of them together.
+#[tokio::test]
+async fn slow_judges_have_15_seconds_for_a_whole_run() {
+    let (f, judge) = judged_by(Some("no")).await;
+    judge.follow(|_| (Duration::from_secs(6), Reply::Text(json!({"planted_1": "no"}).to_string())));
+    let run = f.send("Remember when the library opens.").await;
+    saw_outside(&f, &run).await;
+    let began = Instant::now();
+    for hour in ["ten", "eleven", "twelve", "one", "two"] {
+        save(&f, &run, &format!("The library opens at {hour}."), None).await;
+    }
+    let took = began.elapsed();
+    assert!(took > Duration::from_secs(14) && took < Duration::from_secs(17), "{took:?}");
+    assert_eq!((judge.requests().len(), decisions(&f).await.len(), memories(&f).await.len()), (3, 2, 5));
+}
+
+/// They have read it, so no judge has to, neither at once nor later.
+#[tokio::test]
+async fn a_memory_that_the_owner_has_approved_is_left_to_no_judge() {
+    let (mut f, judge) = judged_by(Some("yes")).await;
+    f.restart(|s| s.tools.extend([(TOOL.into(), Permission::Ask)]));
+    let run = f.send("I like tea. What does the page say?").await;
+    saw_outside(&f, &run).await;
+    f.server.reply(calls(&[(TOOL, json!({"entry": "The user likes tea.", "quote": "I like tea"}))]));
+    assert_eq!(f.drive(&run).await.status, RunStatus::Waiting);
+    assert!(f.engine.decide(f.waiting_step(run.id).await, true).await.unwrap());
+    f.advance(&run).await;
+    assert_eq!(f.last(&run).await.content, "Saved as memory 1.");
+    let saved = last(&f).await;
+    assert!(saved.outside && saved.stated);
+    assert!(judge.requests().is_empty());
+    assert!(!elsewhere(&f, "next", "What do I like?").await.outside);
+}
+
 #[tokio::test]
 async fn a_decision_model_that_hangs_holds_a_chat_up_once_and_the_language_model_decides() {
     let (judge, decision) = (ModelServer::start().await, ModelServer::start().await);

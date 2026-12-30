@@ -228,6 +228,16 @@ impl Store {
         .await?)
     }
 
+    /// How many runs were put to the judges on the day of `now`, or noted because none has answered.
+    pub(crate) async fn judged_of_day(&self, now: OffsetDateTime) -> Result<u32, Error> {
+        let start = now.to_offset(UtcOffset::UTC).replace_time(Time::MIDNIGHT);
+        let count = sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "count!: u32" FROM drafts WHERE julianday(created_at) >= julianday(?)"#,
+            start
+        );
+        Ok(count.fetch_one(&self.pool).await?)
+    }
+
     /// The runs that this version of a skill was drafted from.
     pub async fn drafted_from(&self, version: i64) -> Result<Vec<i64>, Error> {
         Ok(sqlx::query_scalar!(
@@ -319,7 +329,7 @@ impl Store {
                 let SkillText { name, summary, documentation } = text;
                 let outside = is_outside(&mut tx, group).await?;
                 let version = NewVersion { name, summary, documentation, source: Source::Draft, outside, asked: None };
-                match skills::add(&mut tx, version, now).await? {
+                match skills::add(&mut tx, version.source, version, now).await? {
                     AddedVersion::New(saved) => Some(saved),
                     AddedVersion::Known(_) => None,
                 }

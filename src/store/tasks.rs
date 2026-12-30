@@ -157,14 +157,16 @@ pub enum TaskFilter {
 impl Store {
     /// The task is first due after `now`. Refused when it never is.
     pub async fn add_task(&self, task: NewTask, now: OffsetDateTime, timezone: &str) -> Result<Added, Error> {
-        self.add_judged_task(task, None, now, timezone).await
+        self.add_judged_task(task, None, false, now, timezone).await
     }
 
-    /// As [`Store::add_task`], with what a judge has said about it before.
+    /// As [`Store::add_task`], with what a judge has said about it before. If the owner has approved the call, that clears
+    /// the task.
     pub(crate) async fn add_judged_task(
         &self,
         task: NewTask,
         judged: Option<&Judged>,
+        is_approved: bool,
         now: OffsetDateTime,
         timezone: &str,
     ) -> Result<Added, Error> {
@@ -182,7 +184,7 @@ impl Store {
         check_room(&mut tx, task.thread).await?;
         let next = task.schedule.as_ref().map(|schedule| next_time(schedule, now, now, timezone)).transpose()?;
         let schedule = task.schedule.as_ref().map(saved_form).transpose()?;
-        let cleared = judged.is_some_and(Judged::clears);
+        let cleared = is_approved || judged.is_some_and(Judged::clears);
         let id = sqlx::query!(
             "INSERT INTO tasks (thread_id, content, schedule, mode, prompt, profile, outside, cleared, next_at, asked_run,
                                 asked_message, asked_call, created_at)

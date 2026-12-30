@@ -467,6 +467,7 @@ impl Engine {
     }
 
     pub(super) fn send_ended(&self, run: &Run, status: RunStatus, error: Option<&str>) {
+        self.toolbox().forget(run.id);
         self.send(run, Event::Ended { status, error: error.map(str::to_owned) });
     }
 

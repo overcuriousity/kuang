@@ -14,7 +14,7 @@ use kuang::engine::prompt::WorkerTexts;
 use kuang::store::changes::Source;
 use kuang::store::index::Indexed;
 use kuang::store::skills::{AddedVersion, NewVersion, Rate, Skill, SkillVersion, Versioned};
-use kuang::store::{CheckAnswer, CheckFilter, NewWorker, Parent, Role, Run, RunStatus, Spawned, Verdict};
+use kuang::store::{CheckAnswer, CheckFilter, NewWorker, Origin, Parent, Role, Run, RunStatus, Spawned, Verdict};
 use kuang::tools::path::Event;
 use serde_json::{Value, json};
 use support::engine::{Fixture, calls, engine, engine_with, judged_by};
@@ -378,6 +378,25 @@ async fn the_owner_is_asked_about_all_of_a_skill() {
         _ => None,
     });
     assert_eq!(line.as_deref(), Some("skill: add backup; summary: How to backup; documentation: Run it."));
+}
+
+/// They have read it, so no judge has to, neither at once nor later.
+#[tokio::test]
+async fn a_skill_that_the_owner_has_approved_is_left_to_no_judge() {
+    let (mut f, judge) = judged_by(Some("yes")).await;
+    f.restart(|s| s.tools.extend([(TOOL.into(), Permission::Ask)]));
+    let run = f.send("What does the page say?").await;
+    saw_outside(&f, &run).await;
+    f.server.reply(calls(&[(TOOL, add("backup", STEPS))]));
+    assert_eq!(f.drive(&run).await.status, RunStatus::Waiting);
+    assert!(f.engine.decide(f.waiting_step(run.id).await, true).await.unwrap());
+    f.advance(&run).await;
+    assert_eq!(f.last(&run).await.content, "Saved as version 1 of the skill backup.");
+    assert!(is_marked(&f, "backup").await && judge.requests().is_empty());
+    let next = f.store.store.thread(f.store.user, Some("next"), Origin::Web).await.unwrap().id;
+    let next = f.store.store.enqueue(next, f.first("Save my files.")).await.unwrap();
+    f.server.reply(Reply::Text("Yes.".into()));
+    assert!(!f.drive(&next).await.outside);
 }
 
 #[tokio::test]

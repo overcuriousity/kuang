@@ -633,6 +633,31 @@ async fn at_most_twenty_skills_are_drafted_on_a_day() {
     assert_eq!(b.finish_at(morning + Duration::DAY).await, 1);
 }
 
+/// Most work is worth no skill, and each no costs a request too.
+#[tokio::test]
+async fn at_most_a_hundred_runs_are_put_to_the_judge_on_a_day() {
+    let b = bench().await;
+    let morning = datetime!(2026-12-10 00:00 UTC);
+    let add = "INSERT INTO drafts (status, created_at) VALUES ('nothing', ?)";
+    for _ in 0..99 {
+        for at in [morning, morning - Duration::SECOND] {
+            sqlx::query(add).bind(at).execute(&b.t.pool).await.unwrap();
+        }
+    }
+    b.judge.follow(|request| judged(request, |_| Some("no")));
+    b.run(SAVES[0]).await;
+    b.finish().await;
+    assert_eq!(b.judge.requests().len(), 1);
+    b.run("Water the tomatoes in the greenhouse").await;
+    for now in [NOW, morning + Duration::HOUR * 23] {
+        assert!(!b.job().wants_model(now).await.unwrap());
+        b.finish_at(now).await;
+    }
+    assert_eq!(b.judge.requests().len(), 1);
+    b.finish_at(morning + Duration::DAY).await;
+    assert_eq!(b.judge.requests().len(), 2);
+}
+
 #[tokio::test]
 async fn a_daily_task_gives_one_skill_at_most() {
     let b = bench().await;

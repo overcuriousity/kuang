@@ -156,6 +156,22 @@ impl Store {
         judged: Option<&Judged>,
         now: OffsetDateTime,
     ) -> Result<Added, Error> {
+        self.add_memory_by(memory.source, memory, judged, now).await
+    }
+
+    /// As [`Store::add_memory`], for a call that the owner has approved. The change is the owner's then, which clears the
+    /// memory.
+    pub(crate) async fn add_approved_memory(&self, memory: NewMemory, now: OffsetDateTime) -> Result<Added, Error> {
+        self.add_memory_by(Source::Owner, memory, None, now).await
+    }
+
+    async fn add_memory_by(
+        &self,
+        by: Source,
+        memory: NewMemory,
+        judged: Option<&Judged>,
+        now: OffsetDateTime,
+    ) -> Result<Added, Error> {
         if memory.stated && memory.outside && memory.quote.is_none() {
             return Err(Error::Impossible);
         }
@@ -166,7 +182,7 @@ impl Store {
             return Ok(Added::New(before));
         }
         let run = memory.asked.as_ref().map(|asked| asked.run);
-        let added = add(&mut tx, memory, None, now).await?;
+        let added = add(&mut tx, by, memory, None, now).await?;
         if let Some(judged) = judged {
             decisions::save(&mut tx, judged, added.about(), run, now).await?;
         }
@@ -189,7 +205,7 @@ impl Store {
             quote: None,
             asked: None,
         };
-        let added = add(&mut tx, new, Some(old), now).await?;
+        let added = add(&mut tx, new.source, new, Some(old), now).await?;
         tx.commit().await?;
         self.nudge_librarian();
         Ok(Some(added))
@@ -531,13 +547,14 @@ async fn set_compared(db: &mut SqliteConnection, beside: Beside) -> Result<(), E
 /// Within a transaction. With `old`, the new memory takes its place.
 pub(super) async fn add(
     db: &mut SqliteConnection,
+    by: Source,
     new: NewMemory,
     old: Option<Memory>,
     now: OffsetDateTime,
 ) -> Result<Added, Error> {
     let run = new.asked.as_ref().map(|asked| asked.run);
     let what = if old.is_some() { What::Edited } else { What::Added };
-    let change = NewChange { what, by: new.source, run, undoes: None, now };
+    let change = NewChange { what, by, run, undoes: None, now };
     let state = MemoryState::Active;
 
     let mut same = same_as(db, &new.content).await?;
