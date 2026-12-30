@@ -581,7 +581,7 @@ pub(super) async fn saved_by(
     }
 }
 
-async fn versioned(db: &mut SqliteConnection, version: i64) -> Result<Versioned, Error> {
+pub(super) async fn versioned(db: &mut SqliteConnection, version: i64) -> Result<Versioned, Error> {
     let version = find_version(db, version).await?.ok_or(Error::Impossible)?;
     let skill = find(db, version.skill_id).await?.ok_or(Error::Impossible)?;
     Ok(Versioned { skill, version })
@@ -667,6 +667,21 @@ fn changed(skill: &Skill, after: Standing) -> Result<Changed, Error> {
 fn changed_version(version: &SkillVersion, state: VersionState, source: Source) -> Result<Changed, Error> {
     let before = Some(written(version.standing())?);
     Ok(Changed { kind: Kind::Version, item: version.id, before, after: written(VersionStanding { state, source })? })
+}
+
+/// What rejecting this version changes, which gives way to the one before it that can be in use, if there is one. Nothing
+/// if it is not the one in use.
+pub(super) async fn rejected(
+    db: &mut SqliteConnection,
+    skill: i64,
+    version: i64,
+) -> Result<Option<Vec<Changed>>, Error> {
+    let Some(skill) = find(db, skill).await?.filter(Skill::is_active) else { return Ok(None) };
+    let Some(current) = skill.current.as_ref().filter(|current| current.id == version) else { return Ok(None) };
+    let versions = versions_of(db, skill.id).await?;
+    let before = versions.iter().find(|of| of.version < current.version && of.state == VersionState::Approved);
+    let after = Standing { version_id: before.map(|version| version.id), ..skill.standing() };
+    Ok(Some(vec![changed_version(current, VersionState::Rejected, current.source)?, changed(&skill, after)?]))
 }
 
 fn written(standing: impl Serialize) -> Result<Value, Error> {

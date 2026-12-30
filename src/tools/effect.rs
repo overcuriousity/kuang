@@ -143,6 +143,12 @@ fn in_full(task: &Task, timezone: &str) -> String {
     text.trim_end_matches('.').to_owned()
 }
 
+/// What a task does, for a judge.
+pub(crate) fn told_to_judge(task: &Task, timezone: &str) -> String {
+    let work = Effect::Resumes(task.clone()).work();
+    work.map_or_else(|| flat(&task.content), |work| work.told(timezone))
+}
+
 /// Who has led to the run besides the owner. Nothing if the owner alone has.
 pub(super) fn led_by(run: &Run) -> Option<&'static str> {
     Some(match (run.kind == RunKind::Worker, run.is_unasked(), run.outside) {

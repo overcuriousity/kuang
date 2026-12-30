@@ -8,5 +8,6 @@ pub mod harvest;
 pub mod librarian;
 pub mod merge;
 pub mod search;
+pub mod unjudged;
 pub mod valid;
 pub mod words;

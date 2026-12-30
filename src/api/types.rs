@@ -765,7 +765,7 @@ pub(super) struct ChecksView {
 }
 
 impl From<Checks> for ChecksView {
-    fn from(Checks { answers, workers, correct }: Checks) -> Self {
+    fn from(Checks { answers, workers, correct, .. }: Checks) -> Self {
         Self { answers, workers, correct }
     }
 }

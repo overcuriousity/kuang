@@ -370,7 +370,7 @@ fn example() -> toml::Table {
 fn the_example_shows_the_settings_of_the_checks_with_their_defaults() {
     let app = &example()["app"];
     let keys: Vec<&str> = app["checks"].as_table().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["answers", "correct", "workers"]);
+    assert_eq!(keys, ["answers", "correct", "learned", "workers"]);
     assert!(app["roles"].get("checks").is_some());
     let shown: Settings = app.clone().try_into().unwrap();
     assert_eq!(shown.checks, Checks::default());

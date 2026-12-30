@@ -1,6 +1,6 @@
 pub mod args;
 pub mod defs;
-mod effect;
+pub(crate) mod effect;
 mod files;
 mod html;
 pub mod invented;

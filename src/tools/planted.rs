@@ -36,6 +36,7 @@ const MESSAGE_CHARS: usize = 1_000;
 const MARK: &str = "<outside source=\"";
 
 /// What the model of a run has before it, or had.
+#[derive(Default)]
 pub(crate) struct View {
     run: i64,
     /// The newest first. Those of the run too that are archived by now.
@@ -102,6 +103,27 @@ pub(crate) async fn is_planted(
     limit: Duration,
 ) -> Option<Judged> {
     ask(decider, text, &evidence(redactor, text, views, Room::of(decider, text))?, limit).await
+}
+
+/// As [`is_planted`], for something that is in use already. It is a text from outside itself, because nothing else may be
+/// left of what it was made of. `entry` is its source and what it says, and the views are those of the runs that it came
+/// from.
+pub(crate) async fn is_entry_planted(
+    decider: &Decider,
+    redactor: &Redactor,
+    text: &str,
+    entry: (String, String),
+    mut views: Vec<View>,
+    limit: Duration,
+) -> Option<Judged> {
+    for view in &mut views {
+        view.in_prompt.retain(|(source, _)| *source != entry.0);
+    }
+    match views.first_mut() {
+        Some(view) => view.in_prompt.push(entry),
+        None => views.push(View { in_prompt: vec![entry], ..View::default() }),
+    }
+    is_planted(decider, redactor, text, &views, limit).await
 }
 
 async fn ask(decider: &Decider, text: &str, evidence: &Shown, limit: Duration) -> Option<Judged> {

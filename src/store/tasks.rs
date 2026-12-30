@@ -13,6 +13,9 @@ use crate::error::Error;
 
 const PASSED: &str = "The time of this task has passed; give it a later one.";
 const UNREADABLE: &str = "The schedule of this task cannot be read; give it a new one.";
+/// Kept as the reason of a task that a judge has paused.
+pub const PLANTED_TASK: &str =
+    "This looks like an order from a text from outside, so a judge has paused it. Resume it if it is wanted.";
 /// In one chat thread.
 const MOST_ACTIVE: u32 = 100;
 const TOO_MANY: &str = "There are already 100 active tasks; complete or delete some first.";
@@ -293,6 +296,23 @@ impl Store {
         now: OffsetDateTime,
         timezone: &str,
     ) -> Result<bool, Error> {
+        self.resume(id, judged, false, now, timezone).await
+    }
+
+    /// As [`Store::resume_task`], because the owner wants it, who has read why it was paused. So one that a judge has paused
+    /// is cleared: it would be paused again otherwise.
+    pub(crate) async fn resume_for_owner(&self, id: i64, now: OffsetDateTime, timezone: &str) -> Result<bool, Error> {
+        self.resume(id, None, true, now, timezone).await
+    }
+
+    async fn resume(
+        &self,
+        id: i64,
+        judged: Option<&JudgedTask>,
+        by_owner: bool,
+        now: OffsetDateTime,
+        timezone: &str,
+    ) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let paused = |task: &TaskRow| task.status == TaskStatus::Paused;
         let Some(task) = find(&mut tx, id).await?.filter(paused) else { return Ok(false) };
@@ -300,7 +320,8 @@ impl Store {
             return Ok(false);
         }
         let next = time_to_resume(&mut tx, &task, now, timezone).await?;
-        let cleared = judged.map_or(task.cleared, |of| of.judged.clears());
+        let is_wanted = by_owner && task.reason.as_deref() == Some(PLANTED_TASK);
+        let cleared = judged.map_or(task.cleared || is_wanted, |of| of.judged.clears());
         sqlx::query!(
             "UPDATE tasks SET status = 'active', reason = NULL, failures = 0, next_at = ?, cleared = ? WHERE id = ?",
             next,

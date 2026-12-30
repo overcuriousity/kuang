@@ -42,7 +42,7 @@ impl DerefMut for Running {
 
 /// For the tests that count what the model is asked, or that queue its replies one by one. Without
 /// it the checks are on, and so are the jobs of the librarian that ask a model.
-pub const UNCHECKED: &str = "[app.checks]\nanswers = false\nworkers = false\n\
+pub const UNCHECKED: &str = "[app.checks]\nanswers = false\nworkers = false\nlearned = false\n\
     [app.memory]\nharvest = false\nmerge = false\n[app.skills]\ndraft = false\n";
 
 pub struct Server {

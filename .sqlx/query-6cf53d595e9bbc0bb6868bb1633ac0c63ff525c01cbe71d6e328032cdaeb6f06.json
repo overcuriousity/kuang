@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM tasks t\n               WHERE status = 'active' AND outside AND NOT cleared\n                 AND NOT EXISTS (SELECT 1 FROM unanswered WHERE about = 'task' AND item = t.id\n                                   AND julianday(again_at) > julianday(?))\n               ORDER BY id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6cf53d595e9bbc0bb6868bb1633ac0c63ff525c01cbe71d6e328032cdaeb6f06"
+}

@@ -28,6 +28,8 @@ pub enum Source {
     Import,
     /// Of changes only: it has decided about what waited for the owner.
     Update,
+    /// Of changes only: it has rejected what a text from outside had ordered.
+    Judge,
 }
 
 impl Source {
@@ -35,7 +37,7 @@ impl Source {
     pub(super) fn is_automatic(self) -> bool {
         match self {
             Self::Owner | Self::Chat | Self::Worker | Self::Import => false,
-            Self::Harvest | Self::Merge | Self::Draft | Self::Dream | Self::Update => true,
+            Self::Harvest | Self::Merge | Self::Draft | Self::Dream | Self::Update | Self::Judge => true,
         }
     }
 }
@@ -111,6 +113,10 @@ pub(super) struct NewChange {
 impl NewChange {
     pub(super) fn by_owner(what: What, now: OffsetDateTime) -> Self {
         Self { what, by: Source::Owner, run: None, undoes: None, now }
+    }
+
+    pub(super) fn by_judge(what: What, now: OffsetDateTime) -> Self {
+        Self { what, by: Source::Judge, run: None, undoes: None, now }
     }
 
     pub(super) fn by_update(what: What, now: OffsetDateTime) -> Self {

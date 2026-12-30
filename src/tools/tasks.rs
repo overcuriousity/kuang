@@ -668,6 +668,9 @@ impl Toolbox {
             (Act::Pause, TaskStatus::Paused) => return already("is paused"),
             (Act::Pause, TaskStatus::Active) => ("Paused", store.pause_task(id).await?),
             (Act::Resume, TaskStatus::Active) => return already("is active"),
+            (Act::Resume, TaskStatus::Paused) if by == By::Owner => {
+                ("Resumed", store.resume_for_owner(id, now, timezone).await?)
+            }
             (Act::Resume, TaskStatus::Paused) => ("Resumed", store.resume_task(id, judged, now, timezone).await?),
             (Act::Update(edit), _) => {
                 let (outside, by_owner) = (by == By::Outside, by == By::Owner);

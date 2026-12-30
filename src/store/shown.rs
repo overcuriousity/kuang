@@ -83,29 +83,25 @@ impl Store {
     }
 
     /// Those of these memories, each as its number and text, that may say what a text from outside wants: they have its
-    /// mark, no judge that was shown all such texts has said that it did not order them, and the owner has neither approved nor edited them, which
-    /// takes reading them. One that a merge has made is cleared if all were that it was made of.
+    /// mark, no judge that was shown all such texts has said that it did not order them, and the owner has neither approved nor edited them nor
+    /// brought them back after a judge had rejected them, which takes reading them. One that a merge has made is cleared too
+    /// if all were that it was made of.
     pub(crate) async fn uncleared_among(&self, memories: &[i64]) -> Result<Vec<(i64, String)>, Error> {
         let memories = Json(memories);
         let rows = sqlx::query!(
-            r#"WITH RECURSIVE known(item) AS (
-                 SELECT read.item FROM changed read JOIN changes c ON c.id = read.change_id
-                 WHERE read.kind = 'memory' AND c.by = 'owner' AND c.what IN ('added','edited','approved')
-                   AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = c.id)),
-               origin(memory, item) AS (
-                 SELECT value, value FROM json_each(?) WHERE value NOT IN known
+            r#"WITH RECURSIVE origin(memory, item) AS (
+                 SELECT value, value FROM json_each(?)
+                 WHERE NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = value)
                  UNION
                  SELECT o.memory, part.item FROM origin o
                  JOIN changed made ON made.kind = 'memory' AND made.item = o.item AND made.before IS NULL
                  JOIN changes c ON c.id = made.change_id AND c.what = 'merged'
                  JOIN changed part ON part.change_id = c.id AND part.kind = 'memory' AND part.item <> o.item
-                 WHERE part.item NOT IN known)
+                 WHERE NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = part.item))
                SELECT m.id AS "id!", m.content FROM memories m
                WHERE m.outside AND m.id IN (
                  SELECT o.memory FROM origin o JOIN memories source ON source.id = o.item
-                 WHERE source.outside AND source.source <> 'merge'
-                   AND NOT EXISTS (SELECT 1 FROM decisions WHERE question = 'planted' AND about = 'memory'
-                                     AND item = source.id AND answer = 'no' AND NOT left_out))
+                 WHERE source.outside AND source.source <> 'merge')
                ORDER BY m.id"#,
             memories
         );

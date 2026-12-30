@@ -16,6 +16,7 @@ use super::draft::{DraftParts, Drafts};
 use super::embed::{Embedder, sentence};
 use super::harvest::{Harvest, HarvestParts};
 use super::merge::{MergeParts, Merges};
+use super::unjudged::{Unjudged, UnjudgedParts};
 use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
 use crate::error::Error;
@@ -145,6 +146,16 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
     let kinds = kinds(settings);
     // First, so that the others find all of it in its place.
     let mut jobs = vec![boxed(LeftWaiting::new(store.clone()))];
+    if settings.checks.learned {
+        jobs.push(boxed(Unjudged::new(UnjudgedParts {
+            store: store.clone(),
+            decider: parts.decider.clone(),
+            redactor: parts.redactor.clone(),
+            timezone: settings.timezone.clone(),
+            memories: settings.memory.enabled,
+            skills: settings.skills.enabled,
+        })));
+    }
     if kinds.contains(&Indexed::Message) {
         jobs.push(boxed(Messages::new(store.clone(), &settings.owner)));
     }

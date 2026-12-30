@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM memories m\n                   WHERE state = 'active' AND outside AND NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = m.id)\n                     AND NOT EXISTS (SELECT 1 FROM unanswered WHERE about = 'memory' AND item = m.id\n                                       AND julianday(again_at) > julianday(?))",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e1df196620460796d4bc764714b1db77517faf7979770c68bcf56e52783aad22"
+}

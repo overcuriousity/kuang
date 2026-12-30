@@ -673,6 +673,13 @@ fn changed(memory: &Memory, after: Standing) -> Result<Changed, Error> {
     Ok(Changed { kind: Kind::Memory, item: memory.id, before, after: written(after)? })
 }
 
+/// What rejecting this memory changes. Nothing if it is not active.
+pub(super) async fn rejected(db: &mut SqliteConnection, id: i64) -> Result<Option<Changed>, Error> {
+    let active = |memory: &Memory| memory.state == MemoryState::Active;
+    let Some(memory) = find(db, id).await?.filter(active) else { return Ok(None) };
+    changed(&memory, Standing { state: MemoryState::Rejected, ..memory.standing() }).map(Some)
+}
+
 fn replaced(memory: &Memory, by: i64) -> Result<Changed, Error> {
     changed(memory, Standing { state: MemoryState::Replaced, replaced_by: Some(by), ..memory.standing() })
 }

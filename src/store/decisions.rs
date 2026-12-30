@@ -20,7 +20,7 @@ pub enum About {
 }
 
 impl About {
-    fn parts(self) -> (&'static str, Option<i64>, Option<i64>) {
+    pub(super) fn parts(self) -> (&'static str, Option<i64>, Option<i64>) {
         match self {
             Self::Memory(item) => ("memory", item, None),
             Self::Skill(item) => ("skill", item, None),

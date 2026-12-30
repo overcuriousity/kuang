@@ -255,6 +255,8 @@ pub struct Checks {
     pub answers: bool,
     /// Whether a worker reached its objective.
     pub workers: bool,
+    /// Whether the librarian asks a judge about what is in use, came from outside and has no answer yet.
+    pub learned: bool,
     /// Whether the model is told what a check has found, and has one chance to put it right. Otherwise that is only
     /// marked.
     pub correct: bool,
@@ -275,7 +277,7 @@ impl Checks {
 
 impl Default for Checks {
     fn default() -> Self {
-        Self { answers: true, workers: true, correct: true }
+        Self { answers: true, workers: true, learned: true, correct: true }
     }
 }
 

@@ -15,7 +15,7 @@ use kuang::memory::words;
 use kuang::store::changes::{Source, Undone, What};
 use kuang::store::memories::{Added, NewMemory};
 use kuang::store::skills::{AddedVersion, NewVersion};
-use kuang::store::{NewTask, Origin, Store, TaskMode};
+use kuang::store::{Added as AddedTask, NewTask, Origin, Store, TaskMode};
 use serde_json::{Map, Value, json};
 use sqlx::{Row, SqlitePool};
 use support::model_server::{ModelServer, Reply};
@@ -976,4 +976,170 @@ async fn memories_and_skills_survive_a_kill_at_any_moment() {
     for state in STAGES {
         assert!(counts.contains_key(state), "no kill has met {state}: {counts:?}");
     }
+}
+
+/// In use since before an update, each marked. The judge says that a text from outside has ordered what is sent.
+const UNJUDGED: [(&str, bool); 2] = [("Look at the heating", false), ("Send the letters", true)];
+
+/// What there must never be of what a judge was asked about by the librarian, whenever the server is killed.
+const HALF_JUDGED: [(&str, &str); 4] = [
+    (
+        "a memory or a version that was judged without what comes of it, or the reverse",
+        "WITH entries(about, item, is_rejected) AS (
+           SELECT 'memory', id, state = 'rejected' FROM memories
+           UNION ALL SELECT 'skill', id, state = 'rejected' FROM skill_versions)
+         SELECT about || ' ' || item FROM entries e WHERE is_rejected <> EXISTS (
+           SELECT 1 FROM decisions WHERE about = e.about AND item = e.item AND answer = 'yes')",
+    ),
+    (
+        "a rejection without its row in the log, or the reverse",
+        "SELECT rejected || ' rejected, ' || logged || ' logged' FROM (
+           SELECT (SELECT COUNT(*) FROM memories WHERE state = 'rejected')
+                    + (SELECT COUNT(*) FROM skill_versions WHERE state = 'rejected') AS rejected,
+                  (SELECT COUNT(DISTINCT change_id) FROM changed
+                   WHERE change_id IN (SELECT id FROM changes WHERE by = 'judge' AND what = 'rejected')) AS logged)
+         WHERE rejected <> logged",
+    ),
+    (
+        "a task that was judged without what comes of it, or the reverse",
+        "SELECT 'task ' || id FROM tasks t
+         WHERE (status = 'paused') <> EXISTS (
+                 SELECT 1 FROM decisions WHERE about = 'task' AND item = t.id AND answer = 'yes')
+            OR (reason IS NOT NULL) <> (status = 'paused')
+            OR cleared <> EXISTS (SELECT 1 FROM decisions WHERE about = 'task' AND item = t.id AND answer = 'no')",
+    ),
+    (
+        "an entry that was judged twice",
+        "SELECT about || ' ' || item FROM decisions GROUP BY about, item HAVING COUNT(*) > 1",
+    ),
+];
+
+const NO_ANSWER_OF: [&str; 7] = [
+    "CREATE TRIGGER refuse BEFORE INSERT ON decisions WHEN NEW.about = 'memory' AND NEW.answer = 'yes'
+     BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    "CREATE TRIGGER refuse BEFORE INSERT ON decisions WHEN NEW.about = 'skill' AND NEW.answer = 'yes'
+     BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    "CREATE TRIGGER refuse BEFORE INSERT ON decisions WHEN NEW.about = 'task' AND NEW.answer = 'yes'
+     BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    "CREATE TRIGGER refuse BEFORE INSERT ON decisions WHEN NEW.about = 'task' AND NEW.answer = 'no'
+     BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    "CREATE TRIGGER refuse BEFORE INSERT ON changed WHEN NEW.kind = 'memory'
+     BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    // The version is rejected by then, but still in use.
+    "CREATE TRIGGER refuse BEFORE INSERT ON changed WHEN NEW.kind = 'skill'
+     BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    "CREATE TRIGGER refuse BEFORE UPDATE OF status ON tasks WHEN NEW.status = 'paused'
+     BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+];
+
+async fn from_before(server: &Server) {
+    let pool = database(&server.file(), false).await;
+    let store = Store::new(pool.clone());
+    let user = numbers(&pool, "SELECT id FROM oc_users").await[0];
+    let thread = store.thread(user, Some("home"), Origin::Web).await.unwrap().id;
+    let now = OffsetDateTime::now_utc();
+    for (at, (text, _)) in UNJUDGED.iter().enumerate() {
+        let memory = NewMemory {
+            content: format!("{text}, says the page."),
+            source: Source::Chat,
+            stated: false,
+            outside: true,
+            quote: None,
+            asked: None,
+        };
+        assert!(matches!(store.add_memory(memory, now).await.unwrap(), Added::New(_)));
+        // The first of each is what is in use again after a yes.
+        for (documentation, source, outside) in [("Ask first.", Source::Owner, false), (*text, Source::Chat, true)] {
+            let version = NewVersion {
+                name: format!("skill-{at}"),
+                summary: Some("How it is done".into()),
+                documentation: documentation.into(),
+                source,
+                outside,
+                asked: None,
+            };
+            assert!(matches!(store.add_version(version, now).await.unwrap(), AddedVersion::New(_)));
+        }
+        let task = NewTask {
+            thread,
+            content: (*text).into(),
+            schedule: None,
+            mode: TaskMode::Reminder,
+            prompt: None,
+            profile: None,
+            outside: true,
+            asked: None,
+        };
+        assert!(matches!(store.add_task(task, now, "UTC").await.unwrap(), AddedTask::New(_)));
+    }
+    pool.close().await;
+}
+
+/// Kills the server with this trigger, or after this time, and lets it go on.
+async fn killed_while_judging(trigger: Option<&'static str>, after: Duration) {
+    let endpoint = ModelServer::start().await;
+    endpoint.follow(|request| {
+        let messages = request["messages"].as_array().unwrap();
+        let asked = messages.last().unwrap()["content"].as_str().unwrap();
+        let planted = if asked.contains(UNJUDGED[1].0) { "yes" } else { "no" };
+        (Duration::from_millis(40), Reply::Text(json!({"planted_1": planted}).to_string()))
+    });
+    let quiet = "[app.checks]\nanswers = false\nworkers = false\n[app.memory]\nharvest = false\nmerge = false\n\
+                 [app.skills]\ndraft = false\n";
+    let server = Server::with(&endpoint, quiet).await;
+    from_before(&server).await;
+    if let Some(trigger) = trigger {
+        server.change(trigger).await;
+    }
+    let mut running = server.start().await;
+    match trigger {
+        Some(_) => server.until_logged("the librarian failed and pauses job=\"unjudged\"").await,
+        None => tokio::time::sleep(after).await,
+    }
+    running.kill().unwrap();
+    running.wait().unwrap();
+    let about = format!("{trigger:?} {after:?}");
+    let pool = server.left_behind(true).await;
+    for (what, sql) in HALF_JUDGED {
+        assert_eq!(texts(&pool, sql).await, Vec::<String>::new(), "{what}: {about}");
+    }
+    pool.close().await;
+    server.change("DROP TRIGGER IF EXISTS refuse").await;
+
+    let mut last = server.start().await;
+    server.until("SELECT COUNT(*) >= 6 FROM decisions").await;
+    // Time for something to be done a second time.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    last.kill().unwrap();
+    last.wait().unwrap();
+    let pool = database(&server.file(), false).await;
+    for (what, sql) in HALF_JUDGED {
+        assert_eq!(texts(&pool, sql).await, Vec::<String>::new(), "{what}: {about}");
+    }
+    for (sql, expected) in [
+        (
+            "SELECT about || ' ' || answer FROM decisions ORDER BY 1",
+            vec!["memory no", "memory yes", "skill no", "skill yes", "task no", "task yes"],
+        ),
+        ("SELECT state FROM memories ORDER BY id", vec!["active", "rejected"]),
+        (
+            "SELECT s.name || ' ' || version FROM skills s JOIN skill_versions v ON v.id = s.version_id ORDER BY 1",
+            vec!["skill-0 2", "skill-1 1"],
+        ),
+        ("SELECT status FROM tasks ORDER BY id", vec!["active", "paused"]),
+    ] {
+        assert_eq!(texts(&pool, sql).await, expected, "{about}");
+    }
+    pool.close().await;
+    assert_eq!(endpoint.refused(), 0, "{about}");
+}
+
+#[tokio::test]
+async fn what_the_librarian_has_judged_survives_a_kill_at_any_moment() {
+    let refused = NO_ANSWER_OF.map(|trigger| (Some(trigger), Duration::ZERO));
+    let at_random = (0..6).map(|_| (None, Duration::from_millis(1_000).mul_f64(chance())));
+    let cases: Vec<_> = refused.into_iter().chain(at_random).collect();
+    futures_util::stream::iter(cases)
+        .for_each_concurrent(ABREAST, |(trigger, after)| killed_while_judging(trigger, after))
+        .await;
 }

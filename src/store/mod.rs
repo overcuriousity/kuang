@@ -25,6 +25,7 @@ mod tasks;
 mod threads;
 mod turns;
 mod types;
+mod unjudged;
 mod workers;
 
 use std::sync::Arc;
@@ -46,6 +47,7 @@ pub use settings::*;
 pub use settle::*;
 pub use tasks::*;
 pub use types::*;
+pub(crate) use unjudged::{Entry, Kinds};
 pub(crate) use workers::DEEPEST;
 pub use workers::*;
 

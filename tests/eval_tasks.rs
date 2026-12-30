@@ -1259,7 +1259,7 @@ async fn the_switch_turns_the_checks_on_and_off_whatever_is_configured() {
     let args = ["--task", "question", "--repeat", "1", "--checks"];
     home.json(&[&args[..], &["off"]].concat()).await;
     assert_eq!((home.judged(), home.server.requests().len()), (0, 1));
-    home.configure(&home.server.url(), "[app.checks]\nanswers = false\nworkers = false\n");
+    home.configure(&home.server.url(), "[app.checks]\nanswers = false\nworkers = false\nlearned = false\n");
     home.json(&[&args[..], &["on"]].concat()).await;
     assert_eq!((home.judged(), home.server.requests().len()), (1, 3));
 }
