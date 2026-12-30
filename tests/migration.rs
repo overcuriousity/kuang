@@ -18,6 +18,7 @@ const FIRST_OF_STAGE_TWO: i64 = 20_261_227_000_000;
 const FIRST_OF_STAGE_THREE: i64 = 20_261_228_000_000;
 const FIRST_OF_STAGE_FOUR: i64 = 20_261_229_000_000;
 const FIRST_OF_STAGE_FIVE: i64 = 20_261_230_000_000;
+const FIRST_OF_STAGE_SIX: i64 = 20_270_104_000_000;
 
 /// The database as the server left it that had only the migrations before `first`, which are `count`.
 async fn before(dir: &std::path::Path, first: i64, count: usize) -> SqlitePool {
@@ -395,6 +396,9 @@ async fn every_reference_names_a_table_that_is_there() {
 
     let found: BTreeSet<_> = found.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())).collect();
     let expected = [
+        ("acts", "change_id", "changes"),
+        ("asked_runs", "run_id", "runs"),
+        ("cases", "run_id", "runs"),
         ("changed", "change_id", "changes"),
         ("changes", "run_id", "runs"),
         ("changes", "undoes", "changes"),
@@ -408,6 +412,7 @@ async fn every_reference_names_a_table_that_is_there() {
         ("draft_runs", "draft_id", "drafts"),
         ("draft_runs", "run_id", "runs"),
         ("drafts", "version_id", "skill_versions"),
+        ("effects", "run_id", "runs"),
         ("evidence", "step_id", "steps"),
         ("files", "message_id", "messages"),
         ("files", "step_id", "steps"),
@@ -438,6 +443,8 @@ async fn every_reference_names_a_table_that_is_there() {
         ("tasks", "thread_id", "threads"),
         ("thread_settings", "thread_id", "threads"),
         ("threads", "user_id", "oc_users"),
+        ("verdicts", "message_id", "messages"),
+        ("verdicts", "run_id", "runs"),
         ("worker_needs", "needs", "workers"),
         ("worker_needs", "run_id", "workers"),
         ("workers", "parent_run", "runs"),
@@ -505,4 +512,126 @@ async fn a_task_from_before_is_judged_with_the_conversation_that_gave_it_its_tex
     let sql = "SELECT content_run, prompt_run FROM tasks ORDER BY id";
     let runs: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(sql).fetch_all(&pool).await.unwrap();
     assert_eq!(runs, [(Some(1), Some(1)), (Some(1), None), (None, None), (None, None)]);
+}
+
+#[tokio::test]
+async fn a_stage_five_database_keeps_everything_and_each_verdict_gets_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = before(dir.path(), FIRST_OF_STAGE_SIX, 11).await;
+    let alice = add_user(&pool, "alice").await;
+    let statements = format!(
+        r#"
+        INSERT INTO threads (id, user_id, name, origin, created_at, updated_at) VALUES
+          (3, {alice}, 'garden', 'web', '', ''), (4, {alice}, 'Worker', 'worker', '', '');
+        INSERT INTO runs (id, thread_id, kind, status, verdict, created_at, ended_at) VALUES
+          (1, 3, 'chat', 'done', 'met', 'a1', 'b1'), (2, 3, 'chat', 'failed', 'not_met', 'a2', NULL),
+          (3, 3, 'chat', 'done', 'unknown', 'a3', 'b3'), (4, 3, 'notice', 'done', 'not_met', 'a4', 'b4'),
+          (5, 4, 'worker', 'done', 'met', 'a5', 'b5'), (6, 4, 'worker', 'done', 'met', 'a6', 'b6'),
+          (7, 4, 'worker', 'failed', 'unknown', 'a7', 'b7'), (8, 4, 'worker', 'done', 'blocked', 'a8', 'b8'),
+          (9, 4, 'worker', 'running', 'not_met', 'a9', NULL), (10, 4, 'worker', 'done', 'unknown', 'a10', 'b10'),
+          (11, 4, 'worker', 'done', 'blocked', 'a11', 'b11');
+        INSERT INTO messages (id, thread_id, run_id, role, content, created_at) VALUES (21, 4, 5, 'assistant', 'x', '');
+        INSERT INTO steps (id, run_id, seq, kind, status, name, input, started_at) VALUES
+          (50, 5, 1, 'check', 'done', 'answer', '{{}}', ''), (51, 5, 2, 'check', 'done', 'answer', '{{}}', ''),
+          (60, 6, 1, 'check', 'done', 'answer', '{{}}', ''), (70, 7, 1, 'check', 'done', 'answer', '{{}}', ''),
+          (90, 9, 1, 'check', 'done', 'answer', '{{}}', ''), (91, 9, 2, 'check', 'done', 'answer', '{{}}', ''),
+          (100, 10, 1, 'check', 'done', 'answer', '{{}}', ''), (110, 11, 1, 'check', 'done', 'answer', '{{}}', '');
+        INSERT INTO evidence VALUES (1, 50, 'x');
+        INSERT INTO checks (id, user_id, run_id, step_id, message_id, question, wording, evidence_id, outside, answer,
+                            judge, backend, decision_model, mark, marked_at, created_at) VALUES
+          (50, {alice}, 5, 50, 21, 'objective', 'w', 1, 0, 'not_met', 'language', 'local', NULL, 'blocked', 'm50', 'c50'),
+          (51, {alice}, 5, 51, 21, 'objective', 'w', 1, 0, 'met', 'language', 'local', 'kev', NULL, NULL, 'c51'),
+          (60, {alice}, 6, 60, 21, 'objective', 'w', 1, 0, 'not_met', 'decision', NULL, 'kev', 'met', 'm60', 'c60'),
+          (70, {alice}, 7, 70, 21, 'objective', 'w', 1, 0, 'met', 'language', 'local', NULL, 'met', 'm70', 'c70'),
+          (90, {alice}, 9, 90, 21, 'objective', 'w', 1, 0, 'met', 'language', 'local', NULL, NULL, NULL, 'c90'),
+          (91, {alice}, 9, 91, 21, 'objective', 'v', 1, 0, 'not_met', 'language', 'local', NULL, NULL, NULL, 'c91'),
+          (100, {alice}, 10, 100, 21, 'objective', 'w', 1, 0, 'met', 'language', 'local', NULL, NULL, NULL, 'c100'),
+          (110, {alice}, 11, 110, 21, 'objective', 'w', 1, 0, 'unknown', NULL, 'local', NULL, 'blocked', 'm110', 'c110');
+        INSERT INTO memories (id, content, sameness, state, source, run_id, outside, created_at) VALUES
+          (31, 'Moss.', 'moss.', 'active', 'chat', 1, 1, '');
+        INSERT INTO skills VALUES (41, 'water', 'active', NULL, '');
+        INSERT INTO skill_versions (id, skill_id, version, state, source, outside, summary, documentation, created_at)
+          VALUES (42, 41, 1, 'approved', 'chat', 1, 'Water.', 'Do.', '');
+        INSERT INTO shown (run_id, kind, item, place) VALUES (1, 'memory', 31, 0);
+        INSERT INTO decisions (question, wording, about, item, judge, kind, answer, created_at) VALUES
+          ('planted', 'w', 'memory', 31, 'm', 'language', 'no', '');
+        INSERT INTO unanswered (about, item, again_at) VALUES ('skill', 42, '');
+        INSERT INTO changes (id, what, by, run_id, created_at) VALUES
+          (1, 'added', 'chat', 1, 'x'), (2, 'edited', 'owner', NULL, 'x'), (3, 'rejected', 'judge', 2, 'x'),
+          (4, 'approved', 'update', NULL, 'x'), (5, 'merged', 'merge', NULL, 'x'), (6, 'added', 'draft', 5, 'x'),
+          (7, 'deleted', 'owner', NULL, 'x');
+        WITH RECURSIVE n(i) AS (SELECT 8 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+          INSERT INTO changes (id, what, by, undoes, created_at) SELECT i, 'undone', 'owner', i - 1, 'x' FROM n;
+        INSERT INTO changed (change_id, kind, item, before, after)
+          SELECT id, CASE id % 3 WHEN 0 THEN 'memory' WHEN 1 THEN 'skill' ELSE 'version' END, id % 7, NULL, '{{"n":1}}'
+          FROM changes;
+        "#
+    );
+    sqlx::raw_sql(AssertSqlSafe(statements)).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM runs_to_index").execute(&pool).await.unwrap();
+    let mut old = Vec::new();
+    for table in ["runs", "steps", "checks", "changes", "memories", "skill_versions", "decisions"] {
+        let columns = columns(&pool, table).await;
+        old.push((table, rows(&pool, table, &columns).await, columns));
+    }
+    let logged = async |pool: &SqlitePool| -> Vec<String> {
+        let sql = "SELECT json_array(change_id, kind, item, before, after) FROM changed ORDER BY 1";
+        sqlx::query_scalar(sql).fetch_all(pool).await.unwrap()
+    };
+    let cleared = async |pool: &SqlitePool| -> (Vec<i64>, Vec<i64>) {
+        let ids = async |sql: &'static str| sqlx::query_scalar(sql).fetch_all(pool).await.unwrap();
+        (ids("SELECT id FROM uncleared_versions").await, ids("SELECT id FROM cleared_memories").await)
+    };
+    let (old_log, old_cleared, old_indexes) = (logged(&pool).await, cleared(&pool).await, indexes(&pool).await);
+    assert_eq!((old_log.len(), &old_cleared), (3000, &(vec![42], vec![31])));
+    pool.close().await;
+
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+
+    for (table, old, columns) in old {
+        assert_eq!(rows(&pool, table, &columns).await, old, "{table}");
+    }
+    assert!(logged(&pool).await == old_log);
+    assert_eq!(cleared(&pool).await, old_cleared);
+    assert!(old_indexes.is_subset(&indexes(&pool).await));
+    let given: Vec<(i64, String, String, Option<String>, String)> =
+        sqlx::query_as("SELECT run_id, source, verdict, judge, created_at FROM verdicts ORDER BY run_id, source")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let given: Vec<_> =
+        given.iter().map(|(run, by, verdict, judge, at)| (*run, &**by, &**verdict, judge.as_deref(), &**at)).collect();
+    let expected = [
+        (1, "owner", "met", None, "b1"),
+        (2, "owner", "not_met", None, "a2"),
+        // No judge is asked about a report, so only the owner can have said that.
+        (4, "owner", "not_met", None, "b4"),
+        (5, "model", "met", Some("local w"), "c51"),
+        (6, "model", "not_met", Some("kev w"), "c60"),
+        (6, "owner", "met", None, "m60"),
+        // Without a check that says so, nobody knows which model it was.
+        (8, "model", "blocked", None, "b8"),
+        (9, "model", "not_met", Some("local v"), "c91"),
+        (11, "owner", "blocked", None, "m110"),
+    ];
+    assert_eq!(given, expected);
+    let sources: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, verdict_source FROM runs WHERE verdict_source IS NOT NULL ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let sources: Vec<_> = sources.iter().map(|(run, source)| (*run, source.as_str())).collect();
+    let counting = [(1, "owner"), (2, "owner"), (4, "owner"), (5, "model"), (6, "owner"), (8, "model"), (9, "model")];
+    assert_eq!(sources, [&counting[..], &[(11, "owner")]].concat());
+    let withheld: Vec<bool> = sqlx::query_scalar("SELECT withheld FROM shown").fetch_all(&pool).await.unwrap();
+    assert_eq!(withheld, [false]);
+    let noted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs_to_index").fetch_one(&pool).await.unwrap();
+    assert_eq!(noted, 0, "no verdict has changed");
+    assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&pool).await.unwrap().is_empty());
+
+    let sql = "INSERT INTO changes (what, by, created_at) VALUES ('edited', 'regulator', '')";
+    let change = sqlx::query(sql).execute(&pool).await.unwrap().last_insert_rowid();
+    assert_eq!(change, 3001);
+    let sql = "INSERT INTO changed (change_id, kind, item, after) VALUES (?, 'task', 1, '{}')";
+    sqlx::query(sql).bind(change).execute(&pool).await.unwrap();
 }

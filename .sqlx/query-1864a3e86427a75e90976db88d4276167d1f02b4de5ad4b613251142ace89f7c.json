@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR REPLACE INTO verdicts (run_id, source, verdict, judge, message_id, created_at)\n             VALUES (?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "1864a3e86427a75e90976db88d4276167d1f02b4de5ad4b613251142ace89f7c"
+}

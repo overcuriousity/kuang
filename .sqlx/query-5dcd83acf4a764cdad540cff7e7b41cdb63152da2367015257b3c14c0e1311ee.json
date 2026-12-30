@@ -1,0 +1,81 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.answer AS \"answer: Verdict\", c.mark AS \"mark: Verdict\", c.wording,\n                  CASE c.judge WHEN 'decision' THEN c.decision_model ELSE c.backend END AS \"judge: String\",\n                  c.created_at AS \"created_at: OffsetDateTime\", c.marked_at AS \"marked_at: OffsetDateTime\"\n           FROM steps s JOIN checks c ON c.step_id = s.id JOIN runs r ON r.id = s.run_id\n           WHERE s.run_id = ? AND c.question = 'objective' AND r.status NOT IN ('failed','cancelled','skipped')\n           ORDER BY s.seq DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "answer: Verdict",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "answer"
+          }
+        }
+      },
+      {
+        "name": "mark: Verdict",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "mark"
+          }
+        }
+      },
+      {
+        "name": "wording",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "wording"
+          }
+        }
+      },
+      {
+        "name": "judge: String",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "marked_at: OffsetDateTime",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "marked_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "5dcd83acf4a764cdad540cff7e7b41cdb63152da2367015257b3c14c0e1311ee"
+}

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT source AS \"source: VerdictSource\", verdict AS \"verdict: Verdict\" FROM verdicts WHERE run_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "source: VerdictSource",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "verdicts",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "name": "verdict: Verdict",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "verdicts",
+            "name": "verdict"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "26c03eb48049513339640c921dfb692c1d1c33ce6787e26fd0f0360eb0fc44d2"
+}

@@ -67,6 +67,18 @@ pub enum Verdict {
     Unknown,
 }
 
+/// Whose word a verdict is. The first one has the most authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub enum VerdictSource {
+    Owner,
+    /// Code could compare the result with what was asked for.
+    Code,
+    /// What the owner wrote next says it.
+    FollowUp,
+    Model,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]

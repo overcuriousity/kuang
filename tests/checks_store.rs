@@ -606,7 +606,7 @@ async fn no_question_about_checks_reads_through_the_table() {
         ("marked_checks", "wording = ? AND mark IS NOT NULL"),
         ("checks_in", "FROM steps s CROSS JOIN checks c"),
         ("check_counts", "COUNT(mark)"),
-        ("take_verdict", "SELECT COALESCE(c.mark, c.answer)"),
+        ("take_verdicts", "c.mark AS \"mark: Verdict\""),
         ("mark_check", "FROM checks WHERE id = ? AND user_id"),
         ("is_result_judged", "FROM checks WHERE message_id = ? AND question"),
         ("keep_verdict_of_result", "AS given_up"),

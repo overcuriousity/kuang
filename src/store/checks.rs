@@ -12,7 +12,10 @@ use sqlx::types::Json;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 
-use super::{NewMessage, Run, RunStatus, StepEnd, StepStatus, Store, Verdict, may_have_run, messages, runs};
+use super::{
+    NewMessage, Run, RunStatus, StepEnd, StepStatus, Store, Verdict, VerdictSource, may_have_run, messages, runs,
+    verdicts,
+};
 use crate::engine::context::has_marks;
 use crate::error::Error;
 
@@ -326,7 +329,7 @@ impl Store {
                 sqlx::query!("UPDATE messages SET correction = 1 WHERE id = ?", message).execute(&mut *tx).await?;
             }
             // The user can have rated the answer while it was checked, and another one now takes its place.
-            sqlx::query!("UPDATE runs SET verdict = 'unknown' WHERE id = ?", judged.run).execute(&mut *tx).await?;
+            verdicts::forget(&mut tx, judged.run).await?;
         }
         let mut shown: Vec<(String, i64)> = Vec::new();
         for check in checks {
@@ -378,7 +381,7 @@ impl Store {
             if worker.rows_affected() == 0 {
                 return Err(Error::Impossible);
             }
-            take_verdict(&mut tx, judged.run).await?;
+            take_verdicts(&mut tx, judged.run).await?;
         }
         tx.commit().await?;
         self.courier_nudge.nudge();
@@ -525,7 +528,7 @@ impl Store {
         if check.question == Question::Objective {
             let run = runs::find(&mut tx, check.run_id).await?.ok_or(Error::Impossible)?;
             if run.status != RunStatus::Done || is_result_judged(&mut tx, &run).await? {
-                take_verdict(&mut tx, run.id).await?;
+                take_verdicts(&mut tx, run.id).await?;
             }
         }
         tx.commit().await?;
@@ -787,8 +790,7 @@ pub(super) async fn keep_verdict_of_result(db: &mut SqliteConnection, run: &Run)
     .await?;
     let reason = last.map(|last| last.given_up.unwrap_or_else(|| NOT_CHECKED.to_owned()));
     sqlx::query!("UPDATE workers SET reason = ? WHERE run_id = ?", reason, run.id).execute(&mut *db).await?;
-    sqlx::query!("UPDATE runs SET verdict = 'unknown' WHERE id = ?", run.id).execute(db).await?;
-    Ok(())
+    verdicts::forget(db, run.id).await
 }
 
 async fn is_result_judged(db: &mut SqliteConnection, run: &Run) -> Result<bool, Error> {
@@ -803,17 +805,26 @@ async fn is_result_judged(db: &mut SqliteConnection, run: &Run) -> Result<bool, 
     Ok(judged.is_some())
 }
 
-/// The one of the last answer that was judged, as the owner says or otherwise the judge. A run that ended without a
-/// result has none.
-async fn take_verdict(db: &mut SqliteConnection, run: i64) -> Result<(), Error> {
-    sqlx::query!(
-        "UPDATE runs SET verdict = (SELECT COALESCE(c.mark, c.answer) FROM steps s JOIN checks c ON c.step_id = s.id
-                                    WHERE s.run_id = runs.id AND c.question = 'objective'
-                                    ORDER BY s.seq DESC LIMIT 1)
-         WHERE id = ? AND status NOT IN ('failed','cancelled','skipped')",
+/// Those of the last answer that was judged: what the judge says of it, and what the owner says. A run that ended without
+/// a result has none.
+async fn take_verdicts(db: &mut SqliteConnection, run: i64) -> Result<(), Error> {
+    let Some(last) = sqlx::query!(
+        r#"SELECT c.answer AS "answer: Verdict", c.mark AS "mark: Verdict", c.wording,
+                  CASE c.judge WHEN 'decision' THEN c.decision_model ELSE c.backend END AS "judge: String",
+                  c.created_at AS "created_at: OffsetDateTime", c.marked_at AS "marked_at: OffsetDateTime"
+           FROM steps s JOIN checks c ON c.step_id = s.id JOIN runs r ON r.id = s.run_id
+           WHERE s.run_id = ? AND c.question = 'objective' AND r.status NOT IN ('failed','cancelled','skipped')
+           ORDER BY s.seq DESC LIMIT 1"#,
         run
     )
-    .execute(db)
-    .await?;
+    .fetch_optional(&mut *db)
+    .await?
+    else {
+        return Ok(());
+    };
+    let judge = last.judge.map(|model| format!("{model} {}", last.wording));
+    let (model, owner) = (VerdictSource::Model, VerdictSource::Owner);
+    verdicts::judge(db, run, model, Some(last.answer), judge.as_deref(), None, last.created_at).await?;
+    verdicts::judge(db, run, owner, last.mark, None, None, last.marked_at.unwrap_or(last.created_at)).await?;
     Ok(())
 }

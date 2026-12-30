@@ -9,6 +9,7 @@ use super::messages::{self, insert};
 use super::threads::touch;
 use super::{
     CallResult, NewMessage, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, Usage, Verdict,
+    VerdictSource, verdicts,
 };
 use crate::error::Error;
 
@@ -175,24 +176,30 @@ impl Store {
     /// the one that has answered and is still being checked. False when there is none, and when its answer is being
     /// corrected: the user has that one before them, but it is not the last word.
     pub async fn rate_last_run(&self, thread: i64, verdict: Verdict) -> Result<bool, Error> {
-        let done = sqlx::query!(
-            "UPDATE runs SET verdict = ?1 WHERE id = (
-               SELECT MAX(id) FROM runs r WHERE thread_id = ?2 AND EXISTS (SELECT 1 FROM steps WHERE run_id = r.id)
-               AND (status IN ('done','failed','cancelled') OR (status IN ('running','waiting') AND (
-                 EXISTS (SELECT 1 FROM steps WHERE run_id = r.id AND corrected)
-                 OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages
-                     WHERE thread_id = ?2 AND run_id = r.id ORDER BY id DESC LIMIT 1)))))
-             AND (status IN ('done','failed','cancelled')
-                  OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages
-                      WHERE thread_id = ?2 AND run_id = runs.id ORDER BY id DESC LIMIT 1))",
-            verdict,
+        let mut tx = self.write().await?;
+        let Some(rated) = sqlx::query!(
+            r#"SELECT id AS "id!" FROM runs WHERE id = (
+                 SELECT MAX(id) FROM runs r WHERE thread_id = ?1 AND EXISTS (SELECT 1 FROM steps WHERE run_id = r.id)
+                 AND (status IN ('done','failed','cancelled') OR (status IN ('running','waiting') AND (
+                   EXISTS (SELECT 1 FROM steps WHERE run_id = r.id AND corrected)
+                   OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages
+                       WHERE thread_id = ?1 AND run_id = r.id ORDER BY id DESC LIMIT 1)))))
+               AND (status IN ('done','failed','cancelled')
+                    OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages
+                        WHERE thread_id = ?1 AND run_id = runs.id ORDER BY id DESC LIMIT 1))"#,
             thread
         )
-        .execute(&self.pool)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(false);
+        };
+        let now = OffsetDateTime::now_utc();
+        verdicts::judge(&mut tx, rated.id, VerdictSource::Owner, Some(verdict), None, None, now).await?;
+        tx.commit().await?;
         // A confirmed run can be one to learn from.
         self.nudge_librarian();
-        Ok(done.rows_affected() == 1)
+        Ok(true)
     }
 
     /// How many steps of this kind for this call ended with `output` since a call with this id last had an answer. Some
@@ -637,10 +644,20 @@ impl Store {
         if !status.has_ended() {
             return Err(Error::Impossible);
         }
+        let Some(open) = find(&mut tx, run).await? else {
+            return Ok(false);
+        };
+        // Before the status, so that no run counts as confirmed for a moment by a verdict that it does not keep. If it
+        // has ended already, none of this is committed.
+        if status != RunStatus::Done {
+            sqlx::query!("UPDATE workers SET reason = NULL WHERE run_id = ?", run).execute(&mut *tx).await?;
+            verdicts::forget(&mut tx, run).await?;
+        } else if open.kind == RunKind::Worker {
+            keep_verdict_of_result(&mut tx, &open).await?;
+        }
         let now = OffsetDateTime::now_utc();
         let Some(ended) = sqlx::query!(
-            r#"UPDATE runs SET status = ?1, error = ?2, ended_at = ?3,
-                               verdict = CASE ?1 WHEN 'done' THEN verdict ELSE 'unknown' END
+            r#"UPDATE runs SET status = ?1, error = ?2, ended_at = ?3
                WHERE id = ?4 AND ((status = 'held' AND ?1 <> 'done')
                                   OR (status IN ('queued','running','waiting') AND ?1 <> 'skipped'))
                RETURNING thread_id, outside AS "outside: bool""#,
@@ -654,11 +671,6 @@ impl Store {
         else {
             return Ok(false);
         };
-        if status != RunStatus::Done {
-            sqlx::query!("UPDATE workers SET reason = NULL WHERE run_id = ?", run).execute(&mut *tx).await?;
-        } else if let Some(worker) = find(&mut tx, run).await?.filter(|run| run.kind == RunKind::Worker) {
-            keep_verdict_of_result(&mut tx, &worker).await?;
-        }
         let mut running = sqlx::query_scalar!(
             r#"SELECT call_id AS "call_id!" FROM steps
                WHERE run_id = ? AND kind = 'tool' AND status = 'started' AND ended_at IS NULL AND call_id IS NOT NULL"#,

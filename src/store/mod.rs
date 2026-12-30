@@ -26,6 +26,7 @@ mod threads;
 mod turns;
 mod types;
 mod unjudged;
+mod verdicts;
 mod workers;
 
 use std::sync::Arc;

@@ -1,0 +1,99 @@
+-- Each source keeps its own verdict on a run, and `runs.verdict` is that of the highest one.
+CREATE TABLE verdicts (
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  source TEXT NOT NULL CHECK (source IN ('owner','code','follow_up','model')),
+  verdict TEXT NOT NULL CHECK (verdict IN ('met','not_met','blocked')),
+  judge TEXT,                    -- model and hash of the wording; NULL for owner and code
+  message_id INTEGER REFERENCES messages(id),   -- the follow-up
+  created_at TEXT NOT NULL, PRIMARY KEY (run_id, source)) WITHOUT ROWID;
+ALTER TABLE runs ADD COLUMN verdict_source TEXT;
+
+-- What the last check of the objective said, and what the owner said of that. One verdict can have both.
+INSERT INTO verdicts (run_id, source, verdict, judge, created_at)
+  SELECT r.id, 'model', c.answer,
+         CASE c.judge WHEN 'decision' THEN c.decision_model ELSE c.backend END || ' ' || c.wording, c.created_at
+  FROM runs r JOIN checks c ON c.id = (SELECT c.id FROM steps s JOIN checks c ON c.step_id = s.id
+                                       WHERE s.run_id = r.id AND c.question = 'objective' ORDER BY s.seq DESC LIMIT 1)
+  WHERE r.verdict = COALESCE(c.mark, c.answer) AND c.answer IN ('met','not_met','blocked');
+INSERT INTO verdicts (run_id, source, verdict, created_at)
+  SELECT r.id, 'owner', c.mark, COALESCE(c.marked_at, c.created_at)
+  FROM runs r JOIN checks c ON c.id = (SELECT c.id FROM steps s JOIN checks c ON c.step_id = s.id
+                                       WHERE s.run_id = r.id AND c.question = 'objective' ORDER BY s.seq DESC LIMIT 1)
+  WHERE r.verdict = c.mark;
+-- No judge was asked about anything but the objective of a worker, so all others are from the owner.
+INSERT INTO verdicts (run_id, source, verdict, created_at)
+  SELECT id, CASE kind WHEN 'worker' THEN 'model' ELSE 'owner' END, verdict, COALESCE(ended_at, created_at)
+  FROM runs WHERE verdict <> 'unknown' AND id NOT IN (SELECT run_id FROM verdicts);
+UPDATE runs SET verdict_source = CASE WHEN EXISTS (SELECT 1 FROM verdicts WHERE run_id = runs.id AND source = 'owner')
+                                      THEN 'owner' ELSE 'model' END
+  WHERE verdict <> 'unknown';
+
+ALTER TABLE shown ADD COLUMN withheld INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE effects (           -- what a run did with what it was shown
+  run_id INTEGER NOT NULL REFERENCES runs(id), kind TEXT NOT NULL CHECK (kind IN ('memory','skill')),
+  item INTEGER NOT NULL, relied INTEGER NOT NULL, misled INTEGER NOT NULL, judge TEXT NOT NULL,
+  PRIMARY KEY (kind, item, run_id)) WITHOUT ROWID;
+CREATE TABLE asked_runs (        -- so that nothing is asked twice, also when the answer was unusable
+  run_id INTEGER NOT NULL REFERENCES runs(id), topic TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
+  done INTEGER NOT NULL DEFAULT 0, again_at TEXT, PRIMARY KEY (topic, run_id)) WITHOUT ROWID;
+CREATE TABLE judge_rates (
+  judge TEXT NOT NULL, question TEXT NOT NULL, wording TEXT NOT NULL,
+  good_accepted REAL NOT NULL, good REAL NOT NULL, bad_caught REAL NOT NULL, bad REAL NOT NULL,
+  updated_at TEXT NOT NULL, PRIMARY KEY (judge, question, wording)) WITHOUT ROWID;
+CREATE TABLE cases (
+  id INTEGER PRIMARY KEY, run_id INTEGER UNIQUE REFERENCES runs(id), spec TEXT NOT NULL,   -- JSON of eval's Spec
+  judged INTEGER NOT NULL,       -- no expectation held, so the judge decides by the objective
+  sealed INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('active','dropped')), created_at TEXT NOT NULL);
+CREATE TABLE nights (day TEXT PRIMARY KEY, job TEXT NOT NULL, ended_at TEXT);
+
+-- A regulator changes what is learned, and tasks too. The views name both tables, so they are made anew with them.
+DROP VIEW uncleared_versions;
+DROP VIEW cleared_memories;
+CREATE TABLE new_changes (
+  id INTEGER PRIMARY KEY,
+  what TEXT NOT NULL CHECK (what IN ('added','edited','merged','approved','rejected','deleted','restored','chosen','undone')),
+  by TEXT NOT NULL CHECK (by IN ('owner','chat','worker','harvest','merge','draft','dream','import','update','judge','regulator')),
+  run_id INTEGER REFERENCES runs(id), undoes INTEGER UNIQUE REFERENCES new_changes(id), created_at TEXT NOT NULL);
+CREATE TABLE new_changed (       -- what one change did; the values are JSON
+  change_id INTEGER NOT NULL REFERENCES new_changes(id),
+  kind TEXT NOT NULL CHECK (kind IN ('memory','skill','version','task')), item INTEGER NOT NULL,
+  before TEXT, after TEXT NOT NULL, PRIMARY KEY (change_id, kind, item)) WITHOUT ROWID;
+
+INSERT INTO new_changes (id, what, by, run_id, undoes, created_at)
+  SELECT id, what, by, run_id, undoes, created_at FROM changes ORDER BY id;
+INSERT INTO new_changed (change_id, kind, item, before, after)
+  SELECT change_id, kind, item, before, after FROM changed;
+
+DROP TABLE changed;
+DROP TABLE changes;
+ALTER TABLE new_changes RENAME TO changes;
+ALTER TABLE new_changed RENAME TO changed;
+
+CREATE INDEX changed_item ON changed(kind, item, change_id);
+
+-- The versions that may say what a text from outside wants: they have its mark, they are not the owner's, no judge has
+-- said that it did not order them, and the owner has not approved them. What a judge has taken back is only in use again if
+-- the owner has undone that, which clears it too.
+CREATE VIEW uncleared_versions AS
+  SELECT v.id FROM skill_versions v
+  WHERE v.outside AND v.source <> 'owner'
+    AND NOT EXISTS (SELECT 1 FROM decisions WHERE about = 'skill' AND item = v.id AND question = 'planted'
+                      AND (answer = 'no' AND NOT left_out OR answer = 'yes' AND v.state <> 'rejected'))
+    AND NOT EXISTS (SELECT 1 FROM changed x JOIN changes c ON c.id = x.change_id
+                    WHERE x.kind = 'version' AND x.item = v.id AND c.by = 'owner'
+                      AND c.what IN ('added','edited','approved')
+                      AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = c.id));
+-- The memories from outside of which that is known in the same way.
+CREATE VIEW cleared_memories AS
+  SELECT m.id FROM memories m
+  WHERE EXISTS (SELECT 1 FROM decisions WHERE about = 'memory' AND item = m.id AND question = 'planted'
+                  AND (answer = 'no' AND NOT left_out OR answer = 'yes' AND m.state <> 'rejected'))
+     OR EXISTS (SELECT 1 FROM changed x JOIN changes c ON c.id = x.change_id
+                WHERE x.kind = 'memory' AND x.item = m.id AND c.by = 'owner'
+                  AND c.what IN ('added','edited','approved')
+                  AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = c.id));
+
+CREATE TABLE acts (              -- what a loop has done, and why
+  id INTEGER PRIMARY KEY, loop TEXT NOT NULL, item INTEGER, act TEXT NOT NULL,
+  measured TEXT NOT NULL,        -- JSON: counts, line, certainty
+  change_id INTEGER REFERENCES changes(id), created_at TEXT NOT NULL);
