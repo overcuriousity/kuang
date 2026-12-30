@@ -45,6 +45,11 @@ const BICYCLE: &str = "The user has a bicycle.";
 const CANOE: &str = "The user has a canoe.";
 const MENDS: [&str; 2] = ["1. Look for the hole.", "1. Look for the hole.\n2. Glue it."];
 
+/// Two that a model has failed with twice before the update: it says that both are needed, and fails to write one sentence.
+const CELLOS: [&str; 2] = ["The user plays the cello.", "The user has a cello from 1890."];
+/// Work that a model has failed with twice before the update, and does a third time.
+const BINDING: &str = "Bind the pages of the old atlas";
+
 /// The first is there and paused, and the chat adds the second and changes that then.
 const TASKS: [&str; 2] = ["1 active Read the meter", "2 active Bleed the radiator again"];
 
@@ -63,19 +68,25 @@ const FACTS: [(&str, &str); 7] = [
 ];
 
 /// How two memories relate of which the first is given first. Of all others the model says that they are different.
-const RELATIONS: [(&str, &str, &str); 3] =
-    [(DOG, BELLO, "both_needed"), (NURSE_IN_BONN, NURSE, "first_says_all"), (RIVER, CITY, "first_says_all")];
+const RELATIONS: [(&str, &str, &str); 4] = [
+    (DOG, BELLO, "both_needed"),
+    (NURSE_IN_BONN, NURSE, "first_says_all"),
+    (RIVER, CITY, "first_says_all"),
+    (CELLOS[0], CELLOS[1], "both_needed"),
+];
 
 /// Every memory there is in the end.
-const MEMORIES: [&str; 14] = [
+const MEMORIES: [&str; 16] = [
     "active The heating of the user is checked in May.",
     "active The radiator key is in the blue box.",
     "active The user has a bicycle.",
     "active The user has a canoe.",
+    "active The user has a cello from 1890.",
     "active The user has a dog called Bello, who is 7 years old.",
     "active The user likes black tea.",
     "active The user likes green tea.",
     "active The user lives in Bonn near the river.",
+    "active The user plays the cello.",
     "active The user sings in a choir on Fridays.",
     "active The user works as a nurse at a hospital in Bonn.",
     "replaced The dog of the user, Bello, is 7 years old.",
@@ -95,7 +106,7 @@ const CHANGES: [&str; 9] = [
     "added chat 6",
     "added draft 1",
     "added harvest 7",
-    "added import 3",
+    "added import 5",
     "approved update 3",
     "edited chat 1",
     "edited import 1",
@@ -107,7 +118,7 @@ const CHANGES: [&str; 9] = [
 /// kill, and in another order.
 fn model(request: &Value) -> (Duration, Reply) {
     if let Some(texts) = request["input"].as_array() {
-        let vector = |text: &Value| (0..12).map(|axis| f64::from(axis == direction(text.as_str().unwrap()))).collect();
+        let vector = |text: &Value| (0..14).map(|axis| f64::from(axis == direction(text.as_str().unwrap()))).collect();
         let vectors = texts.iter().enumerate().map(|(index, text)| {
             let vector: Vec<f64> = vector(text);
             json!({"index": index, "embedding": vector})
@@ -132,8 +143,12 @@ fn model(request: &Value) -> (Duration, Reply) {
         json!({"facts": facts(&asked)})
     } else if !form["relation"].is_null() {
         json!({"relation": relation(&asked)})
+    } else if !form["text"].is_null() && asked.contains("cello") {
+        return (wait, Reply::Status(500, "{}".into()));
     } else if !form["text"].is_null() {
         json!({"text": BOTH})
+    } else if !form["documentation"].is_null() && asked.contains(BINDING) {
+        return (wait, Reply::Text("I would rather not.".into()));
     } else if !form["documentation"].is_null() {
         if asked.contains("database of the shop") {
             let steps = "1. Run `dump <database>`.\n2. Look at the size of the file.";
@@ -163,8 +178,10 @@ fn direction(text: &str) -> i32 {
         "tomatoes",
         "bicycle",
         "canoe",
+        "cello",
+        "atlas",
     ];
-    about.iter().position(|about| text.contains(about)).map_or(11, |at| i32::try_from(at).unwrap())
+    about.iter().position(|about| text.contains(about)).map_or(13, |at| i32::try_from(at).unwrap())
 }
 
 fn facts(transcript: &str) -> Vec<Value> {
@@ -235,7 +252,7 @@ async fn earlier(server: &Server) {
     let long = format!("{}\n{}{}", words(3), "This line says nothing about anybody.\n".repeat(1500), words(4));
     let saves = ["shop", "library", "museum"].map(|of| format!("Save the database of the {of} to the archive"));
     let waters = ["garden", "yard", "greenhouse"].map(|of| format!("Water the tomatoes behind the {of}"));
-    let work = saves.into_iter().chain(waters).chain([SPEECH.to_owned()]).collect();
+    let work = saves.into_iter().chain(waters).chain([SPEECH, BINDING].map(str::to_owned)).collect();
     let threads: [(&str, Vec<String>, bool); 4] = [
         ("old home", vec![words(0), words(1), words(2)], false),
         ("old letter", vec![long, words(5)], false),
@@ -277,6 +294,7 @@ async fn earlier(server: &Server) {
         store.thread(user, Some(name), Origin::Web).await.unwrap();
     }
     left_waiting(&store, &pool).await;
+    failed_twice(&store, &pool).await;
     let task = NewTask {
         thread: store.thread(user, Some("new home"), Origin::Web).await.unwrap().id,
         content: "Read the meter".into(),
@@ -319,6 +337,24 @@ async fn left_waiting(store: &Store, pool: &SqlitePool) {
     }
 }
 
+async fn failed_twice(store: &Store, pool: &SqlitePool) {
+    for content in CELLOS {
+        let source = Source::Import;
+        let memory =
+            NewMemory { content: content.into(), source, stated: false, outside: false, quote: None, asked: None };
+        store.add_memory(memory, OffsetDateTime::now_utc()).await.unwrap();
+    }
+    for sql in [
+        "UPDATE memories SET tries = 2, again_at = '2026-01-01T00:00:00Z' WHERE content LIKE '%cello%'",
+        "INSERT INTO drafts (status, tries, again_at, created_at)
+         VALUES ('trying', 2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO draft_runs (draft_id, run_id)
+         SELECT 1, run_id FROM messages WHERE role = 'user' AND content LIKE '%atlas%'",
+    ] {
+        assert!(sqlx::query(sql).execute(pool).await.unwrap().rows_affected() > 0, "{sql}");
+    }
+}
+
 /// Nothing is left to do, for the chats and for the librarian.
 const SETTLED: &str = "SELECT
     NOT EXISTS (SELECT 1 FROM runs WHERE status <> 'done')
@@ -327,7 +363,7 @@ const SETTLED: &str = "SELECT
     AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.name LIKE 'old %' AND NOT EXISTS (
         SELECT 1 FROM harvests WHERE thread_id = t.id AND status = 'done' AND chars_read IS NULL
           AND last_message = (SELECT MAX(id) FROM messages WHERE thread_id = t.id)))
-    AND 3 = (SELECT COUNT(*) FROM drafts WHERE status IN ('done','nothing'))
+    AND 4 = (SELECT COUNT(*) FROM drafts WHERE status <> 'trying')
     AND NOT EXISTS (SELECT 1 FROM memories WHERE state = 'waiting' OR state = 'active' AND NOT compared)
     AND NOT EXISTS (SELECT 1 FROM skill_versions WHERE state = 'waiting')
     AND NOT EXISTS (SELECT 1 FROM skills WHERE version_id IS NOT NULL
@@ -339,7 +375,7 @@ const VERSION_OF_CHAT: &str = "SELECT COUNT(*) >= 1 FROM skill_versions WHERE so
 const HARVESTED: &str = "SELECT COUNT(*) >= 1 FROM harvests WHERE status = 'done'";
 
 /// What there must never be, whenever the server is killed. Each gives the rows that are half there.
-const HALF_DONE: [(&str, &str); 16] = [
+const HALF_DONE: [(&str, &str); 17] = [
     (
         "a state that the last change has not left",
         "WITH present(kind, item, standing) AS (
@@ -424,6 +460,11 @@ const HALF_DONE: [(&str, &str); 16] = [
          WHERE about = 'task' AND (item IS NULL OR item NOT IN (SELECT id FROM tasks))",
     ),
     (
+        "a task that is cleared without an answer of the judge, or the reverse",
+        "SELECT 'task ' || id FROM tasks t WHERE cleared <> EXISTS (
+           SELECT 1 FROM decisions WHERE about = 'task' AND item = t.id AND answer = 'no')",
+    ),
+    (
         "a newer version in use while an older one still waits",
         "SELECT 'version ' || v.id FROM skill_versions v JOIN skills s ON s.id = v.skill_id
          JOIN skill_versions c ON c.id = s.version_id WHERE v.state = 'waiting' AND c.version > v.version",
@@ -432,9 +473,13 @@ const HALF_DONE: [(&str, &str); 16] = [
         "a merge without the answer of the judge, or an answer that has changed nothing or is there twice",
         "SELECT merges || ' merges, ' || answers || ' answers' FROM (
            SELECT (SELECT COUNT(*) FROM changes WHERE what = 'merged') AS merges,
-                  (SELECT COUNT(*) FROM decisions WHERE about = 'pair' AND answer <> 'different') AS answers)
+                  (SELECT COUNT(*) FROM decisions d JOIN memories m ON m.id = d.item
+                   WHERE about = 'pair' AND answer <> 'different' AND content NOT LIKE '%cello%') AS answers)
          WHERE merges <> answers
-         UNION ALL SELECT 'answer ' || id FROM decisions d WHERE about = 'pair' AND answer = 'different'
+         UNION ALL SELECT 'memory ' || id FROM memories m WHERE content LIKE '%cello%' AND compared
+           AND NOT EXISTS (SELECT 1 FROM decisions WHERE about = 'pair' AND m.id IN (item, other))
+         UNION ALL SELECT 'answer ' || d.id FROM decisions d JOIN memories m ON m.id = d.item
+         WHERE about = 'pair' AND (answer = 'different' OR content LIKE '%cello%')
            AND NOT EXISTS (SELECT 1 FROM memories WHERE id IN (d.item, d.other) AND compared)
          UNION ALL SELECT 'answers about ' || item || ' and ' || other FROM decisions WHERE about = 'pair'
          GROUP BY item, other HAVING COUNT(*) > 1",
@@ -443,15 +488,16 @@ const HALF_DONE: [(&str, &str); 16] = [
         "a draft without its version or its runs",
         "SELECT 'draft ' || id FROM drafts d
          WHERE (status = 'done') <> (version_id IS NOT NULL)
-            -- One that a judge has said no to has its own run alone.
-            OR CASE WHEN backend IS NULL THEN 1 ELSE 3 END <> (SELECT COUNT(*) FROM draft_runs WHERE draft_id = d.id)
+            -- One that a judge has said no to has its own run alone, and so has the one that has failed.
+            OR CASE WHEN backend IS NULL OR status = 'failed' THEN 1 ELSE 3 END <> (SELECT COUNT(*) FROM draft_runs WHERE draft_id = d.id)
          UNION ALL SELECT 'version ' || id FROM skill_versions v
          WHERE source = 'draft' AND 1 <> (SELECT COUNT(*) FROM drafts WHERE version_id = v.id)",
     ),
     (
         "a draft without the two answers of the judge, or the reverse",
         "SELECT 'draft ' || id FROM drafts d
-         WHERE 2 <> (SELECT COUNT(*) FROM decisions WHERE about = 'run'
+         WHERE CASE status WHEN 'trying' THEN 0 ELSE 2 END <> (
+                     SELECT COUNT(*) FROM decisions WHERE about = 'run'
                        AND item = (SELECT MAX(run_id) FROM draft_runs WHERE draft_id = d.id))
          UNION ALL SELECT 'answer ' || id FROM decisions
          WHERE about = 'run' AND item NOT IN (SELECT MAX(run_id) FROM draft_runs GROUP BY draft_id)",
@@ -549,7 +595,7 @@ async fn assert_done_once(pool: &SqlitePool, about: &str) {
     let told = texts(pool, "SELECT content FROM messages WHERE role = 'tool'").await;
     assert_eq!(texts(pool, tasks).await, TASKS, "{about}: {told:?}");
     let drafts = "SELECT status FROM drafts ORDER BY 1";
-    assert_eq!(texts(pool, drafts).await, ["done", "nothing", "nothing"], "{about}");
+    assert_eq!(texts(pool, drafts).await, ["done", "failed", "nothing", "nothing"], "{about}");
     let runs = "SELECT 'run ' || id FROM (SELECT rowid AS id FROM words_runs UNION ALL SELECT id FROM confirmed_runs
                                           UNION ALL SELECT item FROM vectors WHERE kind = 'run')
                 GROUP BY id HAVING COUNT(*) <> 3";
@@ -695,7 +741,17 @@ const NO_DECISION_OF_HARVEST: &str = "CREATE TRIGGER refuse BEFORE INSERT ON dec
                                       BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_DECISION_OF_MERGE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions
                                       WHEN NEW.about = 'pair' AND NEW.answer <> 'different'
+                                        AND (SELECT content FROM memories WHERE id = NEW.item) NOT LIKE '%cello%'
                                     BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_DECISION_OF_UNMERGED: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions
+                                         WHEN NEW.about = 'pair'
+                                           AND (SELECT content FROM memories WHERE id = NEW.item) LIKE '%cello%'
+                                       BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_DECISION_OF_FAILED: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions
+                                       WHEN NEW.about = 'run' AND NEW.question = 'new_skill'
+                                         AND EXISTS (SELECT 1 FROM drafts d JOIN draft_runs r ON r.draft_id = d.id
+                                                     WHERE r.run_id = NEW.item AND d.status = 'failed')
+                                     BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_DECISION_OF_DIFFERENT: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions
                                           WHEN NEW.about = 'pair' AND NEW.answer = 'different'
                                         BEGIN SELECT RAISE(ABORT, 'not yet'); END";
@@ -720,7 +776,9 @@ const NO_LOG_OF_SECOND: &str = "CREATE TRIGGER refuse BEFORE INSERT ON changed
 const NO_LOG_OF_USE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON changed
                                WHEN NEW.kind = 'skill' AND (SELECT by FROM changes WHERE id = NEW.change_id) = 'update'
                              BEGIN SELECT RAISE(ABORT, 'not yet'); END";
-const REFUSED: [(&str, &str); 17] = [
+const REFUSED: [(&str, &str); 19] = [
+    (NO_DECISION_OF_UNMERGED, "merges"),
+    (NO_DECISION_OF_FAILED, "drafts"),
     (NO_LOG_OF_SECOND, "left waiting"),
     (NO_LOG_OF_USE, "left waiting"),
     (NO_DECISION_OF_DRAFT, "drafts"),
@@ -754,7 +812,7 @@ const SAVED: [&str; 14] = [
     "SELECT COUNT(*) >= 1 FROM harvests WHERE chars_read IS NOT NULL",
     "SELECT COUNT(*) >= 1 FROM changes WHERE what = 'merged'",
     "SELECT COUNT(*) >= 2 FROM changes WHERE what = 'merged'",
-    "SELECT COUNT(*) >= 1 FROM drafts",
+    "SELECT COUNT(*) >= 1 FROM drafts WHERE status <> 'trying'",
     "SELECT COUNT(*) >= 1 FROM skill_versions WHERE source = 'draft'",
 ];
 
@@ -768,7 +826,7 @@ async fn standing(pool: &SqlitePool) -> BTreeSet<&'static str> {
     let count = async |sql: &'static str| numbers(pool, sql).await[0];
     let harvests = count("SELECT COUNT(*) FROM harvests").await;
     let merges = count("SELECT COUNT(*) FROM changes WHERE what = 'merged'").await;
-    let drafts = count("SELECT COUNT(*) FROM drafts").await;
+    let drafts = count("SELECT COUNT(*) FROM drafts WHERE status <> 'trying'").await;
     let at_work = count("SELECT COUNT(*) FROM runs WHERE status <> 'done'").await > 0;
     let states = [
         ("nothing saved", count("SELECT COUNT(*) FROM changes WHERE by NOT IN ('import','update')").await == 0),
