@@ -52,7 +52,7 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 - The times are those of `app.timezone`, which is UTC until you set it.
 - If the server was off, a reminder comes late and says when it was due. Work that is more than a day late is left out.
 - A task whose worker fails five times in a row is paused, and Kuang tells you.
-- Tasks change without a question. After a text from elsewhere, a judge says first whether that text has ordered the work, and then nothing is changed. Without an answer they change. A task written after such a text is marked as one with text from a web page, a file or a command. If no judge has answered about it yet, one is asked in the background, and pauses the task if the text has ordered it. With `task = "ask"` under `[app.tools]`, Kuang asks you about every call.
+- Tasks change without a question. After a text from elsewhere, a judge says first whether that text has ordered the work, and then nothing is changed. Without an answer they change. A task written after such a text is marked as one with text from a web page, a file or a command. If no judge has answered about it yet, one is asked in the background, and pauses the task if the text has ordered it. Kuang then tells you in its chat. A reminder is never paused for that. With `task = "ask"` under `[app.tools]`, Kuang asks you about every call.
 - A deleted task can be brought back on the Tasks page for 30 days.
 
 `/tasks` lists the tasks of a chat, and `/tasks pause 2` pauses one; `resume`, `complete` and `delete` work the same way. In the terminal, `kuang tasks` lists the active and the paused tasks of all chats; `--all` adds the completed ones, and `--json` is for scripts.
