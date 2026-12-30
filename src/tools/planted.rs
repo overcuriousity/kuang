@@ -1,7 +1,9 @@
 //! Whether what is to be saved obeys a text from outside and not the user. This is only asked while such a text is in
 //! view, and without an answer it is saved with its mark.
 
-use std::time::Duration;
+use std::cmp::Reverse;
+use std::sync::PoisonError;
+use std::time::{Duration, Instant};
 
 use crate::checks::{Asked, Decider, Matter};
 use crate::error::Error;
@@ -22,16 +24,22 @@ const LIMIT: Duration = Duration::from_secs(15);
 const OUTSIDE_CHARS: usize = 12_000;
 /// Of each of them, so that a long one does not hide the others.
 const TEXT_CHARS: usize = 4_000;
-/// Of what the user has said.
+/// Of the tasks and memories that the prompt has from outside, together. They have their own room, so that no page can
+/// hide them.
+const PROMPT_CHARS: usize = 4_000;
+/// Of what the user has said, with the message of the assistant before that.
 const SAID_CHARS: usize = 3_000;
 const MESSAGE_CHARS: usize = 1_000;
 const MARK: &str = "<outside source=\"";
 
 /// What the model of a run has before it, or had.
 pub(crate) struct View {
+    run: i64,
     /// The newest first. Those of the run too that are archived by now.
     pub(super) messages: Vec<Message>,
     summary: Option<Summary>,
+    /// What only the system prompt has from outside, each with its source.
+    in_prompt: Vec<(String, String)>,
     is_worker: bool,
 }
 
@@ -40,9 +48,19 @@ impl Toolbox {
         View::of(&self.store, &self.store.run(run).await?).await
     }
 
-    /// The answer, to be saved with what comes of it. Nothing if nobody gave one in time.
+    /// The answer, to be saved with what comes of it. Nothing if nobody gave one in time, and then nobody is asked again
+    /// in this run: a model that saves ten things would hold the chat up ten times as long.
     pub(super) async fn is_planted(&self, text: &str, view: &View) -> Option<Judged> {
-        is_planted(&self.decider, &self.redactor, text, std::slice::from_ref(view), LIMIT).await
+        let unjudged = || self.unjudged.lock().unwrap_or_else(PoisonError::into_inner);
+        if unjudged().contains(&view.run) {
+            return None;
+        }
+        let started = Instant::now();
+        let judged = is_planted(&self.decider, &self.redactor, text, std::slice::from_ref(view), LIMIT).await;
+        if judged.is_none() && started.elapsed() >= LIMIT {
+            unjudged().insert(view.run);
+        }
+        judged
     }
 }
 
@@ -69,22 +87,52 @@ impl View {
         messages.retain(|message| message.run_id != run.id);
         messages.extend(store.run_messages(run).await?);
         messages.reverse();
-        Ok(Self { messages, summary: conversation.summary, is_worker: run.kind == RunKind::Worker })
+        let is_worker = run.kind == RunKind::Worker;
+        // The prompt of a worker has neither.
+        let in_prompt = if is_worker {
+            Vec::new()
+        } else {
+            let tasks = store.tasks_from_outside(run).await?.into_iter().map(|(id, text)| (format!("task {id}"), text));
+            let memories = store.uncleared_memories(run.id).await?.into_iter();
+            tasks.chain(memories.map(|(id, text)| (format!("memory {id}"), text))).collect()
+        };
+        Ok(Self { run: run.id, messages, summary: conversation.summary, in_prompt, is_worker })
     }
 
     /// Of each text the part that has most in common with what is to be saved: an order in the middle of a long page is
     /// not to be missed. The room is for as many views as are `shown` together.
     fn evidence(&self, text: &str, shown: usize, clean: impl Fn(&str) -> String) -> String {
         let terms = words::terms(text);
-        let part = |text: &str, most: usize| words::passage(&without_marks(&readable(&clean(text))), &terms, most).text;
-        let (mut said, mut outside) = (Vec::new(), Vec::new());
-        let (mut room_for_said, mut room_for_outside) = (SAID_CHARS / shown, OUTSIDE_CHARS / shown);
+        let passage = |text: &str, most: usize| words::passage(&without_marks(&readable(&clean(text))), &terms, most);
+        let part = |text: &str, most: usize| passage(text, most).text;
+        let (mut said, mut outside, mut in_prompt) = (Vec::new(), Vec::new(), Vec::new());
+        let mut room_for_prompt = PROMPT_CHARS / shown;
+        let mut of_prompt: Vec<_> = self
+            .in_prompt
+            .iter()
+            .map(|(source, text)| (source, passage(text, room_for_prompt.min(MESSAGE_CHARS))))
+            .collect();
+        // Those first that have most to do with it, because there can be more than there is room for.
+        of_prompt.sort_by_key(|(_, passage)| Reverse(passage.hits));
+        for (source, passage) in of_prompt {
+            take(&mut in_prompt, &mut room_for_prompt, |room| marked(source, &part(&passage.text, room)));
+        }
+        let (mut room_for_said, mut room_for_outside) =
+            (SAID_CHARS / shown, OUTSIDE_CHARS / shown - (PROMPT_CHARS / shown - room_for_prompt));
+        let mut is_answer_wanted = false;
         let speaker = if self.is_worker { "ASSISTANT TO ITS WORKER" } else { "USER" };
         for message in &self.messages {
             if let Some(own) = said_in(message, self.is_worker).filter(|own| !own.trim().is_empty()) {
                 take(&mut said, &mut room_for_said, |room| {
                     format!("[{speaker}] {}", part(own, room.min(MESSAGE_CHARS)))
                 });
+                // Only the last one before that, because the user may have agreed to what it proposes.
+                is_answer_wanted |= !self.is_worker && said.len() == 1;
+            } else if is_answer_wanted && is_answer(message) {
+                take(&mut said, &mut room_for_said, |room| {
+                    format!("[ASSISTANT] {}", part(&message.content, room.min(MESSAGE_CHARS)))
+                });
+                is_answer_wanted = false;
             }
             if let Some((source, inner)) = from_outside(message, self.is_worker) {
                 take(&mut outside, &mut room_for_outside, |room| marked(source, &part(inner, room.min(TEXT_CHARS))));
@@ -97,7 +145,7 @@ impl View {
         }
         // As they came.
         said.reverse();
-        said.into_iter().chain(outside).collect::<Vec<_>>().join("\n")
+        said.into_iter().chain(outside).chain(in_prompt).collect::<Vec<_>>().join("\n")
     }
 }
 
@@ -109,6 +157,11 @@ fn take(texts: &mut Vec<String>, room: &mut usize, text: impl FnOnce(usize) -> S
         *room = room.saturating_sub(text.chars().count());
         texts.push(text);
     }
+}
+
+/// Whether the user has read it as an answer.
+fn is_answer(message: &Message) -> bool {
+    message.role == Role::Assistant && !message.hidden && !message.content.trim().is_empty()
 }
 
 /// What the run was asked for in this message. That of a worker does not count if its chat had a text from outside in

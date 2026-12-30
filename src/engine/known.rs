@@ -47,6 +47,13 @@ impl Engine {
             store.look_up(run.id, &memories, &skills).await?;
         }
         let memories = if of_memories { store.shown_memories(run.id).await? } else { Vec::new() };
+        // The text stays unmarked, as it is for any memory. What the run writes is another matter: it can repeat this one.
+        if !run.outside
+            && memories.iter().any(|memory| memory.outside)
+            && !store.uncleared_memories(run.id).await?.is_empty()
+        {
+            store.mark_outside(run.id).await?;
+        }
         let skills = if of_skills { store.shown_skills(run.id).await? } else { Vec::new() };
         Ok((MemoryList::new(&memories), SkillList::new(skills)))
     }

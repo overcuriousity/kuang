@@ -70,6 +70,30 @@ impl Store {
         .await?)
     }
 
+    /// Those of the memories the run was given, each as its number and text, that may say what a text from outside wants:
+    /// they have its mark, and no judge has said that it did not order them. One that a merge has made is cleared if all
+    /// were that it was made of. Also those that are no longer active, because the run has read them.
+    pub(crate) async fn uncleared_memories(&self, run: i64) -> Result<Vec<(i64, String)>, Error> {
+        let rows = sqlx::query!(
+            r#"WITH RECURSIVE origin(memory, item) AS (
+                 SELECT item, item FROM shown WHERE run_id = ? AND kind = 'memory'
+                 UNION
+                 SELECT o.memory, part.item FROM origin o
+                 JOIN changed made ON made.kind = 'memory' AND made.item = o.item AND made.before IS NULL
+                 JOIN changes c ON c.id = made.change_id AND c.what = 'merged'
+                 JOIN changed part ON part.change_id = c.id AND part.kind = 'memory' AND part.item <> o.item)
+               SELECT m.id AS "id!", m.content FROM memories m
+               WHERE m.outside AND m.id IN (
+                 SELECT o.memory FROM origin o JOIN memories source ON source.id = o.item
+                 WHERE source.outside AND source.source <> 'merge'
+                   AND NOT EXISTS (SELECT 1 FROM decisions WHERE question = 'planted' AND about = 'memory'
+                                     AND item = source.id AND answer = 'no'))
+               ORDER BY m.id"#,
+            run
+        );
+        Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.id, row.content)).collect())
+    }
+
     /// The skills that the run was given, in their order, each with the version and the rate that it had then. What
     /// happens while a run works must not change its prompt. Without those that are no longer in use, and those whose
     /// version was taken back.

@@ -6,7 +6,7 @@ use sqlx::SqliteConnection;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::{FIRED, Finding, Store, Verdict};
+use super::{FIRED, Finding, Run, Store, Verdict};
 use crate::background::schedule::Schedule;
 use crate::error::Error;
 
@@ -384,6 +384,21 @@ impl Store {
     /// The next one due first, those without a time last.
     pub async fn tasks_in(&self, thread: i64, filter: TaskFilter) -> Result<Vec<Task>, Error> {
         self.tasks(Some(thread), None, filter).await
+    }
+
+    /// Those of the thread that may say what a text from outside wants and that were active at some moment of the run,
+    /// each as its number and what it says. The prompt of the run can have had them.
+    pub(crate) async fn tasks_from_outside(&self, run: &Run) -> Result<Vec<(i64, String)>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT id AS "id!", content FROM tasks
+               WHERE thread_id = ?1 AND outside AND (?3 IS NULL OR julianday(created_at) <= julianday(?3))
+                 AND (status = 'active' OR julianday(ended_at) >= julianday(?2))
+               ORDER BY id"#,
+            run.thread_id,
+            run.created_at,
+            run.ended_at
+        );
+        Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.id, row.content)).collect())
     }
 
     /// As [`Store::tasks_in`], from all threads of the user.

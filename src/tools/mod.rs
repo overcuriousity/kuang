@@ -18,7 +18,8 @@ mod web;
 pub mod workers;
 
 use std::borrow::Cow;
-use std::sync::{Arc, LazyLock};
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use oc_kit::OcError;
 use regex::Regex;
@@ -59,6 +60,8 @@ pub struct Toolbox {
     store: Store,
     /// Asks the backends of the role `checks`.
     decider: Arc<Decider>,
+    /// The runs for which a judge gave no answer in time. Their next calls are not to wait for it again.
+    unjudged: Mutex<HashSet<i64>>,
     search: Arc<Search>,
     sandbox: Sandbox,
     files: Files,
@@ -139,6 +142,7 @@ impl Toolbox {
         Self {
             store,
             decider,
+            unjudged: Mutex::default(),
             search,
             sandbox,
             files,
