@@ -6,12 +6,15 @@ CREATE TABLE verdicts (
   judge TEXT,                    -- model and hash of the wording; NULL for owner and code
   message_id INTEGER REFERENCES messages(id),   -- the follow-up
   created_at TEXT NOT NULL, PRIMARY KEY (run_id, source)) WITHOUT ROWID;
+CREATE INDEX verdicts_message ON verdicts(message_id) WHERE message_id IS NOT NULL;
 ALTER TABLE runs ADD COLUMN verdict_source TEXT;
+-- The one behind `backend` then. Nobody knows it of the checks from before.
+ALTER TABLE checks ADD COLUMN model TEXT;
 
 -- What the last check of the objective said, and what the owner said of that. One verdict can have both.
 INSERT INTO verdicts (run_id, source, verdict, judge, created_at)
   SELECT r.id, 'model', c.answer,
-         CASE c.judge WHEN 'decision' THEN c.decision_model ELSE c.backend END || ' ' || c.wording, c.created_at
+         CASE c.judge WHEN 'decision' THEN c.decision_model || ' ' || c.wording END, c.created_at
   FROM runs r JOIN checks c ON c.id = (SELECT c.id FROM steps s JOIN checks c ON c.step_id = s.id
                                        WHERE s.run_id = r.id AND c.question = 'objective' ORDER BY s.seq DESC LIMIT 1)
   WHERE r.verdict = COALESCE(c.mark, c.answer) AND c.answer IN ('met','not_met','blocked');
@@ -27,6 +30,12 @@ INSERT INTO verdicts (run_id, source, verdict, created_at)
 UPDATE runs SET verdict_source = CASE WHEN EXISTS (SELECT 1 FROM verdicts WHERE run_id = runs.id AND source = 'owner')
                                       THEN 'owner' ELSE 'model' END
   WHERE verdict <> 'unknown';
+
+-- The reason of the judge belongs to its own verdict. Without any verdict it is the one why there is none.
+DROP VIEW worker_reasons;
+CREATE VIEW worker_reasons AS
+  SELECT w.run_id, CASE WHEN r.verdict_source IS NULL OR r.verdict_source = 'model' THEN w.reason END AS reason
+  FROM workers w JOIN runs r ON r.id = w.run_id;
 
 ALTER TABLE shown ADD COLUMN withheld INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE effects (           -- what a run did with what it was shown
@@ -97,3 +106,4 @@ CREATE TABLE acts (              -- what a loop has done, and why
   id INTEGER PRIMARY KEY, loop TEXT NOT NULL, item INTEGER, act TEXT NOT NULL,
   measured TEXT NOT NULL,        -- JSON: counts, line, certainty
   change_id INTEGER REFERENCES changes(id), created_at TEXT NOT NULL);
+CREATE INDEX acts_change ON acts(change_id) WHERE change_id IS NOT NULL;

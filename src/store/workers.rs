@@ -58,7 +58,7 @@ pub struct Worker {
     pub extensions: u32,
     pub needs: Vec<i64>,
     pub not_before: Option<OffsetDateTime>,
-    /// Why the run has its verdict. Nothing when the owner has changed that.
+    /// Why the run has its verdict. Nothing when it is not that of the judge.
     pub reason: Option<String>,
 }
 

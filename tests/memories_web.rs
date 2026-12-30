@@ -343,6 +343,7 @@ async fn an_answer_that_a_check_doubted_says_so_in_the_search() {
         answer: CheckAnswer::Yes,
         judge: Some(Judged::Language),
         backend: Some("local".into()),
+        model: Some("m".into()),
         language_answer: Some(CheckAnswer::Yes),
         reason: None,
         decision_model: None,

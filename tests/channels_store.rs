@@ -85,6 +85,7 @@ fn flagged() -> NewCheck {
         answer: CheckAnswer::Yes,
         judge: Some(Judged::Language),
         backend: None,
+        model: None,
         language_answer: Some(CheckAnswer::Yes),
         reason: None,
         decision_model: None,

@@ -7,7 +7,7 @@ mod support;
 use std::time::{Duration, Instant};
 
 use kuang::checks::{Call, Evidence, Facts, Judgement, Judges, Wordings, correction, evidence, is_repeated, under_way};
-use kuang::config::{DecisionFormat, DecisionSettings, Permission, Provider};
+use kuang::config::{BackendConfig, DecisionFormat, DecisionSettings, Permission, Provider};
 use kuang::llm::{NamedBackend, Pool};
 use kuang::store::{
     CheckAnswer, Conversation, Judged, Known, Message, NewCheck, Question, Role, Run, RunKind, RunStatus, Step,
@@ -405,6 +405,7 @@ fn found(question: Question, answer: CheckAnswer, reason: Option<&str>) -> NewCh
         answer,
         judge: None,
         backend: None,
+        model: None,
         language_answer: None,
         reason: reason.map(str::to_owned),
         decision_model: None,
@@ -1010,6 +1011,20 @@ async fn a_language_model_is_sent_the_questions_as_instructions_and_the_evidence
 }
 
 /// A server has its model write the keys in the order of the schema.
+#[tokio::test]
+async fn a_check_names_the_model_behind_the_backend() {
+    let f = Fixture::alone().await;
+    for model in ["qwen", "gemma"] {
+        f.says(&json!({"empty_promise": {"quote": "", "verdict": "no"}}));
+        let config = backend("local", Provider::Openai, f.language.url()).config.clone();
+        let named = NamedBackend::new(&BackendConfig { model: model.into(), ..config }).unwrap();
+        let judges = f.judges(Duration::from_secs(10));
+        let judgement = judges.judge(&of_answer("Ok."), &[EmptyPromise], &Pool::new(vec![named.into()])).await;
+        let check = &judgement.checks[0];
+        assert_eq!((check.backend.as_deref(), check.model.as_deref()), (Some("local"), Some(model)));
+    }
+}
+
 #[tokio::test]
 async fn the_model_writes_its_quote_or_reason_before_the_verdict() {
     let f = Fixture::alone().await;

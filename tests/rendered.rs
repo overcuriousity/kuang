@@ -123,6 +123,7 @@ async fn every_rendered_page_passes_the_html_rules() {
         answer: CheckAnswer::Yes,
         judge: Some(Judged::Language),
         backend: Some("local".into()),
+        model: Some("m".into()),
         language_answer: Some(CheckAnswer::Yes),
         reason: Some("<i>".into()),
         decision_model: None,

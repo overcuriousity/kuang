@@ -249,7 +249,7 @@ pub(super) struct RunView {
     /// Of a worker, whether it has reached its objective; of an answer to you, your rating.
     pub(super) verdict: Verdict,
     /// Why a worker that is done has its verdict. It is the text of a model, or that of Kuang when the result was not
-    /// checked. Nothing once you have marked the verdict as wrong.
+    /// checked. Nothing once you have said yourself how it went.
     pub(super) reason: Option<String>,
     /// No message of yours has led to it: it is a notice, or it answers a report of workers.
     pub(super) unasked: bool,

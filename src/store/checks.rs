@@ -68,6 +68,8 @@ pub struct NewCheck {
     /// Whose answer it is; nothing when it is unknown.
     pub judge: Option<Judged>,
     pub backend: Option<String>,
+    /// The one behind that backend then. Another one can come to stand behind the same name.
+    pub model: Option<String>,
     /// What the language model said, whenever it was asked.
     pub language_answer: Option<CheckAnswer>,
     pub reason: Option<String>,
@@ -350,9 +352,9 @@ impl Store {
             let probabilities = check.probabilities.map(Json);
             sqlx::query!(
                 "INSERT INTO checks (user_id, run_id, step_id, message_id, question, wording, evidence_id, outside, answer, judge,
-                                     backend, language_answer, reason, decision_model, probabilities, corrected,
+                                     backend, model, language_answer, reason, decision_model, probabilities, corrected,
                                      created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 judged.user,
                 judged.run,
                 step,
@@ -364,6 +366,7 @@ impl Store {
                 check.answer,
                 check.judge,
                 check.backend,
+                check.model,
                 check.language_answer,
                 check.reason,
                 check.decision_model,
@@ -810,7 +813,7 @@ async fn is_result_judged(db: &mut SqliteConnection, run: &Run) -> Result<bool, 
 async fn take_verdicts(db: &mut SqliteConnection, run: i64) -> Result<(), Error> {
     let Some(last) = sqlx::query!(
         r#"SELECT c.answer AS "answer: Verdict", c.mark AS "mark: Verdict", c.wording,
-                  CASE c.judge WHEN 'decision' THEN c.decision_model ELSE c.backend END AS "judge: String",
+                  CASE c.judge WHEN 'decision' THEN c.decision_model ELSE c.model END AS "judge: String",
                   c.created_at AS "created_at: OffsetDateTime", c.marked_at AS "marked_at: OffsetDateTime"
            FROM steps s JOIN checks c ON c.step_id = s.id JOIN runs r ON r.id = s.run_id
            WHERE s.run_id = ? AND c.question = 'objective' AND r.status NOT IN ('failed','cancelled','skipped')

@@ -3,12 +3,13 @@
 use sqlx::SqliteConnection;
 use time::OffsetDateTime;
 
-use super::{Store, Verdict, VerdictSource};
+use super::{RunStatus, Store, Verdict, VerdictSource, runs};
 use crate::error::Error;
 
 impl Store {
     /// Saves what this source says of the run, in place of what it said before, and gives the verdict that counts now.
     /// Nothing takes its verdict back, and so does `unknown`: who does not know leaves the word to the next source.
+    /// Refused for a run that has failed or was cancelled, unless it is the owner who judges it: it has no result.
     /// `judge` is the model and the hash of the wording, and `message` is the one that a follow-up verdict comes from.
     pub async fn judge_run(
         &self,
@@ -38,6 +39,12 @@ pub(super) async fn judge(
     message: Option<i64>,
     now: OffsetDateTime,
 ) -> Result<Verdict, Error> {
+    if source != VerdictSource::Owner {
+        let run = runs::find(&mut *db, run).await?.ok_or(Error::Impossible)?;
+        if matches!(run.status, RunStatus::Failed | RunStatus::Cancelled | RunStatus::Skipped) {
+            return Err(Error::Impossible);
+        }
+    }
     if let Some(verdict) = verdict.filter(|verdict| *verdict != Verdict::Unknown) {
         sqlx::query!(
             "INSERT OR REPLACE INTO verdicts (run_id, source, verdict, judge, message_id, created_at)

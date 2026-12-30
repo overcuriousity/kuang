@@ -6,6 +6,7 @@ mod support;
 
 use std::path::Path;
 
+use kuang::Error;
 use kuang::store::{
     CheckAnswer, CheckFilter, Judged, NewCheck, NewMessage, Origin, Question, Role, RunStatus, StepEnd, StepKind,
     StepStatus, Usage, Verdict, VerdictSource,
@@ -60,6 +61,18 @@ async fn finished(t: &TestStore) -> (i64, i64) {
 
 /// One of the objective, by a decision model if it is named.
 async fn check(t: &TestStore, run: i64, answer: CheckAnswer, decision_model: Option<&str>, corrects: bool) {
+    check_by(t, run, answer, Some("m"), decision_model, corrects).await;
+}
+
+/// With this model behind the backend `local`.
+async fn check_by(
+    t: &TestStore,
+    run: i64,
+    answer: CheckAnswer,
+    model: Option<&str>,
+    decision_model: Option<&str>,
+    corrects: bool,
+) {
     let message = self::answer(t, run).await;
     let input = json!({ "message": message });
     let step = t.store.begin_step(run, StepKind::Check, StepStatus::Started, "answer", None, &input).await.unwrap();
@@ -71,6 +84,7 @@ async fn check(t: &TestStore, run: i64, answer: CheckAnswer, decision_model: Opt
         answer,
         judge: (answer != CheckAnswer::Unknown).then_some(judge),
         backend: Some("local".into()),
+        model: model.map(str::to_owned),
         language_answer: decision_model.is_none().then_some(answer),
         reason: None,
         decision_model: decision_model.map(str::to_owned),
@@ -191,12 +205,12 @@ async fn a_mark_is_the_word_of_the_owner_beside_that_of_the_judge() {
     let t = store().await;
     let run = worker(&t).await;
     check(&t, run, CheckAnswer::NotMet, None, false).await;
-    assert_eq!(rows(&t, run).await, [row("model", "not_met", Some("local abc123"))]);
+    assert_eq!(rows(&t, run).await, [row("model", "not_met", Some("m abc123"))]);
     assert!(t.store.end_run(run, RunStatus::Done, None).await.unwrap());
     let id = t.store.checks(t.user, &CheckFilter::default(), None, 1).await.unwrap()[0].id;
 
     assert!(t.store.mark_check(t.user, id, Some(CheckAnswer::Met)).await.unwrap());
-    assert_eq!(rows(&t, run).await, [row("model", "not_met", Some("local abc123")), row("owner", "met", None)]);
+    assert_eq!(rows(&t, run).await, [row("model", "not_met", Some("m abc123")), row("owner", "met", None)]);
     assert_eq!(counts(&t, run).await, (Verdict::Met, Some(VerdictSource::Owner)));
     assert!(t.store.mark_check(t.user, id, None).await.unwrap());
     assert_eq!(counts(&t, run).await, (Verdict::NotMet, Some(VerdictSource::Model)));
@@ -212,6 +226,62 @@ async fn the_judge_is_the_model_that_gave_the_answer() {
     // A judge without an answer is no source.
     check(&t, run, CheckAnswer::Unknown, None, false).await;
     assert_eq!((rows(&t, run).await, counts(&t, run).await), (vec![], (Verdict::Unknown, None)));
+}
+
+#[tokio::test]
+async fn another_model_behind_the_same_backend_is_another_judge() {
+    let t = store().await;
+    let mut judges = Vec::new();
+    // Checks from before an update do not say which model it was.
+    for model in [Some("qwen"), Some("gemma"), None] {
+        let run = worker(&t).await;
+        check_by(&t, run, CheckAnswer::Met, model, None, false).await;
+        assert!(t.store.end_run(run, RunStatus::Done, None).await.unwrap());
+        let id = t.store.checks(t.user, &CheckFilter::default(), None, 1).await.unwrap()[0].id;
+        assert!(t.store.mark_check(t.user, id, Some(CheckAnswer::NotMet)).await.unwrap());
+        let rows = rows(&t, run).await;
+        assert_eq!(rows.len(), 2);
+        judges.push(rows[0].2.clone());
+    }
+    assert_eq!(judges, [Some("qwen abc123".into()), Some("gemma abc123".into()), None]);
+}
+
+#[tokio::test]
+async fn only_the_owner_judges_a_run_that_has_failed_or_was_cancelled() {
+    let t = store().await;
+    for status in [RunStatus::Failed, RunStatus::Cancelled] {
+        let (_, run) = answered(&t).await;
+        assert!(t.store.end_run(run, status, None).await.unwrap());
+        for source in &SOURCES[1..] {
+            let refused = t.store.judge_run(run, *source, Some(Verdict::Met), None, None, NOW).await;
+            assert!(matches!(refused, Err(Error::Impossible)), "{source:?} {status:?}: {refused:?}");
+        }
+        assert_eq!((rows(&t, run).await, counts(&t, run).await), (vec![], (Verdict::Unknown, None)));
+        let owner = t.store.judge_run(run, VerdictSource::Owner, Some(Verdict::NotMet), None, None, NOW).await;
+        assert_eq!(owner.unwrap(), Verdict::NotMet);
+    }
+}
+
+#[tokio::test]
+async fn the_reason_of_the_judge_is_only_that_of_its_own_verdict() {
+    let t = store().await;
+    let run = worker(&t).await;
+    let reason = async || -> Option<String> { t.store.worker(run).await.unwrap().unwrap().reason };
+    check(&t, run, CheckAnswer::NotMet, None, false).await;
+    assert!(t.store.end_run(run, RunStatus::Done, None).await.unwrap());
+    sqlx::query("UPDATE workers SET reason = 'No hole.'").execute(&t.pool).await.unwrap();
+    assert_eq!(reason().await.as_deref(), Some("No hole."));
+    for source in &SOURCES[..3] {
+        for verdict in [Verdict::NotMet, Verdict::Met] {
+            t.store.judge_run(run, *source, Some(verdict), None, None, NOW).await.unwrap();
+            assert_eq!(reason().await, None, "{source:?} {verdict:?}");
+        }
+        t.store.judge_run(run, *source, None, None, None, NOW).await.unwrap();
+        assert_eq!(reason().await.as_deref(), Some("No hole."), "{source:?}");
+    }
+    // Why there is no verdict is no word of a judge.
+    t.store.judge_run(run, VerdictSource::Model, None, None, None, NOW).await.unwrap();
+    assert_eq!(reason().await.as_deref(), Some("No hole."));
 }
 
 #[tokio::test]
@@ -258,23 +328,57 @@ async fn a_run_is_noted_once_for_each_change_of_what_counts() {
     assert_eq!((counts(&t, run).await, fired(&t).await), ((Verdict::Unknown, None), 3));
 }
 
-/// The statements in these files that set the verdict of a run, by file.
+/// How many statements in this source set the verdict of a run, whatever their case, alias or line breaks.
+fn sets_of_the_verdict(source: &str) -> usize {
+    let text =
+        source.to_lowercase().replace("\"runs\"", "runs").replace("\\n", " ").replace(['\\', '`', '[', ']'], " ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ").replace("main.runs", "runs");
+    let sets = |rest: &&str| {
+        // To the end of the literal, because a query in one of the values can have a `where` of its own.
+        let statement = rest.split('"').next().unwrap_or_default();
+        let words: Vec<&str> = statement.split(' ').collect();
+        let table = if words[0] == "or" { 2 } else { 0 };
+        let is_of_runs = words.get(table) == Some(&"runs");
+        let set = words.iter().take(table + 4).position(|word| *word == "set");
+        let Some(set) = set.filter(|_| is_of_runs) else { return false };
+        let assigned = words[set + 1..].join(" ").replace(['=', '(', ')', ','], " , ");
+        let assigned: Vec<&str> = assigned.split_whitespace().collect();
+        assigned.first() == Some(&"verdict")
+            || assigned.windows(3).any(|w| w[0] == "," && w[1] == "verdict" && w[2] == ",")
+    };
+    text.split("update ").skip(1).filter(sets).count()
+}
+
+/// The files with such statements, once for each.
 fn writers(dir: &Path, found: &mut Vec<String>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
             writers(&path, found);
         } else if path.extension().is_some_and(|extension| extension == "rs") {
-            let text = std::fs::read_to_string(&path).unwrap();
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let sets = text.split("UPDATE runs SET ").skip(1).filter_map(|rest| rest.split(" WHERE ").next());
-            found.extend(sets.filter(|set| set.contains("verdict")).map(|_| path.display().to_string()));
+            let count = sets_of_the_verdict(&std::fs::read_to_string(&path).unwrap());
+            found.extend(std::iter::repeat_n(path.display().to_string(), count));
         }
     }
 }
 
 #[test]
 fn only_one_place_writes_the_verdict_of_a_run() {
+    for (source, expected) in [
+        (r#""UPDATE runs SET verdict = 'met' WHERE id = ?""#, 1),
+        (r#""update runs set verdict='met'""#, 1),
+        (r#""UPDATE runs AS r SET verdict = ? WHERE r.id = ?""#, 1),
+        (r#""UPDATE runs r\n   SET error = NULL,\n verdict = ?""#, 1),
+        (r#""UPDATE OR IGNORE runs SET verdict = ?""#, 1),
+        (r##"r#"UPDATE "runs" SET (error, verdict) = (?, ?)"#"##, 1),
+        (r#""UPDATE runs SET error = (SELECT error FROM runs WHERE id = 1), verdict = ?""#, 1),
+        (r#""UPDATE runs SET error = NULL WHERE verdict = 'met'""#, 0),
+        (r#""UPDATE verdicts SET verdict = ?""#, 0),
+        (r#""UPDATE runs SET verdict_source = ?""#, 0),
+        (r#""SELECT verdict FROM runs""#, 0),
+    ] {
+        assert_eq!(sets_of_the_verdict(source), expected, "{source}");
+    }
     let mut found = Vec::new();
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     writers(&src, &mut found);

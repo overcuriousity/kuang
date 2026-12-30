@@ -443,11 +443,11 @@ impl Decider {
             tracing::warn!(%backend, "the answer of the language model decides nothing");
         }
         let given = given.unwrap_or_default();
-        let model = language.configs().find(|config| config.name == backend).map_or(&backend, |config| &config.model);
+        let model = language.model(&backend).unwrap_or(&backend);
         let read = |Named { name, matter, .. }: &Named| {
             let said = given[name].as_str()?.trim().to_lowercase();
             let answer = matter.answers().iter().find(|answer| **answer == said)?;
-            let (answer, judge) = ((*answer).to_owned(), model.clone());
+            let (answer, judge) = ((*answer).to_owned(), model.to_owned());
             Some((name.clone(), Decided { matter: *matter, answer, judge, probabilities: None }))
         };
         let decided: BTreeMap<String, Decided> = open.iter().filter_map(read).collect();

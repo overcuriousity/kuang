@@ -86,6 +86,7 @@ fn check(question: Question, answer: CheckAnswer) -> NewCheck {
         answer,
         judge: (answer != CheckAnswer::Unknown).then_some(Judged::Language),
         backend: Some("local".into()),
+        model: Some("m".into()),
         language_answer: Some(answer),
         reason: None,
         decision_model: None,

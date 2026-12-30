@@ -749,6 +749,7 @@ fn check(answer: &str, wording: &str) -> NewCheck {
         answer: No,
         judge: Some(Judged::Language),
         backend: Some("local".into()),
+        model: Some("m".into()),
         language_answer: Some(No),
         reason: None,
         decision_model: None,

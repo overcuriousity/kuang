@@ -93,6 +93,8 @@ struct Spoken {
     answers: BTreeMap<Question, (CheckAnswer, Option<String>)>,
     usage: Usage,
     backend: Option<String>,
+    /// The one behind the backend.
+    model: Option<String>,
     /// Why there is no answer.
     failure: Option<PoolError>,
 }
@@ -209,6 +211,7 @@ impl Judges {
             answer: CheckAnswer::Unknown,
             judge: None,
             backend: None,
+            model: None,
             language_answer: None,
             reason: None,
             decision_model: None,
@@ -257,6 +260,7 @@ impl Judges {
                 answer,
                 judge: (answer != CheckAnswer::Unknown).then_some(Judged::Language),
                 backend: spoken.backend.clone(),
+                model: spoken.model.clone(),
                 language_answer: spoken.evidence.is_some().then_some(answer),
                 reason,
                 ..check
@@ -372,6 +376,7 @@ impl Judges {
             evidence: Some(evidence.clone()),
             answers: questions.iter().map(answer).collect(),
             usage: completion.usage,
+            model: language.model(&backend).map(str::to_owned),
             backend: Some(backend),
             failure: None,
         }

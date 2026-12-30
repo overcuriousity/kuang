@@ -88,6 +88,11 @@ impl Pool {
         self.backends.iter().map(|named| &named.config)
     }
 
+    /// The one behind the backend of this name.
+    pub fn model(&self, backend: &str) -> Option<&str> {
+        self.configs().find(|config| config.name == backend).map(|config| config.model.as_str())
+    }
+
     /// The name and the host of each backend.
     pub fn hosts(&self) -> impl Iterator<Item = (&str, String)> {
         self.backends.iter().map(|named| (named.config.name.as_str(), named.backend.host()))

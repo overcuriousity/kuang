@@ -197,6 +197,7 @@ async fn a_stage_two_database_keeps_everything() {
         answer: CheckAnswer::Yes,
         judge: Some(Judged::Language),
         backend: None,
+        model: None,
         language_answer: Some(CheckAnswer::Yes),
         reason: None,
         decision_model: None,
@@ -465,6 +466,21 @@ async fn every_reference_names_a_table_that_is_there() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// A message or a change that is deleted is looked for in each table that can name it.
+#[tokio::test]
+async fn what_names_a_message_or_a_change_is_found_by_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    for (sql, index) in [
+        ("EXPLAIN QUERY PLAN SELECT run_id FROM verdicts WHERE message_id = ?", "verdicts_message"),
+        ("EXPLAIN QUERY PLAN SELECT id FROM acts WHERE change_id = ?", "acts_change"),
+    ] {
+        let plan = sqlx::query(sql).fetch_all(&pool).await.unwrap();
+        let plan: Vec<String> = plan.iter().map(|row| sqlx::Row::get(row, "detail")).collect();
+        assert!(plan.iter().all(|step| step.contains(index)), "{plan:?}");
+    }
+}
+
 /// It is asked for every marked entry that a prompt has.
 #[tokio::test]
 async fn an_answer_is_found_by_what_it_was_about() {
@@ -607,12 +623,13 @@ async fn a_stage_five_database_keeps_everything_and_each_verdict_gets_its_source
         (2, "owner", "not_met", None, "a2"),
         // No judge is asked about a report, so only the owner can have said that.
         (4, "owner", "not_met", None, "b4"),
-        (5, "model", "met", Some("local w"), "c51"),
+        // The backend is known, but not which model was behind it then.
+        (5, "model", "met", None, "c51"),
         (6, "model", "not_met", Some("kev w"), "c60"),
         (6, "owner", "met", None, "m60"),
         // Without a check that says so, nobody knows which model it was.
         (8, "model", "blocked", None, "b8"),
-        (9, "model", "not_met", Some("local v"), "c91"),
+        (9, "model", "not_met", None, "c91"),
         (11, "owner", "blocked", None, "m110"),
     ];
     assert_eq!(given, expected);
