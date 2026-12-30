@@ -5,6 +5,7 @@
 mod support;
 
 use axum::http::{StatusCode, header};
+use kuang::config::LeaveOut;
 use kuang::memory::librarian::{Job, LeftWaiting};
 use kuang::store::harvests::Unusable;
 use kuang::store::memories::{Added, Asked, Memory, MemoryState, NewMemory, Relation, Source};
@@ -649,7 +650,7 @@ async fn the_page_of_a_run_lists_the_memories_and_skills_it_was_given() {
     let id = add(&g, noted("The user lives in <Bonn>.")).await;
     let (run, ..) = g.answered("Hello", "Hello.").await;
     assert!(!g.page(&format!("/runs/{run}")).await.contains("id=\"given\""));
-    g.store.look_up(run, &[id], &[], 0.0).await.unwrap();
+    g.store.look_up(run, &[id], &[], LeaveOut::NOTHING).await.unwrap();
     g.store.delete_memory(id).await.unwrap();
     let page = g.page(&format!("/runs/{run}")).await;
     let given = between(&page, "id=\"given\"", "</details>");

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kuang::config::{DecisionFormat, DecisionSettings, Settings};
+use kuang::config::{DecisionFormat, DecisionSettings, LeaveOut, Settings};
 use kuang::evolution::effects::{EffectParts, Effects};
 use kuang::evolution::odds::Counts;
 use kuang::llm::{NamedBackend, Pool};
@@ -94,7 +94,7 @@ impl Judged {
         let store = self.store();
         let run = store.enqueue(thread, message(Role::User, "What can I cook?")).await.unwrap().id;
         store.set_status(run, RunStatus::Running).await.unwrap();
-        store.look_up(run, memories, &[], 0.0).await.unwrap();
+        store.look_up(run, memories, &[], LeaveOut::NOTHING).await.unwrap();
         let input = json!({"path": "recipes.txt"});
         let step = store.begin_step(run, StepKind::Tool, StepStatus::Started, "read_file", Some("c"), &input).await;
         store.end_step(step.unwrap().id, done(), Vec::new()).await.unwrap();

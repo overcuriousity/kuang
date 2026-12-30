@@ -4,7 +4,9 @@
 
 mod support;
 
-use kuang::evolution::odds::Counts;
+use kuang::config::{Evolution, LeaveOut};
+use kuang::evolution::odds::{Counts, better};
+use kuang::evolution::rules::SOURCE_CERTAINTY;
 use kuang::store::changes::Source;
 use kuang::store::memories::{Added, NewMemory};
 use kuang::store::skills::{AddedVersion, NewVersion};
@@ -12,10 +14,15 @@ use kuang::store::{NewMessage, Run, RunStatus, Verdict, VerdictSource};
 use serde_json::{Value, json};
 use support::engine::{Fixture, calls, engine_with};
 use support::model_server::Reply;
+use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
-const MORE: &str = "You know more about the user than is listed here. NEVER say that you do not know something about the \
+const MORE: &str = "There can be more about the user than is listed here. NEVER say that you do not know something about the \
                     user only because it is not listed. Look for it with recall first.";
+const MORE_SKILLS: &str = "There can be more skills than are listed here. Look for one with the action search of skill \
+                           before you say that you have none for something.";
+/// All that may be left out is, but each source is not drawn for.
+const ALL: LeaveOut = LeaveOut { each: 1.0, source: 0.0 };
 
 fn now() -> OffsetDateTime {
     OffsetDateTime::now_utc()
@@ -23,7 +30,7 @@ fn now() -> OffsetDateTime {
 
 /// Leaves out all that may be left out.
 async fn leaving_out() -> Fixture {
-    engine_with(|settings| settings.evolution.leave_out = 1.0).await
+    engine_with(|settings| settings.evolution.leave_out = ALL).await
 }
 
 async fn put(f: &Fixture, content: &str, outside: bool) -> i64 {
@@ -73,6 +80,13 @@ async fn given(f: &Fixture, run: i64, kind: &str, item: i64, withheld: bool) {
                SELECT ?1, ?2, ?3, 0, version_id, 0, 0, ?4
                FROM (SELECT MAX(id) AS version_id FROM skill_versions WHERE skill_id = ?3 AND ?2 = 'skill')";
     sqlx::query(sql).bind(run).bind(kind).bind(item).bind(withheld).execute(&f.store.pool).await.unwrap();
+}
+
+/// Something that could be left out of the prompt of the run, and whether the draw for its source did so.
+async fn possible(f: &Fixture, run: i64, kind: &str, item: i64, left_out: bool) {
+    given(f, run, kind, item, left_out).await;
+    let sql = "UPDATE shown SET could_be_withheld = 1, source_withheld = ? WHERE run_id = ? AND kind = ? AND item = ?";
+    sqlx::query(sql).bind(left_out).bind(run).bind(kind).bind(item).execute(&f.store.pool).await.unwrap();
 }
 
 async fn effect(f: &Fixture, memory: i64, verdict: &str, relied: bool, misled: bool) {
@@ -153,7 +167,7 @@ async fn with_the_only_memory_left_out_the_prompt_still_says_that_something_is_k
 
 #[tokio::test]
 async fn a_restart_keeps_what_was_left_out_and_what_was_not() {
-    for (before, after) in [(1.0, 0.0), (0.0, 1.0)] {
+    for (before, after) in [(ALL, LeaveOut::NOTHING), (LeaveOut::NOTHING, ALL)] {
         let mut f = engine_with(|settings| settings.evolution.leave_out = before).await;
         let boat = put(&f, "The user has a boat.", false).await;
         put(&f, "The user has a dog.", false).await;
@@ -161,7 +175,7 @@ async fn a_restart_keeps_what_was_left_out_and_what_was_not() {
         let run = f.send("What do I have?").await;
         called(&f, &run, "search_web", json!({"wrong": 1})).await;
         let (prompt, first) = (about_user(&f), saved(&f, &run).await);
-        assert_eq!(first[0].2, before == 1.0);
+        assert_eq!(first[0].2, before == ALL);
 
         f.settings.evolution.leave_out = after;
         f.reboot().await;
@@ -187,6 +201,7 @@ async fn a_skill_that_is_left_out_is_not_listed_but_is_found() {
 
     let system = f.server.requests()[0]["messages"][0]["content"].as_str().unwrap().to_owned();
     assert!(system.contains("- ironing: ") && !system.contains("- washing: "), "{system}");
+    assert!(system.contains(MORE_SKILLS), "{system}");
     let skill = |item, withheld| ("skill".to_owned(), item, withheld);
     assert_eq!(saved(&f, &run).await, [skill(ironing, false), skill(washing, true)]);
     assert_eq!(f.store.store.given_to(run.id).await.unwrap().skills, [("ironing".to_owned(), 1)]);
@@ -235,7 +250,7 @@ async fn nothing_from_this_conversation_and_nothing_just_saved_in_the_thread_is_
 #[tokio::test]
 async fn without_evolution_nothing_is_left_out_and_the_order_is_that_of_the_search() {
     let f = engine_with(|settings| {
-        settings.evolution.leave_out = 1.0;
+        settings.evolution.leave_out = ALL;
         settings.evolution.enabled = false;
         settings.memory.shown = 1;
     })
@@ -311,39 +326,189 @@ async fn usefulness_counts_by_the_present_verdict() {
 }
 
 #[tokio::test]
-async fn runs_with_something_of_a_source_are_compared_with_those_without() {
+async fn runs_in_which_a_source_could_be_left_out_are_compared_by_whether_it_was() {
     let f = engine_with(|_| {}).await;
     let (boat, dog) = (put(&f, "A boat.", false).await, put(&f, "A dog.", false).await);
     let skill = put_skill(&f, "washing").await;
     let harvested = put(&f, "A cat.", false).await;
-    sqlx::query("UPDATE memories SET source = 'harvest' WHERE id = ?")
-        .bind(harvested)
+    let sql = "UPDATE memories SET source = 'harvest' WHERE id = ?";
+    sqlx::query(sql).bind(harvested).execute(&f.store.pool).await.unwrap();
+
+    // Two of them in one run count once, and one that was left out by itself does not change the side.
+    let run = ended(&f, "met", 1).await;
+    possible(&f, run, "memory", boat, false).await;
+    possible(&f, run, "memory", dog, false).await;
+    let run = ended(&f, "not_met", 1).await;
+    possible(&f, run, "memory", boat, false).await;
+    possible(&f, run, "memory", dog, false).await;
+    sqlx::query("UPDATE shown SET withheld = 1 WHERE run_id = ? AND item = ?")
+        .bind(run)
+        .bind(dog)
         .execute(&f.store.pool)
         .await
         .unwrap();
-
-    // Two of them in one run count once, and one on each side counts on both.
-    let run = ended(&f, "met", 1).await;
-    given(&f, run, "memory", boat, false).await;
-    given(&f, run, "memory", dog, false).await;
-    let run = ended(&f, "not_met", 1).await;
-    given(&f, run, "memory", boat, false).await;
-    given(&f, run, "memory", dog, true).await;
+    // With one that could not be left out beside it, it is still a run without the source.
     let run = ended(&f, "met", 6).await;
-    given(&f, run, "skill", skill, true).await;
+    possible(&f, run, "skill", skill, true).await;
+    given(&f, run, "memory", boat, false).await;
     for (verdict, days) in [("met", 8), ("blocked", 1), ("unknown", 1)] {
-        given(&f, ended(&f, verdict, days).await, "memory", boat, false).await;
+        possible(&f, ended(&f, verdict, days).await, "memory", boat, false).await;
     }
     let run = ended(&f, "met", 1).await;
-    given(&f, run, "memory", boat, false).await;
+    possible(&f, run, "memory", boat, false).await;
     sqlx::query("UPDATE runs SET kind = 'nightly' WHERE id = ?").bind(run).execute(&f.store.pool).await.unwrap();
-    given(&f, ended(&f, "met", 1).await, "memory", harvested, true).await;
+    // Nothing could be left out, or nobody knows whether it could.
+    for withheld in [false, true] {
+        given(&f, ended(&f, "met", 1).await, "memory", boat, withheld).await;
+    }
+    possible(&f, ended(&f, "met", 1).await, "memory", harvested, true).await;
 
     let of = async |source, days| f.store.store.withheld_effect(source, now() - Duration::days(days)).await.unwrap();
     let counts = |good, bad| Counts { good, bad };
-    assert_eq!(of(Source::Chat, 7).await, (counts(1.0, 1.0), counts(1.0, 1.0)));
-    assert_eq!(of(Source::Chat, 9).await, (counts(2.0, 1.0), counts(1.0, 1.0)));
+    assert_eq!(of(Source::Chat, 7).await, (counts(1.0, 1.0), counts(1.0, 0.0)));
+    assert_eq!(of(Source::Chat, 9).await, (counts(2.0, 1.0), counts(1.0, 0.0)));
     assert_eq!(of(Source::Harvest, 7).await, (counts(0.0, 0.0), counts(1.0, 0.0)));
+}
+
+/// A run at a fixed time, so that chance falls the same way in each test run.
+async fn run_at(f: &Fixture, thread: i64, at: OffsetDateTime) -> i64 {
+    let sql = "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (?, 'chat', 'done', ?, ?)";
+    let run = sqlx::query(sql).bind(thread).bind(at).bind(at).execute(&f.store.pool).await.unwrap();
+    run.last_insert_rowid()
+}
+
+/// From 0 up to 1, spread evenly over the numbers of the runs.
+fn luck(run: i64) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    (run as f64 * 0.618_033_988_75).fract()
+}
+
+/// The harm is one of having anything from the source, so with many items leaving out single ones changes nothing.
+#[tokio::test]
+async fn a_source_that_harms_is_told_apart_however_many_of_its_items_a_prompt_has() {
+    const RUNS: usize = 600;
+    let start = datetime!(2027-01-05 12:00 UTC);
+    for items in [1, 5, 20, 50] {
+        let f = engine_with(|_| {}).await;
+        let thread = f.store.store.thread(f.store.user, Some("Measured"), kuang::store::Origin::Web).await.unwrap().id;
+        let mut memories = Vec::new();
+        for number in 0..items {
+            let memory = put(&f, &format!("Number {number}."), false).await;
+            uses(&f, "memory", memory, 10).await;
+            memories.push(memory);
+        }
+        for _ in 0..RUNS {
+            let run = run_at(&f, thread, start).await;
+            f.store.store.look_up(run, &memories, &[], Evolution::default().leave_out).await.unwrap();
+            let is_harmed = !f.store.store.given_to(run).await.unwrap().memories.is_empty();
+            let verdict = if luck(run) < if is_harmed { 0.5 } else { 0.8 } { "met" } else { "not_met" };
+            sqlx::query("UPDATE runs SET verdict = ? WHERE id = ?")
+                .bind(verdict)
+                .bind(run)
+                .execute(&f.store.pool)
+                .await
+                .unwrap();
+        }
+        let (with, without) = f.store.store.withheld_effect(Source::Chat, start - Duration::HOUR).await.unwrap();
+        let count = |of: Counts| of.good + of.bad;
+        assert_eq!(count(with) + count(without), 600.0, "{items}: each run is on one side");
+        assert!((15.0..=45.0).contains(&count(without)), "{items}: {without:?}");
+        assert!(better(with, without) >= SOURCE_CERTAINTY, "{items}: {with:?}, {without:?}");
+        assert!(better(without, with) < 0.1, "{items}: {with:?}, {without:?}");
+    }
+}
+
+#[tokio::test]
+async fn one_in_ten_is_left_out_and_one_source_in_twenty() {
+    const RUNS: i64 = 2_000;
+    let f = engine_with(|_| {}).await;
+    let (boat, dog) = (put(&f, "A boat.", false).await, put(&f, "A dog.", false).await);
+    let (skill, new) = (put_skill(&f, "washing").await, put(&f, "A new cat.", false).await);
+    for memory in [boat, dog] {
+        uses(&f, "memory", memory, 10).await;
+    }
+    uses(&f, "skill", skill, 10).await;
+    let thread = f.store.store.thread(f.store.user, Some("Measured"), kuang::store::Origin::Web).await.unwrap().id;
+    let mut runs = Vec::new();
+    for _ in 0..RUNS {
+        let run = run_at(&f, thread, datetime!(2027-01-05 12:00 UTC)).await;
+        // The new one comes in the last few only, so that it is never in ten.
+        let memories = if runs.len() as i64 >= RUNS - 9 { vec![boat, dog, new] } else { vec![boat, dog] };
+        f.store.store.look_up(run, &memories, &[skill], Evolution::default().leave_out).await.unwrap();
+        runs.push(run);
+    }
+    let share = async |what: &str, kind: &str, item: i64| -> f64 {
+        let sql = format!("SELECT SUM({what}) FROM shown WHERE run_id >= ? AND kind = ? AND item = ?");
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(runs[0])
+            .bind(kind)
+            .bind(item)
+            .fetch_one(&f.store.pool)
+            .await
+            .unwrap();
+        count as f64 / RUNS as f64
+    };
+    for (kind, item) in [("memory", boat), ("memory", dog), ("skill", skill)] {
+        assert_eq!(share("could_be_withheld", kind, item).await, 1.0);
+        let of_source = share("source_withheld", kind, item).await;
+        assert!((of_source - 0.05).abs() <= 0.015, "{kind}: {of_source}");
+        // By itself, with its source, or both.
+        let of_all = share("withheld", kind, item).await;
+        assert!((of_all - 0.145).abs() <= 0.02, "{kind}: {of_all}");
+        assert_eq!(share("source_withheld AND NOT withheld", kind, item).await, 0.0);
+    }
+    for what in ["could_be_withheld", "source_withheld", "withheld"] {
+        assert_eq!(share(what, "memory", new).await, 0.0, "{what}");
+    }
+    // The draw is for the source, so it hits all of its items at once.
+    let sql = "SELECT COUNT(*) FROM (SELECT run_id FROM shown WHERE could_be_withheld GROUP BY run_id
+               HAVING COUNT(DISTINCT source_withheld) > 1)";
+    let mixed: i64 = sqlx::query_scalar(sql).fetch_one(&f.store.pool).await.unwrap();
+    assert_eq!(mixed, 0);
+}
+
+#[tokio::test]
+async fn each_source_is_left_out_by_itself() {
+    let f = engine_with(|_| {}).await;
+    let (boat, dog) = (put(&f, "A boat.", false).await, put(&f, "A dog.", false).await);
+    sqlx::query("UPDATE memories SET source = 'harvest' WHERE id = ?").bind(dog).execute(&f.store.pool).await.unwrap();
+    for memory in [boat, dog] {
+        uses(&f, "memory", memory, 10).await;
+    }
+    let thread = f.store.store.thread(f.store.user, Some("Measured"), kuang::store::Origin::Web).await.unwrap().id;
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..100 {
+        let run = run_at(&f, thread, datetime!(2027-01-05 12:00 UTC)).await;
+        f.store.store.look_up(run, &[boat, dog], &[], LeaveOut { each: 0.0, source: 0.5 }).await.unwrap();
+        let sql = "SELECT withheld FROM shown WHERE run_id = ? ORDER BY place";
+        let withheld: Vec<bool> = sqlx::query_scalar(sql).bind(run).fetch_all(&f.store.pool).await.unwrap();
+        seen.insert(withheld);
+    }
+    assert_eq!(seen.len(), 4, "{seen:?}");
+}
+
+/// Otherwise the hint would be a second difference between the runs that are compared.
+#[tokio::test]
+async fn while_things_are_left_out_each_prompt_says_that_there_can_be_more() {
+    let f = engine_with(|settings| settings.evolution.leave_out = Evolution::default().leave_out).await;
+    asks(&f, "Hello.").await;
+    let system =
+        |f: &Fixture| f.server.requests().last().unwrap()["messages"][0]["content"].as_str().unwrap().to_owned();
+    assert!(!system(&f).contains("There can be more"), "there is nothing at all");
+
+    // Nothing of this can be left out yet.
+    put(&f, "The user has a boat.", false).await;
+    put_skill(&f, "washing").await;
+    let run = asks(&f, "Hello.").await;
+    assert!(saved(&f, &run).await.iter().all(|(.., withheld)| !withheld));
+    assert_eq!(about_user(&f).unwrap(), format!("- The user has a boat.\n\n{MORE}"));
+    assert!(system(&f).contains(&format!("\n- washing: Does the washing.\n\n{MORE_SKILLS}\n\n")), "{}", system(&f));
+
+    let f = engine_with(|_| {}).await;
+    put(&f, "The user has a boat.", false).await;
+    put_skill(&f, "washing").await;
+    asks(&f, "Hello.").await;
+    assert!(!system(&f).contains("There can be more"), "nothing is left out by chance");
 }
 
 /// Otherwise what was left out would seem to be of no use, although the run had it.
@@ -362,7 +527,7 @@ async fn a_run_that_finds_what_was_left_out_counts_on_neither_side() {
         let run = f.send("What do I need?").await;
         f.server.reply(calls(&[(tool, asked.clone())]));
         f.advance(&run).await;
-        sqlx::query("UPDATE shown SET withheld = 1 WHERE run_id = ?")
+        sqlx::query("UPDATE shown SET withheld = 1, could_be_withheld = 1, source_withheld = 1 WHERE run_id = ?")
             .bind(run.id)
             .execute(&f.store.pool)
             .await

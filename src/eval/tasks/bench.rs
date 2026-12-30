@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::Switch;
 use super::expect::{Procedure, Remembered, Seen, Spec, escaped};
-use crate::config::{APP, Permission, Settings, secrets};
+use crate::config::{APP, LeaveOut, Permission, Settings, secrets};
 use crate::error::Error;
 use crate::llm::{LlmError, NamedBackend, Pool, PoolError};
 use crate::memory::embed::{Embedder, sentence};
@@ -95,7 +95,7 @@ impl Bench {
         // Work beside the tasks would count as theirs, and nothing of them is worth keeping.
         (settings.memory.harvest, settings.memory.merge, settings.skills.draft) = (false, false, false);
         (settings.checks.learned, settings.checks.afterwards) = (false, false);
-        settings.evolution.leave_out = 0.0;
+        settings.evolution.leave_out = LeaveOut::NOTHING;
         let mut protected = policy::protected(&cfg.data_dir(APP), config);
         protected.extend(policy::secret_files(config)?);
         let redactor = Redactor::new(secrets(&cfg, &settings));

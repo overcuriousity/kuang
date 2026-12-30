@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT EXISTS (SELECT 1 FROM shown WHERE run_id = ? AND kind = 'memory' AND withheld) AS \"withheld!: bool\"",
+  "query": "SELECT EXISTS (SELECT 1 FROM shown WHERE run_id = ? AND kind = ? AND withheld) AS \"withheld!: bool\"",
   "describe": {
     "columns": [
       {
@@ -11,11 +11,11 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 2
     },
     "nullable": [
       false
     ]
   },
-  "hash": "0bc56a87b6374814316c0fca5c18ebf126b85146ba27bb45bb12ff7734ad8352"
+  "hash": "97bac3aff761441d96d63a91a39cf2680f3e432866e03a516691a2ba1ab69ece"
 }

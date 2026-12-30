@@ -9,6 +9,7 @@ use crate::error::Error;
 use crate::evolution::odds::Counts;
 use crate::memory::search::{Found, RANK_OFFSET, Wanted};
 use crate::memory::valid::{FEWEST_CHARS, own_words};
+use crate::store::changes::Kind;
 use crate::store::memories::{Memory, MemoryFilter, MemoryState};
 use crate::store::skills::{Skill, SkillFilter};
 use crate::store::{Run, RunKind};
@@ -59,11 +60,17 @@ impl Engine {
         {
             store.mark_outside(run.id).await?;
         }
-        let mut known = MemoryList::new(&memories);
-        if of_memories && store.has_withheld_memories(run.id).await? {
-            known = Some(MemoryList::incomplete(known, self.parts.path.may_use(scope, RECALL)));
+        let (mut memories, mut skills) = (MemoryList::new(&memories), SkillList::new(skills));
+        // Not only where something is missing: the runs that are compared are to differ in nothing else.
+        if store.leaves_out(run.id).await? {
+            if memories.is_some() || of_memories && store.has_withheld(run.id, Kind::Memory).await? {
+                memories = Some(MemoryList::incomplete(memories, self.parts.path.may_use(scope, RECALL)));
+            }
+            if skills.is_some() || of_skills && store.has_withheld(run.id, Kind::Skill).await? {
+                skills = Some(SkillList::incomplete(skills));
+            }
         }
-        Ok((known, SkillList::new(skills)))
+        Ok((memories, skills))
     }
 
     /// What the prompt has to do with: the objective of a worker, or what the user wrote last. In a run that a report has
@@ -199,7 +206,11 @@ impl Engine {
         if expected.is_empty() {
             expected = self.newest_memories(self.parts.memory.shown).await?;
         }
-        Ok(MemoryList::new(&self.chosen_memories(expected, scope)))
+        let list = MemoryList::new(&self.chosen_memories(expected, scope));
+        let is_hinted = self.parts.evolution.left_out().is_on();
+        Ok(list.map(|list| {
+            if is_hinted { MemoryList::incomplete(Some(list), self.parts.path.may_use(scope, RECALL)) } else { list }
+        }))
     }
 
     /// As [`Engine::expected_memories`].
@@ -217,7 +228,9 @@ impl Engine {
         if expected.is_empty() {
             expected = self.first_skills(self.parts.skills.shown).await?;
         }
-        Ok(SkillList::new(self.chosen_skills(expected, scope)))
+        let list = SkillList::new(self.chosen_skills(expected, scope));
+        let is_hinted = self.parts.evolution.left_out().is_on();
+        Ok(list.map(|list| if is_hinted { SkillList::incomplete(Some(list)) } else { list }))
     }
 }
 

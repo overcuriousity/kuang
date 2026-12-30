@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE runs SET looked_up = 1 WHERE id = ? AND NOT looked_up\n               RETURNING id AS \"run!\", thread_id AS \"thread!\", created_at AS \"created_at!: OffsetDateTime\"",
+  "query": "UPDATE runs SET looked_up = 1, leaves_out = ? WHERE id = ? AND NOT looked_up\n               RETURNING id AS \"run!\", thread_id AS \"thread!\", created_at AS \"created_at!: OffsetDateTime\"",
   "describe": {
     "columns": [
       {
@@ -38,7 +38,7 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 2
     },
     "nullable": [
       false,
@@ -46,5 +46,5 @@
       false
     ]
   },
-  "hash": "de6488ef8f2364a8a06329532b1b47bba595efa5478004e9abbf3b54673c123a"
+  "hash": "6212f8cec13de6ec1cd9af067865eab41c65caa7a4b0886d9e4b91ad5347f1cd"
 }

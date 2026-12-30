@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO shown (run_id, kind, item, place, could_be_withheld, source_withheld, withheld)\n                 VALUES (?, 'memory', ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "13488c921159c74d5bf8864b7367c6ab444e4720e32c86d9939c3917b0b19a6c"
+}

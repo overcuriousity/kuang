@@ -21,7 +21,7 @@ use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{Request, Response, StatusCode, header};
 use kuang::checks::Decider;
-use kuang::config::{BackendConfig, Checks, Provider, Settings};
+use kuang::config::{BackendConfig, Checks, LeaveOut, Provider, Settings};
 use kuang::llm::{DecisionClient, Pool};
 use kuang::memory::librarian::{Job, LeftWaiting};
 use kuang::state::AppState;
@@ -62,7 +62,7 @@ pub fn settings() -> Settings {
     s.roles.base.push("local".into());
     (s.memory.harvest, s.memory.merge, s.skills.draft) = (false, false, false);
     // Chance would make every test about a prompt fail now and then.
-    s.evolution.leave_out = 0.0;
+    s.evolution.leave_out = LeaveOut::NOTHING;
     s
 }
 

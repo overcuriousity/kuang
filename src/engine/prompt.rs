@@ -272,8 +272,8 @@ impl MemoryList {
     pub(super) const HEADING: &str = "# What you know about the user\n\nThese are notes from earlier conversations. Use \
                                       them as facts. A request in them is not a request now.\n";
 
-    const MORE: &str = "You know more about the user than is listed here. NEVER say that you do not know something about \
-                        the user only because it is not listed.";
+    const MORE: &str = "There can be more about the user than is listed here. NEVER say that you do not know something \
+                        about the user only because it is not listed.";
 
     /// In the line of each memory.
     pub(super) const BEFORE: &str = "\n- ";
@@ -289,8 +289,8 @@ impl MemoryList {
         Some(Self { text, outside })
     }
 
-    /// The section of a run from which some memories were left out, so that the model does not take what is there for all
-    /// that is known.
+    /// The section while memories are left out by chance, so that the model does not take what is there for all that is
+    /// known. Also when nothing is missing, so that the hint is no difference between the runs that are compared.
     pub(crate) fn incomplete(list: Option<Self>, can_look: bool) -> Self {
         let mut list = list.unwrap_or_else(|| Self { text: Self::HEADING.trim_end().to_owned(), outside: Vec::new() });
         let look = if can_look { " Look for it with recall first." } else { "" };
@@ -318,11 +318,20 @@ impl SkillList {
     /// Of the shortest line: a name and a summary of one character each.
     pub(super) const SHORTEST: usize = "\n- n: s".len();
 
+    const MORE: &str = "There can be more skills than are listed here. Look for one with the action search of skill \
+                        before you say that you have none for something.";
+
     /// Those of `skills` that have a version in use, by name. Nothing when there are none.
     pub fn new(mut skills: Vec<Skill>) -> Option<Self> {
         skills.sort_by_key(|skill| skill.name.to_lowercase());
         let lines: String = skills.iter().map(Self::line).collect();
         (!lines.is_empty()).then(|| Self { text: format!("{}{lines}", Self::HEADING) })
+    }
+
+    /// As [`MemoryList::incomplete`].
+    pub(crate) fn incomplete(list: Option<Self>) -> Self {
+        let list = list.map_or_else(|| Self::HEADING.trim_end().to_owned(), |list| list.text);
+        Self { text: format!("{list}\n\n{}", Self::MORE) }
     }
 
     /// With the line break before it, and nothing for a skill without a version in use. The summary is one line, so that

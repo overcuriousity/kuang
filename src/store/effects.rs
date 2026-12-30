@@ -138,19 +138,20 @@ impl Store {
         Ok(())
     }
 
-    /// How the runs went that have ended since then and whose prompt had a memory or skill from this source, and how those
-    /// from which one was left out. A run of which both is true counts on both sides, and once on each. One that has found
-    /// by itself what was left out counts on neither.
+    /// How the runs went that have ended since then and from whose prompt this source could be left out: those from which
+    /// it was not, and those from which it was. Only the draw for the source counts, not those for single memories and
+    /// skills, so each run is on one side. One that has found by itself what was left out counts on neither.
     pub async fn withheld_effect(&self, source: Source, since: OffsetDateTime) -> Result<(Counts, Counts), Error> {
         let row = sqlx::query!(
             r#"WITH of_source(run, good, withheld) AS (
-                 SELECT DISTINCT r.id, r.verdict = 'met', s.withheld
+                 SELECT r.id, r.verdict = 'met', MAX(s.source_withheld)
                  FROM runs r INDEXED BY runs_judged CROSS JOIN shown s ON s.run_id = r.id
                  LEFT JOIN memories m ON s.kind = 'memory' AND m.id = s.item
                  LEFT JOIN skill_versions v ON s.kind = 'skill' AND v.id = s.version_id
                  WHERE r.verdict IN ('met','not_met') AND julianday(r.ended_at) >= julianday(?) AND r.kind <> 'nightly'
-                   AND COALESCE(m.source, v.source) = ?
-                   AND NOT EXISTS (SELECT 1 FROM shown f WHERE f.run_id = r.id AND f.found))
+                   AND s.could_be_withheld AND COALESCE(m.source, v.source) = ?
+                   AND NOT EXISTS (SELECT 1 FROM shown f WHERE f.run_id = r.id AND f.found)
+                 GROUP BY r.id)
                SELECT COUNT(*) FILTER (WHERE good AND NOT withheld) AS "good!: f64",
                       COUNT(*) FILTER (WHERE NOT good AND NOT withheld) AS "bad!: f64",
                       COUNT(*) FILTER (WHERE good AND withheld) AS "good_without!: f64",

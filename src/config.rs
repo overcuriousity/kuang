@@ -417,20 +417,37 @@ impl Default for Skills {
 pub struct Evolution {
     /// Without it, memories come in the order of the search, and nothing is left out.
     pub enabled: bool,
-    /// How probable it is that a memory or skill that a prompt would get is left out of it. Only tests, and work that is
-    /// itself measured, take another value.
-    pub leave_out: f64,
+    /// Only tests, and work that is itself measured, take another value.
+    pub leave_out: LeaveOut,
+}
+
+/// How probable it is that something that a prompt would get is left out of it, to see what that changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeaveOut {
+    /// Each memory and skill by itself.
+    pub each: f64,
+    /// All from one source together. Otherwise a run with many of them would nearly always have some and lack some, and
+    /// there would be nothing to compare.
+    pub source: f64,
+}
+
+impl LeaveOut {
+    pub const NOTHING: Self = Self { each: 0.0, source: 0.0 };
+
+    pub(crate) fn is_on(self) -> bool {
+        self != Self::NOTHING
+    }
 }
 
 impl Evolution {
-    pub(crate) fn left_out(&self) -> f64 {
-        if self.enabled { self.leave_out } else { 0.0 }
+    pub(crate) fn left_out(&self) -> LeaveOut {
+        if self.enabled { self.leave_out } else { LeaveOut::NOTHING }
     }
 }
 
 impl Default for Evolution {
     fn default() -> Self {
-        Self { enabled: true, leave_out: 0.1 }
+        Self { enabled: true, leave_out: LeaveOut { each: 0.1, source: 0.05 } }
     }
 }
 

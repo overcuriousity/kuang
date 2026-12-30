@@ -1,5 +1,7 @@
 //! What the prompt of each run was given of memories and skills, so that it is the same after a restart.
 
+use std::fmt::Display;
+
 use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::{Duration, OffsetDateTime};
@@ -8,6 +10,7 @@ use super::Store;
 use super::changes::{Kind, Source};
 use super::memories::{Memory, MemoryState};
 use super::skills::{Rate, Skill, find, find_version};
+use crate::config::LeaveOut;
 use crate::error::Error;
 use crate::tools::sha256;
 
@@ -31,21 +34,47 @@ struct Reader {
     created_at: OffsetDateTime,
 }
 
-/// Where and when something was saved.
+/// Where and when something was saved, and what it came from.
 struct Saved {
     run: Option<i64>,
     at: OffsetDateTime,
+    source: Source,
+}
+
+/// What chance has made of something that a prompt would get.
+struct Chance {
+    /// It could be left out at all.
+    possible: bool,
+    /// It is, with all from its source.
+    of_source: bool,
+    withheld: bool,
 }
 
 impl Reader {
     /// By chance, from 0 up to 1. Always the same for a run and an item, and with the time of the run it is another one in
     /// each database.
     #[expect(clippy::cast_precision_loss, reason = "only as many bits are left as fit")]
-    fn draws(&self, kind: &str, item: i64) -> f64 {
+    fn draws(&self, kind: &str, item: impl Display) -> f64 {
         const BITS: u32 = 48;
         let hash = sha256(format!("{} {} {kind} {item}", self.run, self.created_at.unix_timestamp_nanos()).as_bytes());
         let drawn = u64::from_str_radix(&hash[..BITS as usize / 4], 16).unwrap_or(u64::MAX);
         drawn as f64 / (1_u64 << BITS) as f64
+    }
+
+    /// Draws for something and for its source.
+    async fn leaves_out(
+        &self,
+        db: &mut SqliteConnection,
+        kind: &str,
+        item: i64,
+        saved: Saved,
+        leave_out: LeaveOut,
+    ) -> Result<Chance, Error> {
+        let source = format!("{:?}", saved.source);
+        let possible = leave_out.is_on() && self.can_do_without(db, kind, item, saved).await?;
+        let of_source = possible && self.draws("source", source) < leave_out.source;
+        let withheld = of_source || possible && self.draws(kind, item) < leave_out.each;
+        Ok(Chance { possible, of_source, withheld })
     }
 
     /// Whether it may be left out: it was in enough prompts, and nobody in this conversation has reason to expect it.
@@ -98,32 +127,38 @@ impl Store {
 
     /// Saves what the prompt of the run is given, in this order. What was decided before stays.
     ///
-    /// Each is left out by chance with the probability `leave_out`, to see whether runs with it go better than those
-    /// without. That is saved too.
-    pub async fn look_up(&self, run: i64, memories: &[i64], skills: &[i64], leave_out: f64) -> Result<(), Error> {
+    /// Each is left out by chance, to see whether runs with it go better than those without. All that comes from one source
+    /// is also left out together, by one more draw for the source, so that a run with much from it is not always a run with
+    /// some of it. Both are saved, and also what could have been left out: a run in which nothing could says nothing.
+    pub async fn look_up(&self, run: i64, memories: &[i64], skills: &[i64], leave_out: LeaveOut) -> Result<(), Error> {
         let mut tx = self.write().await?;
+        let is_on = leave_out.is_on();
         let first = sqlx::query_as!(
             Reader,
-            r#"UPDATE runs SET looked_up = 1 WHERE id = ? AND NOT looked_up
+            r#"UPDATE runs SET looked_up = 1, leaves_out = ? WHERE id = ? AND NOT looked_up
                RETURNING id AS "run!", thread_id AS "thread!", created_at AS "created_at!: OffsetDateTime""#,
+            is_on,
             run
         );
         let Some(reader) = first.fetch_optional(&mut *tx).await? else { return Ok(()) };
         for (item, place) in memories.iter().zip(0_i64..) {
-            let withheld = reader.draws("memory", *item) < leave_out && {
-                let saved = sqlx::query_as!(
-                    Saved,
-                    r#"SELECT run_id AS run, created_at AS "at: OffsetDateTime" FROM memories WHERE id = ?"#,
-                    item
-                );
-                let saved = saved.fetch_one(&mut *tx).await?;
-                reader.can_do_without(&mut tx, "memory", *item, saved).await?
-            };
+            let saved = sqlx::query_as!(
+                Saved,
+                r#"SELECT run_id AS run, created_at AS "at: OffsetDateTime", source AS "source: Source"
+                   FROM memories WHERE id = ?"#,
+                item
+            );
+            let saved = saved.fetch_one(&mut *tx).await?;
+            let Chance { possible, of_source, withheld } =
+                reader.leaves_out(&mut tx, "memory", *item, saved, leave_out).await?;
             sqlx::query!(
-                "INSERT INTO shown (run_id, kind, item, place, withheld) VALUES (?, 'memory', ?, ?, ?)",
+                "INSERT INTO shown (run_id, kind, item, place, could_be_withheld, source_withheld, withheld)
+                 VALUES (?, 'memory', ?, ?, ?, ?, ?)",
                 run,
                 item,
                 place,
+                possible,
+                of_source,
                 withheld
             )
             .execute(&mut *tx)
@@ -131,18 +166,21 @@ impl Store {
         }
         for (item, place) in skills.iter().zip(0_i64..) {
             let Some(Skill { current: Some(version), rate, .. }) = find(&mut tx, *item).await? else { continue };
-            let saved = Saved { run: version.run_id, at: version.created_at };
-            let withheld = reader.draws("skill", *item) < leave_out
-                && reader.can_do_without(&mut tx, "skill", *item, saved).await?;
+            let saved = Saved { run: version.run_id, at: version.created_at, source: version.source };
+            let Chance { possible, of_source, withheld } =
+                reader.leaves_out(&mut tx, "skill", *item, saved, leave_out).await?;
             sqlx::query!(
-                "INSERT INTO shown (run_id, kind, item, place, version_id, met, not_met, withheld)
-                 VALUES (?, 'skill', ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO shown
+                   (run_id, kind, item, place, version_id, met, not_met, could_be_withheld, source_withheld, withheld)
+                 VALUES (?, 'skill', ?, ?, ?, ?, ?, ?, ?, ?)",
                 run,
                 item,
                 place,
                 version.id,
                 rate.met,
                 rate.not_met,
+                possible,
+                of_source,
                 withheld
             )
             .execute(&mut *tx)
@@ -167,11 +205,19 @@ impl Store {
         Ok(())
     }
 
-    /// Whether some memories were left out of the prompt of the run by chance.
-    pub(crate) async fn has_withheld_memories(&self, run: i64) -> Result<bool, Error> {
+    /// Whether things are left out of prompts by chance while this run works.
+    pub(crate) async fn leaves_out(&self, run: i64) -> Result<bool, Error> {
+        Ok(sqlx::query_scalar!(r#"SELECT leaves_out AS "leaves_out: bool" FROM runs WHERE id = ?"#, run)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    /// Whether something of this kind was left out of the prompt of the run by chance.
+    pub(crate) async fn has_withheld(&self, run: i64, kind: Kind) -> Result<bool, Error> {
         let withheld = sqlx::query_scalar!(
-            r#"SELECT EXISTS (SELECT 1 FROM shown WHERE run_id = ? AND kind = 'memory' AND withheld) AS "withheld!: bool""#,
-            run
+            r#"SELECT EXISTS (SELECT 1 FROM shown WHERE run_id = ? AND kind = ? AND withheld) AS "withheld!: bool""#,
+            run,
+            kind
         );
         Ok(withheld.fetch_one(&self.pool).await?)
     }
@@ -348,7 +394,7 @@ mod tests {
         let draws: Vec<f64> = draws.collect();
         assert_eq!(draws.len(), 10_000);
         assert!(draws.iter().all(|draw| (0.0..1.0).contains(draw)));
-        let left_out = crate::config::Evolution::default().left_out();
+        let left_out = crate::config::Evolution::default().left_out().each;
         let share = draws.iter().filter(|draw| **draw < left_out).count() as f64 / 10_000.0;
         assert!((share - 0.1).abs() <= 0.01, "{share}");
     }

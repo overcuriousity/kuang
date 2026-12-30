@@ -195,12 +195,13 @@ async fn the_page_says_retired_and_offers_the_way_back() {
     assert_eq!(f.store.store.retired_among(&[memory, deleted]).await.unwrap(), Vec::<i64>::new());
 }
 
-/// Runs that ended just now, of which something from the source was shown, or left out.
-async fn compared(f: &Fixture, memory: i64, withheld: bool, met: usize, not_met: usize) {
+/// Runs that ended just now, of which something from the source could be left out, and was or was not.
+async fn compared(f: &Fixture, memory: i64, left_out: bool, met: usize, not_met: usize) {
     for at in 0..met + not_met {
         let run = ended(f).await;
-        let sql = "INSERT INTO shown (run_id, kind, item, place, withheld) VALUES (?, 'memory', ?, 0, ?)";
-        sqlx::query(sql).bind(run).bind(memory).bind(withheld).execute(&f.store.pool).await.unwrap();
+        let sql = "INSERT INTO shown (run_id, kind, item, place, could_be_withheld, withheld, source_withheld)
+                   VALUES (?1, 'memory', ?2, 0, 1, ?3, ?3)";
+        sqlx::query(sql).bind(run).bind(memory).bind(left_out).execute(&f.store.pool).await.unwrap();
         rate(f, run, VerdictSource::Owner, if at < met { Verdict::Met } else { Verdict::NotMet }).await;
     }
 }
