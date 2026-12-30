@@ -44,6 +44,14 @@ pub(super) struct Doors {
     gone: HashMap<OwnedRoomId, Gone>,
 }
 
+impl Doors {
+    /// Drops what a newer invitation has overtaken.
+    fn drop_overtaken(&mut self) {
+        let Self { invited, gone, .. } = self;
+        gone.retain(|id, gone| invited.get(id).copied().unwrap_or_default() == gone.invitations);
+    }
+}
+
 struct Gone {
     /// How many invitations to the room there were then. One more is a new invitation, which stays.
     invitations: u64,
@@ -344,7 +352,7 @@ impl Inner {
     /// Counts the invitations that a sync has brought, once the SDK has saved them.
     pub(super) fn count(&self, client: &Client, rooms: &RoomUpdates) {
         let mut doors = lock(&self.doors);
-        let Doors { is_synced, invited, gone } = &mut *doors;
+        let Doors { is_synced, invited, .. } = &mut *doors;
         if !*is_synced {
             // Nothing is being read at this moment, so all of these are saved.
             invited.extend(client.invited_rooms().iter().map(|room| (room.room_id().to_owned(), 0)));
@@ -353,14 +361,16 @@ impl Inner {
         for id in rooms.invited.keys() {
             *invited.entry(id.clone()).or_default() += 1;
         }
-        gone.retain(|id, gone| invited.get(id).copied().unwrap_or_default() == gone.invitations);
+        doors.drop_overtaken();
     }
 
     /// Tells the SDK what Kuang has done with rooms. Only between two syncs: while the answer to a request was under
     /// way, a sync can have brought a new invitation to the same room, and what is noted after it would hide it for good.
     pub(super) async fn settle(&self, client: &Client) {
         let gone: Vec<(OwnedRoomId, bool)> = {
-            let doors = lock(&self.doors);
+            let mut doors = lock(&self.doors);
+            // The answer to an older invitation can have come since the invitations were counted.
+            doors.drop_overtaken();
             doors.gone.iter().take(FEW).map(|(id, gone)| (id.clone(), gone.was_invited)).collect()
         };
         for (id, was_invited) in gone {

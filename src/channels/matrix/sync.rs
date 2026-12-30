@@ -261,10 +261,10 @@ impl Inner {
                 self.save(found, &format!("{mark}{safe}")).await;
                 saved = Some(safe);
             }
-            // Without the time in which the disk was full, or it was not known who is in a room.
-            answered = Instant::now();
             // After what has come is saved, because it asks the homeserver.
             self.settle(client).boxed().await;
+            // Without the time in which the disk was full, it was not known who is in a room, or one was forgotten.
+            answered = Instant::now();
             position = Some(next);
             if is_idle {
                 sleep(BETWEEN.saturating_sub(began.elapsed())).await;

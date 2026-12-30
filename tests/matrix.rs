@@ -919,6 +919,29 @@ async fn an_invitation_after_a_declined_one_is_not_declined_before_it_is_saved()
     assert_eq!((w.asked_to("leave", "!alice:test"), w.asked_to("join", "!alice:test")), (1, 1));
 }
 
+/// The new invitation comes while the answer to the old one is under way, and the old one is noted before the messages
+/// of the same sync are saved.
+#[tokio::test]
+async fn an_invitation_that_overtakes_the_answer_to_an_older_one_is_not_hidden() {
+    let w = world().await;
+    let (leave, look) = ("rooms/!alice:test/leave", format!("rooms/{HOME}/state"));
+    w.server.hold(leave);
+    w.server.give("s0", json!({"next_batch": "s1", "rooms": {"invite": {"!alice:test": invite(EVE, false)}}}));
+    w.eventually(async || w.asked_to("leave", "!alice:test") == 1).await;
+    w.server.hold(&look);
+    let mut answer = joined("s2", HOME, &[said("$1", ALICE, "one")], json!({"limited": false}));
+    answer["rooms"]["invite"] = json!({"!alice:test": invite(ALICE, false)});
+    w.server.give("s1", answer);
+    w.eventually(async || !w.server.asked(&look).is_empty()).await;
+    w.server.release(leave);
+    // Until Kuang has read the answer.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.server.release(&look);
+    w.up_to("s2").await;
+    w.eventually(async || w.asked_to("join", "!alice:test") == 1).await;
+    assert_eq!((w.asked_to("leave", "!alice:test"), w.asked_to("forget", "!alice:test")), (1, 0));
+}
+
 /// One that the homeserver does not let Kuang join is tried again later and later.
 #[tokio::test]
 async fn an_invitation_that_fails_does_not_hold_up_the_others() {
@@ -1273,6 +1296,31 @@ async fn the_time_in_which_nothing_can_be_saved_is_not_time_for_the_key() {
     w.server.give_events("s2", "s3", HOME, &[]);
     w.up_to("s3").await;
     assert_eq!(w.texts().await, ["zero", "one", "two"]);
+}
+
+#[tokio::test]
+async fn the_time_that_a_room_takes_to_be_forgotten_is_not_time_for_the_key() {
+    let mut w = quiet_with(|_| {}).await;
+    w.key_limit = Duration::from_secs(5);
+    w.start().await;
+    let mut alice = Keys::new(HOME, ALICE);
+    w.server.hold("rooms/!eve:test/forget");
+    let mut answer = joined("s1", HOME, &[alice.says("$1", "one")], json!({"limited": false}));
+    answer["rooms"]["invite"] = json!({"!eve:test": invite(EVE, false)});
+    w.server.give("s0", answer);
+    w.eventually(async || w.asked_to("leave", "!eve:test") == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    w.server.give_events("s1", "s2", HOME, &[said("$2", ALICE, "two")]);
+    w.eventually(async || w.asked_to("forget", "!eve:test") == 1).await;
+    tokio::time::sleep(w.key_limit).await;
+    w.server.give_events("s2", "s3", HOME, &[]);
+    w.server.release("rooms/!eve:test/forget");
+    w.eventually(async || w.server.synced_from().contains(&Some("s3".into()))).await;
+    assert_eq!((w.states().await, w.replies().await), (vec![], vec![]));
+    alice.reach(&w).await;
+    w.server.give_events("s3", "s4", HOME, &[]);
+    w.up_to("s4").await;
+    assert_eq!(w.texts().await, ["one", "two"]);
 }
 
 /// The SDK then does not call its own handler that looks for the key.

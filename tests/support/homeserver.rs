@@ -50,6 +50,8 @@ struct Inner {
     events: HashMap<String, Value>,
     /// Requests whose path contains the text get this answer, so often. A text is not sent as JSON.
     failures: Vec<(String, usize, u16, Value)>,
+    /// Requests whose path contains one of these are not answered as long as it is here.
+    held: Vec<String>,
     /// By transaction.
     sent: BTreeMap<String, Value>,
     account_data: HashMap<String, Value>,
@@ -116,6 +118,18 @@ async fn answer(
         let mut inner = inner.lock().unwrap();
         let asked = Asked { method: method.to_string(), path: path.clone(), query: query.clone(), body: body.clone() };
         inner.asked.push(asked);
+    }
+    loop {
+        let waiting = news.notified();
+        tokio::pin!(waiting);
+        waiting.as_mut().enable();
+        if !inner.lock().unwrap().held.iter().any(|part| path.contains(part.as_str())) {
+            break;
+        }
+        waiting.await;
+    }
+    {
+        let mut inner = inner.lock().unwrap();
         let failure = inner.failures.iter_mut().find(|(part, left, ..)| path.contains(part.as_str()) && *left > 0);
         if let Some((_, left, status, body)) = failure {
             *left -= 1;
@@ -366,6 +380,16 @@ impl Homeserver {
 
     pub fn fail(&self, part: &str, times: usize, status: u16, body: Value) {
         self.inner.lock().unwrap().failures.push((part.to_owned(), times, status, body));
+    }
+
+    pub fn hold(&self, part: &str) {
+        self.inner.lock().unwrap().held.push(part.to_owned());
+    }
+
+    /// Answers what was held for this part.
+    pub fn release(&self, part: &str) {
+        self.inner.lock().unwrap().held.retain(|held| held != part);
+        self.news.notify_waiters();
     }
 
     pub fn works(&self) {
