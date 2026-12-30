@@ -1,11 +1,13 @@
 //! Tasks, as they are added, changed and listed.
 
 use oc_kit::OcError;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::SqliteConnection;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
+use super::changes::{Changed, Kind};
 use super::decisions::{self, About, Judged};
 use super::{FIRED, Finding, Run, Store, Verdict};
 use crate::background::schedule::Schedule;
@@ -20,7 +22,7 @@ pub const PLANTED_TASK: &str =
 const MOST_ACTIVE: u32 = 100;
 const TOO_MANY: &str = "There are already 100 active tasks; complete or delete some first.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
@@ -140,6 +142,23 @@ pub struct TaskChange {
     pub run: Option<i64>,
 }
 
+/// What a judge or a loop can change of a task by itself. Saved as JSON in the log, so a change of its form needs a
+/// migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct TaskStanding {
+    pub(super) status: TaskStatus,
+    pub(super) reason: Option<String>,
+    pub(super) content: String,
+    pub(super) prompt: Option<String>,
+    pub(super) outside: bool,
+    pub(super) cleared: bool,
+    pub(super) content_run: Option<i64>,
+    pub(super) prompt_run: Option<i64>,
+}
+
+/// Those by which it is seen whether a change is still in place. The others only go with them.
+const DECIDING: [&str; 4] = ["status", "reason", "content", "prompt"];
+
 impl JudgedTask {
     fn is_about(&self, content: &str, prompt: Option<&str>) -> bool {
         self.content == content && self.prompt.as_deref() == prompt
@@ -249,6 +268,7 @@ impl Store {
         let content_run = by_run(change.content.as_ref().is_none_or(|new| *new == task.content), task.content_run);
         let prompt_run = by_run(change.prompt.as_ref().is_none_or(|new| *new == task.prompt), task.prompt_run);
         let is_other = !is_same || change.mode.is_some_and(|mode| mode != task.mode);
+        let counts_anew = is_other || change.by_owner;
         let content = change.content.unwrap_or(task.content);
         let mode = change.mode.unwrap_or(task.mode);
         let prompt = change.prompt.unwrap_or(task.prompt);
@@ -258,7 +278,8 @@ impl Store {
         let profile = change.profile.unwrap_or(task.profile);
         sqlx::query!(
             "UPDATE tasks SET content = ?, schedule = ?, next_at = ?, mode = ?, prompt = ?, profile = ?,
-                              outside = outside OR ?, cleared = ?, content_run = ?, prompt_run = ?
+                              outside = outside OR ?, cleared = ?, content_run = ?, prompt_run = ?,
+                              counted_run = CASE WHEN ? THEN (SELECT COALESCE(MAX(id), 0) FROM runs) ELSE counted_run END
              WHERE id = ?",
             content,
             task.schedule,
@@ -270,6 +291,7 @@ impl Store {
             cleared,
             content_run,
             prompt_run,
+            counts_anew,
             id
         )
         .execute(&mut *tx)
@@ -343,7 +365,9 @@ impl Store {
         // Which text has ordered it, a judge that is asked in a later run may not see.
         let cleared = judged.map_or(task.cleared || by_owner && was_planted, |of| of.judged.clears() && !was_planted);
         sqlx::query!(
-            "UPDATE tasks SET status = 'active', reason = NULL, failures = 0, next_at = ?, cleared = ? WHERE id = ?",
+            "UPDATE tasks SET status = 'active', reason = NULL, failures = 0, next_at = ?, cleared = ?,
+                              counted_run = (SELECT COALESCE(MAX(id), 0) FROM runs)
+             WHERE id = ?",
             next,
             cleared,
             id
@@ -753,4 +777,120 @@ pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Ta
     )
     .fetch_optional(db)
     .await?)
+}
+
+/// What is told of a change of a task: what a worker was to do before, if that is something else now.
+pub(crate) fn text_before(changed: &Changed) -> Option<String> {
+    let work = |standing: &Value| Some(read_standing(standing).ok()?.work().to_owned());
+    let before = work(changed.before.as_ref()?)?;
+    (work(&changed.after)? != before).then_some(before)
+}
+
+impl TaskStanding {
+    /// What a worker is to do.
+    fn work(&self) -> &str {
+        self.prompt.as_deref().unwrap_or(&self.content)
+    }
+}
+
+impl TaskRow {
+    pub(super) fn standing(&self) -> TaskStanding {
+        TaskStanding {
+            status: self.status,
+            reason: self.reason.clone(),
+            content: self.content.clone(),
+            prompt: self.prompt.clone(),
+            outside: self.outside,
+            cleared: self.cleared,
+            content_run: self.content_run,
+            prompt_run: self.prompt_run,
+        }
+    }
+
+    pub(super) fn changed(&self, after: &TaskStanding) -> Result<Changed, Error> {
+        let before = Some(written(&self.standing())?);
+        Ok(Changed { kind: Kind::Task, item: self.id, before, after: written(after)? })
+    }
+
+    pub(super) fn paused(&self, why: &str) -> Result<Changed, Error> {
+        let (status, reason) = (TaskStatus::Paused, Some(why.to_owned()));
+        self.changed(&TaskStanding { status, reason, ..self.standing() })
+    }
+}
+
+fn written(standing: &TaskStanding) -> Result<Value, Error> {
+    serde_json::to_value(standing).map_err(|error| OcError::internal(error).into())
+}
+
+fn read_standing(standing: &Value) -> Result<TaskStanding, Error> {
+    TaskStanding::deserialize(standing).map_err(|error| OcError::internal(error).into())
+}
+
+pub(super) async fn standing(db: &mut SqliteConnection, id: i64) -> Result<Option<Value>, Error> {
+    find(db, id).await?.map(|task| written(&task.standing())).transpose()
+}
+
+/// Only for `record`. The runs up to now say nothing about the task as it is from here on.
+pub(super) async fn set_standing(db: &mut SqliteConnection, id: i64, standing: &Value) -> Result<(), Error> {
+    let TaskStanding { status, reason, content, prompt, outside, cleared, content_run, prompt_run } =
+        read_standing(standing)?;
+    let before = find(db, id).await?.ok_or(Error::Impossible)?;
+    let has_other_text = (&before.content, &before.prompt) != (&content, &prompt);
+    sqlx::query!(
+        "UPDATE tasks SET failures = CASE WHEN status <> 'active' AND ?1 = 'active' THEN 0 ELSE failures END,
+                          status = ?1, reason = ?2, content = ?3, prompt = ?4, outside = ?5, cleared = ?6,
+                          content_run = ?7, prompt_run = ?8, counted_run = (SELECT COALESCE(MAX(id), 0) FROM runs)
+         WHERE id = ?9",
+        status,
+        reason,
+        content,
+        prompt,
+        outside,
+        cleared,
+        content_run,
+        prompt_run,
+        id
+    )
+    .execute(&mut *db)
+    .await?;
+    if has_other_text { ask_again(db, id).await } else { Ok(()) }
+}
+
+/// Whether what the change has changed is still so. Whatever else has become of the task is no reason to keep it.
+pub(super) fn is_in_place(before: &Value, after: &Value, present: &Value) -> bool {
+    DECIDING.iter().all(|name| before[name] == after[name] || present[name] == after[name])
+}
+
+/// The task as it is, but for what the change has changed.
+pub(super) fn brought_back(before: &Value, after: &Value, present: &Value) -> Result<Value, Error> {
+    let mut back = present.clone();
+    for (name, value) in before.as_object().into_iter().flatten() {
+        if after[name] != *value {
+            back[name] = value.clone();
+        }
+    }
+    let mut back = read_standing(&back)?;
+    let was_planted = read_standing(present)?.reason.as_deref() == Some(PLANTED_TASK);
+    // As when the owner resumes it: they have read why it was paused.
+    back.cleared |= was_planted && back.status == TaskStatus::Active;
+    written(&back)
+}
+
+/// When a task that this makes active is next due. Refused as [`Store::resume_task`] would.
+pub(super) async fn due_again(
+    db: &mut SqliteConnection,
+    changed: &Changed,
+    now: OffsetDateTime,
+    timezone: &str,
+) -> Result<Option<(i64, Option<OffsetDateTime>)>, Error> {
+    let task = find(db, changed.item).await?.ok_or(Error::Impossible)?;
+    if task.status == TaskStatus::Active || read_standing(&changed.after)?.status != TaskStatus::Active {
+        return Ok(None);
+    }
+    Ok(Some((task.id, time_to_resume(db, &task, now, timezone).await?)))
+}
+
+pub(super) async fn set_due(db: &mut SqliteConnection, task: i64, next: Option<OffsetDateTime>) -> Result<(), Error> {
+    sqlx::query!("UPDATE tasks SET next_at = ? WHERE id = ?", next, task).execute(db).await?;
+    Ok(())
 }

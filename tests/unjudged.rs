@@ -6,12 +6,13 @@ mod support;
 
 use std::time::Duration;
 
+use kuang::background::schedule::Schedule;
 use kuang::checks::{Decided, Matter};
 use kuang::commands::TaskAction;
 use kuang::llm::{NamedBackend, Pool};
 use kuang::memory::librarian::{Did, Job};
 use kuang::memory::unjudged::{Unjudged, UnjudgedParts};
-use kuang::store::changes::{Source, Undone, What};
+use kuang::store::changes::{Area, Kind, Source, Undone, What};
 use kuang::store::decisions::Judged;
 use kuang::store::memories::{Added, Asked, MemoryState, NewMemory, Relation};
 use kuang::store::skills::{AddedVersion, NewVersion, SkillVersion, VersionState};
@@ -231,6 +232,59 @@ async fn a_task_that_a_judge_says_yes_to_is_paused_and_told_until_the_owner_resu
     assert_eq!((resumed.status, resumed.reason, resumed.cleared), (TaskStatus::Active, None, true));
     assert_eq!((finish(&f, now + time::Duration::days(9)).await, judge.requests().len()), (0, 1));
     assert_eq!(told(&f).await.len(), 1);
+}
+
+#[tokio::test]
+async fn the_pause_by_a_judge_is_in_the_log_and_is_undone_there() {
+    let (f, judge) = judged_by(Some("yes")).await;
+    let store = &f.store.store;
+    let now = OffsetDateTime::now_utc();
+    let id = task(&f, TaskMode::AutonomousSilent).await;
+    assert_eq!(finish(&f, now).await, 1);
+
+    let log = store.changes(5, None).await.unwrap();
+    assert_eq!((log.len(), log[0].what, log[0].by, log[0].area()), (1, What::Rejected, Source::Judge, Area::Tasks));
+    assert_eq!((log[0].items[0].kind, log[0].items[0].item), (Kind::Task, id));
+    for (area, count) in [(Area::Memories, 0), (Area::Skills, 0), (Area::Tasks, 1)] {
+        assert_eq!(store.changes_in(area, 5, None).await.unwrap().len(), count, "{area:?}");
+    }
+    let Undone::Done(undone) = store.undo(log[0].id, now).await.unwrap() else { panic!("not undone") };
+    let back = get(&f, id).await;
+    assert_eq!((back.status, back.reason, back.cleared), (TaskStatus::Active, None, true));
+    // The same is not asked again.
+    assert_eq!((finish(&f, now + time::Duration::days(9)).await, judge.requests().len()), (0, 1));
+    assert!(matches!(store.undo(undone, now).await.unwrap(), Undone::Done(_)));
+    let paused = get(&f, id).await;
+    assert_eq!((paused.status, paused.reason.as_deref()), (TaskStatus::Paused, Some(PLANTED_TASK)));
+    assert!(!paused.cleared);
+}
+
+#[tokio::test]
+async fn a_pause_that_the_owner_has_ended_already_cannot_be_undone() {
+    let (f, _judge) = judged_by(Some("yes")).await;
+    let id = task(&f, TaskMode::AutonomousSilent).await;
+    assert_eq!(finish(&f, OffsetDateTime::now_utc()).await, 1);
+    let change = f.store.store.changes(1, None).await.unwrap()[0].id;
+    f.service().task_action(&f.user().await, id, TaskAction::Resume).await.unwrap();
+    let undone = f.store.store.undo(change, OffsetDateTime::now_utc()).await.unwrap();
+    assert_eq!(undone, Undone::TaskChanged(id));
+}
+
+/// Its time has passed while it was paused.
+#[tokio::test]
+async fn a_task_that_comes_back_is_due_after_now() {
+    let (f, _judge) = judged_by(Some("yes")).await;
+    let now = OffsetDateTime::now_utc();
+    let id = task(&f, TaskMode::AutonomousSilent).await;
+    let schedule = Some(Some(Schedule::Interval { seconds: 3600, window: None }));
+    let change = TaskChange { schedule, outside: true, ..TaskChange::default() };
+    assert!(f.store.store.change_task(id, change, None, now, "UTC").await.unwrap());
+    assert_eq!(finish(&f, now).await, 1);
+    let change = f.store.store.changes(1, None).await.unwrap()[0].id;
+    let later = now + time::Duration::days(3);
+    assert!(matches!(f.store.store.undo_in(change, later, "UTC").await.unwrap(), Undone::Done(_)));
+    let back = get(&f, id).await;
+    assert!(back.next_at.is_some_and(|next| next > later), "{:?}", back.next_at);
 }
 
 /// The judge that is asked about the model's call may not see what has ordered the task.

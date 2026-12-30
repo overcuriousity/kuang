@@ -9,7 +9,7 @@ use sqlx::types::Json;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::{Store, memories, skills};
+use super::{Store, memories, skills, tasks};
 use crate::error::Error;
 
 /// Who made something, and who changed it.
@@ -71,6 +71,8 @@ pub enum Kind {
     Skill,
     /// Of a skill.
     Version,
+    /// Only what a judge or a loop has done with it by itself.
+    Task,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +104,8 @@ pub enum Undone {
     Done(i64),
     /// This later change has to be undone first.
     Later(i64),
+    /// Somebody has changed this task since, which the log does not have.
+    TaskChanged(i64),
     /// There is no such change, or it is undone already.
     NotUndoable,
 }
@@ -152,6 +156,7 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
             Kind::Memory => memories::set_standing(db, *item, after).await?,
             Kind::Skill => skills::set_standing(db, *item, after).await?,
             Kind::Version => skills::set_version_standing(db, *item, after).await?,
+            Kind::Task => tasks::set_standing(db, *item, after).await?,
         }
         let (before, after) = (before.as_ref().map(Json), Json(after));
         sqlx::query!(
@@ -171,7 +176,7 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
             Kind::Memory => memories::check_alone(db, changed).await?,
             Kind::Skill => skills::check_in_use(db, changed.item).await?,
             // Whatever takes one back that is in use changes its skill too.
-            Kind::Version => {}
+            Kind::Version | Kind::Task => {}
         }
     }
     Ok(id)
@@ -184,6 +189,17 @@ pub enum Area {
     Memories,
     /// With their versions.
     Skills,
+    Tasks,
+}
+
+impl Area {
+    fn kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Memories => &["memory"],
+            Self::Skills => &["skill", "version"],
+            Self::Tasks => &["task"],
+        }
+    }
 }
 
 /// A merge that has put a memory in the place of others.
@@ -195,9 +211,13 @@ pub struct MergedInto {
 }
 
 impl Change {
-    /// A change has either memories in it or skills.
+    /// Of all that is in it.
     pub fn area(&self) -> Area {
-        if self.items.iter().any(|changed| changed.kind == Kind::Memory) { Area::Memories } else { Area::Skills }
+        match self.items.first().map(|changed| changed.kind) {
+            Some(Kind::Memory) => Area::Memories,
+            Some(Kind::Task) => Area::Tasks,
+            Some(Kind::Skill | Kind::Version) | None => Area::Skills,
+        }
     }
 }
 
@@ -218,7 +238,7 @@ impl Store {
     }
 
     async fn changes_where(&self, area: Option<Area>, limit: u32, before: Option<i64>) -> Result<Vec<Change>, Error> {
-        let of_memories = area.map(|area| area == Area::Memories);
+        let kinds = area.map(|area| Json(area.kinds()));
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query!(
             r#"SELECT id AS "id!", what AS "what: What", by AS "by: Source", run_id, undoes,
@@ -226,11 +246,12 @@ impl Store {
                       created_at AS "created_at: OffsetDateTime"
                FROM changes c
                WHERE (?1 IS NULL OR id < ?1)
-                 AND (?3 IS NULL OR EXISTS (SELECT 1 FROM changed WHERE change_id = c.id AND kind = 'memory') = ?3)
+                 AND (?3 IS NULL OR EXISTS (SELECT 1 FROM changed WHERE change_id = c.id
+                                              AND kind IN (SELECT value FROM json_each(?3))))
                ORDER BY id DESC LIMIT ?2"#,
             before,
             limit,
-            of_memories
+            kinds
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -255,10 +276,17 @@ impl Store {
     /// then, unless the change was that. Undoing is a change too, so it can be undone in turn. Refused when a memory
     /// would come back that another one says already, or a version that is no longer approved.
     pub async fn undo(&self, change: i64, now: OffsetDateTime) -> Result<Undone, Error> {
+        self.undo_in(change, now, "UTC").await
+    }
+
+    /// As [`Store::undo`]. A task that becomes active again is next due after `now`, by the clock of this time zone, and
+    /// that is refused when it never is.
+    pub async fn undo_in(&self, change: i64, now: OffsetDateTime, timezone: &str) -> Result<Undone, Error> {
         let mut tx = self.write().await?;
-        let undone = undo(&mut tx, change, now).await?;
+        let undone = undo(&mut tx, change, now, timezone).await?;
         if let Undone::Done(_) = undone {
             tx.commit().await?;
+            self.nudge();
             self.nudge_librarian();
         }
         Ok(undone)
@@ -269,10 +297,10 @@ impl Store {
     pub async fn undo_with_merge(&self, change: i64, now: OffsetDateTime) -> Result<Option<Undone>, Error> {
         let mut tx = self.write().await?;
         let merge = merge_behind(&mut tx, change).await?;
-        let mut undone = undo(&mut tx, change, now).await?;
+        let mut undone = undo(&mut tx, change, now, "UTC").await?;
         if let Undone::Done(_) = undone {
             let Some(merge) = merge else { return Ok(None) };
-            undone = undo(&mut tx, merge.change, now).await?;
+            undone = undo(&mut tx, merge.change, now, "UTC").await?;
         }
         if let Undone::Done(_) = undone {
             tx.commit().await?;
@@ -358,7 +386,7 @@ async fn merges_into(db: &mut SqliteConnection, memories: &[i64]) -> Result<Vec<
 }
 
 /// As [`Store::undo`], within a transaction that is to be dropped when it is refused.
-async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime) -> Result<Undone, Error> {
+async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime, timezone: &str) -> Result<Undone, Error> {
     let changed = items(db, change).await?;
     if changed.is_empty() {
         return Ok(Undone::NotUndoable);
@@ -373,6 +401,7 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime) -> Re
             Kind::Memory => memories::standing(db, item).await?,
             Kind::Skill => skills::standing(db, item).await?,
             Kind::Version => skills::version_standing(db, item).await?,
+            Kind::Task => tasks::standing(db, item).await?,
         };
         let was_left = before.as_ref() == Some(&after);
         let in_place = match &present {
@@ -380,7 +409,11 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime) -> Re
             None => false,
         };
         let Some(present) = present.filter(|_| in_place) else {
-            later = later.max(last_change(db, kind, item).await?);
+            let last = last_change(db, kind, item).await?;
+            if kind == Kind::Task && last == Some(change) {
+                return Ok(Undone::TaskChanged(item));
+            }
+            later = later.max(last);
             continue;
         };
         let restored = match (before, kind) {
@@ -388,6 +421,9 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime) -> Re
             (Some(before), Kind::Memory) => memories::brought_back(&before, &after)?,
             (Some(before), Kind::Skill) => skills::brought_back(db, item, before).await?,
             (Some(before), Kind::Version) => skills::version_brought_back(&before, &after)?,
+            (Some(before), Kind::Task) => tasks::brought_back(&before, &after, &present)?,
+            // No change of the log adds a task.
+            (None, Kind::Task) => return Err(Error::Impossible),
             (None, Kind::Memory) => memories::taken_back(&after)?,
             (None, Kind::Skill) => skills::taken_back()?,
             (None, Kind::Version) => skills::version_taken_back(&after)?,
@@ -397,20 +433,31 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime) -> Re
     if let Some(later) = later {
         return Ok(Undone::Later(later));
     }
+    let mut due = Vec::new();
+    for changed in back.iter().filter(|changed| changed.kind == Kind::Task) {
+        due.extend(tasks::due_again(db, changed, now, timezone).await?);
+    }
     let new = NewChange { undoes: Some(change), ..NewChange::by_owner(What::Undone, now) };
-    record(db, new, &back).await.map(Undone::Done)
+    let undone = record(db, new, &back).await?;
+    for (task, next) in due {
+        tasks::set_due(db, task, next).await?;
+    }
+    Ok(Undone::Done(undone))
 }
 
 /// Whether a row is still as the change has left it. One that was left waiting is, if it was rejected since: nothing
 /// waits again, so no undoing could bring that back.
 fn is_in_place(kind: Kind, before: Option<&Value>, after: &Value, present: &Value) -> Result<bool, Error> {
+    if kind == Kind::Task {
+        return Ok(before.is_some_and(|before| tasks::is_in_place(before, after, present)));
+    }
     if kind == Kind::Memory && before == Some(after) {
         return memories::is_in_place(present, after);
     }
     let was_rejected = match kind {
         Kind::Memory => memories::rejected_since(after, present)?,
         Kind::Version => skills::rejected_since(after, present)?,
-        Kind::Skill => false,
+        Kind::Skill | Kind::Task => false,
     };
     Ok(present == after || was_rejected)
 }

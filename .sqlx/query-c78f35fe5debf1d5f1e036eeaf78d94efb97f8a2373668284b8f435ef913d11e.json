@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE tasks SET status = 'active', reason = NULL, failures = 0, next_at = ?, cleared = ?,\n                              counted_run = (SELECT COALESCE(MAX(id), 0) FROM runs)\n             WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "c78f35fe5debf1d5f1e036eeaf78d94efb97f8a2373668284b8f435ef913d11e"
+}

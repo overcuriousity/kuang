@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use kuang::memory::librarian::{Job, LeftWaiting};
 use kuang::store::memories::{Added, Memory, NewMemory, Source};
 use kuang::store::skills::{AddedVersion, NewVersion};
-use kuang::store::{NewMessage, Role, RunStatus, Store};
+use kuang::store::{NewMessage, Role, RunStatus, Store, TaskChange};
 use oc_kit::config::OcConfig;
 use serde_json::{Value, json};
 use support::api::{api_app, call, get, json, post, refusal, thread, token};
@@ -176,7 +176,7 @@ async fn a_memory_is_added_edited_deleted_and_brought_back() {
     let mut change = done(&a, &token, "DELETE", "/memories/2", None).await;
     assert!(change["created_at"].take().is_string());
     let item = json!({
-        "kind": "memory", "memory": 2, "skill": null, "version": null, "text": "The user lives in Trier.",
+        "kind": "memory", "memory": 2, "skill": null, "version": null, "task": null, "before": null, "text": "The user lives in Trier.",
         "source": "owner", "outside": false, "run": null,
     });
     assert_eq!(
@@ -225,6 +225,29 @@ async fn an_edit_to_what_another_memory_says_names_the_one_that_is_gone() {
 }
 
 #[tokio::test]
+async fn what_kuang_has_done_with_a_task_is_in_the_log_and_undone_there() {
+    let (a, _server, token) = api_app().await;
+    let thread = support::api::thread(&a, &token, "Tasks").await;
+    let task = support::rewritten_task(&store(&a), &a.st.pool, thread).await;
+
+    let log = at(&a, &token, "/changes?area=tasks").await;
+    let change = &log["changes"][0];
+    assert_eq!((&change["what"], &change["by"]), (&json!("edited"), &json!("regulator")));
+    let item = &change["items"][0];
+    assert_eq!((&item["kind"], &item["task"]), (&json!("task"), &json!(task)));
+    assert_eq!((&item["text"], &item["before"]), (&json!("Read the new text."), &json!("Read the old text.")));
+    let undone = done_by(&a, &token, &change["id"]).await;
+    assert_eq!(undone["items"][0]["text"], "Read the old text.");
+
+    let again = undone["id"].as_i64().unwrap();
+    let text = Some("Read something else.".to_owned());
+    let edit = TaskChange { prompt: Some(text), by_owner: true, ..TaskChange::default() };
+    store(&a).change_task(task, edit, None, OffsetDateTime::now_utc(), "UTC").await.unwrap();
+    let sentence = format!("Change {again} cannot be undone, because task {task} was changed since.");
+    assert_eq!(refused(&a, &token, "POST", &format!("/changes/{again}/undo"), None).await, (409, sentence));
+}
+
+#[tokio::test]
 async fn a_change_is_undone_unless_a_later_one_is_in_the_way() {
     let (a, _server, token) = api_app().await;
     let id = add(&a, from_outside("The user wants tea at five.")).await;
@@ -248,7 +271,7 @@ async fn a_change_is_undone_unless_a_later_one_is_in_the_way() {
     assert_eq!(log["changes"][2]["undone_by"], 4);
     let items = &log["changes"][1]["items"];
     let of_version = json!({
-        "kind": "version", "memory": null, "skill": "backup", "version": 1, "text": "Saves the shop",
+        "kind": "version", "memory": null, "skill": "backup", "version": 1, "task": null, "before": null, "text": "Saves the shop",
         "source": "chat", "outside": false, "run": null,
     });
     assert!(items.as_array().unwrap().contains(&of_version), "{items}");

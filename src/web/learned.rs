@@ -1,4 +1,4 @@
-//! What the pages of memories and skills share: the log of changes with its ways back, and words for where something
+//! What the pages of memories, skills and tasks share: the log of changes with its ways back, and words for where something
 //! came from.
 
 use askama::Template;
@@ -12,7 +12,7 @@ use oc_kit::trash::UNDO_MS;
 use oc_kit::ui::{Html, HxAttrs, Icon, Select};
 
 use super::turn::visible;
-use super::{Ctx, Id, memories, owners_only, skills};
+use super::{Ctx, Id, memories, owners_only, skills, tasks};
 use crate::engine::prompt::shown;
 use crate::service::learned::{Logged, MergeBehind, Touched};
 use crate::state::AppState;
@@ -80,6 +80,8 @@ struct ItemView {
     place: String,
     name: String,
     text: Html,
+    /// What it said before, of a task that says something else now.
+    before: Option<Html>,
     /// Of one that may have text from outside in it: where it was written, and the run in which, unless the change names
     /// that one already.
     outside: Option<(&'static str, Option<i64>)>,
@@ -89,6 +91,7 @@ fn address(area: Area) -> &'static str {
     match area {
         Area::Memories => "/memories",
         Area::Skills => "/skills",
+        Area::Tasks => "/tasks",
     }
 }
 
@@ -112,7 +115,7 @@ pub(super) async fn log(st: &AppState, ctx: &Ctx, area: Area, from: Option<i64>)
             None if change.by == Source::Update && change.what == What::Approved => {
                 "Put in use by the update".to_owned()
             }
-            None => format!("{} by {}", done_by(change.what, change.by), who(change.by)),
+            None => format!("{} by {}", done_by(&change), who(change.by)),
         },
         created: shown(change.created_at, &st.settings.timezone, "%Y-%m-%d %H:%M"),
         run: change.run_id,
@@ -130,16 +133,28 @@ fn touched(items: Vec<Touched>, by: Option<i64>) -> Vec<ItemView> {
         outside.then(|| (origin(source), run.filter(|run| Some(*run) != by)))
     };
     let view = |item: Touched| match item {
+        Touched::Task(task, before) => {
+            let work = visible(&one_line(task.prompt.as_ref().unwrap_or(&task.content)));
+            ItemView {
+                place: format!("/tasks#task-{}", task.id),
+                name: format!("Task {}", task.id),
+                text: work,
+                before: before.map(|before| visible(&one_line(&before))),
+                outside: task.outside.then(|| ("Its text", task.prompt_run.or(task.content_run))),
+            }
+        }
         Touched::Memory(memory) => ItemView {
             place: memories::place_of(memory.id),
             name: format!("Memory {}", memory.id),
             text: visible(&one_line(&memory.content)),
+            before: None,
             outside: mark(memory.outside, memory.source, memory.run_id),
         },
         Touched::Skill(skill) => ItemView {
             place: format!("/skills/{}", skill.name),
             name: format!("Skill {}", skill.name),
             text: Html::default(),
+            before: None,
             // The version beside it says so itself.
             outside: skill
                 .current
@@ -150,6 +165,7 @@ fn touched(items: Vec<Touched>, by: Option<i64>) -> Vec<ItemView> {
             place: format!("/skills/{name}#version-{}", version.id),
             name: format!("Version {} of {name}", version.version),
             text: visible(&one_line(&version.summary)),
+            before: None,
             outside: mark(version.outside, version.source, version.run_id),
         },
     };
@@ -170,9 +186,14 @@ fn verb(what: What) -> &'static str {
     }
 }
 
-/// As [`verb`], with the word for what only a loop does.
-fn done_by(what: What, by: Source) -> &'static str {
-    if by == Source::Regulator && what == What::Deleted { "Retired" } else { verb(what) }
+/// As [`verb`], with the words for what only a judge or a loop does.
+fn done_by(change: &Change) -> &'static str {
+    match (change.what, change.area()) {
+        (What::Rejected, Area::Tasks) => "Paused",
+        (What::Edited, Area::Tasks) => "Rewritten",
+        (What::Deleted, _) if change.by == Source::Regulator => "Retired",
+        (what, _) => verb(what),
+    }
 }
 
 fn who(by: Source) -> &'static str {
@@ -337,12 +358,17 @@ async fn after_undo(
             let before = format!("Change {change} cannot be undone yet, because of the later ");
             (StatusCode::CONFLICT, Refused { before, link, after: ". Undo that one first." })
         }
+        Ok(Undone::TaskChanged(task)) => {
+            let sentence = format!("Change {change} cannot be undone, because task {task} was changed since.");
+            (StatusCode::CONFLICT, sentence.into())
+        }
         Ok(Undone::NotUndoable) => (StatusCode::CONFLICT, format!("Change {change} is undone already.").into()),
         Err(error) => refusal(error).map(|(status, sentence)| (status, sentence.into()))?,
     };
     match area_of(st, ctx, change).await? {
         Area::Memories => memories::refused(st, ctx, status, refused).await,
         Area::Skills => skills::refused(st, ctx, status, refused).await,
+        Area::Tasks => tasks::refused(st, ctx, status, refused).await,
     }
 }
 

@@ -26,7 +26,7 @@ use kuang::llm::{DecisionClient, Pool};
 use kuang::memory::librarian::{Job, LeftWaiting};
 use kuang::state::AppState;
 use kuang::store::Store;
-use kuang::store::{NewFile, NewMessage, Role, StepKind, StepStatus, ToolCall};
+use kuang::store::{Added, NewFile, NewMessage, NewTask, Role, StepKind, StepStatus, TaskMode, ToolCall};
 use kuang::tools::redact::Redactor;
 use oc_kit::config::OcConfig;
 use tower::ServiceExt;
@@ -349,4 +349,35 @@ pub async fn assert_plans(queries: &[(&str, &str, &str)], fine: &[&str]) {
     let mut wanted = queries.iter().map(|(name, ..)| *name).collect::<Vec<_>>();
     wanted.sort_unstable();
     assert_eq!(found, wanted);
+}
+
+/// A task whose text Kuang has rewritten, as the loop of tasks leaves it, with the change in the log.
+pub async fn rewritten_task(store: &Store, pool: &sqlx::SqlitePool, thread: i64) -> i64 {
+    let task = NewTask {
+        thread,
+        content: "Look after the files".into(),
+        schedule: None,
+        mode: TaskMode::AutonomousSilent,
+        prompt: Some("Read the new text.".into()),
+        profile: None,
+        outside: false,
+        asked: None,
+    };
+    let now = time::OffsetDateTime::now_utc();
+    let (Added::New(task) | Added::Already(task)) = store.add_task(task, now, "UTC").await.unwrap();
+    let sql = "INSERT INTO changes (what, by, created_at) VALUES ('edited', 'regulator', ?)";
+    let change = sqlx::query(sql).bind(now).execute(pool).await.unwrap().last_insert_rowid();
+    let standing = |text: &str| {
+        serde_json::json!({"status": "active", "reason": null, "content": "Look after the files", "prompt": text,
+                           "outside": false, "cleared": false, "content_run": null, "prompt_run": null})
+    };
+    sqlx::query("INSERT INTO changed (change_id, kind, item, before, after) VALUES (?, 'task', ?, ?, ?)")
+        .bind(change)
+        .bind(task)
+        .bind(standing("Read the old text.").to_string())
+        .bind(standing("Read the new text.").to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+    task
 }

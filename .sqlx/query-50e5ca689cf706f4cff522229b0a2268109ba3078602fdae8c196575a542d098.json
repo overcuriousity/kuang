@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", what AS \"what: What\", by AS \"by: Source\", run_id, undoes,\n                      (SELECT id FROM changes u WHERE u.undoes = c.id) AS \"undone_by?: i64\",\n                      created_at AS \"created_at: OffsetDateTime\"\n               FROM changes c\n               WHERE (?1 IS NULL OR id < ?1)\n                 AND (?3 IS NULL OR EXISTS (SELECT 1 FROM changed WHERE change_id = c.id AND kind = 'memory') = ?3)\n               ORDER BY id DESC LIMIT ?2",
+  "query": "SELECT id AS \"id!\", what AS \"what: What\", by AS \"by: Source\", run_id, undoes,\n                      (SELECT id FROM changes u WHERE u.undoes = c.id) AS \"undone_by?: i64\",\n                      created_at AS \"created_at: OffsetDateTime\"\n               FROM changes c\n               WHERE (?1 IS NULL OR id < ?1)\n                 AND (?3 IS NULL OR EXISTS (SELECT 1 FROM changed WHERE change_id = c.id\n                                              AND kind IN (SELECT value FROM json_each(?3))))\n               ORDER BY id DESC LIMIT ?2",
   "describe": {
     "columns": [
       {
@@ -94,5 +94,5 @@
       false
     ]
   },
-  "hash": "b5175cd655ef27776b8e65bdecf36e28994a8c31d86b267be4fad064f3029656"
+  "hash": "50e5ca689cf706f4cff522229b0a2268109ba3078602fdae8c196575a542d098"
 }

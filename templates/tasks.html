@@ -3,6 +3,7 @@
   {%- if let Some(text) = refused %}
   <p class="oc-notice oc-notice--danger" role="alert">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
   {%- endif %}
+  {{ not_undone }}
   {%- if groups.is_empty() %}
   <p class="oc-secondary">No tasks yet. Add one below, or ask Kuang for one in the chat.</p>
   {%- endif %}
@@ -132,4 +133,5 @@
     {%- endif %}
   </section>
   {%- endfor %}
+  {{ log }}
 </div>

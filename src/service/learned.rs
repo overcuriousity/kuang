@@ -13,6 +13,7 @@ use crate::store::index::{IndexStatus, MessageFilter};
 use crate::store::memories::{Added, FoundIn, Learned, Memory, MemoryFilter, MemoryState, NewMemory, Source};
 use crate::store::shown::Given;
 use crate::store::skills::{AddedVersion, NewVersion, Reader, Skill, SkillFilter, SkillVersion, VersionState};
+use crate::store::{Task, text_before};
 use crate::tools::memory::FoundMessage;
 use crate::tools::path::flat;
 
@@ -105,6 +106,8 @@ pub enum Touched {
     Skill(Skill),
     /// With the name of its skill.
     Version(String, SkillVersion),
+    /// With what a worker was to do before the change, if that has changed it.
+    Task(Box<Task>, Option<String>),
 }
 
 impl Service {
@@ -317,7 +320,7 @@ impl Service {
     }
 
     /// At most [`CHANGE_PAGE`] that are older than the change `before`, the newest first, and whether there are older
-    /// ones. Without an area, those of both.
+    /// ones. Without an area, those of all.
     pub async fn changes(
         &self,
         user: &User,
@@ -356,6 +359,10 @@ impl Service {
             items.push(match changed.kind {
                 Kind::Memory => Touched::Memory(store.memory(changed.item).await?.ok_or(Error::Impossible)?),
                 Kind::Skill => Touched::Skill(store.skill_with_id(changed.item).await?.ok_or(Error::Impossible)?),
+                Kind::Task => {
+                    let task = store.task(changed.item).await?.ok_or(Error::Impossible)?;
+                    Touched::Task(Box::new(task), text_before(changed))
+                }
                 Kind::Version => {
                     let version = store.version(changed.item).await?.ok_or(Error::Impossible)?;
                     let skill = store.skill_with_id(version.skill_id).await?.ok_or(Error::Impossible)?;
@@ -378,7 +385,7 @@ impl Service {
     /// Undoes a change of a memory or a skill.
     pub async fn undo(&self, user: &User, change: i64) -> Result<Undone, Error> {
         self.change(user, change).await?;
-        self.parts.store.undo(change, OffsetDateTime::now_utc()).await
+        self.parts.store.undo_in(change, OffsetDateTime::now_utc(), &self.parts.settings.timezone).await
     }
 
     /// Undoes the change and the merge that [`Logged::merge`] names, or neither.

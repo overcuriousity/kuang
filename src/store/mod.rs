@@ -52,6 +52,7 @@ pub(crate) use received::{NOTHING_TO_STOP, Stopping};
 pub(crate) use runs::STOPPED_WHILE_RUNNING;
 pub use settings::*;
 pub use settle::*;
+pub(crate) use tasks::text_before;
 pub use tasks::*;
 pub use types::*;
 pub(crate) use unjudged::{Entry, Kinds};

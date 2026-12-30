@@ -104,6 +104,8 @@ struct Item {
     memory: Option<i64>,
     skill: Option<String>,
     version: Option<u32>,
+    task: Option<i64>,
+    before: Option<String>,
     text: Option<String>,
     source: Option<String>,
     outside: bool,
@@ -261,13 +263,15 @@ impl Item {
     fn named(&self) -> String {
         let name = match self {
             Self { memory: Some(memory), .. } => format!("memory {memory}"),
+            Self { task: Some(task), .. } => format!("task {task}"),
             Self { skill: Some(skill), version: Some(version), .. } => format!("version {version} of {skill}"),
             Self { skill: Some(skill), .. } => format!("skill {skill}"),
             _ => String::new(),
         };
         let from = self.source.as_ref().filter(|_| self.outside).map(|source| format!(" ({})", origin(source, true)));
         let text = self.text.as_ref().map(|text| format!(": {text}")).unwrap_or_default();
-        one_line(&format!("{name}{}{text}", from.unwrap_or_default()))
+        let before = self.before.as_ref().map(|before| format!(" (before: {before})")).unwrap_or_default();
+        one_line(&format!("{name}{}{text}{before}", from.unwrap_or_default()))
     }
 }
 

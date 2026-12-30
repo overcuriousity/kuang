@@ -8,7 +8,7 @@ use axum::http::{StatusCode, header};
 use kuang::memory::librarian::{Job, LeftWaiting};
 use kuang::store::harvests::Unusable;
 use kuang::store::memories::{Added, Asked, Memory, MemoryState, NewMemory, Relation, Source};
-use kuang::store::{CheckAnswer, Judged, NewCheck, Question, Role, StepKind, StepStatus, Usage};
+use kuang::store::{CheckAnswer, Judged, NewCheck, Question, Role, StepKind, StepStatus, TaskChange, Usage};
 use oc_kit::config::Secret;
 use serde_json::json;
 use support::pages::{Garden, between, end, garden, garden_with, has, item, listed, message, notices, now};
@@ -183,6 +183,32 @@ async fn what_a_judge_has_rejected_can_be_read_and_undone() {
     has(item(&page, &format!("change-{change}")), &["Rejected by a judge", "The museum opens at ten.", "Undo"]);
     g.done(&format!("/changes/{change}/undo"), "").await;
     assert_eq!(state(&g, id).await, MemoryState::Active);
+}
+
+#[tokio::test]
+async fn what_kuang_has_done_with_a_task_is_on_the_page_of_tasks() {
+    let g = garden().await;
+    has(&g.page("/tasks").await, &["No changes yet."]);
+    let (run, ..) = g.answered("Look after the files.", "Yes.").await;
+    let sql = "SELECT thread_id FROM runs WHERE id = ?";
+    let thread: i64 = sqlx::query_scalar(sql).bind(run).fetch_one(&g.a.st.pool).await.unwrap();
+    let task = support::rewritten_task(&g.store, &g.a.st.pool, thread).await;
+    let change = g.last_change().await;
+
+    let page = g.page("/tasks").await;
+    let entry = item(&page, &format!("change-{change}"));
+    has(entry, &["Rewritten by Kuang", &format!("Task {task}"), "Read the new text.", "Before: Read the old text."]);
+    assert!(!g.page("/memories").await.contains("Rewritten"));
+    let undo = format!("/changes/{change}/undo");
+    let page = g.done(&undo, "").await;
+    has(&page, &[&format!("Change {change} undone by you"), &format!("id=\"task-{task}\"")]);
+    assert_eq!(g.store.task(task).await.unwrap().unwrap().prompt.as_deref(), Some("Read the old text."));
+
+    let undone = g.last_change().await;
+    let edit = TaskChange { prompt: Some(Some("Another.".into())), by_owner: true, ..TaskChange::default() };
+    g.store.change_task(task, edit, None, now(), "UTC").await.unwrap();
+    let page = g.refused(&format!("/changes/{undone}/undo"), "", StatusCode::CONFLICT).await;
+    has(&page, &[&format!("Change {undone} cannot be undone, because task {task} was changed since.")]);
 }
 
 #[tokio::test]

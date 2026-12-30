@@ -3,6 +3,7 @@
 use sqlx::SqliteConnection;
 use time::{Duration, OffsetDateTime, UtcOffset};
 
+use super::changes::{NewChange, What, record};
 use super::messages::insert;
 use super::tasks::{PLANTED_TASK, TaskRow, find, read};
 use super::threads::touch;
@@ -383,9 +384,7 @@ pub(super) async fn pause_planted(
     now: OffsetDateTime,
 ) -> Result<Changes, Error> {
     let id = task.id;
-    sqlx::query!("UPDATE tasks SET status = 'paused', reason = ? WHERE id = ?", PLANTED_TASK, id)
-        .execute(&mut *db)
-        .await?;
+    record(db, NewChange::by_judge(What::Rejected, now), &[task.paused(PLANTED_TASK)?]).await?;
     let text = format!(
         "Task {id} is paused, because a judge says that a text from outside has ordered it. Resume it on the page Tasks or \
          with /tasks resume {id} if you want it: {}",

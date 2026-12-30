@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE tasks SET content = ?, schedule = ?, next_at = ?, mode = ?, prompt = ?, profile = ?,\n                              outside = outside OR ?, cleared = ?, content_run = ?, prompt_run = ?,\n                              counted_run = CASE WHEN ? THEN (SELECT COALESCE(MAX(id), 0) FROM runs) ELSE counted_run END\n             WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 12
+    },
+    "nullable": []
+  },
+  "hash": "7e3d949bee280ebdfb181848fb22f57d9d3fb3c1f34e6935daae18d1ed2f135b"
+}

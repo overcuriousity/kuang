@@ -18,6 +18,9 @@
       </p>
       {%- for item in change.items %}
       <p class="kg-item oc-secondary"><a class="oc-link--data" href="{{ item.place }}">{{ item.name }}</a>{% if !item.text.as_str().is_empty() %}<span>{{ item.text }}</span>{% endif %}</p>
+      {%- if let Some(before) = item.before %}
+      <p class="kg-item oc-secondary"><span>Before: {{ before }}</span></p>
+      {%- endif %}
       {%- if let Some((origin, run)) = item.outside %}
       <p class="kg-facts oc-secondary"><span>{{ origin }}</span><span>With text from a web page, a file or a command</span>{% if let Some(run) = run %}<a class="oc-link--data" href="/runs/{{ run }}">Run {{ run }}</a>{% endif %}</p>
       {%- endif %}

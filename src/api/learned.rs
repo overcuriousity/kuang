@@ -277,7 +277,7 @@ async fn search(
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct ChangesQuery {
-    /// Without one, you get the changes of both.
+    /// Without one, you get the changes of all.
     area: Option<Area>,
     /// The id of the oldest change you have.
     before: Option<i64>,
@@ -320,7 +320,11 @@ struct ItemView {
     skill: Option<String>,
     /// The number of a version of that skill.
     version: Option<u32>,
-    /// A memory, or the summary of a version.
+    /// The number of a task.
+    task: Option<i64>,
+    /// What a worker was to do for that task before a change that has rewritten it.
+    before: Option<String>,
+    /// A memory, the summary of a version, or what a task says.
     text: Option<String>,
     /// Where it was written. Of a skill, the version in use, like what follows.
     source: Option<Source>,
@@ -347,6 +351,8 @@ impl From<Touched> for ItemView {
             memory: None,
             skill: None,
             version: None,
+            task: None,
+            before: None,
             text: None,
             source,
             outside,
@@ -357,6 +363,12 @@ impl From<Touched> for ItemView {
                 memory: Some(memory.id),
                 text: Some(memory.content),
                 ..of(Kind::Memory, Some(memory.source), memory.outside, memory.run_id)
+            },
+            Touched::Task(task, before) => Self {
+                task: Some(task.id),
+                before,
+                text: Some(task.prompt.unwrap_or(task.content)),
+                ..of(Kind::Task, None, task.outside, task.prompt_run.or(task.content_run))
             },
             Touched::Skill(Skill { name, current, .. }) => {
                 let current = current.as_ref();
@@ -398,7 +410,7 @@ async fn made(st: &AppState, user: &User, change: i64) -> Answer<ChangeView> {
     Ok(Json(st.service.change(user, change).await?.into()))
 }
 
-/// At most 20 changes of memories and skills, the newest first.
+/// At most 20 changes of memories and skills, and of tasks by a judge or by Kuang itself, the newest first.
 #[utoipa::path(get, path = "/changes", params(ChangesQuery),
     responses((status = 200, body = ChangesView), (status = 403, body = ErrorBody)))]
 async fn changes(
@@ -415,13 +427,16 @@ async fn changes(
 #[utoipa::path(post, path = "/changes/{id}/undo", params(("id" = i64, Path)),
     responses((status = 200, body = ChangeView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 409, description = "It is undone already, or a later change has to be undone first, which the \
-            sentence names.", body = ErrorBody),
+            sentence names, or the task was changed since.", body = ErrorBody),
         (status = 422, description = "What would come back does not fit what is there now.", body = ErrorBody)))]
 async fn undo(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<ChangeView> {
     let sentence = match st.service.undo(&user, id).await? {
         Undone::Done(by) => return made(&st, &user, by).await,
         Undone::Later(later) => {
             format!("Change {id} cannot be undone yet, because of the later change {later}. Undo that one first.")
+        }
+        Undone::TaskChanged(task) => {
+            format!("Change {id} cannot be undone, because task {task} was changed since.")
         }
         Undone::NotUndoable => format!("Change {id} is undone already."),
     };
