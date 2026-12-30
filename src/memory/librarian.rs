@@ -158,7 +158,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             skills: settings.skills.enabled,
         })));
     }
-    if settings.checks.answers && settings.checks.afterwards {
+    if settings.checks.look_back() {
         let (engine, owner) = (parts.engine.clone(), settings.owner.trim().to_owned());
         jobs.push(boxed(Verdicts::new(VerdictParts { store: store.clone(), engine, owner })));
     }

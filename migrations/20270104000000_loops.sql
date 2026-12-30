@@ -49,19 +49,23 @@ CREATE TABLE asked_runs (        -- so that nothing is asked twice, also when th
   done INTEGER NOT NULL DEFAULT 0, again_at TEXT,
   message_id INTEGER REFERENCES messages(id),   -- the follow-up that it is about
   asked_on TEXT,                 -- the UTC day on which the librarian last asked
+  failed INTEGER NOT NULL DEFAULT 0,   -- a request about it has failed, so the judge is first asked whether it is there
   PRIMARY KEY (topic, run_id)) WITHOUT ROWID;
 -- What is still to be asked, and how much was asked on a day, without reading what is done.
 CREATE INDEX asked_runs_open ON asked_runs(topic, run_id) WHERE NOT done;
 CREATE INDEX asked_runs_day ON asked_runs(topic, asked_on) WHERE asked_on IS NOT NULL;
 CREATE INDEX asked_runs_message ON asked_runs(message_id) WHERE message_id IS NOT NULL;
+-- Up to which message it is known what it follows. Those from before are not looked at. While `is_on` is not set, nobody is
+-- to be asked, neither then nor later about what was then.
+CREATE TABLE followed (last_message INTEGER NOT NULL, is_on INTEGER NOT NULL DEFAULT 1);
+INSERT INTO followed (last_message) SELECT COALESCE(MAX(id), 0) FROM messages;
+-- Those up to there that follow an answer whose run has not ended.
+CREATE TABLE follows_open_run (message_id INTEGER PRIMARY KEY REFERENCES messages(id));
 -- A chat run that has ended well waits to be asked whether its answer does what was asked for. One that was asked in its
 -- check is there already.
 CREATE TRIGGER runs_answered AFTER UPDATE OF status ON runs
-  WHEN NEW.status = 'done' AND OLD.status <> 'done' AND NEW.kind = 'chat'
+  WHEN NEW.status = 'done' AND OLD.status <> 'done' AND NEW.kind = 'chat' AND (SELECT is_on FROM followed)
 BEGIN INSERT OR IGNORE INTO asked_runs (run_id, topic) VALUES (NEW.id, 'answered'); END;
--- Up to which message it is known what it follows. Those from before are not looked at.
-CREATE TABLE followed (last_message INTEGER NOT NULL);
-INSERT INTO followed SELECT COALESCE(MAX(id), 0) FROM messages;
 -- As what the messenger knows each message that Kuang has sent there, because a reaction names only that.
 CREATE TABLE sent_parts (
   chat_id INTEGER NOT NULL REFERENCES chats(id), event TEXT NOT NULL,

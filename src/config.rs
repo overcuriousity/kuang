@@ -267,6 +267,11 @@ pub struct Checks {
 }
 
 impl Checks {
+    /// Whether anybody is asked how the runs of the owner went.
+    pub(crate) fn look_back(&self) -> bool {
+        self.answers && self.afterwards
+    }
+
     /// Which are on.
     pub fn in_words(&self) -> String {
         let which = match (self.answers, self.workers) {

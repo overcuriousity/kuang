@@ -17,11 +17,11 @@ pub(super) const NO_ANSWER: &str = "The model gave no answer that can be used.";
 /// For judges that the librarian asks: as long as any other request of it may take, because nobody waits.
 pub(super) const LONGEST: Duration = Duration::from_secs(5 * 60);
 
-pub(super) struct Asker<'a> {
-    pub(super) backends: &'a Pool,
-    pub(super) redactor: &'a Redactor,
+pub(crate) struct Asker<'a> {
+    pub(crate) backends: &'a Pool,
+    pub(crate) redactor: &'a Redactor,
     /// In place of the sentence of the error itself, which is about a chat.
-    pub(super) too_long: &'static str,
+    pub(crate) too_long: &'static str,
 }
 
 pub(super) struct Question<'a> {
@@ -80,7 +80,7 @@ impl Asker<'_> {
     }
 
     /// An error if the model does not even answer a small request.
-    pub(super) async fn is_there(&self) -> Result<(), Error> {
+    pub(crate) async fn is_there(&self) -> Result<(), Error> {
         self.probe().await.map_err(|error| Error::Endpoint(self.sentence(&error)))
     }
 
@@ -93,8 +93,8 @@ impl Asker<'_> {
 
     /// Whether the model would have answered to something else, so that this counts as a try of a text that has not
     /// failed before. One that is away or takes nothing says nothing about the text, which would otherwise be passed over.
-    pub(super) async fn is_about_the_text(&self, failure: &Failure) -> bool {
-        match failure.error {
+    pub(crate) async fn is_about_the_text(&self, error: &LlmError) -> bool {
+        match error {
             LlmError::ContextTooLarge => true,
             LlmError::Unreachable | LlmError::Unauthorized | LlmError::RateLimited { .. } => false,
             LlmError::TimedOut | LlmError::BadResponse(_) | LlmError::Status(_) => self.probe().await.is_ok(),

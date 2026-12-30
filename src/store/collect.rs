@@ -9,7 +9,9 @@ use time::OffsetDateTime;
 
 use super::messages::{self, final_answer};
 use super::outbox::insert;
-use super::{Answer, Message, ParcelKind, Role, Run, RunKind, RunStatus, Store, Verdict, chats, checks, runs};
+use super::{
+    Answer, Message, ParcelKind, Role, Run, RunKind, RunStatus, Store, Verdict, VerdictSource, chats, checks, runs,
+};
 use crate::channels::{ChatKind, Parcel};
 use crate::checks::doubt;
 use crate::engine::asks_to_go_on;
@@ -82,7 +84,8 @@ impl Store {
         let runs = sqlx::query_as!(
             Run,
             r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      verdict AS "verdict: Verdict", verdict_source AS "verdict_source: VerdictSource", error,
+                      outside AS "outside: bool", hops AS "hops: u32",
                       rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                       created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM runs WHERE id IN (

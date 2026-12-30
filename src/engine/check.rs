@@ -11,6 +11,7 @@ use crate::engine::advance::{Advance, CANCELLED, Engine, EngineParts};
 use crate::engine::answer::hidden;
 use crate::engine::scope::Scope;
 use crate::error::Error;
+use crate::memory::asking;
 use crate::store::{
     Asker, CheckAnswer, Conversation, Message, NewCheck, Question, Role, Run, RunKind, RunStatus, StepEnd, StepKind,
     StepStatus, TaskFilter, Usage, Verdict, final_answer,
@@ -21,6 +22,8 @@ use crate::tools::path::Event;
 const NO_VERDICT: &str = "No judge gave a usable answer.";
 /// What the output of a step says of an answer that was given before, beside what its checks have found.
 pub(crate) const REPEATED_FINDING: &str = "repeated";
+/// The same where nothing was in doubt.
+const ONLY_ASKED: &str = "A judge was only asked whether the answer does what was asked for.";
 /// How many answers of the thread one is compared with.
 const EARLIER_ANSWERS: usize = 5;
 
@@ -113,10 +116,13 @@ impl Engine {
             return Ok(false);
         };
         end.status = StepStatus::Done;
-        end.output = findings(&checks, repeated);
         // It is no reason for a correction, and nobody is told of it.
         let (answered, checks): (Vec<_>, Vec<_>) =
             checks.into_iter().partition(|check| check.question == Question::Answered);
+        end.output = findings(&checks, repeated);
+        if end.output.is_empty() {
+            end.output = ONLY_ASKED.to_owned();
+        }
         (end.usage, end.backend) = (usage, backend);
 
         // Read now, because the start of the step can have set it.
@@ -151,8 +157,14 @@ impl Engine {
 
     /// Asks one question about a run that has ended.
     pub(crate) async fn judge(&self, evidence: &Evidence, question: Question) -> Judgement {
-        let EngineParts { judges, judging, base, .. } = &self.parts;
-        judges.judge(evidence, &[question], if judging.is_empty() { base } else { judging }).await
+        self.parts.judges.judge(evidence, &[question], self.judging().backends).await
+    }
+
+    /// Finds out whether the judges of [`Self::judge`] are there.
+    pub(crate) fn judging(&self) -> asking::Asker<'_> {
+        let EngineParts { judging, base, redactor, .. } = &self.parts;
+        let backends = if judging.is_empty() { base } else { judging };
+        asking::Asker { backends, redactor, too_long: "The evidence is too long for the judge." }
     }
 
     async fn facts(&self, run: &Run, scope: &Scope, conversation: &Conversation) -> Result<Option<Facts>, Error> {

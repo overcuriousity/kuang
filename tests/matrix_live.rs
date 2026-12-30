@@ -514,7 +514,7 @@ async fn the_server_itself_answers_and_goes_on_after_a_restart() {
     assert_eq!((alice.count("Hello Alice."), alice.unread.load(Ordering::SeqCst)), (1, 0));
 }
 
-/// The client does not encrypt the thumb, as most do not.
+/// The client of the SDK does not encrypt the thumb, as most do not.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/test-matrix.sh"]
 async fn a_thumb_judges_an_answer_until_it_is_taken_away() {

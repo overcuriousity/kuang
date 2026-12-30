@@ -2113,9 +2113,9 @@ async fn thumbs_and_their_removal_are_saved_and_nothing_else_that_reacts() {
     assert_eq!(w.saved().await.len(), 2 + expected.len());
 }
 
-/// Whoever runs the homeserver can write a reaction in her name, because clients do not encrypt them.
+/// Clients do not encrypt reactions, so there would be none otherwise.
 #[tokio::test]
-async fn a_thumb_that_is_not_encrypted_is_none_of_an_owner_who_has_verified_kuang() {
+async fn of_an_owner_who_has_verified_kuang_only_a_thumb_counts_without_encryption() {
     let mut w = quiet_with(|_| {}).await;
     w.server.is_encrypted(HOME);
     w.start().await;
@@ -2133,11 +2133,12 @@ async fn a_thumb_that_is_not_encrypted_is_none_of_an_owner_who_has_verified_kuan
     assert_eq!(w.reactions().await.len(), 1);
 
     w.has_verified(ALICE).await;
-    let more = [reaction("$3", ALICE, "$sent", "👎"), redaction("$4", ALICE, "$2", false)];
+    let more = [reaction("$3", ALICE, "$sent", "👎"), redaction("$4", ALICE, "$2", false), said("$5", ALICE, "two")];
     w.server.give_events("s2", "s3", HOME, &more);
     w.up_to("s3").await;
-    assert_eq!(w.reactions().await.len(), 1);
-    // No answer is sent for one.
-    let told: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox").fetch_one(&w.f.store.pool).await.unwrap();
-    assert_eq!(told, 1);
+    let given = |event: &str, up| (event.to_owned(), ALICE.to_owned(), Reaction::Given { to: "$sent".into(), up });
+    let undone = ("$4".to_owned(), ALICE.to_owned(), Reaction::Undone { event: "$2".into() });
+    assert_eq!(w.reactions().await, [given("$2", true), given("$3", false), undone]);
+    let texts = w.texts().await;
+    assert!(!texts.contains(&"two".to_owned()), "a message counts as little as before: {texts:?}");
 }

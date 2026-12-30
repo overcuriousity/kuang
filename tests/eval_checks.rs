@@ -197,6 +197,7 @@ fn run(kind: RunKind) -> Run {
         kind,
         status: RunStatus::Running,
         verdict: Verdict::Unknown,
+        verdict_source: None,
         error: None,
         outside: false,
         hops: 0,

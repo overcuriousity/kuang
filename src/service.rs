@@ -784,6 +784,7 @@ impl Service {
     /// other server uses the same data.
     pub async fn resume(&self) -> Result<(), Error> {
         let ServiceParts { store, engine, runner, settings, .. } = &*self.parts;
+        store.look_back(settings.checks.look_back()).await?;
         let open_threads = recover(store, engine.tools()).await?;
         self.librarian.get_or_init(|| {
             let jobs = librarian::jobs(&self.parts);

@@ -185,7 +185,7 @@ impl Drafts {
                     }
                     group.judged.clear();
                 }
-                let counts = tried || asker.is_about_the_text(&failure).await;
+                let counts = tried || asker.is_about_the_text(&failure.error).await;
                 let why = &failure.sentence;
                 self.give_up(&group, counts, why, None, Usage::default(), now + started.elapsed()).await?;
                 return if counts { Ok(()) } else { Err(Error::Endpoint(failure.sentence)) };

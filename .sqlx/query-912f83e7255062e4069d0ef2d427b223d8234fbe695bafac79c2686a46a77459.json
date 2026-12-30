@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE asked_runs SET failed = 1 WHERE topic = ? AND run_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "912f83e7255062e4069d0ef2d427b223d8234fbe695bafac79c2686a46a77459"
+}

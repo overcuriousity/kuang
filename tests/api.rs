@@ -49,6 +49,11 @@ async fn a_token_can_send_a_message_and_follow_the_reply() {
     assert_eq!((&step["kind"], &step["status"], &step["backend"]), (&json!("model"), &json!("done"), &json!("local")));
     assert!(step["duration_ms"].as_i64().unwrap() >= 0);
 
+    assert_eq!((&detail["verdict"], &detail["verdict_source"]), (&json!("unknown"), &Value::Null));
+    post(&a, &format!("/api/v1/threads/{thread}/messages"), &token, &json!({"text": "/good"})).await;
+    let detail = json(get(&a, &format!("/api/v1/runs/{run}"), &token).await).await;
+    assert_eq!((&detail["verdict"], &detail["verdict_source"]), (&json!("met"), &json!("owner")));
+
     let messages = json(get(&a, &format!("/api/v1/threads/{thread}/messages"), &token).await).await;
     let said: Vec<(&Value, &Value)> =
         messages.as_array().unwrap().iter().map(|m| (&m["role"], &m["content"])).collect();

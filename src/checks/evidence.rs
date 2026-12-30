@@ -18,7 +18,7 @@ use crate::tools::tasks::standing;
 
 /// To be counted up with every change of what a judge is shown of the same run. Marks and thresholds from before then no
 /// longer count.
-pub(super) const FORM: u32 = 1;
+pub(super) const FORM: u32 = 2;
 const ANSWER: &str = "the answer to judge";
 const RESULT: &str = "the result to judge";
 /// Of what a call of a worker gave, tried one after the other until the calls fit.
@@ -93,7 +93,16 @@ pub fn evidence(
         let earlier = conversation.messages.iter().rev().find(|message| {
             message.run_id != run.id && message.role == Role::Assistant && !message.content.trim().is_empty()
         });
-        parts.extend(asked.map(|message| ("the last message of the user", written(&text_of(message, true)))));
+        if let Some(message) = asked {
+            let (own, _) = own_words(&message.content);
+            let (own, all) = (own.trim_end(), text_of(message, true));
+            // With the names of the images, which stand at the end.
+            let brought = all[own.len()..].trim_start();
+            if !brought.is_empty() {
+                parts.push(("what came with the last message", Body::Marked(redactor.clean(brought))));
+            }
+            parts.push(("the last message of the user", written(own)));
+        }
         parts.extend(earlier.map(|message| ("an earlier answer, for context only", written(&message.content))));
         parts.push(("the tool calls made for earlier answers", earlier_calls(run, conversation, redactor)));
         if !reports.is_empty() {

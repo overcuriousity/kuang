@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", thread_id, kind AS \"kind: RunKind\", status AS \"status: RunStatus\",\n                      verdict AS \"verdict: Verdict\", error, outside AS \"outside: bool\", hops AS \"hops: u32\",\n                      rounds AS \"rounds: u32\", tokens AS \"tokens: u64\", active_ms AS \"active_ms: u64\",\n                      created_at AS \"created_at: OffsetDateTime\", ended_at AS \"ended_at: OffsetDateTime\"\n               FROM runs WHERE thread_id = ? AND id > ? ORDER BY id LIMIT ?",
+  "query": "SELECT id AS \"id!\", thread_id, kind AS \"kind: RunKind\", status AS \"status: RunStatus\",\n                      verdict AS \"verdict: Verdict\", verdict_source AS \"verdict_source: VerdictSource\", error,\n                      outside AS \"outside: bool\", hops AS \"hops: u32\",\n                      rounds AS \"rounds: u32\", tokens AS \"tokens: u64\", active_ms AS \"active_ms: u64\",\n                      created_at AS \"created_at: OffsetDateTime\", ended_at AS \"ended_at: OffsetDateTime\"\n               FROM runs WHERE id = ? AND thread_id IN (SELECT id FROM threads WHERE user_id = ?)",
   "describe": {
     "columns": [
       {
@@ -59,8 +59,19 @@
         }
       },
       {
-        "name": "error",
+        "name": "verdict_source: VerdictSource",
         "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "verdict_source"
+          }
+        }
+      },
+      {
+        "name": "error",
+        "ordinal": 6,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -71,7 +82,7 @@
       },
       {
         "name": "outside: bool",
-        "ordinal": 6,
+        "ordinal": 7,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -82,7 +93,7 @@
       },
       {
         "name": "hops: u32",
-        "ordinal": 7,
+        "ordinal": 8,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -93,7 +104,7 @@
       },
       {
         "name": "rounds: u32",
-        "ordinal": 8,
+        "ordinal": 9,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -104,7 +115,7 @@
       },
       {
         "name": "tokens: u64",
-        "ordinal": 9,
+        "ordinal": 10,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -115,7 +126,7 @@
       },
       {
         "name": "active_ms: u64",
-        "ordinal": 10,
+        "ordinal": 11,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -126,7 +137,7 @@
       },
       {
         "name": "created_at: OffsetDateTime",
-        "ordinal": 11,
+        "ordinal": 12,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -137,7 +148,7 @@
       },
       {
         "name": "ended_at: OffsetDateTime",
-        "ordinal": 12,
+        "ordinal": 13,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -148,7 +159,7 @@
       }
     ],
     "parameters": {
-      "Right": 3
+      "Right": 2
     },
     "nullable": [
       false,
@@ -156,6 +167,7 @@
       false,
       false,
       false,
+      true,
       true,
       false,
       false,
@@ -166,5 +178,5 @@
       true
     ]
   },
-  "hash": "16594a456109cfd4540eacf25f981c2e3da1f906ce7af6e79360f81812454083"
+  "hash": "576f0dbfa3e583c01a92c7c2449268bef78cff08c07083ba71ac1776b690ba46"
 }

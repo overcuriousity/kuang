@@ -15,7 +15,8 @@ use crate::service::{self, RunDetail, Service, WorkerDetail};
 use crate::store::index::IndexStatus;
 use crate::store::{
     Check, CheckAnswer, CheckFilter, Judged, KeptFile, Message, OnlyChecks, Origin, Question, Role, Run, RunStatus,
-    Setting, Step, StepKind, StepStatus, Task, TaskFilter, TaskMode, TaskStatus, Thread, ToolCall, Verdict, Workflow,
+    Setting, Step, StepKind, StepStatus, Task, TaskFilter, TaskMode, TaskStatus, Thread, ToolCall, Verdict,
+    VerdictSource, Workflow,
 };
 use crate::tools::defs::{TASK, defs};
 use crate::tools::path::{Event, line};
@@ -248,8 +249,11 @@ pub(super) struct RunView {
     pub(super) status: RunStatus,
     /// Of a worker, whether it has reached its objective; of an answer to you, whether it did what you had asked for.
     pub(super) verdict: Verdict,
+    /// Whose word it is: yours, that of a comparison, what your next message says, or that of a model. Nothing without a
+    /// verdict.
+    pub(super) verdict_source: Option<VerdictSource>,
     /// Why a worker that is done has its verdict. It is the text of a model, or that of Kuang when the result was not
-    /// checked. Nothing where another verdict than that of the model counts.
+    /// checked. Nothing where the verdict that counts is another one than that of the model.
     pub(super) reason: Option<String>,
     /// No message of yours has led to it: it is a notice, or it answers a report of workers.
     pub(super) unasked: bool,
@@ -352,6 +356,7 @@ impl From<RunDetail> for RunView {
             thread: run.thread_id,
             status: run.status,
             verdict: run.verdict,
+            verdict_source: run.verdict_source,
             reason,
             unasked: run.is_unasked(),
             error: run.error,
@@ -572,6 +577,8 @@ pub(super) struct WorkerView {
     /// Whether it has reached its objective, as far as that was checked.
     pub(super) verdict: Verdict,
     /// As in a run.
+    pub(super) verdict_source: Option<VerdictSource>,
+    /// As in a run.
     pub(super) reason: Option<String>,
     /// Why it failed.
     pub(super) error: Option<String>,
@@ -616,6 +623,7 @@ impl From<WorkerDetail> for WorkerView {
             profile: worker.profile,
             status: run.status,
             verdict: run.verdict,
+            verdict_source: run.verdict_source,
             reason: worker.reason,
             error: run.error,
             needs: worker.needs,

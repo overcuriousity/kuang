@@ -8,7 +8,6 @@ use time::OffsetDateTime;
 use crate::checks::{Evidence, Facts, Judgement, follow_up, looking_back};
 use crate::engine::Engine;
 use crate::error::Error;
-use crate::llm::LlmError;
 use crate::memory::librarian::{Did, Job, Planned};
 use crate::store::{Asking, CheckAnswer, Message, Role, Run, RunKind, RunStatus, Store, final_answer};
 
@@ -94,15 +93,20 @@ impl Job for Verdicts {
             store.leave_unasked(asking).await?;
             return Ok(Did::Something);
         };
+        let asker = engine.judging();
+        // Before the request, because that may end the judge, and then nobody could say whose fault it was.
+        if asking.tried {
+            asker.is_there().await?;
+        }
         let Judgement { checks, failure, .. } = engine.judge(&evidence, asking.question).await;
         let check = checks.first().ok_or(Error::Impossible)?;
         let is_answered = check.answer != CheckAnswer::Unknown;
-        // One that is away says nothing about the text, which would otherwise be passed over.
-        if !is_answered
-            && let Some(error @ (LlmError::Unreachable | LlmError::Unauthorized | LlmError::RateLimited { .. })) =
-                failure
-        {
-            return Err(Error::Endpoint(error.to_string()));
+        if !is_answered && let Some(error) = failure {
+            store.note_failed_asking(asking).await?;
+            // One that is away says nothing about the text, which would otherwise be passed over.
+            if !asking.tried && !asker.is_about_the_text(&error).await {
+                return Err(Error::Endpoint(error.to_string()));
+            }
         }
         store.end_asking(asking, check, now + started.elapsed()).await?;
         if !is_answered {

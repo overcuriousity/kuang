@@ -130,7 +130,7 @@ impl Merges {
                     let judged = Some((&judged, pair));
                     if !tried {
                         store.fail_comparison(beside, false, judged, now + started.elapsed()).await?;
-                        if !asker.is_about_the_text(&failure).await {
+                        if !asker.is_about_the_text(&failure.error).await {
                             return Err(Error::Endpoint(failure.sentence));
                         }
                     }

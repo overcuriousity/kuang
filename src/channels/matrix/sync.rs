@@ -498,7 +498,10 @@ impl Inner {
             if let Some(reaction) = reaction(&event) {
                 // Of anybody else it says nothing, and nobody is told that one was left out.
                 if is_admitted && self.config.owners.contains(&arrived.sender) {
-                    if let Some(why) = self.why_not(room, &sender, &event).await? {
+                    // Clients do not encrypt them, so the homeserver could write one, which is a rating and no more.
+                    if event.encryption_info().is_some()
+                        && let Some(why) = self.why_not(room, &sender, &event).await?
+                    {
                         tracing::debug!(?why, "a reaction in Matrix from an owner does not count");
                         continue;
                     }

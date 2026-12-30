@@ -123,7 +123,7 @@ impl Harvest {
                 if !tried {
                     store.fail_harvest(&stretch, why(false), now + started.elapsed()).await?;
                 }
-                let is_about_the_text = tried || asker.is_about_the_text(&failure).await;
+                let is_about_the_text = tried || asker.is_about_the_text(&failure.error).await;
                 // Some providers limit the tokens of each minute, and a small request still has room in that.
                 let is_too_much = matches!(
                     failure.error,

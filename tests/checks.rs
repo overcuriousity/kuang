@@ -358,7 +358,7 @@ fn a_hash_covers_the_form_of_the_evidence_too() {
         bytes.iter().take(8).map(|byte| format!("{byte:02x}")).collect::<String>()
     };
     let (wordings, text) = (built_in(), ClaimedTask.wording().trim());
-    assert_eq!(wordings.hash(ClaimedTask), of(&format!("evidence 1\n{text}")));
+    assert_eq!(wordings.hash(ClaimedTask), of(&format!("evidence 2\n{text}")));
     assert_ne!(wordings.hash(ClaimedTask), of(text));
 }
 
@@ -476,6 +476,7 @@ fn run(kind: RunKind) -> Run {
         kind,
         status: RunStatus::Running,
         verdict: Verdict::Unknown,
+        verdict_source: None,
         error: None,
         outside: false,
         hops: 0,
@@ -570,8 +571,9 @@ fn a_judge_is_told_the_names_of_images() {
     let mut conversation = chat("A ficus.");
     conversation.messages[2].images.push(support::llm::picture("photo.jpg"));
     let text = shown(&facts(&ALL_TOOLS, Vec::new(), "A ficus."), &conversation, 24_000);
-    let asked = "Remind me to water the plants.\n\n[image photo.jpg, saved as inbox/photo.jpg]\n\n";
-    assert!(text.contains(asked), "{text}");
+    let brought = "[EVIDENCE: what came with the last message]\n[image photo.jpg, saved as inbox/photo.jpg]\n\n\
+                   [EVIDENCE: the last message of the user]\nRemind me to water the plants.\n\n";
+    assert!(text.starts_with(brought), "{text}");
 }
 
 fn asking(run_id: i64, name: &str, arguments: Value) -> Message {

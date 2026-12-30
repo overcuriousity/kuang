@@ -255,8 +255,8 @@ impl CheckAnswer {
         }
     }
 
-    /// Of a question in [`Question::CHECKS`]: something is wrong with the judged answer that its model may put right. A worker that was blocked is none: what
-    /// it says of itself is right.
+    /// Of a question in [`Question::CHECKS`]: something is wrong with the judged answer that its model may put right. A
+    /// worker that was blocked is none: what it says of itself is right.
     pub fn is_flagged(self) -> bool {
         matches!(self, Self::Yes | Self::NotMet)
     }
@@ -322,11 +322,11 @@ impl NewCheck {
         }
     }
 
-    /// The model that has answered. Of a language model that is not known, the name of its backend.
+    /// The model that has answered. The name of a backend is none, because another model can be behind it tomorrow.
     pub(super) fn judged_by(&self) -> Option<&str> {
         match self.judge? {
             Judged::Decision => self.decision_model.as_deref(),
-            Judged::Language => self.model.as_deref().or(self.backend.as_deref()),
+            Judged::Language => self.model.as_deref(),
         }
     }
 

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE followed SET is_on = ?1, last_message = (SELECT COALESCE(MAX(id), 0) FROM messages) WHERE is_on <> ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "79d061a8331232b044fd40342847a0e56a8674f6648ec21ed5fb641449f8091c"
+}

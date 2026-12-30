@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT run_id, message_id FROM asked_runs INDEXED BY asked_runs_open\n             WHERE topic = 'follow_up' AND NOT done AND (again_at IS NULL OR julianday(again_at) <= julianday(?))\n             ORDER BY run_id LIMIT 1",
+  "query": "SELECT run_id, message_id, tries > 0 OR failed AS \"tried!: bool\" FROM asked_runs INDEXED BY asked_runs_open\n                   WHERE topic = 'follow_up' AND NOT done AND (again_at IS NULL OR julianday(again_at) <= julianday(?))\n                   ORDER BY run_id LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -24,6 +24,12 @@
             "name": "message_id"
           }
         }
+      },
+      {
+        "name": "tried!: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -31,8 +37,9 @@
     },
     "nullable": [
       false,
-      true
+      true,
+      false
     ]
   },
-  "hash": "ff610d9437db7b08ae6ada19040e773f11f387233d91f565e9976fed9b48f46f"
+  "hash": "1f8b3b2978761ac1d758ca30fba8474e69c7dc87528f81b3a0beae0b4b4e30bb"
 }

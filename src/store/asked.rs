@@ -20,6 +20,8 @@ use crate::error::Error;
 const UNTIL_FOLLOWED: Duration = Duration::DAY;
 /// Runs that the librarian asks [`Question::Answered`] about on one UTC day.
 const MOST_ANSWERED: u32 = 50;
+/// The same for [`Question::FollowUp`].
+const MOST_FOLLOWED: u32 = 100;
 /// How many messages of all chats are looked at in one transaction.
 const MESSAGES: i64 = 500;
 /// The runs before one that a judge is shown something of.
@@ -32,6 +34,8 @@ pub(crate) struct Asking {
     pub(crate) run: i64,
     /// What the owner wrote next, of [`Question::FollowUp`].
     pub(crate) follow_up: Option<i64>,
+    /// A request about it has failed before.
+    pub(crate) tried: bool,
 }
 
 struct Following {
@@ -50,21 +54,57 @@ enum Followed {
     NotYet,
 }
 
+/// The run of the message that another one quotes.
+enum Quoted {
+    Run(i64),
+    /// It is not there, or nothing is quoted.
+    Nothing,
+    /// It is not there, but there are older messages.
+    PerhapsOlder,
+}
+
 impl Store {
+    /// Whether anybody is to be asked how the runs of the owner went. To be called before any run goes on. What ends or is
+    /// written while it is off is never asked about, nor what was still open when it was turned off.
+    pub(crate) async fn look_back(&self, is_on: bool) -> Result<(), Error> {
+        let mut tx = self.write().await?;
+        let changed = sqlx::query!(
+            "UPDATE followed SET is_on = ?1, last_message = (SELECT COALESCE(MAX(id), 0) FROM messages) WHERE is_on <> ?1",
+            is_on
+        );
+        if changed.execute(&mut *tx).await?.rows_affected() > 0 {
+            sqlx::query!("DELETE FROM follows_open_run").execute(&mut *tx).await?;
+            sqlx::query!("UPDATE asked_runs SET done = 1 WHERE NOT done").execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Finds out of the next messages of the owner which answers they follow, and notes that a judge is to be asked about
     /// these. False when there was no message that it had not looked at.
     pub(crate) async fn pair_follow_ups(&self, owner: &str) -> Result<bool, Error> {
         let is_read = sqlx::query_scalar!(
-            r#"SELECT last_message >= (SELECT COALESCE(MAX(id), 0) FROM messages) AS "is_read!: bool" FROM followed"#
+            r#"SELECT last_message >= (SELECT COALESCE(MAX(id), 0) FROM messages)
+                      AND NOT EXISTS (SELECT 1 FROM follows_open_run) AS "is_read!: bool" FROM followed"#
         );
         if is_read.fetch_one(&self.pool).await? {
             return Ok(false);
         }
-        let mut tx = self.write().await?;
+        // Only read, so that nobody waits to write meanwhile. The librarian alone moves the place.
+        let mut tx = self.pool.begin().await?;
         let from = sqlx::query_scalar!("SELECT last_message FROM followed").fetch_one(&mut *tx).await?;
         let newest = sqlx::query_scalar!(r#"SELECT COALESCE(MAX(id), 0) AS "id!: i64" FROM messages"#);
-        let mut to = newest.fetch_one(&mut *tx).await?.min(from + MESSAGES);
-        let written = sqlx::query_as!(
+        let to = newest.fetch_one(&mut *tx).await?.min(from + MESSAGES);
+        let mut written = sqlx::query_as!(
+            Following,
+            r#"SELECT m.id AS "id!", m.thread_id AS thread, m.run_id AS run, m.content,
+                      m.created_at AS "created_at: OffsetDateTime"
+               FROM follows_open_run w CROSS JOIN messages m ON m.id = w.message_id ORDER BY w.message_id"#
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let waited = written.len();
+        let new = sqlx::query_as!(
             Following,
             r#"SELECT m.id AS "id!", m.thread_id AS thread, m.run_id AS run, m.content,
                       m.created_at AS "created_at: OffsetDateTime"
@@ -77,60 +117,95 @@ impl Store {
         )
         .fetch_all(&mut *tx)
         .await?;
+        written.extend(new);
+        let mut found = Vec::new();
         for message in written {
-            match followed(&mut tx, &message).await? {
-                Followed::Nobody => {}
-                Followed::NotYet => {
-                    to = message.id - 1;
-                    break;
-                }
-                Followed::Run(run) => {
-                    let topic = Question::FollowUp;
-                    // One that has had its follow-up is not asked about again.
-                    sqlx::query!(
-                        "INSERT OR IGNORE INTO asked_runs (run_id, topic, message_id) VALUES (?, ?, ?)",
-                        run,
-                        topic,
-                        message.id
-                    )
+            found.push((message.id, followed(&mut tx, &message).await?));
+        }
+        tx.commit().await?;
+
+        let is_known = |(_, followed): &&(i64, Followed)| !matches!(followed, Followed::NotYet);
+        let is_new = to > from || found[..waited].iter().any(|one| is_known(&one));
+        if !is_new {
+            return Ok(false);
+        }
+        let mut tx = self.write().await?;
+        for (message, followed) in found {
+            if let Followed::NotYet = followed {
+                sqlx::query!("INSERT OR IGNORE INTO follows_open_run (message_id) VALUES (?)", message)
                     .execute(&mut *tx)
                     .await?;
-                }
+                continue;
+            }
+            sqlx::query!("DELETE FROM follows_open_run WHERE message_id = ?", message).execute(&mut *tx).await?;
+            if let Followed::Run(run) = followed {
+                let topic = Question::FollowUp;
+                // One that has had its follow-up is not asked about again.
+                sqlx::query!(
+                    "INSERT OR IGNORE INTO asked_runs (run_id, topic, message_id) VALUES (?, ?, ?)",
+                    run,
+                    topic,
+                    message
+                )
+                .execute(&mut *tx)
+                .await?;
             }
         }
         sqlx::query!("UPDATE followed SET last_message = ?", to).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(to > from)
+        Ok(true)
     }
 
     /// The next one that is due: follow-ups first, then answers, the newest first, as long as the day has room for them.
     pub(crate) async fn next_asking(&self, now: OffsetDateTime) -> Result<Option<Asking>, Error> {
-        // By name, because SQLite would take the primary key and read all that were ever asked about.
-        let follow_up = sqlx::query!(
-            "SELECT run_id, message_id FROM asked_runs INDEXED BY asked_runs_open
-             WHERE topic = 'follow_up' AND NOT done AND (again_at IS NULL OR julianday(again_at) <= julianday(?))
-             ORDER BY run_id LIMIT 1",
-            now
-        );
-        if let Some(next) = follow_up.fetch_optional(&self.pool).await? {
-            return Ok(Some(Asking { question: Question::FollowUp, run: next.run_id, follow_up: next.message_id }));
+        if self.asked_on(Question::FollowUp, now).await? < MOST_FOLLOWED {
+            // By name, because SQLite would take the primary key and read all that were ever asked about.
+            let follow_up = sqlx::query!(
+                r#"SELECT run_id, message_id, tries > 0 OR failed AS "tried!: bool" FROM asked_runs INDEXED BY asked_runs_open
+                   WHERE topic = 'follow_up' AND NOT done AND (again_at IS NULL OR julianday(again_at) <= julianday(?))
+                   ORDER BY run_id LIMIT 1"#,
+                now
+            );
+            if let Some(next) = follow_up.fetch_optional(&self.pool).await? {
+                let (question, run) = (Question::FollowUp, next.run_id);
+                return Ok(Some(Asking { question, run, follow_up: next.message_id, tried: next.tried }));
+            }
         }
-        let day = now.to_offset(UtcOffset::UTC).date();
-        let asked = sqlx::query_scalar!(
-            r#"SELECT COUNT(*) AS "count!: u32" FROM asked_runs INDEXED BY asked_runs_day WHERE topic = 'answered' AND asked_on = ?"#,
-            day
-        );
-        if asked.fetch_one(&self.pool).await? >= MOST_ANSWERED {
+        if self.asked_on(Question::Answered, now).await? >= MOST_ANSWERED {
             return Ok(None);
         }
-        let answer = sqlx::query_scalar!(
-            "SELECT run_id FROM asked_runs INDEXED BY asked_runs_open
-             WHERE topic = 'answered' AND NOT done AND (again_at IS NULL OR julianday(again_at) <= julianday(?))
-             ORDER BY run_id DESC LIMIT 1",
+        let answer = sqlx::query!(
+            r#"SELECT run_id, tries > 0 OR failed AS "tried!: bool" FROM asked_runs INDEXED BY asked_runs_open
+               WHERE topic = 'answered' AND NOT done AND (again_at IS NULL OR julianday(again_at) <= julianday(?))
+               ORDER BY run_id DESC LIMIT 1"#,
             now
         );
         let next = answer.fetch_optional(&self.pool).await?;
-        Ok(next.map(|run| Asking { question: Question::Answered, run, follow_up: None }))
+        Ok(next.map(|next| Asking {
+            question: Question::Answered,
+            run: next.run_id,
+            follow_up: None,
+            tried: next.tried,
+        }))
+    }
+
+    /// About how many runs the librarian has asked this on the UTC day.
+    async fn asked_on(&self, topic: Question, now: OffsetDateTime) -> Result<u32, Error> {
+        let day = now.to_offset(UtcOffset::UTC).date();
+        let asked = sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "count!: u32" FROM asked_runs INDEXED BY asked_runs_day WHERE topic = ? AND asked_on = ?"#,
+            topic,
+            day
+        );
+        Ok(asked.fetch_one(&self.pool).await?)
+    }
+
+    /// To be saved before anybody asks whose fault it was, which can end in the middle.
+    pub(crate) async fn note_failed_asking(&self, Asking { question, run, .. }: Asking) -> Result<(), Error> {
+        sqlx::query!("UPDATE asked_runs SET failed = 1 WHERE topic = ? AND run_id = ?", question, run)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Nobody is asked about this one.
@@ -144,7 +219,7 @@ impl Store {
     /// Saves what a judge has said, with the verdict that comes of it. Without an answer that can be used it is due again
     /// after a pause, and after the third time no more.
     pub(crate) async fn end_asking(&self, asking: Asking, check: &NewCheck, now: OffsetDateTime) -> Result<(), Error> {
-        let Asking { question, run, follow_up } = asking;
+        let Asking { question, run, follow_up, .. } = asking;
         let mut tx = self.write().await?;
         let tries = sqlx::query_scalar!(
             "SELECT tries FROM asked_runs WHERE topic = ? AND run_id = ? AND NOT done",
@@ -243,8 +318,9 @@ async fn followed(db: &mut SqliteConnection, message: &Following) -> Result<Foll
         return Ok(Followed::Nobody);
     }
     let run = match quoted(db, message).await? {
-        Some(run) => Some(run),
-        None => last_answered(db, message).await?,
+        Quoted::Run(run) => Some(run),
+        Quoted::Nothing => last_answered(db, message).await?,
+        Quoted::PerhapsOlder => None,
     };
     let Some(run) = run else { return Ok(Followed::Nobody) };
     let run = runs::find(db, run).await?.ok_or(Error::Impossible)?;
@@ -295,41 +371,51 @@ async fn last_answered(db: &mut SqliteConnection, message: &Following) -> Result
 }
 
 /// The run of the message that this one quotes, if the messenger has said so and the message is there. The newest that is the
-/// same, or else the newest that has the words in it: a long answer is sent in parts.
-async fn quoted(db: &mut SqliteConnection, message: &Following) -> Result<Option<i64>, Error> {
+/// same, or else the newest that has the words in it: a long answer is sent in parts. Looked for as far back as a message can
+/// follow an answer, because a thread can be very long.
+async fn quoted(db: &mut SqliteConnection, message: &Following) -> Result<Quoted, Error> {
     let arrived = sqlx::query_scalar!(
         r#"SELECT content AS "content: Json<Arrived>" FROM received WHERE message_id = ? ORDER BY id LIMIT 1"#,
         message.id
     );
     let Some(quoted) = arrived.fetch_optional(&mut *db).await?.and_then(|arrived| arrived.0.quoted) else {
-        return Ok(None);
+        return Ok(Quoted::Nothing);
     };
     let text = bare(&quoted.text);
     if text.is_empty() || quoted.by == Author::Other {
-        return Ok(None);
+        return Ok(Quoted::Nothing);
     }
     let role = if quoted.by == Author::User { Role::User } else { Role::Assistant };
     let mut said = sqlx::query!(
-        r#"SELECT id AS "id!", run_id, role AS "role: Role", content FROM messages INDEXED BY messages_spoken
+        r#"SELECT id AS "id!", run_id, role AS "role: Role", content, created_at AS "created_at: OffsetDateTime"
+           FROM messages INDEXED BY messages_spoken
            WHERE thread_id = ? AND run_id < ? AND NOT hidden AND role <> 'tool' ORDER BY run_id DESC, id DESC"#,
         message.thread,
         message.run
     )
     .fetch(db);
-    let mut found = None;
+    let (mut found, mut has_older) = (None, false);
     while let Some(row) = said.try_next().await? {
+        if message.created_at - row.created_at > UNTIL_FOLLOWED {
+            has_older = true;
+            break;
+        }
         if row.role != role || row.id > message.id {
             continue;
         }
         let words = bare(if role == Role::User { own_words(&row.content).0 } else { &row.content });
         if words == text {
-            return Ok(Some(row.run_id));
+            return Ok(Quoted::Run(row.run_id));
         }
         if found.is_none() && words.contains(&text) {
             found = Some(row.run_id);
         }
     }
-    Ok(found)
+    Ok(match found {
+        Some(run) => Quoted::Run(run),
+        None if has_older => Quoted::PerhapsOlder,
+        None => Quoted::Nothing,
+    })
 }
 
 /// Whether the conversation of the run was over before this message, or it is the greeting of the new one.

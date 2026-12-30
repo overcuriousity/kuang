@@ -1,7 +1,7 @@
 //! What Kuang keeps of what it has learned.
 
 mod alike;
-mod asking;
+pub(crate) mod asking;
 pub mod draft;
 pub mod embed;
 pub mod harvest;

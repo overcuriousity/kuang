@@ -39,7 +39,8 @@ impl Store {
         Ok(sqlx::query_as!(
             Run,
             r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      verdict AS "verdict: Verdict", verdict_source AS "verdict_source: VerdictSource", error,
+                      outside AS "outside: bool", hops AS "hops: u32",
                       rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                       created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting') ORDER BY id LIMIT 1"#,
@@ -84,7 +85,8 @@ impl Store {
         Ok(sqlx::query_as!(
             Run,
             r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      verdict AS "verdict: Verdict", verdict_source AS "verdict_source: VerdictSource", error,
+                      outside AS "outside: bool", hops AS "hops: u32",
                       rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                       created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM runs WHERE thread_id = ? AND id > ? ORDER BY id LIMIT ?"#,
@@ -129,7 +131,8 @@ impl Store {
         sqlx::query_as!(
             Run,
             r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      verdict AS "verdict: Verdict", verdict_source AS "verdict_source: VerdictSource", error,
+                      outside AS "outside: bool", hops AS "hops: u32",
                       rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                       created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM runs WHERE id = ? AND thread_id IN (SELECT id FROM threads WHERE user_id = ?)"#,
@@ -761,7 +764,8 @@ pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Ru
     Ok(sqlx::query_as!(
         Run,
         r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                  verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                  verdict AS "verdict: Verdict", verdict_source AS "verdict_source: VerdictSource", error,
+                  outside AS "outside: bool", hops AS "hops: u32",
                   rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                   created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
            FROM runs WHERE id = ?"#,
@@ -782,7 +786,8 @@ pub(super) async fn queue(
         Run,
         r#"INSERT INTO runs (thread_id, kind, status, outside, hops, created_at) VALUES (?, 'chat', 'queued', ?, ?, ?)
            RETURNING id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                     verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                     verdict AS "verdict: Verdict", verdict_source AS "verdict_source: VerdictSource", error,
+                     outside AS "outside: bool", hops AS "hops: u32",
                      rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                      created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime""#,
         thread,

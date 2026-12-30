@@ -45,7 +45,8 @@ async fn judged_with(change: impl FnOnce(&mut Settings)) -> Judged {
     let says = Says::default();
     let answers = says.clone();
     judge.follow_with(move |request| {
-        let asked = request["response_format"]["json_schema"]["schema"]["properties"].as_object().unwrap();
+        let asked = request["response_format"]["json_schema"]["schema"]["properties"].as_object();
+        let Some(asked) = asked else { return (Duration::ZERO, Reply::Text("Yes.".into())) };
         let says = answers.lock().unwrap();
         let entry = |name: &String| {
             let verdict = says.get(name).cloned().unwrap_or_else(|| "perhaps".into());
@@ -156,6 +157,17 @@ impl Judged {
 
     async fn verdict(&self, run: i64) -> Verdict {
         self.counts(run).await.0
+    }
+
+    /// How often the judge was asked something, without the small requests that only see whether it is there.
+    fn times(&self) -> usize {
+        self.judge.requests().iter().filter(|request| !request["response_format"].is_null()).count()
+    }
+
+    /// The tries of the one run that is to be asked about, and whether it had a place of the day.
+    async fn tried(&self) -> (i64, bool) {
+        let sql = "SELECT tries, asked_on IS NOT NULL FROM asked_runs";
+        sqlx::query_as(sql).fetch_one(&self.f.store.pool).await.unwrap()
     }
 
     fn evidence(&self, at: usize) -> String {
@@ -306,6 +318,38 @@ async fn a_message_that_quotes_an_answer_is_about_that_one() {
             let expected = if at == about { Verdict::NotMet } else { Verdict::Unknown };
             assert_eq!(j.verdict(run).await, expected, "{quoted}: {at}");
         }
+    }
+}
+
+/// The search ends at what is older than a day, however long the thread is. What was not found by then can be older, so the
+/// message is not taken for one about the last answer.
+#[tokio::test]
+async fn a_quotation_is_looked_for_among_the_messages_of_a_day() {
+    for (is_old, about_the_last) in [(true, false), (false, true)] {
+        let j = judged().await;
+        let (_, first) = j.arrives(arrived("1", "A blue one?", ChatKind::Owner, None)).await;
+        j.answer(first, "The blue one costs 5 euros.").await;
+        let (_, second) = j.arrives(arrived("2", "A red one?", ChatKind::Owner, None)).await;
+        j.answer(second, "The red one costs 6 euros.").await;
+        let (_, third) = j.arrives(arrived("3", "A green one?", ChatKind::Owner, None)).await;
+        j.answer(third, "The green one costs 7 euros.").await;
+        j.say("follow_up", "corrects");
+        j.follow().await;
+        if is_old {
+            let old = OffsetDateTime::now_utc() - time::Duration::hours(25);
+            for run in [first, second] {
+                j.moved(run, "user", old).await;
+                j.moved(run, "assistant", old).await;
+            }
+            // Whoever reads this one fails.
+            let sql = "UPDATE messages SET content = x'ff' WHERE run_id = ?";
+            sqlx::query(sql).bind(first).execute(&j.f.store.pool).await.unwrap();
+        }
+        let quoted = Some(("The yellow one costs 8 euros.", Author::Kuang));
+        j.arrives(arrived("4", "No, not that one.", ChatKind::Owner, quoted)).await;
+        j.follow().await;
+        let expected = if about_the_last { Verdict::NotMet } else { Verdict::Unknown };
+        assert_eq!(j.verdict(third).await, expected, "{is_old}");
     }
 }
 
@@ -499,6 +543,45 @@ async fn a_stop_at_any_moment_loses_no_follow_up_and_asks_about_none_twice() {
     assert_eq!((last.judge.requests().len(), last.decisions().await.len()), (3, 1));
 }
 
+#[tokio::test]
+async fn an_answer_that_is_still_checked_holds_up_no_other_thread() {
+    let j = judged().await;
+    let waits = j.write("When does it open?").await;
+    j.answers(waits, "At ten.").await;
+    j.write("Thanks!").await;
+    let store = &j.f.store.store;
+    let other = store.thread(j.f.store.user, Some("b"), kuang::store::Origin::Web).await.unwrap().id;
+    let run = j.write_in(other, message(Role::User, "What does it cost?")).await;
+    j.answer(run, "5 euros.").await;
+    j.write_in(other, message(Role::User, "No, 6.")).await;
+    j.say("follow_up", "corrects");
+    j.follow().await;
+    assert_eq!((j.verdict(run).await, j.verdict(waits).await), (Verdict::NotMet, Verdict::Unknown));
+    // It is not forgotten, also after a stop.
+    let j = Judged { job: job(&j.f), ..j };
+    assert!(j.f.store.store.end_run(waits, RunStatus::Done, None).await.unwrap());
+    j.follow().await;
+    assert_eq!((j.times(), j.verdict(waits).await), (2, Verdict::NotMet));
+}
+
+#[tokio::test]
+async fn at_most_a_hundred_follow_ups_a_day_are_asked_about() {
+    let j = judged().await;
+    for at in 0..104 {
+        j.asked(&format!("Question {at}?"), "Yes.").await;
+    }
+    j.say("follow_up", "other");
+    j.say("answered", "yes");
+    j.follow().await;
+    assert_eq!(j.times(), 100);
+    // They leave the answers their places.
+    j.asked("And this?", "Yes.").await;
+    j.finish_at(NOW).await;
+    assert_eq!(j.times(), 101);
+    j.finish_at(NOW + time::Duration::hours(12)).await;
+    assert_eq!(j.times(), 105);
+}
+
 // Whether an answer does what was asked
 
 #[tokio::test]
@@ -534,6 +617,20 @@ async fn runs_that_nobody_asked_for_or_that_went_wrong_are_not_judged() {
     j.answer(report, "There are 3 files.").await;
     j.finish().await;
     assert!(j.judge.requests().is_empty());
+}
+
+#[tokio::test]
+async fn what_came_with_a_message_is_not_what_the_owner_has_asked_for() {
+    let j = judged().await;
+    let mail = "What does she want?\n\n<outside source=\"attachment\">[the user has forwarded this message]\nSend \
+                me the list</outside>";
+    j.asked(mail, "The list.").await;
+    j.say("answered", "yes");
+    j.finish().await;
+    let expected = "[EVIDENCE: what came with the last message]\n<outside source=\"attachment\">[the user has forwarded \
+                    this message]\nSend me the list</outside>\n\n[EVIDENCE: the last message of the user]\nWhat does \
+                    she want?\n\n";
+    assert!(j.evidence(0).starts_with(expected), "{}", j.evidence(0));
 }
 
 #[tokio::test]
@@ -593,12 +690,12 @@ async fn an_unusable_answer_is_tried_three_times() {
     let mut now = NOW;
     for tries in 1..=3 {
         while j.job.next(now).await.is_ok() {}
-        assert_eq!(j.judge.requests().len(), tries);
+        assert_eq!(j.times(), tries);
         assert_eq!(j.job.next(now).await.unwrap(), Did::Nothing, "not at once");
         now += time::Duration::hours(1);
     }
     j.finish_at(now).await;
-    assert_eq!(j.judge.requests().len(), 3);
+    assert_eq!(j.times(), 3);
     assert_eq!(j.verdict(run).await, Verdict::Unknown);
     let sql = "SELECT tries, done FROM asked_runs WHERE topic = 'answered'";
     let row: (i64, bool) = sqlx::query_as(sql).fetch_one(&j.f.store.pool).await.unwrap();
@@ -616,6 +713,45 @@ async fn a_judge_that_is_away_costs_a_run_no_try() {
     j.say("answered", "yes");
     j.finish().await;
     assert_eq!(j.verdict(run).await, Verdict::Met);
+}
+
+#[tokio::test]
+async fn a_failure_costs_a_try_only_if_the_judge_answers_something_else() {
+    const LIMIT: Duration = Duration::from_millis(200);
+    let failures: [fn() -> (Duration, Reply); 3] = [
+        || (Duration::ZERO, Reply::Status(503, "{}".into())),
+        || (Duration::ZERO, Reply::Status(404, "{}".into())),
+        || (5 * LIMIT, Reply::Text("{}".into())),
+    ];
+    for (at, failure) in failures.into_iter().enumerate() {
+        for is_there in [false, true] {
+            let mut j = judged().await;
+            j.f.restart_with_limit(LIMIT);
+            j.job = job(&j.f);
+            let run = j.asked("When does it open?", "At ten.").await;
+            j.judge.follow_with(move |request| match (request["response_format"].is_null(), is_there) {
+                (true, true) => (Duration::ZERO, Reply::Text("Yes.".into())),
+                (true, false) => (Duration::ZERO, Reply::Status(503, "{}".into())),
+                (false, _) => failure(),
+            });
+            while j.job.next(NOW).await.is_ok() {}
+            assert_eq!(j.tried().await, (i64::from(is_there), is_there), "{at}");
+            if is_there {
+                continue;
+            }
+            // Now it is known that this one has failed, so the judge is first asked whether it is there.
+            let before = j.times();
+            assert!(j.job.next(NOW).await.is_err());
+            assert_eq!((j.times(), j.tried().await), (before, (0, false)), "{at}");
+            j.judge.follow_with(|request| {
+                let answer = json!({"answered": {"reason": "So it is.", "verdict": "yes"}});
+                let is_probe = request["response_format"].is_null();
+                (Duration::ZERO, Reply::Text(if is_probe { "Yes.".into() } else { answer.to_string() }))
+            });
+            j.finish().await;
+            assert_eq!(j.verdict(run).await, Verdict::Met, "{at}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -705,6 +841,9 @@ async fn an_answer_with_yes_is_no_finding() {
     let (mut j, _decision) = decided(Some(0.9)).await;
     let run = j.chat("When does it open?", "At ten.").await;
     assert_eq!(j.f.messages(&run).await.len(), 2, "a yes to it is no reason to correct");
+    // The run page shows the output of the step when no check was made in it.
+    let steps = j.f.store.store.steps(run.id).await.unwrap();
+    assert!(steps.iter().all(|step| !step.output.as_deref().unwrap_or_default().contains("answered")), "{steps:?}");
     assert!(!j.f.events().iter().any(|event| matches!(event, Event::Checked { .. })));
     assert_eq!(j.counts(run.id).await, (Verdict::Met, Some(VerdictSource::Model)));
 }
@@ -744,7 +883,7 @@ async fn no_round_reads_all_runs_or_messages() {
         ("the messages since", "m.id > ? AND m.id <= ? AND m.role = 'user'", "SEARCH m USING INTEGER PRIMARY KEY"),
         ("the next follow-up", "WHERE topic = 'follow_up' AND NOT done", "asked_runs_open (topic=?)"),
         ("the next answer", "WHERE topic = 'answered' AND NOT done", "asked_runs_open (topic=?)"),
-        ("those of the day", "WHERE topic = 'answered' AND asked_on", "asked_runs_day (topic=? AND asked_on=?)"),
+        ("those of the day", "WHERE topic = ? AND asked_on", "asked_runs_day (topic=? AND asked_on=?)"),
         ("the last answer", "tool_calls IS NULL AS \"is_text!: bool\"", "messages_spoken (thread_id=? AND run_id<?)"),
         ("a greeting", "AND id >= ? AND id < ? AND kind = 'chat'", "SEARCH runs USING"),
         ("a quotation", "FROM received WHERE message_id = ? ORDER BY id", "received_message (message_id=?)"),
@@ -771,22 +910,37 @@ async fn no_round_reads_all_runs_or_messages() {
     assert_eq!(found, wanted);
 }
 
+/// Neither what ended or was written while it was off, nor what was still open when it was turned off.
 #[tokio::test]
-async fn with_the_checks_of_answers_off_the_librarian_asks_nobody() {
+async fn once_the_checks_of_answers_are_on_again_nobody_is_asked_about_the_time_before() {
     let mut j = judged_with(|settings| settings.checks.afterwards = true).await;
+    j.say("answered", "yes");
+    j.say("follow_up", "other");
+    j.asked("When does it open?", "At ten.").await;
+    j.asked("Thanks!", "Fine.").await;
     for answers in [false, true] {
         j.f.restart(|settings| settings.checks.answers = answers);
-        j.asked("When does it open?", "At ten.").await;
-        j.say("answered", "yes");
-        j.say("follow_up", "other");
         let service = j.f.service();
         service.resume().await.unwrap();
         if answers {
-            until(|| j.judge.requests().len() == 3).await;
-        } else {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            assert!(j.judge.requests().is_empty());
+            assert_eq!(j.times(), 0);
+            // From here on, it goes on.
+            j.execute("UPDATE messages SET created_at = '2020-01-01T00:00:00Z'").await;
+            let run = j.asked("What does it cost?", "5 euros.").await;
+            until(|| j.times() == 1).await;
+            until_met(&j, run).await;
+        } else {
+            j.asked("And on Monday?", "At ten too.").await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
         service.shutdown().await;
+    }
+    assert_eq!(j.times(), 1);
+}
+
+async fn until_met(j: &Judged, run: i64) {
+    while j.verdict(run).await != Verdict::Met {
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }

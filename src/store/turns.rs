@@ -4,7 +4,8 @@ use time::OffsetDateTime;
 use super::messages::{MessageRow, final_answer, first_answer_stands};
 use super::runs::StepRow;
 use super::{
-    Beginning, Flag, Message, Role, Run, RunKind, RunStatus, Step, StepKind, StepStatus, Store, ToolCall, Turn, Verdict,
+    Beginning, Flag, Message, Role, Run, RunKind, RunStatus, Step, StepKind, StepStatus, Store, ToolCall, Turn,
+    Verdict, VerdictSource,
 };
 use crate::error::Error;
 
@@ -14,7 +15,8 @@ impl Store {
         let mut runs = sqlx::query_as!(
             Run,
             r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      verdict AS "verdict: Verdict", verdict_source AS "verdict_source: VerdictSource", error,
+                      outside AS "outside: bool", hops AS "hops: u32",
                       rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                       created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM runs WHERE thread_id = ? AND id < ? ORDER BY id DESC LIMIT ?"#,

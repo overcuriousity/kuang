@@ -21,7 +21,7 @@ use crate::service::RunDetail;
 use crate::state::AppState;
 use crate::store::memories::{Memory, MemoryState};
 use crate::store::shown::Given;
-use crate::store::{Found, Run, RunKind, RunStatus, Step, StepKind};
+use crate::store::{Found, Run, RunKind, RunStatus, Step, StepKind, Verdict, VerdictSource};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -178,9 +178,18 @@ async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, O
         rows.push(Fact::new("Workflow", format!("Workflow {workflow}")).href(format!("/workflows/{workflow}")));
         rows.push(Fact::new("Profile", worker.profile.clone()));
         if let Some(finding) = finding(&st, worker.run.status, worker.run.verdict) {
-            rows.push(Fact::new("Objective", finding));
+            rows.push(Fact::new("Objective", with_source(finding, &worker.run)));
             rows.extend(worker.reason.clone().map(|reason| Fact::new("Reason", reason)));
         }
+    }
+    if worker.is_none() {
+        let words = match run.verdict {
+            Verdict::Met => Some("Went well"),
+            Verdict::NotMet => Some("Did not go well"),
+            Verdict::Blocked => Some("Something stood in the way"),
+            Verdict::Unknown => None,
+        };
+        rows.extend(words.map(|words| Fact::new("Verdict", with_source(words, &run))));
     }
     rows.push(Fact::new("Started", started(run.created_at, &st.settings.timezone)));
     if let Some(ended) = run.ended_at {
@@ -207,6 +216,18 @@ async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, O
         steps,
     });
     Ok(workbench(&st, &ctx, &trail, &title, body))
+}
+
+/// Whose word the verdict is, after it.
+fn with_source(verdict: &str, run: &Run) -> String {
+    let source = match run.verdict_source {
+        Some(VerdictSource::Owner) => "your own rating",
+        Some(VerdictSource::Code) => "a comparison",
+        Some(VerdictSource::FollowUp) => "your next message",
+        Some(VerdictSource::Model) => "a judge",
+        None => return verdict.to_owned(),
+    };
+    format!("{verdict}, by {source}")
 }
 
 fn started(at: OffsetDateTime, timezone: &str) -> String {
