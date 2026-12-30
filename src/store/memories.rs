@@ -195,15 +195,23 @@ impl Store {
         Ok(Some(added))
     }
 
-    /// Puts the oldest one that waits from before an update in use, or rejects it if an active one says the same. False
-    /// when none waits.
+    /// Puts the oldest one that waits from before an update in use. Rejects it if an active one says the same, or if
+    /// the owner had taken its text out of use, after which it waited again. False when none waits.
     pub(crate) async fn use_waiting_memory(&self, now: OffsetDateTime) -> Result<bool, Error> {
         let mut tx = self.write().await?;
-        let id = sqlx::query_scalar!(r#"SELECT id AS "id!" FROM memories WHERE state = 'waiting' ORDER BY id LIMIT 1"#);
-        let Some(id) = id.fetch_optional(&mut *tx).await? else { return Ok(false) };
-        let memory = find(&mut tx, id).await?.ok_or(Error::Impossible)?;
+        let next = sqlx::query!(
+            r#"SELECT id AS "id!", EXISTS (
+                 SELECT 1 FROM changed c JOIN memories m ON m.id = c.item
+                 WHERE c.kind = 'memory' AND m.sameness = w.sameness
+                   AND c.change_id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = w.id)
+                   AND c.before ->> 'state' = 'active' AND c.after ->> 'state' <> 'active'
+               ) AS "taken_back!: bool"
+               FROM memories w WHERE state = 'waiting' ORDER BY id LIMIT 1"#
+        );
+        let Some(next) = next.fetch_optional(&mut *tx).await? else { return Ok(false) };
+        let memory = find(&mut tx, next.id).await?.ok_or(Error::Impossible)?;
         let same = same_as(&mut tx, &memory.content).await?;
-        let (what, state) = if same.iter().any(|memory| memory.state == MemoryState::Active) {
+        let (what, state) = if next.taken_back || same.iter().any(|memory| memory.state == MemoryState::Active) {
             (What::Rejected, MemoryState::Rejected)
         } else {
             (What::Approved, MemoryState::Active)

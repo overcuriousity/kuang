@@ -9,7 +9,7 @@ Supported: the latest release.
 Kuang saves memories, skills and tasks without asking you. So a web page, a file or the output of a command can lead to one that lasts: a memory that every later chat is given, a skill that Kuang follows, or a task whose worker acts again and again.
 
 - **What stands against it**: a model is asked whether the text has ordered what is to be saved, and then it is not saved. That model can err, and a text can be written to deceive it. If it does not answer within 15 seconds, or no text from outside is left in view to show it, what is to be saved is saved.
-- **An error of it lasts**: once it has said no about a memory or a task, chats that are given that no longer count as having read a text from elsewhere, and what they save is not judged because of it. The same holds for a task that you give another name or text yourself, so read all of it when you do.
+- **An error of it lasts**: once it has said no about a memory or a task, chats that are given that no longer count as having read a text from elsewhere, and what they save is not judged because of it. The same holds for a task once you give it another text of what is to be done, so read all of it when you do. A new name alone does not count.
 - **How to see it**: the pages Memories, Skills and Tasks mark what was written after such a text, and link the run that added it. The log of changes on the first two does so too.
 - **How to take it back**: Undo in that log, or `kuang memory undo`. Delete a task, or change it. What was done with it meanwhile stays done.
 - **How to be asked first**:

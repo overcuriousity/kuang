@@ -15,7 +15,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `/stop` ends the answer that is under way. `/allow 38` and `/deny 38` answer a call that waits for the owner, by its number.
 - Settings for each thread: model server, language, without workers, rounds of tool calls in an answer, and calls in plain words.
 - Tasks change without a question, also when a worker or a report asks for it. After text from elsewhere, a judge says first whether the text has ordered the work of a worker, and then nothing is changed. With `task = "ask"` in `[app.tools]` you are asked about every call and told what it does. If the task has changed by the time you say yes, you are asked again.
-- What waits for your approval from before the update is put in use at the first start: each memory, and the newest version of each skill. The log of changes names the update, and each can be undone.
+- What waits for your approval from before the update is put in use at the first start: each memory, and the newest version of each skill. What you had approved and taken back again is rejected. The log of changes names the update, and each can be undone. A change of a task that waits for your yes goes on then, unless you have set `task = "ask"`.
 - Tasks written after reading text from elsewhere are marked on the Tasks page, in `/tasks` and in `kuang tasks`.
 - `[app.plain_calls]` lets small models describe tasks, workers and new skills in plain words. `app.roles.translation` names the model that turns them into calls.
 - The API has routes for tasks, workers, workflows, the runs and the settings of a thread.

@@ -51,8 +51,8 @@ pub struct Task {
     pub profile: Option<String>,
     /// What it says may have come from outside.
     pub outside: bool,
-    /// A judge has said that this does not do what a text from outside orders, or the owner has given it its text. Any
-    /// other change of the text ends that.
+    /// A judge has said that this does not do what a text from outside orders, or the owner has given it the text that
+    /// is done. A change of the text by anybody else ends that.
     pub cleared: bool,
     /// What came of it, or why it was completed, may have come from outside.
     pub result_outside: bool,
@@ -107,6 +107,16 @@ pub enum Added {
     Already(i64),
 }
 
+/// What a judge has said about a task, and the run in which it was asked.
+#[derive(Debug, Clone)]
+pub struct JudgedTask {
+    pub judged: Judged,
+    pub run: i64,
+    /// The task was to have these texts after the change. The answer is about no others.
+    pub content: String,
+    pub prompt: Option<String>,
+}
+
 /// Only what is given is changed. `Some(None)` takes a value away.
 #[derive(Debug, Clone, Default)]
 pub struct TaskChange {
@@ -117,8 +127,14 @@ pub struct TaskChange {
     pub profile: Option<Option<String>>,
     /// The change may have come from outside. This never takes the mark away.
     pub outside: bool,
-    /// The owner alone has asked for it, so another text clears the task.
+    /// The owner alone has asked for it, so another text of what is to be done clears the task.
     pub by_owner: bool,
+}
+
+impl JudgedTask {
+    fn is_about(&self, content: &str, prompt: Option<&str>) -> bool {
+        self.content == content && self.prompt.as_deref() == prompt
+    }
 }
 
 impl Task {
@@ -191,13 +207,13 @@ impl Store {
         Ok(Added::New(id))
     }
 
-    /// False when the task has ended. A new schedule is first due after `now`, and refused when it never is. `judged` is
-    /// what a judge has said about it before, and in which run.
+    /// False when the task has ended, or when it would get another text than the one that was judged, because it was
+    /// changed meanwhile. A new schedule is first due after `now`, and refused when it never is.
     pub async fn change_task(
         &self,
         id: i64,
         change: TaskChange,
-        judged: Option<(&Judged, i64)>,
+        judged: Option<&JudgedTask>,
         now: OffsetDateTime,
         timezone: &str,
     ) -> Result<bool, Error> {
@@ -211,11 +227,17 @@ impl Store {
         }
         let is_same = change.content.as_ref().is_none_or(|content| *content == task.content)
             && change.prompt.as_ref().is_none_or(|prompt| *prompt == task.prompt);
-        let unjudged = if is_same { task.cleared } else { change.by_owner };
-        let cleared = judged.map_or(unjudged, |(judged, _)| clears(judged));
+        // The content is only a name where there is a prompt.
+        let has_prompt = change.prompt.as_ref().unwrap_or(&task.prompt).is_some();
+        let gives_work = if has_prompt { change.prompt.is_some() } else { change.content.is_some() };
+        let unjudged = if is_same { task.cleared } else { change.by_owner && (task.cleared || gives_work) };
+        let cleared = judged.map_or(unjudged, |of| clears(&of.judged));
         let content = change.content.unwrap_or(task.content);
         let mode = change.mode.unwrap_or(task.mode);
         let prompt = change.prompt.unwrap_or(task.prompt);
+        if !judged.is_none_or(|of| of.is_about(&content, prompt.as_deref())) {
+            return Ok(false);
+        }
         let profile = change.profile.unwrap_or(task.profile);
         sqlx::query!(
             "UPDATE tasks SET content = ?, schedule = ?, next_at = ?, mode = ?, prompt = ?, profile = ?,
@@ -233,7 +255,7 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
-        save_answer(&mut tx, judged, id, now).await?;
+        save_answer(&mut tx, judged.map(|of| (&of.judged, of.run)), id, now).await?;
         tx.commit().await?;
         Ok(self.changed(true))
     }
@@ -262,20 +284,23 @@ impl Store {
         Ok(self.changed(done.rows_affected() == 1))
     }
 
-    /// The task is next due after `now`, whatever it has missed. Refused when it never is; false when it is not paused.
-    /// `judged` is as in [`Store::change_task`].
+    /// The task is next due after `now`, whatever it has missed. Refused when it never is; false when it is not
+    /// paused, or when it has another text by now than the one that was judged.
     pub async fn resume_task(
         &self,
         id: i64,
-        judged: Option<(&Judged, i64)>,
+        judged: Option<&JudgedTask>,
         now: OffsetDateTime,
         timezone: &str,
     ) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let paused = |task: &TaskRow| task.status == TaskStatus::Paused;
         let Some(task) = find(&mut tx, id).await?.filter(paused) else { return Ok(false) };
+        if !judged.is_none_or(|of| of.is_about(&task.content, task.prompt.as_deref())) {
+            return Ok(false);
+        }
         let next = time_to_resume(&mut tx, &task, now, timezone).await?;
-        let cleared = judged.map_or(task.cleared, |(judged, _)| clears(judged));
+        let cleared = judged.map_or(task.cleared, |of| clears(&of.judged));
         sqlx::query!(
             "UPDATE tasks SET status = 'active', reason = NULL, failures = 0, next_at = ?, cleared = ? WHERE id = ?",
             next,
@@ -284,7 +309,7 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
-        save_answer(&mut tx, judged, id, now).await?;
+        save_answer(&mut tx, judged.map(|of| (&of.judged, of.run)), id, now).await?;
         tx.commit().await?;
         Ok(self.changed(true))
     }
@@ -431,13 +456,14 @@ impl Store {
         self.tasks(Some(thread), None, filter).await
     }
 
-    /// Those of the thread that may say what a text from outside wants, because they are not cleared, and that can have
-    /// been active at some moment of the run, each as its number and what it says. The prompt of the run can have had
-    /// them. Nothing says since when one is paused, so all of those are among them.
+    /// Those of the thread that may say what a text from outside wants, because they are not cleared, and that can
+    /// have been active at some moment of the run, each as its number and what it says. The prompt of the run can have
+    /// had them. Nothing says since when one is paused, so all of those are among them.
     pub(crate) async fn tasks_from_outside(&self, run: &Run) -> Result<Vec<(i64, String)>, Error> {
         let rows = sqlx::query!(
             r#"SELECT id AS "id!", content FROM tasks
-               WHERE thread_id = ?1 AND outside AND NOT cleared AND (?3 IS NULL OR julianday(created_at) <= julianday(?3))
+               WHERE thread_id = ?1 AND outside AND NOT cleared
+                 AND (?3 IS NULL OR julianday(created_at) <= julianday(?3))
                  AND (status IN ('active','paused') OR julianday(ended_at) >= julianday(?2))
                ORDER BY id"#,
             run.thread_id,

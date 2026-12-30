@@ -349,7 +349,10 @@ async fn a_question_about_a_task_says_who_asks_and_what_it_does() {
         (&approval["input"], &approval["why"]),
         (
             &task,
-            &json!("A worker asks for this and not you. It adds a task that a worker does by itself, daily at 09:00.")
+            &json!(
+                "A worker asks for this and not you. It adds a task that a worker with the profile \
+                   full_worker does by itself, daily at 09:00."
+            )
         )
     );
 

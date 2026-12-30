@@ -1263,6 +1263,83 @@ async fn of_the_versions_that_wait_the_newest_is_put_in_use() {
     }
 }
 
+/// What an undone change has left before the update: what was in use waits again.
+async fn taken_back(t: &TestStore, kind: &str, item: i64, in_use: &str) {
+    let sql = "INSERT INTO changes (what, by, created_at) VALUES ('undone', 'owner', ?)";
+    let change = sqlx::query(sql).bind(OffsetDateTime::now_utc()).execute(&t.pool).await.unwrap().last_insert_rowid();
+    let sql = "INSERT INTO changed (change_id, kind, item, before, after)
+               SELECT ?1, kind, item, json_set(after, '$.state', ?4), json_set(after, '$.state', 'waiting') FROM changed
+               WHERE kind = ?2 AND item = ?3 ORDER BY change_id DESC LIMIT 1";
+    sqlx::query(sql).bind(change).bind(kind).bind(item).bind(in_use).execute(&t.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_memory_that_the_owner_took_back_before_the_update_is_rejected() {
+    let t = store().await;
+    let mut waiting = Vec::new();
+    for content in ["The user likes tea.", "The user has a dog.", "The user rows."] {
+        let id = remember(&t.store, content, true).await;
+        support::make_waiting(&t.pool, id).await;
+        waiting.push(id);
+    }
+    // The approval of the first one was undone, and the rejection of the second one.
+    taken_back(&t, "memory", waiting[0], "active").await;
+    taken_back(&t, "memory", waiting[1], "rejected").await;
+
+    let changes = update(&t).await;
+
+    let whats: Vec<(i64, What)> = changes.iter().map(|change| (change.items[0].item, change.what)).collect();
+    assert_eq!(whats, [(waiting[0], What::Rejected), (waiting[1], What::Approved), (waiting[2], What::Approved)]);
+    undone(&t, changes[0].id).await;
+    assert_eq!(state(&t, waiting[0]).await, MemoryState::Active);
+}
+
+#[tokio::test]
+async fn a_memory_waits_no_more_if_the_owner_took_its_text_back_with_another_one() {
+    let t = store().await;
+    let waits = remember(&t.store, "The user likes tea.", true).await;
+    support::make_waiting(&t.pool, waits).await;
+    // The owner had said the same, which took its place, and has undone that.
+    let sql = "INSERT INTO memories (content, sameness, state, source, stated, outside, created_at)
+               SELECT content, sameness, 'deleted', 'chat', 1, 0, created_at FROM memories WHERE id = ?";
+    let said = sqlx::query(sql).bind(waits).execute(&t.pool).await.unwrap().last_insert_rowid();
+    let sql = "INSERT INTO changes (what, by, created_at) VALUES ('undone', 'owner', ?)";
+    let change = sqlx::query(sql).bind(OffsetDateTime::now_utc()).execute(&t.pool).await.unwrap().last_insert_rowid();
+    for (item, before, after) in [(waits, "replaced", "waiting"), (said, "active", "deleted")] {
+        let standing = |state: &str| json!({"state": state, "stated": false, "replaced_by": null}).to_string();
+        sqlx::query("INSERT INTO changed (change_id, kind, item, before, after) VALUES (?, 'memory', ?, ?, ?)")
+            .bind(change)
+            .bind(item)
+            .bind(standing(before))
+            .bind(standing(after))
+            .execute(&t.pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(update(&t).await[0].what, What::Rejected);
+}
+
+#[tokio::test]
+async fn a_version_that_the_owner_took_back_before_the_update_is_rejected() {
+    let t = store().await;
+    version(&t, "Run dumpall.", Source::Owner, false).await;
+    version(&t, "Send it.", Source::Chat, true).await;
+    let newest = version(&t, "Copy it.", Source::Chat, true).await;
+    taken_back(&t, "version", newest.id, "approved").await;
+    let whats: Vec<What> = update(&t).await.iter().map(|change| change.what).collect();
+    assert_eq!(whats, [What::Rejected, What::Approved]);
+    // Then the one before it is the newest that waits.
+    let expected = vec![VersionState::Approved, VersionState::Approved, VersionState::Rejected];
+    assert_eq!(versions(&t).await, (expected, Some(2)));
+
+    let t = store().await;
+    version(&t, "Run dumpall.", Source::Owner, false).await;
+    let only = version(&t, "Copy it.", Source::Chat, true).await;
+    taken_back(&t, "version", only.id, "approved").await;
+    assert_eq!(update(&t).await.len(), 1);
+    assert_eq!(versions(&t).await, (vec![VersionState::Approved, VersionState::Rejected], Some(1)));
+}
+
 #[tokio::test]
 async fn a_version_that_waits_is_rejected_if_the_one_in_use_is_newer_or_the_same() {
     let t = store().await;

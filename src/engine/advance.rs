@@ -282,7 +282,7 @@ impl Engine {
         if open.iter().any(|step| step.status == StepStatus::Started) {
             return Err(Error::Impossible);
         }
-        if open.iter().any(is_waiting) {
+        if open.iter().any(|step| is_waiting(step) && !self.parts.path.needs_no_yes(step)) {
             return self.wait(&run).await;
         }
         // False also for a run that was already running when the server stopped.

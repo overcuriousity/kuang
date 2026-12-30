@@ -69,7 +69,7 @@ The pages Memories and Skills, linked from the chat, show all of it. You can add
 
 Both are used at once, also a new version of a skill that you wrote. When Kuang wants to save one after it has read a web page, a file or the output of a command, a judge is asked first whether the text has ordered it, and then it is not saved. Without an answer it is saved, and its page says that it may come from such a text. The judge is asked even if Kuang quotes you, because your words can be about something else. Kuang follows a skill step by step, so look at those that it has written. [SECURITY.md](SECURITY.md) says what can go wrong there, and how to be asked before anything is saved.
 
-What waited for your approval before the update is put in use when the server starts: each memory, and the newest version of each skill. The log of changes says "by the update", and each can be undone.
+What waited for your approval before the update is put in use when the server starts: each memory, and the newest version of each skill. What you had taken back is rejected. The log of changes says "by the update", and each can be undone.
 
 In the terminal, `kuang memory` lists the active memories and `kuang skills` the skills:
 

@@ -10,12 +10,13 @@ use crate::config::Settings;
 use crate::engine::prompt::{WorkerTexts, quoted, shown, zoned};
 use crate::engine::scope::Scope;
 use crate::error::Error;
-use crate::store::decisions::{About, Judged};
+use crate::store::decisions::About;
 use crate::store::{
-    Added, AskedBy, Finding, NewTask, Run, RunKind, Task, TaskChange, TaskFilter, TaskMode, TaskStatus,
+    Added, AskedBy, Finding, JudgedTask, NewTask, Run, Task, TaskChange, TaskFilter, TaskMode, TaskStatus,
 };
 use crate::tools::args::{coerce_args, wrong_args};
 use crate::tools::defs::{TASK, ToolDef};
+use crate::tools::effect::{Effect, led_by};
 use crate::tools::path::{flat, without_headings, without_marks};
 use crate::tools::planted::PLANTED;
 use crate::tools::workers::{DEFAULT_PROFILE, profiles};
@@ -94,13 +95,6 @@ pub struct Edit {
     mode: Option<TaskMode>,
     prompt: Option<String>,
     profile: Option<String>,
-}
-
-/// What a call does to a task that a worker does by itself, or would do.
-enum Effect {
-    Adds(Draft),
-    Resumes(Task),
-    Changes(Task, TaskChange),
 }
 
 /// Who has led to a change of a task.
@@ -434,80 +428,79 @@ impl Toolbox {
 
     /// What a judge has said about the call, if one is to be asked: a text from outside is in view, and the call has a
     /// worker act. Refuses what is only the order of such a text, and what cannot be done in any case.
-    async fn judged(&self, asked: &Asked, thread: i64, caller: Caller<'_>) -> Result<Option<Judged>, Refusal> {
+    async fn judged(&self, asked: &Asked, thread: i64, caller: Caller<'_>) -> Result<Option<JudgedTask>, Refusal> {
         if !caller.outside || caller.is_approved {
             return Ok(None);
         }
-        let effect = self.effect(asked, thread, caller.said_at).await?;
-        let Some(text) = effect.and_then(|effect| effect.to_be_done(&self.timezone)) else { return Ok(None) };
-        let judged = self.is_planted(&text, &self.view(caller.run).await?).await;
+        let Some(work) = self.effect(asked, thread, caller.said_at).await?.work() else { return Ok(None) };
+        let judged = self.is_planted(&work.told(&self.timezone), &self.view(caller.run).await?).await;
         if let Some(judged) = judged.as_ref().filter(|judged| judged.decided.is_yes()) {
             let now = OffsetDateTime::now_utc();
             self.store.save_decision(judged, About::Task(None), Some(caller.run), now).await?;
             return Err(PLANTED.into());
         }
-        Ok(judged)
+        Ok(judged.map(|judged| JudgedTask { judged, run: caller.run, content: work.content, prompt: work.prompt }))
     }
 
-    /// Nothing for a call after which no worker does more than before. Refuses what the tool would, and with the same
-    /// sentence, so that nobody is asked about it.
-    async fn effect(&self, asked: &Asked, thread: i64, said_at: OffsetDateTime) -> Result<Option<Effect>, Refusal> {
+    /// Refuses what the tool would, and with the same sentence, so that nobody is asked about it.
+    async fn effect(&self, asked: &Asked, thread: i64, said_at: OffsetDateTime) -> Result<Effect, Refusal> {
         let (id, act) = match asked {
-            Asked::List(_) => return Ok(None),
+            Asked::List(_) => return Ok(Effect::Lists),
             Asked::Add(draft) => {
-                let acts = draft.mode != TaskMode::Reminder;
-                if acts {
+                if draft.mode != TaskMode::Reminder {
                     self.usable_profile(draft.profile.as_deref())?;
                 }
                 self.store.check_add(thread).await?;
-                return Ok(acts.then(|| Effect::Adds(draft.clone())));
+                return Ok(Effect::Adds(draft.clone()));
             }
             Asked::To(id, act) => (*id, act),
         };
         let task = self.task_in(thread, id, *act == Act::Delete).await?;
-        let acts = task.mode != TaskMode::Reminder;
         Ok(match (act, task.status) {
-            (Act::Update(_) | Act::Resume | Act::Pause, TaskStatus::Completed) => return Err(completed(id)),
+            (Act::Delete, TaskStatus::Deleted) => Effect::Nothing(id, "deleted"),
+            (Act::Delete, _) => Effect::Deletes(task),
+            (Act::Complete(_), TaskStatus::Completed) => Effect::Nothing(id, "completed"),
+            (_, TaskStatus::Completed | TaskStatus::Deleted) => return Err(completed(id)),
+            (Act::Complete(_), _) => Effect::Completes(task),
+            (Act::Pause, TaskStatus::Paused) => Effect::Nothing(id, "paused"),
+            (Act::Pause, TaskStatus::Active) => Effect::Pauses(task),
+            (Act::Resume, TaskStatus::Active) => Effect::Nothing(id, "active"),
             (Act::Resume, TaskStatus::Paused) => {
                 self.store.check_resume(id, OffsetDateTime::now_utc(), &self.timezone).await?;
-                acts.then_some(Effect::Resumes(task))
+                Effect::Resumes(task)
             }
-            (Act::Update(edit), TaskStatus::Active | TaskStatus::Paused) => {
+            (Act::Update(edit), _) => {
                 let change = self.usable_change(edit.clone(), &task, said_at)?;
-                let will_act = change.mode.unwrap_or(task.mode) != TaskMode::Reminder;
-                (acts || will_act).then_some(Effect::Changes(task, change))
+                Effect::Changes(task, change)
             }
-            // These have less done, or nothing at all because the task stands so already.
-            _ => None,
         })
     }
 
-    /// For the owner, whom the settings ask about each call: who else has led to it, and what it does. Nothing if the
-    /// owner alone has, or if there is nothing to say of it. An `Err` is the answer to a call that cannot be done, about
-    /// which nobody should be asked. `run` is as it is now, and the times of the call count from `said_at`. The text is
-    /// the same again only for the same task, marks of the run and `said_at`: another moment can give a relative time
-    /// another meaning.
+    /// For the owner, whom the settings ask about each call: who else has led to it, if anybody has, and what it does.
+    /// An `Err` is the answer to a call that cannot be done, about which nobody should be asked. `run` is as it is
+    /// now, and the times of the call count from `said_at`. The text is the same again only for the same task, marks
+    /// of the run and `said_at`: another moment can give a relative time another meaning.
     pub(super) async fn told_to_owner(
         &self,
         args: &Map<String, Value>,
         run: &Run,
         scope: &Scope,
         said_at: OffsetDateTime,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<String, String> {
         let thread = scope.worker.as_ref().map_or(run.thread_id, |worker| worker.thread);
         let effect = match Asked::read(args, said_at, &self.timezone) {
             Ok(asked) => self.effect(&asked, thread, said_at).await,
             Err(sentence) => Err(sentence.into()),
         };
-        let effect = effect.map_err(|refusal| refusal.told(run.id, NOT_POSSIBLE).text)?;
-        Ok(led_by(run).zip(effect).map(|(led_by, effect)| format!("{led_by} {}", effect.told(&self.timezone))))
+        let effect = effect.map_err(|refusal| refusal.told(run.id, NOT_POSSIBLE).text)?.told(&self.timezone);
+        Ok(led_by(run).map_or(effect.clone(), |led_by| format!("{led_by} {effect}")))
     }
 
     async fn add_task(
         &self,
         draft: Draft,
         thread: i64,
-        judged: Option<&Judged>,
+        judged: Option<&JudgedTask>,
         caller: Caller<'_>,
     ) -> Result<ToolOutput, Refusal> {
         let asked = AskedBy { run: caller.run, message: caller.message, call: caller.call.to_owned() };
@@ -521,15 +514,17 @@ impl Toolbox {
         thread: i64,
         outside: bool,
         asked: Option<AskedBy>,
-        judged: Option<&Judged>,
+        judged: Option<&JudgedTask>,
     ) -> Result<i64, Refusal> {
         if draft.mode != TaskMode::Reminder {
             self.usable_profile(draft.profile.as_deref())?;
         }
         let Draft { content, schedule, mode, prompt, profile } = draft;
         let task = NewTask { thread, content, schedule, mode, prompt, profile, outside, asked };
-        let (Added::New(id) | Added::Already(id)) =
-            self.store.add_judged_task(task, judged, OffsetDateTime::now_utc(), &self.timezone).await?;
+        let (Added::New(id) | Added::Already(id)) = self
+            .store
+            .add_judged_task(task, judged.map(|of| &of.judged), OffsetDateTime::now_utc(), &self.timezone)
+            .await?;
         Ok(id)
     }
 
@@ -610,11 +605,10 @@ impl Toolbox {
         id: i64,
         act: Act,
         thread: i64,
-        judged: Option<&Judged>,
+        judged: Option<&JudgedTask>,
         caller: Caller<'_>,
     ) -> Result<ToolOutput, Refusal> {
         let task = self.task_in(thread, id, act == Act::Delete).await?;
-        let judged = judged.map(|judged| (judged, caller.run));
         let by = if caller.outside {
             By::Outside
         } else if led_by(&self.store.run(caller.run).await?).is_none() {
@@ -644,14 +638,13 @@ impl Toolbox {
         Ok(change)
     }
 
-    /// Does this to a task that the one who asks may change. `judged` is what a judge has said about it, and in which run.
-    /// The times in it count from `said_at`.
+    /// Does this to a task that the one who asks may change. The times in it count from `said_at`.
     pub(crate) async fn apply(
         &self,
         task: &Task,
         act: Act,
         by: By,
-        judged: Option<(&Judged, i64)>,
+        judged: Option<&JudgedTask>,
         said_at: OffsetDateTime,
     ) -> Result<ToolOutput, Refusal> {
         let now = OffsetDateTime::now_utc();
@@ -709,88 +702,6 @@ impl Toolbox {
         }
         .into())
     }
-}
-
-impl Effect {
-    /// The task as it will be, for a judge. Nothing if it becomes a reminder, which only shows a text.
-    fn to_be_done(&self, timezone: &str) -> Option<String> {
-        let (content, prompt, schedule) = match self {
-            Self::Adds(draft) => (&draft.content, &draft.prompt, &draft.schedule),
-            Self::Resumes(task) => (&task.content, &task.prompt, &task.schedule),
-            Self::Changes(task, change) => {
-                if change.mode.unwrap_or(task.mode) == TaskMode::Reminder {
-                    return None;
-                }
-                (
-                    change.content.as_ref().unwrap_or(&task.content),
-                    change.prompt.as_ref().unwrap_or(&task.prompt),
-                    change.schedule.as_ref().unwrap_or(&task.schedule),
-                )
-            }
-        };
-        let when = schedule.as_ref().map(|schedule| format!(", {}", schedule.describe(timezone))).unwrap_or_default();
-        let prompt = flat(prompt.as_ref().unwrap_or(content));
-        Some(format!("A worker is to do this by itself{when}: {prompt} (The name of the task: {})", flat(content)))
-    }
-
-    fn told(&self, timezone: &str) -> String {
-        let when = |schedule: &Schedule| schedule.describe(timezone);
-        match self {
-            Self::Adds(draft) => {
-                let when = draft.schedule.as_ref().map(|schedule| format!(", {}", when(schedule)));
-                format!("It adds a task that a worker does by itself{}.", when.unwrap_or_default())
-            }
-            Self::Resumes(task) => {
-                format!("It has a worker do task {} by itself again, which is: {}.", task.id, in_full(task, timezone))
-            }
-            Self::Changes(task, change) => {
-                let new = change.schedule.as_ref().and_then(Option::as_ref);
-                let new = new.map(|new| format!(" The new time is: {}.", when(new))).unwrap_or_default();
-                let (id, task_now) = (task.id, in_full(task, timezone));
-                if task.mode == TaskMode::Reminder {
-                    format!("It has a worker do task {id} by itself, which is a reminder: {task_now}.{new}")
-                } else {
-                    format!("It changes task {id}, which a worker does by itself and is: {task_now}.{new}")
-                }
-            }
-        }
-    }
-}
-
-/// Not shortened, because it is what the owner says yes to. When it is due next is left out: that changes each time it
-/// was due, and the yes would never do.
-fn in_full(task: &Task, timezone: &str) -> String {
-    let mut text = flat(&task.content);
-    if let Some(schedule) = &task.schedule {
-        text.push_str(&format!(", {}", schedule.describe(timezone)));
-    }
-    if task.status == TaskStatus::Paused {
-        text.push_str(", paused");
-    }
-    if task.mode != TaskMode::Reminder {
-        let profile = task.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
-        let prompt = flat(task.prompt.as_deref().unwrap_or(&task.content));
-        text.push_str(&format!("; {}, profile {profile}, ai_prompt: {prompt}", mode_name(task.mode)));
-    }
-    text.trim_end_matches('.').to_owned()
-}
-
-/// Who has led to the run besides the owner. Nothing if the owner alone has.
-fn led_by(run: &Run) -> Option<&'static str> {
-    Some(match (run.kind == RunKind::Worker, run.is_unasked(), run.outside) {
-        (true, _, false) => "A worker asks for this and not you.",
-        (true, _, true) => "A worker that has read text from elsewhere asks for this and not you.",
-        (false, true, false) => "Work in the background has led to this and no message of yours.",
-        (false, true, true) => {
-            "Work in the background and text from elsewhere have led to this and no message of yours."
-        }
-        // The list of tasks in the prompt marks a run too.
-        (false, false, true) => {
-            "Kuang has read text from elsewhere, in this conversation or in a task of this chat, which may have led to \
-             this."
-        }
-        (false, false, false) => return None,
-    })
 }
 
 /// Such a task can only be deleted.
@@ -945,7 +856,7 @@ fn status_name(status: TaskStatus) -> &'static str {
     }
 }
 
-fn mode_name(mode: TaskMode) -> &'static str {
+pub(super) fn mode_name(mode: TaskMode) -> &'static str {
     match mode {
         TaskMode::Reminder => "reminder",
         TaskMode::AutonomousNotify => "autonomous_notify",

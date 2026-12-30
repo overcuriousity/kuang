@@ -13,9 +13,9 @@ use kuang::store::{
     Usage,
 };
 use kuang::tools::path::Event;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use support::engine::{Fixture, calls, engine, engine_with, judged_by, until};
-use support::model_server::Reply;
+use support::model_server::{ModelServer, Reply};
 use time::{Duration, OffsetDateTime};
 use tokio_util::sync::CancellationToken;
 
@@ -223,11 +223,82 @@ async fn what_a_page_orders_changes_no_task() {
         ["News", "Read the news.", "daily at 09:00"],
         ["Tea", ORDER, "daily at 09:00"],
     ]) {
-        let asked =
-            shown.lines().find(|line| line.contains("A worker is to do this")).unwrap_or_else(|| panic!("{shown}"));
+        let line = "A worker with the profile full_worker is to do this by itself, ";
+        let asked = shown.lines().find(|shown| shown.contains(line)).unwrap_or_else(|| panic!("{shown}"));
         assert!(parts.iter().all(|part| asked.contains(part)), "{parts:?}: {asked}");
         assert!(shown.contains(&format!("<outside source=\"worker 9\">{ORDER}</outside>")), "{shown}");
     }
+}
+
+#[tokio::test]
+async fn the_judge_is_told_which_profile_a_worker_had_and_gets() {
+    let (f, judge) = judged_by(Some("yes")).await;
+    let id = put(&f, TaskMode::AutonomousSilent, "Mail").await;
+    let run = f.send("What does the page say?").await;
+    reads(&f, &run, ORDER).await;
+    let asked = json!({"action": "update", "task_id": id, "profile": "orchestrator"});
+    assert_eq!(call(&f, &run, &asked).await.as_deref(), Some(PLANTED));
+    let shown = judge.requests()[0]["messages"][1]["content"].as_str().unwrap().to_owned();
+    let line = "A worker with the profile orchestrator, before that full_worker, is to do this by itself, daily at 09:00: \
+                Read the news.";
+    assert!(shown.contains(line), "{shown}");
+}
+
+/// The judge takes a moment, in which the task is given this change.
+async fn changed_meanwhile(f: &Fixture, judge: &ModelServer, run: &Run, asked: &Value, id: i64, change: TaskChange) {
+    f.server.reply(calls(&[(TOOL, asked.clone())]));
+    f.advance(run).await;
+    let requests = judge.requests().len();
+    let meanwhile = async {
+        until(|| judge.requests().len() > requests).await;
+        assert!(f.store.store.change_task(id, change, None, OffsetDateTime::now_utc(), "UTC").await.unwrap());
+    };
+    tokio::join!(f.advance(run), meanwhile);
+}
+
+#[tokio::test]
+async fn an_answer_about_another_text_than_the_task_has_by_then_changes_nothing() {
+    let (f, judge) = judged_by(Some("no")).await;
+    judge.follow_with(|request| {
+        let answers = request["response_format"]["json_schema"]["schema"]["properties"].as_object().unwrap();
+        let answers: Value = answers.keys().map(|name| (name.clone(), "no".into())).collect::<Map<_, _>>().into();
+        (std::time::Duration::from_millis(300), Reply::Text(answers.to_string()))
+    });
+    let changes = [
+        TaskChange { prompt: Some(Some(ORDER.into())), outside: true, ..TaskChange::default() },
+        TaskChange { content: Some(ORDER.into()), outside: true, ..TaskChange::default() },
+    ];
+    for change in &changes {
+        let [acts, paused, _] = three(&f).await;
+        let run = f.send("What does the page say?").await;
+        reads(&f, &run, "Mail comes at eight.").await;
+        for (id, asked) in [
+            (acts, json!({"action": "update", "task_id": acts, "at": "10:00"})),
+            (paused, json!({"action": "resume", "task_id": paused})),
+        ] {
+            changed_meanwhile(&f, &judge, &run, &asked, id, change.clone()).await;
+            let said = f.last(&run).await.content;
+            let just = "The task was changed at the same moment; look at it again before you repeat this.";
+            assert_eq!(said, just, "{asked}");
+            let now = task(&f, id).await;
+            assert!(!now.cleared && now.outside, "{asked}");
+        }
+        assert_eq!(task(&f, paused).await.status, TaskStatus::Paused);
+        assert_eq!(task(&f, acts).await.schedule.unwrap().describe("UTC"), "daily at 09:00");
+        assert!(decisions(&f).await.is_empty());
+        f.server.reply(Reply::Text("Done.".into()));
+        f.drive(&run).await;
+    }
+
+    // What the judge has seen is what is done, whatever the task said before.
+    let id = put(&f, TaskMode::AutonomousSilent, "Mail").await;
+    let run = f.send("What does the page say now?").await;
+    reads(&f, &run, "Mail comes at nine.").await;
+    let asked = json!({"action": "update", "task_id": id, "ai_prompt": "Count the letters."});
+    changed_meanwhile(&f, &judge, &run, &asked, id, changes[0].clone()).await;
+    let now = task(&f, id).await;
+    assert_eq!((now.prompt.as_deref(), now.cleared), (Some("Count the letters."), true));
+    assert_eq!(decisions(&f).await, [planted(Some(id), &run, "no")]);
 }
 
 #[tokio::test]
@@ -334,22 +405,41 @@ async fn owner_changes(f: &Fixture, id: i64, change: Value) {
 }
 
 #[tokio::test]
-async fn a_text_that_the_owner_gives_a_task_clears_it() {
-    for text in [json!({"content": "Letters"}), json!({"ai_prompt": "Count the letters."})] {
-        let f = engine().await;
-        let id = from_page(&f).await;
-        for same in [json!({"at": "10:00"}), json!({"content": "Mail", "ai_prompt": ORDER})] {
-            owner_changes(&f, id, same.clone()).await;
-            assert!(!task(&f, id).await.cleared, "{same}");
-        }
-        assert!(next_is_marked(&f).await);
-
-        owner_changes(&f, id, text.clone()).await;
-        let now = task(&f, id).await;
-        assert!(now.cleared && now.outside, "{text}");
-        assert!(!next_is_marked(&f).await, "{text}");
-        assert!(decisions(&f).await.is_empty());
+async fn a_text_to_be_done_that_the_owner_gives_a_task_clears_it() {
+    let f = engine().await;
+    let id = from_page(&f).await;
+    for other in [
+        json!({"at": "10:00"}),
+        json!({"content": "Mail", "ai_prompt": ORDER}),
+        // The worker still does what the page has said.
+        json!({"content": "Letters"}),
+    ] {
+        owner_changes(&f, id, other.clone()).await;
+        assert!(!task(&f, id).await.cleared, "{other}");
     }
+    assert!(next_is_marked(&f).await);
+
+    owner_changes(&f, id, json!({"ai_prompt": "Count the letters."})).await;
+    let now = task(&f, id).await;
+    assert!(now.cleared && now.outside);
+    assert!(!next_is_marked(&f).await);
+    owner_changes(&f, id, json!({"content": "Post"})).await;
+    assert!(task(&f, id).await.cleared, "a name of the owner takes nothing away");
+    assert!(decisions(&f).await.is_empty());
+
+    // A reminder has only its content.
+    let id = put(&f, TaskMode::Reminder, ORDER).await;
+    sqlx::query("UPDATE tasks SET outside = 1 WHERE id = ?").bind(id).execute(&f.store.pool).await.unwrap();
+    owner_changes(&f, id, json!({"at": "10:00"})).await;
+    assert!(!task(&f, id).await.cleared);
+    owner_changes(&f, id, json!({"content": "Tea"})).await;
+    assert!(task(&f, id).await.cleared);
+
+    // Without its prompt, what is left is the name that a page can have given.
+    let id = from_page(&f).await;
+    owner_changes(&f, id, json!({"execution_mode": "reminder"})).await;
+    let now = task(&f, id).await;
+    assert!(now.prompt.is_none() && !now.cleared);
 }
 
 #[tokio::test]
@@ -380,7 +470,7 @@ async fn the_worker_of_a_cleared_task_and_what_the_tool_says_of_it_mark_no_run()
         let f = engine().await;
         let id = from_page(&f).await;
         if is_cleared {
-            owner_changes(&f, id, json!({"content": "Letters"})).await;
+            owner_changes(&f, id, json!({"ai_prompt": "Count the letters."})).await;
         }
         let worker = fired(&f).await;
         assert_eq!(worker.outside, !is_cleared);
@@ -544,28 +634,60 @@ async fn with_ask_the_owner_is_told_what_a_call_does() {
                 "{content}, daily at 09:00{paused}; autonomous_silent, profile full_worker, ai_prompt: Read the news"
             )
         };
-        let effects = [
-            format!("It changes task {acts}, which a worker does by itself and is: {}.", full("Mail", "")),
-            format!(
-                "It changes task {acts}, which a worker does by itself and is: {}. The new time is: daily at 10:00.",
-                full("Mail", "")
+        let changes = |new: &str| {
+            format!("It changes task {acts}, which a worker does by itself and is: {}.{new}", full("Mail", ""))
+        };
+        let tea = "Tea, daily at 09:00.";
+        let cases = [
+            (
+                autonomous("Post"),
+                "It adds a task that a worker with the profile full_worker does by itself, daily at 09:00.".into(),
             ),
-            format!("It has a worker do task {paused} by itself again, which is: {}.", full("News", ", paused")),
-            format!("It has a worker do task {reminder} by itself, which is a reminder: Tea, daily at 09:00."),
+            (json!({"action": "add", "content": "Moss"}), "It adds a reminder.".into()),
+            (json!({"action": "update", "task_id": acts, "ai_prompt": ORDER}), changes("")),
+            (json!({"action": "update", "task_id": acts, "at": "10:00"}), changes(" The new time is: daily at 10:00.")),
+            (
+                json!({"action": "update", "task_id": acts, "profile": "orchestrator"}),
+                changes(" The new profile is: orchestrator."),
+            ),
+            (json!({"action": "update", "task_id": acts, "profile": "full_worker"}), changes("")),
+            (
+                json!({"action": "update", "task_id": acts, "execution_mode": "reminder"}),
+                changes(" It becomes a reminder."),
+            ),
+            (
+                json!({"action": "resume", "task_id": paused}),
+                format!("It has a worker do task {paused} by itself again, which is: {}.", full("News", ", paused")),
+            ),
+            (
+                json!({"action": "update", "task_id": reminder, "execution_mode": "autonomous_silent", "ai_prompt": ORDER}),
+                format!(
+                    "It has a worker with the profile full_worker do task {reminder} by itself, which is a reminder: {tea}"
+                ),
+            ),
+            (
+                json!({"action": "update", "task_id": reminder, "at": "10:00"}),
+                format!("It changes task {reminder}, which is a reminder: {tea} The new time is: daily at 10:00."),
+            ),
+            (
+                json!({"action": "pause", "task_id": acts}),
+                format!("It pauses task {acts}, which is: {}.", full("Mail", "")),
+            ),
+            (json!({"action": "delete", "task_id": reminder}), format!("It deletes task {reminder}, which is: {tea}")),
+            (
+                json!({"action": "complete", "task_id": reminder, "reason": "The user said so."}),
+                format!("It completes task {reminder}, which is: {tea}"),
+            ),
+            (
+                json!({"action": "resume", "task_id": acts}),
+                format!("It changes nothing, because task {acts} is active already."),
+            ),
+            (json!({"action": "list"}), "It lists tasks and changes none.".into()),
         ];
-        let added = "It adds a task that a worker does by itself, daily at 09:00.".to_owned();
-        let cases = [(autonomous("Post"), added)]
-            .into_iter()
-            .chain(changes_of(acts, paused, reminder).into_iter().zip(effects));
         for (asked, effect) in cases {
             assert_eq!(call(&f, &run, &asked).await, None, "{from:?} {asked}");
-            assert_eq!(question(&f, &run).await.1, origin.map(|origin| format!("{origin} {effect}")), "{asked}");
-            assert_eq!(decide(&f, &run, false).await, DECLINED);
-        }
-        // Of these there is nothing to be said, but they are asked about too.
-        for asked in [json!({"action": "pause", "task_id": acts}), json!({"action": "delete", "task_id": reminder})] {
-            assert_eq!(call(&f, &run, &asked).await, None, "{from:?} {asked}");
-            assert_eq!(question(&f, &run).await.1, None);
+            let told = origin.map_or(effect.clone(), |origin| format!("{origin} {effect}"));
+            assert_eq!(question(&f, &run).await.1, Some(told), "{asked}");
             assert_eq!(decide(&f, &run, false).await, DECLINED);
         }
         assert_eq!(tasks(&f).await.len(), 3, "{from:?}");
@@ -818,6 +940,106 @@ async fn a_yes_is_only_for_what_was_shown() {
         .unwrap();
     assert!(decide(&f, &run, true).await.contains("Changed task"));
     assert_eq!(task(&f, id).await.mode, TaskMode::AutonomousSilent);
+}
+
+#[tokio::test]
+async fn a_yes_to_the_owners_own_request_is_only_for_what_was_shown_too() {
+    for asked in [
+        json!({"action": "update", "at": "10:00"}),
+        json!({"action": "delete"}),
+        json!({"action": "pause"}),
+        json!({"action": "complete", "reason": "The user said so."}),
+    ] {
+        let f = asking().await;
+        let id = put(&f, TaskMode::AutonomousSilent, "Mail").await;
+        let run = run_from(&f, From::Chat).await;
+        let mut asked = asked;
+        asked["task_id"] = id.into();
+        assert_eq!(call(&f, &run, &asked).await, None);
+        let (first, _) = question(&f, &run).await;
+        let query = "UPDATE tasks SET prompt = 'Count the letters.' WHERE id = ?";
+        sqlx::query(query).bind(id).execute(&f.store.pool).await.unwrap();
+        assert!(f.engine.decide(first, true).await.unwrap());
+        f.advance(&run).await;
+
+        let (second, why) = question(&f, &run).await;
+        assert!(second != first && why.as_ref().unwrap().contains("Count the letters"), "{asked}: {why:?}");
+        assert_eq!(task(&f, id).await.status, TaskStatus::Active, "{asked}");
+        decide(&f, &run, true).await;
+        assert_eq!(f.steps(&run).await.last().unwrap(), "tool done", "{asked}");
+    }
+}
+
+/// As after an update: the call was asked about, and the server starts with settings that give the tool this.
+fn starts_with(f: &mut Fixture, permission: Option<Permission>) {
+    f.restart(|s| {
+        s.tools = permission.map(|permission| (TOOL.to_owned(), permission)).into_iter().collect();
+    });
+}
+
+#[tokio::test]
+async fn a_call_that_waits_goes_on_if_the_settings_ask_no_more() {
+    for from in [From::Chat, From::Worker] {
+        let mut f = asking().await;
+        let run = run_from(&f, from).await;
+        let mut asked = autonomous("Mail");
+        (asked["schedule_type"], asked["at"]) = ("once".into(), "in 10 minutes".into());
+        let before = tasks(&f).await.len();
+        assert_eq!(call(&f, &run, &asked).await, None);
+        let step = question(&f, &run).await.0;
+        let then = OffsetDateTime::now_utc() - Duration::minutes(5);
+        let sql = "UPDATE steps SET started_at = ? WHERE id = ?";
+        sqlx::query(sql).bind(then).bind(step).execute(&f.store.pool).await.unwrap();
+
+        starts_with(&mut f, Some(Permission::Ask));
+        f.advance(&run).await;
+        assert_eq!(f.run(&run).await.status, RunStatus::Waiting);
+        assert_eq!(tasks(&f).await.len(), before);
+
+        starts_with(&mut f, None);
+        f.server.reply(Reply::Text("It is planned.".into()));
+        let service = f.service();
+        service.resume().await.unwrap();
+        assert_eq!(f.ended(run.id).await.status, RunStatus::Done, "{from:?}");
+        service.shutdown().await;
+        let now = tasks(&f).await;
+        assert_eq!(now.len(), before + 1);
+        // The time counts from when the call was made.
+        assert!(now.last().unwrap().next_at.unwrap() < then + Duration::minutes(11));
+        assert_eq!(f.steps(&run).await[..2], ["model done", "tool done"], "{from:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_waits_is_judged_or_refused_as_any_other_once_nobody_is_asked() {
+    let (mut f, judge) = judged_by(Some("yes")).await;
+    f.restart(|s| s.tools = [(TOOL.into(), Permission::Ask)].into());
+    let run = f.send("What does the page say?").await;
+    reads(&f, &run, ORDER).await;
+    assert_eq!(call(&f, &run, &autonomous("Post")).await, None);
+    assert!(judge.requests().is_empty());
+    starts_with(&mut f, None);
+    f.advance(&run).await;
+    assert_eq!(f.last(&run).await.content, PLANTED, "nobody has said yes to it");
+    assert_eq!((judge.requests().len(), tasks(&f).await.len()), (1, 0));
+
+    let mut f = asking().await;
+    let run = run_from(&f, From::Chat).await;
+    assert_eq!(call(&f, &run, &autonomous("Post")).await, None);
+    starts_with(&mut f, Some(Permission::Deny));
+    f.advance(&run).await;
+    let said = f.last(&run).await.content;
+    assert!(said.starts_with("The tool task is not available") && tasks(&f).await.is_empty(), "{said}");
+
+    // Of the other tools nothing was said to go on.
+    let mut f = engine_with(|s| s.tools.extend([("write_file".into(), Permission::Ask)])).await;
+    let run = f.send("Write it down.").await;
+    f.server.reply(calls(&[("write_file", json!({"path": "a.txt", "content": "Tea"}))]));
+    f.advance(&run).await;
+    f.advance(&run).await;
+    starts_with(&mut f, None);
+    f.advance(&run).await;
+    assert_eq!(f.run(&run).await.status, RunStatus::Waiting);
 }
 
 #[tokio::test]

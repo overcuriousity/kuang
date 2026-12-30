@@ -544,6 +544,18 @@ impl Store {
         Ok(done.rows_affected() == 1)
     }
 
+    /// As [`Store::start_step`], for a call that waits for a yes which the settings no longer want.
+    pub(crate) async fn start_waiting_step(&self, step: i64) -> Result<bool, Error> {
+        let done = sqlx::query!(
+            "UPDATE steps SET status = 'started' WHERE id = ? AND status = 'waiting' AND ended_at IS NULL
+             AND EXISTS (SELECT 1 FROM runs WHERE id = steps.run_id AND status IN ('queued','running','waiting'))",
+            step
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(self.changed(done.rows_affected() == 1))
+    }
+
     /// Saves the result of a step and its messages. False, with nothing saved, when the step has already ended or
     /// cannot end this way from where it is: only a started call can be done or unknown.
     pub async fn end_step(&self, step: i64, end: StepEnd, messages: Vec<NewMessage>) -> Result<bool, Error> {

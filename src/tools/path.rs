@@ -15,8 +15,8 @@ use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::sandbox::LEFT_RUNNING;
 use crate::store::{
-    NewMessage, Question, Role, Run, RunKind, RunStatus, STOPPED_WHILE_RUNNING, StepEnd, StepKind, StepStatus, Store,
-    ToolCall, Usage,
+    NewMessage, Question, Role, Run, RunKind, RunStatus, STOPPED_WHILE_RUNNING, Step, StepEnd, StepKind, StepStatus,
+    Store, ToolCall, Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
 use crate::tools::defs::{APPEND_MEMORY, RECALL, SEND_FILE, SKILL, TASK, ToolDef, WORKER_DELEGATION};
@@ -226,9 +226,14 @@ impl ToolPath {
         // Only an open step can be this call's: some servers give the same id again in a later answer.
         let open = self.store.open_steps(run.id).await?;
         let earlier = open.iter().find(|s| s.kind == StepKind::Tool && s.call_id.as_deref() == Some(&id));
+        let mut is_approved = false;
         let approved = match earlier.map(|step| (step.id, step.status)) {
             None => None,
-            Some((id, StepStatus::Approved)) => Some(id),
+            Some((id, StepStatus::Approved)) => {
+                is_approved = true;
+                Some(id)
+            }
+            Some((id, StepStatus::Waiting)) if earlier.is_some_and(|step| self.needs_no_yes(step)) => Some(id),
             Some((_, StepStatus::Waiting)) => return Ok(Outcome::NeedsApproval),
             // It may be running or have run, so it is never run from here.
             Some(_) => return Err(Error::Impossible),
@@ -334,7 +339,12 @@ impl ToolPath {
 
         let step = match approved {
             Some(step) => {
-                if !self.store.start_step(step).await? {
+                let has_started = if is_approved {
+                    self.store.start_step(step).await?
+                } else {
+                    self.store.start_waiting_step(step).await?
+                };
+                if !has_started {
                     return Ok(Outcome::Cancelled);
                 }
                 step
@@ -357,7 +367,6 @@ impl ToolPath {
         let caller = {
             let outside = self.store.run(run.id).await?.outside;
             let context_size = self.settings.context_size(scope.backend.as_deref());
-            let is_approved = approved.is_some();
             Caller { scope, outside, is_approved, said_at, run: run.id, message, call: &id, context_size }
         };
         let began = Instant::now();
@@ -422,7 +431,13 @@ impl ToolPath {
         }
         // Read now, because an earlier call of the same answer may have brought outside content in.
         let now = self.store.run(run.id).await?;
-        Ok(self.tools.told_to_owner(args, &now, scope, said_at).await)
+        Ok(self.tools.told_to_owner(args, &now, scope, said_at).await.map(Some))
+    }
+
+    /// Whether this step waits for the owner, who is no longer to be asked: before an update some calls of `task` were
+    /// asked about whatever the settings said. Nobody has approved such a call, so it is then judged as any other.
+    pub(crate) fn needs_no_yes(&self, step: &Step) -> bool {
+        step.status == StepStatus::Waiting && step.name == TASK && self.permission(TASK) != Permission::Ask
     }
 
     fn permission(&self, name: &str) -> Permission {

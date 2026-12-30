@@ -1615,8 +1615,8 @@ async fn the_terminal_says_who_asks_for_a_change_of_a_task_and_what_it_does() {
     s.model.reply(calls(&[("task", task.clone())]));
     s.app.st.service.resume().await.unwrap();
     let step = number_of_question(&terminal, 1).await;
-    let why =
-        "}\nA worker asks for this and not you. It adds a task that a worker does by itself, daily at 09:00.\nWorker ";
+    let why = "}\nA worker asks for this and not you. It adds a task that a worker with the profile \
+         full_worker does by itself, daily at 09:00.\nWorker ";
     assert!(terminal.shown().contains(why), "{}", terminal.shown());
 
     s.model.reply(text("It is planned."));

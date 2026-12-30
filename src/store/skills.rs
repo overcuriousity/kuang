@@ -193,17 +193,26 @@ impl Store {
     }
 
     /// Decides about one version that waits from before an update: the newest of a skill is put in use, and those
-    /// before it are rejected first. It is rejected too if the version in use is newer or has the same text. False when
-    /// none waits. What waits for a deleted skill does so until that is brought back.
+    /// before it are rejected first. It is rejected too if the version in use is newer or has the same text. One that
+    /// the owner had taken out of use, after which it waited again, is rejected before all others and does not count.
+    /// False when none waits. What waits for a deleted skill does so until that is brought back.
     pub(crate) async fn use_waiting_version(&self, now: OffsetDateTime) -> Result<bool, Error> {
         let mut tx = self.write().await?;
-        let id = sqlx::query_scalar!(
-            r#"SELECT v.id AS "id!" FROM skill_versions v JOIN skills s ON s.id = v.skill_id
-               WHERE v.state = 'waiting' AND s.state = 'active' ORDER BY v.skill_id, v.version LIMIT 1"#
+        let next = sqlx::query!(
+            r#"SELECT v.id AS "id!", EXISTS (
+                 SELECT 1 FROM changed c JOIN skill_versions o ON o.id = c.item
+                 WHERE c.kind = 'version' AND o.skill_id = v.skill_id
+                   AND o.summary = v.summary AND o.documentation = v.documentation
+                   AND c.change_id = (SELECT MAX(change_id) FROM changed WHERE kind = 'version' AND item = v.id)
+                   AND c.before ->> 'state' = 'approved' AND c.after ->> 'state' <> 'approved'
+               ) AS "taken_back!: bool"
+               FROM skill_versions v JOIN skills s ON s.id = v.skill_id
+               WHERE v.state = 'waiting' AND s.state = 'active' ORDER BY v.skill_id, 2 DESC, v.version LIMIT 1"#
         );
-        let Some(id) = id.fetch_optional(&mut *tx).await? else { return Ok(false) };
-        let Versioned { skill, version } = versioned(&mut tx, id).await?;
-        let gives_way = skill.waiting > 1
+        let Some(next) = next.fetch_optional(&mut *tx).await? else { return Ok(false) };
+        let Versioned { skill, version } = versioned(&mut tx, next.id).await?;
+        let gives_way = next.taken_back
+            || skill.waiting > 1
             || skill.current.as_ref().is_some_and(|current| {
                 current.version > version.version
                     || (&current.summary, &current.documentation) == (&version.summary, &version.documentation)
