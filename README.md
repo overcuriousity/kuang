@@ -203,7 +203,9 @@ If somebody joins your private chat, nothing more is sent there, unless the room
 
    ```sh
    sudo sh -c "umask 077; mkdir -p /etc/kuang/credentials; systemd-ask-password >/etc/kuang/credentials/matrix-password"
-   sudo systemctl edit kuang   # add: [Service] LoadCredential=matrix-password:/etc/kuang/credentials/matrix-password
+   sudo systemctl edit kuang   # add these two lines:
+   # [Service]
+   # LoadCredential=matrix-password:/etc/kuang/credentials/matrix-password
    ```
 
 2. Add this to `/etc/kuang/config.toml` and run `sudo systemctl restart kuang`:
@@ -238,7 +240,7 @@ If somebody joins your private chat, nothing more is sent there, unless the room
    owners = ["+4915187654321"]
    ```
 
-If you hide your number in Signal, Kuang may not know you by it. The page Connections then names the ID to put into `owners`. `signal listGroups` shows the IDs for `groups`. Stop Kuang before you use `signal-cli`, because only one can use the account at a time. For an install without the service, `check-config` names the command to register.
+If you hide your number in Signal, Kuang may not know you by it. The page Connections then names the ID to put into `owners`. `signal listGroups` shows the IDs for `groups`. Stop Kuang before you use `signal-cli`, because only one can use the account at a time. For an install without the service, `check-config` names the command to register. If Kuang is killed at the very moment in which `signal-cli` hands over a message, that message can be lost.
 
 ### Images and voice messages
 

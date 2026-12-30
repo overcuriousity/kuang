@@ -38,10 +38,10 @@ use crate::error::Error;
 use crate::service::Service;
 use crate::store::Chat;
 use held::{Held, Message};
-use rpc::{Complaint, End, NoResult, Process, Rpc, Said};
+use rpc::{Complaint, End, NoResult, Process, Rpc, Said, UNPACKED};
 use wire::{Doubt, Envelope, Failure, Given, Incoming, People, Person, Refusal, Status};
 
-pub(super) use rpc::clean;
+pub(super) use rpc::{PATH, clean, found};
 
 pub use rpc::become_program;
 
@@ -288,6 +288,7 @@ impl Inner {
     /// From the start of the program to its end. Gives what was wrong.
     async fn session(&self, stopping: &CancellationToken) -> String {
         let started = keep_private(&self.folder)
+            .and_then(|()| renew_private(&self.folder.join(UNPACKED)))
             .and_then(|()| Process::start(&self.parts.exe, &self.config.command, &self.arguments(), &self.folder));
         let mut process = match started {
             Ok(process) => process,
@@ -910,6 +911,14 @@ fn keep_private(folder: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(0o700).create(folder) {
         Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(error),
         _ => std::fs::set_permissions(folder, Permissions::from_mode(0o700)),
+    }
+}
+
+/// Empty, because the program leaves behind what it has unpacked.
+fn renew_private(folder: &Path) -> io::Result<()> {
+    match std::fs::remove_dir_all(folder) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => DirBuilder::new().mode(0o700).create(folder),
     }
 }
 

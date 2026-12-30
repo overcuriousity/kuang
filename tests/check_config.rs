@@ -23,6 +23,10 @@ fn tempdir() -> tempfile::TempDir {
 }
 
 fn run(dir: &Path, toml: &str) -> Output {
+    checked(dir, toml).output().unwrap()
+}
+
+fn checked(dir: &Path, toml: &str) -> Command {
     let file = dir.join("config.toml");
     std::fs::write(&file, toml).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kuang"));
@@ -31,7 +35,8 @@ fn run(dir: &Path, toml: &str) -> Output {
             cmd.env_remove(k);
         }
     }
-    cmd.env("KUANG__DATA_DIR", dir.join("data")).arg("--config").arg(&file).arg("check-config").output().unwrap()
+    cmd.env("KUANG__DATA_DIR", dir.join("data")).arg("--config").arg(&file).arg("check-config");
+    cmd
 }
 
 fn config(app: &str, rest: &str) -> String {
@@ -509,7 +514,11 @@ fn a_messenger_needs_only_its_account_and_an_owner() {
 
 /// The lines of a check that passes, each without `Warning: `.
 fn warnings(dir: &Path, app: &str) -> Vec<String> {
-    let out = run(dir, &config("owner = \"alice\"", &format!("{BACKEND}{app}")));
+    warnings_of(&mut checked(dir, &config("owner = \"alice\"", &format!("{BACKEND}{app}"))))
+}
+
+fn warnings_of(command: &mut Command) -> Vec<String> {
+    let out = command.output().unwrap();
     let said = String::from_utf8(out.stderr).unwrap();
     assert!(out.status.success(), "{said}");
     assert!(String::from_utf8(out.stdout).unwrap().starts_with("bind="));
@@ -569,6 +578,68 @@ fn check_config_looks_for_signal_cli_and_its_account() {
     assert!(calls.lines().all(|call| call == "--version"), "{calls}");
 }
 
+#[test]
+fn check_config_says_where_signal_cli_must_not_be() {
+    let dir = tempdir();
+    register(dir.path(), true);
+    let workspace = dir.path().join("data/workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let app = signal_cli(&workspace, "echo signal-cli 0.14.11");
+    let program = workspace.join("signal-cli");
+    let changeable = format!(
+        "Commands of the agent can change {}, which Kuang runs outside of the sandbox; move it, such as into /opt.",
+        program.display()
+    );
+    assert_eq!(warnings(dir.path(), &app), std::slice::from_ref(&changeable));
+    // By a link too.
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&program, &link).unwrap();
+    let app = SIGNAL.replace("[app.signal]", &format!("[app.signal]\ncommand = \"{}\"", link.display()));
+    assert_eq!(warnings(dir.path(), &app), [changeable]);
+
+    let app = SIGNAL.replace("[app.signal]", "[app.signal]\ncommand = \"/home/you/signal-cli\"");
+    let mut service = checked(dir.path(), &config("owner = \"alice\"", &format!("{BACKEND}{app}")));
+    let hidden = "The service cannot see /home/you/signal-cli, because it is in a home directory; move it, such as into \
+                  /opt.";
+    assert_eq!(warnings_of(service.env("STATE_DIRECTORY", dir.path().join("data"))), [hidden]);
+}
+
+#[test]
+fn check_config_changes_nothing_and_says_what_it_cannot_read() {
+    let dir = tempdir();
+    let app = signal_cli(dir.path(), "echo signal-cli 0.14.11; echo \"$TMPDIR\" >>\"$0\".tmp");
+    register(dir.path(), true);
+    assert_eq!(warnings(dir.path(), &app), Vec::<String>::new());
+    let folder = dir.path().join("data/signal");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("signal-cli.tmp")).unwrap(),
+        format!("{}/tmp\n", folder.display())
+    );
+    assert!(!folder.join("tmp").exists());
+
+    std::fs::write(folder.join("data/accounts.json"), "{").unwrap();
+    let unknown = format!(
+        "Whether +4915112345678 is registered with signal-cli could not be checked, because its files in {} cannot be \
+         read.",
+        folder.display()
+    );
+    assert_eq!(warnings(dir.path(), &app), [unknown]);
+}
+
+#[test]
+#[cfg(feature = "matrix")]
+fn check_config_wants_a_password_or_a_session_for_matrix() {
+    let dir = tempdir();
+    // Nothing listens there.
+    let matrix = MATRIX.replace("https://matrix.example.org", "http://127.0.0.1:1");
+    let sentence = "Kuang has to sign in to Matrix; set app.matrix.password. Later the saved session is enough.";
+    let has = |app: &str| warnings(dir.path(), app).iter().any(|line| line == sentence);
+    assert!(has(&matrix) && !has(&format!("{matrix}password = \"pw\"\n")));
+    std::fs::create_dir_all(dir.path().join("data/matrix")).unwrap();
+    std::fs::write(dir.path().join("data/matrix/session.json"), "{}").unwrap();
+    assert!(!has(&matrix));
+}
+
 #[tokio::test]
 #[cfg(feature = "matrix")]
 async fn check_config_asks_the_homeserver_without_signing_in() {
@@ -576,7 +647,7 @@ async fn check_config_asks_the_homeserver_without_signing_in() {
     let dir = tempdir();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let app = MATRIX.replace("https://matrix.example.org", &address);
+    let app = MATRIX.replace("https://matrix.example.org", &address) + "password = \"pw\"\n";
     let answers = [
         ("200 OK", r#"{"versions":["v1.11"]}"#),
         ("404 Not Found", "nothing"),

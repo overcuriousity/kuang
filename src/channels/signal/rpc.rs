@@ -1,10 +1,12 @@
 //! The process of `signal-cli`, and JSON-RPC over its pipes.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
-use std::io::{self, ErrorKind};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,7 +23,10 @@ use tokio::time::timeout;
 
 use super::wire::Refusal;
 
-const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Below the folder of the program: what it unpacks.
+pub(super) const UNPACKED: &str = "tmp";
+const TMPDIR_OF_JAVA: &str = "-Djava.io.tmpdir=";
+pub(in crate::channels) const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// The code of a program that is not there, and of one that cannot be run, as of a shell.
 const NOT_FOUND: u8 = 127;
 const NOT_RUNNABLE: u8 = 126;
@@ -51,19 +56,52 @@ pub fn become_program(parent: u32, command: &[OsString]) -> ExitCode {
     ExitCode::from(if error.kind() == ErrorKind::NotFound { NOT_FOUND } else { NOT_RUNNABLE })
 }
 
+/// The file that a command is, as it would be found in these folders if it is only a name.
+pub(in crate::channels) fn found(program: &Path, folders: &OsStr) -> Option<PathBuf> {
+    let can_run = |file: &PathBuf| file.metadata().is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0);
+    if program.components().count() > 1 || program.is_absolute() {
+        return Some(program.to_owned()).filter(can_run);
+    }
+    std::env::split_paths(folders).map(|folder| folder.join(program)).find(can_run)
+}
+
+/// What the program needs before all other arguments to unpack into this folder. Its native build takes that from
+/// nothing else, and Java from `JAVA_TOOL_OPTIONS`, because its script would give the argument to `signal-cli`.
+fn unpacking_argument(program: &Path, unpacked: &Path) -> Option<OsString> {
+    let program = found(program, &inherited_path())?;
+    let mut start = [0; 4];
+    File::open(program).and_then(|mut file| file.read_exact(&mut start)).ok()?;
+    (start == *b"\x7fELF").then(|| [OsStr::new(TMPDIR_OF_JAVA), unpacked.as_os_str()].into_iter().collect())
+}
+
+fn inherited_path() -> OsString {
+    std::env::var_os("PATH").unwrap_or_else(|| PATH.into())
+}
+
 /// Leaves only what the program needs in its environment, because that of Kuang can have secrets.
+///
+/// It unpacks libraries and loads them, with all rights of Kuang. In `/tmp`, commands of the agent could change them
+/// before that, so it is given a folder that they cannot reach.
 pub(in crate::channels) fn clean(command: &mut Command, home: &Path) {
     let inherited = |name| std::env::var_os(name);
+    let unpacked = home.join(UNPACKED);
     command.env_clear();
-    command.env("PATH", inherited("PATH").unwrap_or_else(|| PATH.into()));
+    command.env("PATH", inherited_path());
     command.env("HOME", inherited("HOME").unwrap_or_else(|| home.into()));
     // Java reads and writes in the encoding of the locale.
     command.env("LANG", "C.UTF-8");
-    for name in ["JAVA_HOME", "TMPDIR"] {
-        if let Some(value) = inherited(name) {
-            command.env(name, value);
-        }
+    if let Some(java) = inherited("JAVA_HOME") {
+        command.env("JAVA_HOME", java);
     }
+    command.env("TMPDIR", &unpacked);
+    command.env("JAVA_TOOL_OPTIONS", java_options(&unpacked));
+}
+
+/// Java also keeps numbers about itself in `/tmp`, wherever its folder is, and a command that cuts that file short
+/// ends it.
+fn java_options(unpacked: &Path) -> String {
+    // It knows no escapes, but a word may change its quotes.
+    format!("-XX:-UsePerfData '{TMPDIR_OF_JAVA}{}'", unpacked.display().to_string().replace('\'', r#"'"'"'"#))
 }
 
 /// What the program has complained of, as far as something helps.
@@ -103,7 +141,8 @@ impl Process {
     /// `exe` is Kuang itself.
     pub fn start(exe: &Path, program: &Path, args: &[OsString], home: &Path) -> io::Result<Self> {
         let mut command = Command::new(exe);
-        command.arg("signal-run").arg(std::process::id().to_string()).arg("--").arg(program).args(args);
+        command.arg("signal-run").arg(std::process::id().to_string()).arg("--").arg(program);
+        command.args(unpacking_argument(program, &home.join(UNPACKED))).args(args);
         clean(&mut command, home);
         // In a group of its own, so that a Ctrl+C for the server does not end it before its last lines are saved.
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
@@ -307,5 +346,32 @@ impl Rpc {
             _ = waiting.send(answer);
         }
         Said::Answer
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_native_build_gets_its_folder_as_an_argument() {
+        let argument = |program: &str| unpacking_argument(Path::new(program), Path::new("/data/signal/tmp"));
+        let given = Some("-Djava.io.tmpdir=/data/signal/tmp".into());
+        assert_eq!(argument(std::env::current_exe().unwrap().to_str().unwrap()), given);
+        assert_eq!(argument("env"), given);
+        let script = tempfile::tempdir().unwrap();
+        let script = script.path().join("signal-cli");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(argument(script.to_str().unwrap()), None);
+        assert_eq!(argument("/no/such/program"), None);
+        assert_eq!(argument("no-such-program"), None);
+    }
+
+    #[test]
+    fn the_folder_is_one_word_for_java() {
+        let options = java_options(Path::new("/it's a folder"));
+        assert_eq!(options, r#"-XX:-UsePerfData '-Djava.io.tmpdir=/it'"'"'s a folder'"#);
     }
 }

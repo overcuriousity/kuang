@@ -30,7 +30,7 @@ LimitNOFILE=65536
 OOMPolicy=continue
 ProtectSystem=strict
 ProtectHome=yes
-# signal-cli unpacks a library here and runs it.
+# For the commands of the agent. signal-cli unpacks its libraries in the state directory, where they cannot write.
 PrivateTmp=yes
 PrivateDevices=yes
 NoNewPrivileges=yes

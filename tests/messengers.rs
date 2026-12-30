@@ -21,7 +21,7 @@ const KUANG: &str = "+4915100000000";
 const ALICE: &str = "+4915111111111";
 const ALICE_ACI: &str = "11111111-1111-4111-8111-111111111111";
 const GONE: &str = "SELECT count(*) FROM outbox WHERE state = 'sent'";
-/// What the unit gives the server to end, with room for a slow machine.
+/// Less than the 60 seconds of the unit.
 const STOP_LIMIT: Duration = Duration::from_secs(40);
 
 /// A server with the stand-in for `signal-cli`, which is driven by the files in `dir`.
@@ -221,6 +221,39 @@ async fn a_stop_does_not_wait_for_what_hangs() {
     // The first may come twice, because nobody knows whether it has gone.
     assert_eq!(w.sent(), ["Hello Alice.", "Hello Alice.", "Here I am."]);
     stop(server).await;
+}
+
+/// Java can take a minute until it answers for the first time.
+#[tokio::test]
+async fn a_stop_does_not_wait_for_a_signal_cli_that_is_starting() {
+    let w = world("").await;
+    fs::write(w.dir.path().join("mode"), "hang").unwrap();
+    let server = w.server.start().await;
+    let start = Instant::now();
+    while !w.log().iter().any(|line| line["request"].is_object()) {
+        assert!(start.elapsed() < Duration::from_secs(20), "it is not asked");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let status = messengers(&w.server, |_| true).await;
+    assert_eq!(status[0]["state"], "starting");
+    let pid = w.log()[0]["start"]["pid"].as_u64().unwrap();
+    let took = stop(server).await;
+    assert!(took < Duration::from_secs(15), "{took:?}");
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+}
+
+#[tokio::test]
+#[cfg(feature = "matrix")]
+async fn a_stop_does_not_wait_for_a_homeserver_that_says_nothing() {
+    let homeserver = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let w = world(&matrix(&format!("http://{}", homeserver.local_addr().unwrap()))).await;
+    let server = w.server.start().await;
+    let asked = tokio::time::timeout(Duration::from_secs(20), homeserver.accept()).await.unwrap().unwrap();
+    let status = messengers(&w.server, |_| true).await;
+    assert_eq!((&status[0]["name"], &status[0]["state"]), (&json!("matrix"), &json!("starting")));
+    let took = stop(server).await;
+    assert!(took < Duration::from_secs(15), "{took:?}");
+    drop(asked);
 }
 
 /// Or an answer to a chat whose messenger comes back after months would count as new.

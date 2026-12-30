@@ -31,6 +31,8 @@ use time::OffsetDateTime;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
+pub(super) use self::session::SESSION;
+
 use self::rescue::Unread;
 use self::rooms::Doors;
 use self::verify::Verifying;
@@ -44,7 +46,7 @@ use crate::tools::sha256;
 
 const MATRIX: ChannelName = ChannelName::Matrix;
 /// Below the data directory.
-const FOLDER: &str = "matrix";
+pub(super) const FOLDER: &str = "matrix";
 const SHORTEST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(60);
 /// When only the owner can help, whose changes need a restart anyway.

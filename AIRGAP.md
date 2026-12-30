@@ -62,7 +62,7 @@ The state directory holds the workspace too, which has no size limit, so each up
 
 The installer refuses to install an older version over a newer one ("downgrade from Y to X"), because an older binary would start on a newer database schema. It also stops with "already at X" for the same version if the service is healthy. `KUANG_FORCE=1` overrides both. If the installed version is not running or does not answer, the installer says so, then backs it up and updates it all the same.
 
-The check runs as root, outside the service. With Matrix or Signal in the config, it asks the homeserver whether it is there and `signal-cli` for its version. What is wrong with these is a warning and does not stop the update. It uses the unit's `Environment=` lines, so drop-in overrides count. It does not read `EnvironmentFile=`, and a secret file it cannot read (such as one under `/run/credentials/`) is skipped. A setting that comes only from there is first tested when the service starts, and a failure then triggers the rollback. A `_FILE` variable for a setting that is not a secret, such as `KUANG__BIND_FILE`, must point at a file root can read, or the check fails.
+The check runs as root, outside the service. With Matrix or Signal in the config, it asks the homeserver whether it is there and `signal-cli` for its version, but only if nobody else than root can change that program. What is wrong with these is a warning and does not stop the update. It uses the unit's `Environment=` lines, so drop-in overrides count. It does not read `EnvironmentFile=`, and a secret file it cannot read (such as one under `/run/credentials/`) is skipped. A setting that comes only from there is first tested when the service starts, and a failure then triggers the rollback. A `_FILE` variable for a setting that is not a secret, such as `KUANG__BIND_FILE`, must point at a file root can read, or the check fails.
 
 After a rollback, the data the new version left is kept as `/var/lib/private/kuang.failed.<backup name>`; delete it by hand once you no longer need it.
 
@@ -124,7 +124,9 @@ Keep secrets out of `config.toml`; it is world-readable so the service's dynamic
 
 ```sh
 printf '%s' 'the-client-secret' | install -m 0600 /dev/stdin /etc/kuang/oidc-secret
-systemctl edit kuang   # add: [Service] LoadCredential=oidc-secret:/etc/kuang/oidc-secret
+systemctl edit kuang   # add these two lines:
+# [Service]
+# LoadCredential=oidc-secret:/etc/kuang/oidc-secret
 ```
 
 and in `config.toml`: `client_secret = "file:///run/credentials/kuang.service/oidc-secret"`.

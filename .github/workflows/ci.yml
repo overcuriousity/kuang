@@ -42,6 +42,7 @@ jobs:
   # Against a real homeserver, which runs only here. It is not on the runner before, so it is fetched by hash.
   test-matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 45 # repo-specific
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,5 +124,33 @@ jobs:
         run: |
           file "target/${{ matrix.target }}/release/$BIN"
           file "target/${{ matrix.target }}/release/$BIN" | grep -Eq 'statically linked|static-pie linked'
-      - run: ./target/${{ matrix.target }}/release/"$BIN" --version # repo-specific
+      - name: Start the static binary with Matrix # repo-specific
         if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          kuang="target/${{ matrix.target }}/release/$BIN"
+          dir="$RUNNER_TEMP/static"
+          mkdir -p "$dir/etc"
+          cat >"$dir/etc/config.toml" <<END
+          data_dir = "$dir/data"
+          [app]
+          owner = "ci"
+          [[app.backends]]
+          name = "none"
+          provider = "openai"
+          base_url = "http://127.0.0.1:1/v1"
+          model = "none"
+          [app.roles]
+          base = ["none"]
+          [app.matrix]
+          homeserver = "http://127.0.0.1:1"
+          user_id = "@kuang:localhost"
+          password = "none"
+          owners = ["@ci:localhost"]
+          END
+          "$kuang" --config "$dir/etc/config.toml" user add ci --admin >/dev/null
+          code=0
+          timeout 20 "$kuang" --config "$dir/etc/config.toml" serve >"$dir/log" 2>&1 || code=$?
+          cat "$dir/log"
+          # Stopped by the time limit, and not by itself.
+          [ "$code" = 124 ]
+          grep -q 'Matrix is tried again' "$dir/log"

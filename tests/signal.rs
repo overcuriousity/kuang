@@ -891,6 +891,31 @@ async fn a_command_in_the_sandbox_cannot_read_the_data_of_signal() {
     assert!(!text(&done.stdout).contains("the key"));
 }
 
+/// The program loads a library that it has unpacked, with all of Kuang's rights.
+#[tokio::test]
+async fn what_the_program_unpacks_is_out_of_reach_of_commands_and_gone_at_the_next_start() {
+    let mut w = quiet().await;
+    let folder = w.data().join("signal/tmp");
+    fs::create_dir_all(folder.join("libsignal1")).unwrap();
+    fs::write(folder.join("libsignal1/libsignal_jni.so"), "old").unwrap();
+    w.start();
+    w.connected().await;
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+    assert_eq!(fs::metadata(&folder).unwrap().permissions().mode() & 0o777, 0o700);
+
+    let command = format!("echo x >'{}/x'", folder.display());
+    assert!(w.f.place.unconfined(&command));
+    fs::remove_file(folder.join("x")).unwrap();
+    assert_ne!(w.f.place.shell(&command).await.code, Some(0));
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+
+    fs::write(folder.join("left"), "").unwrap();
+    w.add("say", "!exit\n");
+    until(|| w.starts().len() == 2).await;
+    w.connected().await;
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+}
+
 #[tokio::test]
 async fn neither_the_program_nor_a_message_is_seen_in_the_usual_log() {
     let log = Waits::record();
@@ -963,11 +988,14 @@ async fn the_program_has_a_clean_environment_and_dies_with_the_server() {
 
     let env = start["start"]["env"].as_object().unwrap();
     let names: BTreeSet<_> = env.keys().map(String::as_str).filter(|name| *name != "LC_CTYPE").collect();
-    assert_eq!(names, BTreeSet::from(["HOME", "JAVA_HOME", "LANG", "PATH", "TMPDIR"]));
+    assert_eq!(names, BTreeSet::from(["HOME", "JAVA_HOME", "JAVA_TOOL_OPTIONS", "LANG", "PATH", "TMPDIR"]));
     assert_eq!((&env["JAVA_HOME"], &env["LANG"]), (&json!("/opt/java"), &json!("C.UTF-8")));
     let args: Vec<_> = start["start"]["args"].as_array().unwrap().iter().map(|arg| arg.as_str().unwrap()).collect();
     let config = args[1];
     assert!(config.ends_with("/data/signal"), "{args:?}");
+    // Not the one of the server, where commands may write.
+    assert_eq!(env["TMPDIR"], format!("{config}/tmp"));
+    assert_eq!(env["JAVA_TOOL_OPTIONS"], format!("-XX:-UsePerfData '-Djava.io.tmpdir={config}/tmp'"));
     let expected = [
         "--config",
         config,
@@ -1044,8 +1072,8 @@ async fn an_owner_whom_the_directory_first_knows_by_a_pni_is_not_dropped() {
     assert_eq!(w.made_of(&[hidden(SENT_AT + 2, json!({"message": "three"}))]).await.len(), 1);
     assert_eq!(w.asked("getUserStatus").len(), asked);
     assert!(matches!(w.signal().state(), State::Connected { .. }));
-    let left: Vec<_> = fs::read_dir(w.data().join("signal")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
-    assert_eq!(left, ["attachments"]);
+    let left: BTreeSet<_> = fs::read_dir(w.data().join("signal")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, BTreeSet::from(["attachments".into(), "tmp".into()]));
 }
 
 #[tokio::test]

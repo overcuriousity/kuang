@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use super::rescue::{Rescued, Unread, is_of_whole_sync, stores};
 use super::{Broken, Inner, LONG_REST, Refused, Trouble, lock, pause};
 
-const SESSION: &str = "session.json";
+pub(in crate::channels) const SESSION: &str = "session.json";
 const RECOVERY_KEY: &str = "recovery-key";
 /// The databases of the SDK. They belong to the device of the session.
 const STORE: &str = "store";

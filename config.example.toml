@@ -140,10 +140,11 @@ passkeys = true
 # Signal: needs the program signal-cli, 0.14.9 or later, with a number of its own for Kuang registered in it.
 # [app.signal]
 # account = "+4915112345678"
-# command = "signal-cli"         # or its whole path
+# command = "signal-cli"         # or its whole path; the program itself, and not a script of your own around the native
+#                                # build, or it unpacks its libraries in /tmp, where commands can change them
 # owners = ["+4915187654321"]    # your own numbers, or ACIs in small letters; needed, or Kuang does not start. If you
 #                                # hide your number in Signal, better give the ACI: by the number you may not be known.
-#                                # Write to Kuang once, and the log names the ACI
+#                                # Write to Kuang once, and the Connections page names the ACI
 # guests = []                    # as for Matrix
 # groups = []                    # IDs of groups, as signal-cli lists them
 # trust_new_identities = "on-first-use"  # nothing is sent to someone with a changed key until you confirm it; "always": it is
