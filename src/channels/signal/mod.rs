@@ -42,7 +42,7 @@ use held::{Held, Message, WHO_IS_KUANG};
 use rpc::{Complaint, End, NoResult, Process, Rpc, Said, UNPACKED};
 use wire::{Doubt, Envelope, Failure, Given, Incoming, People, Person, Refusal, Status};
 
-pub(super) use rpc::{clean, found};
+pub(super) use rpc::{clean, found, unpacking_argument};
 
 pub use rpc::become_program;
 
@@ -611,8 +611,9 @@ impl Inner {
             return;
         };
         lock(&self.health).unknown = Some(aci.clone());
-        // Otherwise the service names who it was.
-        if !lock(&self.held).is_unknown(&aci) {
+        // Otherwise the service names who it was, if the message reaches it.
+        let is_for_kuang = envelope.message(&lock(&self.people)).is_some();
+        if is_for_kuang && !lock(&self.held).is_unknown(&aci) {
             return;
         }
         let mut named = lock(&self.named);
@@ -892,11 +893,18 @@ fn remove_old(folder: &Path, but: &HashSet<String>) -> io::Result<()> {
     };
     for entry in entries {
         let entry = entry?;
-        let about = entry.metadata()?;
+        // The inbox may delete it at the same time.
+        let about = match entry.metadata() {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            about => about?,
+        };
         let is_old = about.modified()?.elapsed().is_ok_and(|age| age > OLD);
         let is_awaited = entry.file_name().to_str().is_some_and(|name| but.contains(name));
         if is_old && !is_awaited && !about.is_dir() {
-            std::fs::remove_file(entry.path())?;
+            match std::fs::remove_file(entry.path()) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                removed => removed?,
+            }
         }
     }
     Ok(())

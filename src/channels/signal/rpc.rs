@@ -66,7 +66,7 @@ pub(in crate::channels) fn found(program: &Path, folders: &OsStr) -> Option<Path
 
 /// What the program needs before all other arguments to unpack into this folder. Its native build takes that from
 /// nothing else, and Java from `JAVA_TOOL_OPTIONS`, because its script would give the argument to `signal-cli`.
-fn unpacking_argument(program: &Path, unpacked: &Path) -> Option<OsString> {
+pub(in crate::channels) fn unpacking_argument(program: &Path, unpacked: &Path) -> Option<OsString> {
     let program = found(program, &inherited_path())?;
     let mut start = [0; 4];
     File::open(program).and_then(|mut file| file.read_exact(&mut start)).ok()?;

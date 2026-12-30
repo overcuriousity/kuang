@@ -169,7 +169,12 @@ impl Program<'_> {
             command.env("PATH", PATH).env_remove("JAVA_HOME");
         }
         // By its own name, because some programs that start others go by that.
-        let command = command.arg0(self.command).arg("--version").stdin(Stdio::null()).kill_on_drop(true);
+        let command = command
+            .arg0(self.command)
+            .args(signal::unpacking_argument(real, &unpacked.0))
+            .arg("--version")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
         let output = match timeout(VERSION_LIMIT, command.output()).await {
             Ok(Ok(output)) => Some(output),
             Ok(Err(_)) => return Some(not_runnable(self.command)),
