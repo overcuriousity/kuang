@@ -179,7 +179,7 @@ impl Store {
         check_room(&mut tx, task.thread).await?;
         let next = task.schedule.as_ref().map(|schedule| next_time(schedule, now, now, timezone)).transpose()?;
         let schedule = task.schedule.as_ref().map(saved_form).transpose()?;
-        let cleared = judged.is_some_and(clears);
+        let cleared = judged.is_some_and(Judged::clears);
         let id = sqlx::query!(
             "INSERT INTO tasks (thread_id, content, schedule, mode, prompt, profile, outside, cleared, next_at, asked_run,
                                 asked_message, asked_call, created_at)
@@ -231,7 +231,7 @@ impl Store {
         let has_prompt = change.prompt.as_ref().unwrap_or(&task.prompt).is_some();
         let gives_work = if has_prompt { change.prompt.is_some() } else { change.content.is_some() };
         let unjudged = if is_same { task.cleared } else { change.by_owner && (task.cleared || gives_work) };
-        let cleared = judged.map_or(unjudged, |of| clears(&of.judged));
+        let cleared = judged.map_or(unjudged, |of| of.judged.clears());
         let content = change.content.unwrap_or(task.content);
         let mode = change.mode.unwrap_or(task.mode);
         let prompt = change.prompt.unwrap_or(task.prompt);
@@ -300,7 +300,7 @@ impl Store {
             return Ok(false);
         }
         let next = time_to_resume(&mut tx, &task, now, timezone).await?;
-        let cleared = judged.map_or(task.cleared, |of| clears(&of.judged));
+        let cleared = judged.map_or(task.cleared, |of| of.judged.clears());
         sqlx::query!(
             "UPDATE tasks SET status = 'active', reason = NULL, failures = 0, next_at = ?, cleared = ? WHERE id = ?",
             next,
@@ -535,10 +535,6 @@ impl Store {
     }
 }
 
-fn clears(judged: &Judged) -> bool {
-    judged.decided.answer == "no"
-}
-
 /// In the transaction of what was decided.
 async fn save_answer(
     db: &mut SqliteConnection,
@@ -546,8 +542,8 @@ async fn save_answer(
     task: i64,
     now: OffsetDateTime,
 ) -> Result<(), Error> {
-    let Some((Judged { decided, wording }, run)) = judged else { return Ok(()) };
-    decisions::save(db, decided, wording, About::Task(Some(task)), Some(run), now).await
+    let Some((judged, run)) = judged else { return Ok(()) };
+    decisions::save(db, judged, About::Task(Some(task)), Some(run), now).await
 }
 
 async fn check_room(db: &mut SqliteConnection, thread: i64) -> Result<(), Error> {

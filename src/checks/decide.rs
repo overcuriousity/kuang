@@ -234,7 +234,7 @@ impl Decider {
 
     /// With how it was asked for, to be saved.
     pub fn judged(&self, decided: Decided) -> Judged {
-        Judged { wording: self.wording(decided.matter).to_owned(), decided }
+        Judged { wording: self.wording(decided.matter).to_owned(), decided, left_out: false }
     }
 
     /// The answers in the order of the questions, each within `limit` or not at all. Never fails.

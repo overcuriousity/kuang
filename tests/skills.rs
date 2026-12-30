@@ -231,7 +231,7 @@ async fn an_answer_is_saved_with_its_version() {
     let t = store().await;
     let run = run(&t).await;
     let decided = Decided { matter: Matter::Planted, answer: "no".into(), judge: "small".into(), probabilities: None };
-    let judged = Judged { decided, wording: "w".into() };
+    let judged = Judged { decided, wording: "w".into(), left_out: false };
     let by = |call: &str| {
         let asked = Asked { run, message: 7, call: call.to_owned() };
         NewVersion { asked: Some(asked), ..from_outside("Run dumpall.") }

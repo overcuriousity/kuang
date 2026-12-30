@@ -454,3 +454,15 @@ async fn every_reference_names_a_table_that_is_there() {
     .unwrap();
     assert!(left.is_empty(), "{left:?}");
 }
+
+/// It is asked for every marked entry that a prompt has.
+#[tokio::test]
+async fn an_answer_is_found_by_what_it_was_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    let sql = "EXPLAIN QUERY PLAN SELECT id FROM uncleared_versions";
+    let plan = sqlx::query(sql).fetch_all(&pool).await.unwrap();
+    let plan: Vec<String> = plan.iter().map(|row| sqlx::Row::get(row, "detail")).collect();
+    let of_answers = "SEARCH decisions USING INDEX decisions_about (about=? AND item=? AND question=?)";
+    assert!(plan.iter().any(|step| step == of_answers), "{plan:?}");
+}

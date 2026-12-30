@@ -167,8 +167,8 @@ impl Store {
         }
         let run = memory.asked.as_ref().map(|asked| asked.run);
         let added = add(&mut tx, memory, None, now).await?;
-        if let Some(Judged { decided, wording }) = judged {
-            decisions::save(&mut tx, decided, wording, added.about(), run, now).await?;
+        if let Some(judged) = judged {
+            decisions::save(&mut tx, judged, added.about(), run, now).await?;
         }
         tx.commit().await?;
         self.nudge_librarian();
@@ -510,7 +510,7 @@ async fn save_relation(
     (first, second): (i64, i64),
     now: OffsetDateTime,
 ) -> Result<(), Error> {
-    decisions::save(db, &judged.decided, &judged.wording, About::Pair(first, second), None, now).await
+    decisions::save(db, judged, About::Pair(first, second), None, now).await
 }
 
 async fn set_compared(db: &mut SqliteConnection, beside: Beside) -> Result<(), Error> {

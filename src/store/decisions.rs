@@ -5,7 +5,7 @@ use sqlx::types::Json;
 use time::OffsetDateTime;
 
 use super::Store;
-use crate::checks::Decided;
+use crate::checks::{Decided, Matter};
 use crate::error::Error;
 
 /// What an answer was about, by its number. Nothing in the place of the number if nothing was saved.
@@ -17,7 +17,6 @@ pub enum About {
     /// Two memories.
     Pair(i64, i64),
     Run(i64),
-    None,
 }
 
 impl About {
@@ -28,7 +27,6 @@ impl About {
             Self::Task(item) => ("task", item, None),
             Self::Pair(first, second) => ("pair", Some(first), Some(second)),
             Self::Run(run) => ("run", Some(run), None),
-            Self::None => ("none", None, None),
         }
     }
 }
@@ -39,6 +37,15 @@ pub struct Judged {
     pub decided: Decided,
     /// As [`crate::checks::Decider::wording`] gives it.
     pub wording: String,
+    /// There was no room to show the judge every text from outside.
+    pub left_out: bool,
+}
+
+impl Judged {
+    /// Whether no text from outside has ordered what this is about, so that it needs no mark.
+    pub fn clears(&self) -> bool {
+        self.decided.matter == Matter::Planted && !self.decided.is_yes() && !self.left_out
+    }
 }
 
 impl Store {
@@ -50,16 +57,15 @@ impl Store {
         run: Option<i64>,
         now: OffsetDateTime,
     ) -> Result<(), Error> {
-        save(&mut *self.pool.acquire().await?, &judged.decided, &judged.wording, about, run, now).await
+        save(&mut *self.pool.acquire().await?, judged, about, run, now).await
     }
 }
 
-/// To be called in the transaction of what was decided, so that neither is there without the other. `wording` is as
-/// [`crate::checks::Decider::wording`] gives it, and `run` is the run in which it was asked.
+/// To be called in the transaction of what was decided, so that neither is there without the other. `run` is the run in
+/// which it was asked.
 pub async fn save(
     db: &mut SqliteConnection,
-    decided: &Decided,
-    wording: &str,
+    Judged { decided, wording, left_out }: &Judged,
     about: About,
     run: Option<i64>,
     now: OffsetDateTime,
@@ -70,8 +76,8 @@ pub async fn save(
     let probabilities = decided.probabilities.as_ref().map(Json);
     sqlx::query!(
         "INSERT INTO decisions (question, wording, about, item, other, run_id, judge, kind, probabilities, answer,
-                                created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                left_out, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         question,
         wording,
         about,
@@ -82,6 +88,7 @@ pub async fn save(
         kind,
         probabilities,
         decided.answer,
+        left_out,
         now
     )
     .execute(db)

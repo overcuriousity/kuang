@@ -262,8 +262,8 @@ impl Store {
                 sqlx::query!("UPDATE memories SET run_id = ? WHERE id = ?", run, memory).execute(&mut *tx).await?;
                 saved += 1;
             }
-            for Judged { decided, wording } in &judged {
-                decisions::save(&mut tx, decided, wording, about, Some(run), now).await?;
+            for judged in &judged {
+                decisions::save(&mut tx, judged, about, Some(run), now).await?;
             }
         }
         let Harvested { found, backend, usage } = harvested;

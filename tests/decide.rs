@@ -441,16 +441,17 @@ async fn an_answer_is_saved_in_the_transaction_of_what_it_decided() {
     let decider = f.decider();
     let decided = decider.ask("text", &[about(Planted, ""), about(Relation, "")], LIMIT).await;
     let [Some(planted), Some(relation)] = &decided[..] else { panic!("{decided:?}") };
+    let [planted, relation] = [planted, relation].map(|decided| decider.judged(decided.clone()));
     let run = support::worker_run(&f.store.pool, f.store.user, "w", "done").await;
     let now = support::now();
 
     let mut lost = f.store.pool.begin().await.unwrap();
-    decisions::save(&mut lost, planted, decider.wording(Planted), About::None, None, now).await.unwrap();
+    decisions::save(&mut lost, &planted, About::Memory(None), None, now).await.unwrap();
     lost.rollback().await.unwrap();
 
     let mut tx = f.store.pool.begin().await.unwrap();
-    decisions::save(&mut tx, planted, decider.wording(Planted), About::Memory(None), Some(run), now).await.unwrap();
-    decisions::save(&mut tx, relation, decider.wording(Relation), About::Pair(3, 4), None, now).await.unwrap();
+    decisions::save(&mut tx, &planted, About::Memory(None), Some(run), now).await.unwrap();
+    decisions::save(&mut tx, &relation, About::Pair(3, 4), None, now).await.unwrap();
     tx.commit().await.unwrap();
 
     type Row = (String, String, String, Option<i64>, Option<i64>, Option<i64>, String, String, Option<String>, String);

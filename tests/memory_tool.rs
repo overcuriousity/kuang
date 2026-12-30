@@ -349,7 +349,7 @@ async fn what_is_made_of_memories_from_outside_is_cleared_only_if_all_of_them_ar
             };
             let answer =
                 Decided { matter: Matter::Planted, answer: "no".into(), judge: "small".into(), probabilities: None };
-            let judged = is_cleared.then(|| Judged { decided: answer, wording: "w".into() });
+            let judged = is_cleared.then(|| Judged { decided: answer, wording: "w".into(), left_out: false });
             store.add_judged_memory(new, judged.as_ref(), OffsetDateTime::now_utc()).await.unwrap();
         }
         // The first two become the fourth, and that and the third the fifth.

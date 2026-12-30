@@ -356,9 +356,9 @@ async fn save_answers(
     now: OffsetDateTime,
 ) -> Result<(), Error> {
     let Some(newest) = group.newest().map(|newest| newest.run) else { return Ok(()) };
-    for Judged { decided, wording } in &group.judged {
-        let about = if decided.matter == Matter::Planted { About::Skill(version) } else { About::Run(newest) };
-        decisions::save(db, decided, wording, about, Some(newest), now).await?;
+    for judged in &group.judged {
+        let about = if judged.decided.matter == Matter::Planted { About::Skill(version) } else { About::Run(newest) };
+        decisions::save(db, judged, about, Some(newest), now).await?;
     }
     Ok(())
 }

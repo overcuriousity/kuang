@@ -170,8 +170,8 @@ impl Store {
         }
         let run = version.asked.as_ref().map(|asked| asked.run);
         let added = add(&mut tx, version, now).await?;
-        if let Some(Judged { decided, wording }) = judged {
-            decisions::save(&mut tx, decided, wording, added.about(), run, now).await?;
+        if let Some(judged) = judged {
+            decisions::save(&mut tx, judged, added.about(), run, now).await?;
         }
         tx.commit().await?;
         self.nudge_librarian();

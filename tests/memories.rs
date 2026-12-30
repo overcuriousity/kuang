@@ -228,7 +228,11 @@ async fn with_outside_content_in_view_nothing_is_stated_without_a_quotation() {
 
 fn judged(answer: &str) -> Judged {
     let (answer, judge) = (answer.to_owned(), "small".to_owned());
-    Judged { decided: Decided { matter: Matter::Planted, answer, judge, probabilities: None }, wording: "w".into() }
+    Judged {
+        decided: Decided { matter: Matter::Planted, answer, judge, probabilities: None },
+        wording: "w".into(),
+        left_out: false,
+    }
 }
 
 #[tokio::test]
