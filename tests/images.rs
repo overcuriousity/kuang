@@ -304,6 +304,7 @@ async fn send(f: &Fixture, kind: ChatKind, text: &str, images: &[(&str, Vec<u8>)
         quoted: None,
         forwarded: false,
         media: Vec::new(),
+        reaction: None,
         sent_at: support::now(),
     };
     store.receive(ChannelName::Matrix, &[arrived], None).await.unwrap();

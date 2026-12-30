@@ -13,6 +13,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::media::media;
+use crate::channels::Reaction;
 
 /// Where a recording has its length a second time.
 const AUDIO: &str = "org.matrix.msc1767.audio";
@@ -50,6 +51,24 @@ pub(super) fn message(room: &RoomId, event: &TimelineEvent) -> Result<Option<Ori
         return Ok(None);
     };
     Ok(Some(message).filter(|message| !matches!(message.content.relates_to, Some(Relation::Replacement(_)))))
+}
+
+/// What a thumb says that somebody has put at a message, or that something of theirs is gone, which can have been one.
+pub(super) fn reaction(event: &TimelineEvent) -> Option<Reaction> {
+    let event: Value = event.raw().deserialize_as_unchecked().ok()?;
+    let (content, text) = (&event["content"], |value: &Value| value.as_str().map(str::to_owned));
+    match event["type"].as_str()? {
+        "m.reaction" => {
+            let of = &content["m.relates_to"];
+            let up = Reaction::thumb(of["key"].as_str().filter(|_| of["rel_type"] == "m.annotation")?)?;
+            Some(Reaction::Given { to: text(&of["event_id"])?, up })
+        }
+        // It stands beside the content in rooms before version 11.
+        "m.room.redaction" => {
+            Some(Reaction::Undone { event: text(&content["redacts"]).or_else(|| text(&event["redacts"]))? })
+        }
+        _ => None,
+    }
 }
 
 /// Some clients write numbers that the specification does not allow, such as a fraction of a millisecond, and with

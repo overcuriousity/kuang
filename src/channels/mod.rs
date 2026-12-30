@@ -56,8 +56,14 @@ pub trait Channel: Send + Sync {
     fn readers<'a>(&'a self, chat: &'a Chat) -> BoxFuture<'a, Result<ChatKind, SendError>>;
 
     /// Once this is done, the part is with the server of the messenger. A `key` that comes a second time is the same
-    /// part, sent again because nobody knows whether it has gone.
-    fn send<'a>(&'a self, chat: &'a Chat, key: &'a str, what: Part<'a>) -> BoxFuture<'a, Result<(), SendError>>;
+    /// part, sent again because nobody knows whether it has gone. Gives the messenger's own id of the message, if it has
+    /// said one.
+    fn send<'a>(
+        &'a self,
+        chat: &'a Chat,
+        key: &'a str,
+        what: Part<'a>,
+    ) -> BoxFuture<'a, Result<Option<String>, SendError>>;
 
     /// The bytes of what has come with a message. An error if there are more than `most`.
     fn fetch<'a>(&'a self, media: &'a Media, most: u64) -> BoxFuture<'a, Result<Vec<u8>, SendError>>;
@@ -316,8 +322,35 @@ pub struct Arrived {
     /// The text is somebody else's, which the sender only passes on. What came with it is that anyway.
     pub forwarded: bool,
     pub media: Vec<Media>,
+    /// It is no message, but this about one.
+    #[serde(default)]
+    pub reaction: Option<Reaction>,
     #[serde(with = "time::serde::rfc3339")]
     pub sent_at: OffsetDateTime,
+}
+
+/// What a thumb says of a message of Kuang.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reaction {
+    /// `to` is what [`Channel::send`] gave for the message.
+    Given { to: String, up: bool },
+    /// No thumb of the sender is left at the message. So Signal says it.
+    Taken { to: String },
+    /// The reaction that arrived as this event is gone. So Matrix says it.
+    Undone { event: String },
+}
+
+impl Reaction {
+    /// Whether the emoji is a thumb up or down, in whatever colour. Nothing for every other one.
+    fn thumb(emoji: &str) -> Option<bool> {
+        let is_shade = |c: &char| matches!(c, '\u{fe0e}' | '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}');
+        match emoji.trim().chars().filter(|c| !is_shade(c)).collect::<String>().as_str() {
+            "👍" => Some(true),
+            "👎" => Some(false),
+            _ => None,
+        }
+    }
 }
 
 impl Arrived {

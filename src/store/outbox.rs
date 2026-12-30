@@ -159,12 +159,26 @@ impl Store {
         Ok(!is_outdated)
     }
 
-    /// One more part has gone, which is not sent again.
-    pub async fn sent_part(&self, parcel: i64) -> Result<bool, Error> {
-        let done = sqlx::query!("UPDATE outbox SET part = part + 1 WHERE id = ? AND state = 'sending'", parcel)
-            .execute(&self.pool)
+    /// One more part has gone, which is not sent again. The messenger knows it as this `event`.
+    pub async fn sent_part(&self, parcel: i64, event: Option<&str>) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        let chat = sqlx::query_scalar!(
+            "UPDATE outbox SET part = part + 1 WHERE id = ? AND state = 'sending' RETURNING chat_id",
+            parcel
+        );
+        let chat = chat.fetch_optional(&mut *tx).await?;
+        if let (Some(chat), Some(event)) = (chat, event) {
+            sqlx::query!(
+                "INSERT OR REPLACE INTO sent_parts (chat_id, event, outbox_id) VALUES (?, ?, ?)",
+                chat,
+                event,
+                parcel
+            )
+            .execute(&mut *tx)
             .await?;
-        Ok(done.rows_affected() == 1)
+        }
+        tx.commit().await?;
+        Ok(chat.is_some())
     }
 
     /// All of it has gone.

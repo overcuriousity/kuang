@@ -47,6 +47,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Verification of Kuang in Matrix by emoji. After it, Kuang answers you only in encrypted chats, and only on devices that you have signed.
 - A Connections page, and `kuang connections`: how the messengers are, their chats, the verification, and what was not sent, to send again or discard. The API has `/connections`. `/status`, `kuang status` and the status in the API have a line for each messenger that is set up.
 - Images from Matrix and Signal are shown to the model, if `images = true` is set for its backend. Other files are put into `inbox` in the workspace.
+- A 👍 or 👎 of yours at a message of Kuang in Matrix or Signal rates its answer like `/good` and `/bad`, and taking it away takes the rating back. In Matrix, reactions that are not encrypted do not count once you have verified Kuang.
 - Voice messages from Matrix and Signal are transcribed by the server in `[app.transcription]`. `ffmpeg` makes a WAV of them first if it is installed.
 - `check-config` warns when `signal-cli`, its account, `ffmpeg` or the homeserver is missing.
 - The logo 况: in the top bar, as the icon of the browser tab and of a bookmark on the home screen, and in the terminal client.

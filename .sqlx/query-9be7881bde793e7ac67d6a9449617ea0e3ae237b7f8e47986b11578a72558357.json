@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM thumbs WHERE received_id =\n                       (SELECT id FROM received WHERE event = ? AND chat_id = ? AND sender = ?) RETURNING run_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "thumbs",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9be7881bde793e7ac67d6a9449617ea0e3ae237b7f8e47986b11578a72558357"
+}

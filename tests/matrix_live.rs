@@ -31,7 +31,9 @@ use matrix_sdk::ruma::api::client::state::get_state_events;
 use matrix_sdk::ruma::api::client::uiaa::{AuthData, MatrixUserIdentifier, Password, UserIdentifier};
 use matrix_sdk::ruma::events::AnySyncMessageLikeEvent;
 use matrix_sdk::ruma::events::key::verification::VerificationMethod;
+use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::receipt::SyncReceiptEvent;
+use matrix_sdk::ruma::events::relation::Annotation;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::message::{
@@ -420,7 +422,7 @@ impl Kuang {
     }
 
     async fn send(&self, room: &Room, key: &str, text: &str) -> Result<(), SendError> {
-        self.matrix().send(&chat(room), key, Part::Text(text)).await
+        self.matrix().send(&chat(room), key, Part::Text(text)).await.map(|_| ())
     }
 
     async fn sql(&self, statement: &'static str) {
@@ -510,6 +512,40 @@ async fn the_server_itself_answers_and_goes_on_after_a_restart() {
     let _running = server.start().await;
     alice.reads("Yes.").await;
     assert_eq!((alice.count("Hello Alice."), alice.unread.load(Ordering::SeqCst)), (1, 0));
+}
+
+/// The client does not encrypt the thumb, as most do not.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn a_thumb_judges_an_answer_until_it_is_taken_away() {
+    let alice = Person::new("alice").await;
+    let mut kuang = Kuang::new(&[&alice], &[]).await;
+    let room = alice.room(&[&kuang.id], true, true).await;
+    alice.joined_by(&room, &kuang.id).await;
+    kuang.answers().await;
+    kuang.f.server.reply(Reply::Text("Hello Alice.".into()));
+    alice.say(&room, "Hello").await;
+    alice.reads("Hello Alice.").await;
+    let pool = kuang.f.store.pool.clone();
+    let part = async || {
+        let event: Option<String> =
+            sqlx::query_scalar("SELECT event FROM sent_parts").fetch_optional(&pool).await.unwrap();
+        event
+    };
+    eventually("the part is noted", async || part().await.is_some()).await;
+    let judged = async |verdict: &str| {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verdicts WHERE source = 'owner' AND verdict = ?")
+            .bind(verdict)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        count == 1
+    };
+    let to = OwnedEventId::try_from(part().await.unwrap()).unwrap();
+    let thumb = room.send(ReactionEventContent::new(Annotation::new(to, "\u{1f44d}".into()))).await.unwrap();
+    eventually("the thumb counts", async || judged("met").await).await;
+    room.redact(&thumb.response.event_id, None, None).await.unwrap();
+    eventually("it counts no more", async || !judged("met").await).await;
 }
 
 /// As many clients do it: the first message goes out right after the invitation.

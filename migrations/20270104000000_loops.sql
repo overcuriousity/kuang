@@ -62,6 +62,17 @@ BEGIN INSERT OR IGNORE INTO asked_runs (run_id, topic) VALUES (NEW.id, 'answered
 -- Up to which message it is known what it follows. Those from before are not looked at.
 CREATE TABLE followed (last_message INTEGER NOT NULL);
 INSERT INTO followed SELECT COALESCE(MAX(id), 0) FROM messages;
+-- As what the messenger knows each message that Kuang has sent there, because a reaction names only that.
+CREATE TABLE sent_parts (
+  chat_id INTEGER NOT NULL REFERENCES chats(id), event TEXT NOT NULL,
+  outbox_id INTEGER NOT NULL REFERENCES outbox(id), PRIMARY KEY (chat_id, event)) WITHOUT ROWID;
+-- The thumbs of the owner that are there now. The newest one of a run is its verdict, until the owner says something else.
+CREATE TABLE thumbs (
+  received_id INTEGER PRIMARY KEY REFERENCES received(id), run_id INTEGER NOT NULL REFERENCES runs(id),
+  event TEXT NOT NULL,           -- the message that it is at
+  up INTEGER NOT NULL);
+CREATE INDEX thumbs_run ON thumbs(run_id);
+CREATE INDEX thumbs_event ON thumbs(event);
 CREATE TABLE judge_rates (
   judge TEXT NOT NULL, question TEXT NOT NULL, wording TEXT NOT NULL,
   good_accepted REAL NOT NULL, good REAL NOT NULL, bad_caught REAL NOT NULL, bad REAL NOT NULL,

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT status IN ('done','failed','cancelled')\n                  OR COALESCE((SELECT role = 'assistant' AND tool_calls IS NULL FROM messages\n                               WHERE run_id = runs.id ORDER BY id DESC LIMIT 1), 0) AS \"has_answered!: bool\"\n           FROM runs WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "has_answered!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2dbd7e85a4be87213162d2b00834159aa662992d443baed696e1d9ed71ad9eca"
+}

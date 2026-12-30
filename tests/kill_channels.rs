@@ -487,7 +487,7 @@ const OPEN: &str = "SELECT 'received ' || event || ' ' || state || ' ' || tries 
                      || COALESCE(o.error, '') FROM outbox o JOIN chats c ON c.id = o.chat_id";
 
 /// What there must never be, whenever the server is killed. Each gives the rows that are half there.
-const HALF_DONE: [(&str, &str); 14] = [
+const HALF_DONE: [(&str, &str); 15] = [
     (
         "a chat without a message",
         "SELECT address FROM chats c WHERE NOT EXISTS (SELECT 1 FROM received WHERE chat_id = c.id)",
@@ -562,6 +562,11 @@ const HALF_DONE: [(&str, &str); 14] = [
     (
         "what has gone in part, but is not noted as begun",
         "SELECT kind || ' ' || item FROM outbox WHERE part > 0 AND state = 'waiting' AND tries = 0",
+    ),
+    (
+        "a part whose event is not known, so that a thumb at it would say nothing",
+        "SELECT o.kind || ' ' || o.item FROM outbox o JOIN chats c ON c.id = o.chat_id
+         WHERE c.channel = 'matrix' AND o.part <> (SELECT COUNT(*) FROM sent_parts WHERE outbox_id = o.id)",
     ),
 ];
 
@@ -728,6 +733,8 @@ const NO_PART: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF part ON outbox
 const NO_PART_IN_SIGNAL: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF part ON outbox
                                    WHEN (SELECT channel FROM chats WHERE id = NEW.chat_id) = 'signal'
                                  BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_EVENT_OF_PART: &str = "CREATE TRIGGER refuse BEFORE INSERT ON sent_parts
+                                BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_PART_OF_FILE: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF part ON outbox WHEN NEW.kind = 'file'
                                BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_SECOND_PART: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF part ON outbox WHEN NEW.part = 2
@@ -741,7 +748,7 @@ const NO_END_OF_CALLER: &str = "CREATE TRIGGER refuse_end BEFORE UPDATE OF ended
                                   WHEN EXISTS (SELECT 1 FROM steps WHERE run_id = NEW.id AND name = 'send_file')
                                 BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 
-const REFUSED: [(&[&str], &str); 23] = [
+const REFUSED: [(&[&str], &str); 24] = [
     (&[NOTHING_DROPPED], NOT_DONE),
     (&[NO_SENTENCE], NOT_SAVED),
     (&[NEW_NOT_DONE], NOT_DONE),
@@ -761,6 +768,7 @@ const REFUSED: [(&[&str], &str); 23] = [
     (&[NOT_BEGUN], NOT_DONE),
     (&[NO_PART], NOT_DONE),
     (&[NO_PART_IN_SIGNAL], NOT_DONE),
+    (&[NO_EVENT_OF_PART], NOT_DONE),
     (&[NO_PART_OF_FILE], NOT_DONE),
     (&[NO_SECOND_PART], NOT_DONE),
     (&[NOT_SENT], NOT_DONE),

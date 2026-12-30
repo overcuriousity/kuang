@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT up AS \"up: bool\" FROM thumbs WHERE run_id = ? ORDER BY received_id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "up: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "thumbs",
+            "name": "up"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "faf19f3fbd5d01349841fffb425f75c15a744e4c2ca315a84881636f7168b017"
+}

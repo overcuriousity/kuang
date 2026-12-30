@@ -39,6 +39,38 @@ pub(super) async fn judge(
     message: Option<i64>,
     now: OffsetDateTime,
 ) -> Result<Verdict, Error> {
+    if source == VerdictSource::Owner {
+        // So that no thumb takes this away when it goes.
+        forget_thumbs(db, run).await?;
+    }
+    put(db, run, source, verdict, judge, message, now).await
+}
+
+/// Of the owner, who goes on having the thumbs that are there.
+pub(super) async fn judge_by_thumb(
+    db: &mut SqliteConnection,
+    run: i64,
+    verdict: Option<Verdict>,
+    now: OffsetDateTime,
+) -> Result<(), Error> {
+    put(db, run, VerdictSource::Owner, verdict, None, None, now).await?;
+    Ok(())
+}
+
+async fn forget_thumbs(db: &mut SqliteConnection, run: i64) -> Result<(), Error> {
+    sqlx::query!("DELETE FROM thumbs WHERE run_id = ?", run).execute(db).await?;
+    Ok(())
+}
+
+async fn put(
+    db: &mut SqliteConnection,
+    run: i64,
+    source: VerdictSource,
+    verdict: Option<Verdict>,
+    judge: Option<&str>,
+    message: Option<i64>,
+    now: OffsetDateTime,
+) -> Result<Verdict, Error> {
     if source != VerdictSource::Owner {
         let run = runs::find(&mut *db, run).await?.ok_or(Error::Impossible)?;
         if matches!(run.status, RunStatus::Failed | RunStatus::Cancelled | RunStatus::Skipped) {
@@ -67,6 +99,7 @@ pub(super) async fn judge(
 /// Of a run whose answer is no longer the one that was judged.
 pub(super) async fn forget(db: &mut SqliteConnection, run: i64) -> Result<(), Error> {
     sqlx::query!("DELETE FROM verdicts WHERE run_id = ?", run).execute(&mut *db).await?;
+    forget_thumbs(db, run).await?;
     take_highest(db, run).await?;
     Ok(())
 }

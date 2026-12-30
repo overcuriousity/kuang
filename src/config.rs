@@ -615,6 +615,11 @@ impl Settings {
             && (message.kind != ChatKind::Group || self.lists(channel, ChatKind::Group, &message.address, ""))
     }
 
+    /// Also in a group, where the owner is a guest otherwise.
+    pub(crate) fn is_from_owner(&self, channel: ChannelName, message: &Arrived) -> bool {
+        self.lists(channel, ChatKind::Owner, &message.address, &message.sender)
+    }
+
     /// Whether a chat of this kind still belongs to somebody in the lists: a group by its address, any other one by the
     /// `sender` who has written there.
     pub(crate) fn lists(&self, channel: ChannelName, kind: ChatKind, address: &str, sender: &str) -> bool {

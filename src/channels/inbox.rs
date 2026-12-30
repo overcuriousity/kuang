@@ -160,7 +160,8 @@ async fn answer_all(
                 tracing::error!(received = first, %error, "a message could not be answered and is given up");
                 // It can be the message itself that cannot be read.
                 let given_up = store.new_received(first).await.ok().flatten();
-                store.decline(first, Some(BROKEN)).await?;
+                let is_reaction = given_up.as_ref().is_some_and(|(received, _)| received.arrived.reaction.is_some());
+                store.decline(first, (!is_reaction).then_some(BROKEN)).await?;
                 if let Some((received, _)) = given_up {
                     forget(channel, &received).await;
                 }
@@ -284,6 +285,10 @@ impl Answering<'_> {
             store.decline(received.id, None).await?;
             return Ok(false);
         };
+        if let Some(reaction) = &arrived.reaction {
+            parts.service.react(received, reaction).await?;
+            return Ok(false);
+        }
         if parts.service.obey(received, &user, chat.thread).await? {
             return Ok(true);
         }

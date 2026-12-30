@@ -292,10 +292,10 @@ impl Delivery<'_> {
                     bytes: &bytes,
                     caption: captions.first().map_or("", String::as_str),
                 };
-                if let Err(error) = self.send(parcel.id, 0, part, FILE_TIMEOUT).await {
-                    return Ok(Outcome::Failed(error));
+                match self.send(parcel.id, 0, part, FILE_TIMEOUT).await {
+                    Ok(event) => _ = self.parts.store().sent_part(parcel.id, event.as_deref()).await?,
+                    Err(error) => return Ok(Outcome::Failed(error)),
                 }
-                self.parts.store().sent_part(parcel.id).await?;
                 self.deliver_texts(parcel.id, 1, &captions).await
             }
         }
@@ -306,15 +306,21 @@ impl Delivery<'_> {
             if self.stopping.is_cancelled() {
                 return Ok(Outcome::Stopped);
             }
-            if let Err(error) = self.send(parcel, number, Part::Text(piece), TEXT_TIMEOUT).await {
-                return Ok(Outcome::Failed(error));
+            match self.send(parcel, number, Part::Text(piece), TEXT_TIMEOUT).await {
+                Ok(event) => _ = self.parts.store().sent_part(parcel, event.as_deref()).await?,
+                Err(error) => return Ok(Outcome::Failed(error)),
             }
-            self.parts.store().sent_part(parcel).await?;
         }
         Ok(Outcome::Gone)
     }
 
-    async fn send(&self, parcel: i64, number: usize, part: Part<'_>, most: Duration) -> Result<(), SendError> {
+    async fn send(
+        &self,
+        parcel: i64,
+        number: usize,
+        part: Part<'_>,
+        most: Duration,
+    ) -> Result<Option<String>, SendError> {
         // Each time anew, because somebody can join between two parts.
         let readers = timeout(READERS_TIMEOUT, self.channel.readers(self.chat)).await.unwrap_or_else(|_| too_slow())?;
         if !self.chat.kind.allows(readers) {

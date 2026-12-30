@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::held::WHO_IS_KUANG;
-use crate::channels::{Arrived, Author, ChatKind, Media, MediaKind, Quoted};
+use crate::channels::{Arrived, Author, ChatKind, Media, MediaKind, Quoted, Reaction};
 
 /// A long text comes in such a file too, but the message has all of it.
 const LONG_TEXT: &str = "text/x-signal-plain";
@@ -171,6 +171,7 @@ pub(super) fn odd(line: &[u8], people: &People) -> Option<Arrived> {
         quoted: None,
         forwarded: false,
         media: Vec::new(),
+        reaction: None,
         sent_at: sent_at(at),
     })
 }
@@ -249,6 +250,29 @@ struct Data {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Reacted {
+    emoji: String,
+    target_author_number: Option<String>,
+    target_author_uuid: Option<String>,
+    target_sent_timestamp: i64,
+    is_remove: bool,
+}
+
+impl Reacted {
+    /// Nothing for one at a message of somebody else. Each person has one at a message, so any other emoji has taken the
+    /// place of a thumb.
+    fn reaction(&self, people: &People) -> Option<Reaction> {
+        let author = Person::new(self.target_author_uuid.as_ref(), self.target_author_number.as_ref());
+        let to = self.target_sent_timestamp.to_string();
+        people.is_kuang(&author).then(|| match Reaction::thumb(&self.emoji).filter(|_| !self.is_remove) {
+            Some(up) => Reaction::Given { to, up },
+            None => Reaction::Taken { to },
+        })
+    }
+}
+
+#[derive(Deserialize)]
 struct Mention {
     number: Option<String>,
     uuid: Option<String>,
@@ -298,6 +322,11 @@ impl Doubt {
 }
 
 impl Data {
+    /// What somebody has said with an emoji of a message of Kuang.
+    fn reaction(&self, people: &People) -> Option<Reaction> {
+        serde_json::from_value::<Reacted>(self.reaction.clone()?).ok()?.reaction(people)
+    }
+
     /// A reaction, a change or an answer to a story asks Kuang for nothing.
     fn is_message(&self) -> bool {
         let is_about_another = self.reaction.is_some() || self.remote_delete.is_some() || self.story_context.is_some();
@@ -374,7 +403,10 @@ impl Envelope {
         let data = self.data_message.as_ref()?;
         let sender = people.completed(self.sender());
         let id = sender.id()?;
-        if !data.is_message() || people.is_kuang(&sender) {
+        // Of anybody but an owner it says nothing.
+        let is_owner = people.listed(&sender).is_some_and(|(kind, _)| kind == ChatKind::Owner);
+        let reaction = data.reaction(people).filter(|_| is_owner);
+        if !data.is_message() && reaction.is_none() || people.is_kuang(&sender) {
             return None;
         }
         let (mut text, is_mentioned) = plain(data.message.as_deref().unwrap_or_default(), &data.mentions, people);
@@ -383,7 +415,9 @@ impl Envelope {
             media.clear();
             text = format!("{text}\n{SEEN_ONCE}").trim().to_owned();
         }
-        if text.is_empty() && media.is_empty() || data.group_info.is_some() && !is_mentioned {
+        if reaction.is_some() {
+            (text, media) = (String::new(), Vec::new());
+        } else if text.is_empty() && media.is_empty() || data.group_info.is_some() && !is_mentioned {
             return None;
         }
         let (person, listed) = people.listed(&sender).unwrap_or((ChatKind::Guest, id));
@@ -409,6 +443,7 @@ impl Envelope {
             // Signal does not say it.
             forwarded: false,
             media,
+            reaction,
             sent_at: sent_at(data.timestamp),
         })
     }

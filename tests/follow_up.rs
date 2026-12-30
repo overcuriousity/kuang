@@ -262,6 +262,7 @@ fn arrived(event: &str, text: &str, kind: ChatKind, quoted: Option<(&str, Author
         quoted: quoted.map(|(text, by)| Quoted { text: text.into(), by }),
         forwarded: false,
         media: Vec::new(),
+        reaction: None,
         sent_at: OffsetDateTime::now_utc(),
     }
 }

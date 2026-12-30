@@ -117,7 +117,7 @@ struct Inner {
     sending: Mutex<HashMap<String, (Instant, Sending)>>,
 }
 
-type Sending = Shared<BoxFuture<'static, Result<(), SendError>>>;
+type Sending = Shared<BoxFuture<'static, Result<Option<String>, SendError>>>;
 
 #[derive(Default)]
 struct Health {
@@ -827,14 +827,15 @@ impl Inner {
         })
     }
 
-    async fn deliver(&self, params: Value, person: Option<&str>) -> Result<(), SendError> {
+    /// Gives the time that Signal knows the message by.
+    async fn deliver(&self, params: Value, person: Option<&str>) -> Result<Option<String>, SendError> {
         let gone = "signal-cli has ended before it was known whether the message has gone.";
         let later = |reason: &str| SendError::Later { after: None, reason: reason.to_owned() };
         let answer = timeout(SEND_LIMIT, self.rpc()?.call("send", params)).await;
         match answer.map_err(|_| later("signal-cli does not answer."))? {
-            Ok(_) => {
+            Ok(sent) => {
                 lock(&self.health).is_unreachable = false;
-                Ok(())
+                Ok(sent["timestamp"].as_i64().map(|at| at.to_string()))
             }
             Err(NoResult::Gone) => Err(later(gone)),
             Err(NoResult::Refused(refusal)) => Err(self.why_not_sent(&refusal, person)),
@@ -1045,7 +1046,12 @@ impl Channel for Signal {
         .boxed()
     }
 
-    fn send<'a>(&'a self, chat: &'a Chat, key: &'a str, what: Part<'a>) -> BoxFuture<'a, Result<(), SendError>> {
+    fn send<'a>(
+        &'a self,
+        chat: &'a Chat,
+        key: &'a str,
+        what: Part<'a>,
+    ) -> BoxFuture<'a, Result<Option<String>, SendError>> {
         async move {
             let to = To::of(chat);
             let mut params = to.params();
@@ -1143,15 +1149,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn what_came_of_an_attempt_is_not_remembered_for_ever() {
         let mut all = HashMap::new();
-        let mut add = |key: &str, result: Result<(), SendError>| {
+        let mut add = |key: &str, result: Result<Option<String>, SendError>| {
             let sending = std::future::ready(result).boxed().shared();
             _ = sending.clone().now_or_never();
             all.insert(key.to_owned(), (Instant::now(), sending));
         };
-        add("old", Ok(()));
+        add("old", Ok(None));
         tokio::time::advance(TOO_OLD).await;
         add("failed", Err(SendError::Never("No.".to_owned())));
-        add("sent", Ok(()));
+        add("sent", Ok(None));
         forget_over(&mut all);
         assert_eq!(all.into_keys().collect::<Vec<_>>(), ["sent"]);
     }
