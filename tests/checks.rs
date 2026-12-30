@@ -754,6 +754,7 @@ fn open_workers_and_tasks_are_listed_with_the_mark_of_outside_content() {
         prompt: None,
         profile: None,
         outside: false,
+        cleared: false,
         result_outside: false,
         next_at: None,
         fired: 0,

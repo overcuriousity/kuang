@@ -23,6 +23,7 @@ use axum::http::{Request, Response, StatusCode, header};
 use kuang::checks::Decider;
 use kuang::config::{BackendConfig, Checks, Provider, Settings};
 use kuang::llm::{DecisionClient, Pool};
+use kuang::memory::librarian::{Job, LeftWaiting};
 use kuang::state::AppState;
 use kuang::store::Store;
 use kuang::store::{NewFile, NewMessage, Role, StepKind, StepStatus, ToolCall};
@@ -81,7 +82,30 @@ pub async fn make_waiting(pool: &sqlx::SqlitePool, memory: i64) {
     }
 }
 
-/// The same for the newest version of a skill: the one before it is in use again, if there is one. Nothing may have
+/// Decides about all that waits as the owner could before an update.
+pub async fn approve_waiting(store: &Store, pool: &sqlx::SqlitePool) {
+    LeftWaiting::new(store.clone()).next(time::OffsetDateTime::now_utc()).await.unwrap();
+    sqlx::query("UPDATE changes SET by = 'owner' WHERE by = 'update'").execute(pool).await.unwrap();
+}
+
+/// The same, for a `memory` or a `version` that was not wanted.
+pub async fn reject_waiting(pool: &sqlx::SqlitePool, kind: &str, item: i64) {
+    let update = if kind == "memory" {
+        "UPDATE memories SET state = 'rejected' WHERE id = ? AND state = 'waiting'"
+    } else {
+        "UPDATE skill_versions SET state = 'rejected' WHERE id = ? AND state = 'waiting'"
+    };
+    assert_eq!(sqlx::query(update).bind(item).execute(pool).await.unwrap().rows_affected(), 1);
+    let change = "INSERT INTO changes (what, by, created_at) VALUES ('rejected', 'owner', ?)";
+    let change =
+        sqlx::query(change).bind(time::OffsetDateTime::now_utc()).execute(pool).await.unwrap().last_insert_rowid();
+    let sql = "INSERT INTO changed (change_id, kind, item, before, after)
+               SELECT ?1, kind, item, after, json_set(after, '$.state', 'rejected') FROM changed
+               WHERE kind = ?2 AND item = ?3 ORDER BY change_id DESC LIMIT 1";
+    sqlx::query(sql).bind(change).bind(kind).bind(item).execute(pool).await.unwrap();
+}
+
+/// As [`make_waiting`] for the newest version of a skill: the one before it is in use again, if there is one. Nothing may have
 /// changed the skill since.
 pub async fn make_version_waiting(pool: &sqlx::SqlitePool, version: i64) {
     let sql = "SELECT v.skill_id, c.change_id, c.before ->> 'state' = 'active', c.before ->> 'version_id'

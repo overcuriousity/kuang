@@ -24,9 +24,8 @@ use crate::store::memories::{Memory, MemoryState, Source};
 use crate::tools::memory::{FoundMessage, Speaker};
 use crate::tools::path::readable_lines;
 
-const STATES: [(&str, &str, Option<MemoryState>); 6] = [
+const STATES: [(&str, &str, Option<MemoryState>); 5] = [
     ("", "In use", Some(MemoryState::Active)),
-    ("waiting", "Waiting", Some(MemoryState::Waiting)),
     ("replaced", "Replaced", Some(MemoryState::Replaced)),
     ("rejected", "Rejected", Some(MemoryState::Rejected)),
     ("deleted", "Deleted", Some(MemoryState::Deleted)),
@@ -94,7 +93,7 @@ pub(super) fn place_of(memory: i64) -> String {
 }
 
 pub(super) fn state_name(state: MemoryState) -> &'static str {
-    STATES.iter().find(|(.., of)| *of == Some(state)).map_or("", |(_, name, _)| name)
+    STATES.iter().find(|(.., of)| *of == Some(state)).map_or("Not in use yet", |(_, name, _)| name)
 }
 
 #[derive(Template)]
@@ -102,7 +101,6 @@ pub(super) fn state_name(state: MemoryState) -> &'static str {
 struct MemoriesPage {
     is_off: bool,
     refused: Html,
-    waiting: Option<Queue>,
     text: String,
     filters: [Select; 2],
     add: Option<AddForm>,
@@ -118,14 +116,6 @@ struct MemoriesPage {
     log: Html,
 }
 
-/// What waits for the owner, before everything else.
-struct Queue {
-    count: u32,
-    memories: Vec<View>,
-    /// There are more than are shown.
-    more: bool,
-}
-
 struct AddForm {
     is_open: bool,
     text: String,
@@ -135,9 +125,7 @@ struct AddForm {
 struct View {
     id: i64,
     text: Html,
-    /// Why it waits.
-    why: Option<String>,
-    /// Unless that is clear from where it stands.
+    /// Unless it is in use.
     state: Option<&'static str>,
     origin: &'static str,
     created: String,
@@ -183,15 +171,12 @@ impl View {
     /// `is_off`: memory is, so it can only be looked at and taken away.
     fn new(detail: MemoryDetail, timezone: &str, is_off: bool) -> Self {
         let MemoryDetail { memory, found_in, instead_of, merge } = detail;
-        let why = memory.why_it_waits().map(|why| format!("Waits for you, {why}."));
         let Memory { id, content, state, source, stated, outside, replaced_by, run_id, quote, created_at } = memory;
-        let waits = state == MemoryState::Waiting;
         let is_active = state == MemoryState::Active;
         Self {
             id,
             text: visible(&content),
-            why: waits.then(|| why.unwrap_or_else(|| "Waits for you.".to_owned())),
-            state: (!waits && !is_active).then(|| state_name(state)),
+            state: (!is_active).then(|| state_name(state)),
             origin: origin(source),
             created: shown(created_at, timezone, "%Y-%m-%d %H:%M"),
             run: run_id,
@@ -208,13 +193,8 @@ impl View {
             is_active,
             is_gone: matches!(state, MemoryState::Rejected | MemoryState::Deleted),
             // Without what is hidden, or saving would keep it unseen.
-            edit: ((waits || is_active) && !is_off)
-                .then_some(EditForm { text: readable_lines(&content), refused: None }),
+            edit: (is_active && !is_off).then_some(EditForm { text: readable_lines(&content), refused: None }),
         }
-    }
-
-    fn waits(&self) -> bool {
-        self.why.is_some()
     }
 }
 
@@ -276,7 +256,7 @@ pub(super) async fn refused(
 async fn page(st: &AppState, ctx: &Ctx, asked: Asked, outcome: Outcome) -> Result<Response, OcError> {
     let (service, user, timezone) = (&st.service, &ctx.user, &st.settings.timezone);
     let is_off = !st.settings.memory.enabled;
-    let counts = service.waiting(user).await.map_err(owners_only)?;
+    let there = service.has_learned(user).await.map_err(owners_only)?;
     let query = asked.query()?;
     let mut edit = outcome.edit;
     let mut view = |detail: MemoryDetail| {
@@ -288,13 +268,6 @@ async fn page(st: &AppState, ctx: &Ctx, asked: Asked, outcome: Outcome) -> Resul
         view
     };
 
-    let waiting = if asked.is_plain() && counts.memories > 0 {
-        let query = MemoryQuery { state: Some(MemoryState::Waiting), ..MemoryQuery::default() };
-        let (memories, more) = service.memories(user, &query).await?;
-        Some(Queue { count: counts.memories, memories: memories.into_iter().map(&mut view).collect(), more })
-    } else {
-        None
-    };
     let (found, older) = service.memories(user, &query).await?;
     let last = found.last().map(|detail| detail.memory.id.to_string());
     // Messages have neither a state nor a source.
@@ -304,7 +277,7 @@ async fn page(st: &AppState, ctx: &Ctx, asked: Asked, outcome: Outcome) -> Resul
     } else {
         (Vec::new(), 0)
     };
-    let is_first = asked.is_plain() && !counts.has_memories;
+    let is_first = asked.is_plain() && !there.memories;
     let empty = match () {
         () if !found.is_empty() || is_search => None,
         () if is_first && is_off => Some("No memories."),
@@ -319,7 +292,6 @@ async fn page(st: &AppState, ctx: &Ctx, asked: Asked, outcome: Outcome) -> Resul
     let body = Html::render(&MemoriesPage {
         is_off,
         refused: outcome.refused,
-        waiting,
         text: asked.q.clone(),
         filters: [
             select("state", "State", states.collect(), &asked.state),
@@ -439,8 +411,6 @@ async fn act(
 ) -> Result<Response, OcError> {
     let Path((id, action)) = asked.map_err(|_| OcError::NotFound)?;
     let action = match action.as_str() {
-        "approve" => MemoryAction::Approve,
-        "reject" => MemoryAction::Reject,
         "delete" => MemoryAction::Delete,
         "restore" => MemoryAction::Restore,
         _ => return Err(OcError::NotFound),

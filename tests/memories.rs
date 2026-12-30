@@ -145,7 +145,6 @@ async fn an_added_memory_is_active_at_once_and_keeps_its_mark() {
     assert_eq!((quoted.state, quoted.stated, quoted.outside), (MemoryState::Active, true, true));
     assert_eq!(quoted.quote.as_deref(), Some("I live near the harbour"));
 
-    assert_eq!(t.store.waiting().await.unwrap().memories, 0);
     assert_eq!(active(&t.store).await, ["The user lives near the harbour.", "The museum opens at ten.", TEA]);
     assert_eq!(t.store.memory(99).await.unwrap(), None);
     assert_logged(&t).await;
@@ -427,10 +426,8 @@ async fn a_rejected_memory_can_be_restored() {
     let waits = waiting(&t, from_outside(TEA)).await;
     assert!(!t.store.restore_memory(waits.id).await.unwrap());
     assert!(!t.store.delete_memory(waits.id).await.unwrap());
-    assert!(t.store.reject_memory(waits.id).await.unwrap());
-    assert!(!t.store.reject_memory(waits.id).await.unwrap());
+    support::reject_waiting(&t.pool, "memory", waits.id).await;
     assert_eq!(state(&t.store, waits.id).await, MemoryState::Rejected);
-    assert_eq!(t.store.waiting().await.unwrap().memories, 0);
 
     // The rejection is undone in the same way.
     let rejection = last_change(&t.store).await;
@@ -445,7 +442,6 @@ async fn a_rejected_memory_can_be_restored() {
     assert_logged(&t).await;
 
     let used = add(&t.store, noted("The user has a cat.")).await;
-    assert!(!t.store.reject_memory(used.id).await.unwrap());
     assert!(t.store.delete_memory(used.id).await.unwrap());
     assert!(t.store.restore_memory(used.id).await.unwrap());
     assert_eq!(t.store.memory(used.id).await.unwrap().unwrap(), used);
@@ -484,7 +480,7 @@ async fn a_harvest_does_not_bring_back_what_the_owner_deleted() {
     let deleted = add(&t.store, noted(TEA)).await;
     assert!(t.store.delete_memory(deleted.id).await.unwrap());
     let rejected = waiting(&t, from_outside("The user has a cat.")).await;
-    assert!(t.store.reject_memory(rejected.id).await.unwrap());
+    support::reject_waiting(&t.pool, "memory", rejected.id).await;
     let edited_away = add(&t.store, noted("The user lives in Bonn.")).await;
     edited(&t.store, edited_away.id, "The user lives in Köln.").await;
     let before = all(&t.store).await;
@@ -503,18 +499,13 @@ async fn a_harvest_does_not_bring_back_what_the_owner_deleted() {
 }
 
 #[tokio::test]
-async fn approving_is_only_possible_while_it_waits() {
+async fn undoing_an_approval_of_the_owner_leaves_nothing_waiting() {
     let t = store().await;
     let waits = waiting(&t, from_outside(TEA)).await;
-    assert!(t.store.approve_memory(waits.id).await.unwrap());
+    support::approve_waiting(&t.store, &t.pool).await;
     let approved = t.store.memory(waits.id).await.unwrap().unwrap();
     assert_eq!(approved, Memory { state: MemoryState::Active, ..waits });
     let approval = last_change(&t.store).await;
-    assert!(!t.store.approve_memory(approved.id).await.unwrap());
-    assert!(!t.store.approve_memory(99).await.unwrap());
-    let other = waiting(&t, from_outside("The user has a cat.")).await;
-    assert!(t.store.reject_memory(other.id).await.unwrap());
-    assert!(!t.store.approve_memory(other.id).await.unwrap());
 
     let undone = undo(&t.store, approval).await;
     assert_eq!(state(&t.store, approved.id).await, MemoryState::Rejected);

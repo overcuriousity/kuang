@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", content FROM tasks\n               WHERE thread_id = ?1 AND outside AND (?3 IS NULL OR julianday(created_at) <= julianday(?3))\n                 AND (status IN ('active','paused') OR julianday(ended_at) >= julianday(?2))\n               ORDER BY id",
+  "query": "SELECT id AS \"id!\", content FROM tasks\n               WHERE thread_id = ?1 AND outside AND NOT cleared AND (?3 IS NULL OR julianday(created_at) <= julianday(?3))\n                 AND (status IN ('active','paused') OR julianday(ended_at) >= julianday(?2))\n               ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -34,5 +34,5 @@
       false
     ]
   },
-  "hash": "836015690319de65c3692300f954730ade7d5d8c2d9c1ee3ebed41393c1501bd"
+  "hash": "57f122129f64e9550ce90c97c5bde9628c02580bd7d9a0f79335112d40ff7779"
 }

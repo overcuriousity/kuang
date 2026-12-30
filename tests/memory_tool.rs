@@ -1059,7 +1059,7 @@ async fn a_memory_from_outside_that_the_owner_has_approved_or_edited_marks_no_ch
     let store = &f.store.store;
     let id = put(&f, entry, false, true).await;
     support::make_waiting(&f.store.pool, id).await;
-    assert!(store.approve_memory(id).await.unwrap());
+    support::approve_waiting(store, &f.store.pool).await;
     assert!(!is_marked(&f, "approved").await);
     // Not if the owner has taken the approval back.
     let approval = store.changes(1, None).await.unwrap()[0].id;

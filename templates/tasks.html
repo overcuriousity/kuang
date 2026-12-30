@@ -73,6 +73,9 @@
           {%- if task.outside %}
           <span>With text from a web page, a file or a command</span>
           {%- endif %}
+          {%- if let Some(run) = task.run %}
+          <a class="oc-link--data" href="/runs/{{ run }}">Added in run {{ run }}</a>
+          {%- endif %}
           {%- if let Some(worker) = task.worker %}
           <a class="oc-link--data" href="/runs/{{ worker }}">Worker {{ worker }} is at it</a>
           {%- endif %}

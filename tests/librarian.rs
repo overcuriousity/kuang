@@ -682,7 +682,7 @@ async fn rebuilding_the_index_changes_no_memory() {
             .await
             .unwrap()
     };
-    let all = IndexStatus { memories: Some(1), skills: Some(1), messages: 0, missing_vectors: 0, waiting: 1 };
+    let all = IndexStatus { memories: Some(1), skills: Some(1), messages: 0, missing_vectors: 0 };
     assert_eq!(status().await, all);
 
     t.store.reset_index().await.unwrap();
@@ -889,9 +889,7 @@ async fn a_new_memory_and_the_end_of_a_run_wake_it() {
     service.resume().await.unwrap();
     // Until it rests; a look by the clock comes only after a minute.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let memory = remember(&f.store.store, "The user likes tea.", true).await;
-    support::make_waiting(&f.store.pool, memory).await;
-    f.store.store.approve_memory(memory).await.unwrap();
+    remember(&f.store.store, "The user likes tea.", false).await;
     until(&f.store.pool, "SELECT COUNT(*) FROM vectors").await;
 
     f.server.reply(Reply::Text("They are tall.".into()));
@@ -933,17 +931,12 @@ async fn command(f: &Fixture, service: &kuang::service::Service, text: &str) -> 
 async fn memory_says_what_there_is_and_whether_search_by_meaning_works() {
     let (mut f, server) = with_embeddings().await;
     remember(&f.store.store, "The user likes tea.", false).await;
-    let waits = remember(&f.store.store, "The user likes coffee.", true).await;
-    support::make_waiting(&f.store.pool, waits).await;
     skill(&f.store.pool, "feed", "How to feed giraffes").await;
     let service = f.service();
     let said = command(&f, &service, "/memory").await;
-    assert_eq!(
-        said,
-        "Memories: 1\nSkills: 1\nWaiting for your approval: 1\nSearch by meaning: works\nWithout a vector yet: 2"
-    );
+    assert_eq!(said, "Memories: 1\nSkills: 1\nSearch by meaning: works\nWithout a vector yet: 2");
     let status = command(&f, &service, "/status").await;
-    assert!(status.ends_with("\nMemory: 1 memory, 1 skill, 1 waiting for your approval"), "{status}");
+    assert!(status.ends_with("\nMemory: 1 memory, 1 skill"), "{status}");
 
     server.follow(broken);
     let said = command(&f, &service, "/memory").await;
@@ -957,14 +950,14 @@ async fn memory_says_what_there_is_and_whether_search_by_meaning_works() {
     f.restart(|settings| settings.memory.enabled = false);
     let service = f.service();
     let said = command(&f, &service, "/memory").await;
-    assert!(said.starts_with("Memories: off\nSkills: 1\nWaiting for your approval: 0\n"), "{said}");
+    assert!(said.starts_with("Memories: off\nSkills: 1\n"), "{said}");
     let status = command(&f, &service, "/status").await;
-    assert!(status.ends_with("\nMemory: 1 skill, 0 waiting for your approval"), "{status}");
+    assert!(status.ends_with("\nMemory: 1 skill"), "{status}");
     f.restart(|settings| (settings.memory.enabled, settings.skills.enabled) = (true, false));
     let said = command(&f, &f.service(), "/memory").await;
-    assert!(said.starts_with("Memories: 1\nSkills: off\nWaiting for your approval: 1\n"), "{said}");
+    assert!(said.starts_with("Memories: 1\nSkills: off\n"), "{said}");
     let status = command(&f, &f.service(), "/status").await;
-    assert!(status.ends_with("\nMemory: 1 memory, 1 waiting for your approval"), "{status}");
+    assert!(status.ends_with("\nMemory: 1 memory"), "{status}");
     f.restart(|settings| settings.memory.enabled = false);
     let service = f.service();
     for text in ["/memory", "/rebuild-index"] {

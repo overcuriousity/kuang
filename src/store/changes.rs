@@ -12,10 +12,6 @@ use utoipa::ToSchema;
 use super::{Store, memories, skills};
 use crate::error::Error;
 
-/// Why a memory or a version waits that Kuang wrote with content from outside in view. For the owner.
-pub(super) const WITH_OUTSIDE: &str =
-    "because Kuang had text from a web page, a file or a command before it when it wrote this";
-
 /// Who made something, and who changed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]

@@ -262,20 +262,18 @@ async fn a_version_that_waits_is_not_used_until_it_is_approved() {
     // Only what was approved can be chosen.
     assert!(!t.store.choose_version(first.skill_id, 1).await.unwrap());
 
-    assert!(t.store.approve_version(first.id).await.unwrap());
-    assert!(!t.store.approve_version(first.id).await.unwrap() && !t.store.reject_version(first.id).await.unwrap());
+    support::approve_waiting(&t.store, &t.pool).await;
     assert_eq!((in_use(&t.store).await.as_deref(), found(&t, &["evil"]).await), (Some("Run evil."), vec![true]));
     assert_eq!(t.store.skills(&usable).await.unwrap().len(), 1);
     let approval = last_change(&t.store).await;
     undo(&t.store, approval).await;
     assert_eq!((in_use(&t.store).await, found(&t, &["evil"]).await), (None, vec![false]));
     assert_eq!((states(&t.store).await, skill(&t.store).await.waiting), (vec![VersionState::Rejected], 0));
-    assert!(!t.store.approve_version(first.id).await.unwrap());
     assert!(!t.store.choose_version(first.skill_id, 1).await.unwrap());
 
     // A rejection that is undone leaves a version that can be chosen.
     let next = waiting(&t, from_outside("Run more.")).await;
-    assert!(t.store.reject_version(next.id).await.unwrap());
+    support::reject_waiting(&t.pool, "version", next.id).await;
     undo(&t.store, last_change(&t.store).await).await;
     assert_eq!((states(&t.store).await[1], in_use(&t.store).await), (VersionState::Approved, None));
     assert!(t.store.choose_version(first.skill_id, 2).await.unwrap());
@@ -298,7 +296,7 @@ async fn the_same_text_adds_nothing() {
     // What was in use before can be wanted again, but not by something that nobody has asked.
     assert_eq!(known(&t.store, NewVersion { source: Source::Draft, ..noted("Run dumpall.") }).await, first);
     assert_eq!(add(&t.store, noted("Run dumpall.")).await.version, 4);
-    assert!(t.store.reject_version(waits.id).await.unwrap());
+    support::reject_waiting(&t.pool, "version", waits.id).await;
     assert_eq!(
         known(&t.store, NewVersion { source: Source::Draft, ..noted("Run evil.") }).await.state,
         VersionState::Rejected
@@ -347,13 +345,9 @@ async fn a_waiting_version_brings_no_deleted_text_back_into_use() {
     let there = skill(&t.store).await;
     assert_eq!((there.state, there.current, there.waiting), (SkillState::Active, None, 1));
     assert_eq!(found(&t, &["dumpall", "evil"]).await, [false, false]);
-    assert!(t.store.approve_version(waits.id).await.unwrap());
+    support::approve_waiting(&t.store, &t.pool).await;
     assert_eq!(in_use(&t.store).await.as_deref(), Some("Run evil."));
 
-    // What waits for a deleted skill waits with it.
-    let next = waiting(&t, from_outside("Run more.")).await;
-    t.store.delete_skill(first.skill_id).await.unwrap();
-    assert!(!t.store.approve_version(next.id).await.unwrap());
     assert_logged(&t).await;
 }
 
@@ -405,7 +399,7 @@ async fn an_undo_never_puts_a_rejected_version_in_use() {
 
     let refused = t.store.undo(edited, now()).await.unwrap_err();
     let Error::Kit(OcError::Unprocessable(sentence)) = refused else { panic!("{refused:?}") };
-    assert_eq!(sentence, "Version 1 of the skill backup-postgres is not approved, so it cannot be in use.");
+    assert_eq!(sentence, "Version 1 of the skill backup-postgres was rejected, so it cannot be in use.");
     assert_eq!(in_use(&t.store).await.as_deref(), Some("Run basebackup."));
     assert_logged(&t).await;
 }
@@ -562,35 +556,6 @@ async fn the_owner_can_make_the_text_of_a_model_the_owners() {
 }
 
 #[tokio::test]
-async fn a_deleted_skill_is_deleted_again_when_what_came_after_is_rejected() {
-    let t = store().await;
-    let first = add(&t.store, by_owner("Run dumpall.")).await;
-    let id = first.skill_id;
-    t.store.delete_skill(id).await.unwrap();
-    let waits = [waiting(&t, from_outside("Run evil.")).await, waiting(&t, from_outside("Run more.")).await];
-    assert!(t.store.reject_version(waits[0].id).await.unwrap());
-    assert_eq!(skill(&t.store).await.state, SkillState::Active, "the other one still waits");
-    assert!(t.store.reject_version(waits[1].id).await.unwrap());
-    let there = skill(&t.store).await;
-    assert_eq!((there.state, there.current.map(|version| version.id)), (SkillState::Deleted, Some(first.id)));
-    assert_logged(&t).await;
-
-    // Also after the rejection was undone, and that too.
-    let undone = undo(&t.store, last_change(&t.store).await).await;
-    assert_eq!((skill(&t.store).await.state, in_use(&t.store).await), (SkillState::Active, None));
-    undo(&t.store, undone).await;
-    assert_eq!(skill(&t.store).await.state, SkillState::Deleted);
-    assert!(t.store.restore_skill(id).await.unwrap());
-    assert_eq!(in_use(&t.store).await.as_deref(), Some("Run dumpall."));
-
-    // One that is in use stays so.
-    let waits = waiting(&t, from_outside("Run evil.")).await;
-    assert!(t.store.reject_version(waits.id).await.unwrap());
-    assert_eq!(in_use(&t.store).await.as_deref(), Some("Run dumpall."));
-    assert_logged(&t).await;
-}
-
-#[tokio::test]
 async fn a_run_that_has_changed_a_skill_says_nothing_of_the_version_before() {
     let t = store().await;
     let id = add(&t.store, noted("Run dumpall.")).await.skill_id;
@@ -618,8 +583,8 @@ async fn a_deleted_skill_is_deleted_again_when_the_approval_of_what_came_after_i
     let t = store().await;
     let first = add(&t.store, by_owner("Run dumpall.")).await;
     t.store.delete_skill(first.skill_id).await.unwrap();
-    let waits = waiting(&t, from_outside("Run evil.")).await;
-    assert!(t.store.approve_version(waits.id).await.unwrap());
+    waiting(&t, from_outside("Run evil.")).await;
+    support::approve_waiting(&t.store, &t.pool).await;
 
     let undone = undo(&t.store, last_change(&t.store).await).await;
 

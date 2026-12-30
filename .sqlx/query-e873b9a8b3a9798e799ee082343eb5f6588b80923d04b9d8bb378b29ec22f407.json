@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM memories WHERE state = 'active') AS \"memories!: bool\",\n                      EXISTS (SELECT 1 FROM skills WHERE state = 'active') AS \"skills!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "memories!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "skills!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "e873b9a8b3a9798e799ee082343eb5f6588b80923d04b9d8bb378b29ec22f407"
+}

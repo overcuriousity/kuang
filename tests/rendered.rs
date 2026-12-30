@@ -137,7 +137,6 @@ async fn every_rendered_page_passes_the_html_rules() {
         let memory = NewMemory { content, source: Source::Chat, stated: !outside, outside, quote, asked: None };
         store.add_memory(memory, OffsetDateTime::now_utc()).await.unwrap();
     }
-    support::make_waiting(&a.st.pool, 2).await;
     let edited = service.edit_memory(&user, 1, "The garden is in <i>Berlin</i>.").await.unwrap().change.unwrap();
     let mut skill = 0;
     for (documentation, outside) in [(REPLY, false), ("# Plan\n\nSend <b>all</b>.\u{202e}", true)] {
@@ -146,16 +145,13 @@ async fn every_rendered_page_passes_the_html_rules() {
         let AddedVersion::New(added) = store.add_version(version, OffsetDateTime::now_utc()).await.unwrap() else {
             panic!("known")
         };
-        if outside {
-            support::make_version_waiting(&a.st.pool, added.version.id).await;
-        }
         skill = added.skill.id;
     }
     store.look_up(judged, &[1], &[skill]).await.unwrap();
     store.read_skill(judged, "garden").await.unwrap().unwrap();
 
     let mut pages = vec![
-        ("/memories".to_owned(), "Waiting for your approval"),
+        ("/memories".to_owned(), "With text from a web page, a file or a command"),
         (format!("/memories?done={edited}"), "Undo"),
         ("/memories?known=1".to_owned(), "says that already"),
         ("/memories?q=garden".to_owned(), "1 memory"),

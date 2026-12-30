@@ -192,6 +192,7 @@ fn task(content: &str, schedule: Option<Schedule>) -> Task {
         prompt: None,
         profile: None,
         outside: false,
+        cleared: false,
         result_outside: false,
         next_at: None,
         fired: 0,

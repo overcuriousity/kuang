@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", thread_id, content, status AS \"status: TaskStatus\", schedule, mode AS \"mode: TaskMode\",\n                  prompt, profile, outside AS \"outside: bool\", result_outside AS \"result_outside: bool\", next_at AS \"next_at: OffsetDateTime\",\n                  fired AS \"fired: u32\", failures AS \"failures: u32\",\n                  last_fired_at AS \"last_fired_at: OffsetDateTime\", last_result, result_worker,\n                      (SELECT verdict FROM runs WHERE id = result_worker) AS \"result_verdict?: Verdict\",\n                      (SELECT reason FROM worker_reasons WHERE run_id = result_worker) AS \"result_reason?: String\",\n                      reason, asked_run,\n                  asked_message, asked_call, created_at AS \"created_at: OffsetDateTime\",\n                  ended_at AS \"ended_at: OffsetDateTime\", deleted_at AS \"deleted_at: OffsetDateTime\"\n           FROM tasks WHERE id = ?",
+  "query": "SELECT id AS \"id!\", thread_id, content, status AS \"status: TaskStatus\", schedule, mode AS \"mode: TaskMode\",\n                  prompt, profile, outside AS \"outside: bool\", cleared AS \"cleared: bool\",\n                  result_outside AS \"result_outside: bool\", next_at AS \"next_at: OffsetDateTime\",\n                  fired AS \"fired: u32\", failures AS \"failures: u32\",\n                  last_fired_at AS \"last_fired_at: OffsetDateTime\", last_result, result_worker,\n                      (SELECT verdict FROM runs WHERE id = result_worker) AS \"result_verdict?: Verdict\",\n                      (SELECT reason FROM worker_reasons WHERE run_id = result_worker) AS \"result_reason?: String\",\n                      reason, asked_run,\n                  asked_message, asked_call, created_at AS \"created_at: OffsetDateTime\",\n                  ended_at AS \"ended_at: OffsetDateTime\", deleted_at AS \"deleted_at: OffsetDateTime\"\n           FROM tasks WHERE id = ?",
   "describe": {
     "columns": [
       {
@@ -103,8 +103,19 @@
         }
       },
       {
-        "name": "result_outside: bool",
+        "name": "cleared: bool",
         "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "cleared"
+          }
+        }
+      },
+      {
+        "name": "result_outside: bool",
+        "ordinal": 10,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -115,7 +126,7 @@
       },
       {
         "name": "next_at: OffsetDateTime",
-        "ordinal": 10,
+        "ordinal": 11,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -126,7 +137,7 @@
       },
       {
         "name": "fired: u32",
-        "ordinal": 11,
+        "ordinal": 12,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -137,7 +148,7 @@
       },
       {
         "name": "failures: u32",
-        "ordinal": 12,
+        "ordinal": 13,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -148,7 +159,7 @@
       },
       {
         "name": "last_fired_at: OffsetDateTime",
-        "ordinal": 13,
+        "ordinal": 14,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -159,7 +170,7 @@
       },
       {
         "name": "last_result",
-        "ordinal": 14,
+        "ordinal": 15,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -170,7 +181,7 @@
       },
       {
         "name": "result_worker",
-        "ordinal": 15,
+        "ordinal": 16,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -181,7 +192,7 @@
       },
       {
         "name": "result_verdict?: Verdict",
-        "ordinal": 16,
+        "ordinal": 17,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -192,13 +203,13 @@
       },
       {
         "name": "result_reason?: String",
-        "ordinal": 17,
+        "ordinal": 18,
         "type_info": "Text",
         "origin": "Expression"
       },
       {
         "name": "reason",
-        "ordinal": 18,
+        "ordinal": 19,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -209,7 +220,7 @@
       },
       {
         "name": "asked_run",
-        "ordinal": 19,
+        "ordinal": 20,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -220,7 +231,7 @@
       },
       {
         "name": "asked_message",
-        "ordinal": 20,
+        "ordinal": 21,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -231,7 +242,7 @@
       },
       {
         "name": "asked_call",
-        "ordinal": 21,
+        "ordinal": 22,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -242,7 +253,7 @@
       },
       {
         "name": "created_at: OffsetDateTime",
-        "ordinal": 22,
+        "ordinal": 23,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -253,7 +264,7 @@
       },
       {
         "name": "ended_at: OffsetDateTime",
-        "ordinal": 23,
+        "ordinal": 24,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -264,7 +275,7 @@
       },
       {
         "name": "deleted_at: OffsetDateTime",
-        "ordinal": 24,
+        "ordinal": 25,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -288,6 +299,7 @@
       true,
       false,
       false,
+      false,
       true,
       false,
       false,
@@ -305,5 +317,5 @@
       true
     ]
   },
-  "hash": "386320cd040086d2e5c72b5f956ecadfcf9b5529b7370f7f94ed56175234425a"
+  "hash": "6d209046ba80555b17c62b36e02ab016559057e5b7e274f6b9d2e122e39762b6"
 }

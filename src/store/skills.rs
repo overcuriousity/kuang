@@ -9,7 +9,7 @@ use sqlx::{Sqlite, SqliteConnection, Transaction};
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::changes::{Changed, Kind, NewChange, Source, WITH_OUTSIDE, What, record};
+use super::changes::{Changed, Kind, NewChange, Source, What, record};
 use super::decisions::{self, About, Judged};
 use super::index::{Indexed, drop_words, set_words};
 use super::memories::Asked;
@@ -41,9 +41,9 @@ pub struct Skill {
     pub id: i64,
     pub name: String,
     pub state: SkillState,
-    /// The version in use. Of a deleted skill, the one that was. Nothing while no version has been approved.
+    /// The version in use. Of a deleted skill, the one that was. Nothing while no version is in use.
     pub current: Option<SkillVersion>,
-    /// How many versions wait for the owner's approval.
+    /// How many versions wait from before an update.
     pub waiting: u32,
     /// Of the version in use.
     pub rate: Rate,
@@ -60,7 +60,7 @@ pub struct SkillVersion {
     pub state: VersionState,
     pub source: Source,
     /// It was written with content from outside in view, or after a version that was. That stays so when the owner
-    /// approves it.
+    /// takes over its text.
     pub outside: bool,
     pub run_id: Option<i64>,
     pub created_at: OffsetDateTime,
@@ -109,37 +109,6 @@ impl AddedVersion {
         match self {
             Self::New(saved) => About::Skill(Some(saved.version.id)),
             Self::Known(_) => About::Skill(None),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WhyItWaits {
-    /// Nobody has asked for it.
-    Draft,
-    InUseFromOutside,
-    /// The conversation had read a version from outside.
-    ReadFromOutside,
-    Outside,
-    InUseOfOwner,
-    /// The owner has undone the approval.
-    TakenBack,
-}
-
-impl WhyItWaits {
-    /// For the owner.
-    pub fn in_words(self) -> &'static str {
-        match self {
-            Self::Draft => "because Kuang has drafted it by itself",
-            Self::InUseFromOutside => {
-                "because the version in use may have text from a web page, a file or a command in it"
-            }
-            Self::ReadFromOutside => {
-                "because Kuang had read a skill that may have text from a web page, a file or a command in it"
-            }
-            Self::Outside => WITH_OUTSIDE,
-            Self::InUseOfOwner => "because the version in use is yours",
-            Self::TakenBack => "because you have undone its approval",
         }
     }
 }
@@ -221,56 +190,6 @@ impl Store {
         };
         let item = changed(&skill, Standing { version_id: Some(version.id), ..skill.standing() })?;
         self.record_by_owner(tx, What::Chosen, &[item]).await
-    }
-
-    /// Puts it in use too. False when it does not wait, or when its skill is deleted.
-    pub async fn approve_version(&self, version: i64) -> Result<bool, Error> {
-        self.approve_version_over(version, None).await
-    }
-
-    /// The same for someone who has compared it with the version in use, `in_use` or 0 for none. Refused when that is
-    /// another one by now.
-    pub async fn approve_version_over(&self, version: i64, in_use: Option<u32>) -> Result<bool, Error> {
-        let mut tx = self.write().await?;
-        let Some(version) = find_version(&mut tx, version).await?.filter(SkillVersion::waits) else {
-            return Ok(false);
-        };
-        let Some(skill) = find(&mut tx, version.skill_id).await?.filter(Skill::is_active) else {
-            return Ok(false);
-        };
-        let present = skill.current.as_ref().map(|current| current.version);
-        if in_use.is_some_and(|in_use| in_use != present.unwrap_or(0)) {
-            let (name, number) = (&skill.name, version.version);
-            let by_now = match present {
-                Some(present) => format!("Version {present} of {name} is in use by now"),
-                None => format!("No version of {name} is in use by now"),
-            };
-            let sentence = format!("{by_now}, so version {number} was not approved. Compare them first.");
-            return Err(OcError::Conflict(sentence).into());
-        }
-        let items = [
-            changed_version(&version, VersionState::Approved, version.source)?,
-            changed(&skill, Standing { version_id: Some(version.id), ..skill.standing() })?,
-        ];
-        self.record_by_owner(tx, What::Approved, &items).await
-    }
-
-    /// A skill that was deleted before is deleted again with the last version that waited. False when it does not wait.
-    pub async fn reject_version(&self, version: i64) -> Result<bool, Error> {
-        let mut tx = self.write().await?;
-        let Some(version) = find_version(&mut tx, version).await?.filter(SkillVersion::waits) else {
-            return Ok(false);
-        };
-        let mut items = vec![changed_version(&version, VersionState::Rejected, version.source)?];
-        let skill = find(&mut tx, version.skill_id).await?.ok_or(Error::Impossible)?;
-        if skill.is_active()
-            && skill.current.is_none()
-            && skill.waiting == 1
-            && let Some(before) = deleted_before(&mut tx, skill.id).await?
-        {
-            items.push(changed(&skill, before)?);
-        }
-        self.record_by_owner(tx, What::Rejected, &items).await
     }
 
     /// Decides about one version that waits from before an update: the newest of a skill is put in use, and those
@@ -390,14 +309,6 @@ impl Store {
         .await?)
     }
 
-    /// Whether the conversation in which the version was written has read one from outside.
-    async fn follows_read_from_outside(&self, version: &SkillVersion) -> Result<bool, Error> {
-        match version.run_id {
-            Some(run) => has_read_outside(&mut *self.pool.acquire().await?, &[run]).await,
-            None => Ok(false),
-        }
-    }
-
     /// The newest first.
     pub async fn versions(&self, skill: i64) -> Result<Vec<SkillVersion>, Error> {
         versions_of(&mut *self.pool.acquire().await?, skill).await
@@ -406,24 +317,6 @@ impl Store {
     /// Whatever its state is.
     pub async fn version(&self, id: i64) -> Result<Option<SkillVersion>, Error> {
         find_version(&mut *self.pool.acquire().await?, id).await
-    }
-
-    /// Why a version of this skill waits for the owner, as things are now.
-    pub async fn why_it_waits(&self, Versioned { skill, version }: &Versioned) -> Result<WhyItWaits, Error> {
-        let in_use = skill.current.as_ref().filter(|_| skill.is_active());
-        Ok(if version.source == Source::Draft {
-            WhyItWaits::Draft
-        } else if in_use.is_some_and(|current| current.outside) {
-            WhyItWaits::InUseFromOutside
-        } else if version.outside && self.follows_read_from_outside(version).await? {
-            WhyItWaits::ReadFromOutside
-        } else if version.outside {
-            WhyItWaits::Outside
-        } else if in_use.is_some_and(|current| current.source == Source::Owner) {
-            WhyItWaits::InUseOfOwner
-        } else {
-            WhyItWaits::TakenBack
-        })
     }
 
     /// The last runs that have read a version of this skill, the newest first.
@@ -852,6 +745,6 @@ pub(super) async fn check_in_use(db: &mut SqliteConnection, skill: i64) -> Resul
     if version.state == VersionState::Approved && version.skill_id == skill {
         return Ok(());
     }
-    let sentence = format!("Version {} of the skill {name} is not approved, so it cannot be in use.", version.version);
+    let sentence = format!("Version {} of the skill {name} was rejected, so it cannot be in use.", version.version);
     Err(OcError::Unprocessable(sentence).into())
 }

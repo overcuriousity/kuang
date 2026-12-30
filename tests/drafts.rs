@@ -950,7 +950,7 @@ async fn a_skill_that_the_owner_does_not_want_is_not_written_again() {
         };
         if is_rejected {
             support::make_version_waiting(&b.t.pool, before.id).await;
-            assert!(b.t.store.reject_version(before.id).await.unwrap());
+            support::reject_waiting(&b.t.pool, "version", before.id).await;
         } else {
             assert!(b.t.store.delete_skill(before.skill_id).await.unwrap());
         }

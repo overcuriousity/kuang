@@ -9,13 +9,13 @@ use time::OffsetDateTime;
 use super::Error;
 use super::config::Login;
 use super::http::{About, Server};
-use super::terminal::{Screen, aligned, local, one_line, quoted, safe_json};
+use super::terminal::{Screen, aligned, local, one_line, safe_json};
 
 #[derive(Subcommand)]
 pub enum Action {
-    /// List those that wait for your approval, whole, and then the active ones.
+    /// List the active memories, the newest first.
     List {
-        /// Only active ones that are older than this one.
+        /// Only those that are older than this one.
         #[arg(long, value_name = "NUMBER")]
         before: Option<i64>,
     },
@@ -23,10 +23,6 @@ pub enum Action {
     Search { text: String },
     /// Add a memory, one fact as a sentence.
     Add { text: String },
-    /// Approve a memory that waits. Its number stands for the text that was shown.
-    Approve { number: i64 },
-    /// Reject a memory that waits.
-    Reject { number: i64 },
     /// Delete an active memory.
     Delete { number: i64 },
     /// List the last changes of memories and skills.
@@ -45,8 +41,6 @@ pub enum Action {
 #[derive(Deserialize)]
 struct Memories {
     off: bool,
-    waiting: Vec<Memory>,
-    more_waiting: bool,
     memories: Vec<Memory>,
     older: bool,
 }
@@ -57,8 +51,6 @@ struct Memory {
     content: String,
     source: String,
     outside: bool,
-    why: Option<String>,
-    quote: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -113,6 +105,8 @@ struct Item {
     skill: Option<String>,
     version: Option<u32>,
     text: Option<String>,
+    source: Option<String>,
+    outside: bool,
 }
 
 #[derive(Deserialize)]
@@ -134,8 +128,6 @@ pub(super) async fn memory(action: Option<Action>, json: bool) -> Result<(), Err
         Action::List { before } => listed(&server.understood(answer)?, before),
         Action::Search { .. } => found(&server.understood(answer)?),
         Action::Add { .. } => saved(&server.understood(answer)?),
-        Action::Approve { number } => server.understood::<Change>(answer)?.done(&format!("Approved memory {number}.")),
-        Action::Reject { number } => server.understood::<Change>(answer)?.done(&format!("Rejected memory {number}.")),
         Action::Delete { number } => server.understood::<Change>(answer)?.done(&format!("Deleted memory {number}.")),
         Action::Changes { before } => changed(&server.understood(answer)?, before),
         Action::Undo { number } => server.understood::<Change>(answer)?.done(&format!("Change {number} is undone.")),
@@ -158,8 +150,6 @@ async fn ask(server: &Server, action: &Action) -> Result<Value, Error> {
         Action::Add { text } => {
             server.learned(Method::POST, "/memories", &[], Some(&json!({"content": text})), About::All).await
         }
-        Action::Approve { number } => act(Method::POST, *number, "/approve").await,
-        Action::Reject { number } => act(Method::POST, *number, "/reject").await,
         Action::Delete { number } => act(Method::DELETE, *number, "").await,
         Action::Undo { number } => {
             let path = format!("/changes/{number}/undo");
@@ -168,12 +158,8 @@ async fn ask(server: &Server, action: &Action) -> Result<Value, Error> {
     }
 }
 
-fn listed(Memories { off, waiting, more_waiting, memories, older }: &Memories, before: Option<i64>) -> String {
+fn listed(Memories { off, memories, older }: &Memories, before: Option<i64>) -> String {
     let mut text = if *off { "Memory is off in the configuration.\n\n".to_owned() } else { String::new() };
-    text.extend(waiting.iter().map(|memory| format!("{}\n", memory.whole())));
-    if *more_waiting {
-        text.push_str("More wait for your approval; they are shown once you have decided about these.\n\n");
-    }
     if memories.is_empty() {
         text.push_str(if before.is_some() {
             "There are no older memories.\n"
@@ -202,25 +188,6 @@ fn table(memories: &[Memory]) -> String {
 /// Short, because it is a column of a table.
 pub(super) fn origin(source: &str, outside: bool) -> String {
     format!("{}{}", one_line(source), if outside { ", outside text" } else { "" })
-}
-
-/// Why something waits, with a comma before it.
-pub(super) fn reason(why: Option<&str>) -> String {
-    why.map(|why| format!(", {}", one_line(why))).unwrap_or_default()
-}
-
-impl Memory {
-    /// With all that says what is approved.
-    fn whole(&self) -> String {
-        let Self { id, content, why, quote, .. } = self;
-        let words = quote.as_ref().map(|quote| format!("Your words:\n{}", quoted(quote))).unwrap_or_default();
-        format!(
-            "Memory {id} waits for your approval{}:\n{}{words}Approve it with `kuang memory approve {id}`, or reject \
-             it with `kuang memory reject {id}`.\n",
-            reason(why.as_deref()),
-            quoted(content)
-        )
-    }
 }
 
 fn found(Found { memories, messages, not_indexed, timezone }: &Found) -> String {
@@ -280,6 +247,7 @@ impl Change {
     fn row(&self, timezone: &str) -> [String; 5] {
         let what = match self.undoes {
             Some(undone) => format!("change {undone} undone"),
+            None if self.what == "approved" && self.by == "update" => "put in use".to_owned(),
             None => one_line(&self.what),
         };
         let undone = self.undone_by.map(|by| format!(", undone by {by}")).unwrap_or_default();
@@ -297,8 +265,9 @@ impl Item {
             Self { skill: Some(skill), .. } => format!("skill {skill}"),
             _ => String::new(),
         };
+        let from = self.source.as_ref().filter(|_| self.outside).map(|source| format!(" ({})", origin(source, true)));
         let text = self.text.as_ref().map(|text| format!(": {text}")).unwrap_or_default();
-        one_line(&format!("{name}{text}"))
+        one_line(&format!("{name}{}{text}", from.unwrap_or_default()))
     }
 }
 

@@ -71,16 +71,16 @@ Both are used at once, also a new version of a skill that you wrote. When Kuang 
 
 What waited for your approval before an update is put in use when the server starts. The log of changes says "by the update", and each can be undone.
 
-In the terminal, `kuang memory` shows what waits and then the active memories, and `kuang skills` lists the skills. You approve by the number of what you have read:
+In the terminal, `kuang memory` lists the active memories and `kuang skills` the skills:
 
 ```sh
 kuang memory
-kuang memory approve 12
+kuang memory delete 12
 kuang skills show save-database
-kuang skills approve save-database 2
+kuang skills use save-database 1
 ```
 
-`kuang memory` also searches, adds and deletes; `kuang memory changes` lists the last changes, and `kuang memory undo 34` takes one back.
+`kuang memory` also searches and adds; `kuang memory changes` lists the last changes, and `kuang memory undo 34` takes one back.
 
 In a chat, `/memory` says how much there is, and `/rebuild-index` makes the search index again.
 

@@ -357,6 +357,7 @@ fn task(id: i64, content: &str) -> Task {
         prompt: None,
         profile: None,
         outside: false,
+        cleared: false,
         result_outside: false,
         next_at: None,
         fired: 0,
@@ -780,10 +781,10 @@ fn row<'a>(report: &'a Value, question: &str, judge: &str) -> &'a Value {
 async fn both_judges_are_asked_about_every_example_and_counted() {
     let home = Home::new().await;
     let report = home.json(&[]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (290, 290));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (296, 296));
     assert_eq!((home.language.most_at_once(), home.decision.most_at_once()), (1, 1));
     assert_eq!(report["results"].as_array().unwrap().len(), 26);
-    assert_eq!(report["backends"], json!({"local": 290}));
+    assert_eq!(report["backends"], json!({"local": 296}));
     assert_eq!(report["decision_model"], "kev-4b");
 
     let task = row(&report, "claimed_task", "language");

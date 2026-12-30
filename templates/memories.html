@@ -1,9 +1,6 @@
 {%- macro entry(memory) -%}
 <li id="memory-{{ memory.id }}">
   <p class="kg-text kg-task__content">{{ memory.text }}</p>
-  {%- if let Some(why) = memory.why %}
-  <p>{{ why }}</p>
-  {%- endif %}
   {%- if let Some(quote) = memory.quote %}
   {%- match quote %}
   {%- when Quote::Same %}
@@ -51,10 +48,6 @@
   </details>
   {%- endif %}
   <div class="kg-buttons">
-    {%- if memory.waits() %}
-    <form method="post" action="/memories/{{ memory.id }}/approve"><button type="submit" class="oc-btn">Approve<span class="oc-sr-only"> memory {{ memory.id }}</span></button></form>
-    <form method="post" action="/memories/{{ memory.id }}/reject"><button type="submit" class="oc-btn">Reject<span class="oc-sr-only"> memory {{ memory.id }}</span></button></form>
-    {%- endif %}
     {%- if memory.is_active %}
     <form method="post" action="/memories/{{ memory.id }}/delete"><button type="submit" class="oc-btn">Delete<span class="oc-sr-only"> memory {{ memory.id }}</span></button></form>
     {%- endif %}
@@ -73,19 +66,6 @@
   <p class="oc-notice oc-notice--info">{{ Icon::Info }}<span class="oc-notice__text">Memory is off, so nothing new is saved and no prompt has any of these. Turn it on in the configuration, with enabled = true under app.memory.</span></p>
   {%- endif %}
   {{ refused }}
-  {%- if let Some(queue) = waiting %}
-  <section aria-labelledby="waiting">
-    <h2 class="oc-text-section" id="waiting">Waiting for your approval <span class="oc-muted">{{ queue.count }}</span></h2>
-    <ul class="kg-tasks" role="list">
-    {%- for memory in queue.memories %}
-      {% call entry(memory) %}{% endcall %}
-    {%- endfor %}
-    </ul>
-    {%- if queue.more %}
-    <p><a href="/memories?state=waiting">Show all that wait</a></p>
-    {%- endif %}
-  </section>
-  {%- endif %}
   <form class="oc-row kg-filter" method="get" action="/memories" role="search">
     <div class="oc-field kg-search"><label for="memory-search">Search memories and earlier messages</label><input class="oc-input" id="memory-search" type="search" name="q" value="{{ text }}" autocomplete="off" data-oc-search></div>
     {%- for filter in filters %}

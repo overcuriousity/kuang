@@ -18,16 +18,6 @@
   {%- else %}
   <p class="oc-secondary">{% if skill.is_active %}No version is in use.{% else %}Deleted{% endif %}</p>
   {%- endif %}
-  {%- if !waiting.is_empty() %}
-  <section aria-labelledby="waiting">
-    <h2 class="oc-text-section" id="waiting">Waiting for your approval <span class="oc-muted">{{ waiting.len() }}</span></h2>
-    <ul class="kg-tasks" role="list">
-    {%- for version in waiting %}
-{{ version }}
-    {%- endfor %}
-    </ul>
-  </section>
-  {%- endif %}
   {%- if let Some((text, copy)) = documentation %}
   <section aria-labelledby="documentation">
     <div class="oc-row"><h2 class="oc-text-section" id="documentation">Documentation</h2>{{ copy }}</div>
@@ -61,14 +51,8 @@
     {%- for version in versions %}
       <li id="version-{{ version.id }}">
         <p class="kg-facts"><span class="kg-task__content">Version {{ version.number }}</span>
-          {%- if version.in_use %}
-          <span>In use</span>
-          {%- endif %}
-          {%- if version.waits %}
-          <span>Waiting</span>
-          {%- endif %}
-          {%- if version.is_rejected %}
-          <span>Rejected</span>
+          {%- if let Some(state) = version.state %}
+          <span>{{ state }}</span>
           {%- endif %}
           <span class="oc-secondary">{{ version.created }}</span>
           <span class="oc-secondary">{{ version.origin }}</span>
@@ -79,6 +63,13 @@
           <a class="oc-link--data" href="/runs/{{ run }}">Run {{ run }}</a>
           {%- endif %}
         </p>
+        {%- if !version.made_of.is_empty() %}
+        <p class="kg-facts oc-secondary"><span>Made from</span>
+          {%- for run in version.made_of %}
+          <a class="oc-link--data" href="/runs/{{ run }}">Run {{ run }}</a>
+          {%- endfor %}
+        </p>
+        {%- endif %}
         <p class="kg-text">{{ version.summary }}</p>
         <details>
           <summary>Text<span class="oc-sr-only"> of version {{ version.number }}</span></summary>

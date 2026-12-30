@@ -11,7 +11,7 @@ use utoipa::ToSchema;
 pub use super::AskedBy as Asked;
 use super::Store;
 pub use super::changes::Source;
-use super::changes::{Changed, Kind, NewChange, WITH_OUTSIDE, What, before_last, record};
+use super::changes::{Changed, Kind, NewChange, What, before_last, record};
 use super::decisions::{self, About, Judged};
 use super::harvests::again_at;
 use super::index::{Indexed, drop_words, set_words};
@@ -47,13 +47,6 @@ pub struct Memory {
     /// The owner's own words for it.
     pub quote: Option<String>,
     pub created_at: OffsetDateTime,
-}
-
-impl Memory {
-    /// For the owner. Nothing when it does not wait, or only because the approval was taken back.
-    pub fn why_it_waits(&self) -> Option<&'static str> {
-        (self.state == MemoryState::Waiting && self.outside).then_some(WITH_OUTSIDE)
-    }
 }
 
 /// The content is redacted, and has passed [`crate::memory::valid::memory`].
@@ -106,14 +99,11 @@ pub struct MemoryFilter {
     pub limit: u32,
 }
 
-/// What the navigation says of memories and skills.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Waiting {
-    pub memories: u32,
-    /// Of skills.
-    pub versions: u32,
-    pub has_memories: bool,
-    pub has_skills: bool,
+/// Whether there is anything to be looked at.
+#[derive(Debug, Clone, Copy)]
+pub struct Learned {
+    pub memories: bool,
+    pub skills: bool,
 }
 
 /// What a change can change of a memory. Saved as JSON in the log, so a change of its form needs a migration.
@@ -203,16 +193,6 @@ impl Store {
         tx.commit().await?;
         self.nudge_librarian();
         Ok(Some(added))
-    }
-
-    /// False when it does not wait. Refused when an active one says the same.
-    pub async fn approve_memory(&self, id: i64) -> Result<bool, Error> {
-        self.decide(id, What::Approved, MemoryState::Waiting, MemoryState::Active).await
-    }
-
-    /// False when it does not wait.
-    pub async fn reject_memory(&self, id: i64) -> Result<bool, Error> {
-        self.decide(id, What::Rejected, MemoryState::Waiting, MemoryState::Rejected).await
     }
 
     /// Puts the oldest one that waits from before an update in use, or rejects it if an active one says the same. False
@@ -489,15 +469,11 @@ impl Store {
         .await?)
     }
 
-    /// What the owner is to decide about, and whether there is anything else to be looked at.
-    pub async fn waiting(&self) -> Result<Waiting, Error> {
+    pub async fn has_learned(&self) -> Result<Learned, Error> {
         Ok(sqlx::query_as!(
-            Waiting,
-            r#"SELECT (SELECT COUNT(*) FROM memories WHERE state = 'waiting') AS "memories!: u32",
-                      (SELECT COUNT(*) FROM skill_versions v JOIN skills s ON s.id = v.skill_id
-                       WHERE v.state = 'waiting' AND s.state = 'active') AS "versions!: u32",
-                      EXISTS (SELECT 1 FROM memories WHERE state IN ('waiting','active')) AS "has_memories!: bool",
-                      EXISTS (SELECT 1 FROM skills WHERE state = 'active') AS "has_skills!: bool""#
+            Learned,
+            r#"SELECT EXISTS (SELECT 1 FROM memories WHERE state = 'active') AS "memories!: bool",
+                      EXISTS (SELECT 1 FROM skills WHERE state = 'active') AS "skills!: bool""#
         )
         .fetch_one(&self.pool)
         .await?)

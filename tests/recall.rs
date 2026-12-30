@@ -192,8 +192,7 @@ async fn a_marked_message_marks_the_run() {
 #[tokio::test]
 async fn a_memory_with_an_outside_origin_marks_the_run() {
     let f = engine_with(|s| s.memory.shown = 0).await;
-    let id = put(&f, "The user's tulips are red.", true).await;
-    f.store.store.approve_memory(id).await.unwrap();
+    put(&f, "The user's tulips are red.", true).await;
     let run = f.send("go").await;
     let (told, outside) = call(&f, &run, json!({"query": "tulips"})).await;
     assert!(outside, "{told}");

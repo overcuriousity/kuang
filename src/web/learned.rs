@@ -72,8 +72,17 @@ struct ChangeView {
     undone_by: Option<i64>,
     /// The later change that has to be undone first, and where it stands.
     later: Option<(i64, String)>,
-    /// Where each thing stands, its name and its text.
-    items: Vec<(String, String, Html)>,
+    items: Vec<ItemView>,
+}
+
+struct ItemView {
+    /// Where it stands.
+    place: String,
+    name: String,
+    text: Html,
+    /// Of one that may have text from outside in it: where it was written, and the run in which, unless the change names
+    /// that one already.
+    outside: Option<(&'static str, Option<i64>)>,
 }
 
 fn address(area: Area) -> &'static str {
@@ -100,30 +109,51 @@ pub(super) async fn log(st: &AppState, ctx: &Ctx, area: Area, from: Option<i64>)
         id: change.id,
         what: match change.undoes {
             Some(undone) => format!("Change {undone} undone by {}", who(change.by)),
+            None if change.by == Source::Update && change.what == What::Approved => {
+                "Put in use by the update".to_owned()
+            }
             None => format!("{} by {}", verb(change.what), who(change.by)),
         },
         created: shown(change.created_at, &st.settings.timezone, "%Y-%m-%d %H:%M"),
         run: change.run_id,
         undone_by: change.undone_by,
         later: later.map(|later| (later, place_of(area, later))),
-        items: items.into_iter().map(touched).collect(),
+        items: touched(items, change.run_id),
     };
     let changes = changes.into_iter().map(view).collect();
     Ok(Html::render(&Log { changes, newest: from.map(|_| address(area)), older }))
 }
 
-fn touched(item: Touched) -> (String, String, Html) {
-    match item {
-        Touched::Memory(memory) => {
-            (memories::place_of(memory.id), format!("Memory {}", memory.id), visible(&one_line(&memory.content)))
-        }
-        Touched::Skill(skill) => (format!("/skills/{}", skill.name), format!("Skill {}", skill.name), Html::default()),
-        Touched::Version(name, version) => (
-            format!("/skills/{name}#version-{}", version.id),
-            format!("Version {} of {name}", version.version),
-            visible(&one_line(&version.summary)),
-        ),
-    }
+fn touched(items: Vec<Touched>, by: Option<i64>) -> Vec<ItemView> {
+    let has_version = items.iter().any(|item| matches!(item, Touched::Version(..)));
+    let mark = |outside: bool, source: Source, run: Option<i64>| {
+        outside.then(|| (origin(source), run.filter(|run| Some(*run) != by)))
+    };
+    let view = |item: Touched| match item {
+        Touched::Memory(memory) => ItemView {
+            place: memories::place_of(memory.id),
+            name: format!("Memory {}", memory.id),
+            text: visible(&one_line(&memory.content)),
+            outside: mark(memory.outside, memory.source, memory.run_id),
+        },
+        Touched::Skill(skill) => ItemView {
+            place: format!("/skills/{}", skill.name),
+            name: format!("Skill {}", skill.name),
+            text: Html::default(),
+            // The version beside it says so itself.
+            outside: skill
+                .current
+                .filter(|_| !has_version)
+                .and_then(|version| mark(version.outside, version.source, version.run_id)),
+        },
+        Touched::Version(name, version) => ItemView {
+            place: format!("/skills/{name}#version-{}", version.id),
+            name: format!("Version {} of {name}", version.version),
+            text: visible(&one_line(&version.summary)),
+            outside: mark(version.outside, version.source, version.run_id),
+        },
+    };
+    items.into_iter().map(view).collect()
 }
 
 fn verb(what: What) -> &'static str {

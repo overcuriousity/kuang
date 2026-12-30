@@ -1,0 +1,42 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n                 CASE WHEN ?3 THEN (SELECT COUNT(*) FROM memories WHERE state = 'active') END AS \"memories?: u32\",\n                 CASE WHEN ?4 THEN (SELECT COUNT(*) FROM skills WHERE state = 'active' AND version_id IS NOT NULL)\n                 END AS \"skills?: u32\",\n                 (SELECT COUNT(*) FROM messages m\n                  WHERE ?1 AND id > (SELECT last_message FROM index_state) AND role IN ('user','assistant')\n                    AND NOT hidden\n                    AND EXISTS (SELECT 1 FROM threads t JOIN oc_users u ON u.id = t.user_id\n                                WHERE t.id = m.thread_id AND t.origin <> 'worker' AND u.username = ?2 COLLATE NOCASE)\n                 ) AS \"messages!: u32\",\n                 (SELECT COUNT(*) FROM memories m\n                  WHERE ?3 AND ?5 IS NOT NULL AND state = 'active'\n                    AND NOT EXISTS (SELECT 1 FROM vectors WHERE kind = 'memory' AND item = m.id AND model = ?5))\n                 + (SELECT COUNT(*) FROM skills s\n                    WHERE ?4 AND ?5 IS NOT NULL AND state = 'active' AND version_id IS NOT NULL\n                      AND NOT EXISTS (SELECT 1 FROM vectors WHERE kind = 'skill' AND item = s.id AND model = ?5)\n                 )\n                 + (SELECT COUNT(*) FROM (SELECT rowid FROM words_runs WHERE ?6 AND ?5 IS NOT NULL\n                                          EXCEPT SELECT item FROM vectors WHERE kind = 'run' AND model = ?5)\n                 ) AS \"missing_vectors!: u32\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "memories?: u32",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "skills?: u32",
+        "ordinal": 1,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "messages!: u32",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "missing_vectors!: u32",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "d668e8cf511180630751e5c6e130f46d81701a035f2783dee6c59049abf9a6cf"
+}

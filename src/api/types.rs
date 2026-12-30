@@ -501,6 +501,8 @@ pub(super) struct TaskView {
     pub(super) profile: Option<String>,
     /// What it says may have come from elsewhere than you.
     pub(super) outside: bool,
+    /// The run that has added it. Nothing when you have.
+    pub(super) run: Option<i64>,
     /// What came of it, or why it was completed, may have come from elsewhere than you.
     pub(super) result_outside: bool,
     pub(super) fired: u32,
@@ -538,6 +540,7 @@ impl TaskView {
             ai_prompt: task.prompt,
             profile: task.profile,
             outside: task.outside,
+            run: task.asked_run,
             result_outside: task.result_outside,
             fired: task.fired,
             failures: task.failures,

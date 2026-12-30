@@ -620,7 +620,7 @@ async fn a_memory_that_is_not_active_is_not_found() {
     support::make_waiting(&t.pool, waits).await;
     has_vector(waits).await;
     assert_eq!((memories(&search, "tea").await, indexed(&t).await), (vec![], 0));
-    t.store.approve_memory(waits).await.unwrap();
+    support::approve_waiting(&t.store, &t.pool).await;
     assert_eq!((memories(&search, "tea").await, indexed(&t).await), (vec![waits], 1));
 
     let Added::New(edited) =

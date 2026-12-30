@@ -39,7 +39,6 @@ struct Messenger {
 struct Learned {
     memories: Option<u32>,
     skills: Option<u32>,
-    waiting: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -78,8 +77,8 @@ impl Status {
         lines.extend(self.checks.as_ref().map(|checks| format!("Checks: {}", checks.in_words())));
         lines.push(format!("Context: {} of {} tokens", self.context_used, self.context_size));
         lines.push(format!("Open runs: {}", self.open_runs));
-        if let Some(Learned { memories, skills, waiting }) = self.memory {
-            lines.push(format!("Memory: {}", in_words(memories, skills, waiting)));
+        if let Some(Learned { memories, skills }) = self.memory {
+            lines.push(format!("Memory: {}", in_words(memories, skills)));
         }
         for Messenger { name, state, about } in &self.messengers {
             let about = about.as_ref().map(|about| format!(". {about}")).unwrap_or_default();

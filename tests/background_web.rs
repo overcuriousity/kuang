@@ -225,6 +225,9 @@ async fn the_task_page_shows_every_task_under_its_state() {
         .unwrap();
 
     g.mark("tasks", paused).await;
+    let run = g.store.enqueue(g.thread, message(Role::User, "Add it")).await.unwrap().id;
+    let by_call = "UPDATE tasks SET asked_run = ?, asked_message = 1, asked_call = 'c' WHERE id = ?";
+    sqlx::query(by_call).bind(run).bind(paused).execute(&g.a.st.pool).await.unwrap();
 
     let html = g.page("/tasks").await;
 
@@ -248,6 +251,7 @@ async fn the_task_page_shows_every_task_under_its_state() {
     let group = between(&html, "id=\"paused\"", "</section>");
     assert!(group.contains("Cut the hedge") && group.contains("/resume\"") && !group.contains("/pause\""), "{group}");
     assert!(!group.contains("Next") && group.contains("With text from a web page, a file or a command"), "{group}");
+    assert!(group.contains(&format!("href=\"/runs/{run}\">Added in run {run}</a>")), "{group}");
     let group = between(&html, "id=\"completed\"", "</section>");
     assert!(group.contains("Buy seeds") && group.contains("They are here.") && !group.contains("/resume\""), "{group}");
     let group = between(&html, "id=\"deleted\"", "</section>");

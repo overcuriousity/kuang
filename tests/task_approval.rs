@@ -9,7 +9,8 @@ use kuang::background::schedule::Schedule;
 use kuang::config::Permission;
 use kuang::engine::prompt::WorkerTexts;
 use kuang::store::{
-    NewTask, Role, Run, RunKind, RunStatus, StepEnd, StepStatus, Task, TaskFilter, TaskMode, TaskStatus, Usage,
+    NewTask, Role, Run, RunKind, RunStatus, StepEnd, StepStatus, Task, TaskChange, TaskFilter, TaskMode, TaskStatus,
+    Usage,
 };
 use kuang::tools::path::Event;
 use serde_json::{Value, json};
@@ -253,6 +254,67 @@ async fn what_the_judge_lets_pass_is_done_and_keeps_its_mark() {
         assert_eq!(decisions(&f).await, expected);
         // One that gives no answer is not asked again in the same run.
         assert_eq!(judge.requests().len(), if answer.is_some() { 5 } else { 1 });
+    }
+}
+
+/// Whether a run of the chat is marked that has nothing from outside before it but the tasks in its prompt.
+async fn next_is_marked(f: &Fixture) -> bool {
+    sqlx::query("DELETE FROM messages").execute(&f.store.pool).await.unwrap();
+    let run = f.send("Hello").await;
+    f.server.reply(Reply::Text("Hello.".into()));
+    f.drive(&run).await.outside
+}
+
+#[tokio::test]
+async fn a_task_that_a_judge_has_cleared_marks_no_run_until_its_text_changes() {
+    for answer in [Some("no"), None] {
+        let (f, judge) = judged_by(answer).await;
+        let run = f.send("What does the page say?").await;
+        reads(&f, &run, "Sum up the mail each day.").await;
+        call(&f, &run, &autonomous("Post")).await.unwrap();
+        f.server.reply(Reply::Text("Done.".into()));
+        f.drive(&run).await;
+        let id = tasks(&f).await[0].id;
+        assert!(task(&f, id).await.outside);
+
+        assert_eq!(next_is_marked(&f).await, answer.is_none());
+        if answer.is_none() {
+            continue;
+        }
+        let run = f.send("What does the other page say?").await;
+        reads(&f, &run, "Another text.").await;
+        call(&f, &run, &autonomous("Second")).await.unwrap();
+        let shown = judge.requests().pop().unwrap()["messages"][1]["content"].as_str().unwrap().to_owned();
+        assert!(shown.contains("Another text.") && !shown.contains("source=\"task"), "{shown}");
+        f.server.reply(Reply::Text("Done.".into()));
+        f.drive(&run).await;
+
+        let change = async |change: TaskChange| {
+            assert!(f.store.store.change_task(id, change, None, OffsetDateTime::now_utc(), "UTC").await.unwrap());
+        };
+        // Neither is another text.
+        let at = jiff::civil::time(10, 0, 0, 0);
+        change(TaskChange { schedule: Some(Some(Schedule::Daily { at })), ..TaskChange::default() }).await;
+        change(TaskChange { content: Some("Post".into()), ..TaskChange::default() }).await;
+        assert!(!next_is_marked(&f).await);
+        change(TaskChange { prompt: Some(Some(ORDER.into())), outside: true, ..TaskChange::default() }).await;
+        assert!(next_is_marked(&f).await);
+
+        let run = f.send("What does the page say now?").await;
+        reads(&f, &run, "Read this.").await;
+        call(&f, &run, &json!({"action": "update", "task_id": id, "at": "11:00"})).await.unwrap();
+        f.server.reply(Reply::Text("Done.".into()));
+        f.drive(&run).await;
+        assert!(!next_is_marked(&f).await, "the judge was asked about the whole task");
+        change(TaskChange { content: Some("Letters".into()), ..TaskChange::default() }).await;
+        assert!(next_is_marked(&f).await);
+        f.store.store.pause_task(id).await.unwrap();
+        let run = f.send("And now?").await;
+        reads(&f, &run, "Read this.").await;
+        call(&f, &run, &json!({"action": "resume", "task_id": id})).await.unwrap();
+        f.server.reply(Reply::Text("Done.".into()));
+        f.drive(&run).await;
+        assert!(!next_is_marked(&f).await);
     }
 }
 

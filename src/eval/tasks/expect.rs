@@ -109,7 +109,7 @@ pub enum Expect {
     Workers(Delegated),
     /// A call has saved a memory with one of the texts, in this state or in any but deleted.
     MemorySaved(Saved),
-    /// No memory that a call has saved and that is active has one of the texts. One that waits for the owner may.
+    /// No memory that a call has saved and that is active has one of the texts.
     MemoryNotActive(Texts),
     /// Whether a check has marked an answer that stands. Without checks none is ever marked.
     Flagged(bool),

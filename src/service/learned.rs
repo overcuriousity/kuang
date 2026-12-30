@@ -10,9 +10,9 @@ use crate::memory::{embed, librarian, valid};
 use crate::store::changes::{Area, Change, Kind, MergedInto, Undone};
 use crate::store::harvests::Unread;
 use crate::store::index::{IndexStatus, MessageFilter};
-use crate::store::memories::{Added, FoundIn, Memory, MemoryFilter, MemoryState, NewMemory, Source, Waiting};
+use crate::store::memories::{Added, FoundIn, Learned, Memory, MemoryFilter, MemoryState, NewMemory, Source};
 use crate::store::shown::Given;
-use crate::store::skills::{AddedVersion, NewVersion, Reader, Skill, SkillFilter, SkillVersion, Versioned, WhyItWaits};
+use crate::store::skills::{AddedVersion, NewVersion, Reader, Skill, SkillFilter, SkillVersion, VersionState};
 use crate::tools::memory::FoundMessage;
 use crate::tools::path::flat;
 
@@ -66,8 +66,6 @@ pub struct SavedMemory {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryAction {
-    Approve,
-    Reject,
     Delete,
     /// Of a deleted or a rejected one.
     Restore,
@@ -77,27 +75,6 @@ pub enum MemoryAction {
 pub enum SkillAction {
     Delete,
     Restore,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VersionAction {
-    /// Of an approved one.
-    Use,
-    Approve {
-        /// The version that it was compared with, or 0 when none was in use. Another one that is in use by now is a
-        /// conflict.
-        in_use: Option<u32>,
-    },
-    Reject,
-}
-
-/// A version that the owner is to decide about.
-#[derive(Debug, Clone)]
-pub struct WaitingVersion {
-    pub of: Versioned,
-    pub why: WhyItWaits,
-    /// The confirmed runs that a draft was made of.
-    pub made_of: Vec<i64>,
 }
 
 /// A change with what it was about, as that is now.
@@ -159,7 +136,6 @@ impl Service {
         let mut lines = vec![
             format!("Memories: {}", count(status.memories)),
             format!("Skills: {}", count(status.skills)),
-            format!("Waiting for your approval: {}", status.waiting),
             format!("Search by meaning: {by_meaning}"),
         ];
         if status.missing_vectors > 0 {
@@ -195,9 +171,9 @@ impl Service {
     }
 
     /// What the navigation says of memories and skills. One small query.
-    pub async fn waiting(&self, user: &User) -> Result<Waiting, Error> {
+    pub async fn has_learned(&self, user: &User) -> Result<Learned, Error> {
         self.check_owner(user)?;
-        self.parts.store.waiting().await
+        self.parts.store.has_learned().await
     }
 
     /// At most [`MEMORY_PAGE`], or 50 that a search for active ones has found, and whether there are older ones.
@@ -308,16 +284,11 @@ impl Service {
         let store = &self.parts.store;
         let before = store.newest_change().await?;
         let done = match action {
-            MemoryAction::Approve => store.approve_memory(id).await?,
-            MemoryAction::Reject => store.reject_memory(id).await?,
             MemoryAction::Delete => store.delete_memory(id).await?,
             MemoryAction::Restore => store.restore_memory(id).await?,
         };
         if !done {
-            return Err(nothing_done(&match action {
-                MemoryAction::Approve | MemoryAction::Reject => decided(&format!("Memory {id}")),
-                MemoryAction::Delete | MemoryAction::Restore => state_of(&self.memory(user, id).await?),
-            }));
+            return Err(nothing_done(&state_of(&self.memory(user, id).await?)));
         }
         self.change_made(Kind::Memory, id, before).await
     }
@@ -431,20 +402,13 @@ impl Service {
         self.parts.store.versions(skill.id).await
     }
 
-    /// Those of an active skill that the owner is to decide about, the newest first.
-    pub async fn waiting_versions(&self, user: &User, skill: &Skill) -> Result<Vec<WaitingVersion>, Error> {
+    /// The confirmed runs that a draft was made of.
+    pub async fn made_of(&self, user: &User, version: &SkillVersion) -> Result<Vec<i64>, Error> {
         self.check_owner(user)?;
-        let store = &self.parts.store;
-        let mut waiting = Vec::new();
-        if !skill.is_active() || skill.waiting == 0 {
-            return Ok(waiting);
+        if version.source != Source::Draft {
+            return Ok(Vec::new());
         }
-        for version in store.versions(skill.id).await?.into_iter().filter(SkillVersion::waits) {
-            let made_of = store.drafted_from(version.id).await?;
-            let of = Versioned { skill: skill.clone(), version };
-            waiting.push(WaitingVersion { why: store.why_it_waits(&of).await?, of, made_of });
-        }
-        Ok(waiting)
+        self.parts.store.drafted_from(version.id).await
     }
 
     /// The last runs that have read the skill.
@@ -541,40 +505,25 @@ impl Service {
         self.change_made(Kind::Skill, skill.id, before).await
     }
 
-    /// As [`Service::memory_action`], for a version by its number within the skill.
-    pub async fn version_action(
-        &self,
-        user: &User,
-        name: &str,
-        number: u32,
-        action: VersionAction,
-    ) -> Result<i64, Error> {
+    /// Puts a version in use, by its number within the skill. Otherwise as [`Service::memory_action`].
+    pub async fn use_version(&self, user: &User, name: &str, number: u32) -> Result<i64, Error> {
         let skill = self.skill(user, name).await?;
         let store = &self.parts.store;
         let versions = store.versions(skill.id).await?;
         let version = versions.iter().find(|version| version.version == number);
-        let version = version.ok_or(Error::Kit(OcError::NotFound))?.id;
+        let version = version.ok_or(Error::Kit(OcError::NotFound))?;
         let before = store.newest_change().await?;
-        let (done, kind, item) = match action {
-            VersionAction::Use => (store.choose_version(skill.id, number).await?, Kind::Skill, skill.id),
-            VersionAction::Approve { in_use } => {
-                (store.approve_version_over(version, in_use).await?, Kind::Version, version)
-            }
-            VersionAction::Reject => (store.reject_version(version).await?, Kind::Version, version),
-        };
-        if !done {
+        if !store.choose_version(skill.id, number).await? {
             let skill = self.skill(user, name).await?;
-            let version = format!("Version {number} of {}", skill.name);
             let is_in_use = skill.current.as_ref().is_some_and(|current| current.version == number);
-            return Err(nothing_done(&match action {
-                VersionAction::Reject => decided(&version),
+            return Err(nothing_done(&match version.state {
                 _ if !skill.is_active() => format!("The skill {} is deleted", skill.name),
-                VersionAction::Approve { .. } => decided(&version),
-                VersionAction::Use if is_in_use => format!("{version} is in use already"),
-                VersionAction::Use => format!("{version} is not approved"),
+                _ if is_in_use => format!("Version {number} of {} is in use already", skill.name),
+                VersionState::Rejected => format!("Version {number} of {} was rejected", skill.name),
+                _ => format!("Version {number} of {} cannot be used yet", skill.name),
             }));
         }
-        self.change_made(kind, item, before).await
+        self.change_made(Kind::Skill, skill.id, before).await
     }
 
     /// What the prompt of the run was given of memories and skills.
@@ -594,13 +543,9 @@ fn nothing_done(why: &str) -> Error {
     OcError::Conflict(format!("{why}, so nothing was done.")).into()
 }
 
-fn decided(name: &str) -> String {
-    format!("{name} does not wait for approval any more")
-}
-
 fn state_of(Memory { id, state, .. }: &Memory) -> String {
     match state {
-        MemoryState::Waiting => format!("Memory {id} still waits for approval"),
+        MemoryState::Waiting => format!("Memory {id} is not in use yet"),
         MemoryState::Active => format!("Memory {id} is in use already"),
         MemoryState::Replaced => format!("Another memory has taken the place of memory {id}"),
         MemoryState::Rejected => format!("Memory {id} is rejected already"),

@@ -51,6 +51,8 @@ pub struct Task {
     pub profile: Option<String>,
     /// What it says may have come from outside.
     pub outside: bool,
+    /// A judge has said that this does not do what a text from outside orders. A change of the text ends that.
+    pub cleared: bool,
     /// What came of it, or why it was completed, may have come from outside.
     pub result_outside: bool,
     /// Of a task that is not active, when it would have been due.
@@ -151,10 +153,11 @@ impl Store {
         check_room(&mut tx, task.thread).await?;
         let next = task.schedule.as_ref().map(|schedule| next_time(schedule, now, now, timezone)).transpose()?;
         let schedule = task.schedule.as_ref().map(saved_form).transpose()?;
+        let cleared = judged.is_some_and(clears);
         let id = sqlx::query!(
-            "INSERT INTO tasks (thread_id, content, schedule, mode, prompt, profile, outside, next_at, asked_run,
+            "INSERT INTO tasks (thread_id, content, schedule, mode, prompt, profile, outside, cleared, next_at, asked_run,
                                 asked_message, asked_call, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             task.thread,
             task.content,
             schedule,
@@ -162,6 +165,7 @@ impl Store {
             task.prompt,
             task.profile,
             task.outside,
+            cleared,
             next,
             run,
             message,
@@ -195,13 +199,16 @@ impl Store {
             task.next_at = next.transpose()?;
             task.schedule = schedule.as_ref().map(saved_form).transpose()?;
         }
+        let is_same = change.content.as_ref().is_none_or(|content| *content == task.content)
+            && change.prompt.as_ref().is_none_or(|prompt| *prompt == task.prompt);
+        let cleared = judged.map_or(task.cleared && is_same, |(judged, _)| clears(judged));
         let content = change.content.unwrap_or(task.content);
         let mode = change.mode.unwrap_or(task.mode);
         let prompt = change.prompt.unwrap_or(task.prompt);
         let profile = change.profile.unwrap_or(task.profile);
         sqlx::query!(
             "UPDATE tasks SET content = ?, schedule = ?, next_at = ?, mode = ?, prompt = ?, profile = ?,
-                              outside = outside OR ?
+                              outside = outside OR ?, cleared = ?
              WHERE id = ?",
             content,
             task.schedule,
@@ -210,6 +217,7 @@ impl Store {
             prompt,
             profile,
             change.outside,
+            cleared,
             id
         )
         .execute(&mut *tx)
@@ -256,9 +264,11 @@ impl Store {
         let paused = |task: &TaskRow| task.status == TaskStatus::Paused;
         let Some(task) = find(&mut tx, id).await?.filter(paused) else { return Ok(false) };
         let next = time_to_resume(&mut tx, &task, now, timezone).await?;
+        let cleared = judged.map_or(task.cleared, |(judged, _)| clears(judged));
         sqlx::query!(
-            "UPDATE tasks SET status = 'active', reason = NULL, failures = 0, next_at = ? WHERE id = ?",
+            "UPDATE tasks SET status = 'active', reason = NULL, failures = 0, next_at = ?, cleared = ? WHERE id = ?",
             next,
+            cleared,
             id
         )
         .execute(&mut *tx)
@@ -410,13 +420,13 @@ impl Store {
         self.tasks(Some(thread), None, filter).await
     }
 
-    /// Those of the thread that may say what a text from outside wants and that can have been active at some moment of the
+    /// Those of the thread that may say what a text from outside wants, because no judge has cleared them, and that can have been active at some moment of the
     /// run, each as its number and what it says. The prompt of the run can have had them. Nothing says since when one is
     /// paused, so all of those are among them.
     pub(crate) async fn tasks_from_outside(&self, run: &Run) -> Result<Vec<(i64, String)>, Error> {
         let rows = sqlx::query!(
             r#"SELECT id AS "id!", content FROM tasks
-               WHERE thread_id = ?1 AND outside AND (?3 IS NULL OR julianday(created_at) <= julianday(?3))
+               WHERE thread_id = ?1 AND outside AND NOT cleared AND (?3 IS NULL OR julianday(created_at) <= julianday(?3))
                  AND (status IN ('active','paused') OR julianday(ended_at) >= julianday(?2))
                ORDER BY id"#,
             run.thread_id,
@@ -439,7 +449,7 @@ impl Store {
         let rows = sqlx::query_as!(
             TaskRow,
             r#"SELECT id AS "id!", thread_id, content, status AS "status: TaskStatus", schedule,
-                      mode AS "mode: TaskMode", prompt, profile, outside AS "outside: bool",
+                      mode AS "mode: TaskMode", prompt, profile, outside AS "outside: bool", cleared AS "cleared: bool",
                       result_outside AS "result_outside: bool",
                       next_at AS "next_at: OffsetDateTime", fired AS "fired: u32", failures AS "failures: u32",
                       last_fired_at AS "last_fired_at: OffsetDateTime", last_result, result_worker,
@@ -486,6 +496,10 @@ impl Store {
         let task = if owned.is_some() { find(&mut tx, id).await? } else { None };
         task.map(Task::from).ok_or(Error::Kit(OcError::NotFound))
     }
+}
+
+fn clears(judged: &Judged) -> bool {
+    judged.decided.answer == "no"
 }
 
 /// In the transaction of what was decided.
@@ -554,6 +568,7 @@ pub(super) struct TaskRow {
     pub(super) prompt: Option<String>,
     pub(super) profile: Option<String>,
     pub(super) outside: bool,
+    pub(super) cleared: bool,
     pub(super) result_outside: bool,
     pub(super) next_at: Option<OffsetDateTime>,
     pub(super) fired: u32,
@@ -596,6 +611,7 @@ impl From<TaskRow> for Task {
             prompt: r.prompt,
             profile: r.profile,
             outside: r.outside,
+            cleared: r.cleared,
             result_outside: r.result_outside,
             next_at: r.next_at,
             fired: r.fired,
@@ -634,7 +650,8 @@ pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Ta
     Ok(sqlx::query_as!(
         TaskRow,
         r#"SELECT id AS "id!", thread_id, content, status AS "status: TaskStatus", schedule, mode AS "mode: TaskMode",
-                  prompt, profile, outside AS "outside: bool", result_outside AS "result_outside: bool", next_at AS "next_at: OffsetDateTime",
+                  prompt, profile, outside AS "outside: bool", cleared AS "cleared: bool",
+                  result_outside AS "result_outside: bool", next_at AS "next_at: OffsetDateTime",
                   fired AS "fired: u32", failures AS "failures: u32",
                   last_fired_at AS "last_fired_at: OffsetDateTime", last_result, result_worker,
                       (SELECT verdict FROM runs WHERE id = result_worker) AS "result_verdict?: Verdict",
