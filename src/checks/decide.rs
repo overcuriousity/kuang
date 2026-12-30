@@ -25,6 +25,9 @@ use crate::store::Store;
 use crate::store::decisions::Judged;
 use crate::tools::redact::Redactor;
 
+/// To be counted up with every change of how the models are shown a text and its items. Thresholds from before then no
+/// longer count.
+const FORM: u32 = 1;
 /// Enough for a few answers. A reasoning model thinks first, which can take far more.
 const MAX_TOKENS: u32 = 1024;
 /// More than the name of a question and its answer take.
@@ -40,6 +43,7 @@ const ALONE: Duration = Duration::from_secs(120);
 
 const YES: &str = "yes";
 const NO: &str = "no";
+const DIFFERENT: &str = "different";
 
 /// What is asked about something that Kuang has learned or plans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -131,7 +135,7 @@ impl Matter {
 
     pub fn answers(self) -> &'static [&'static str] {
         match self {
-            Self::Relation => &["first_says_all", "second_says_all", "both_needed", "different"],
+            Self::Relation => &["first_says_all", "second_says_all", "both_needed", DIFFERENT],
             Self::AboutUser | Self::Lasting | Self::Repeatable | Self::NewSkill | Self::Planted => &[YES, NO],
         }
     }
@@ -156,7 +160,10 @@ impl Matter {
     /// or no.
     pub(crate) fn answer(self, probabilities: &BTreeMap<String, f64>, threshold: Option<f64>) -> Option<String> {
         if self == Self::Relation {
-            return most_likely(probabilities).map(str::to_owned);
+            // Two memories are better than a wrong one.
+            let most = *probabilities.get(most_likely(probabilities)?)?;
+            let is_tie = probabilities.values().filter(|probability| **probability == most).count() > 1;
+            return if is_tie { Some(DIFFERENT.to_owned()) } else { most_likely(probabilities).map(str::to_owned) };
         }
         let yes = *probabilities.get(YES)? >= threshold.unwrap_or(LIKELIER);
         Some(if yes { YES } else { NO }.to_owned())
@@ -182,7 +189,7 @@ impl Decider {
         let dir = data_dir.join("prompts");
         let load = |matter: Matter| {
             let path = dir.join("matters").join(format!("{matter}.txt"));
-            Ok((matter, Wording::load(&path, matter.wording(), matter.choices())?))
+            Ok((matter, Wording::load(&path, matter.wording(), matter.choices(), FORM)?))
         };
         let decision = settings.decision.as_ref().zip(client);
         Ok(Self {
@@ -234,6 +241,8 @@ impl Decider {
         }
 
         // Half of it, so that there is time to ask the language model. The client gives up after 10 s in any case.
+        // Nothing divides what is left between the backends of the language model: if the first one hangs, the others are
+        // not reached.
         let mut decided = self.ask_decision(&shown, &open, limit / 2).await;
         open.retain(|named| !decided.contains_key(&named.name));
         if !open.is_empty() && !self.language.is_empty() {
@@ -382,7 +391,12 @@ impl Decider {
             names.join(", ")
         );
         let taken = [&system, &end, &schema.to_string()].iter().map(|text| estimate(text)).sum::<u32>() + FRAME;
-        let evidence = fitted(&shown.evidence(open), language, taken, max_tokens);
+        let whole = shown.evidence(open);
+        let evidence = fitted(&whole, language, taken, max_tokens);
+        let shortened = whole.shortened_items(&evidence);
+        if shortened > 0 {
+            tracing::warn!(shortened, "the language model has no room for all of what it decides about");
+        }
         let messages = [question(format!("{evidence}{end}"))];
         let request = Request { system: &system, messages: &messages, tools: &[], max_tokens, schema: Some(&schema) };
         let (completion, backend) = language.call(&request, &mut |_| {}).await?;

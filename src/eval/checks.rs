@@ -172,6 +172,11 @@ impl Example {
             Case::Matter(starter) => Topic::Matter(starter.question),
         }
     }
+
+    /// Asked with the backends of the role `memory`.
+    fn is_background(&self) -> bool {
+        matches!(self.topic(), Topic::Matter(matter) if !is_asked_in_chats(matter))
+    }
 }
 
 /// What a decision model gave for an example: the probability of yes, or for the objective that of `met`.
@@ -340,7 +345,7 @@ struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     decision_model: Option<String>,
     results: Vec<Row>,
-    /// Why a judge has no results here.
+    /// Why a judge has not answered everything. It only has the questions here that it had finished.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     failed: BTreeMap<&'static str, String>,
 }
@@ -428,13 +433,16 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
         *answered.entry(backend).or_default() += 1;
         Ok((answer, None))
     });
-    // One of each first, so that it is known at once if either cannot be reached.
-    if let Some(first) = examples.first() {
-        if decision {
-            by_decision.ask(first).await.map_err(Error::Config)?;
-        }
-        if language {
-            by_language.ask(first).await.map_err(Error::Config)?;
+    // One for each model first, so that it is known at once if any of them cannot be reached.
+    if decision && let Some(first) = examples.first() {
+        by_decision.ask(0, first).await.map_err(Error::Config)?;
+    }
+    if language {
+        for in_background in [false, true] {
+            let is_of_these = |example: &Example| example.is_background() == in_background;
+            if let Some((index, first)) = examples.iter().enumerate().find(|(_, example)| is_of_these(example)) {
+                by_language.ask(index, first).await.map_err(Error::Config)?;
+            }
         }
     }
     let by_decision = if decision { Some(by_decision.all(&examples).await) } else { None };
@@ -445,37 +453,31 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
         Topic::Matter(matter) => decider(matter).wording(matter).to_owned(),
     };
     let mut report = Report::default();
-    match by_language {
-        Some(Ok(said)) => {
-            report.results = counted(&examples, &said, Judged::Language, &wording);
-            report.backends = answered;
-        }
-        Some(Err(sentence)) => {
-            report.failed.insert("language", sentence);
-        }
-        None => {}
+    if let Some((said, failure)) = by_language {
+        report.results = counted(&finished(&examples, &said), Judged::Language, &wording);
+        report.backends = answered;
+        report.failed.extend(failure.map(|sentence| ("language", sentence)));
     }
-    match (by_decision, &settings.decision) {
-        (Some(Ok(said)), Some(settings)) => {
-            let mut rows = counted(&examples, &said, Judged::Decision, &wording);
-            for row in &mut rows {
-                // It takes marks of the owner, and nobody marks the other questions.
-                if let Topic::Check(question) = row.question {
-                    row.threshold = Some(threshold(&store, &settings.model, question, row, &examples, &said).await?);
-                }
+    if let (Some((said, failure)), Some(settings)) = (by_decision, &settings.decision) {
+        let pairs = finished(&examples, &said);
+        let mut rows = counted(&pairs, Judged::Decision, &wording);
+        for row in &mut rows {
+            // It takes marks of the owner, and nobody marks the other questions.
+            if let Topic::Check(question) = row.question {
+                row.threshold = Some(threshold(&store, &settings.model, question, row, &pairs).await?);
             }
-            report.results.extend(rows);
+        }
+        if !rows.is_empty() {
             report.decision_model = Some(settings.model.clone());
         }
-        (Some(Err(sentence)), _) => {
-            report.failed.insert("decision", sentence);
-        }
-        _ => {}
+        report.results.extend(rows);
+        report.failed.extend(failure.map(|sentence| ("decision", sentence)));
     }
     report.results.sort_by_key(|row| row.question);
 
+    let saves = options.save && !report.failed.contains_key("decision");
     let saved = match &report.decision_model {
-        Some(model) if options.save => save(&data, model, &mut report.results).await,
+        Some(model) if saves => save(&data, model, &mut report.results).await,
         _ => Ok(()),
     };
     // Also if something went wrong, because the results took long.
@@ -483,7 +485,7 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
         if options.json {
             println!("{}", serde_json::to_string_pretty(&report).map_err(oc_kit::OcError::internal)?);
         } else {
-            print!("{}", written(&report, options.save && saved.is_ok()));
+            print!("{}", written(&report, saves && saved.is_ok()));
         }
     }
     saved?;
@@ -587,8 +589,7 @@ fn announce(
         let hosts: Vec<String> = pool.hosts().map(|(name, host)| format!("{name} at {host}")).collect();
         hosts.join(", or if that fails ")
     };
-    let is_background = |example: &&Example| matches!(example.topic(), Topic::Matter(m) if !is_asked_in_chats(m));
-    let background = examples.iter().filter(is_background).count();
+    let background = examples.iter().filter(|example| example.is_background()).count();
     let (judging, remembering) = (hosts(judging), hosts(remembering));
     let parts = if judging == remembering {
         vec![(count, judging)]
@@ -609,18 +610,19 @@ type Answer = (Option<String>, Option<BTreeMap<String, f64>>);
 struct Asking<F> {
     judge: &'static str,
     one: F,
-    said: Vec<Said>,
+    /// By the place of the example.
+    said: BTreeMap<usize, Said>,
     /// In a row.
     failures: usize,
 }
 
 impl<F: AsyncFnMut(&Example) -> Result<Answer, (String, LlmError)>> Asking<F> {
     fn new(judge: &'static str, one: F) -> Self {
-        Self { judge, one, said: Vec::new(), failures: 0 }
+        Self { judge, one, said: BTreeMap::new(), failures: 0 }
     }
 
     /// An error if the judge will not answer the others either.
-    async fn ask(&mut self, example: &Example) -> Result<(), String> {
+    async fn ask(&mut self, index: usize, example: &Example) -> Result<(), String> {
         let began = Instant::now();
         let asked = (self.one)(example).await;
         let took = began.elapsed();
@@ -641,19 +643,23 @@ impl<F: AsyncFnMut(&Example) -> Result<Answer, (String, LlmError)>> Asking<F> {
                 (None, None)
             }
         };
-        self.said.push(Said { answer, probabilities, took });
+        self.said.insert(index, Said { answer, probabilities, took });
         Ok(())
     }
 
-    /// Goes on after those that were asked already.
-    async fn all(mut self, examples: &[Example]) -> Result<Vec<Said>, String> {
-        for (index, example) in examples.iter().enumerate().skip(self.said.len()) {
-            self.ask(example).await?;
+    /// Those that were not asked already, and why it ended before the last one if it did.
+    async fn all(mut self, examples: &[Example]) -> (BTreeMap<usize, Said>, Option<String>) {
+        for (index, example) in examples.iter().enumerate() {
+            if !self.said.contains_key(&index)
+                && let Err(sentence) = self.ask(index, example).await
+            {
+                return (self.said, Some(sentence));
+            }
             if examples.get(index + 1).is_none_or(|next| next.topic() != example.topic()) {
                 eprintln!("{}: {} is done, {} of {}.", self.judge, example.topic().as_str(), index + 1, examples.len());
             }
         }
-        Ok(self.said)
+        (self.said, None)
     }
 }
 
@@ -661,9 +667,17 @@ fn is_yes(answer: &str) -> bool {
     !["no", "not_met", "blocked", "different"].contains(&answer)
 }
 
-/// A row for each question that was asked, in the order of the examples.
-fn counted(examples: &[Example], said: &[Said], judge: Judged, wording: &dyn Fn(Topic) -> String) -> Vec<Row> {
-    let pairs: Vec<(&Example, &Said)> = examples.iter().zip(said).collect();
+/// The examples of the questions that were asked about all of theirs, each with what was said to it.
+fn finished<'a>(examples: &'a [Example], said: &'a BTreeMap<usize, Said>) -> Vec<(&'a Example, &'a Said)> {
+    let all: Vec<(&Example, Option<&Said>)> =
+        examples.iter().enumerate().map(|(index, example)| (example, said.get(&index))).collect();
+    let of_question = all.chunk_by(|(one, _), (next, _)| one.topic() == next.topic());
+    let whole = of_question.filter(|pairs| pairs.iter().all(|(_, said)| said.is_some()));
+    whole.flatten().filter_map(|(example, said)| Some((*example, (*said)?))).collect()
+}
+
+/// A row for each question, in the order of the examples.
+fn counted(pairs: &[(&Example, &Said)], judge: Judged, wording: &dyn Fn(Topic) -> String) -> Vec<Row> {
     let row = |pairs: &[(&Example, &Said)]| {
         let question = pairs[0].0.topic();
         let count = |fits: &dyn Fn(&str, &str) -> bool| {
@@ -695,11 +709,10 @@ async fn threshold(
     model: &str,
     question: Question,
     row: &Row,
-    examples: &[Example],
-    said: &[Said],
+    pairs: &[(&Example, &Said)],
 ) -> Result<Threshold, Error> {
     let yes = if question == Question::Objective { CheckAnswer::Met } else { CheckAnswer::Yes };
-    let rate = |(example, said): (&Example, &Said)| {
+    let rate = |(example, said): &(&Example, &Said)| {
         let probabilities = said.probabilities.as_ref()?;
         let probability = *probabilities.get(yes.as_str())?;
         // What the server decides below a threshold; none is as high as this.
@@ -707,7 +720,7 @@ async fn threshold(
         let not_met = (below == Some(CheckAnswer::NotMet)).then_some(example.right == CheckAnswer::NotMet.as_str());
         Some(Rated { probability, is_yes: is_yes(&example.right), own: example.own, not_met })
     };
-    let of_question = examples.iter().zip(said).filter(|(example, _)| example.topic() == Topic::Check(question));
+    let of_question = pairs.iter().filter(|(example, _)| example.topic() == Topic::Check(question));
     let rated: Vec<Rated> = of_question.filter_map(rate).collect();
     Ok(Threshold {
         proposed: propose(question, &rated),

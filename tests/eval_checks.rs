@@ -604,7 +604,8 @@ struct Home {
     decision: ModelServer,
 }
 
-/// Says yes to every question about what Kuang learns. Takes every claim about a task for one, and gives the right answer to an objective only if it was reached.
+/// Says yes to every question about what Kuang learns. Takes every claim about a task for one, and gives the right answer
+/// to an objective only if it was reached.
 fn language(request: &Value) -> (Duration, Reply) {
     let asked = request.to_string();
     let schema = &request["response_format"]["json_schema"]["schema"]["properties"];
@@ -834,13 +835,9 @@ async fn each_question_goes_to_the_model_that_the_server_asks_and_an_inactive_de
     let home = Home::new().await;
     let memory = ModelServer::start().await;
     memory.follow(language);
+    configure_memory(&home, &memory.url());
     let config = std::fs::read_to_string(home.config()).unwrap();
-    let backend = format!(
-        "[[app.backends]]\nname = \"memory\"\nprovider = \"openai\"\nbase_url = \"{}\"\nmodel = \"m\"\n[app.roles]\n\
-         memory = [\"memory\"]\n",
-        memory.url()
-    );
-    std::fs::write(home.config(), format!("{}active = false\n", config.replace("[app.roles]\n", &backend))).unwrap();
+    std::fs::write(home.config(), format!("{config}active = false\n")).unwrap();
     let out = home.eval(&["--limit", "1"]).await;
     assert!(out.status.success(), "{}", stderr(&out));
     // The seven of the checks and `planted`, and the five that are asked in the background.
@@ -1022,6 +1019,54 @@ async fn a_judge_that_is_not_there_is_noticed_before_the_other_has_worked_for_no
     let out = home.eval(&[]).await;
     assert!(out.status.code() == Some(1) && out.stdout.is_empty(), "{}", stderr(&out));
     assert_eq!(home.decision.requests().len(), 1);
+}
+
+/// With a server of its own for what is asked in the background.
+fn configure_memory(home: &Home, memory: &Url) {
+    let backend = format!(
+        "[[app.backends]]\nname = \"memory\"\nprovider = \"openai\"\nbase_url = \"{memory}\"\nmodel = \"m\"\n\
+         [app.roles]\nmemory = [\"memory\"]\n"
+    );
+    let config = std::fs::read_to_string(home.config()).unwrap();
+    std::fs::write(home.config(), config.replace("[app.roles]\n", &backend)).unwrap();
+}
+
+#[tokio::test]
+async fn an_unreachable_server_of_the_memory_is_noticed_at_once_and_only_if_it_is_asked() {
+    let home = Home::new().await;
+    let gone = nowhere();
+    configure_memory(&home, &gone);
+    let out = home.eval(&[]).await;
+    let host = format!("{}:{}", gone.host_str().unwrap(), gone.port().unwrap());
+    let sentence = format!("The model server at {host} cannot be reached. Check that it is running.\n");
+    assert!(out.status.code() == Some(1) && stderr(&out).ends_with(&sentence), "{}", stderr(&out));
+    assert!(out.stdout.is_empty());
+    assert_eq!((home.decision.requests().len(), home.language.requests().len()), (1, 1));
+
+    assert!(home.eval(&["--question", "claimed_task", "--limit", "2"]).await.status.success());
+    assert!(home.eval(&["--question", "planted", "--limit", "2"]).await.status.success());
+}
+
+#[tokio::test]
+async fn a_judge_that_fails_later_keeps_the_questions_that_it_has_finished() {
+    let home = Home::new().await;
+    let memory = ModelServer::start().await;
+    configure_memory(&home, &memory.url());
+    memory.reply(Reply::Text(json!({"about_user_1": "yes"}).to_string()));
+    memory.follow(broken);
+    let out = home.eval(&["--limit", "4", "--json"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let of = |judge: &str| -> Vec<(&str, u64)> {
+        let rows = report["results"].as_array().unwrap().iter().filter(|row| row["judge"] == judge);
+        rows.map(|row| (row["question"].as_str().unwrap(), row["examples"].as_u64().unwrap())).collect()
+    };
+    let checks: Vec<(&str, u64)> = Question::ALL.iter().map(|question| (question.as_str(), 4)).collect();
+    // `about_user` was begun, but its row would say something about one example only.
+    assert_eq!(of("language"), checks, "{report:#}");
+    assert_eq!(of("decision").len(), 13);
+    assert_eq!(memory.requests().len(), 4);
+    assert!(report["failed"]["language"].as_str().unwrap().contains("third failure in a row"), "{report:#}");
 }
 
 #[tokio::test]

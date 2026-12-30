@@ -332,6 +332,11 @@ impl Evidence {
         Self(std::iter::once(text).chain(items.map(item)).collect())
     }
 
+    /// How many of the items are not whole in what [`Self::text`] has made of it.
+    pub(super) fn shortened_items(&self, text: &str) -> usize {
+        self.0.iter().skip(1).filter(|item| !text.contains(&item.body.render(usize::MAX))).count()
+    }
+
     /// From a text that was saved with a check. One without any label is an answer.
     pub fn read(text: &str) -> Self {
         #[expect(clippy::expect_used, reason = "the pattern is a constant that the tests use")]

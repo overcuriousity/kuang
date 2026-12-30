@@ -241,6 +241,25 @@ async fn the_likeliest_answer_counts_unless_a_threshold_was_measured_for_this_wo
     assert!(f.language.requests().is_empty());
 }
 
+/// Two memories are better than a wrong one.
+#[tokio::test]
+async fn a_tie_between_relations_counts_as_different() {
+    let f = Fixture::new().await;
+    for (first, second, both, different, expected) in [
+        (0.4, 0.1, 0.1, 0.4, "different"),
+        (0.4, 0.4, 0.1, 0.1, "different"),
+        (0.1, 0.4, 0.4, 0.1, "different"),
+        (0.4, 0.2, 0.2, 0.2, "first_says_all"),
+        (0.2, 0.2, 0.4, 0.2, "both_needed"),
+    ] {
+        let of: Map<String, Value> =
+            RELATIONS.into_iter().map(String::from).zip([first, second, both, different].map(Value::from)).collect();
+        f.gives(move |_| of.clone().into());
+        let decided = f.decider().ask("text", &[about(Relation, "")], LIMIT).await;
+        assert_eq!(answers(&decided), [Some(expected)], "{first} {second} {both} {different}");
+    }
+}
+
 #[tokio::test]
 async fn a_slow_decision_model_leaves_half_of_the_limit_to_the_language_model() {
     let f = Fixture::new().await;

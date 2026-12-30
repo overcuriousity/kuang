@@ -324,7 +324,7 @@ impl Wordings {
                 let path = dir.join("checks").join(format!("{question}.txt"));
                 let answers = if question == Question::Objective { question.answers() } else { &[] };
                 let choices: Vec<&str> = answers.iter().map(|answer| answer.as_str()).collect();
-                Ok((question, Wording::load(&path, question.wording(), &choices)?))
+                Ok((question, Wording::load(&path, question.wording(), &choices, FORM)?))
             })
             .collect::<Result<_, Error>>()?;
         Ok(Self { judge, questions })
@@ -357,10 +357,11 @@ impl Wordings {
 }
 
 impl Wording {
-    /// The text has a line for each of `answers`, which are none for a question with yes or no.
-    pub(super) fn load(path: &Path, built_in: &str, answers: &[&str]) -> Result<Self, Error> {
+    /// The text has a line for each of `answers`, which are none for a question with yes or no. `form` is that of what
+    /// is shown with it.
+    pub(super) fn load(path: &Path, built_in: &str, answers: &[&str], form: u32) -> Result<Self, Error> {
         let text = read(path, built_in)?;
-        let hash = sha256(format!("evidence {FORM}\n{text}").as_bytes())[..16].to_owned();
+        let hash = sha256(format!("evidence {form}\n{text}").as_bytes())[..16].to_owned();
         let mut instructions: Vec<&str> = text.lines().collect();
         let mut choices = Vec::new();
         for answer in answers {
