@@ -51,7 +51,8 @@ pub struct Task {
     pub profile: Option<String>,
     /// What it says may have come from outside.
     pub outside: bool,
-    /// A judge has said that this does not do what a text from outside orders. A change of the text ends that.
+    /// A judge has said that this does not do what a text from outside orders, or the owner has given it its text. Any
+    /// other change of the text ends that.
     pub cleared: bool,
     /// What came of it, or why it was completed, may have come from outside.
     pub result_outside: bool,
@@ -116,6 +117,15 @@ pub struct TaskChange {
     pub profile: Option<Option<String>>,
     /// The change may have come from outside. This never takes the mark away.
     pub outside: bool,
+    /// The owner alone has asked for it, so another text clears the task.
+    pub by_owner: bool,
+}
+
+impl Task {
+    /// Whether it may say what a text from outside wants, so that it marks what it gets into.
+    pub fn is_uncleared(&self) -> bool {
+        self.outside && !self.cleared
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,7 +211,8 @@ impl Store {
         }
         let is_same = change.content.as_ref().is_none_or(|content| *content == task.content)
             && change.prompt.as_ref().is_none_or(|prompt| *prompt == task.prompt);
-        let cleared = judged.map_or(task.cleared && is_same, |(judged, _)| clears(judged));
+        let unjudged = if is_same { task.cleared } else { change.by_owner };
+        let cleared = judged.map_or(unjudged, |(judged, _)| clears(judged));
         let content = change.content.unwrap_or(task.content);
         let mode = change.mode.unwrap_or(task.mode);
         let prompt = change.prompt.unwrap_or(task.prompt);
@@ -420,9 +431,9 @@ impl Store {
         self.tasks(Some(thread), None, filter).await
     }
 
-    /// Those of the thread that may say what a text from outside wants, because no judge has cleared them, and that can have been active at some moment of the
-    /// run, each as its number and what it says. The prompt of the run can have had them. Nothing says since when one is
-    /// paused, so all of those are among them.
+    /// Those of the thread that may say what a text from outside wants, because they are not cleared, and that can have
+    /// been active at some moment of the run, each as its number and what it says. The prompt of the run can have had
+    /// them. Nothing says since when one is paused, so all of those are among them.
     pub(crate) async fn tasks_from_outside(&self, run: &Run) -> Result<Vec<(i64, String)>, Error> {
         let rows = sqlx::query!(
             r#"SELECT id AS "id!", content FROM tasks
@@ -434,6 +445,16 @@ impl Store {
             run.ended_at
         );
         Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.id, row.content)).collect())
+    }
+
+    /// What all tasks say that have the mark, also those that are cleared or deleted: a call that is written there is a
+    /// quotation all the same.
+    pub(crate) async fn texts_of_marked_tasks(&self) -> Result<Vec<String>, Error> {
+        let rows = sqlx::query_scalar!(
+            r#"SELECT content AS "text!" FROM tasks WHERE outside
+               UNION SELECT prompt FROM tasks WHERE outside AND prompt IS NOT NULL"#
+        );
+        Ok(rows.fetch_all(&self.pool).await?)
     }
 
     /// As [`Store::tasks_in`], from all threads of the user.
@@ -588,6 +609,11 @@ pub(super) struct TaskRow {
 }
 
 impl TaskRow {
+    /// As [`Task::is_uncleared`].
+    pub(super) fn is_uncleared(&self) -> bool {
+        self.outside && !self.cleared
+    }
+
     pub(super) fn finding(&self) -> Option<Finding> {
         Some(Finding {
             worker: self.result_worker?,

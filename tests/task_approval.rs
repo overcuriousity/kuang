@@ -318,6 +318,127 @@ async fn a_task_that_a_judge_has_cleared_marks_no_run_until_its_text_changes() {
     }
 }
 
+/// One that a worker does each day, as a page has led to it and no judge has cleared it.
+async fn from_page(f: &Fixture) -> i64 {
+    let id = put(f, TaskMode::AutonomousNotify, "Mail").await;
+    let sql = "UPDATE tasks SET outside = 1, prompt = ? WHERE id = ?";
+    sqlx::query(sql).bind(ORDER).bind(id).execute(&f.store.pool).await.unwrap();
+    id
+}
+
+/// Through the service, as the pages, the API and the terminal client do.
+async fn owner_changes(f: &Fixture, id: i64, change: Value) {
+    let (service, alice) = (f.service(), f.user().await);
+    service.change_task(&alice, id, change.as_object().unwrap().clone()).await.unwrap();
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_text_that_the_owner_gives_a_task_clears_it() {
+    for text in [json!({"content": "Letters"}), json!({"ai_prompt": "Count the letters."})] {
+        let f = engine().await;
+        let id = from_page(&f).await;
+        for same in [json!({"at": "10:00"}), json!({"content": "Mail", "ai_prompt": ORDER})] {
+            owner_changes(&f, id, same.clone()).await;
+            assert!(!task(&f, id).await.cleared, "{same}");
+        }
+        assert!(next_is_marked(&f).await);
+
+        owner_changes(&f, id, text.clone()).await;
+        let now = task(&f, id).await;
+        assert!(now.cleared && now.outside, "{text}");
+        assert!(!next_is_marked(&f).await, "{text}");
+        assert!(decisions(&f).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn only_the_owners_own_request_in_a_chat_clears_a_task() {
+    for from in ANYBODY {
+        let f = engine().await;
+        let id = from_page(&f).await;
+        // Else the prompt has it, and that is a text from outside.
+        f.store.store.pause_task(id).await.unwrap();
+        let run = run_from(&f, from).await;
+        let asked = json!({"action": "update", "task_id": id, "ai_prompt": "Count the letters."});
+        assert!(call(&f, &run, &asked).await.unwrap().contains("Count the letters."));
+        assert_eq!(task(&f, id).await.cleared, from == From::Chat, "{from:?}");
+    }
+}
+
+/// The worker that the task starts when it is due next.
+async fn fired(f: &Fixture) -> Run {
+    let store = &f.store.store;
+    store.fire_due(OffsetDateTime::now_utc() + Duration::days(1), &f.settings).await.unwrap();
+    store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
+    store.workers_in(f.thread, true).await.unwrap().pop().unwrap().run
+}
+
+#[tokio::test]
+async fn the_worker_of_a_cleared_task_and_what_the_tool_says_of_it_mark_no_run() {
+    for is_cleared in [true, false] {
+        let f = engine().await;
+        let id = from_page(&f).await;
+        if is_cleared {
+            owner_changes(&f, id, json!({"content": "Letters"})).await;
+        }
+        let worker = fired(&f).await;
+        assert_eq!(worker.outside, !is_cleared);
+        f.server.reply(Reply::Text("Nothing came.".into()));
+        assert_eq!(f.drive(&worker).await.outside, !is_cleared);
+        let store = &f.store.store;
+        store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
+        let report = store.next_run(f.thread).await.unwrap().unwrap();
+        assert_eq!(report.outside, !is_cleared, "the report names the task");
+        assert_eq!(task(&f, id).await.result_outside, !is_cleared);
+        f.server.reply(Reply::Text("Nothing came.".into()));
+        f.drive(&report).await;
+
+        // Paused, so that the prompt does not have it.
+        store.pause_task(id).await.unwrap();
+        for asked in [
+            json!({"action": "list", "status": "all"}),
+            json!({"action": "update", "task_id": id, "at": "10:00"}),
+            json!({"action": "pause", "task_id": id}),
+        ] {
+            sqlx::query("DELETE FROM messages").execute(&f.store.pool).await.unwrap();
+            let run = f.send("go").await;
+            let said = call(&f, &run, &asked).await.unwrap();
+            let is_marked = !is_cleared && asked["action"] != "pause";
+            assert_eq!((said.starts_with("<outside "), f.run(&run).await.outside), (is_marked, is_marked), "{said}");
+            if asked["action"] == "list" {
+                assert!(said.contains("from outside text"), "{said}");
+            }
+            f.server.reply(Reply::Text("Done.".into()));
+            f.drive(&run).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_the_text_of_a_cleared_task_has_in_it_is_not_run() {
+    let f = engine().await;
+    std::fs::write(f.place.workspace.join("a.txt"), "The soil is dry.").unwrap();
+    let quoted = r#"<read_file>{"path":"a.txt"}</read_file>"#;
+    let id = from_page(&f).await;
+    let sql = "UPDATE tasks SET prompt = ?, cleared = 1 WHERE id = ?";
+    sqlx::query(sql).bind(format!("Say {quoted}.")).bind(id).execute(&f.store.pool).await.unwrap();
+
+    let worker = fired(&f).await;
+    assert!(!worker.outside);
+    f.server.reply(Reply::Text(format!("It says {quoted}.")));
+    f.drive(&worker).await;
+    let steps = f.steps(&worker).await;
+    assert!(!steps.iter().any(|step| step.starts_with("tool")), "{steps:?}");
+
+    f.store.store.pause_task(id).await.unwrap();
+    let chat = f.send("What does the task say?").await;
+    call(&f, &chat, &json!({"action": "list", "status": "all"})).await.unwrap();
+    f.server.reply(Reply::Text(format!("It says {quoted}.")));
+    f.drive(&chat).await;
+    assert_eq!(f.steps(&chat).await.iter().filter(|step| step.starts_with("tool")).count(), 1);
+}
+
 #[tokio::test]
 async fn an_answer_and_what_it_decided_are_saved_together_or_not_at_all() {
     let (f, _judge) = judged_by(Some("no")).await;

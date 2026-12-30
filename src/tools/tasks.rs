@@ -103,6 +103,17 @@ enum Effect {
     Changes(Task, TaskChange),
 }
 
+/// Who has led to a change of a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum By {
+    /// Themselves, or with their own request in a chat that has nothing from outside in view.
+    Owner,
+    /// A worker, or a run that nobody has asked for.
+    Work,
+    /// Maybe a text from outside.
+    Outside,
+}
+
 impl Asked {
     /// The sentence of an `Err` is for whoever wrote the arguments.
     pub fn read(args: &Map<String, Value>, now: OffsetDateTime, timezone: &str) -> Result<Self, String> {
@@ -215,6 +226,7 @@ impl Edit {
             prompt,
             profile,
             outside: false,
+            by_owner: false,
         })
     }
 }
@@ -534,7 +546,7 @@ impl Toolbox {
     pub(crate) async fn change_for_user(&self, task: &Task, args: Map<String, Value>) -> Result<(), Refusal> {
         let now = OffsetDateTime::now_utc();
         match self.read_for_user("update", Some(task.id), args, now)? {
-            Asked::To(_, act) => self.apply(task, act, false, None, now).await.map(drop),
+            Asked::To(_, act) => self.apply(task, act, By::Owner, None, now).await.map(drop),
             Asked::Add(_) | Asked::List(_) => Err(Error::Impossible.into()),
         }
     }
@@ -603,7 +615,14 @@ impl Toolbox {
     ) -> Result<ToolOutput, Refusal> {
         let task = self.task_in(thread, id, act == Act::Delete).await?;
         let judged = judged.map(|judged| (judged, caller.run));
-        self.apply(&task, act, caller.outside, judged, caller.said_at).await
+        let by = if caller.outside {
+            By::Outside
+        } else if led_by(&self.store.run(caller.run).await?).is_none() {
+            By::Owner
+        } else {
+            By::Work
+        };
+        self.apply(&task, act, by, judged, caller.said_at).await
     }
 
     /// The task of this number, if it belongs to the chat thread.
@@ -625,13 +644,13 @@ impl Toolbox {
         Ok(change)
     }
 
-    /// Does this to a task that the one who asks may change. `outside`: what is asked for may have come from outside.
-    /// `judged` is what a judge has said about it, and in which run. The times in it count from `said_at`.
+    /// Does this to a task that the one who asks may change. `judged` is what a judge has said about it, and in which run.
+    /// The times in it count from `said_at`.
     pub(crate) async fn apply(
         &self,
         task: &Task,
         act: Act,
-        outside: bool,
+        by: By,
         judged: Option<(&Judged, i64)>,
         said_at: OffsetDateTime,
     ) -> Result<ToolOutput, Refusal> {
@@ -652,13 +671,14 @@ impl Toolbox {
             (_, TaskStatus::Completed | TaskStatus::Deleted) => {
                 return Err(completed(id));
             }
-            (Act::Complete(reason), _) => ("Completed", store.complete_task(id, &reason, outside).await?),
+            (Act::Complete(reason), _) => ("Completed", store.complete_task(id, &reason, by == By::Outside).await?),
             (Act::Pause, TaskStatus::Paused) => return already("is paused"),
             (Act::Pause, TaskStatus::Active) => ("Paused", store.pause_task(id).await?),
             (Act::Resume, TaskStatus::Active) => return already("is active"),
             (Act::Resume, TaskStatus::Paused) => ("Resumed", store.resume_task(id, judged, now, timezone).await?),
             (Act::Update(edit), _) => {
-                let change = TaskChange { outside, ..self.usable_change(edit, task, said_at)? };
+                let (outside, by_owner) = (by == By::Outside, by == By::Owner);
+                let change = TaskChange { outside, by_owner, ..self.usable_change(edit, task, said_at)? };
                 effect = effects(&change, task);
                 ("Changed", store.change_task(id, change, judged, now, timezone).await?)
             }
@@ -794,11 +814,11 @@ fn not_away(name: &str, what: &str) -> String {
     format!("{name} cannot be {what}; leave it out to keep it{instead}.")
 }
 
-/// The text of a task may have been written with outside content in view.
+/// Marked if the text of the task may say what a text from outside wants.
 fn said(verb: &str, task: &Task, standing: &str) -> ToolOutput {
     let content = quoted(&task.content);
     let text = format!("{verb} task {}: {}{standing}.", task.id, content.trim_end_matches('.'));
-    ToolOutput { text, ok: true, outside: task.outside, file: None }
+    ToolOutput { text, ok: true, outside: task.is_uncleared(), file: None }
 }
 
 /// What a change does besides what [`said`] shows of the task.
@@ -869,7 +889,7 @@ pub(crate) fn list(mut tasks: Vec<Task>, filter: TaskFilter, timezone: &str, tex
     ToolOutput {
         text: shorten(&text, MAX_CHARS),
         ok: true,
-        outside: tasks.iter().any(|task| task.outside || task.result_outside),
+        outside: tasks.iter().any(|task| task.is_uncleared() || task.result_outside),
         file: None,
     }
 }

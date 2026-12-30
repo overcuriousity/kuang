@@ -328,7 +328,7 @@ pub struct TaskList {
     pub text: String,
     /// What those tasks say that may have been written with outside content in view, as it is shown and as it was saved.
     pub outside: Vec<String>,
-    /// No judge has cleared one of those, so what the run writes can repeat an order from outside.
+    /// One of those is not cleared, so what the run writes can repeat an order from outside.
     pub is_uncleared: bool,
 }
 
@@ -358,7 +358,7 @@ impl TaskList {
         if tasks.len() > shown.len() {
             text.push_str(&format!("\n… and {} more; use task with action list.", tasks.len() - shown.len()));
         }
-        let is_uncleared = shown.iter().any(|task| task.outside && !task.cleared);
+        let is_uncleared = shown.iter().any(Task::is_uncleared);
         Some(Self { text, outside, is_uncleared })
     }
 }

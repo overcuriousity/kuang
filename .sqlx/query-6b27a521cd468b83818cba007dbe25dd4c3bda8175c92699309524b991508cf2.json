@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE tasks SET last_result = ?, result_worker = CASE ? WHEN 'done' THEN ? END,\n                            result_outside = ? OR (reason IS NOT NULL AND result_outside),\n                            failures = CASE ? WHEN 'done' THEN 0 WHEN 'cancelled' THEN failures ELSE failures + 1 END\n           WHERE id = ?\n           RETURNING id AS \"id!\", thread_id, content, mode AS \"mode: TaskMode\",\n                     outside AS \"outside: bool\", status AS \"status: TaskStatus\"",
+  "query": "UPDATE tasks SET status = 'paused', reason = ?, next_at = NULL WHERE id = ? AND status = 'active'\n           RETURNING id AS \"id!\", thread_id, content, mode AS \"mode: TaskMode\", outside AND NOT cleared AS \"outside!: bool\",\n                     status AS \"status: TaskStatus\"",
   "describe": {
     "columns": [
       {
@@ -48,15 +48,10 @@
         }
       },
       {
-        "name": "outside: bool",
+        "name": "outside!: bool",
         "ordinal": 4,
         "type_info": "Integer",
-        "origin": {
-          "Table": {
-            "table": "tasks",
-            "name": "outside"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "name": "status: TaskStatus",
@@ -71,7 +66,7 @@
       }
     ],
     "parameters": {
-      "Right": 6
+      "Right": 2
     },
     "nullable": [
       false,
@@ -82,5 +77,5 @@
       false
     ]
   },
-  "hash": "c3ac249222e3ed75faf08eb43640f098b8053456c21616ba3033c68468e97510"
+  "hash": "6b27a521cd468b83818cba007dbe25dd4c3bda8175c92699309524b991508cf2"
 }
