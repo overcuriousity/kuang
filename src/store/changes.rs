@@ -9,7 +9,7 @@ use sqlx::types::Json;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::{Store, memories, skills, tasks};
+use super::{Store, memories, skills, sources, tasks};
 use crate::error::Error;
 
 /// Who made something, and who changed it.
@@ -73,6 +73,8 @@ pub enum Kind {
     Version,
     /// Only what a judge or a loop has done with it by itself.
     Task,
+    /// How strict saving from a source is. Only a loop changes that.
+    Source,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -157,6 +159,7 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
             Kind::Skill => skills::set_standing(db, *item, after).await?,
             Kind::Version => skills::set_version_standing(db, *item, after).await?,
             Kind::Task => tasks::set_standing(db, *item, after).await?,
+            Kind::Source => sources::set_standing(db, *item, after, now).await?,
         }
         let (before, after) = (before.as_ref().map(Json), Json(after));
         sqlx::query!(
@@ -176,7 +179,7 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
             Kind::Memory => memories::check_alone(db, changed).await?,
             Kind::Skill => skills::check_in_use(db, changed.item).await?,
             // Whatever takes one back that is in use changes its skill too.
-            Kind::Version | Kind::Task => {}
+            Kind::Version | Kind::Task | Kind::Source => {}
         }
     }
     Ok(id)
@@ -186,6 +189,7 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Area {
+    /// With how strict saving them is.
     Memories,
     /// With their versions.
     Skills,
@@ -195,7 +199,7 @@ pub enum Area {
 impl Area {
     fn kinds(self) -> &'static [&'static str] {
         match self {
-            Self::Memories => &["memory"],
+            Self::Memories => &["memory", "source"],
             Self::Skills => &["skill", "version"],
             Self::Tasks => &["task"],
         }
@@ -214,7 +218,7 @@ impl Change {
     /// Of all that is in it.
     pub fn area(&self) -> Area {
         match self.items.first().map(|changed| changed.kind) {
-            Some(Kind::Memory) => Area::Memories,
+            Some(Kind::Memory | Kind::Source) => Area::Memories,
             Some(Kind::Task) => Area::Tasks,
             Some(Kind::Skill | Kind::Version) | None => Area::Skills,
         }
@@ -402,6 +406,7 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime, timez
             Kind::Skill => skills::standing(db, item).await?,
             Kind::Version => skills::version_standing(db, item).await?,
             Kind::Task => tasks::standing(db, item).await?,
+            Kind::Source => sources::standing(db, item).await?,
         };
         let was_left = before.as_ref() == Some(&after);
         let in_place = match &present {
@@ -422,8 +427,9 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime, timez
             (Some(before), Kind::Skill) => skills::brought_back(db, item, before).await?,
             (Some(before), Kind::Version) => skills::version_brought_back(&before, &after)?,
             (Some(before), Kind::Task) => tasks::brought_back(&before, &after, &present)?,
-            // No change of the log adds a task.
-            (None, Kind::Task) => return Err(Error::Impossible),
+            (Some(before), Kind::Source) => before,
+            // No change of the log adds one of these.
+            (None, Kind::Task | Kind::Source) => return Err(Error::Impossible),
             (None, Kind::Memory) => memories::taken_back(&after)?,
             (None, Kind::Skill) => skills::taken_back()?,
             (None, Kind::Version) => skills::version_taken_back(&after)?,
@@ -457,7 +463,7 @@ fn is_in_place(kind: Kind, before: Option<&Value>, after: &Value, present: &Valu
     let was_rejected = match kind {
         Kind::Memory => memories::rejected_since(after, present)?,
         Kind::Version => skills::rejected_since(after, present)?,
-        Kind::Skill | Kind::Task => false,
+        Kind::Skill | Kind::Task | Kind::Source => false,
     };
     Ok(present == after || was_rejected)
 }

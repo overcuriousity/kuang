@@ -266,7 +266,7 @@ impl Item {
             Self { task: Some(task), .. } => format!("task {task}"),
             Self { skill: Some(skill), version: Some(version), .. } => format!("version {version} of {skill}"),
             Self { skill: Some(skill), .. } => format!("skill {skill}"),
-            _ => String::new(),
+            _ => "how strict saving is".to_owned(),
         };
         let from = self.source.as_ref().filter(|_| self.outside).map(|source| format!(" ({})", origin(source, true)));
         let text = self.text.as_ref().map(|text| format!(": {text}")).unwrap_or_default();

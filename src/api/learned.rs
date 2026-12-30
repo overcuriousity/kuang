@@ -324,7 +324,7 @@ struct ItemView {
     task: Option<i64>,
     /// What a worker was to do for that task before a change that has rewritten it.
     before: Option<String>,
-    /// A memory, the summary of a version, or what a task says.
+    /// A memory, the summary of a version, what a task says, or how strict saving from a source is.
     text: Option<String>,
     /// Where it was written. Of a skill, the version in use, like what follows.
     source: Option<Source>,
@@ -364,6 +364,9 @@ impl From<Touched> for ItemView {
                 text: Some(memory.content),
                 ..of(Kind::Memory, Some(memory.source), memory.outside, memory.run_id)
             },
+            Touched::Source(strictness) => {
+                Self { text: Some(strictness.told()), ..of(Kind::Source, Some(strictness.source), false, None) }
+            }
             Touched::Task(task, before) => Self {
                 task: Some(task.id),
                 before,

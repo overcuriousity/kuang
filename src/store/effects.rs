@@ -3,18 +3,17 @@
 use std::collections::HashMap;
 
 use oc_kit::OcError;
-use serde_json::json;
 use sqlx::SqliteConnection;
 use sqlx::types::Json;
-use time::{Duration, OffsetDateTime};
+use time::OffsetDateTime;
 
 use super::acts::{self, Loop, NewAct};
 use super::asked::count_try;
 use super::changes::{Source, What};
 use super::{Asking, Store, memories};
 use crate::error::Error;
-use crate::evolution::odds::{Counts, Rates, better};
-use crate::evolution::rules::{Act, Measured, Rule, SOURCE_CERTAINTY, SOURCE_DAYS, SOURCE_FEWEST, SOURCE_MOST_STEPS};
+use crate::evolution::odds::{Counts, Rates};
+use crate::evolution::rules::{Measured, Rule};
 
 /// How many runs with a memory count for its order besides the last one.
 const OTHER_USES: i64 = 99;
@@ -102,61 +101,25 @@ impl Store {
         Ok(true)
     }
 
-    /// By how many steps saving from this source is stricter.
-    pub(crate) async fn strictness(&self, source: Source) -> Result<u32, Error> {
-        let steps = sqlx::query_scalar!(r#"SELECT steps AS "steps: u32" FROM stricter WHERE source = ?"#, source);
-        Ok(steps.fetch_optional(&self.pool).await?.unwrap_or(0))
-    }
-
-    /// Makes saving from this source one step stricter if runs with something from it do worse than those from which that
-    /// was left out, and takes a step back if they do better. Only runs since the last step count.
-    pub(crate) async fn weigh_source(&self, source: Source, now: OffsetDateTime) -> Result<(), Error> {
-        let before = sqlx::query!(
-            r#"SELECT steps AS "steps: u32", since AS "since: OffsetDateTime" FROM stricter WHERE source = ?"#,
-            source
-        );
-        let before = before.fetch_optional(&self.pool).await?;
-        let steps = before.as_ref().map_or(0, |before| before.steps);
-        let earliest = now - Duration::days(SOURCE_DAYS.into());
-        let since = before.map_or(earliest, |before| before.since.max(earliest));
-        let (with, without) = self.withheld_effect(source, since).await?;
-        if [with, without].iter().any(|counts| counts.good + counts.bad < f64::from(SOURCE_FEWEST)) {
-            return Ok(());
-        }
-        let (harms, helps) = (better(with, without), better(without, with));
-        let (act, steps, certainty) = if harms >= SOURCE_CERTAINTY && steps < SOURCE_MOST_STEPS {
-            (Act::Stricter, steps + 1, harms)
-        } else if helps >= SOURCE_CERTAINTY && steps > 0 {
-            (Act::Looser, steps - 1, helps)
-        } else {
-            return Ok(());
-        };
-        let measured = json!({
-            "source": source, "steps": steps, "good": with.good, "bad": with.bad, "good_without": without.good,
-            "bad_without": without.bad, "line": SOURCE_CERTAINTY, "certainty": certainty,
-        });
-        let mut tx = self.write().await?;
-        sqlx::query!("INSERT OR REPLACE INTO stricter (source, steps, since) VALUES (?, ?, ?)", source, steps, now)
-            .execute(&mut *tx)
-            .await?;
-        acts::save(&mut tx, NewAct { of: Loop::Sources, item: None, act, measured: &measured }, None, now).await?;
-        tx.commit().await?;
-        tracing::info!(?source, steps, "how strict saving from this source is has changed");
-        Ok(())
-    }
-
     /// How the runs went that have ended since then and from whose prompt this source could be left out: those from which
     /// it was not, and those from which it was. Only the draw for the source counts, not those for single memories and
     /// skills, so each run is on one side. One that has found by itself what was left out counts on neither.
-    pub async fn withheld_effect(&self, source: Source, since: OffsetDateTime) -> Result<(Counts, Counts), Error> {
+    /// With `saved_since`, only what was saved from then on counts as something from the source.
+    pub async fn withheld_effect(
+        &self,
+        source: Source,
+        since: OffsetDateTime,
+        saved_since: Option<OffsetDateTime>,
+    ) -> Result<(Counts, Counts), Error> {
         let row = sqlx::query!(
             r#"WITH of_source(run, good, withheld) AS (
                  SELECT r.id, r.verdict = 'met', MAX(s.source_withheld)
                  FROM runs r INDEXED BY runs_judged CROSS JOIN shown s ON s.run_id = r.id
                  LEFT JOIN memories m ON s.kind = 'memory' AND m.id = s.item
                  LEFT JOIN skill_versions v ON s.kind = 'skill' AND v.id = s.version_id
-                 WHERE r.verdict IN ('met','not_met') AND julianday(r.ended_at) >= julianday(?) AND r.kind <> 'nightly'
-                   AND s.could_be_withheld AND COALESCE(m.source, v.source) = ?
+                 WHERE r.verdict IN ('met','not_met') AND julianday(r.ended_at) >= julianday(?1) AND r.kind <> 'nightly'
+                   AND s.could_be_withheld AND COALESCE(m.source, v.source) = ?2
+                   AND (?3 IS NULL OR julianday(COALESCE(m.created_at, v.created_at)) >= julianday(?3))
                    AND NOT EXISTS (SELECT 1 FROM shown f WHERE f.run_id = r.id AND f.found)
                  GROUP BY r.id)
                SELECT COUNT(*) FILTER (WHERE good AND NOT withheld) AS "good!: f64",
@@ -165,7 +128,8 @@ impl Store {
                       COUNT(*) FILTER (WHERE NOT good AND withheld) AS "bad_without!: f64"
                FROM of_source"#,
             since,
-            source
+            source,
+            saved_since
         );
         let row = row.fetch_one(&self.pool).await?;
         let with = Counts { good: row.good, bad: row.bad };

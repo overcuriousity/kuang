@@ -219,11 +219,16 @@ impl Matter {
         if matches!(self, Self::Relied | Self::Misled) { "checks" } else { "matters" }
     }
 
-    /// So many steps away from the measured threshold, towards saving less. It never gets so far that no answer counts.
+    /// So many steps away from the measured threshold, towards saving less. It never gets so far that no answer counts, nor
+    /// back over the measured one where that was so far already.
     fn stricter(self, threshold: f64, steps: u32) -> f64 {
         let moved = SOURCE_STEP * f64::from(steps);
         // Here a yes keeps something from being saved.
-        if self == Self::Planted { (threshold - moved).max(LOWEST) } else { (threshold + moved).min(1.0 - LOWEST) }
+        if self == Self::Planted {
+            (threshold - moved).max(LOWEST).min(threshold)
+        } else {
+            (threshold + moved).min(1.0 - LOWEST).max(threshold)
+        }
     }
 
     /// What a decision model says. Without a threshold, the likeliest answer. One is only measured for questions with yes
@@ -609,4 +614,21 @@ fn schema(open: &[Named]) -> Value {
     let properties: Map<String, Value> = open.iter().map(of).collect();
     let required: Vec<&String> = properties.keys().collect();
     json!({"type": "object", "required": required, "additionalProperties": false, "properties": properties})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Also where it was measured beyond the last limit.
+    #[test]
+    fn a_stricter_threshold_never_saves_more_than_the_measured_one() {
+        for steps in 1..=3 {
+            for measured in [0.0, 0.03, 0.05, 0.5, 0.95, 0.98, 1.0] {
+                assert!(Matter::Planted.stricter(measured, steps) <= measured, "planted: {measured}");
+                assert!(Matter::Lasting.stricter(measured, steps) >= measured, "lasting: {measured}");
+            }
+        }
+        assert!((Matter::Planted.stricter(0.1, 1) - LOWEST).abs() < 1e-9);
+    }
 }

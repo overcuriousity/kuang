@@ -97,6 +97,9 @@ pub const SOURCE_FEWEST: u32 = 4;
 /// The runs of so many days are compared.
 pub const SOURCE_DAYS: u32 = 28;
 
+/// A source rests for so many days after a step, so that enough is saved by the new threshold to be compared.
+pub const SOURCE_STEP_REST_DAYS: u32 = 7;
+
 /// How often they are.
 pub const SOURCE_REST_HOURS: u32 = 24;
 

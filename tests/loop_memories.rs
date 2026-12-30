@@ -12,7 +12,8 @@ use kuang::evolution::loops::memories::{Memories, Sources};
 use kuang::llm::{NamedBackend, Pool};
 use kuang::memory::harvest::{Harvest, HarvestParts};
 use kuang::memory::librarian::{Did, Job};
-use kuang::store::changes::{Source, Undone, What};
+use kuang::service::learned::Touched;
+use kuang::store::changes::{Area, Source, Undone, What};
 use kuang::store::memories::{Added, MemoryState, NewMemory};
 use kuang::store::{RunStatus, Verdict, VerdictSource};
 use kuang::tools::redact::Redactor;
@@ -250,7 +251,7 @@ async fn a_source_whose_memories_harm_gets_a_stricter_threshold_and_loses_it_aga
     assert_eq!(strictness(&f).await, [("harvest".to_owned(), 1)]);
     let acted = acts(&f).await;
     let (of, item, act, measured, change) = &acted[0];
-    assert_eq!((of.as_str(), *item, act.as_str(), *change), ("sources", None, "stricter", None));
+    assert_eq!((of.as_str(), item.is_some(), act.as_str(), change.is_some()), ("sources", true, "stricter", true));
     assert_eq!(
         (&measured["source"], &measured["steps"], &measured["line"]),
         (&json!("harvest"), &json!(1), &json!(0.9))
@@ -259,26 +260,108 @@ async fn a_source_whose_memories_harm_gets_a_stricter_threshold_and_loses_it_aga
     assert_eq!(counts, [0.0, 8.0, 7.0, 1.0]);
     assert!(measured["certainty"].as_f64().unwrap() > 0.9);
 
-    // The same runs do not count twice.
+    // The same runs do not count twice, and nothing does that was saved before.
+    a_week_later(&f).await;
+    saved_long_ago(&f).await;
+    weigh().await;
+    compared(&f, memory, false, 8, 0).await;
+    compared(&f, memory, true, 1, 7).await;
     weigh().await;
     assert_eq!((strictness(&f).await[0].1, acts(&f).await.len()), (1, 1));
 
+    let memory = put(&f, "The user has a cat.", Source::Harvest).await;
     compared(&f, memory, false, 8, 0).await;
     compared(&f, memory, true, 1, 7).await;
     weigh().await;
     assert_eq!((strictness(&f).await[0].1, acts(&f).await[1].2.as_str()), (0, "looser"));
     // It is never less strict than it was measured.
+    a_week_later(&f).await;
+    saved_long_ago(&f).await;
+    let memory = put(&f, "The user has a bird.", Source::Harvest).await;
     compared(&f, memory, false, 8, 0).await;
     compared(&f, memory, true, 1, 7).await;
     weigh().await;
     assert_eq!((strictness(&f).await[0].1, acts(&f).await.len()), (0, 2));
 }
 
+/// As if the last step of each source had been eight days ago.
+async fn a_week_later(f: &Fixture) {
+    let since = now() - time::Duration::days(8);
+    sqlx::query("UPDATE stricter SET since = ?").bind(since).execute(&f.store.pool).await.unwrap();
+}
+
+/// All memories that are there.
+async fn saved_long_ago(f: &Fixture) {
+    sqlx::query("UPDATE memories SET created_at = '2026-01-01T00:00:00Z'").execute(&f.store.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_source_rests_for_a_week_after_a_step() {
+    let f = engine_with(|_| {}).await;
+    let weigh = async || Sources::new(f.store.store.clone()).next(now()).await.unwrap();
+    for (steps, content) in [(1, "The user has a boat."), (1, "The user has a dog.")] {
+        let memory = put(&f, content, Source::Harvest).await;
+        compared(&f, memory, false, 0, 8).await;
+        compared(&f, memory, true, 8, 0).await;
+        weigh().await;
+        assert_eq!(strictness(&f).await, [("harvest".to_owned(), steps)]);
+    }
+    a_week_later(&f).await;
+    weigh().await;
+    assert_eq!(strictness(&f).await, [("harvest".to_owned(), 2)]);
+}
+
+#[tokio::test]
+async fn a_step_of_a_source_is_in_the_log_and_is_undone_there() {
+    let f = engine_with(|_| {}).await;
+    let store = &f.store.store;
+    let weigh = async || Sources::new(store.clone()).next(now()).await.unwrap();
+    let mut changes = Vec::new();
+    for content in ["The user has a boat.", "The user has a dog."] {
+        let memory = put(&f, content, Source::Harvest).await;
+        compared(&f, memory, false, 0, 8).await;
+        compared(&f, memory, true, 8, 0).await;
+        a_week_later(&f).await;
+        weigh().await;
+        let change = store.changes_in(Area::Memories, 1, None).await.unwrap().remove(0);
+        assert_eq!((change.what, change.by), (What::Edited, Source::Regulator));
+        changes.push(change);
+    }
+    let steps = changes.iter().map(|c| (c.items[0].before.clone(), c.items[0].after.clone())).collect::<Vec<_>>();
+    let of = |steps: u32| json!({"steps": steps});
+    assert_eq!(steps, [(Some(of(0)), of(1)), (Some(of(1)), of(2))]);
+    let [first, second] = [changes[0].id, changes[1].id];
+    assert_eq!(acts(&f).await.iter().map(|act| act.4).collect::<Vec<_>>(), [Some(first), Some(second)]);
+
+    let (logged, _) = f.service().changes(&f.user().await, Some(Area::Memories), None).await.unwrap();
+    let told: Vec<String> = logged
+        .iter()
+        .flat_map(|logged| &logged.items)
+        .filter_map(|item| if let Touched::Source(strictness) = item { Some(strictness.told()) } else { None })
+        .collect();
+    let of =
+        |steps: &str| format!("It saves less from finished conversations than before: {steps} stricter than at first.");
+    assert_eq!(told, [of("2 steps"), of("1 step")]);
+
+    assert_eq!(store.undo(first, now()).await.unwrap(), Undone::Later(second));
+    assert_eq!(store.later_changes(&[first, second]).await.unwrap(), [(first, second)].into());
+    for (change, steps) in [(second, 1), (first, 0)] {
+        assert!(matches!(store.undo(change, now()).await.unwrap(), Undone::Done(_)));
+        assert_eq!(strictness(&f).await, [("harvest".to_owned(), steps)]);
+        // What has led to it does not lead to it again.
+        a_week_later(&f).await;
+        saved_long_ago(&f).await;
+        weigh().await;
+        assert_eq!(strictness(&f).await, [("harvest".to_owned(), steps)]);
+    }
+}
+
 #[tokio::test]
 async fn a_source_gets_three_steps_at_most() {
     let f = engine_with(|_| {}).await;
-    let memory = put(&f, "The user has a boat.", Source::Worker).await;
-    for steps in [1, 2, 3, 3] {
+    for (at, steps) in [1, 2, 3, 3].into_iter().enumerate() {
+        a_week_later(&f).await;
+        let memory = put(&f, &format!("The user has {at} boats."), Source::Worker).await;
         compared(&f, memory, false, 0, 8).await;
         compared(&f, memory, true, 8, 0).await;
         Sources::new(f.store.store.clone()).next(now()).await.unwrap();

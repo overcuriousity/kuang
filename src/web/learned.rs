@@ -143,6 +143,13 @@ fn touched(items: Vec<Touched>, by: Option<i64>) -> Vec<ItemView> {
                 outside: task.outside.then(|| ("Its text", task.prompt_run.or(task.content_run))),
             }
         }
+        Touched::Source(strictness) => ItemView {
+            place: "/memories".to_owned(),
+            name: "How strict saving is".to_owned(),
+            text: visible(&strictness.told()),
+            before: None,
+            outside: None,
+        },
         Touched::Memory(memory) => ItemView {
             place: memories::place_of(memory.id),
             name: format!("Memory {}", memory.id),

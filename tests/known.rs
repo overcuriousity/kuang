@@ -379,7 +379,8 @@ async fn runs_in_which_a_source_could_be_left_out_are_compared_by_whether_it_was
     }
     possible(&f, ended(&f, "met", 1).await, "memory", harvested, true).await;
 
-    let of = async |source, days| f.store.store.withheld_effect(source, now() - Duration::days(days)).await.unwrap();
+    let of =
+        async |source, days| f.store.store.withheld_effect(source, now() - Duration::days(days), None).await.unwrap();
     let counts = |good, bad| Counts { good, bad };
     assert_eq!(of(Source::Chat, 7).await, (counts(1.0, 1.0), counts(1.0, 0.0)));
     assert_eq!(of(Source::Chat, 9).await, (counts(2.0, 1.0), counts(1.0, 0.0)));
@@ -425,7 +426,7 @@ async fn a_source_that_harms_is_told_apart_however_many_of_its_items_a_prompt_ha
                 .await
                 .unwrap();
         }
-        let (with, without) = f.store.store.withheld_effect(Source::Chat, start - Duration::HOUR).await.unwrap();
+        let (with, without) = f.store.store.withheld_effect(Source::Chat, start - Duration::HOUR, None).await.unwrap();
         let count = |of: Counts| of.good + of.bad;
         assert_eq!(count(with) + count(without), 600.0, "{items}: each run is on one side");
         assert!((15.0..=45.0).contains(&count(without)), "{items}: {without:?}");
@@ -554,7 +555,8 @@ async fn a_run_that_finds_what_was_left_out_counts_on_neither_side() {
         let judged = f.store.store.judge_run(run.id, VerdictSource::Owner, Some(Verdict::Met), None, None, now());
         judged.await.unwrap();
 
-        let (with, without) = f.store.store.withheld_effect(Source::Chat, now() - Duration::days(1)).await.unwrap();
+        let (with, without) =
+            f.store.store.withheld_effect(Source::Chat, now() - Duration::days(1), None).await.unwrap();
         let expected = Counts { good: if finds { 0.0 } else { 1.0 }, bad: 0.0 };
         assert_eq!((with, without), (Counts::default(), expected), "{asked}");
         sqlx::query("DELETE FROM shown WHERE run_id = ?").bind(run.id).execute(&f.store.pool).await.unwrap();

@@ -1,11 +1,22 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT steps AS \"steps: u32\", since AS \"since: OffsetDateTime\" FROM stricter WHERE source = ?",
+  "query": "SELECT id AS \"id!\", steps AS \"steps: u32\", since AS \"since: OffsetDateTime\" FROM stricter WHERE source = ?",
   "describe": {
     "columns": [
       {
-        "name": "steps: u32",
+        "name": "id!",
         "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "stricter",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "steps: u32",
+        "ordinal": 1,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -16,7 +27,7 @@
       },
       {
         "name": "since: OffsetDateTime",
-        "ordinal": 1,
+        "ordinal": 2,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -31,8 +42,9 @@
     },
     "nullable": [
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "047513e48608086d4c90924cc6b7ecca018878e265caa538ff9761853e934f8f"
+  "hash": "004d8f479038e2d911ee80c1daddb9c2fc749f18e0f2a243a3c41bd4840db7aa"
 }
