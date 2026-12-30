@@ -14,7 +14,7 @@ use std::hash::BuildHasher;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use support::homeserver::{Download, Homeserver, KUANG, PASSWORD, event, joined, said};
 use support::model_server::{ModelServer, Reply};
-use support::server::{ABREAST, Server, UNCHECKED, assert_at_rest, database, numbers, texts};
+use support::server::{ABREAST, LONGEST, Server, UNCHECKED, assert_at_rest, database, numbers, texts};
 
 const ALICE: &str = "@alice:test";
 const BOB: &str = "@bob:test";
@@ -34,6 +34,10 @@ const HOME: &str = "!home:test";
 const STUDY: &str = "!study:test";
 /// Which somebody else comes into while the answer is made.
 const OFFICE: &str = "!office:test";
+/// Where the first message is `/new`.
+const PORCH: &str = "!porch:test";
+/// Where a message comes that cannot be read. It is saved before all others of its sync, because it is first by name.
+const ATTIC: &str = "!attic:test";
 const GARDEN: &str = "!garden:test";
 const BOBS: &str = "!bob:test";
 
@@ -48,6 +52,10 @@ const CHOIR: &str = "Y2hvaXI=";
 const CHOIR_IN_SIGNAL: &str = "group:Y2hvaXI=";
 
 const NOT_FOR_GUESTS: &str = "plan.txt was not taken, because only the owner can send files here.";
+const ODD: &str = "I could not read a message, because it is written in a form that I do not know. Please send it again \
+                   in another way.";
+/// How long before a kill a line of Signal may have come that is lost with it. Saving takes milliseconds.
+const JUST_NOW: Duration = Duration::from_secs(2);
 /// More bytes than the short recording has in any form, and fewer than the long one.
 const BETWEEN_RECORDINGS: usize = 30_000;
 
@@ -99,7 +107,8 @@ fn model(request: &Value, homeserver: &Homeserver) -> (Duration, Reply) {
     (Duration::from_millis(60), answer)
 }
 
-const ANSWERS: [(&str, &str); 9] = [
+const ANSWERS: [(&str, &str); 10] = [
+    ("[SYSTEM EVENT] New conversation started.", "I am ready."),
     ("Hello from Matrix.", "Hello Alice, in Matrix."),
     ("Read my notes.", "I have read the notes."),
     ("Send me the report.", "That was the report."),
@@ -163,11 +172,13 @@ fn syncs() -> [Vec<(&'static str, Value)>; 4] {
             (HOME, said("$hello", ALICE, "Hello from Matrix.")),
             (STUDY, said("$count", ALICE, "Count all the stars.")),
             (OFFICE, said("$office", ALICE, "Is the office ours?")),
+            (PORCH, said("$new", ALICE, "/new")),
         ],
         vec![
             (HOME, matrix_file("notes", ALICE, "notes.txt", "Read my notes.")),
             (STUDY, event("$voice", ALICE, voice)),
             (GARDEN, event("$sum", BOB, mention)),
+            (ATTIC, event("$odd", ALICE, json!({"msgtype": "m.file", "body": "odd.txt", "url": 7}))),
         ],
         vec![(HOME, said("$report", ALICE, "Send me the report.")), (STUDY, said("$stop", ALICE, "/stop"))],
         vec![
@@ -247,6 +258,8 @@ fn expected() -> Vec<(&'static str, Vec<String>)> {
         (HOME, home.concat()),
         (STUDY, [one("Stopped."), one("The roses are watered.")].concat()),
         (OFFICE, Vec::new()),
+        (PORCH, one("I am ready.")),
+        (ATTIC, one(ODD)),
         (GARDEN, one("It is four.")),
         (BOBS, one(NOT_FOR_GUESTS)),
         (ALICE_IN_SIGNAL, signal.concat()),
@@ -289,11 +302,13 @@ struct World {
     printed: usize,
     /// How often a kill has cost what `signal-cli` had handed over and Kuang had not saved.
     lost: usize,
+    /// How long before the kill the oldest of those lines was printed.
+    oldest: Duration,
 }
 
 async fn world() -> World {
     let homeserver = Arc::new(Homeserver::start().await);
-    for room in [HOME, STUDY, OFFICE] {
+    for room in [HOME, STUDY, OFFICE, PORCH, ATTIC] {
         homeserver.room(room, &[(KUANG, "join"), (ALICE, "join")]);
     }
     homeserver.room(BOBS, &[(KUANG, "join"), (BOB, "join")]);
@@ -346,7 +361,7 @@ async fn world() -> World {
     fs::write(workspace.join("list.txt"), "Milk.\n").unwrap();
     fs::write(attachments.join("recipe.txt"), "Flour and water.\n").unwrap();
     fs::write(attachments.join("cat.wav"), recording(0.5)).unwrap();
-    World { homeserver, ears, model, signal, server, printed: 0, lost: 0 }
+    World { homeserver, ears, model, signal, server, printed: 0, lost: 0, oldest: Duration::ZERO }
 }
 
 impl World {
@@ -416,8 +431,8 @@ impl World {
     }
 
     /// What `signal-cli` has printed and Kuang has not saved is lost, because the program forgets it. So its senders
-    /// have to write it again, as they do here. It can only be the last lines.
-    async fn write_again_in_signal(&mut self, pool: &SqlitePool, about: &str) {
+    /// have to write it again, as they do here. It can only be the last lines, and only what has come just now.
+    async fn write_again_in_signal(&mut self, pool: &SqlitePool, killed_at: SystemTime, about: &str) {
         let printed = fs::read_to_string(self.signal.path().join("said")).unwrap_or_default().len();
         let all = fs::read_to_string(self.signal.path().join("say")).unwrap();
         let saved = texts(pool, "SELECT event FROM received WHERE channel = 'signal'").await;
@@ -427,7 +442,15 @@ impl World {
         let since_start = &lines[self.printed..printed];
         let lost: Vec<&str> = since_start.iter().copied().skip_while(|line| is_saved(line)).collect();
         assert!(!lost.iter().any(|line| is_saved(line)), "one was saved before those that came earlier: {about}");
-        self.lost += usize::from(!lost.is_empty());
+        if let Some(first) = printed.checked_sub(lost.len()).filter(|_| !lost.is_empty()) {
+            let times = fs::read_to_string(self.signal.path().join("printed")).unwrap();
+            let at = UNIX_EPOCH + Duration::from_secs_f64(times.lines().nth(first).unwrap().parse().unwrap());
+            // Until it has noticed the kill, the program can print more.
+            let before = killed_at.duration_since(at).unwrap_or_default();
+            assert!(before < JUST_NOW, "a line of Signal was not saved {before:?} after it had come: {about}");
+            self.lost += 1;
+            self.oldest = self.oldest.max(before);
+        }
         self.printed = printed;
         // Before the others, or a later message of a chat would come before an earlier one.
         lines.splice(printed..printed, lost);
@@ -435,10 +458,10 @@ impl World {
     }
 }
 
-const SETTLED: &str = "SELECT 16 = (SELECT COUNT(*) FROM received)
+const SETTLED: &str = "SELECT 18 = (SELECT COUNT(*) FROM received)
     AND NOT EXISTS (SELECT 1 FROM received WHERE state = 'new')
     AND NOT EXISTS (SELECT 1 FROM runs WHERE ended_at IS NULL)
-    AND 17 = (SELECT COUNT(*) FROM outbox)
+    AND 19 = (SELECT COUNT(*) FROM outbox)
     AND NOT EXISTS (SELECT 1 FROM outbox WHERE state IN ('waiting','sending'))";
 
 /// All that there is, for a failure.
@@ -446,11 +469,9 @@ const OPEN: &str = "SELECT 'received ' || event || ' ' || state || ' ' || tries 
     UNION ALL SELECT 'run ' || id || ' ' || status || ' ' || COALESCE(error, '') FROM runs
     UNION ALL SELECT 'outbox ' || o.id || ' ' || c.address || ' ' || o.kind || ' ' || o.state || ' ' || o.part || ' '
                      || COALESCE(o.error, '') FROM outbox o JOIN chats c ON c.id = o.chat_id";
-/// With room for a slow machine.
-const LONGEST: Duration = Duration::from_secs(60);
 
 /// What there must never be, whenever the server is killed. Each gives the rows that are half there.
-const HALF_DONE: [(&str, &str); 12] = [
+const HALF_DONE: [(&str, &str); 13] = [
     (
         "a chat without a message",
         "SELECT address FROM chats c WHERE NOT EXISTS (SELECT 1 FROM received WHERE chat_id = c.id)",
@@ -467,8 +488,15 @@ const HALF_DONE: [(&str, &str); 12] = [
     (
         "a message that is done with, but has neither a run nor an answer",
         "SELECT address FROM chats c
-         WHERE (SELECT COUNT(*) FROM received WHERE chat_id = c.id AND state <> 'new' AND message_id IS NULL)
+         WHERE (SELECT COUNT(*) FROM received WHERE chat_id = c.id AND state <> 'new' AND message_id IS NULL
+                  AND event <> '$new')
             <> (SELECT COUNT(*) FROM outbox WHERE chat_id = c.id AND kind = 'reply')",
+    ),
+    (
+        "a new start that is not noted, or is noted but not made",
+        "SELECT r.state || ' ' || COUNT(m.id) FROM received r JOIN chats c ON c.id = r.chat_id
+         LEFT JOIN messages m ON m.thread_id = c.thread_id AND m.role = 'user'
+         WHERE r.event = '$new' GROUP BY r.id HAVING COUNT(m.id) <> (r.state = 'done')",
     ),
     (
         "a question without all of its files",
@@ -526,7 +554,9 @@ async fn assert_nothing_half_done(pool: &SqlitePool, world: &World, again: usize
     let read: usize = position.first().map_or(0, |at| at.rsplit_once(" s").unwrap().1.parse().unwrap());
     let brought: BTreeSet<String> =
         syncs()[..read].iter().flatten().map(|(_, event)| event["event_id"].as_str().unwrap().to_owned()).collect();
-    let saved = texts(pool, "SELECT event FROM received WHERE channel = 'matrix'").await;
+    let mut saved = texts(pool, "SELECT event FROM received WHERE channel = 'matrix'").await;
+    // One that cannot be read is saved before the others, and comes again with them.
+    saved.retain(|event| event != "$odd" || brought.contains(event));
     assert_eq!(saved.into_iter().collect::<BTreeSet<_>>(), brought, "up to {position:?}: {about}");
 
     // What has gone is noted, but for the last part, and that is noted as on its way, or as tried before: after a kill
@@ -555,6 +585,11 @@ async fn assert_nothing_half_done(pool: &SqlitePool, world: &World, again: usize
 
 /// Everything was done once.
 async fn assert_done_once(pool: &SqlitePool, world: &World, kills: usize, about: &str) {
+    // Once a message has gone, the session is saved together with its keys, and no kill costs it.
+    let asked = world.homeserver.asked("").into_iter().map(|asked| (asked.method, asked.path));
+    let after_first = asked.skip_while(|(_, path)| !path.contains("/send/"));
+    let signed_in = after_first.filter(|(method, path)| method == "POST" && path == "login").count();
+    assert_eq!(signed_in, 0, "signed in to Matrix again: {about}");
     assert_at_rest(pool, about).await;
     assert_nothing_half_done(pool, world, kills, about).await;
     let counts = world.gone(kills, about);
@@ -562,9 +597,9 @@ async fn assert_done_once(pool: &SqlitePool, world: &World, kills: usize, about:
         assert_eq!(counts[address], expected.len(), "{address}: {about}");
     }
     let received = "SELECT state || ' ' || COUNT(*) FROM received GROUP BY state ORDER BY 1";
-    assert_eq!(texts(pool, received).await, ["declined 1", "done 15"], "{about}");
+    assert_eq!(texts(pool, received).await, ["declined 2", "done 16"], "{about}");
     let runs = "SELECT status || ' ' || COUNT(*) FROM runs GROUP BY status ORDER BY 1";
-    assert_eq!(texts(pool, runs).await, ["cancelled 1", "done 13"], "{about}");
+    assert_eq!(texts(pool, runs).await, ["cancelled 1", "done 14"], "{about}");
     let parcels = "SELECT c.address || ' ' || o.state FROM outbox o JOIN chats c ON c.id = o.chat_id
                    WHERE o.state <> 'sent'";
     assert_eq!(texts(pool, parcels).await, [format!("{OFFICE} failed")], "{about}");
@@ -575,9 +610,9 @@ async fn assert_done_once(pool: &SqlitePool, world: &World, kills: usize, about:
     let names = ["cat.wav", "list.txt", "notes.txt", "recipe.txt", "report.txt", "roses.wav"];
     assert_eq!(texts(pool, files).await, names, "{about}");
     let data = world.server.dir.path().join("data");
-    for sha256 in texts(pool, "SELECT sha256 FROM files").await {
-        assert!(data.join("files").join(&sha256).exists(), "{sha256}: {about}");
-    }
+    // Nothing besides, of a recording that was kept and then heard again.
+    let known = texts(pool, "SELECT sha256 FROM files").await.into_iter().collect::<BTreeSet<_>>();
+    assert_eq!(kept(&data.join("files")).into_keys().collect::<BTreeSet<_>>(), known, "{about}");
     // Also those that were put there before a kill and again after it.
     let inbox = fs::read_dir(data.join("workspace/inbox")).unwrap();
     let mut inbox: Vec<String> = inbox
@@ -587,6 +622,13 @@ async fn assert_done_once(pool: &SqlitePool, world: &World, kills: usize, about:
         .collect();
     inbox.sort();
     assert_eq!(inbox, OF_OWNER, "{about}");
+}
+
+/// The files of a folder by their names, without those that were cut off while they were written.
+fn kept(folder: &Path) -> BTreeMap<String, Vec<u8>> {
+    let files = fs::read_dir(folder).into_iter().flatten().map(|entry| entry.unwrap());
+    let named = files.map(|file| (file.file_name().into_string().unwrap(), file.path()));
+    named.filter(|(name, _)| !name.starts_with('.')).map(|(name, path)| (name, fs::read(path).unwrap())).collect()
 }
 
 /// When a server is killed, counted from its start.
@@ -629,8 +671,20 @@ const NO_REASON: &str = "CREATE TRIGGER refuse BEFORE INSERT ON outbox
                            WHEN NEW.kind = 'reply' AND (SELECT kind FROM chats WHERE id = NEW.chat_id) = 'guest'
                          BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_ANSWER_TO_STOP: &str = "CREATE TRIGGER refuse BEFORE INSERT ON outbox
-                                   WHEN NEW.kind = 'reply' AND (SELECT kind FROM chats WHERE id = NEW.chat_id) = 'owner'
+                                   WHEN NEW.kind = 'reply'
+                                     AND (SELECT address FROM chats WHERE id = NEW.chat_id) = '!study:test'
                                  BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_SENTENCE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON outbox
+                             WHEN (SELECT address FROM chats WHERE id = NEW.chat_id) = '!attic:test'
+                           BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NEW_NOT_DONE: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF state ON received WHEN NEW.event = '$new'
+                            BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NOT_NOTED_WHAT_STOPS: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF message_id ON received
+                                      WHEN NEW.event = '$stop' AND NEW.message_id IS NOT NULL
+                                    BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+/// The recording is kept then.
+const NOT_HEARD: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF heard ON received WHEN NEW.heard IS NOT NULL
+                         BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 /// Not already when the chat has a new question, because then there is nothing to tell it yet.
 const NOT_NOTED_AS_TOLD: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF told_message ON chats
                                    WHEN EXISTS (SELECT 1 FROM outbox WHERE chat_id = NEW.id AND item IS NOT NULL)
@@ -660,7 +714,11 @@ const NO_END_OF_CALLER: &str = "CREATE TRIGGER refuse_end BEFORE UPDATE OF ended
                                   WHEN EXISTS (SELECT 1 FROM steps WHERE run_id = NEW.id AND name = 'send_file')
                                 BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 
-const REFUSED: [(&[&str], &str); 18] = [
+const REFUSED: [(&[&str], &str); 22] = [
+    (&[NO_SENTENCE], NOT_SAVED),
+    (&[NEW_NOT_DONE], NOT_DONE),
+    (&[NOT_NOTED_WHAT_STOPS], NOT_DONE),
+    (&[NOT_HEARD], NOT_DONE),
     (&[NO_POSITION], NOT_SAVED),
     (&[NO_MESSAGE], NOT_SAVED),
     (&[NO_MESSAGE_IN_SIGNAL], NOT_SAVED_IN_SIGNAL),
@@ -717,17 +775,18 @@ async fn standing(pool: &SqlitePool) -> BTreeSet<&'static str> {
     let voice = "SELECT COUNT(*) FROM received WHERE state = 'new' AND content ->> '$.media[0].kind' = 'voice'";
     let states = [
         ("nothing received", received == 0),
-        ("some received", (1..16).contains(&received)),
+        ("some received", (1..18).contains(&received)),
         ("a run at work", count("SELECT COUNT(*) FROM runs WHERE ended_at IS NULL").await > 0),
         ("a recording waits", count(voice).await > 0),
-        ("some has gone", (1..16).contains(&count("SELECT COUNT(*) FROM outbox WHERE state = 'sent'").await)),
+        ("some has gone", (1..18).contains(&count("SELECT COUNT(*) FROM outbox WHERE state = 'sent'").await)),
         ("a part has gone", count("SELECT COUNT(*) FROM outbox WHERE state = 'sending' AND part > 0").await > 0),
     ];
     states.into_iter().filter(|(_, is)| *is).map(|(name, _)| name).collect()
 }
 
-/// The time that all took without a kill, what the kills have found, and how many of them have cost lines of Signal.
-async fn killed(kills: &[Kill]) -> (Duration, BTreeSet<&'static str>, usize) {
+/// The time that all took without a kill, what the kills have found, how many of them have cost lines of Signal, and how
+/// old the oldest of these was.
+async fn killed(kills: &[Kill]) -> (Duration, BTreeSet<&'static str>, usize, Duration) {
     let mut world = world().await;
     let (mut found, mut known) = (BTreeSet::new(), Vec::new());
     let mut about = format!("{kills:?}");
@@ -760,6 +819,7 @@ async fn killed(kills: &[Kill]) -> (Duration, BTreeSet<&'static str>, usize) {
             () = moment => false,
             () = world.settled() => true,
         };
+        let killed_at = SystemTime::now();
         running.kill().unwrap();
         running.wait().unwrap();
         // A server that was killed at once has perhaps not opened the database.
@@ -769,11 +829,16 @@ async fn killed(kills: &[Kill]) -> (Duration, BTreeSet<&'static str>, usize) {
         assert_nothing_half_done(&pool, &world, number + 1, &about).await;
         let heard = "SELECT content ->> '$.media[0].name' FROM received WHERE heard IS NOT NULL";
         let heard = texts(&pool, heard).await;
-        world.write_again_in_signal(&pool, &about).await;
+        world.write_again_in_signal(&pool, killed_at, &about).await;
         pool.close().await;
         found.extend(standing);
         if !refusing.is_empty() {
             assert!(!is_over, "{about}");
+            if refusing.contains(&NOT_HEARD) {
+                let files = kept(&world.server.dir.path().join("data/files"));
+                let is_kept = [0.5, 3.0].iter().any(|seconds| files.values().any(|file| *file == recording(*seconds)));
+                assert!(is_kept && heard.is_empty(), "{heard:?}: {about}");
+            }
             world.server.change("DROP TRIGGER refuse").await;
             world.server.change("DROP TRIGGER IF EXISTS refuse_end").await;
         }
@@ -804,7 +869,7 @@ async fn killed(kills: &[Kill]) -> (Duration, BTreeSet<&'static str>, usize) {
     for (place, times) in known {
         assert_eq!(asked[place], times, "a recording whose text was saved was transcribed again: {about}");
     }
-    (took, found, world.lost)
+    (took, found, world.lost, world.oldest)
 }
 
 /// From 0 to 1, another one each time.
@@ -829,21 +894,26 @@ async fn messages_and_answers_survive_a_kill_at_any_moment() {
     at_steps.extend(REFUSED.map(|(triggers, line)| vec![Kill::Refused(triggers, line)]));
 
     // More than elsewhere, because much of the time goes by while Kuang waits before another try.
-    let found: Vec<(BTreeSet<&str>, usize)> = futures_util::stream::iter(at_random.into_iter().chain(at_steps))
-        .map(|kills| async move {
-            let (_, found, lost) = killed(&kills).await;
-            (found, lost)
-        })
-        .buffer_unordered(2 * ABREAST)
-        .collect()
-        .await;
+    let found: Vec<(BTreeSet<&str>, usize, Duration)> =
+        futures_util::stream::iter(at_random.into_iter().chain(at_steps))
+            .map(|kills| async move {
+                let (_, found, lost, oldest) = killed(&kills).await;
+                (found, lost, oldest)
+            })
+            .buffer_unordered(2 * ABREAST)
+            .collect()
+            .await;
 
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for state in found.iter().flat_map(|(found, _)| found) {
+    for state in found.iter().flat_map(|(found, ..)| found) {
         *counts.entry(state).or_default() += 1;
     }
-    let lost: usize = found.iter().map(|(_, lost)| lost).sum();
-    println!("{} times killed, met {counts:?}; {lost} kills have cost lines of signal-cli", found.len());
+    let lost: usize = found.iter().map(|(_, lost, _)| lost).sum();
+    let oldest = found.iter().map(|(.., oldest)| oldest).max().unwrap();
+    println!(
+        "{} times killed, met {counts:?}; {lost} kills have cost lines of signal-cli, at most {oldest:?} old",
+        found.len()
+    );
     for state in STAGES {
         assert!(counts.contains_key(state), "no kill has met {state}: {counts:?}");
     }

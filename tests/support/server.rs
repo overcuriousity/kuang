@@ -183,6 +183,10 @@ base = ["local"]
 
 /// How many servers a test runs side by side.
 pub const ABREAST: usize = 4;
+
+/// For what a test waits for. With room for a slow machine.
+pub const LONGEST: Duration = Duration::from_secs(60);
+
 /// The database of a server, from outside.
 pub async fn database(file: &Path, read_only: bool) -> SqlitePool {
     SqlitePool::connect_with(SqliteConnectOptions::new().filename(file).read_only(read_only)).await.unwrap()
@@ -221,7 +225,7 @@ impl Server {
         let pool = database(&self.file(), true).await;
         let start = Instant::now();
         while numbers(&pool, sql).await != [1] {
-            assert!(start.elapsed() < Duration::from_secs(30), "not yet: {sql}\n{}", self.log());
+            assert!(start.elapsed() < LONGEST, "not yet: {sql}\n{}", self.log());
             tokio::time::sleep(Duration::from_micros(200)).await;
         }
     }
@@ -230,7 +234,7 @@ impl Server {
     pub async fn until_logged(&self, text: &str) {
         let start = Instant::now();
         while !self.log().contains(text) {
-            assert!(start.elapsed() < Duration::from_secs(30), "not yet: {text}\n{}", self.log());
+            assert!(start.elapsed() < LONGEST, "not yet: {text}\n{}", self.log());
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }

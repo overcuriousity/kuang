@@ -8,6 +8,7 @@ answers  one JSON object a line, each for one request: `method`, and `result`, `
          waits for so many seconds
 say      each line is printed once, after `subscribeReceive`; `!half <text>` prints no line end and ends the process,
          `!exit` only ends it
+printed  when each line of `say` was printed, in seconds since 1970, one a line
 last     printed when stdin has closed
 log      what it was started with and asked for, one JSON object a line
 """
@@ -55,6 +56,8 @@ def say():
     while True:
         said = len(read("said"))
         for line in whole_lines("say")[said:]:
+            with open(path("printed"), "a", encoding="utf-8") as file:
+                file.write(f"{time.time()}\n")
             with open(path("said"), "a", encoding="utf-8") as file:
                 file.write(".")
             if line == "!exit":
