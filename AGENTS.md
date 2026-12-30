@@ -209,6 +209,7 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 - Once an owner has verified Kuang, `Inner::why_not` declines what comes in an encrypted room from a device that they have not signed or without encryption, and everything there if they or Kuang have other keys than then. Rooms without encryption are answered as before, because nobody can tell there. `channel_state.verified` keeps who was verified, because a lost store forgets it. The SDK does not judge the key of a message again after a verification, so look at the account and the device as they are now.
 - The SDK logs addresses at every level. `app::log_filter` silences it unless `RUST_LOG` names it or is `debug` or `trace`.
 - The futures of the SDK are very large. Those of a session are boxed, or a debug build fills the stack of a worker.
+- `tests/kill_channels.rs` kills the server around all of this, with stand-ins for both messengers that keep what they were given. What must never be half there is in its list `HALF_DONE`, and each transaction has a trigger in `REFUSED` that stops it at its last part; a new table or transaction needs an entry. What `signal-cli` has printed and Kuang has not saved when it is killed is lost, which the test counts and writes again.
 - No query of an idle round may read all messages or runs; a test in `tests/channels_store.rs` looks at the plans.
 
 ## Commands
@@ -220,6 +221,7 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 - `cargo sqlx prepare` after changing a query; commit `.sqlx/`.
 - `cargo deny check`
 - `scripts/test-matrix.sh` after changing `src/channels/matrix`: the ignored tests against a real Synapse, which it gets from PyPI by the hashes in `scripts/synapse-requirements.txt`.
+- `KUANG_KILLS=5 cargo test --test kill_channels` makes five times as many kills at random.
 - `KUANG_NEEDS_FFMPEG=1 cargo test --test voice` fails without `ffmpeg`; otherwise its tests are skipped then.
 
 ## Deviations

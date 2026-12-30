@@ -39,6 +39,7 @@ pub enum Reply {
 
 /// What to answer to a request, and after how long.
 pub type Script = fn(&Value) -> (Duration, Reply);
+type Answering = dyn Fn(&Value) -> (Duration, Reply) + Send + Sync;
 
 const DONE: &str = "data: [DONE]\n\n";
 
@@ -46,7 +47,7 @@ const DONE: &str = "data: [DONE]\n\n";
 struct Inner {
     replies: VecDeque<Reply>,
     /// For requests that find no reply in the queue.
-    script: Option<Script>,
+    script: Option<Arc<Answering>>,
     refused: usize,
     requests: Vec<Value>,
     texts: Vec<String>,
@@ -112,7 +113,12 @@ impl ModelServer {
 
     /// For requests that can come more than once or in any order.
     pub fn follow(&self, script: Script) {
-        self.inner.lock().unwrap().script = Some(script);
+        self.follow_with(script);
+    }
+
+    /// As [`ModelServer::follow`], for a script that needs more than the request.
+    pub fn follow_with(&self, script: impl Fn(&Value) -> (Duration, Reply) + Send + Sync + 'static) {
+        self.inner.lock().unwrap().script = Some(Arc::new(script));
     }
 
     /// How many requests had a history that no model server takes.
@@ -158,7 +164,7 @@ async fn answer(State(inner): State<Arc<Mutex<Inner>>>, uri: Uri, headers: Heade
         let mut inner = inner.lock().unwrap();
         let anthropic = inner.anthropic;
         let broken = if anthropic { broken_blocks(&request) } else { broken_history(&request) };
-        let scripted = inner.script.filter(|_| inner.replies.is_empty()).map(|script| script(&request));
+        let scripted = inner.script.as_ref().filter(|_| inner.replies.is_empty()).map(|script| script(&request));
         inner.requests.push(request);
         inner.texts.push(String::from_utf8_lossy(&body).into_owned());
         inner.seen.push((uri.path().to_owned(), headers));

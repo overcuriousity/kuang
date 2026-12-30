@@ -35,8 +35,9 @@ def read(name):
 
 
 def log(entry):
-    with lock, open(path("log"), "a", encoding="utf-8") as file:
-        file.write(json.dumps(entry) + "\n")
+    # In one piece, so that a kill leaves no half of a line for the next one to be written behind.
+    with lock, open(path("log"), "ab", buffering=0) as file:
+        file.write((json.dumps(entry) + "\n").encode())
 
 
 def put(text):

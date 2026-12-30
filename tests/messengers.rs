@@ -204,7 +204,13 @@ async fn a_stop_does_not_wait_for_what_hangs() {
     w.add("say", &said(1_798_000_000_000, "Hello"));
     w.server.until("SELECT count(*) = 1 FROM outbox WHERE state = 'sending'").await;
     w.add("say", &said(1_798_000_000_001, "And?"));
-    w.server.until("SELECT count(*) = 1 FROM runs WHERE status = 'running'").await;
+    // A run is running before it asks the model; the next start would then get the answer that hangs.
+    let asked = async {
+        while w.model.requests().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), asked).await.unwrap();
     let took = stop(server).await;
     // Five seconds for the send and ten for the model.
     assert!(took < Duration::from_secs(25), "{took:?}");

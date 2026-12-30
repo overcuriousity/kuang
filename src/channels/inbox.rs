@@ -378,9 +378,9 @@ impl Answering<'_> {
         Ok((saved.at(path), (!is_image).then_some(note)))
     }
 
-    /// The text is saved as soon as it is there, before anything else can fail, and not only with the run: something else
-    /// that came with the message can still have to wait, and saving the run can fail or be cut off. It is kept with the
-    /// message that it belongs to, so it goes when that is done with.
+    /// The text is saved as soon as it is there, and not only with the run: something else that came with the message
+    /// can still have to wait, and saving the run can fail or be cut off. It is kept with the message that it belongs
+    /// to, so it goes when that is done with.
     async fn hear(&self, place: usize, media: &Media, heard: &mut Heard) -> Result<Result<Voice, Reason>, Error> {
         if let Some(Transcript { text, saved }) = heard.get(&place).cloned() {
             return Ok(heard_in(text, saved));
@@ -399,13 +399,10 @@ impl Answering<'_> {
         };
         let why = match self.write_down(transcriber, &name, &bytes).await {
             Written::Text(text) => {
-                heard.insert(place, Transcript { text: text.clone(), saved: None });
-                self.parts.store().keep_heard(self.received.id, heard).await?;
+                // Before the text, because with a text the recording is not fetched again. It cannot fail this.
                 let saved = if text.is_empty() { None } else { self.keep_recording(&name, bytes).await };
-                if saved.is_some() {
-                    heard.insert(place, Transcript { text: text.clone(), saved: saved.clone() });
-                    self.parts.store().keep_heard(self.received.id, heard).await?;
-                }
+                heard.insert(place, Transcript { text: text.clone(), saved: saved.clone() });
+                self.parts.store().keep_heard(self.received.id, heard).await?;
                 return Ok(heard_in(text, saved));
             }
             Written::TooLong => return missing(too_long(transcriber)),

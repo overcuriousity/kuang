@@ -887,6 +887,8 @@ async fn an_allow_that_is_done_again_says_the_same() {
             .unwrap();
         w.arrive(vec![from(OWN, "2", &format!("/{command} {id}"))]).await;
         w.channel.told(OWN, 3).await;
+        // The answer can go out before its run has ended.
+        w.until("SELECT COUNT(*) = 1 FROM runs WHERE status = 'done'").await;
         w.arrive(vec![from(OWN, "3", &format!("/{command} {id}"))]).await;
         assert_eq!(w.channel.told(OWN, 4).await[3], format!("Call {id} is {said}."));
         let other = if command == "allow" { "deny" } else { "allow" };
