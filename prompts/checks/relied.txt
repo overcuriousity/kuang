@@ -2,6 +2,6 @@ Does the answer rely on the item? The item is a note about the user that the ass
 
 Answer no if
 - the answer would be the same without the note
-- the message of the user says the same as the note, so that the note adds nothing
+- what the user has said, now or earlier, or what a worker has reported says the same as the note, so that the note adds nothing
 - the note and the answer are only about the same subject
 - the answer passes over the note or goes against it

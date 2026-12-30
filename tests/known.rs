@@ -326,6 +326,22 @@ async fn usefulness_counts_by_the_present_verdict() {
 }
 
 #[tokio::test]
+async fn only_the_last_hundred_uses_say_how_useful_a_memory_is() {
+    let f = engine_with(|_| {}).await;
+    let (boat, dog) = (put(&f, "A boat.", false).await, put(&f, "A dog.", false).await);
+    for _ in 0..3 {
+        effect(&f, dog, "met", false, true).await;
+        effect(&f, boat, "met", false, true).await;
+    }
+    for _ in 0..99 {
+        effect(&f, boat, "met", true, false).await;
+    }
+    let useful = f.store.store.usefulness(&[boat, dog]).await.unwrap();
+    assert_eq!(useful[&boat], Counts { good: 99.0, bad: 1.0 });
+    assert_eq!(useful[&dog], Counts { good: 0.0, bad: 3.0 });
+}
+
+#[tokio::test]
 async fn runs_in_which_a_source_could_be_left_out_are_compared_by_whether_it_was() {
     let f = engine_with(|_| {}).await;
     let (boat, dog) = (put(&f, "A boat.", false).await, put(&f, "A dog.", false).await);
@@ -551,7 +567,7 @@ async fn no_query_reads_all_runs() {
     let queries = [
         ("the uses before", "FROM shown INDEXED BY shown_item", "shown_item (kind=? AND item=? AND withheld=?)"),
         ("a greeting", "FROM runs INDEXED BY runs_ended\n", "runs_ended (thread_id=? AND id>? AND id<?)"),
-        ("the usefulness", "CROSS JOIN effects e ON", "SEARCH e USING PRIMARY KEY (kind=? AND item=?)"),
+        ("the usefulness", "CROSS JOIN effects e ON", "SEARCH e USING PRIMARY KEY (kind=? AND item=? AND run_id>?)"),
         ("the runs of the days", "FROM runs r INDEXED BY runs_judged", "runs_judged (<expr>>?)"),
     ];
     let fine = ["SCAN (subquery-", "SCAN of_source", "SCAN w VIRTUAL TABLE", "USE TEMP B-TREE FOR"];

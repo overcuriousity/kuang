@@ -9,7 +9,7 @@ use crate::checks::questions::{Call, Facts};
 use crate::engine::context::shortened_content;
 use crate::engine::prompt::{is_report, quoted};
 use crate::llm::text_of;
-use crate::store::{Conversation, Known, Role, Run, StepStatus, Task, TaskStatus, ToolCall, Worker};
+use crate::store::{Conversation, Known, Message, Role, Run, StepStatus, Task, TaskStatus, ToolCall, Worker};
 use crate::tools::args::parse_args;
 use crate::tools::path::{ATTACHMENT, flat, heading, line, marked, without_headings, without_marks};
 use crate::tools::redact::Redactor;
@@ -65,10 +65,7 @@ pub fn evidence(
     let own = || conversation.messages.iter().filter(|message| message.run_id == run.id);
     let written = |text: &str| Body::Written(redactor.clean(text));
     let mut parts: Vec<(&str, Body)> = Vec::new();
-    let reports: Vec<String> = own()
-        .filter(|message| message.role == Role::User && message.hidden && is_report(&message.content))
-        .map(|message| redactor.clean(&message.content))
-        .collect();
+    let reports = reports(run, conversation, redactor);
     let calls = |with_output| {
         let entries = facts.calls.iter().map(|call| entry(call, with_output, redactor)).collect();
         Body::Listed(entries, (!with_output).then_some(NO_RESULTS))
@@ -114,6 +111,15 @@ pub fn evidence(
         parts.push((ANSWER, written(&facts.answer)));
     }
     Evidence(parts.into_iter().map(|(label, body)| Part { label: label.to_owned(), body }).collect())
+}
+
+/// What workers have told the run, with marks around what is from outside.
+fn reports(run: &Run, conversation: &Conversation, redactor: &Redactor) -> Vec<String> {
+    let of_run = conversation.messages.iter().filter(|message| message.run_id == run.id);
+    of_run
+        .filter(|message| message.role == Role::User && message.hidden && is_report(&message.content))
+        .map(|message| redactor.clean(&message.content))
+        .collect()
 }
 
 /// As [`evidence`], of a chat run that has ended some time ago: nobody knows any more what was under way then.
@@ -208,20 +214,63 @@ pub(crate) fn work(known: &[String], aim: &str, earlier: &[String], calls: &[Cal
 }
 
 /// What a judge is given that says which memories an answer relied on. In the form of the examples in `evals/matters.jsonl`.
-/// `asked` is the last message of the user before it. It leaves room for ten memories in a request to a decision model with
-/// the usual `context_chars`, see [`Decider`](super::Decider).
-pub(crate) fn used(asked: &str, calls: &[Call], answer: &str, redactor: &Redactor) -> String {
-    const ASKED: usize = 2_000;
-    const BROUGHT: usize = 1_000;
-    const CALLS: usize = 3_000;
-    const ANSWER: usize = 5_000;
-    let (own, brought) = own_words(asked);
+/// `asked` is the last message of the user before it. What was said before that and what workers have reported is there
+/// because an answer that has something from it does not have it from a memory. It leaves room for ten memories in a request
+/// to a decision model with the usual `context_chars`, see [`Decider`](super::Decider).
+pub(crate) fn used(
+    run: &Run,
+    asked: &Message,
+    conversation: &Conversation,
+    calls: &[Call],
+    answer: &str,
+    redactor: &Redactor,
+) -> String {
+    const EARLIER: usize = 1_500;
+    /// Of each message.
+    const SAID: usize = 400;
+    const ASKED: usize = 1_800;
+    const BROUGHT: usize = 800;
+    const REPORTED: usize = 1_500;
+    const CALLS: usize = 2_400;
+    const ANSWER: usize = 4_000;
+    let mut left = EARLIER;
+    let mut earlier: Vec<String> = Vec::new();
+    let others = conversation.messages.iter().filter(|message| message.run_id != run.id && message.id != asked.id);
+    for message in others.rev() {
+        let (who, said) = match message.role {
+            Role::User if !message.hidden => ("The user", own_words(&message.content).0),
+            Role::Assistant => ("The answer", message.content.as_str()),
+            _ => continue,
+        };
+        let said = without_marks(&cut(&flat(&redactor.clean(said)), SAID));
+        if said.is_empty() {
+            continue;
+        }
+        let line = format!("- {who}: {said}\n");
+        if length(&line) > left {
+            break;
+        }
+        left -= length(&line);
+        earlier.push(line);
+    }
+    let earlier: String = earlier.into_iter().rev().collect();
+    let earlier =
+        if earlier.is_empty() { earlier } else { format!("Earlier in the conversation:\n{}\n\n", earlier.trim_end()) };
+    let reports = reports(run, conversation, redactor);
+    let reports = if reports.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nWhat workers have reported:\n{}", Body::Marked(reports.join("\n\n")).render(REPORTED))
+    };
+    let (own, brought) = own_words(&asked.content);
     let own = Body::Written(redactor.clean(own)).render(ASKED);
     let brought = brought.map(|text| Body::Marked(redactor.clean(text)).render(BROUGHT));
     let brought = brought.map(|text| format!("\n\nWhat came with that:\n{text}")).unwrap_or_default();
     let calls = Body::Listed(calls.iter().map(|call| entry(call, true, redactor)).collect(), None).render(CALLS);
     let answer = Body::Written(redactor.clean(answer)).render(ANSWER);
-    format!("What the user asked:\n{own}{brought}\n\nThe tool calls:\n{calls}\n\nThe answer:\n{answer}")
+    format!(
+        "{earlier}What the user asked:\n{own}{brought}{reports}\n\nThe tool calls:\n{calls}\n\nThe answer:\n{answer}"
+    )
 }
 
 fn earlier_calls(run: &Run, conversation: &Conversation, redactor: &Redactor) -> Body {

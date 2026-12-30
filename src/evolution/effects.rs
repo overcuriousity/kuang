@@ -70,7 +70,8 @@ impl Asks for Effects {
             return Ok(None);
         }
         let calls = calls(&store.steps(run.id).await?);
-        Ok(Some(Used { text: used(&asked.content, &calls, &answer.text, redactor), memories }))
+        let conversation = store.conversation_then(&run).await?;
+        Ok(Some(Used { text: used(&run, &asked, &conversation, &calls, &answer.text, redactor), memories }))
     }
 
     async fn ask(&self, _: Asking, Used { text, memories }: &Used) -> Result<Asked<Vec<Effect>>, Error> {

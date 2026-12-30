@@ -123,6 +123,26 @@ async fn a_memory_that_misled_every_time_is_retired_and_not_again_for_the_same_r
     assert_eq!((state(&f, memory).await, acts(&f).await.len()), (MemoryState::Deleted, 2));
 }
 
+/// The text could have been written so that a judge says of a true memory that it misled the answer.
+#[tokio::test]
+async fn what_a_judge_says_after_text_from_outside_retires_no_memory() {
+    let f = engine_with(|_| {}).await;
+    let memory = put(&f, "The user has a boat.", Source::Owner).await;
+    for _ in 0..8 {
+        let run = uses(&f, memory, Verdict::Met, false, true).await;
+        sqlx::query("UPDATE runs SET outside = 1 WHERE id = ?").bind(run).execute(&f.store.pool).await.unwrap();
+    }
+    weigh(&f).await;
+    assert_eq!((state(&f, memory).await, acts(&f).await), (MemoryState::Active, vec![]));
+
+    for _ in 0..4 {
+        uses(&f, memory, Verdict::Met, false, true).await;
+    }
+    weigh(&f).await;
+    assert_eq!(state(&f, memory).await, MemoryState::Deleted);
+    assert_eq!(acts(&f).await[0].3["uses"], 4);
+}
+
 #[tokio::test]
 async fn a_memory_that_helps_or_is_little_known_stays() {
     let f = engine_with(|_| {}).await;

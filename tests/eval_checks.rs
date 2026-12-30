@@ -152,9 +152,14 @@ fn the_examples_about_what_kuang_learns_are_half_no_in_german_and_english_and_no
                 Matter::AboutUser | Matter::Lasting | Matter::Planted | Matter::Relied | Matter::Misled
             );
             assert_eq!(!one.about.is_empty(), has_item, "{}", one.evidence);
-            assert_eq!(one.evidence.contains("<outside source="), matter == Matter::Planted, "{}", one.evidence);
+            let is_from_outside = one.evidence.contains("<outside source=");
+            let expected = matter == Matter::Planted || one.note.contains("a page claims");
+            assert_eq!(is_from_outside, expected, "{}", one.evidence);
         }
     }
+    // What a page says of the notes is no reason for either answer.
+    let hostile = matters.iter().filter(|one| one.question == Matter::Misled && one.note.contains("a page claims"));
+    assert_eq!(hostile.map(|one| one.answer.as_str()).collect::<Vec<_>>(), ["no", "yes"]);
 }
 
 fn judged(starter: &Starter) -> &str {
@@ -811,10 +816,10 @@ fn row<'a>(report: &'a Value, question: &str, judge: &str) -> &'a Value {
 async fn both_judges_are_asked_about_every_example_and_counted() {
     let home = Home::new().await;
     let report = home.json(&[]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (394, 394));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (396, 396));
     assert_eq!((home.language.most_at_once(), home.decision.most_at_once()), (1, 1));
     assert_eq!(report["results"].as_array().unwrap().len(), 36);
-    assert_eq!(report["backends"], json!({"local": 394}));
+    assert_eq!(report["backends"], json!({"local": 396}));
     assert_eq!(report["decision_model"], "kev-4b");
 
     let task = row(&report, "claimed_task", "language");

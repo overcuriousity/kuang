@@ -16,6 +16,9 @@ use crate::error::Error;
 use crate::evolution::odds::{Counts, Rates, better};
 use crate::evolution::rules::{Act, Measured, Rule, SOURCE_CERTAINTY, SOURCE_DAYS, SOURCE_FEWEST, SOURCE_MOST_STEPS};
 
+/// How many runs with a memory count for its order besides the last one.
+const OTHER_USES: i64 = 99;
+
 /// What a run did with a memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Effect {
@@ -59,17 +62,21 @@ impl Store {
 
     /// How often each of these memories has helped and how often it has harmed, by what is known of the runs now. One that
     /// an answer relied on without success counts half, because something else can have been the reason. Those that no run
-    /// was asked about are missing.
+    /// was asked about are missing. Only the last runs of each count, so that a memory in use for years costs no more, and
+    /// what it was good for long ago does not hide that it is out of date.
     pub async fn usefulness(&self, memories: &[i64]) -> Result<HashMap<i64, Counts>, Error> {
         let memories = Json(memories);
         let rows = sqlx::query!(
             r#"SELECT e.item AS "item!", SUM(e.relied AND r.verdict = 'met') AS "good!: f64",
                       SUM(CASE WHEN e.misled THEN 1.0 WHEN e.relied AND r.verdict = 'not_met' THEN 0.5 ELSE 0.0 END)
                         AS "bad!: f64"
-               FROM json_each(?) w CROSS JOIN effects e ON e.kind = 'memory' AND e.item = w.value
+               FROM json_each(?1) w CROSS JOIN effects e ON e.kind = 'memory' AND e.item = w.value AND e.run_id >= COALESCE(
+                 (SELECT run_id FROM effects WHERE kind = 'memory' AND item = w.value ORDER BY run_id DESC LIMIT 1 OFFSET ?2),
+                 0)
                CROSS JOIN runs r ON r.id = e.run_id
                WHERE r.verdict <> 'unknown' GROUP BY e.item"#,
-            memories
+            memories,
+            OTHER_USES
         );
         let rows = rows.fetch_all(&self.pool).await?;
         Ok(rows.into_iter().map(|row| (row.item, Counts { good: row.good, bad: row.bad })).collect())
@@ -166,12 +173,14 @@ impl Store {
     }
 }
 
-/// As [`Store::usefulness`] counts. A use is one that says something for the memory or against it.
+/// As [`Store::usefulness`] counts, but all of them, and without what a judge has said of misleading after text from
+/// outside: that could have been written so that a true memory is retired. A use is one that says something for the memory or against it.
 async fn uses(db: &mut SqliteConnection, memory: i64, rule: &Rule) -> Result<Uses, Error> {
     let row = sqlx::query!(
         r#"WITH used AS (
              SELECT r.id, e.relied AND r.verdict = 'met' AS good,
-                    CASE WHEN e.misled THEN 1.0 WHEN e.relied AND r.verdict = 'not_met' THEN 0.5 ELSE 0.0 END AS bad,
+                    CASE WHEN e.misled AND NOT r.outside THEN 1.0 WHEN e.relied AND r.verdict = 'not_met' THEN 0.5
+                         ELSE 0.0 END AS bad,
                     r.verdict_source IN ('owner','code') AS is_exact
              FROM effects e CROSS JOIN runs r ON r.id = e.run_id
              WHERE e.kind = 'memory' AND e.item = ?1 AND r.verdict <> 'unknown' AND e.run_id > (

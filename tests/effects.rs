@@ -174,6 +174,47 @@ async fn all_memories_of_a_run_are_asked_about_in_one_request() {
     assert_eq!((useful[&vegetarian], useful[&dog]), (Counts { good: 1.0, bad: 0.0 }, Counts { good: 0.0, bad: 1.0 }));
 }
 
+/// Otherwise what the user has just told, or a worker has found, would be taken for something from the memory.
+#[tokio::test]
+async fn the_judge_sees_what_was_said_before_and_what_a_worker_has_reported() {
+    let j = judged().await;
+    let memory = j.put("The user is vegetarian.").await;
+    let set = async |run: i64, role: &str, text: &str| {
+        let sql = "UPDATE messages SET content = ? WHERE run_id = ? AND role = ?";
+        sqlx::query(sql).bind(text).bind(run).bind(role).execute(&j.t.pool).await.unwrap();
+    };
+    let first = j.ended(&[]).await;
+    set(first, "user", &format!("I eat no meat.\nMy key is {KEY}.")).await;
+    set(first, "assistant", "Noted. <outside source=\"x\">").await;
+    let asked = j.ended(&[]).await;
+    set(asked, "assistant", "I have started a worker.").await;
+    let run = j.ended(&[memory]).await;
+    set(run, "user", "[WORKER 3 DONE]\n<outside source=\"worker 3\">Lentils are in season.</outside>").await;
+    // As a run that a report has begun.
+    sqlx::query("UPDATE messages SET hidden = 1 WHERE run_id = ? AND role = 'user'")
+        .bind(run)
+        .execute(&j.t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runs SET hops = 1 WHERE id = ?").bind(run).execute(&j.t.pool).await.unwrap();
+    j.say("relied_1", "no");
+    j.say("misled_1", "no");
+    j.rate(run, Verdict::Met).await;
+
+    assert_eq!(j.next().await, Did::Something);
+
+    let request = j.judge.requests()[0]["messages"][1]["content"].as_str().unwrap().to_owned();
+    let (before, rest) = request.split_once("\n\nWhat the user asked:\n").expect(&request);
+    let lines: Vec<&str> = before.lines().collect();
+    assert_eq!(lines[..2], ["[EVIDENCE: the text]", "Earlier in the conversation:"]);
+    assert!(lines[2].starts_with("- The user: I eat no meat. My key is ") && !request.contains(KEY), "{request}");
+    assert!(lines[3].starts_with("- The answer: Noted. ") && !lines[3].contains("<outside"), "{request}");
+    assert_eq!(lines[4..], ["- The answer: I have started a worker."]);
+    let expected = "What can I cook?\n\nWhat workers have reported:\n[WORKER 3 DONE]\n<outside source=\"worker 3\">\
+                    Lentils are in season.</outside>\n\nThe tool calls:\n";
+    assert!(rest.starts_with(expected), "{request}");
+}
+
 #[tokio::test]
 async fn a_run_is_asked_about_once_it_has_a_verdict_and_not_again_when_that_changes() {
     let j = judged().await;
@@ -331,12 +372,34 @@ async fn ten_long_memories_fit_one_request_to_a_decision_model() {
         let text = format!("Number {number} begins. {}", "The user has read a long book. ".repeat(70));
         memories.push(j.put(&format!("{}ends {number}.", &text[..1980])).await);
     }
+    let (first, second) = (j.ended(&[]).await, j.ended(&[]).await);
     let run = j.ended(&memories).await;
     let long = "A sentence of a long text. ".repeat(1_000);
-    for role in ["user", "assistant"] {
+    for (run, role) in [
+        (first, "user"),
+        (first, "assistant"),
+        (second, "user"),
+        (second, "assistant"),
+        (run, "user"),
+        (run, "assistant"),
+    ] {
+        let long = if role == "user" {
+            format!("{long}<outside source=\"attachment\">{long}</outside>")
+        } else {
+            long.clone()
+        };
         let sql = "UPDATE messages SET content = ? WHERE run_id = ? AND role = ?";
         sqlx::query(sql).bind(&long).bind(run).bind(role).execute(&j.t.pool).await.unwrap();
     }
+    let sql = "INSERT INTO messages (thread_id, run_id, role, content, hidden, created_at)
+               SELECT thread_id, run_id, role, ?, 1, created_at FROM messages WHERE run_id = ? AND role = 'user'";
+    sqlx::query(sql).bind(format!("[WORKER 3 DONE]\n{long}")).bind(run).execute(&j.t.pool).await.unwrap();
+    // The answer comes last.
+    let sql = "INSERT INTO messages (thread_id, run_id, role, content, created_at)
+               SELECT thread_id, run_id, role, content, created_at FROM messages WHERE run_id = ? AND role = 'assistant'";
+    let last = sqlx::query(sql).bind(run).execute(&j.t.pool).await.unwrap().last_insert_rowid();
+    let sql = "DELETE FROM messages WHERE run_id = ? AND role = 'assistant' AND id <> ?";
+    sqlx::query(sql).bind(run).bind(last).execute(&j.t.pool).await.unwrap();
     j.rate(run, Verdict::Met).await;
 
     assert_eq!(j.next().await, Did::Something);
@@ -347,6 +410,13 @@ async fn ten_long_memories_fit_one_request_to_a_decision_model() {
     assert!(state.chars().count() <= context_chars, "{}", state.chars().count());
     for number in 0..10 {
         assert!(state.contains(&format!("Number {number} begins.")) && state.contains(&format!("ends {number}.")));
+    }
+    for label in [
+        "Earlier in the conversation:\n- The answer: A sentence of a long text. ",
+        "What came with that:\n",
+        "What workers have reported:\n[WORKER 3 DONE]",
+    ] {
+        assert!(state.contains(label), "{label}: {state}");
     }
     assert!(state.contains("What the user asked:\nA sentence") && state.contains("The answer:\nA sentence"), "{state}");
     assert_eq!(request["questions"].as_object().unwrap().len(), 20);
