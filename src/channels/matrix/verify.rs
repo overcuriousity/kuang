@@ -527,7 +527,7 @@ impl Inner {
     }
 
     /// Why a message is not answered although it can be read. Before the first verification, everything is. After it,
-    /// only what comes from a device that the owner has signed, and what is in a room without encryption.
+    /// only what comes, encrypted, from a device that the owner has signed.
     pub(super) async fn why_not(
         &self,
         room: &Room,
@@ -561,7 +561,7 @@ impl Inner {
         // The homeserver, and whoever has the password, can write it in the name of the owner.
         if info.is_none() && !room.latest_encryption_state().await.map_err(|error| Trouble::of(&error))?.is_encrypted()
         {
-            return Ok(None);
+            return Ok(Some(Why::OpenRoom));
         }
         // The device may have been signed a moment ago.
         client.encryption().request_user_identity(sender).await.map_err(|error| Trouble::of(&error))?;

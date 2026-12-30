@@ -1969,14 +1969,36 @@ async fn plain_text_in_an_encrypted_room_is_no_message_of_an_owner_who_has_verif
     assert_eq!(w.texts().await, ["one"]);
 
     w.has_verified(ALICE).await;
-    let mention = json!({"msgtype": "m.text", "body": "in the open", "m.mentions": {"user_ids": [KUANG]}});
-    w.server.give_events("s1", "s2", GARDEN, &[event("$2", ALICE, mention)]);
-    w.server.give_events("s2", "s3", HOME, &[said("$3", ALICE, "three")]);
-    w.up_to("s3").await;
-    assert_eq!(w.texts().await, ["one", "in the open"]);
+    w.server.give_events("s1", "s2", HOME, &[said("$3", ALICE, "three")]);
+    w.up_to("s2").await;
+    assert_eq!(w.texts().await, ["one"]);
     let replies = w.replies().await;
     assert_eq!((replies.len(), replies[0].0.as_str()), (1, HOME));
     assert!(replies[0].1.contains("not the ones that you have verified"), "{replies:?}");
+}
+
+const OPEN: &str = "I only answer you in encrypted rooms since you have verified me. Please write to me in one.";
+
+/// Whoever runs the homeserver, or has her password, can write there in her name.
+#[tokio::test]
+async fn an_owner_who_has_verified_kuang_is_not_answered_in_a_room_without_encryption() {
+    let w = world().await;
+    let mention = |text: &str| json!({"msgtype": "m.text", "body": text, "m.mentions": {"user_ids": [KUANG]}});
+    w.server.give_events("s0", "s1", HOME, &[said("$1", ALICE, "before it")]);
+    w.up_to("s1").await;
+    w.has_verified(ALICE).await;
+    let garden = [event("$2", ALICE, mention("/allow 1")), event("$3", BOB, mention("a guest"))];
+    let garden = [&garden[..], &[event("$4", ALICE_AT_WORK, mention("never verified"))]].concat();
+    w.server.give_events("s1", "s2", GARDEN, &garden);
+    w.server.give_events("s2", "s3", HOME, &[said("$5", ALICE, "/stop"), said("$6", ALICE, "once more")]);
+    w.up_to("s3").await;
+    assert_eq!(w.texts().await, ["before it", "a guest", "never verified"]);
+    assert_eq!(w.replies().await, [owned((GARDEN, OPEN)), owned((HOME, OPEN))]);
+    let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM received WHERE content LIKE '%once more%'")
+        .fetch_one(&w.f.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
 }
 
 /// The room is only left out if nothing at all can be said of it.
@@ -1990,6 +2012,6 @@ async fn a_message_is_declined_if_the_homeserver_does_not_give_the_keys_of_its_s
     let lines = [alice.says("$1", "one"), said("$2", ALICE, "two")];
     w.server.give_events("s0", "s1", HOME, &lines);
     w.up_to("s1").await;
-    assert_eq!(w.texts().await, ["two"]);
-    assert_eq!(w.replies().await, [(HOME.to_owned(), UNPROVEN.to_owned())]);
+    assert_eq!(w.texts().await, [""; 0]);
+    assert_eq!(w.replies().await, [owned((HOME, UNPROVEN)), owned((HOME, OPEN))]);
 }

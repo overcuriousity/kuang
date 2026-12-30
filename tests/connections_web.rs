@@ -223,7 +223,7 @@ async fn the_emoji_are_shown_with_their_names_and_answered_by_a_click() {
     channel.verifies(verification(Trust::Verified, Some(Stage::Verified)));
     has(
         &g.page("/connections").await,
-        &["In encrypted chats, Kuang only answers devices that you have signed", "not encrypted"],
+        &["Verified. Kuang only answers devices that you have signed, and only in encrypted chats."],
     );
     channel.verifies(verification(Trust::Changed, None));
     has(&g.page("/connections").await, &["keys of this account or of Kuang"]);

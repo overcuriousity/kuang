@@ -34,6 +34,8 @@ const UNREAD_AGAIN: Duration = Duration::from_secs(60 * 60);
 #[cfg(feature = "matrix")]
 const UNSIGNED: &str = "I only answer devices that you have verified. Verify this one in your Matrix client first.";
 #[cfg(feature = "matrix")]
+const OPEN_ROOM: &str = "I only answer you in encrypted rooms since you have verified me. Please write to me in one.";
+#[cfg(feature = "matrix")]
 const NEW_KEYS: &str = "The keys of your account or mine are not the ones that you have verified, so I do not answer. If \
     you know why they are new, verify me again in your Matrix client.";
 #[cfg(feature = "matrix")]
@@ -56,6 +58,8 @@ pub(crate) enum Why {
     OddForm,
     /// It is from a device that the owner has not signed, although Kuang knows the keys of the owner.
     Unsigned,
+    /// It is from an owner who has verified Kuang, in a room without encryption, where anybody else could have written it.
+    OpenRoom,
     /// The owner or Kuang has other keys than those that were verified.
     NewKeys,
     /// Its key is from where nobody says whose it is.
@@ -304,6 +308,7 @@ impl Service {
             Why::NoKey => UNREAD,
             Why::OddForm => ODD,
             Why::Unsigned => UNSIGNED,
+            Why::OpenRoom => OPEN_ROOM,
             Why::NewKeys => NEW_KEYS,
             Why::Unproven => UNPROVEN,
         };

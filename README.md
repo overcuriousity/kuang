@@ -218,7 +218,7 @@ If somebody joins your private chat, nothing more is sent there, unless the room
    owners = ["@you:example.org"]
    ```
 
-3. Start an encrypted chat with Kuang, which accepts your invitation. Then verify it: open its profile in your client, choose to verify it, and compare the emoji with those on the page Connections within a minute. From then on, only devices that you have signed are answered in encrypted chats.
+3. Start an encrypted chat with Kuang, which accepts your invitation. Then verify it: open its profile in your client, choose to verify it, and compare the emoji with those on the page Connections within a minute. From then on, Kuang only answers devices that you have signed, and you only in encrypted chats. Do this from each address in `owners`.
 
 ### Signal
 

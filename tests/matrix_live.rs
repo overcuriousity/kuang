@@ -1043,6 +1043,7 @@ async fn an_invitation_that_names_a_room_of_kuang_costs_only_itself() {
     alice.reads("Still here").await;
 }
 
+const OPEN: &str = "I only answer you in encrypted rooms since you have verified me. Please write to me in one.";
 const UNSIGNED: &str = "I only answer devices that you have verified. Verify this one in your Matrix client first.";
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1248,7 +1249,7 @@ async fn a_session_that_ends_and_a_second_request_end_the_verification() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/test-matrix.sh"]
-async fn plain_text_is_verified_nowhere_and_declined_where_the_room_is_encrypted() {
+async fn plain_text_of_an_owner_is_declined_in_every_room_after_the_verification() {
     let alice = Person::new("alice").await;
     alice.takes_new_keys().await;
     let mut kuang = Kuang::new(&[&alice], &[]).await;
@@ -1256,16 +1257,19 @@ async fn plain_text_is_verified_nowhere_and_declined_where_the_room_is_encrypted
     for room in [&locked, &open] {
         alice.joined_by(room, &kuang.id).await;
     }
-    alice.says_openly(&locked, "Before it").await;
-    kuang.gets("Before it").await;
+    for (room, text) in [(&locked, "Before it"), (&open, "Before it, in the open")] {
+        alice.says_openly(room, text).await;
+        kuang.gets(text).await;
+    }
 
     kuang.is_verified_by(&alice).await;
     kuang.answers().await;
     alice.says_openly(&locked, "In the place of the owner").await;
     alice.reads(UNSIGNED).await;
     alice.says_openly(&open, "In an open room").await;
-    kuang.gets("In an open room").await;
-    assert!(kuang.saved().await.iter().all(|one| one.text != "In the place of the owner"));
+    alice.reads(OPEN).await;
+    let saved = kuang.saved().await;
+    assert!(saved.iter().all(|one| !["In the place of the owner", "In an open room"].contains(&&*one.text)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

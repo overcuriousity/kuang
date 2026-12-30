@@ -146,14 +146,11 @@ fn about(messenger: &Messenger, timezone: &str, page: &str) -> String {
     for Person { address, trust } in &messenger.people {
         let trust = match trust.as_str() {
             "verified" => {
-                "verified, so in encrypted chats only devices that you have signed are answered, and in others every \
-                           device"
-                    .to_owned()
+                "verified, so only devices that you have signed are answered, and only in encrypted chats".to_owned()
             }
             "unverified" => "not verified, so every device is answered".to_owned(),
             "changed" => {
-                "the keys of this account or of Kuang are not those that you have verified, so it is not answered in \
-                          encrypted chats"
+                "the keys of this account or of Kuang are not those that you have verified, so it is not answered"
                     .to_owned()
             }
             trust => one_line(trust),
