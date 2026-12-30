@@ -559,7 +559,8 @@ async fn a_stage_five_database_keeps_everything_and_each_verdict_gets_its_source
         INSERT INTO changes (id, what, by, run_id, created_at) VALUES
           (1, 'added', 'chat', 1, 'x'), (2, 'edited', 'owner', NULL, 'x'), (3, 'rejected', 'judge', 2, 'x'),
           (4, 'approved', 'update', NULL, 'x'), (5, 'merged', 'merge', NULL, 'x'), (6, 'added', 'draft', 5, 'x'),
-          (7, 'deleted', 'owner', NULL, 'x');
+          (7, 'deleted', 'owner', NULL, 'x'), (3001, 'restored', 'worker', 5, 'x'), (3002, 'chosen', 'harvest', NULL, 'x'),
+          (3003, 'added', 'dream', NULL, 'x'), (3004, 'added', 'import', NULL, 'x');
         WITH RECURSIVE n(i) AS (SELECT 8 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
           INSERT INTO changes (id, what, by, undoes, created_at) SELECT i, 'undone', 'owner', i - 1, 'x' FROM n;
         INSERT INTO changed (change_id, kind, item, before, after)
@@ -583,7 +584,7 @@ async fn a_stage_five_database_keeps_everything_and_each_verdict_gets_its_source
         (ids("SELECT id FROM uncleared_versions").await, ids("SELECT id FROM cleared_memories").await)
     };
     let (old_log, old_cleared, old_indexes) = (logged(&pool).await, cleared(&pool).await, indexes(&pool).await);
-    assert_eq!((old_log.len(), &old_cleared), (3000, &(vec![42], vec![31])));
+    assert_eq!((old_log.len(), &old_cleared), (3004, &(vec![42], vec![31])));
     pool.close().await;
 
     let pool = kuang::db::open(dir.path()).await.unwrap();
@@ -631,7 +632,7 @@ async fn a_stage_five_database_keeps_everything_and_each_verdict_gets_its_source
 
     let sql = "INSERT INTO changes (what, by, created_at) VALUES ('edited', 'regulator', '')";
     let change = sqlx::query(sql).execute(&pool).await.unwrap().last_insert_rowid();
-    assert_eq!(change, 3001);
+    assert_eq!(change, 3005);
     let sql = "INSERT INTO changed (change_id, kind, item, after) VALUES (?, 'task', 1, '{}')";
     sqlx::query(sql).bind(change).execute(&pool).await.unwrap();
 }
