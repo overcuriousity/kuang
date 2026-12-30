@@ -1274,7 +1274,9 @@ async fn an_error_of_the_backup_does_not_say_that_the_key_is_missing() {
     // It does not wait for ever.
     w.server.give_events("s2", "s3", HOME, &[other.says("$2", "two")]);
     w.up_to("s3").await;
-    assert_eq!(w.replies().await, [owned((HOME, UNREAD))]);
+    let sentence = "I could not decrypt a message, because the homeserver does not say whether it has its key. Please \
+                    send it again.";
+    assert_eq!(w.replies().await, [owned((HOME, sentence))]);
 }
 
 #[tokio::test]
@@ -1975,6 +1977,21 @@ async fn plain_text_in_an_encrypted_room_is_no_message_of_an_owner_who_has_verif
     let replies = w.replies().await;
     assert_eq!((replies.len(), replies[0].0.as_str()), (1, HOME));
     assert!(replies[0].1.contains("not the ones that you have verified"), "{replies:?}");
+}
+
+#[tokio::test]
+async fn without_keys_of_its_own_kuang_sends_the_owner_to_the_page() {
+    let mut w = quiet_with(|_| {}).await;
+    w.server.confirm(Confirm::At("https://account.test/".into()));
+    w.server.is_encrypted(HOME);
+    w.has_verified(ALICE).await;
+    w.begin();
+    w.eventually(async || w.matrix().confirm_at().is_some()).await;
+    w.server.give_events("s0", "s1", HOME, &[said("$1", ALICE, "one")]);
+    w.up_to("s1").await;
+    let sentence = "I have no keys of my own with which I could tell your devices apart, so I do not answer. The page \
+                    Connections says what is wrong.";
+    assert_eq!((w.texts().await, w.replies().await), (vec![], vec![owned((HOME, sentence))]));
 }
 
 const OPEN: &str = "I only answer you in encrypted rooms since you have verified me. Please write to me in one.";

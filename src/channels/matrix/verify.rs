@@ -52,12 +52,15 @@ const OTHER_WAY: &str = "Your client verifies in a way that Kuang does not know.
                          that in your client, or take another client.";
 const UNSENT: &str =
     "The homeserver did not take the answer of Kuang, so nothing is verified. Start again in your client.";
-const DEVICE_ALONE: &str = "Only this device was verified, because your account has no keys for cross-signing. So Kuang \
-                            still answers every device of yours. Set the keys up in your client and start again.";
+const DEVICE_ALONE: &str = "Only this device was verified and not your account, because your client has not confirmed \
+                            any keys for cross-signing. Set them up there, or verify this device from another one of \
+                            yours if you have them already, and start again.";
 const UNSEEN: &str = "The verification has ended before the emoji were here, so nothing was verified. Start again in your \
                       client.";
 const NOT_SIGNED: &str = "Kuang could not sign your keys, because its own are not complete, so your account is not \
                           verified here. The log says more; start again once Kuang has its keys.";
+const NOT_ASKED: &str = "The homeserver did not give your keys, so Kuang does not know yet whether your account is \
+                         verified. This page says so once it knows; if it does not in a few minutes, start again.";
 const NEW_DEVICE: &str = "Kuang did not know this device yet, but it does now. Start again in your client.";
 
 /// The latest verification of a person.
@@ -341,15 +344,20 @@ impl Inner {
     }
 
     /// The SDK takes a verification for done also when it had no key to sign the owner with.
-    async fn has_signed(&self, person: &UserId) -> bool {
-        let Ok(client) = self.client() else { return false };
+    /// Nothing if it had.
+    async fn why_not_signed(&self, person: &UserId) -> Option<&'static str> {
+        let Ok(client) = self.client() else { return Some(NOT_ASKED) };
         if self.trust_in(&client, person).await == Some(Trust::Verified) {
-            return true;
+            return None;
         }
-        if let Err(error) = client.encryption().request_user_identity(person).await {
+        let asked = client.encryption().request_user_identity(person).await.inspect_err(|error| {
             tracing::debug!(%error, "the keys of an owner in Matrix could not be asked for");
+        });
+        match self.trust_in(&client, person).await {
+            Some(Trust::Verified) => None,
+            Some(_) if asked.is_ok() => Some(NOT_SIGNED),
+            _ => Some(NOT_ASKED),
         }
-        self.trust_in(&client, person).await == Some(Trust::Verified)
     }
 
     async fn begin(&self, client: &Client, machine: &OlmMachine, step: &Step) {
@@ -461,7 +469,10 @@ impl Inner {
             _ => (Stage::Agreeing, None),
         };
         let stage = match stage {
-            Stage::Verified if !self.has_signed(person).await => Stage::Ended(NOT_SIGNED.to_owned()),
+            Stage::Verified => match self.why_not_signed(person).await {
+                Some(sentence) => Stage::Ended(sentence.to_owned()),
+                None => Stage::Verified,
+            },
             stage => stage,
         };
         if let Some(latest) = lock(&self.verifying).latest.get_mut(person.as_str()) {
@@ -567,9 +578,10 @@ impl Inner {
         client.encryption().request_user_identity(sender).await.map_err(|error| Trouble::of(&error))?;
         if self.trust_in(&client, sender).await.ok_or_else(unreadable)? == Trust::Changed {
             // Without its own keys, Kuang takes nobody for verified.
-            let kuang = client.encryption().get_user_identity(room.own_user_id()).await.ok().flatten();
-            let has_keys = kuang.is_some_and(|kuang| kuang.is_verified());
-            return Ok(Some(if has_keys { Why::NewKeys } else { Why::Unproven }));
+            let kuang = client.encryption().get_user_identity(room.own_user_id()).await.map_err(|_| unreadable())?;
+            // Those that the owner still has to confirm in the browser are known here and nowhere else.
+            let has_keys = kuang.is_some_and(|kuang| kuang.is_verified()) && lock(&self.health).confirm_at.is_none();
+            return Ok(Some(if has_keys { Why::NewKeys } else { Why::NoKeys }));
         }
         let Some(info) = info else { return Ok(Some(Why::Unsigned)) };
         let now = match info.session_id() {

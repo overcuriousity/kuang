@@ -24,6 +24,12 @@ const UNREAD: &str = "I could not decrypt a message, because its key has not arr
 #[cfg(feature = "matrix")]
 const UNREAD_IN_GROUP: &str = "I could not decrypt a message here, because its key has not arrived, so I do not know \
     whether it was for me. If it was, please send it again.";
+#[cfg(feature = "matrix")]
+const UNASKED: &str = "I could not decrypt a message, because the homeserver does not say whether it has its key. Please \
+    send it again.";
+#[cfg(feature = "matrix")]
+const UNASKED_IN_GROUP: &str = "I could not decrypt a message here, because the homeserver does not say whether it has its \
+    key, so I do not know whether it was for me. If it was, please send it again.";
 const ODD: &str = "I could not read a message, because it is written in a form that I do not know. Please send it again in \
     another way.";
 const UNREAD_AGAIN: Duration = Duration::from_secs(60 * 60);
@@ -39,6 +45,10 @@ const NEW_KEYS: &str = "The keys of your account or mine are not the ones that y
 const UNPROVEN: &str = "I cannot tell which device a message comes from, and I only answer devices that you have \
     verified. Please send it again.";
 
+#[cfg(feature = "matrix")]
+const NO_KEYS: &str = "I have no keys of my own with which I could tell your devices apart, so I do not answer. The page \
+    Connections says what is wrong.";
+
 /// How many of those that were given up are shown.
 const MOST_FAILED: u32 = 50;
 const NOT_CONFIGURED: &str = "The messenger is not configured any more, so this waits.";
@@ -51,6 +61,9 @@ const NOT_DISCARDED: &str = "This message was not discarded, or it is back alrea
 pub(crate) enum Why {
     #[cfg(feature = "matrix")]
     NoKey,
+    /// Nobody has said whether its key is there.
+    #[cfg(feature = "matrix")]
+    NoAnswer,
     /// In a group, only what says that it is for Kuang.
     OddForm,
     /// It is from a device that the owner has not signed, although Kuang knows the keys of the owner.
@@ -62,6 +75,9 @@ pub(crate) enum Why {
     /// The owner or Kuang has other keys than those that were verified.
     #[cfg(feature = "matrix")]
     NewKeys,
+    /// Kuang cannot tell anything of the devices of the owner, because its own keys are missing.
+    #[cfg(feature = "matrix")]
+    NoKeys,
     /// Its key is from where nobody says whose it is.
     #[cfg(feature = "matrix")]
     Unproven,
@@ -314,6 +330,10 @@ impl Service {
             Why::NoKey if message.kind == ChatKind::Group => UNREAD_IN_GROUP,
             #[cfg(feature = "matrix")]
             Why::NoKey => UNREAD,
+            #[cfg(feature = "matrix")]
+            Why::NoAnswer if message.kind == ChatKind::Group => UNASKED_IN_GROUP,
+            #[cfg(feature = "matrix")]
+            Why::NoAnswer => UNASKED,
             Why::OddForm => ODD,
             #[cfg(feature = "matrix")]
             Why::Unsigned => UNSIGNED,
@@ -321,6 +341,8 @@ impl Service {
             Why::OpenRoom => OPEN_ROOM,
             #[cfg(feature = "matrix")]
             Why::NewKeys => NEW_KEYS,
+            #[cfg(feature = "matrix")]
+            Why::NoKeys => NO_KEYS,
             #[cfg(feature = "matrix")]
             Why::Unproven => UNPROVEN,
         };

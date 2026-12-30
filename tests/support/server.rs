@@ -110,10 +110,10 @@ base = ["local"]
         self.run(server).await
     }
 
-    /// As [`Server::start`], with one more variable.
-    pub async fn start_with(&self, name: &str, value: &str) -> Running {
+    /// As [`Server::start`], with more variables.
+    pub async fn start_with(&self, variables: &[(&str, &str)]) -> Running {
         let mut server = Command::new(env!("CARGO_BIN_EXE_kuang"));
-        server.env_remove("INVOCATION_ID").env_remove("SYSTEMD_EXEC_PID").env(name, value);
+        server.env_remove("INVOCATION_ID").env_remove("SYSTEMD_EXEC_PID").envs(variables.iter().copied());
         self.run(server).await
     }
 

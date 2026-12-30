@@ -281,7 +281,7 @@ async fn under_systemd_a_command_for_signal_cli_runs_as_the_service() {
     let w = world("").await;
     fs::write(w.dir.path().join("mode"), "exit 1 User is not registered.").unwrap();
     let data = w.server.dir.path().join("data");
-    let server = w.server.start_with("STATE_DIRECTORY", data.to_str().unwrap()).await;
+    let server = w.server.start_with(&[("STATE_DIRECTORY", data.to_str().unwrap())]).await;
     let status = messengers(&w.server, |one| one["state"] == "failing").await;
     let command = format!(
         "`systemd-run --pty --wait -p DynamicUser=yes -p User=kuang -p StateDirectory=kuang {} --config {} -a {KUANG} \
@@ -292,4 +292,23 @@ async fn under_systemd_a_command_for_signal_cli_runs_as_the_service() {
     let about = status[0]["about"].as_str().unwrap();
     assert!(about.contains(&command), "{about}");
     stop(server).await;
+}
+
+#[tokio::test]
+#[cfg(feature = "matrix")]
+async fn certificates_that_cannot_be_read_are_no_reason_to_delete_the_keys() {
+    let model = ModelServer::start().await;
+    let server = Server::with(&model, &format!("{UNCHECKED}{}", matrix(&dead_end()))).await;
+    // A folder cannot be read as a file, also not by root. Cargo sets the other one.
+    let _running = server.start_with(&[("SSL_CERT_FILE", "/etc"), ("SSL_CERT_DIR", "")]).await;
+    let start = Instant::now();
+    let about = loop {
+        let matrix = server.ask("connections", None).await["messengers"][0].clone();
+        if let Some(about) = matrix["about"].as_str().filter(|_| matrix["state"] == "failing") {
+            break about.to_owned();
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{matrix}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(about.contains("SSL_CERT_FILE") && !about.contains("delete"), "{about}");
 }

@@ -478,10 +478,14 @@ impl Inner {
                         items.push_front(item);
                         break;
                     }
-                    _ => {
-                        tracing::warn!("a message in Matrix could not be decrypted, because its key has not arrived");
+                    missing => {
+                        let (why, reason) = match missing {
+                            Unlocked::InDoubt => (Why::NoAnswer, "the backup does not say whether it has its key"),
+                            _ => (Why::NoKey, "its key has not arrived"),
+                        };
+                        tracing::warn!(reason, "a message in Matrix could not be decrypted");
                         tracing::debug!(room = %room.room_id(), event = arrived.event, "which message that was");
-                        found.push(Found::Unread(arrived, Why::NoKey));
+                        found.push(Found::Unread(arrived, why));
                         continue;
                     }
                 }

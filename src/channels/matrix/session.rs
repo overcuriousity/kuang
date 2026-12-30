@@ -162,7 +162,12 @@ impl Inner {
     pub(super) fn http(&self) -> Result<reqwest::Client, Broken> {
         // The one of the SDK takes a proxy from the environment and follows the server to other addresses.
         let http = reqwest::Client::builder().no_proxy().redirect(redirect::Policy::none()).connect_timeout(CONNECT);
-        http.build().map_err(|error| self.unusable(&error))
+        http.build().map_err(|error| {
+            tracing::debug!(%error, "there can be no connections to the homeserver");
+            let sentence = "The certificates of the system cannot be read, so Kuang cannot connect to Matrix. Check that \
+                            its user can read them, and SSL_CERT_FILE and SSL_CERT_DIR if they are set.";
+            Broken { sentence: sentence.to_owned(), rest: Duration::ZERO, refused: None }
+        })
     }
 
     fn builder(&self) -> Result<ClientBuilder, Broken> {
