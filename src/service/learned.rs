@@ -10,7 +10,7 @@ use crate::memory::{embed, librarian, valid};
 use crate::store::changes::{Area, Change, Kind, MergedInto, Undone};
 use crate::store::harvests::Unread;
 use crate::store::index::{IndexStatus, MessageFilter};
-use crate::store::memories::{Added, Memory, MemoryFilter, MemoryState, NewMemory, Source, Waiting};
+use crate::store::memories::{Added, FoundIn, Memory, MemoryFilter, MemoryState, NewMemory, Source, Waiting};
 use crate::store::shown::Given;
 use crate::store::skills::{AddedVersion, NewVersion, Reader, Skill, SkillFilter, SkillVersion, Versioned, WhyItWaits};
 use crate::tools::memory::FoundMessage;
@@ -45,6 +45,8 @@ pub struct MemoryQuery {
 #[derive(Debug, Clone)]
 pub struct MemoryDetail {
     pub memory: Memory,
+    /// Where the harvest has found it, if it has no quotation.
+    pub found_in: Option<FoundIn>,
     /// Those whose place it has taken, by an edit or a merge.
     pub instead_of: Vec<Memory>,
     /// The merge that has put it there. Undoing that brings them back.
@@ -224,7 +226,9 @@ impl Service {
     async fn with_origins(&self, memories: Vec<Memory>) -> Result<Vec<MemoryDetail>, Error> {
         let ids: Vec<i64> = memories.iter().map(|memory| memory.id).collect();
         let (gone, merges) = (self.parts.store.replaced_by(&ids).await?, self.parts.store.merges_into(&ids).await?);
+        let found_in = self.parts.store.found_in(&ids).await?;
         let detail = |memory: Memory| MemoryDetail {
+            found_in: found_in.iter().find(|place| place.memory == memory.id).cloned(),
             instead_of: gone.iter().filter(|gone| gone.replaced_by == Some(memory.id)).cloned().collect(),
             merge: merges.iter().find(|merge| merge.memory == memory.id).map(|merge| merge.change),
             memory,

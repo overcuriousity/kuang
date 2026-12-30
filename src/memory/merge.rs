@@ -1,7 +1,7 @@
 //! Makes one of two memories that say nearly the same: each new one is compared once with the one that is nearest to it by
 //! its meaning, and a model says whether both are needed.
 //!
-//! Nothing from outside that the owner has not approved is in what the model reads, because both memories are active.
+//! Both memories are active, so what is from outside there is what a judge has let through or could not say anything about.
 
 use std::cmp::Ordering;
 use std::sync::Arc;

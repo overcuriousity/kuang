@@ -259,8 +259,8 @@ pub struct Lists {
 #[derive(Debug, Clone)]
 pub struct MemoryList {
     pub text: String,
-    /// Those that were written with outside content in view, as shown and as saved. The owner has approved them, but a call
-    /// in one is still a quote.
+    /// Those that were written with outside content in view, as shown and as saved. A call in one is a
+    /// quote and not one of the model.
     pub outside: Vec<String>,
 }
 

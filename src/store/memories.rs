@@ -12,6 +12,7 @@ pub use super::AskedBy as Asked;
 use super::Store;
 pub use super::changes::Source;
 use super::changes::{Changed, Kind, NewChange, WITH_OUTSIDE, What, before_last, record};
+use super::decisions::{self, About, Judged};
 use super::harvests::again_at;
 use super::index::{Indexed, drop_words, set_words};
 use crate::error::Error;
@@ -21,7 +22,7 @@ use crate::memory::valid::sameness;
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryState {
-    /// For the owner's approval. No prompt has it.
+    /// For the owner's approval, from before an update: no memory is made like this any more. No prompt has it.
     Waiting,
     Active,
     /// By an edit, a merge, or the same text that did not have to wait.
@@ -60,8 +61,7 @@ impl Memory {
 pub struct NewMemory {
     pub content: String,
     pub source: Source,
-    /// Only with a quotation that was found, or when the owner has written it: such a memory never waits. With content
-    /// from outside in view, the quotation has to be the content.
+    /// Only with a quotation that was found, or when the owner has written it.
     pub stated: bool,
     pub outside: bool,
     pub quote: Option<String>,
@@ -73,9 +73,28 @@ pub struct NewMemory {
 pub enum Added {
     /// Also when the same call comes again, and then as the memory is now.
     New(Memory),
-    /// This one says it already, and may be waiting. Something automatic is also given one that is no longer used,
+    /// This one says it already. Something automatic is also given one that is no longer used,
     /// because it must not bring that back.
     Known(Memory),
+}
+
+impl Added {
+    /// What an answer about it is saved with.
+    pub(super) fn about(&self) -> About {
+        match self {
+            Self::New(memory) => About::Memory(Some(memory.id)),
+            Self::Known(_) => About::Memory(None),
+        }
+    }
+}
+
+/// The conversation in which the harvest has found a memory, which has no quotation that would show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundIn {
+    pub memory: i64,
+    pub run: i64,
+    pub thread: i64,
+    pub thread_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -132,10 +151,19 @@ impl Beside {
 }
 
 impl Store {
-    /// It waits for approval if content from outside was in view and the owner has not stated it. Refused when it is
-    /// said to be stated with such content in view, but is not what was quoted.
+    /// Refused when it is said to be stated with content from outside in view, but quotes nobody.
     pub async fn add_memory(&self, memory: NewMemory, now: OffsetDateTime) -> Result<Added, Error> {
-        if memory.stated && memory.outside && memory.quote.as_ref() != Some(&memory.content) {
+        self.add_judged_memory(memory, None, now).await
+    }
+
+    /// As [`Store::add_memory`], with what a judge has said about it before.
+    pub async fn add_judged_memory(
+        &self,
+        memory: NewMemory,
+        judged: Option<&Judged>,
+        now: OffsetDateTime,
+    ) -> Result<Added, Error> {
+        if memory.stated && memory.outside && memory.quote.is_none() {
             return Err(Error::Impossible);
         }
         let mut tx = self.write().await?;
@@ -144,7 +172,11 @@ impl Store {
         {
             return Ok(Added::New(before));
         }
+        let run = memory.asked.as_ref().map(|asked| asked.run);
         let added = add(&mut tx, memory, None, now).await?;
+        if let Some(Judged { decided, wording }) = judged {
+            decisions::save(&mut tx, decided, wording, added.about(), run, now).await?;
+        }
         tx.commit().await?;
         self.nudge_librarian();
         Ok(added)
@@ -234,7 +266,7 @@ impl Store {
             _ if first == second => return Ok(false),
             Relation::FirstSaysAll if !other.stated => into(&one, &other)?,
             Relation::SecondSaysAll if !one.stated => into(&other, &one)?,
-            // The owner has approved what came from outside as it was written, and not a new sentence.
+            // A new sentence would lose the mark.
             Relation::BothNeeded(text)
                 if ![&one, &other].iter().any(|memory| memory.stated || memory.outside)
                     && same_as(&mut tx, text).await?.is_empty() =>
@@ -396,6 +428,20 @@ impl Store {
         .await?)
     }
 
+    /// Of those of these that the harvest has found without a quotation.
+    pub async fn found_in(&self, memories: &[i64]) -> Result<Vec<FoundIn>, Error> {
+        let memories = Json(memories);
+        Ok(sqlx::query_as!(
+            FoundIn,
+            r#"SELECT m.id AS "memory!", r.id AS "run!", t.id AS "thread!", t.name AS thread_name
+               FROM memories m JOIN runs r ON r.id = m.run_id JOIN threads t ON t.id = r.thread_id
+               WHERE m.id IN (SELECT value FROM json_each(?)) AND m.source = 'harvest' AND m.quote IS NULL"#,
+            memories
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// What the owner is to decide about, and whether there is anything else to be looked at.
     pub async fn waiting(&self) -> Result<Waiting, Error> {
         Ok(sqlx::query_as!(
@@ -452,7 +498,7 @@ pub(super) async fn add(
     let run = new.asked.as_ref().map(|asked| asked.run);
     let what = if old.is_some() { What::Edited } else { What::Added };
     let change = NewChange { what, by: new.source, run, undoes: None, now };
-    let state = if new.outside && !new.stated { MemoryState::Waiting } else { MemoryState::Active };
+    let state = MemoryState::Active;
 
     let mut same = same_as(db, &new.content).await?;
     // Or nobody could correct the case of a word.
@@ -471,13 +517,6 @@ pub(super) async fn add(
             record(db, change, &items).await?;
         }
         return find(db, known.id).await?.map(Added::Known).ok_or(Error::Impossible);
-    }
-    // What the owner is still to decide about does not become active in another way. Something automatic has only looked
-    // for the owner's words, and may have found others than those that say this.
-    if (!new.stated || new.source.is_automatic())
-        && let Some(known) = of(MemoryState::Waiting)
-    {
-        return Ok(Added::Known(known.clone()));
     }
     // What was replaced too: it was edited or merged away.
     if new.source.is_automatic()

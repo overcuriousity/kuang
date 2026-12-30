@@ -28,9 +28,14 @@ fn store(a: &App) -> Store {
     Store::new(a.st.pool.clone())
 }
 
+/// One from outside waits, as those in a database from before an update do.
 async fn add(a: &App, memory: NewMemory) -> i64 {
+    let waits = memory.outside && !memory.stated;
     let added = store(a).add_memory(memory, OffsetDateTime::now_utc()).await.unwrap();
     let Added::New(Memory { id, .. }) = added else { panic!("known") };
+    if waits {
+        support::make_waiting(&a.st.pool, id).await;
+    }
     id
 }
 

@@ -40,11 +40,11 @@ A memory is one fact about the owner. A skill is a procedure under a name, with 
 - The text of a memory or a version never changes. An edit or a merge adds a row and changes the states of the old ones, so a number always stands for the same text.
 - Only `record` (`src/store/changes.rs`) changes a state. In one transaction it sets the state, keeps the words of what is in use and writes one row of `changes` with the states before and after. Undoing needs nothing else, so whatever skips it cannot be undone and is found by no search. `Standing` is saved there as JSON, and a change of its form needs a migration.
 - A prompt has only `active` memories and the version in use of `active` skills, and that version is always an approved one: `record` refuses a change after which it would not be. The same text is never active twice.
-- `waiting` becomes active only by the owner. These become active without a yes:
+- A new memory is active at once and never `waiting`. One that waits is from before an update; the same text in a new memory takes its place. A judge is asked `planted` (`src/tools/planted.rs`) before a call saves a memory while outside content is in view, unless `valid::quoted_in` has found its quotation in a message that the owner typed. Yes saves nothing. No or no answer saves the model's text, with the mark `outside`.
+- A version of a skill that is `waiting` becomes approved only by the owner. These need no yes:
   - what the owner writes;
-  - what a model saves while no outside content is in view, with more conditions for a skill, see below;
-  - in a chat with such content in view, what `valid::quoted_in` has found in a message that the owner typed. That text is saved, and not what the model wrote beside it;
-  - what the harvest and the merging make, because nothing goes into them that is from outside and not approved.
+  - what a model saves while no outside content is in view, with more conditions, see below.
+- What a judge has said is in `decisions`, saved in the transaction of what it decided. A call that is made again after a kill may ask again, but saves nothing twice.
 - Whether outside content is in view is read when the call is carried out.
 - `stated` means that the owner said or wrote it. No automatic job replaces or merges away such a memory. Automatic jobs do not bring back what was rejected, deleted or replaced either (`Source::is_automatic`).
 - `tests/kill_memory.rs` kills the server around all of this and checks each database that is left. What must never be half there is in its list `HALF_DONE`; a new table that belongs to one of these transactions needs an entry.
@@ -102,14 +102,15 @@ The index and the vectors:
 The harvest (`src/memory/harvest.rs`):
 
 - It reads the owner's conversations in stretches. The place in a thread is a run and a message in it, not the number of a message alone: one that is queued has a lower number than the answer before it. Only runs that have ended are read.
-- What it finds does not wait, so whatever is added to its transcript must have no outside mark, and must not be able to look like a line of somebody else (`without_labels`).
-- A fact needs a quotation from the owner's words of the stretch. It is still not `stated`, because the sentence is the model's.
+- No `planted` is asked about what it finds, so whatever is added to its transcript must have no outside mark, and must not be able to look like a line of somebody else (`without_labels`).
+- The judge is asked `about_user` and `lasting` about all facts of a stretch in one request. A no to either leaves the fact out, and only the answer is saved. A fact without an answer is kept.
+- A quotation is only kept if it is in the owner's words of the stretch. Without one, the run is the one whose words fit the fact best, and `Store::found_in` gives the conversation, which the page and `recall` show in its place. A fact is never `stated`, because the sentence is the model's.
 - A failure counts against a stretch only when the model would have answered to something else, and the third one passes the stretch over. One that is too much for the model is halved first, and only the shortest counts.
 
 The merging (`src/memory/merge.rs`):
 
 - Each active memory is compared once, with the nearest one. `memories.compared` stays when a merge is undone, so that the same two are not asked about again. What an undone merge has said can still come back in other words through a third memory.
-- No new text is made of a memory from outside, because the owner has approved only the text that was there.
+- No new text is made of a memory from outside, because it would lose the mark.
 - `src/memory/details.rs` refuses an answer that invents or loses a name or a number, or by which a memory would go that has a word of five letters or more for which the other one has another. So `likes black tea` stays beside `likes green tea`. It knows a name by its capital letter, so it misses one that begins a sentence, and it does not notice a lost or added "not".
 
 The drafts (`src/memory/draft.rs`):

@@ -137,6 +137,7 @@ async fn every_rendered_page_passes_the_html_rules() {
         let memory = NewMemory { content, source: Source::Chat, stated: !outside, outside, quote, asked: None };
         store.add_memory(memory, OffsetDateTime::now_utc()).await.unwrap();
     }
+    support::make_waiting(&a.st.pool, 2).await;
     let edited = service.edit_memory(&user, 1, "The garden is in <i>Berlin</i>.").await.unwrap().change.unwrap();
     let mut skill = 0;
     for (documentation, outside) in [(REPLY, false), ("# Plan\n\nSend <b>all</b>.\u{202e}", true)] {

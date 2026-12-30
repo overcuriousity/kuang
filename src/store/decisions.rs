@@ -4,6 +4,7 @@ use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
+use super::Store;
 use crate::checks::Decided;
 use crate::error::Error;
 
@@ -29,6 +30,27 @@ impl About {
             Self::Run(run) => ("run", Some(run), None),
             Self::None => ("none", None, None),
         }
+    }
+}
+
+/// An answer until it is saved with what it has decided.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Judged {
+    pub decided: Decided,
+    /// As [`crate::checks::Decider::wording`] gives it.
+    pub wording: String,
+}
+
+impl Store {
+    /// Of an answer after which nothing was saved.
+    pub async fn save_decision(
+        &self,
+        judged: &Judged,
+        about: About,
+        run: Option<i64>,
+        now: OffsetDateTime,
+    ) -> Result<(), Error> {
+        save(&mut *self.pool.acquire().await?, &judged.decided, &judged.wording, about, run, now).await
     }
 }
 

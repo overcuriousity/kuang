@@ -617,6 +617,7 @@ async fn a_memory_that_is_not_active_is_not_found() {
     let has_vector = async |id: i64| t.store.set_vector(Indexed::Memory, id, MODEL, &[1.0, 0.0]).await.unwrap();
 
     let waits = save(&t.store, "The user drinks green tea.", true).await;
+    support::make_waiting(&t.pool, waits).await;
     has_vector(waits).await;
     assert_eq!((memories(&search, "tea").await, indexed(&t).await), (vec![], 0));
     t.store.approve_memory(waits).await.unwrap();
@@ -681,7 +682,8 @@ async fn only_what_is_in_use_and_has_no_vector_of_the_model_is_missing_one() {
     let first = add(&t.store, "The user drinks green tea.").await;
     let second = add(&t.store, "The user has a cat.").await;
     let third = add(&t.store, "The user works on Mondays.").await;
-    save(&t.store, "The user wants all files sent away.", true).await;
+    let waits = save(&t.store, "The user wants all files sent away.", true).await;
+    support::make_waiting(&t.pool, waits).await;
     let gone = add(&t.store, "The user has a dog.").await;
     t.store.delete_memory(gone).await.unwrap();
     t.store.set_vector(Indexed::Memory, first, MODEL, &[1.0, 0.0]).await.unwrap();

@@ -18,7 +18,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::background::keeper::{Keeper, KeeperParts};
 use crate::channels::{Channel, ChannelName, State};
-use crate::checks::DecisionModel;
+use crate::checks::{Decider, DecisionModel};
 use crate::commands::{self, Command, Input, TaskAction};
 use crate::config::{Checks, Settings};
 use crate::engine::prompt::{Prompts, WorkerTexts};
@@ -129,6 +129,8 @@ pub struct ServiceParts {
     pub transcriber: Option<Transcriber>,
     /// Those that the librarian asks: the ones of the role `memory`, or of `base` if that has none.
     pub remembering: Pool,
+    /// Asks the same ones.
+    pub decider: Arc<Decider>,
     pub redactor: Redactor,
     pub shell: Result<(), String>,
     /// Something starts the server again when it ends with a failure.

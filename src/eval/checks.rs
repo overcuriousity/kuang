@@ -368,9 +368,8 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
     let redactor = Redactor::new(secrets(&cfg, &settings));
     let judges = Judges::new(&data, &settings, store.clone(), redactor.clone())?;
     let roles = &settings.roles;
-    let of_checks = if roles.checks.is_empty() { &roles.base } else { &roles.checks };
     let (judging, remembering) = if language {
-        (backends(&settings, of_checks)?, backends(&settings, roles.for_memory())?)
+        (backends(&settings, roles.for_checks())?, backends(&settings, roles.for_memory())?)
     } else {
         (Pool::new(Vec::new()), Pool::new(Vec::new()))
     };

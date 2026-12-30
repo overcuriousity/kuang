@@ -6,6 +6,7 @@ mod html;
 pub mod invented;
 pub mod memory;
 pub mod path;
+mod planted;
 pub mod redact;
 pub mod rescue;
 mod send_file;
@@ -25,6 +26,7 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
+use crate::checks::Decider;
 use crate::config::{Permission, Settings};
 use crate::engine::prompt::WorkerTexts;
 use crate::engine::scope::Scope;
@@ -55,6 +57,8 @@ pub struct ToolOutput {
 
 pub struct Toolbox {
     store: Store,
+    /// Asks the backends of the role `checks`.
+    decider: Arc<Decider>,
     search: Arc<Search>,
     sandbox: Sandbox,
     files: Files,
@@ -103,6 +107,7 @@ impl Toolbox {
         files: Files,
         settings: &Settings,
         redactor: Redactor,
+        decider: Arc<Decider>,
     ) -> Self {
         let web = Web::new(settings, redactor.clone())
             .inspect_err(|error| tracing::error!(%error, "the web tools are off because no connection can be set up"))
@@ -133,6 +138,7 @@ impl Toolbox {
         let (timezone, worker_seconds) = (settings.timezone.clone(), settings.workers.seconds);
         Self {
             store,
+            decider,
             search,
             sandbox,
             files,
@@ -180,8 +186,12 @@ impl Toolbox {
             (SEND_FILE, _) => self.send_file(&args, cancel).await,
             (WORKER_DELEGATION, _) => self.worker_delegation(&args, caller).await,
             (TASK, _) => self.task(&args, caller).await,
-            (APPEND_MEMORY, _) => self.append_memory(&args, caller).await,
-            // A search can ask an embeddings model.
+            // Each of these can ask a model.
+            (APPEND_MEMORY, _) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => ToolOutput::failed(CANCELLED),
+                output = self.append_memory(&args, caller) => output,
+            },
             (SKILL, _) => tokio::select! {
                 biased;
                 () = cancel.cancelled() => ToolOutput::failed(CANCELLED),

@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use kuang::memory::words;
 use kuang::store::changes::Undone;
 use kuang::store::{Origin, Store};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sqlx::{Row, SqlitePool};
 use support::model_server::{ModelServer, Reply};
 use support::server::{ABREAST, Server, assert_at_rest, database, numbers, texts};
@@ -55,6 +55,7 @@ const RELATIONS: [(&str, &str, &str); 3] =
 /// Every memory there is in the end.
 const MEMORIES: [&str; 12] = [
     "active The heating of the user is checked in May.",
+    "active The radiator key is in the blue box.",
     "active The user has a dog called Bello, who is 7 years old.",
     "active The user likes black tea.",
     "active The user likes green tea.",
@@ -65,7 +66,6 @@ const MEMORIES: [&str; 12] = [
     "replaced The user has a dog called Bello.",
     "replaced The user is a nurse.",
     "replaced The user lives in Bonn.",
-    "waiting The radiator key is in the blue box.",
 ];
 const VERSIONS: [&str; 4] = [
     "bleed-radiator 1 approved 1",
@@ -92,7 +92,13 @@ fn model(request: &Value) -> (Duration, Reply) {
     let asked = content(messages.last().unwrap());
     let form = &request["response_format"]["json_schema"]["schema"]["properties"];
     let wait = Duration::from_millis(if form.is_null() { 50 } else { 120 });
-    let answer = if !form["facts"].is_null() {
+    let is_judge = |form: &Map<String, Value>| {
+        form.keys().all(|name| ["about_user_", "lasting_", "planted_"].iter().any(|matter| name.starts_with(matter)))
+    };
+    let answer = if let Some(form) = form.as_object().filter(|form| is_judge(form)) {
+        let answer = |name: &String| (name.clone(), if name.starts_with("planted_") { "no" } else { "yes" }.into());
+        form.keys().map(answer).collect::<Map<_, _>>().into()
+    } else if !form["facts"].is_null() {
         json!({"facts": facts(&asked)})
     } else if !form["relation"].is_null() {
         relation(&asked)
@@ -152,7 +158,7 @@ fn chat(said: &str, rounds: usize) -> Reply {
             memory(HEATING, ""),
             skill("bleed-radiator", "1. Stop the pump.\n2. Open the valve."),
         ],
-        // From here on there is outside content in view, so what is saved waits.
+        // From here on there is outside content in view, so a judge is asked before a memory is saved.
         (HOME, 1) => vec![call("read_file", json!({"path": "notes.txt"}))],
         (HOME, 2) => vec![
             memory(KEY_IN_BOX, ""),
@@ -237,7 +243,7 @@ const VERSION_OF_CHAT: &str = "SELECT COUNT(*) >= 1 FROM skill_versions WHERE so
 const HARVESTED: &str = "SELECT COUNT(*) >= 1 FROM harvests WHERE status = 'done'";
 
 /// What there must never be, whenever the server is killed. Each gives the rows that are half there.
-const HALF_DONE: [(&str, &str); 10] = [
+const HALF_DONE: [(&str, &str); 11] = [
     (
         "a state that the last change has not left",
         "WITH present(kind, item, standing) AS (
@@ -294,6 +300,14 @@ const HALF_DONE: [(&str, &str); 10] = [
            SELECT (SELECT COALESCE(SUM(saved), 0) FROM harvests) AS saved,
                   (SELECT COUNT(*) FROM memories WHERE source = 'harvest') AS there)
          WHERE saved <> there",
+    ),
+    (
+        "a memory without the answers of the judge, or the reverse",
+        "SELECT 'memory ' || id FROM memories m
+         WHERE CASE WHEN source = 'harvest' THEN 2 WHEN outside THEN 1 ELSE 0 END
+               <> (SELECT COUNT(*) FROM decisions WHERE about = 'memory' AND item = m.id)
+         UNION ALL SELECT 'answer ' || id FROM decisions
+         WHERE about = 'memory' AND (item IS NULL OR item NOT IN (SELECT id FROM memories))",
     ),
     (
         "a draft without its version or its runs",
@@ -437,6 +451,11 @@ enum Kill {
 const NO_ANSWER_OF_MEMORY: &str = "CREATE TRIGGER refuse_answer BEFORE UPDATE OF ended_at ON steps
                                      WHEN NEW.name = 'append_memory' AND NEW.ended_at IS NOT NULL
                                    BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+/// Only for the memory that a judge is asked about: the run has to get that far.
+const NO_ANSWER_OF_JUDGED: &str = "CREATE TRIGGER refuse_answer BEFORE UPDATE OF ended_at ON steps
+                                     WHEN NEW.name = 'append_memory' AND NEW.input LIKE '%radiator key%'
+                                       AND NEW.ended_at IS NOT NULL
+                                   BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_ANSWER_OF_SKILL: &str = "CREATE TRIGGER refuse_answer BEFORE UPDATE OF ended_at ON steps
                                     WHEN NEW.name = 'skill' AND NEW.ended_at IS NOT NULL
                                   BEGIN SELECT RAISE(ABORT, 'not yet'); END";
@@ -458,7 +477,10 @@ const NO_WORDS_OF_MEMORY: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words_m
 const NO_WORDS_OF_SKILL: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words_skills_docsize
                                    WHEN EXISTS (SELECT 1 FROM skill_versions WHERE skill_id = NEW.id AND source = 'chat')
                                  BEGIN SELECT RAISE(ABORT, 'not yet'); END";
-const REFUSED_TO_CHAT: [(&str, &str); 4] = [
+const NO_DECISION_OF_CHAT: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions WHEN NEW.question = 'planted'
+                                   BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const REFUSED_TO_CHAT: [(&str, &str); 5] = [
+    (NO_DECISION_OF_CHAT, NO_ANSWER_OF_JUDGED),
     (NO_LOG_OF_MEMORY, NO_ANSWER_OF_MEMORY),
     (NO_WORDS_OF_MEMORY, NO_ANSWER_OF_MEMORY),
     (NO_LOG_OF_SKILL, NO_ANSWER_OF_SKILL),
@@ -488,7 +510,10 @@ const NO_WORDS_OF_MESSAGES: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words
                                     BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_WORDS_OF_RUNS: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words_runs_docsize
                                 BEGIN SELECT RAISE(ABORT, 'not yet'); END";
-const REFUSED: [(&str, &str); 9] = [
+const NO_DECISION_OF_HARVEST: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions WHEN NEW.question = 'lasting'
+                                      BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const REFUSED: [(&str, &str); 10] = [
+    (NO_DECISION_OF_HARVEST, "harvest"),
     (NO_WORDS_OF_RUNS, "runs"),
     (NO_WORDS_OF_MESSAGES, "messages"),
     (NO_STRETCH, "harvest"),
@@ -505,7 +530,7 @@ const SAVED: [&str; 10] = [
     "SELECT COUNT(*) >= 1 FROM steps WHERE name = 'append_memory'",
     MEMORY_OF_CHAT,
     VERSION_OF_CHAT,
-    "SELECT COUNT(*) >= 1 FROM memories WHERE state = 'waiting'",
+    "SELECT COUNT(*) >= 1 FROM memories WHERE outside",
     HARVESTED,
     "SELECT COUNT(*) >= 1 FROM harvests WHERE chars_read IS NOT NULL",
     "SELECT COUNT(*) >= 1 FROM changes WHERE what = 'merged'",

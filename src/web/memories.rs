@@ -145,6 +145,8 @@ struct View {
     outside: bool,
     stated: bool,
     quote: Option<Quote>,
+    /// The address and the name of the conversation, in place of a quotation.
+    found_in: Option<(String, String)>,
     /// The number of that one, and where it stands.
     replaced_by: Option<(i64, String)>,
     /// The number, where it stands, the text and the owner's words of each.
@@ -180,7 +182,7 @@ struct MessageView {
 impl View {
     /// `is_off`: memory is, so it can only be looked at and taken away.
     fn new(detail: MemoryDetail, timezone: &str, is_off: bool) -> Self {
-        let MemoryDetail { memory, instead_of, merge } = detail;
+        let MemoryDetail { memory, found_in, instead_of, merge } = detail;
         let why = memory.why_it_waits().map(|why| format!("Waits for you, {why}."));
         let Memory { id, content, state, source, stated, outside, replaced_by, run_id, quote, created_at } = memory;
         let waits = state == MemoryState::Waiting;
@@ -196,6 +198,7 @@ impl View {
             outside,
             stated: stated && source != Source::Owner,
             quote: quote.map(|quote| if quote == content { Quote::Same } else { Quote::Words(visible(&quote)) }),
+            found_in: found_in.map(|found| (place_in(found.thread, found.run), found.thread_name)),
             replaced_by: replaced_by.map(|by| (by, place_of(by))),
             instead_of: instead_of
                 .into_iter()
@@ -215,6 +218,11 @@ impl View {
     }
 }
 
+/// Where a run stands in its conversation.
+fn place_in(thread: i64, run: i64) -> String {
+    format!("/threads/{thread}?before={}#run-{run}", run + 1)
+}
+
 impl MessageView {
     fn new(found: FoundMessage, timezone: &str) -> Self {
         let FoundMessage { message, thread_name, speaker, passage, doubted } = found;
@@ -227,7 +235,7 @@ impl MessageView {
             },
             created: shown(message.created_at, timezone, "%Y-%m-%d %H:%M"),
             thread: thread_name,
-            place: format!("/threads/{}?before={}#run-{}", message.thread_id, message.run_id + 1, message.run_id),
+            place: place_in(message.thread_id, message.run_id),
             outside: message.outside,
             doubted,
             passage: visible(&passage),

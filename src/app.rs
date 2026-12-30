@@ -16,14 +16,14 @@ use rust_embed::RustEmbed;
 use sqlx::SqlitePool;
 
 use crate::api;
-use crate::checks::Judges;
+use crate::checks::{Decider, Judges};
 use crate::config::{APP, Settings, secrets};
 use crate::engine::prompt::Prompts;
 use crate::engine::{Engine, EngineParts, Runner};
 use crate::error::Error;
 use crate::files::Files;
 use crate::llm::transcribe::Transcriber;
-use crate::llm::{NamedBackend, Pool};
+use crate::llm::{DecisionClient, NamedBackend, Pool};
 use crate::memory::embed::Embedder;
 use crate::memory::search::Search;
 use crate::sandbox::Sandbox;
@@ -87,7 +87,13 @@ pub fn service(
     let transcriber = settings.transcription.as_ref().map(Transcriber::new).transpose()?;
     let search = Arc::new(Search::new(store.clone(), &settings.owner, embedder.clone()));
     let files = Files::new(data);
-    let tools = Toolbox::new(store.clone(), search.clone(), sandbox, files.clone(), &settings, redactor.clone());
+    let client = settings.decision.as_ref().map(DecisionClient::new).transpose()?.map(Arc::new);
+    let decider = |language: &[String]| {
+        let (store, redactor) = (store.clone(), redactor.clone());
+        Decider::new(client.clone(), pool(language), data, &settings, store, redactor).map(Arc::new)
+    };
+    let judge = decider(settings.roles.for_checks())?;
+    let tools = Toolbox::new(store.clone(), search.clone(), sandbox, files.clone(), &settings, redactor.clone(), judge);
     let engine = Arc::new(Engine::new(EngineParts {
         store: store.clone(),
         base: pool(&settings.roles.base),
@@ -112,6 +118,7 @@ pub fn service(
     }));
     let runner = Runner::start(engine.clone(), Vec::new());
     let remembering = pool(settings.roles.for_memory());
+    let decider = decider(settings.roles.for_memory())?;
     // It is inherited like INVOCATION_ID, but tells a service from a server that was started by hand within one.
     let supervised = std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == std::process::id().to_string());
     Ok(Service::new(ServiceParts {
@@ -125,6 +132,7 @@ pub fn service(
         embedder,
         transcriber,
         remembering,
+        decider,
         redactor,
         shell,
         supervised,

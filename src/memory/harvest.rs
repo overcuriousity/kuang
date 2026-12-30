@@ -1,26 +1,27 @@
 //! Reads past conversations of the owner and saves lasting facts from them: one request for each stretch of a
 //! conversation, and one transaction for what came of it.
 //!
-//! Nothing from outside is in what the model reads: no attachment, and no answer with the outside mark. So what it finds
-//! need not wait for the owner.
+//! Nothing from outside is in what the model reads: no attachment, and no answer with the outside mark. A judge then says
+//! of each fact whether it is about the owner and will last. Without an answer it is kept.
 
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use regex::Regex;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
+use crate::checks::{Asked, Decider, Matter};
 use crate::error::Error;
 use crate::llm::{LlmError, Pool, estimate};
-use crate::memory::asking::{Answer, Asker, NO_ANSWER, Question, is_an_example};
+use crate::memory::asking::{Answer, Asker, LONGEST, NO_ANSWER, Question, is_an_example};
 use crate::memory::librarian::{Did, Job, Planned};
-use crate::memory::valid;
+use crate::memory::{valid, words};
 use crate::store::harvests::{Harvested, HarvestedFact, Stretch, Unusable};
 use crate::store::memories::{NewMemory, Source};
 use crate::store::{Message, Role, Store};
-use crate::tools::path::readable;
+use crate::tools::path::{readable, without_marks};
 use crate::tools::redact::Redactor;
 
 /// Of a stretch, if the model has the room.
@@ -46,6 +47,8 @@ pub struct HarvestParts {
     /// The username in `app.owner`.
     pub owner: String,
     pub backends: Pool,
+    /// Asks the same backends.
+    pub decider: Arc<Decider>,
     /// The whole system prompt.
     pub prompt: String,
     pub redactor: Redactor,
@@ -133,9 +136,29 @@ impl Harvest {
             return self.give_up(&stretch, why, now + started.elapsed()).await;
         };
         let found = facts.len();
-        let memories = facts.into_iter().filter_map(|fact| self.memory(fact, &said)).collect();
-        store.end_harvest(&stretch, memories, Harvested { found, backend, usage }, now).await?;
+        let mut facts: Vec<_> = facts.into_iter().filter_map(|fact| self.memory(fact, &said)).collect();
+        self.judge(&transcript, &mut facts).await;
+        store.end_harvest(&stretch, facts, Harvested { found, backend, usage }, now).await?;
         Ok(())
+    }
+
+    /// All of them in one request.
+    async fn judge(&self, transcript: &str, facts: &mut [HarvestedFact]) {
+        const MATTERS: [Matter; 2] = [Matter::AboutUser, Matter::Lasting];
+        if facts.is_empty() {
+            return;
+        }
+        let decider = &self.parts.decider;
+        let of = |fact: &HarvestedFact| fact.memory.content.clone();
+        let contents: Vec<String> = facts.iter().map(of).collect();
+        let asked = contents.iter().flat_map(|about| MATTERS.map(|matter| Asked { matter, about }));
+        // Nothing in it is from outside, so what looks like a mark is none.
+        let decided = decider.ask(&without_marks(transcript), &asked.collect::<Vec<_>>(), LONGEST).await;
+        for (fact, decided) in facts.iter_mut().zip(decided.chunks(MATTERS.len())) {
+            let decided = decided.iter().flatten();
+            fact.judged = decided.map(|decided| decider.judged(decided.clone())).collect();
+            fact.is_kept = fact.judged.iter().all(|judged| judged.decided.is_yes());
+        }
     }
 
     async fn give_up(&self, stretch: &Stretch, why: Unusable, now: OffsetDateTime) -> Result<(), Error> {
@@ -154,8 +177,7 @@ impl Harvest {
         is_shorter
     }
 
-    /// `said` is what the owner has said in the stretch, the last first. Nothing if the fact is not fit to be a memory
-    /// or is not in the owner's words: a small model also gives what only Kuang has said.
+    /// `said` is what the owner has said in the stretch, the last first. Nothing if the fact is not fit to be a memory.
     fn memory(&self, fact: Fact, said: &[Message]) -> Option<HarvestedFact> {
         // Reading the JSON can have uncovered a secret that was written with escapes.
         let content = valid::memory(&self.parts.redactor.clean_hidden(&fact.fact));
@@ -163,17 +185,21 @@ impl Harvest {
         if is_an_example(&self.parts.prompt, &content) {
             return None;
         }
-        let (message, quote) = valid::quoted_from(&self.parts.redactor.clean_hidden(&fact.quote), said)?;
+        let quoted = valid::quoted_from(&self.parts.redactor.clean_hidden(&fact.quote), said);
+        let (message, quote) = match quoted {
+            Some((message, quote)) => (message, Some(quote)),
+            None => (closest(&content, said)?, None),
+        };
         let memory = NewMemory {
             content,
             source: Source::Harvest,
             // The words are the owner's, but the fact is what the model has made of them.
             stated: false,
             outside: false,
-            quote: Some(quote),
+            quote,
             asked: None,
         };
-        Some(HarvestedFact { memory, run: message.run_id })
+        Some(HarvestedFact { memory, run: message.run_id, judged: Vec::new(), is_kept: true })
     }
 }
 
@@ -207,6 +233,14 @@ fn said(stretch: &Stretch, redactor: &Redactor) -> Vec<Message> {
     own.map(|message| Message { content: own_text(message, redactor), ..message.clone() })
         .filter(|message| !message.content.is_empty())
         .collect()
+}
+
+/// The message that has most of the words of a fact, or the last one of several.
+fn closest<'a>(fact: &str, said: &'a [Message]) -> Option<&'a Message> {
+    // Without words such as "the", which nearly every message has.
+    let long = fact.split_whitespace().filter(|word| word.chars().count() > 3).collect::<Vec<_>>().join(" ");
+    let terms = words::terms(&long);
+    said.iter().rev().max_by_key(|message| words::passage(&message.content, &terms, usize::MAX).hits)
 }
 
 fn own_text(message: &Message, redactor: &Redactor) -> String {

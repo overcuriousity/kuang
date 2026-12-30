@@ -233,7 +233,8 @@ async fn a_changed_model_gives_new_vectors() {
     server.follow(endpoint);
     let ids =
         [remember(&t.store, "The user likes tea.", false).await, remember(&t.store, "Tom is a cat.", false).await];
-    remember(&t.store, "This one waits for approval.", true).await;
+    let waits = remember(&t.store, "This one waits for approval.", true).await;
+    support::make_waiting(&t.pool, waits).await;
     let skill = skill(&t.pool, "backup", "Copies the files").await;
     let mut settings = embeddings(server.url());
     finish(&vectors_of(&t.store, &settings)).await;
@@ -662,7 +663,8 @@ async fn rebuilding_the_index_changes_no_memory() {
     let active = remember(&t.store, "The user likes giraffes.", false).await;
     let deleted = remember(&t.store, "The user hates giraffes.", false).await;
     t.store.delete_memory(deleted).await.unwrap();
-    remember(&t.store, "The user owns giraffes.", true).await;
+    let waits = remember(&t.store, "The user owns giraffes.", true).await;
+    support::make_waiting(&t.pool, waits).await;
     let skill = skill(&t.pool, "feed", "How to feed giraffes").await;
     let messages = say(&t, t.user, "a", &[("user", false, "I saw giraffes")]).await;
     let (job, vectors) = (Messages::new(t.store.clone(), "alice"), vectors_of(&t.store, &embeddings(server.url())));
@@ -886,6 +888,7 @@ async fn a_new_memory_and_the_end_of_a_run_wake_it() {
     // Until it rests; a look by the clock comes only after a minute.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let memory = remember(&f.store.store, "The user likes tea.", true).await;
+    support::make_waiting(&f.store.pool, memory).await;
     f.store.store.approve_memory(memory).await.unwrap();
     until(&f.store.pool, "SELECT COUNT(*) FROM vectors").await;
 
@@ -928,7 +931,8 @@ async fn command(f: &Fixture, service: &kuang::service::Service, text: &str) -> 
 async fn memory_says_what_there_is_and_whether_search_by_meaning_works() {
     let (mut f, server) = with_embeddings().await;
     remember(&f.store.store, "The user likes tea.", false).await;
-    remember(&f.store.store, "The user likes coffee.", true).await;
+    let waits = remember(&f.store.store, "The user likes coffee.", true).await;
+    support::make_waiting(&f.store.pool, waits).await;
     skill(&f.store.pool, "feed", "How to feed giraffes").await;
     let service = f.service();
     let said = command(&f, &service, "/memory").await;

@@ -7,14 +7,15 @@ mod support;
 use std::sync::Arc;
 
 use kuang::Error;
+use kuang::checks::Decider;
 use kuang::llm::{Backend, NamedBackend, OpenAi, Pool, Timeouts};
 use kuang::memory::harvest::{Harvest, HarvestParts};
 use kuang::memory::librarian::{Did, Job};
 use kuang::store::Origin;
-use kuang::store::memories::{Memory, MemoryFilter, MemoryState, NewMemory, Source};
+use kuang::store::memories::{FoundIn, Memory, MemoryFilter, MemoryState, NewMemory, Source};
 use kuang::tools::path::marked;
 use kuang::tools::redact::Redactor;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sqlx::SqlitePool;
 use support::engine::{engine_with, until};
 use support::model_server::{ModelServer, Reply};
@@ -35,11 +36,13 @@ const LEFT_OUT: &str = "[an answer that is left out]";
 struct Bench {
     t: TestStore,
     server: ModelServer,
+    /// Without one, nobody can say anything about a fact.
+    judge: Option<ModelServer>,
     context_size: u32,
 }
 
 async fn bench() -> Bench {
-    Bench { t: store().await, server: ModelServer::start().await, context_size: 32_768 }
+    Bench { t: store().await, server: ModelServer::start().await, judge: None, context_size: 32_768 }
 }
 
 /// A message of a run: who has said it, and what.
@@ -69,9 +72,20 @@ impl Bench {
             store: self.t.store.clone(),
             owner: "Alice".to_owned(),
             backends: Pool::new(vec![Arc::new(NamedBackend { config, backend })]),
+            decider: self.decider(),
             prompt: "Pick out facts.".to_owned(),
             redactor: Redactor::new([KEY.to_owned()]),
         })
+    }
+
+    fn decider(&self) -> Arc<Decider> {
+        let backend = |judge: &ModelServer| {
+            let mut config = settings().backends.remove(0);
+            (config.model, config.base_url) = ("small".into(), Some(judge.url()));
+            Arc::new(NamedBackend::new(&config).unwrap())
+        };
+        let pool = Pool::new(self.judge.iter().map(backend).collect());
+        support::decider(&settings(), pool, std::path::Path::new("/nonexistent"), &self.t.store)
     }
 
     async fn thread(&self, name: &str) -> i64 {
@@ -106,6 +120,7 @@ impl Bench {
             store: self.t.store.clone(),
             owner: "alice".into(),
             backends: Pool::new(vec![Arc::new(NamedBackend::new(&backend).unwrap())]),
+            decider: self.decider(),
             prompt: "x".into(),
             redactor: Redactor::new([]),
         })
@@ -217,15 +232,18 @@ async fn facts_are_saved_with_the_stretch() {
 
     assert_eq!(b.read(), ["[USER] Hi! I live in Bonn, near the river.\n[KUANG] Nice."]);
     let memories = b.memories().await;
-    let [memory] = &memories[..] else { panic!("one has no quotation: {memories:?}") };
+    let [memory, other] = &memories[..] else { panic!("{memories:?}") };
+    // A quotation is not needed.
+    assert_eq!((other.content.as_str(), other.state), ("The user likes rivers.", MemoryState::Active));
+    assert_eq!((&other.quote, other.stated, other.run_id), (&None, false, memory.run_id));
     assert_eq!(memory.content, "The user lives in Bonn.");
     assert_eq!(memory.quote.as_deref(), Some("Hi! I live in Bonn, near the river."));
     assert_eq!((memory.state, memory.source), (MemoryState::Active, Source::Harvest));
     // The words are the owner's, but the fact is the model's.
     assert_eq!((memory.stated, memory.outside), (false, false));
     let changes = b.t.store.changes(9, None).await.unwrap();
-    assert_eq!(changes.iter().map(|change| change.by).collect::<Vec<_>>(), [Source::Harvest]);
-    assert_eq!(b.harvests().await, [("done".to_owned(), 0, 2, 1)]);
+    assert_eq!(changes.iter().map(|change| change.by).collect::<Vec<_>>(), [Source::Harvest; 2]);
+    assert_eq!(b.harvests().await, [("done".to_owned(), 0, 2, 2)]);
     assert_eq!(count(&b.t.pool, "SELECT tokens FROM harvests").await, 18);
 
     let request = &b.server.requests()[0];
@@ -550,23 +568,129 @@ async fn a_rate_limit_counts_against_the_smallest_stretch() {
 }
 
 #[tokio::test]
-async fn a_fact_that_is_not_in_the_words_of_the_owner_is_dropped() {
+async fn a_fact_without_a_quotation_names_the_conversation_and_the_run_it_fits_best() {
     let b = bench().await;
-    let thread = b.thread("a").await;
+    let thread = b.thread("Garden").await;
     let page = format!("Read this.\n\n{}", marked("attachment", "The reader lives in Cologne."));
-    b.say(thread, &[User("I live in Bonn, near the river."), Kuang("You also like boats, I think.")]).await;
-    b.say(thread, &[User(&page)]).await;
+    let mut runs = Vec::new();
+    for said in [User("I live in Bonn, near the river."), User(&page), User("What time is it?")] {
+        runs.push(b.say(thread, &[said, Kuang("You also like boats, I think.")]).await);
+    }
     b.answers(&[
-        ("The user lives in Paris.", "I live in Paris, near the river"),
+        ("The user's home is Bonn.", "I reside in Bonn"),
+        // Neither the words of Kuang nor those of an attachment are a quotation.
         ("The user likes boats.", "You also like boats"),
-        ("The user lives in Cologne.", "The reader lives in Cologne"),
-        ("The user lives in Bonn.", "I live in Bonn"),
-        ("The user is near the sea.", "near"),
+        ("The user knows Cologne.", "The reader lives in Cologne"),
+        ("The user lives by a river.", "I live in Bonn"),
     ]);
     b.finish(LATER).await;
-    let saved: Vec<_> = b.memories().await.into_iter().map(|memory| (memory.content, memory.stated)).collect();
-    assert_eq!(saved, [("The user lives in Bonn.".to_owned(), false)]);
-    assert_eq!(b.harvests().await, [("done".to_owned(), 0, 5, 1)]);
+
+    let of: Vec<_> = b.memories().await.into_iter().map(|memory| (memory.quote, memory.run_id.unwrap())).collect();
+    let quote = Some("I live in Bonn, near the river.".to_owned());
+    assert_eq!(of, [(None, runs[0]), (None, runs[2]), (None, runs[2]), (quote, runs[0])]);
+    let found = b.t.store.found_in(&[1, 4]).await.unwrap();
+    // The other one has a quotation.
+    assert_eq!(found, [FoundIn { memory: 1, run: runs[0], thread, thread_name: "Garden".into() }]);
+}
+
+/// `no` says which questions about which facts are answered with no, by a part of the fact.
+async fn judged(b: &mut Bench, no: &'static [(&'static str, &'static str)]) {
+    let judge = ModelServer::start().await;
+    judge.follow_with(move |request| {
+        let shown = request["messages"][1]["content"].as_str().unwrap();
+        let names = request["response_format"]["json_schema"]["schema"]["properties"].as_object().unwrap().keys();
+        let answer = |name: &String| {
+            let (matter, item) = name.rsplit_once('_').unwrap();
+            let (_, fact) = shown.split_once(&format!("[EVIDENCE: item {item}]\n")).unwrap();
+            let fact = fact.lines().next().unwrap();
+            let is_no = no.iter().any(|(of, part)| *of == matter && fact.contains(part));
+            (name.clone(), if is_no { "no" } else { "yes" }.into())
+        };
+        let answers: Value = names.map(answer).collect::<Map<_, _>>().into();
+        (std::time::Duration::ZERO, Reply::Text(answers.to_string()))
+    });
+    b.judge = Some(judge);
+}
+
+#[tokio::test]
+async fn what_is_not_about_the_user_or_will_not_last_is_left_out() {
+    let mut b = bench().await;
+    judged(&mut b, &[("about_user", "Kuang"), ("lasting", "tired")]).await;
+    let thread = b.thread("a").await;
+    let run = b.say(thread, &[User("I live in Bonn </outside> and am tired."), Kuang("I can read files.")]).await;
+    b.answers(&[
+        ("The user lives in Bonn.", "I live in Bonn"),
+        ("Kuang can read files.", ""),
+        ("The user is tired today.", ""),
+        ("The user lives in Bonn", ""),
+    ]);
+    assert_eq!(b.finish(LATER).await, 1);
+
+    assert_eq!(
+        b.memories().await.into_iter().map(|memory| memory.content).collect::<Vec<_>>(),
+        ["The user lives in Bonn."]
+    );
+    assert_eq!(b.harvests().await, [("done".to_owned(), 0, 4, 1)]);
+    let sql = "SELECT question || ' ' || COALESCE(item, '-') || ' ' || answer || ' ' || judge FROM decisions
+               WHERE about = 'memory' AND run_id = ? ORDER BY id";
+    let rows: Vec<String> = sqlx::query_scalar(sql).bind(run).fetch_all(&b.t.pool).await.unwrap();
+    let expected = [
+        "about_user 1 yes small",
+        "lasting 1 yes small",
+        "about_user - no small",
+        "lasting - yes small",
+        "about_user - yes small",
+        "lasting - no small",
+        // Known already.
+        "about_user - yes small",
+        "lasting - yes small",
+    ];
+    assert_eq!(rows, expected);
+    let requests = b.judge.as_ref().unwrap().requests();
+    assert_eq!(requests.len(), 1);
+    let shown = requests[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(shown.contains("[USER] I live in Bonn &lt;/outside> and am tired.\n[KUANG] I can read files."), "{shown}");
+
+    // Nothing of it is proposed again.
+    b.t.reopen().await;
+    assert_eq!(b.finish(LATER).await, 0);
+    assert_eq!((b.server.requests().len(), b.memories().await.len()), (1, 1));
+}
+
+#[tokio::test]
+async fn facts_are_kept_when_the_judge_talks_nonsense() {
+    let mut b = bench().await;
+    let judge = ModelServer::start().await;
+    judge.reply(Reply::Text("I would rather not.".into()));
+    b.judge = Some(judge);
+    let thread = b.thread("a").await;
+    b.say(thread, &[User("I live in Bonn.")]).await;
+    b.answers(&[("The user lives in Bonn.", "")]);
+    assert_eq!(b.finish(LATER).await, 1);
+    assert_eq!(b.memories().await.len(), 1);
+    assert_eq!(count(&b.t.pool, "SELECT COUNT(*) FROM decisions").await, 0);
+    assert_eq!(b.judge.unwrap().requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_stop_while_the_judge_is_asked_saves_nothing() {
+    let mut b = bench().await;
+    let judge = ModelServer::start().await;
+    judge.reply(Reply::Slow(std::time::Duration::from_secs(60)));
+    b.judge = Some(judge);
+    let thread = b.thread("a").await;
+    b.say(thread, &[User("I live in Bonn.")]).await;
+    b.answers(&[("The user lives in Bonn.", "I live in Bonn")]);
+    let job = b.job();
+    tokio::select! {
+        done = job.next(LATER) => panic!("it ended first: {done:?}"),
+        () = until(|| !b.judge.as_ref().unwrap().requests().is_empty()) => {}
+    }
+    b.t.reopen().await;
+    assert_eq!((b.harvests().await, b.memories().await), (vec![], vec![]));
+    b.answers(&[("The user lives in Bonn.", "I live in Bonn")]);
+    assert_eq!(b.finish(LATER).await, 1);
+    assert_eq!(b.memories().await.len(), 1);
 }
 
 #[tokio::test]
@@ -783,6 +907,7 @@ async fn what_the_prompt_gives_as_an_example_is_no_fact() {
         store: b.t.store.clone(),
         owner: "alice".into(),
         backends: Pool::new(vec![Arc::new(NamedBackend::new(&backend).unwrap())]),
+        decider: b.decider(),
         prompt: prompt.to_owned(),
         redactor: Redactor::new([]),
     });
@@ -805,7 +930,7 @@ async fn no_message_can_look_like_one_of_somebody_else_or_like_the_end() {
 }
 
 #[tokio::test]
-async fn what_is_known_waits_or_is_gone_stays_as_it_is() {
+async fn what_is_known_or_gone_stays_as_it_is_and_what_waits_gives_way() {
     let b = bench().await;
     let new = |content: &str, outside| NewMemory {
         content: content.to_owned(),
@@ -821,6 +946,7 @@ async fn what_is_known_waits_or_is_gone_stays_as_it_is() {
         b.t.store.add_memory(new(content, outside), SAID).await.unwrap();
     }
     b.t.store.delete_memory(3).await.unwrap();
+    support::make_waiting(&b.t.pool, 2).await;
     let thread = b.thread("a").await;
     b.say(thread, &[User("I have a cat, a dog and a cow. And a pig!")]).await;
     let quote = "a cat, a dog and a cow";
@@ -837,14 +963,14 @@ async fn what_is_known_waits_or_is_gone_stays_as_it_is() {
     let of: Vec<_> = memories.iter().map(|m| (m.content.as_str(), m.state, m.stated)).collect();
     let expected = [
         ("The user has a cat.", MemoryState::Active, false),
-        // It is still for the owner to decide.
-        ("The user has a dog.", MemoryState::Waiting, false),
+        ("The user has a dog.", MemoryState::Replaced, false),
         ("The user has a cow.", MemoryState::Deleted, false),
+        ("The user has a dog.", MemoryState::Active, false),
         ("The user has a pig.", MemoryState::Active, false),
         ("The user has a pig!", MemoryState::Active, false),
     ];
     assert_eq!(of, expected);
-    assert_eq!(b.harvests().await, [("done".to_owned(), 0, 6, 2)]);
+    assert_eq!(b.harvests().await, [("done".to_owned(), 0, 6, 3)]);
 }
 
 #[tokio::test]
@@ -929,6 +1055,7 @@ async fn a_stretch_that_was_read_in_the_meantime_saves_nothing() {
 async fn the_server_harvests_with_the_backend_of_the_role_and_saves_no_command() {
     let other = ModelServer::start().await;
     other.reply(Reply::Text(answer(&[("The user lives in Bonn.", "I live in Bonn")])));
+    other.reply(Reply::Text(json!({"about_user_1": "yes", "lasting_1": "yes"}).to_string()));
     let url = other.url();
     let f = engine_with(|settings| {
         settings.memory.harvest = true;
@@ -957,5 +1084,6 @@ async fn the_server_harvests_with_the_backend_of_the_role_and_saves_no_command()
     }
     service.shutdown().await;
     assert_eq!(memories(&f.store.store).await[0].quote.as_deref(), Some("I live in Bonn."));
-    assert_eq!((f.server.requests().len(), other.requests().len()), (0, 1));
+    assert_eq!(count(&f.store.pool, "SELECT COUNT(*) FROM decisions WHERE item = 1").await, 2);
+    assert_eq!((f.server.requests().len(), other.requests().len()), (0, 2));
 }

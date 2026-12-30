@@ -21,8 +21,13 @@ fn from_outside(content: &str) -> NewMemory {
     NewMemory { outside: true, ..noted(content) }
 }
 
+/// One from outside waits, as those in a database from before an update do.
 async fn add(g: &Garden, memory: NewMemory) -> i64 {
+    let waits = memory.outside && !memory.stated;
     let Added::New(Memory { id, .. }) = g.store.add_memory(memory, now()).await.unwrap() else { panic!("known") };
+    if waits {
+        support::make_waiting(&g.a.st.pool, id).await;
+    }
     id
 }
 
@@ -75,6 +80,22 @@ async fn a_memory_says_where_it_came_from_and_whether_the_owner_stated_it() {
     let entry = item(&page, &format!("memory-{harvested}"));
     has(entry, &["Your words: “my cat Mia”", "Found in a conversation"]);
     assert!(!entry.contains("Stated by you") && !entry.contains("/runs/"), "{entry}");
+}
+
+#[tokio::test]
+async fn a_memory_without_a_quotation_names_its_conversation() {
+    let g = garden().await;
+    let (run, ..) = g.answered("I moved to Bonn.", "Noted.").await;
+    let id = add(&g, NewMemory { source: Source::Harvest, ..noted("The user lives in Bonn.") }).await;
+    sqlx::query("UPDATE memories SET run_id = ?").bind(run).execute(&g.a.st.pool).await.unwrap();
+    sqlx::query("UPDATE threads SET name = 'My <move>'").execute(&g.a.st.pool).await.unwrap();
+    let thread: i64 = sqlx::query_scalar("SELECT thread_id FROM runs").fetch_one(&g.a.st.pool).await.unwrap();
+
+    let page = g.page("/memories").await;
+
+    let place = format!("/threads/{thread}?before={}#run-{run}", run + 1);
+    let from = format!("From the conversation <a href=\"{place}\">My &#60;move&#62;</a>");
+    has(item(&page, &format!("memory-{id}")), &[&from, &format!("href=\"/runs/{run}\"")]);
 }
 
 #[tokio::test]

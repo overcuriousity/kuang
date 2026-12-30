@@ -291,12 +291,11 @@ async fn the_store_checks_the_rules_itself() {
     }
     assert_eq!(b.states().await, [Active; 3]);
     let outside = b.add_without_vector(NewMemory { outside: true, ..noted(OWNED) }).await;
-    b.t.store.approve_memory(outside).await.unwrap();
     for (first, second) in [(outside, other), (other, outside)] {
         assert!(!merge(first, second, &Relation::BothNeeded(BOTH.into())).await, "{first} {second}");
     }
     b.t.store.undo(b.last_change().await, NOW).await.unwrap();
-    assert_eq!(b.t.store.changes(9, None).await.unwrap().len(), 6);
+    assert_eq!(b.t.store.changes(9, None).await.unwrap().len(), 5);
     assert!(merge(other, own, &Relation::SecondSaysAll).await);
     assert!(!merge(other, own, &Relation::SecondSaysAll).await, "it is no longer active");
     assert_eq!(b.states().await[..3], [Active, Active, Replaced]);
@@ -331,7 +330,8 @@ async fn each_is_compared_with_the_nearest_one_and_only_if_that_is_near_enough()
 
     // Waiting ones and those that are no longer active do not count.
     b.t.store.delete_memory(nearer).await.unwrap();
-    b.add(NewMemory { outside: true, ..noted("The dog may be called Rex.") }, NORTH).await;
+    let waits = b.add(NewMemory { outside: true, ..noted("The dog may be called Rex.") }, NORTH).await;
+    support::make_waiting(&b.t.pool, waits).await;
     b.add(noted("The user has a bicycle."), [-1.0, 0.0]).await;
     assert_eq!(b.finish().await, 0);
 }
@@ -514,7 +514,6 @@ async fn a_merged_text_has_to_be_a_memory_and_short() {
     }
 }
 
-/// The owner has approved those texts, and not a new one.
 #[tokio::test]
 async fn what_came_from_outside_keeps_its_mark() {
     for is_first in [true, false] {
@@ -527,9 +526,6 @@ async fn what_came_from_outside_keeps_its_mark() {
             let outside = |content, is_marked| NewMemory { outside: is_marked, ..noted(content) };
             let dog = b.add(outside(DOG, is_first), NORTH).await;
             let owned = b.add(outside(OWNED, !is_first), NEARLY_NORTH).await;
-            assert_eq!(b.finish().await, 0, "one waits for the owner");
-            b.t.store.approve_memory(if is_first { dog } else { owned }).await.unwrap();
-            // The other one was alone when it was looked at.
             b.server.reply(answer(relation, "The user is the owner of a dog called Bello."));
             assert_eq!(b.finish().await, 1);
             assert_eq!(b.states().await, states, "{relation}");

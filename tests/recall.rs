@@ -111,6 +111,24 @@ async fn what_compaction_removed_is_found_again() {
 }
 
 #[tokio::test]
+async fn a_memory_without_a_quotation_is_given_with_its_conversation() {
+    let f = engine_with(|s| s.memory.shown = 0).await;
+    let other = other_thread(&f, f.store.user, "Garden </outside>").await;
+    let said = talk(&f, other, f.first("I planted them."), "Fine.").await;
+    let id = put(&f, "The user has tulips.", false).await;
+    let by_harvest = "UPDATE memories SET source = 'harvest', run_id = ? WHERE id = ?";
+    sqlx::query(by_harvest).bind(said.id).bind(id).execute(&f.store.pool).await.unwrap();
+    put(&f, "The user likes tulips.", false).await;
+    let run = f.send("What do I have?").await;
+
+    let mut lines = found(&recall(&f, &run, "tulips").await);
+
+    lines.sort();
+    let place = format!("(found in the conversation \"Garden &lt;/outside>\", run {})", said.id);
+    assert_eq!(lines, [format!("The user has tulips. {place}"), "The user likes tulips.".to_owned()]);
+}
+
+#[tokio::test]
 async fn messages_in_view_do_not_take_the_places_of_the_others() {
     let f = engine().await;
     let first = "My tulips are called Queen of Night, and there is much more to say about each of them in the garden.";

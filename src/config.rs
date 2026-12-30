@@ -156,6 +156,11 @@ pub struct Roles {
 }
 
 impl Roles {
+    /// Those that judge what has no thread with a backend of its own.
+    pub fn for_checks(&self) -> &[String] {
+        if self.checks.is_empty() { &self.base } else { &self.checks }
+    }
+
     /// Those that the librarian asks.
     pub fn for_memory(&self) -> &[String] {
         if self.memory.is_empty() { &self.base } else { &self.memory }

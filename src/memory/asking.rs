@@ -1,6 +1,8 @@
 //! One question to the model of the role `memory` that is answered with a JSON object, and whether it was the fault of
 //! the text when it is not.
 
+use std::time::Duration;
+
 use serde_json::Value;
 
 use crate::engine::question;
@@ -11,6 +13,9 @@ use crate::store::Usage;
 use crate::tools::redact::Redactor;
 
 pub(super) const NO_ANSWER: &str = "The model gave no answer that can be used.";
+
+/// For judges that the librarian asks: as long as any other request of it may take, because nobody waits.
+pub(super) const LONGEST: Duration = Duration::from_secs(5 * 60);
 
 pub(super) struct Asker<'a> {
     pub(super) backends: &'a Pool,

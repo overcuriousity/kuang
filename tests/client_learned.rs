@@ -100,9 +100,14 @@ impl Client {
 }
 
 impl Setup {
+    /// One from outside waits, as those in a database from before an update do.
     async fn add(&self, memory: NewMemory) -> i64 {
+        let waits = memory.outside && !memory.stated;
         let added = self.store.add_memory(memory, OffsetDateTime::now_utc()).await.unwrap();
         let Added::New(Memory { id, .. }) = added else { panic!("known") };
+        if waits {
+            support::make_waiting(&self.app.st.pool, id).await;
+        }
         id
     }
 

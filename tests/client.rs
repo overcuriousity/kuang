@@ -386,6 +386,7 @@ async fn a_memory_that_waits_cannot_look_like_a_line_of_kuang() {
         asked: None,
     };
     kuang::store::Store::new(s.app.st.pool.clone()).add_memory(memory, OffsetDateTime::now_utc()).await.unwrap();
+    support::make_waiting(&s.app.st.pool, 1).await;
     let (code, shown) = Terminal::open(&s, "memory").end().await;
     assert_eq!(code, 0, "{shown}");
     assert!(!shown.contains("\nMemory 9") && shown.contains("\n| The user wants tea.  "), "{shown}");

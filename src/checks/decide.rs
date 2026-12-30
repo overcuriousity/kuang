@@ -22,6 +22,7 @@ use crate::llm::{
     self, DecisionClient, DecisionQuestion, Finish, LlmError, Pool, PoolError, Request, estimate, object_in,
 };
 use crate::store::Store;
+use crate::store::decisions::Judged;
 use crate::tools::redact::Redactor;
 
 /// Enough for a few answers. A reasoning model thinks first, which can take far more.
@@ -73,6 +74,13 @@ pub struct Decided {
     pub judge: String,
     /// Only of a decision model; of a question with yes or no, only that of `yes`.
     pub probabilities: Option<BTreeMap<String, f64>>,
+}
+
+impl Decided {
+    /// Of a question with yes or no.
+    pub fn is_yes(&self) -> bool {
+        self.answer == YES
+    }
 }
 
 pub struct Decider {
@@ -199,6 +207,11 @@ impl Decider {
     /// The hash of how this is asked, which is saved with an answer and which a threshold belongs to.
     pub fn wording(&self, matter: Matter) -> &str {
         self.of(matter).map_or("", |wording| &wording.hash)
+    }
+
+    /// With how it was asked for, to be saved.
+    pub fn judged(&self, decided: Decided) -> Judged {
+        Judged { wording: self.wording(decided.matter).to_owned(), decided }
     }
 
     /// The answers in the order of the questions, each within `limit` or not at all. Never fails.

@@ -10,6 +10,7 @@ use axum::middleware::{Next, from_fn};
 use kuang::config::{Limits, Settings};
 use kuang::engine::scope::Scope;
 use kuang::files::Files;
+use kuang::llm::Pool;
 use kuang::memory::search::Search;
 use kuang::tools::redact::Redactor;
 use kuang::tools::{Caller, ToolOutput, Toolbox};
@@ -35,7 +36,10 @@ pub async fn tools_with(settings: &Settings) -> Tools {
     let (place, store) = (place(), super::store().await);
     let search = Arc::new(Search::new(store.store.clone(), &settings.owner, None));
     let files = Files::new(place.workspace.parent().unwrap());
-    let toolbox = Toolbox::new(store.store.clone(), search, place.sandbox.clone(), files, settings, Redactor::new([]));
+    // Nobody that could be asked is there.
+    let decider = super::decider(settings, Pool::new(Vec::new()), place.workspace.parent().unwrap(), &store.store);
+    let (sandbox, redactor) = (place.sandbox.clone(), Redactor::new([]));
+    let toolbox = Toolbox::new(store.store.clone(), search, sandbox, files, settings, redactor, decider);
     Tools { toolbox, place, store, scope: Scope::chat(true, Limits::default()) }
 }
 
