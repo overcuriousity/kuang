@@ -244,8 +244,10 @@ impl Store {
         // A verdict that has changed since then has a row of its own.
         let mut tx = self.write().await?;
         for row in changed {
-            if let Some(aim) = row.aim {
-                set_words(&mut tx, Indexed::Run, row.run_id, &valid::own_words(&aim)).await?;
+            // One whose recording was not heard says nothing of what it was about.
+            let aim = row.aim.map(|aim| valid::own_words(&aim)).filter(|aim| !aim.is_empty());
+            if let Some(aim) = aim {
+                set_words(&mut tx, Indexed::Run, row.run_id, &aim).await?;
             } else {
                 drop_words(&mut tx, Indexed::Run, row.run_id).await?;
                 sqlx::query!("DELETE FROM vectors WHERE kind = 'run' AND item = ?", row.run_id)

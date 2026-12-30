@@ -9,7 +9,8 @@ use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ABREAST, Channel, ChannelParts, ChatKind, FOR_OWNER, MOST_FAILURES, PATIENCE, Parcel, Part, SendError, too_slow,
+    ABREAST, Attempts, Channel, ChannelName, ChannelParts, ChatKind, FOR_OWNER, PATIENCE, Parcel, Part, SendError,
+    State, too_slow,
 };
 use crate::background::looping::{Lanes, Looping, guarded, pause};
 use crate::error::Error;
@@ -19,6 +20,9 @@ use crate::store::{Chat, Outgoing, Store};
 const LONGEST: Duration = Duration::from_secs(60);
 /// How long an answer waits for a check that takes little time.
 const HOLD: Duration = Duration::from_secs(30);
+/// How long after a start nothing is sent by a messenger that is not connected yet. `signal-cli` can take 90 s.
+const LONGEST_START: Duration = Duration::from_secs(2 * 60);
+const LOOK_AGAIN: Duration = Duration::from_millis(500);
 const READERS_TIMEOUT: Duration = Duration::from_secs(30);
 const TEXT_TIMEOUT: Duration = Duration::from_secs(60);
 const FILE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -45,6 +49,8 @@ impl Courier {
                 parts,
                 hold,
                 lanes: Lanes::new(ABREAST, FOR_OWNER),
+                attempts: Attempts::default(),
+                connecting: Connecting { began: Instant::now(), done: Vec::new() },
                 failures: 0,
                 collect_at: Instant::now(),
                 stopping,
@@ -59,10 +65,30 @@ impl Courier {
     }
 }
 
+/// The messengers that have been connected since the start. An attempt before that cannot succeed, and its failure would
+/// cover up that something may have gone before a kill, which a correction has to know.
+struct Connecting {
+    began: Instant,
+    done: Vec<ChannelName>,
+}
+
+impl Connecting {
+    fn is_awaited(&mut self, name: ChannelName, state: impl FnOnce() -> State) -> bool {
+        if self.began.elapsed() >= LONGEST_START || self.done.contains(&name) {
+            return false;
+        }
+        let is_there = matches!(state(), State::Connected { .. });
+        self.done.extend(is_there.then_some(name));
+        !is_there
+    }
+}
+
 struct Rounds {
     parts: ChannelParts,
     hold: Option<Duration>,
     lanes: Lanes,
+    attempts: Attempts,
+    connecting: Connecting,
     /// How often in a row it was not known of every chat what it is to be told.
     failures: u32,
     collect_at: Instant,
@@ -94,7 +120,9 @@ impl Rounds {
         let now = OffsetDateTime::now_utc();
         let mut next = self.collect_at;
         for due in self.parts.store().chats_to_send().await? {
-            if self.parts.channel(due.channel).is_none() {
+            let Some(channel) = self.parts.channel(due.channel) else { continue };
+            if self.connecting.is_awaited(due.channel, || channel.state()) {
+                next = next.min(Instant::now() + LOOK_AGAIN);
                 continue;
             }
             if let Some(at) = due.at.filter(|at| *at > now) {
@@ -105,9 +133,8 @@ impl Rounds {
             if !self.parts.is_listed(&self.parts.store().chat(due.chat).await?).await? {
                 continue;
             }
-            self.lanes.start(due.chat, due.kind == ChatKind::Owner, |failures| {
-                send_all(self.parts.clone(), self.stopping.clone(), due.chat, failures)
-            });
+            let work = send_all(self.parts.clone(), self.stopping.clone(), due.chat, self.attempts.clone());
+            self.lanes.start(due.chat, due.kind == ChatKind::Owner, work);
         }
         Ok(self.lanes.next().map_or(next, |over| next.min(over)))
     }
@@ -148,7 +175,12 @@ enum Outcome {
 }
 
 /// Sends what waits for the chat until nothing does, or until it has to wait again.
-async fn send_all(parts: ChannelParts, stopping: CancellationToken, chat: i64, mut failures: u32) -> Result<(), Error> {
+async fn send_all(
+    parts: ChannelParts,
+    stopping: CancellationToken,
+    chat: i64,
+    attempts: Attempts,
+) -> Result<(), Error> {
     let store = parts.store();
     let chat = store.chat(chat).await?;
     let Some(channel) = parts.channel(chat.channel) else { return Ok(()) };
@@ -157,12 +189,16 @@ async fn send_all(parts: ChannelParts, stopping: CancellationToken, chat: i64, m
         // Known before it is read, because reading it can be what fails.
         let Some(first) = store.first_parcel(chat.id).await? else { return Ok(()) };
         match guarded(delivery.send_next()).await {
-            Ok(true) => failures = 0,
-            Ok(false) => return Ok(()),
-            Err(error) if failures + 1 >= MOST_FAILURES => {
+            Ok(goes_on) => {
+                attempts.forget(chat.id);
+                if !goes_on {
+                    return Ok(());
+                }
+            }
+            Err(error) if attempts.are_over(chat.id, first) => {
                 tracing::error!(parcel = first, %error, "this could not be sent to a chat and is given up");
                 store.fail(first, BROKEN).await?;
-                failures = 0;
+                attempts.forget(chat.id);
             }
             Err(error) => return Err(error),
         }
@@ -286,5 +322,22 @@ impl Delivery<'_> {
         }
         let key = format!("kuang-{parcel}-{number}");
         timeout(most, self.channel.send(self.chat, &key, part)).await.unwrap_or_else(|_| too_slow())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_messenger_that_never_connects_is_not_waited_for_without_end() {
+        let mut connecting = Connecting { began: Instant::now(), done: Vec::new() };
+        assert!(connecting.is_awaited(ChannelName::Signal, || State::Starting));
+        let is_there = || State::Connected { since: OffsetDateTime::UNIX_EPOCH, hint: None };
+        assert!(!connecting.is_awaited(ChannelName::Signal, is_there));
+        assert!(!connecting.is_awaited(ChannelName::Signal, || State::Starting));
+        assert!(connecting.is_awaited(ChannelName::Matrix, || State::Starting));
+        tokio::time::advance(LONGEST_START).await;
+        assert!(!connecting.is_awaited(ChannelName::Matrix, || State::Starting));
     }
 }

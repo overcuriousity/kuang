@@ -109,14 +109,15 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?;
-        let runs = rows.into_iter().map(|row| Comparable {
+        let comparable = rows.into_iter().map(|row| Comparable {
             confirmed: Confirmed { run: row.id, aim: own_words(&row.aim) },
             task: row.task,
             ended_at: row.ended_at,
             has_vector: row.has_vector,
             is_used: row.is_used,
         });
-        Ok(runs.collect())
+        // The others are not in the index either, so their vectors would be waited for in vain.
+        Ok(comparable.filter(|run| !run.confirmed.aim.is_empty()).collect())
     }
 
     /// The next runs of this user that a model has failed with, once their pause is over.

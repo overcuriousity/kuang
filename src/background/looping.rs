@@ -89,20 +89,20 @@ impl Lanes {
     }
 
     /// Does nothing when the chat is busy or rests, or when no lane is free. All of these end with [`Lanes::ended`] or
-    /// at [`Lanes::next`], so whoever looks again then misses nothing. `work` is given how often in a row it has failed
-    /// for this chat.
-    pub(crate) fn start<F>(&mut self, chat: i64, is_owner: bool, work: impl FnOnce(u32) -> F)
-    where
-        F: Future<Output = Result<(), Error>> + Send + 'static,
-    {
-        let failed = self.failed.get(&chat);
-        let rests = failed.is_some_and(|(_, over)| *over > Instant::now());
+    /// at [`Lanes::next`], so whoever looks again then misses nothing.
+    pub(crate) fn start(
+        &mut self,
+        chat: i64,
+        is_owner: bool,
+        work: impl Future<Output = Result<(), Error>> + Send + 'static,
+    ) {
+        let rests = self.failed.get(&chat).is_some_and(|(_, over)| *over > Instant::now());
         let others = self.busy.values().filter(|is_owner| !**is_owner).count();
         let is_full = self.busy.len() >= self.most || !is_owner && others + self.for_owner >= self.most;
         if rests || is_full || self.busy.contains_key(&chat) {
             return;
         }
-        let work = guarded(work(failed.map_or(0, |(failures, _)| *failures)));
+        let work = guarded(work);
         self.busy.insert(chat, is_owner);
         self.tasks.spawn(async move { (chat, work.await) });
     }
@@ -173,25 +173,22 @@ mod tests {
         };
         let mut lanes = Lanes::new(2, 0);
         for chat in [1, 1, 2, 3] {
-            lanes.start(chat, true, |_| work(chat == 1));
+            lanes.start(chat, true, work(chat == 1));
         }
         lanes.ended().await;
         lanes.ended().await;
         assert_eq!(runs.load(Ordering::SeqCst), 2);
 
-        lanes.start(1, true, |_| work(true));
+        lanes.start(1, true, work(true));
         assert!(lanes.tasks.is_empty());
         assert_eq!(lanes.next(), Some(Instant::now() + Duration::from_secs(2)));
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(lanes.next(), None);
-        lanes.start(1, true, |failures| {
-            assert_eq!(failures, 1);
-            work(true)
-        });
+        lanes.start(1, true, work(true));
         lanes.ended().await;
         assert_eq!(lanes.next(), Some(Instant::now() + Duration::from_secs(4)));
         tokio::time::sleep(Duration::from_secs(4)).await;
-        lanes.start(1, true, |_| work(false));
+        lanes.start(1, true, work(false));
         lanes.ended().await;
         assert_eq!((lanes.next(), lanes.failed.len()), (None, 0));
     }
@@ -200,17 +197,17 @@ mod tests {
     async fn some_lanes_are_only_for_the_owner() {
         let mut lanes = Lanes::new(3, 1);
         for chat in 1..=4 {
-            lanes.start(chat, false, |_| async { Ok(()) });
+            lanes.start(chat, false, async { Ok(()) });
         }
         assert_eq!(lanes.busy.len(), 2);
         for chat in 5..=6 {
-            lanes.start(chat, true, |_| async { Ok(()) });
+            lanes.start(chat, true, async { Ok(()) });
         }
         assert_eq!(lanes.busy.len(), 3);
         // The owner can take all of them.
         let mut lanes = Lanes::new(3, 1);
         for chat in 1..=4 {
-            lanes.start(chat, true, |_| async { Ok(()) });
+            lanes.start(chat, true, async { Ok(()) });
         }
         assert_eq!(lanes.busy.len(), 3);
     }
@@ -221,7 +218,7 @@ mod tests {
             let ended = Arc::new(AtomicUsize::new(0));
             let mut lanes = Lanes::new(1, 0);
             let counted = ended.clone();
-            lanes.start(1, true, |_| async move {
+            lanes.start(1, true, async move {
                 tokio::time::sleep(Duration::from_secs(takes)).await;
                 counted.fetch_add(1, Ordering::SeqCst);
                 Ok(())

@@ -514,10 +514,12 @@ impl Store {
         Ok(self.changed(done.rows_affected() == 1))
     }
 
-    /// What was decided about a call that waited. Nothing when it cannot be told from what has become of it.
+    /// What was decided about a call that a messenger has asked about. Nothing when it cannot be told from what has
+    /// become of it.
     pub(crate) async fn decision(&self, step: i64, declined: &str) -> Result<Option<bool>, Error> {
         let step = sqlx::query!(
-            r#"SELECT status AS "status: StepStatus", output FROM steps WHERE id = ? AND kind = 'tool'"#,
+            r#"SELECT status AS "status: StepStatus", output FROM steps s WHERE id = ? AND kind = 'tool'
+               AND EXISTS (SELECT 1 FROM outbox o WHERE o.kind = 'approval' AND o.item = s.id)"#,
             step
         )
         .fetch_optional(&self.pool)

@@ -10,7 +10,9 @@ use std::time::Duration;
 use kuang::background::schedule::Schedule;
 use kuang::channels::courier::Courier;
 use kuang::channels::inbox::Inbox;
-use kuang::channels::{Arrived, Author, ChannelName, ChannelParts, ChatKind, Media, MediaKind, Quoted, SendError};
+use kuang::channels::{
+    Arrived, Author, ChannelName, ChannelParts, ChatKind, Media, MediaKind, Quoted, SendError, State,
+};
 use kuang::config::{Permission, Settings};
 use kuang::service::Service;
 use kuang::store::{
@@ -1138,4 +1140,82 @@ async fn a_tool_call_in_a_group_is_that_of_a_guest() {
     w.channel.told(GARDEN, 1).await;
     let tools = w.f.server.requests()[0]["tools"].to_string();
     assert!(tools.contains("fetch_url") && !tools.contains("execute_shell") && !tools.contains("recall"), "{tools}");
+}
+
+#[tokio::test]
+async fn failures_with_one_message_do_not_count_against_the_next() {
+    let log = Waits::record();
+    let mut w = quiet(|_| {}).await;
+    w.arrive(vec![from(OWN, "1", "one"), from(OWN, "2", "two")]).await;
+    w.execute("CREATE TRIGGER no BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT, 'no'); END").await;
+    w.start();
+    let failures = || log.text().matches("the work for this chat has failed").count();
+    let begin = std::time::Instant::now();
+    while failures() < 5 {
+        assert!(begin.elapsed() < Duration::from_secs(60), "{}", failures());
+        if failures() == 4 {
+            w.execute("UPDATE received SET state = 'declined' WHERE event = '1'").await;
+        }
+        let state: String = sqlx::query_scalar("SELECT state FROM received WHERE event = '2'")
+            .fetch_one(&w.f.store.pool)
+            .await
+            .unwrap();
+        assert_eq!(state, "new", "after {} failures", failures());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn an_allow_of_what_nobody_had_to_allow_says_nothing_else() {
+    let w = world_with(|s| {
+        s.tools.insert("write_file".into(), Permission::Allow);
+    })
+    .await;
+    w.f.server.reply(calls(&[("write_file", json!({"path": "a.txt", "content": "hello"}))]));
+    w.says("It is written.");
+    w.arrive(vec![from(OWN, "1", "Write it.")]).await;
+    w.channel.told(OWN, 1).await;
+    w.until("SELECT COUNT(*) = 1 FROM runs WHERE status = 'done'").await;
+    let id: i64 =
+        sqlx::query_scalar("SELECT id FROM steps WHERE kind = 'tool'").fetch_one(&w.f.store.pool).await.unwrap();
+    w.arrive(vec![from(OWN, "2", &format!("/allow {id}"))]).await;
+    assert_eq!(w.channel.told(OWN, 2).await[1], "This run has already ended.");
+}
+
+#[tokio::test]
+async fn after_a_start_nothing_is_sent_before_the_messenger_is_connected() {
+    let mut w = quiet(|_| {}).await;
+    w.replies(OWN, &["one"]).await;
+    assert!(w.store().begin_send(1).await.unwrap());
+    for state in [State::Starting, State::Failing("Not yet.".into())] {
+        w.channel.is(state, None);
+        w.courier_only();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // It may have gone before a kill, which a correction has to know.
+        assert_eq!((w.channel.gone(), w.outbox().await), (vec![], vec![("sending".into(), None)]));
+        w.courier.take().unwrap().shutdown().await;
+    }
+    w.courier_only();
+    w.channel.is(State::Connected { since: now(), hint: None }, None);
+    assert_eq!(w.channel.told(OWN, 1).await, ["one"]);
+    // Once it was, its failures are tried as always.
+    w.channel.is(State::Failing("Gone again.".into()), None);
+    w.replies(OWN, &["two"]).await;
+    w.channel.told(OWN, 2).await;
+}
+
+#[tokio::test]
+async fn a_file_that_had_gone_before_a_kill_is_not_sent_again() {
+    let mut w = quiet(|_| {}).await;
+    let run = w.run_by_hand(OWN).await;
+    let files = kuang::files::Files::new(w.f.place.workspace.parent().unwrap());
+    let saved = files.save("moss.txt", b"soft".to_vec()).await.unwrap().at(None);
+    let (first, second) = ("a".repeat(5000), "b".repeat(5000));
+    support::sent_file(w.store(), run.id, "c1", &format!("{first}\n\n{second}"), saved).await;
+    w.store().collect(now(), None).await.unwrap();
+    assert!(w.store().begin_send(1).await.unwrap() && w.store().sent_part(1).await.unwrap());
+    w.courier_only();
+    w.channel.told(OWN, 1).await;
+    w.until("SELECT COUNT(*) FROM outbox WHERE state = 'sent' AND part = 2").await;
+    assert_eq!(w.channel.gone(), [Gone { address: OWN.into(), key: "kuang-1-1".into(), text: second }]);
 }

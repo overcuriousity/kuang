@@ -168,7 +168,8 @@ impl Channel for FakeChannel {
     }
 
     fn state(&self) -> State {
-        self.inner.lock().unwrap().state.clone().unwrap_or(State::Starting)
+        let connected = State::Connected { since: super::now(), hint: None };
+        self.inner.lock().unwrap().state.clone().unwrap_or(connected)
     }
 
     fn confirm_at(&self) -> Option<String> {

@@ -10,6 +10,7 @@ pub mod running;
 pub mod signal;
 mod typing;
 
+use std::collections::HashMap;
 use std::fs::{DirBuilder, Permissions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -188,6 +189,24 @@ pub enum State {
     },
     /// What is wrong and what helps.
     Failing(String),
+}
+
+/// How often in a row the first thing that waits for each chat has failed. What comes after it begins anew.
+#[derive(Clone, Default)]
+struct Attempts(Arc<Mutex<HashMap<i64, (i64, u32)>>>);
+
+impl Attempts {
+    /// Notes that it has failed once more, and says whether that is often enough to give it up.
+    fn are_over(&self, chat: i64, item: i64) -> bool {
+        let mut all = lock(&self.0);
+        let (last, count) = all.entry(chat).or_insert((item, 0));
+        (*last, *count) = (item, if *last == item { *count + 1 } else { 1 });
+        *count >= MOST_FAILURES
+    }
+
+    fn forget(&self, chat: i64) {
+        lock(&self.0).remove(&chat);
+    }
 }
 
 /// How the connection of a channel is.

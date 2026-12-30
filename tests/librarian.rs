@@ -269,6 +269,22 @@ async fn vectors_are_made_in_batches() {
 }
 
 #[tokio::test]
+async fn a_recording_that_was_not_heard_says_nothing_of_what_its_run_was_about() {
+    let (t, server) = (store().await, ModelServer::start().await);
+    server.follow(endpoint);
+    for content in ["[Voice message that could not be transcribed]", "Water the moss."] {
+        say(&t, t.user, content, &[("user", false, content), ("assistant", false, "Done.")]).await;
+    }
+    sqlx::query("UPDATE runs SET verdict = 'met'").execute(&t.pool).await.unwrap();
+    while t.store.index_runs("alice", 10).await.unwrap() {}
+    let embedder = Embedder::new(&embeddings(server.url()), Redactor::new([])).unwrap();
+    let vectors = Vectors::new(t.store.clone(), Arc::new(embedder), vec![Indexed::Run], Doubts::default());
+    finish(&vectors).await;
+    let asked: Vec<Value> = server.requests().iter().map(|body| body["input"].clone()).collect();
+    assert_eq!(asked, [json!(["Water the moss."])]);
+}
+
+#[tokio::test]
 async fn a_refused_text_does_not_stop_the_others() {
     let (t, server) = (store().await, ModelServer::start().await);
     server.follow(endpoint);

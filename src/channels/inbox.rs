@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::typing::show_typing;
 use super::{
-    ABREAST, Author, COURTESY, Channel, ChannelParts, ChatKind, FOR_OWNER, MOST_FAILURES, Media, MediaKind, PATIENCE,
+    ABREAST, Attempts, Author, COURTESY, Channel, ChannelParts, ChatKind, FOR_OWNER, Media, MediaKind, PATIENCE,
     Quoted, SendError, too_slow,
 };
 use crate::background::looping::{Lanes, Looping, guarded};
@@ -45,7 +45,8 @@ impl Inbox {
         let typing = Looping::start("typing display", show_typing(parts.clone()));
         let answering = Looping::start_until("inbox", |stopping| {
             let (lanes, overtaking) = (Lanes::new(ABREAST, FOR_OWNER), Lanes::new(ABREAST, FOR_OWNER));
-            Rounds { parts, lanes, overtaking, stopping }.go_on()
+            let (attempts, overtaking_attempts) = (Attempts::default(), Attempts::default());
+            Rounds { parts, lanes, overtaking, attempts, overtaking_attempts, stopping }.go_on()
         });
         Self { answering, typing }
     }
@@ -61,6 +62,9 @@ struct Rounds {
     lanes: Lanes,
     /// For the commands that do not wait until the other lane of their chat, or any, is free.
     overtaking: Lanes,
+    attempts: Attempts,
+    /// Of `overtaking`, or two messages of a chat would take turns to begin anew.
+    overtaking_attempts: Attempts,
     stopping: CancellationToken,
 }
 
@@ -92,19 +96,27 @@ impl Rounds {
             }
             match due.at.filter(|at| *at > now) {
                 Some(at) => next = next.min(Instant::now() + Duration::try_from(at - now).unwrap_or_default()),
-                None => self.lanes.start(due.chat, due.kind == ChatKind::Owner, |failures| {
-                    answer_all(self.parts.clone(), self.stopping.clone(), due.chat, Turn::InOrder, failures)
-                }),
+                None => {
+                    let work = self.answer_all(due.chat, Turn::InOrder);
+                    self.lanes.start(due.chat, due.kind == ChatKind::Owner, work);
+                }
             }
         }
         for urgent in self.parts.store().overtaking(None).await? {
             if self.parts.channel(urgent.channel).is_some() {
-                self.overtaking.start(urgent.chat, urgent.kind == ChatKind::Owner, |failures| {
-                    answer_all(self.parts.clone(), self.stopping.clone(), urgent.chat, Turn::Overtaking, failures)
-                });
+                let work = self.answer_all(urgent.chat, Turn::Overtaking);
+                self.overtaking.start(urgent.chat, urgent.kind == ChatKind::Owner, work);
             }
         }
         Ok([self.lanes.next(), self.overtaking.next()].into_iter().flatten().fold(next, Instant::min))
+    }
+
+    fn answer_all(&self, chat: i64, turn: Turn) -> impl Future<Output = Result<(), Error>> + Send + 'static {
+        let attempts = match turn {
+            Turn::InOrder => &self.attempts,
+            Turn::Overtaking => &self.overtaking_attempts,
+        };
+        answer_all(self.parts.clone(), self.stopping.clone(), chat, turn, attempts.clone())
     }
 }
 
@@ -124,7 +136,7 @@ async fn answer_all(
     stopping: CancellationToken,
     chat: i64,
     turn: Turn,
-    mut failures: u32,
+    attempts: Attempts,
 ) -> Result<(), Error> {
     let store = parts.store();
     let chat = store.chat(chat).await?;
@@ -137,10 +149,14 @@ async fn answer_all(
         };
         let Some(first) = first else { return Ok(()) };
         match guarded(answer_one(&parts, channel, &chat, first, turn)).await {
-            Ok(true) => failures = 0,
-            Ok(false) => return Ok(()),
+            Ok(goes_on) => {
+                attempts.forget(chat.id);
+                if !goes_on {
+                    return Ok(());
+                }
+            }
             // Or nothing after it is ever answered.
-            Err(error) if failures + 1 >= MOST_FAILURES => {
+            Err(error) if attempts.are_over(chat.id, first) => {
                 tracing::error!(received = first, %error, "a message could not be answered and is given up");
                 // It can be the message itself that cannot be read.
                 let given_up = store.new_received(first).await.ok().flatten();
@@ -148,7 +164,7 @@ async fn answer_all(
                 if let Some((received, _)) = given_up {
                     forget(channel, &received).await;
                 }
-                failures = 0;
+                attempts.forget(chat.id);
             }
             Err(error) => return Err(error),
         }

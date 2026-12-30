@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT status AS \"status: StepStatus\", output FROM steps WHERE id = ? AND kind = 'tool'",
+  "query": "SELECT status AS \"status: StepStatus\", output FROM steps s WHERE id = ? AND kind = 'tool'\n               AND EXISTS (SELECT 1 FROM outbox o WHERE o.kind = 'approval' AND o.item = s.id)",
   "describe": {
     "columns": [
       {
@@ -34,5 +34,5 @@
       true
     ]
   },
-  "hash": "02213ebb9c87521eb3ade9e01fb744c1a04fca3d2b95036792076630fa049df4"
+  "hash": "378f20a7ae79ab74572ef14491878c911686159401f6be085bce1f325918b8c9"
 }
