@@ -20,7 +20,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - The API has routes for tasks, workers, workflows, the runs and the settings of a thread.
 - Checks: after an answer, a judge is asked whether it claims what did not happen, and after a worker, whether it reached its objective. The model is corrected once, and an answer that stays wrong is marked in the chat. `[app.checks]` turns them off, or with `correct = false` only the corrections, and `app.roles.checks` names another judge.
 - A Checks page, where you see what the judges have said and mark whether they were right. The API has `/checks` for it.
-- `[app.decision]` adds a decision model, which at first only answers beside the language model. With `active = true` it decides the questions for which it has a threshold.
+- `[app.decision]` adds a decision model, which answers the questions of the checks before the language model. Its likeliest answer counts, or a measured threshold. With `active = false` it only answers beside the language model.
 - `kuang eval checks` measures the judges and proposes thresholds. `kuang eval tasks` lets a model do nineteen small tasks and counts how many it gets right, with checks and without, and with `--memory both` also with memories and skills and without.
 - Tool calls that are written in the form of the Qwen coder models are read.
 - Kuang remembers facts about you. The tool `append_memory` saves them, and each answer is given up to `shown` of them, chosen by your message. After text from elsewhere, only your own words are saved at once; anything else waits for your approval. `[app.memory] enabled = false` turns this off.

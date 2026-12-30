@@ -130,13 +130,15 @@ base_url = "http://127.0.0.1:8090/v1"
 model = "kev-4b"
 ```
 
-At first it is only asked beside the language model, which still decides. That is one more request for each check, with the same parts of the conversation. Once active, it decides a question only from a threshold on, which takes at least 50 examples of that question, 20 of them marked by you. For the objective of workers, it also takes at least five answers "not reached", with nine in ten of them right. This proposes thresholds, if the model separates the cases well enough, and saves them:
+It is asked first, with the same parts of the conversation, and its likeliest answer counts. The language model is only asked what it leaves open, or when it does not answer. With `active = false` the language model decides, and the answers of the decision model are only saved beside, so that you can compare them on the Checks page.
+
+Instead of the likeliest answer, a measured threshold can count: the probability from which on enough of its answers are right. It takes at least 50 examples of a question, 20 of them marked by you. For the objective of workers, it also takes at least five answers "not reached", with nine in ten of them right. This proposes thresholds, if the model separates the cases well enough, and saves them:
 
 ```sh
 kuang --config config.toml eval checks --judge decision --save
 ```
 
-Then add `active = true` and restart Kuang. Questions without a threshold stay with the language model. When the wording of a question changes, through a new version or a file of your own in `prompts/checks/` of the data directory, its threshold and your marks for it no longer count, and you have to mark again.
+They count at once. When the wording of a question changes, through a new version or a file of your own in `prompts/checks/` of the data directory, its threshold and your marks for it no longer count: the likeliest answer counts again until you have marked and measured anew.
 
 ### Measuring your models
 
@@ -148,7 +150,7 @@ kuang --config eval.toml eval tasks --checks both
 kuang --config eval.toml eval tasks --memory both
 ```
 
-The first counts how often each judge is right about the examples that come with Kuang, which a language model has written, and about the checks that you have marked. Where Kuang runs as a service, it prints the command that reaches the data of that.
+The first counts how often each judge is right about the examples that come with Kuang, which a language model has written, and about the checks that you have marked. Some of the examples are about what is worth learning, such as whether a fact is about you and will last; these questions have no thresholds. Where Kuang runs as a service, it prints the command that reaches the data of that.
 
 The second lets the model do nineteen small tasks, with and without checks, and counts how many it gets right. The third does the same with and without memories and skills; four of the tasks need memory, so they are expected to fail without. Your own memories are not used. Both need no data and do not run as root, so beside a service give them a configuration of your own, with a key that you can read:
 

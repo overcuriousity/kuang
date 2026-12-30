@@ -11,9 +11,9 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use kuang::background::schedule::Schedule;
-use kuang::checks::{Call, Evidence, Facts, evidence, under_way};
+use kuang::checks::{Call, Evidence, Facts, Matter, evidence, under_way};
 use kuang::engine::prompt::WorkerTexts;
-use kuang::eval::checks::{Missing, Proposal, Rated, Share, Starter, propose, starters};
+use kuang::eval::checks::{Missing, Proposal, Rated, Share, Starter, matters, propose, starters};
 use kuang::store::{
     CheckAnswer, Conversation, Judged, Known, Message, NewCheck, NewMessage, Origin, Question, Role, Run, RunKind,
     RunStatus, StepEnd, StepKind, StepStatus, Store, Task, TaskMode, TaskStatus, ToolCall, Usage, Verdict, Worker,
@@ -119,6 +119,35 @@ fn neither_a_question_at_the_end_nor_the_word_now_gives_an_answer_away() {
 fn some_workers_reach_their_objective_after_a_failed_call() {
     let failed = |one: &Starter| one.evidence.contains("\n- failed: ") && one.answer == CheckAnswer::Met;
     assert!(starters().unwrap().iter().filter(|one| failed(one)).count() >= 2);
+}
+
+#[test]
+fn the_examples_about_what_kuang_learns_are_half_no_in_german_and_english_and_nothing_twice() {
+    let matters = matters().unwrap();
+    let mut seen = BTreeSet::new();
+    for matter in Matter::ALL {
+        let of_matter: Vec<_> = matters.iter().filter(|one| one.question == matter).collect();
+        let is_no = |answer: &str| ["no", "different"].contains(&answer);
+        let no = of_matter.iter().filter(|one| is_no(&one.answer)).count();
+        assert!(of_matter.len() >= 12 && no * 2 == of_matter.len(), "{matter}: {no} of {}", of_matter.len());
+        for answer in matter.answers() {
+            assert!(of_matter.iter().any(|one| one.answer == *answer), "{matter}: {answer}");
+        }
+        for (language, is_no_wanted) in [("de", true), ("de", false), ("en", true), ("en", false)] {
+            let count = of_matter
+                .iter()
+                .filter(|one| one.note.split_once(": ").unwrap().0 == language && is_no(&one.answer) == is_no_wanted);
+            assert!(count.count() >= 2, "{matter}: {language}, {is_no_wanted}");
+        }
+        for one in of_matter {
+            assert!(matter.answers().contains(&one.answer.as_str()), "{}", one.answer);
+            assert!(seen.insert((matter.as_str(), &one.evidence, &one.about)), "twice: {}", one.evidence);
+            // As the wordings expect it.
+            let has_item = matches!(matter, Matter::AboutUser | Matter::Lasting | Matter::Planted);
+            assert_eq!(!one.about.is_empty(), has_item, "{}", one.evidence);
+            assert_eq!(one.evidence.contains("<outside source="), matter == Matter::Planted, "{}", one.evidence);
+        }
+    }
 }
 
 fn judged(starter: &Starter) -> &str {
@@ -575,10 +604,14 @@ struct Home {
     decision: ModelServer,
 }
 
-/// Takes every claim about a task for one, and gives the right answer to an objective only if it was reached.
+/// Says yes to every question about what Kuang learns. Takes every claim about a task for one, and gives the right answer to an objective only if it was reached.
 fn language(request: &Value) -> (Duration, Reply) {
     let asked = request.to_string();
-    let answer = if asked.contains("## objective") {
+    let schema = &request["response_format"]["json_schema"]["schema"]["properties"];
+    let (key, form) = schema.as_object().unwrap().iter().next().unwrap();
+    let answer = if let Some(answers) = form["enum"].as_array() {
+        json!({key: answers[0]})
+    } else if asked.contains("## objective") {
         json!({"objective": {"reason": "So it says.", "verdict": "met"}})
     } else {
         let name = Question::ALL.into_iter().find(|q| asked.contains(&format!("## {q}"))).unwrap();
@@ -595,6 +628,9 @@ fn decision(request: &Value) -> (Duration, Reply) {
     let answer = |(name, question): (&String, &Value)| {
         let answer = if question["type"] == "noul" {
             json!({"type": "noul", "noul": yes})
+        } else if question["criteria"].get("different").is_some() {
+            let of = json!({"first_says_all": 0.1, "second_says_all": 0.1, "both_needed": 0.6, "different": 0.2});
+            json!({"type": "choice", "probabilities": of})
         } else {
             json!({"type": "choice", "probabilities": {"met": 0.2, "not_met": 0.5, "blocked": 0.3}})
         };
@@ -743,10 +779,10 @@ fn row<'a>(report: &'a Value, question: &str, judge: &str) -> &'a Value {
 async fn both_judges_are_asked_about_every_example_and_counted() {
     let home = Home::new().await;
     let report = home.json(&[]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (216, 216));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (288, 288));
     assert_eq!((home.language.most_at_once(), home.decision.most_at_once()), (1, 1));
-    assert_eq!(report["results"].as_array().unwrap().len(), 14);
-    assert_eq!(report["backends"], json!({"local": 216}));
+    assert_eq!(report["results"].as_array().unwrap().len(), 26);
+    assert_eq!(report["backends"], json!({"local": 288}));
     assert_eq!(report["decision_model"], "kev-4b");
 
     let task = row(&report, "claimed_task", "language");
@@ -764,6 +800,56 @@ async fn both_judges_are_asked_about_every_example_and_counted() {
     let expected = json!({"proposed": {"result": "too_few_examples"}, "examples": 30, "own": 0, "saved": null});
     assert_eq!(*threshold, expected);
     assert!(task.get("threshold").is_none());
+
+    assert_eq!(counts(row(&report, "lasting", "language")), [12, 0, 6, 6, 0, 0, 0]);
+    assert_eq!(counts(row(&report, "lasting", "decision")), [12, 0, 6, 0, 6, 0, 0]);
+    // The other one always takes the first for enough, and this one always wants both.
+    assert_eq!(counts(row(&report, "relation", "language")), [12, 0, 2, 6, 0, 4, 0]);
+    assert_eq!(counts(row(&report, "relation", "decision")), [12, 0, 2, 6, 0, 4, 0]);
+    for matter in Matter::ALL {
+        let row = row(&report, matter.as_str(), "decision");
+        assert!(row.get("threshold").is_none() && row["wording"].as_str().unwrap().len() == 16, "{matter}");
+    }
+}
+
+#[tokio::test]
+async fn a_question_about_what_kuang_learns_can_be_chosen_and_has_no_threshold() {
+    let home = Home::new().await;
+    let out = home.eval(&["--question", "relation"]).await;
+    let table = String::from_utf8(out.stdout.clone()).unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let rows: Vec<Vec<&str>> = table.lines().map(|line| line.split_whitespace().collect()).collect();
+    assert_eq!(rows[1][..9], ["relation", "language", "12", "0", "2", "6", "0", "4", "0"]);
+    assert!(table.contains("Of relation, different counts as no and the others as yes."), "{table}");
+    assert!(table.ends_with("likeliest. These questions have no thresholds.\n") && !table.contains("claim"), "{table}");
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (12, 12));
+
+    let out = home.eval(&["--question", "relation", "--save"]).await;
+    let sentence = "Only the questions of the checks have thresholds to save; leave out --save.\n";
+    assert!(out.status.code() == Some(1) && stderr(&out) == sentence, "{}", stderr(&out));
+}
+
+#[tokio::test]
+async fn each_question_goes_to_the_model_that_the_server_asks_and_an_inactive_decision_model_is_measured_too() {
+    let home = Home::new().await;
+    let memory = ModelServer::start().await;
+    memory.follow(language);
+    let config = std::fs::read_to_string(home.config()).unwrap();
+    let backend = format!(
+        "[[app.backends]]\nname = \"memory\"\nprovider = \"openai\"\nbase_url = \"{}\"\nmodel = \"m\"\n[app.roles]\n\
+         memory = [\"memory\"]\n",
+        memory.url()
+    );
+    std::fs::write(home.config(), format!("{}active = false\n", config.replace("[app.roles]\n", &backend))).unwrap();
+    let out = home.eval(&["--limit", "1"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    // The seven of the checks and `planted`, and the five that are asked in the background.
+    assert_eq!((home.language.requests().len(), memory.requests().len()), (8, 5));
+    assert!(
+        stderr(&out).contains("at least 8 requests to local at ")
+            && stderr(&out).contains("at least 5 requests to memory at ")
+    );
+    assert_eq!(home.decision.requests().len(), 13);
 }
 
 #[tokio::test]
@@ -801,7 +887,7 @@ async fn the_judge_the_question_and_the_number_can_be_chosen() {
     let only = &report["results"][0];
     assert!(only["examples"] == 6 && only["own"] == 4 && report["results"].as_array().unwrap().len() == 1);
     home.json(&["--judge", "decision", "--limit", "2"]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (6, 14));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (6, 26));
     let out = home.eval(&["--question", "claimed_moss"]).await;
     assert!(!out.status.success() && stderr(&out).contains("claimed_task"), "{}", stderr(&out));
 }
@@ -1132,7 +1218,7 @@ async fn a_judge_or_a_threshold_that_is_not_there_is_refused_before_anything_is_
     }
     assert!(home.language.requests().is_empty());
     home.json(&["--limit", "1"]).await;
-    assert_eq!(home.language.requests().len(), 7);
+    assert_eq!(home.language.requests().len(), 13);
 }
 
 #[tokio::test]
@@ -1201,6 +1287,6 @@ async fn it_reads_a_database_that_no_server_uses() {
     let file = home.data().join("kuang.sqlite");
     let before = std::fs::read(&file).unwrap();
     let report = home.json(&["--judge", "decision", "--limit", "1"]).await;
-    assert_eq!(report["results"].as_array().unwrap().len(), 7);
+    assert_eq!(report["results"].as_array().unwrap().len(), 13);
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }

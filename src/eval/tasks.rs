@@ -189,7 +189,7 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
     let order = order(specs.len(), repeat, variants.len());
     announce(&bench, &specs, options, &variants, order.len())?;
     if let Some(model) = decision {
-        eprintln!("The decision model {model} is not used here, because its thresholds are in your database.");
+        eprintln!("The decision model {model} is not used here; the checks ask the language model only.");
     }
     let roles = &bench.settings().roles;
     let is_checked = options.checks != Sides::Off && !roles.checks.is_empty();

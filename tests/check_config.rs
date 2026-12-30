@@ -381,6 +381,7 @@ fn the_example_shows_the_settings_of_the_checks_with_their_defaults() {
     assert_eq!(keys, ["active", "api_key", "base_url", "context_chars", "format", "model"]);
     let needed = decision.into_iter().filter(|(key, _)| ["base_url", "format", "model"].contains(&key.as_str()));
     let least: DecisionSettings = needed.collect::<toml::Table>().try_into().unwrap();
+    assert!(least.active);
     let shown = shown.decision.unwrap();
     assert_eq!((shown.active, shown.context_chars), (least.active, least.context_chars));
 }

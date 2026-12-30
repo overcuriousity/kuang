@@ -90,7 +90,7 @@ impl Bench {
         // Those are folders of the owner, and no task needs them.
         settings.sandbox.read_paths.clear();
         settings.sandbox.write_paths.clear();
-        // Its thresholds are in the configured database, and without one it changes nothing.
+        // Its thresholds are in the configured database, so it would decide otherwise than there.
         settings.decision = None;
         // Work beside the tasks would count as theirs, and nothing of them is worth keeping.
         (settings.memory.harvest, settings.memory.merge, settings.skills.draft) = (false, false, false);

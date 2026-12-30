@@ -270,7 +270,8 @@ fn counted(counts: &[CheckCount]) -> Vec<Count> {
 
 fn decision(model: DecisionModel) -> Facts {
     let state = if model.active {
-        "Active: it decides the questions for which it has a threshold."
+        "Active: its likeliest answer counts, or one from the threshold on where that was measured. What it does not \
+         answer goes to the language model."
     } else {
         "Not active: its answers are only saved beside those of the language model."
     };

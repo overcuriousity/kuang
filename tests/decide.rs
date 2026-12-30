@@ -242,14 +242,21 @@ async fn the_likeliest_answer_counts_unless_a_threshold_was_measured_for_this_wo
 }
 
 #[tokio::test]
-async fn the_language_model_has_what_a_slow_decision_model_leaves_of_the_limit() {
+async fn a_slow_decision_model_leaves_half_of_the_limit_to_the_language_model() {
     let f = Fixture::new().await;
     f.decision.follow(|_| (Duration::from_secs(30), Reply::Empty));
     f.says(&json!({"planted": "yes"}));
-    let decider = f.decider_with(Duration::from_millis(300), f.pool());
     let started = Instant::now();
-    let decided = decider.ask("text", &[about(Planted, "")], LIMIT).await;
+    let decided = f.decider().ask("text", &[about(Planted, "")], Duration::from_secs(4)).await;
+    let taken = started.elapsed();
     assert_eq!(answers(&decided), [Some("yes")]);
+    assert!(taken >= Duration::from_secs(2) && taken < Duration::from_secs(4), "{taken:?}");
+
+    // However long the limit is, the decision model has no more than its client gives it, which is 10 s.
+    f.says(&json!({"planted": "yes"}));
+    let started = Instant::now();
+    let decider = f.decider_with(Duration::from_millis(300), f.pool());
+    assert_eq!(answers(&decider.ask("text", &[about(Planted, "")], LIMIT * 4).await), [Some("yes")]);
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
 }
 

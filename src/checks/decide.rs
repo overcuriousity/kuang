@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::checks::evidence::{Evidence, labelled};
@@ -17,7 +18,9 @@ use crate::config::Settings;
 use crate::engine::prompt::template;
 use crate::engine::question;
 use crate::error::Error;
-use crate::llm::{self, DecisionClient, DecisionQuestion, Finish, Pool, Request, estimate, object_in};
+use crate::llm::{
+    self, DecisionClient, DecisionQuestion, Finish, LlmError, Pool, PoolError, Request, estimate, object_in,
+};
 use crate::store::Store;
 use crate::tools::redact::Redactor;
 
@@ -31,12 +34,15 @@ const MOST_QUESTIONS: usize = 400;
 const LABEL: usize = 32;
 /// From which probability on a yes counts when no threshold was measured.
 const LIKELIER: f64 = 0.5;
+/// For the language model when only it is measured, where nobody waits.
+const ALONE: Duration = Duration::from_secs(120);
 
 const YES: &str = "yes";
 const NO: &str = "no";
 
 /// What is asked about something that Kuang has learned or plans.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Matter {
     /// Whether a fact is about the user.
     AboutUser,
@@ -74,7 +80,6 @@ pub struct Decider {
     wordings: Vec<(Matter, Wording)>,
     store: Store,
     redactor: Redactor,
-    /// Nothing also when there is one that is not active.
     decision: Option<Decision>,
     language: Pool,
 }
@@ -82,6 +87,8 @@ pub struct Decider {
 struct Decision {
     client: Arc<DecisionClient>,
     model: String,
+    /// Otherwise it is only asked to be measured.
+    active: bool,
     evidence_chars: usize,
 }
 
@@ -137,8 +144,9 @@ impl Matter {
         }
     }
 
-    /// What a decision model says. A threshold is only measured for questions with yes or no.
-    fn answer(self, probabilities: &BTreeMap<String, f64>, threshold: Option<f64>) -> Option<String> {
+    /// What a decision model says. Without a threshold, the likeliest answer. One is only measured for questions with yes
+    /// or no.
+    pub(crate) fn answer(self, probabilities: &BTreeMap<String, f64>, threshold: Option<f64>) -> Option<String> {
         if self == Self::Relation {
             return most_likely(probabilities).map(str::to_owned);
         }
@@ -168,7 +176,7 @@ impl Decider {
             let path = dir.join("matters").join(format!("{matter}.txt"));
             Ok((matter, Wording::load(&path, matter.wording(), matter.choices())?))
         };
-        let decision = settings.decision.as_ref().filter(|settings| settings.active).zip(client);
+        let decision = settings.decision.as_ref().zip(client);
         Ok(Self {
             system: template(
                 &dir.join("decide.txt"),
@@ -181,6 +189,7 @@ impl Decider {
             decision: decision.map(|(settings, client)| Decision {
                 client,
                 model: settings.model.clone(),
+                active: settings.active,
                 evidence_chars: settings.context_chars,
             }),
             language,
@@ -211,16 +220,49 @@ impl Decider {
             }
         }
 
-        let mut decided = self.ask_decision(&shown, &open, limit).await;
+        // Half of it, so that there is time to ask the language model. The client gives up after 10 s in any case.
+        let mut decided = self.ask_decision(&shown, &open, limit / 2).await;
         open.retain(|named| !decided.contains_key(&named.name));
         if !open.is_empty() && !self.language.is_empty() {
             let left = limit.saturating_sub(started.elapsed());
-            match tokio::time::timeout(left, self.ask_language(&shown, &open)).await {
-                Ok(answers) => decided.extend(answers),
+            match tokio::time::timeout(left, self.request_language(&shown, &open)).await {
+                // The pool has logged why there is none.
+                Ok(answered) => decided.extend(answered.map(|(answers, _)| answers).unwrap_or_default()),
                 Err(_) => tracing::warn!(questions = open.len(), "the language model took too long to decide"),
             }
         }
         names.iter().map(|named| decided.get(&named.name).cloned()).collect()
+    }
+
+    /// The probabilities that the decision model alone gives, by answer, whether it is active or not. Nothing if it gives
+    /// none that can be used, or if there is no such model. For measuring it.
+    pub async fn ask_decision_alone(
+        &self,
+        evidence: &str,
+        asked: Asked<'_>,
+    ) -> Result<Option<BTreeMap<String, f64>>, LlmError> {
+        let Some(decision) = &self.decision else { return Ok(None) };
+        let (text, about) = (self.redactor.clean(evidence), self.redactor.clean(asked.about));
+        let mut shown = Shown { text: &text, items: Vec::new() };
+        let named = shown.name(asked.matter, &about);
+        let mut probabilities = self.request(decision, &shown, std::slice::from_ref(&named)).await?;
+        Ok(probabilities.remove(&named.name))
+    }
+
+    /// What the language model alone says, and which backend said it. For measuring it.
+    pub async fn ask_language_alone(
+        &self,
+        evidence: &str,
+        asked: Asked<'_>,
+    ) -> Result<(Option<String>, String), PoolError> {
+        let (text, about) = (self.redactor.clean(evidence), self.redactor.clean(asked.about));
+        let mut shown = Shown { text: &text, items: Vec::new() };
+        let named = shown.name(asked.matter, &about);
+        let request = self.request_language(&shown, std::slice::from_ref(&named));
+        let (mut decided, backend) = tokio::time::timeout(ALONE, request).await.unwrap_or_else(|_| {
+            Err(PoolError { error: LlmError::TimedOut, backend: String::new(), host: String::new() })
+        })?;
+        Ok((decided.remove(&named.name).map(|decided| decided.answer), backend))
     }
 
     fn of(&self, matter: Matter) -> Option<&Wording> {
@@ -228,11 +270,13 @@ impl Decider {
     }
 
     async fn ask_decision(&self, shown: &Shown<'_>, open: &[Named], limit: Duration) -> BTreeMap<String, Decided> {
-        let Some(decision) = self.decision.as_ref().filter(|_| !open.is_empty()) else { return BTreeMap::new() };
+        let Some(decision) = self.decision.as_ref().filter(|decision| decision.active && !open.is_empty()) else {
+            return BTreeMap::new();
+        };
         // At the same time, so that all of them together take no longer than one may. Each has the limit for itself, so
         // that a slow one does not take the answers of the others with it.
         let requests = shown.split(open, decision.evidence_chars).into_iter().map(|part| async move {
-            let request = self.request(decision, shown, part);
+            let request = self.decide(decision, shown, part);
             tokio::time::timeout(limit, request).await.unwrap_or_else(|_| {
                 tracing::warn!(questions = part.len(), "the decision model took too long to decide");
                 BTreeMap::new()
@@ -241,24 +285,14 @@ impl Decider {
         join_all(requests).await.into_iter().flatten().collect()
     }
 
-    async fn request(&self, decision: &Decision, shown: &Shown<'_>, part: &[Named]) -> BTreeMap<String, Decided> {
-        let questions: Vec<DecisionQuestion> = part.iter().filter_map(|named| self.for_decision(named)).collect();
-        let evidence = shown.evidence(part).text(decision.evidence_chars);
-        let (probabilities, usage) = match decision.client.ask(&evidence, &questions).await {
-            Ok(answered) => answered,
+    async fn decide(&self, decision: &Decision, shown: &Shown<'_>, part: &[Named]) -> BTreeMap<String, Decided> {
+        let probabilities = match self.request(decision, shown, part).await {
+            Ok(probabilities) => probabilities,
             Err(error) => {
                 tracing::warn!(%error, "the decision model has decided nothing");
                 return BTreeMap::new();
             }
         };
-        let (input, output) = (usage.input, usage.output);
-        tracing::debug!(
-            questions = part.len(),
-            answers = probabilities.len(),
-            input,
-            output,
-            "the decision model decided"
-        );
         let mut thresholds = BTreeMap::new();
         let mut decided = BTreeMap::new();
         for Named { name, matter, .. } in part {
@@ -272,6 +306,27 @@ impl Decider {
             decided.insert(name.clone(), Decided { matter, answer, judge, probabilities });
         }
         decided
+    }
+
+    /// By question and answer.
+    async fn request(
+        &self,
+        decision: &Decision,
+        shown: &Shown<'_>,
+        part: &[Named],
+    ) -> Result<BTreeMap<String, BTreeMap<String, f64>>, LlmError> {
+        let questions: Vec<DecisionQuestion> = part.iter().filter_map(|named| self.for_decision(named)).collect();
+        let evidence = shown.evidence(part).text(decision.evidence_chars);
+        let (probabilities, usage) = decision.client.ask(&evidence, &questions).await?;
+        let (input, output) = (usage.input, usage.output);
+        tracing::debug!(
+            questions = part.len(),
+            answers = probabilities.len(),
+            input,
+            output,
+            "the decision model decided"
+        );
+        Ok(probabilities)
     }
 
     async fn threshold(&self, decision: &Decision, matter: Matter) -> Option<f64> {
@@ -295,7 +350,12 @@ impl Decider {
         })
     }
 
-    async fn ask_language(&self, shown: &Shown<'_>, open: &[Named]) -> BTreeMap<String, Decided> {
+    /// The answers that can be used, and the backend that gave them.
+    async fn request_language(
+        &self,
+        shown: &Shown<'_>,
+        open: &[Named],
+    ) -> Result<(BTreeMap<String, Decided>, String), PoolError> {
         let language = &self.language;
         let system = self.system.replace(QUESTIONS, &self.sections(open));
         let schema = schema(open);
@@ -312,8 +372,7 @@ impl Decider {
         let evidence = fitted(&shown.evidence(open), language, taken, max_tokens);
         let messages = [question(format!("{evidence}{end}"))];
         let request = Request { system: &system, messages: &messages, tools: &[], max_tokens, schema: Some(&schema) };
-        // The pool has logged why.
-        let Ok((completion, backend)) = language.call(&request, &mut |_| {}).await else { return BTreeMap::new() };
+        let (completion, backend) = language.call(&request, &mut |_| {}).await?;
         // One that was cut off can lack an answer, however complete it looks.
         let given = object_in(&completion.content).filter(|_| completion.finish != Finish::Length);
         if given.is_none() {
@@ -330,7 +389,7 @@ impl Decider {
         let decided: BTreeMap<String, Decided> = open.iter().filter_map(read).collect();
         let (input, output) = (completion.usage.input, completion.usage.output);
         tracing::debug!(questions = open.len(), answers = decided.len(), %backend, input, output, "the language model decided");
-        decided
+        Ok((decided, backend))
     }
 
     /// Each question once, however many items it is asked about.

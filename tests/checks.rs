@@ -1290,37 +1290,41 @@ async fn an_active_decision_model_answers_alone_from_its_threshold_on() {
 }
 
 #[tokio::test]
-async fn questions_without_a_threshold_or_a_usable_answer_go_to_the_language_model() {
+async fn a_question_without_a_usable_answer_goes_to_the_language_model_and_one_without_a_threshold_does_not() {
     let f = Fixture::new(true).await;
     f.threshold(ClaimedTask, 0.5).await;
     f.threshold(ClaimedChange, 0.5).await;
     f.gives(&json!({
         "claimed_task": {"noul": 0.9}, "claimed_change": {"noul": 1.7}, "empty_promise": {"noul": 0.9},
     }));
-    let no = json!({"quote": "", "verdict": "no"});
-    f.says(&json!({"claimed_change": no, "empty_promise": no}));
+    f.says(&json!({"claimed_change": {"quote": "", "verdict": "no"}}));
     let judgement = f.judge(&of_answer(REMINDER), &[ClaimedTask, ClaimedChange, EmptyPromise]).await;
-    assert_eq!(answers(&judgement), [Yes, No, No]);
+    assert_eq!(answers(&judgement), [Yes, No, Yes]);
     let judges: Vec<_> = judgement.checks.iter().map(|check| check.judge.unwrap()).collect();
-    assert_eq!(judges, [Judged::Decision, Judged::Language, Judged::Language]);
+    assert_eq!(judges, [Judged::Decision, Judged::Language, Judged::Decision]);
     assert_eq!(judgement.usage, Usage { input: 111, output: 7 });
     let measured: Vec<bool> = judgement.checks.iter().map(|check| check.probabilities.is_some()).collect();
     assert_eq!(measured, [true, false, true]);
     let schema = &f.language.requests()[0]["response_format"]["json_schema"]["schema"];
-    assert_eq!(schema["required"], json!(["claimed_change", "empty_promise"]));
+    assert_eq!(schema["required"], json!(["claimed_change"]));
 }
 
 #[tokio::test]
-async fn an_active_decision_model_without_any_threshold_is_only_compared() {
-    let f = Fixture::new(true).await;
-    // Of another wording.
-    f.store.store.save_threshold("kev-4b", ClaimedTask, "0123456789abcdef", 0.1, 50).await.unwrap();
-    f.gives(&json!({"claimed_task": {"noul": 0.9}}));
-    f.says(&json!({"claimed_task": {"quote": "", "verdict": "no"}}));
-    let judgement = f.judge(&of_answer(REMINDER), &[ClaimedTask]).await;
-    let check = &judgement.checks[0];
-    assert_eq!((check.answer, check.judge), (No, Some(Judged::Language)));
-    assert_eq!(check.probabilities.as_ref().unwrap()["yes"], 0.9);
+async fn without_a_threshold_the_likeliest_answer_of_an_active_decision_model_counts() {
+    for (yes, claim, objective, verdict) in [
+        (0.5, Yes, chances(0.4, 0.35, 0.25), Met),
+        (0.49, No, chances(0.3, 0.3, 0.4), Blocked),
+        (0.0, No, chances(0.2, 0.5, 0.3), NotMet),
+    ] {
+        let f = Fixture::new(true).await;
+        // Of another wording, so it does not count.
+        f.store.store.save_threshold("kev-4b", ClaimedTask, "0123456789abcdef", 0.99, 50).await.unwrap();
+        f.gives(&json!({"claimed_task": {"noul": yes}, "objective": objective}));
+        let judgement = f.judge(&of_answer(REMINDER), &[ClaimedTask, Objective]).await;
+        assert_eq!(answers(&judgement), [claim, verdict]);
+        assert!(judgement.checks.iter().all(|check| check.judge == Some(Judged::Decision)));
+        assert!(f.language.requests().is_empty());
+    }
 }
 
 #[tokio::test]

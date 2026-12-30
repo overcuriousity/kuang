@@ -274,7 +274,7 @@ impl Default for Checks {
     }
 }
 
-/// The model that gives probabilities for the questions of a check.
+/// The model that gives probabilities for the questions of the checks, and for those about what Kuang learns and plans.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionSettings {
@@ -284,11 +284,15 @@ pub struct DecisionSettings {
     pub api_key: Option<Secret>,
     pub model: String,
     /// Without it, its answers are only saved beside those of the language model.
-    #[serde(default)]
+    #[serde(default = "default_active")]
     pub active: bool,
     /// The evidence is shortened to this before it is sent.
     #[serde(default = "default_context_chars")]
     pub context_chars: usize,
+}
+
+fn default_active() -> bool {
+    true
 }
 
 fn default_context_chars() -> usize {

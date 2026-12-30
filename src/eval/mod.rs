@@ -12,9 +12,11 @@ use crate::error::Error;
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Measure how well the judges answer the questions of the checks, and propose thresholds for the decision model.
+    /// Measure how well the judges answer the questions of the checks and those about what Kuang learns, and propose
+    /// thresholds for the decision model.
     ///
-    /// They are asked about the examples that come with Kuang and about the checks that you have marked. A language
+    /// They are asked about the examples that come with Kuang and about the checks that you have marked. Only the
+    /// questions of the checks have thresholds; without one, the likeliest answer of the decision model counts. A language
     /// model wrote and labelled those examples, not a person, so a threshold also needs 20 marks of your own for its
     /// question.
     Checks(checks::Options),

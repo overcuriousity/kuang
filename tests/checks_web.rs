@@ -772,7 +772,9 @@ async fn the_page_says_whether_the_decision_model_counts_and_where_it_has_a_thre
     // Measured with another wording, so it does not hold.
     g.store.save_threshold("kev-<4b>", lookup, "old", 0.7, 60).await.unwrap();
     let page = g.page("/checks").await;
-    assert!(page.contains("Active: it decides the questions for which it has a threshold."), "{page}");
+    let active = "Active: its likeliest answer counts, or one from the threshold on where that was measured. What it does \
+                  not answer goes to the language model.";
+    assert!(page.contains(active), "{page}");
     assert!(page.contains("Claims a change of a task (85%)"), "{page}");
     let without = between(&page, "<dt>No threshold</dt>", "</dd>");
     assert!(without.contains("Claims a lookup") && !without.contains("Claims a change of a task"), "{without}");

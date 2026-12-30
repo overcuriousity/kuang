@@ -1658,7 +1658,7 @@ async fn it_says_that_an_active_decision_model_is_not_used() {
     for active in [true, false] {
         home.configure(&home.server.url(), &decision(active));
         let said = stderr(&home.eval(&["--task", "question", "--repeat", "1"]).await);
-        let line = "\nThe decision model kev is not used here, because its thresholds are in your database.\n";
+        let line = "\nThe decision model kev is not used here; the checks ask the language model only.\n";
         assert_eq!(said.contains(line), active, "{said}");
     }
 }
