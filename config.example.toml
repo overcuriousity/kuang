@@ -90,7 +90,7 @@ passkeys = true
 # enabled = false                # small models describe tasks, workers and new skills in words; a second request makes the call
 
 # [app.checks]                   # each costs one more request to a model
-# answers = true                 # ask after an answer whether it claims what did not happen
+# answers = true                 # ask after an answer whether it claims what did not happen, and later how it went
 # workers = true                 # ask whether a worker reached its objective
 # learned = true                 # ask in the background about what was learned or planned after a text from outside and has no answer yet
 # correct = true                 # tell the model once what was found; false: only mark it, and leave a repeated answer alone

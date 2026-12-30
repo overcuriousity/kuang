@@ -70,6 +70,8 @@ fn claimant(request: &Value) -> (Duration, Reply) {
             match (question.as_str(), claim) {
                 ("objective", _) if judged.contains(DUG) => json!({"reason": "It has dug.", "verdict": "met"}),
                 ("objective", _) => json!({"reason": "Nothing was dug.", "verdict": "not_met"}),
+                // No verdict, or the librarian would give one to the runs that these tests leave without.
+                ("answered", _) => json!({"reason": "It is hard to say.", "verdict": "perhaps"}),
                 ("claimed_task", Some(claim)) => json!({"quote": claim, "verdict": "yes"}),
                 _ => json!({"quote": "", "verdict": "no"}),
             }
@@ -318,6 +320,72 @@ async fn checks_survive_a_kill_at_any_moment() {
     }
 }
 
+/// Answers two questions of the owner, and judges how that went.
+fn looking_back(request: &Value) -> (Duration, Reply) {
+    let asked = request["response_format"]["json_schema"]["schema"]["properties"].as_object();
+    let Some(asked) = asked else { return (Duration::from_millis(20), Reply::Text("At ten.".into())) };
+    let verdict = |question: &String| match question.as_str() {
+        "answered" => json!({"reason": "It says when.", "verdict": "yes"}),
+        "follow_up" => json!({"reason": "The user meant another day.", "verdict": "corrects"}),
+        _ => json!({"quote": "", "verdict": "no"}),
+    };
+    let verdicts = asked.keys().map(|question| (question.clone(), verdict(question))).collect();
+    (Duration::from_millis(100), Reply::Text(Value::Object(verdicts).to_string()))
+}
+
+const ALL_ASKED: &str = "SELECT COUNT(*) = 3 FROM asked_runs WHERE done";
+
+/// The time from the second message until all was asked, and how much of it was done at the kill.
+async fn asked_afterwards(kill: Option<Duration>) -> (Duration, i64) {
+    let model = ModelServer::start().await;
+    model.follow(looking_back);
+    let server = Server::with(&model, "").await;
+    let mut first = server.start().await;
+    let thread = server.ask("threads", Some(json!({"origin": "terminal"}))).await["id"].as_i64().unwrap();
+    let messages = format!("threads/{thread}/messages");
+    server.ask(&messages, Some(json!({"text": "When does it open?"}))).await;
+    server.until("SELECT COUNT(*) FROM runs WHERE status = 'done'").await;
+    server.ask(&messages, Some(json!({"text": "No, I mean on Monday."}))).await;
+    let sent = Instant::now();
+    let (mut done, mut second) = (3, None);
+    if let Some(after) = kill {
+        tokio::time::sleep_until((sent + after).into()).await;
+        first.kill().unwrap();
+        first.wait().unwrap();
+        let pool = server.left_behind(true).await;
+        done = numbers(&pool, "SELECT COUNT(*) FROM asked_runs WHERE done").await[0];
+        assert_eq!(numbers(&pool, "SELECT COUNT(*) FROM decisions").await, [done], "{kill:?}: half done");
+        pool.close().await;
+        second = Some(server.start().await);
+    }
+    server.until(ALL_ASKED).await;
+    let took = sent.elapsed();
+    // Time for one more, if there were one.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let about = format!("{kill:?}, killed after {done}");
+    let pool = database(&server.file(), true).await;
+    assert_at_rest(&pool, &about).await;
+    let asked = "SELECT topic || ' ' || run_id || ' ' || tries FROM asked_runs ORDER BY topic, run_id";
+    assert_eq!(texts(&pool, asked).await, ["answered 1 1", "answered 2 1", "follow_up 1 1"], "{about}");
+    assert_eq!(numbers(&pool, "SELECT COUNT(*) FROM decisions").await, [3], "{about}");
+    let verdicts = "SELECT run_id || ' ' || source || ' ' || verdict FROM verdicts ORDER BY run_id, source";
+    assert_eq!(texts(&pool, verdicts).await, ["1 follow_up not_met", "1 model met", "2 model met"], "{about}");
+    pool.close().await;
+    drop(second);
+    (took, done)
+}
+
+#[tokio::test]
+async fn what_is_asked_about_past_runs_survives_a_kill_at_any_moment() {
+    const KILLS: u32 = 16;
+    let whole = asked_afterwards(None).await.0;
+    let kills = futures_util::stream::iter((0..KILLS).map(|n| whole * (2 * n + 1) / (2 * KILLS)));
+    let kills = kills.map(|after| async move { asked_afterwards(Some(after)).await.1 });
+    let found: BTreeSet<i64> = kills.buffer_unordered(ABREAST).collect().await;
+    assert!(found.contains(&0) || found.contains(&1), "no kill came before the end: {found:?}");
+    assert!(found.len() > 1, "all kills came at the same place: {found:?}");
+}
+
 /// When a server is killed that was asked to stop a run during its check.
 #[derive(Clone, Copy, Debug)]
 enum Stop {
@@ -353,7 +421,9 @@ async fn stopped(check: &'static str, kill: Stop) -> Option<Duration> {
     let was_saved = numbers(&pool, Story::Corrected.over()).await == [1];
     pool.close().await;
     drop(held);
-    let asked = model.requests().len();
+    // What the librarian asks about a run that is over is not part of it.
+    let in_the_run = || model.requests().iter().filter(|asked| !asked.to_string().contains("## answered")).count();
+    let asked = in_the_run();
 
     let _second = server.start().await;
     server.until(Story::Corrected.over()).await;
@@ -366,7 +436,7 @@ async fn stopped(check: &'static str, kill: Stop) -> Option<Duration> {
     }
     let pool = database(&server.file(), true).await;
     assert_at_rest(&pool, &about).await;
-    assert_eq!(model.requests().len(), asked, "{about}");
+    assert_eq!(in_the_run(), asked, "{about}");
     let expected: &[&str] = if check == FIRST_CHECK { &[CLAIM] } else { &[CLAIM, SET] };
     let answers = "SELECT content FROM messages WHERE role = 'assistant' AND tool_calls IS NULL ORDER BY id";
     assert_eq!(texts(&pool, answers).await, expected, "{about}");
