@@ -83,9 +83,9 @@ impl Store {
     }
 
     /// Those of these memories, each as its number and text, that may say what a text from outside wants: they have its
-    /// mark, no judge that was shown all such texts has said that it did not order them, and the owner has neither approved nor edited them nor
-    /// brought them back after a judge had rejected them, which takes reading them. One that a merge has made is cleared too
-    /// if all were that it was made of.
+    /// mark, no judge that was shown all such texts has said that it did not order them, and the owner has neither approved
+    /// nor edited them nor brought them back after a judge had rejected them, which takes reading them. One that a merge
+    /// has made is cleared too if all were that it was made of.
     pub(crate) async fn uncleared_among(&self, memories: &[i64]) -> Result<Vec<(i64, String)>, Error> {
         let memories = Json(memories);
         let rows = sqlx::query!(

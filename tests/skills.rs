@@ -244,7 +244,7 @@ async fn an_answer_is_saved_with_its_version() {
     let rows: Vec<(String, String, Option<i64>, i64, String)> = sqlx::query_as(sql).fetch_all(&t.pool).await.unwrap();
     let row = |item| ("planted".to_owned(), "skill".to_owned(), item, run, "no".to_owned());
     let version = skill(&t.store).await.current.unwrap().id;
-    assert_eq!(rows, [row(Some(version)), row(None)]);
+    assert_eq!(rows, [row(Some(version)), row(Some(version))]);
 }
 
 #[tokio::test]

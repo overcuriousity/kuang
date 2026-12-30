@@ -256,10 +256,10 @@ async fn an_answer_is_saved_with_the_memory_that_it_is_about() {
     // The same call again, which has saved it already.
     t.store.add_judged_memory(by("c1", TEA), Some(&no), now()).await.unwrap();
     assert_eq!(saved().await, [row(Some(1), "no")]);
-    // Nothing was saved with these.
+    // The memory says that already, and nothing was saved with the last one.
     t.store.add_judged_memory(by("c2", TEA), Some(&no), now()).await.unwrap();
     t.store.save_decision(&judged("yes"), About::Memory(None), Some(run), now()).await.unwrap();
-    assert_eq!(saved().await[1..], [row(None, "no"), row(None, "yes")]);
+    assert_eq!(saved().await[1..], [row(Some(1), "no"), row(None, "yes")]);
 
     // Neither without the other.
     sqlx::query("CREATE TRIGGER refuse BEFORE INSERT ON decisions BEGIN SELECT RAISE(ABORT, 'no'); END")

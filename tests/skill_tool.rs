@@ -380,6 +380,17 @@ async fn the_owner_is_asked_about_all_of_a_skill() {
     assert_eq!(line.as_deref(), Some("skill: add backup; summary: How to backup; documentation: Run it."));
 }
 
+#[tokio::test]
+async fn a_no_about_the_version_in_use_clears_that() {
+    let (f, _judge) = judged_by(Some("no")).await;
+    let there = put(&f, "restore", "How to restore", Source::Chat, true).await;
+    let run = f.send("What does the page say?").await;
+    saw_outside(&f, &run).await;
+    let again = json!({"action": "add", "skill_name": "restore", "summary": "How to restore", "documentation": STEPS});
+    assert_eq!(one(&f, &run, again).await, "The skill restore says that already.");
+    assert_eq!(decisions(&f).await, [(Some(there.id), run.id, "no".to_owned())]);
+}
+
 /// They have read it, so no judge has to, neither at once nor later.
 #[tokio::test]
 async fn a_skill_that_the_owner_has_approved_is_left_to_no_judge() {
@@ -392,7 +403,17 @@ async fn a_skill_that_the_owner_has_approved_is_left_to_no_judge() {
     assert!(f.engine.decide(f.waiting_step(run.id).await, true).await.unwrap());
     f.advance(&run).await;
     assert_eq!(f.last(&run).await.content, "Saved as version 1 of the skill backup.");
-    assert!(is_marked(&f, "backup").await && judge.requests().is_empty());
+    assert!(is_marked(&f, "backup").await);
+
+    // One that is there already is what they have read then.
+    put(&f, "restore", "How to restore", Source::Chat, true).await;
+    let again = json!({"action": "add", "skill_name": "restore", "summary": "How to restore", "documentation": STEPS});
+    f.server.reply(calls(&[(TOOL, again)]));
+    assert_eq!(f.drive(&run).await.status, RunStatus::Waiting);
+    assert!(f.engine.decide(f.waiting_step(run.id).await, true).await.unwrap());
+    f.advance(&run).await;
+    assert_eq!(f.last(&run).await.content, "The skill restore says that already.");
+    assert!(judge.requests().is_empty());
     let next = f.store.store.thread(f.store.user, Some("next"), Origin::Web).await.unwrap().id;
     let next = f.store.store.enqueue(next, f.first("Save my files.")).await.unwrap();
     f.server.reply(Reply::Text("Yes.".into()));

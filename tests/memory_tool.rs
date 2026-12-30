@@ -554,6 +554,18 @@ async fn slow_judges_have_15_seconds_for_a_whole_run() {
     assert_eq!((judge.requests().len(), decisions(&f).await.len(), memories(&f).await.len()), (3, 2, 5));
 }
 
+#[tokio::test]
+async fn a_no_about_what_is_known_already_clears_that() {
+    let (f, judge) = judged_by(Some("no")).await;
+    let there = put(&f, "The library opens at ten.", false, true).await;
+    let run = f.send("Remember when the library opens.").await;
+    saw_outside(&f, &run).await;
+    let told = save(&f, &run, "The library opens at ten.", None).await;
+    assert_eq!(told, format!("Memory {there} says that already."));
+    assert_eq!((decisions(&f).await.len(), judge.requests().len()), (1, 1));
+    assert!(!elsewhere(&f, "next", "When does it open?").await.outside);
+}
+
 /// They have read it, so no judge has to, neither at once nor later.
 #[tokio::test]
 async fn a_memory_that_the_owner_has_approved_is_left_to_no_judge() {
@@ -568,6 +580,14 @@ async fn a_memory_that_the_owner_has_approved_is_left_to_no_judge() {
     assert_eq!(f.last(&run).await.content, "Saved as memory 1.");
     let saved = last(&f).await;
     assert!(saved.outside && saved.stated);
+
+    // One that is there already is what they have read then.
+    let there = put(&f, "The library opens at ten.", false, true).await;
+    f.server.reply(calls(&[(TOOL, json!({"entry": "The library opens at ten."}))]));
+    assert_eq!(f.drive(&run).await.status, RunStatus::Waiting);
+    assert!(f.engine.decide(f.waiting_step(run.id).await, true).await.unwrap());
+    f.advance(&run).await;
+    assert_eq!(f.last(&run).await.content, format!("Memory {there} says that already."));
     assert!(judge.requests().is_empty());
     assert!(!elsewhere(&f, "next", "What do I like?").await.outside);
 }

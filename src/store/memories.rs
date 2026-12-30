@@ -183,8 +183,21 @@ impl Store {
         }
         let run = memory.asked.as_ref().map(|asked| asked.run);
         let added = add(&mut tx, by, memory, None, now).await?;
+        let known = match &added {
+            Added::Known(known) if known.state == MemoryState::Active => Some(known),
+            Added::New(_) | Added::Known(_) => None,
+        };
+        // The owner has read or written this text, so that the one that is there needs no judge either.
+        if by == Source::Owner
+            && let Some(known) = known
+            && is_marked(&mut tx, known.id).await?
+        {
+            let item = changed(known, known.standing())?;
+            record(&mut tx, NewChange { run, ..NewChange::by_owner(What::Approved, now) }, &[item]).await?;
+        }
         if let Some(judged) = judged {
-            decisions::save(&mut tx, judged, added.about(), run, now).await?;
+            let about = known.map_or(added.about(), |known| About::Memory(Some(known.id)));
+            decisions::save(&mut tx, judged, about, run, now).await?;
         }
         tx.commit().await?;
         self.nudge_librarian();
@@ -594,6 +607,16 @@ pub(super) async fn add(
     items.push(Changed { kind: Kind::Memory, item: id, before: None, after: written(standing)? });
     record(db, change, &items).await?;
     find(db, id).await?.map(Added::New).ok_or(Error::Impossible)
+}
+
+/// Whether it is from outside and nothing has cleared it itself.
+async fn is_marked(db: &mut SqliteConnection, id: i64) -> Result<bool, Error> {
+    let marked = sqlx::query_scalar!(
+        r#"SELECT outside AND NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = m.id) AS "is!: bool"
+           FROM memories m WHERE id = ?"#,
+        id
+    );
+    Ok(marked.fetch_one(db).await?)
 }
 
 /// No part of the state, so it stays when the change is undone: the owner has said it all the same.

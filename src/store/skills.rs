@@ -190,8 +190,21 @@ impl Store {
         }
         let run = version.asked.as_ref().map(|asked| asked.run);
         let added = add(&mut tx, by, version, now).await?;
+        let known = match &added {
+            AddedVersion::Known(Versioned { version, .. }) if version.state == VersionState::Approved => Some(version),
+            AddedVersion::New(_) | AddedVersion::Known(_) => None,
+        };
+        // The owner has read or written this text, so that the one that is there needs no judge either.
+        if by == Source::Owner
+            && let Some(known) = known
+            && is_uncleared(&mut tx, known.id).await?
+        {
+            let item = changed_version(known, known.state, known.source)?;
+            record(&mut tx, NewChange { run, ..NewChange::by_owner(What::Approved, now) }, &[item]).await?;
+        }
         if let Some(judged) = judged {
-            decisions::save(&mut tx, judged, added.about(), run, now).await?;
+            let about = known.map_or(added.about(), |known| About::Skill(Some(known.id)));
+            decisions::save(&mut tx, judged, about, run, now).await?;
         }
         tx.commit().await?;
         self.nudge_librarian();
