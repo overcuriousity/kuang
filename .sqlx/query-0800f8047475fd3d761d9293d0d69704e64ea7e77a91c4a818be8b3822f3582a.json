@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT status AS \"status: StepStatus\", output FROM steps s WHERE id = ? AND kind = 'tool'\n               AND EXISTS (SELECT 1 FROM outbox o WHERE o.kind = 'approval' AND o.item = s.id)",
+  "query": "SELECT status AS \"status: StepStatus\", output FROM steps s WHERE id = ? AND kind = 'tool'\n               AND EXISTS (SELECT 1 FROM chats c CROSS JOIN outbox o ON o.chat_id = c.id\n                           WHERE o.kind = 'approval' AND o.item = s.id)",
   "describe": {
     "columns": [
       {
@@ -34,5 +34,5 @@
       true
     ]
   },
-  "hash": "378f20a7ae79ab74572ef14491878c911686159401f6be085bce1f325918b8c9"
+  "hash": "0800f8047475fd3d761d9293d0d69704e64ea7e77a91c4a818be8b3822f3582a"
 }

@@ -519,7 +519,8 @@ impl Store {
     pub(crate) async fn decision(&self, step: i64, declined: &str) -> Result<Option<bool>, Error> {
         let step = sqlx::query!(
             r#"SELECT status AS "status: StepStatus", output FROM steps s WHERE id = ? AND kind = 'tool'
-               AND EXISTS (SELECT 1 FROM outbox o WHERE o.kind = 'approval' AND o.item = s.id)"#,
+               AND EXISTS (SELECT 1 FROM chats c CROSS JOIN outbox o ON o.chat_id = c.id
+                           WHERE o.kind = 'approval' AND o.item = s.id)"#,
             step
         )
         .fetch_optional(&self.pool)

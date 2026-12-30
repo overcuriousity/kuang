@@ -1160,6 +1160,7 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
         ("first_received", "SELECT id AS \"id!\" FROM received INDEXED BY received_new"),
         ("first_parcel", "SELECT id AS \"id!\" FROM outbox WHERE chat_id = ? AND state IN"),
         ("told_last", "r.ended_at IS NOT NULL AND r.id > c.told_run"),
+        ("decision", "FROM chats c CROSS JOIN outbox o"),
         ("questions", "o.kind = 'approval'"),
         ("runs", "FROM messages m WHERE m.run_id = r.id AND m.id > ?3"),
         ("next_parcel", "AS \"is_settled!: bool\""),
@@ -1181,7 +1182,7 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
         let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&f.t.pool).await.unwrap();
         for (.., step) in plan {
             // There are as many chats as people, and these indexes have only what is open.
-            let few = step == "SCAN c"
+            let few = format!("{step} ").starts_with("SCAN c ")
                 || ["INDEX received_new", "INDEX outbox_open", "INDEX runs_open"].iter().any(|i| step.contains(i));
             assert!(!step.starts_with("SCAN") || few, "{name}: {step}");
             // From some number on, which is most of the table when the chat has been quiet for long.
