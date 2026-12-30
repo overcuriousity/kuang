@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT tries FROM asked_runs WHERE topic = ? AND run_id = ? AND NOT done",
+  "describe": {
+    "columns": [
+      {
+        "name": "tries",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "asked_runs",
+            "name": "tries"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9e2f596b13975d95a21d16b261b75778355db653ad93278308805efd04289f6a"
+}

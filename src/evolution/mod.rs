@@ -1,4 +1,6 @@
-//! How Kuang gets better at its work: the arithmetic by which its loops decide, and the rules that they begin with.
+//! How Kuang gets better at its work: how a run went, the arithmetic by which its loops decide, and the rules that they
+//! begin with.
 
 pub mod odds;
 pub mod rules;
+pub mod verdicts;

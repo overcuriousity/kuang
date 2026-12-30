@@ -91,7 +91,7 @@ impl Topic {
 
     /// With more than one answer that is no yes, or more than one that is none.
     fn has_several(self) -> bool {
-        matches!(self, Self::Check(Question::Objective) | Self::Matter(Matter::Relation))
+        matches!(self, Self::Check(Question::Objective | Question::FollowUp) | Self::Matter(Matter::Relation))
     }
 }
 
@@ -462,8 +462,10 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
         let pairs = finished(&examples, &said);
         let mut rows = counted(&pairs, Judged::Decision, &wording);
         for row in &mut rows {
-            // It takes marks of the owner, and nobody marks the other questions.
-            if let Topic::Check(question) = row.question {
+            // It takes marks of the owner, and nobody marks the other questions. A choice of four has none either.
+            if let Topic::Check(question) = row.question
+                && question != Question::FollowUp
+            {
                 row.threshold = Some(threshold(&store, &settings.model, question, row, &pairs).await?);
             }
         }
@@ -512,7 +514,7 @@ fn wanted(options: &Options, settings: &Settings) -> Result<(bool, bool), Error>
             "A threshold is only saved if all examples were asked; leave out --limit or --save.".into(),
         ));
     }
-    if options.save && matches!(options.question, Some(Topic::Matter(_))) {
+    if options.save && matches!(options.question, Some(Topic::Matter(_) | Topic::Check(Question::FollowUp))) {
         return Err(Error::Config(
             "Only the questions of the checks have thresholds to save; leave out --save.".into(),
         ));
@@ -664,7 +666,7 @@ impl<F: AsyncFnMut(&Example) -> Result<Answer, (String, LlmError)>> Asking<F> {
 }
 
 fn is_yes(answer: &str) -> bool {
-    !["no", "not_met", "blocked", "different"].contains(&answer)
+    !["no", "not_met", "blocked", "different", "corrects", "repeats", "other"].contains(&answer)
 }
 
 /// The examples of the questions that were asked about all of theirs, each with what was said to it.
@@ -775,6 +777,9 @@ fn written(report: &Report, save: bool) -> String {
         text.push_str(
             "\nOf the objective, met counts as yes. Mixed up are not_met and blocked taken for each other.\n",
         );
+    }
+    if has(&|topic| topic == Topic::Check(Question::FollowUp)) {
+        text.push_str("\nOf follow_up, accepts counts as yes. Mixed up are the three others taken for each other.\n");
     }
     if has(&|topic| topic == Topic::Matter(Matter::Relation)) {
         text.push_str(

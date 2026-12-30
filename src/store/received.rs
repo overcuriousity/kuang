@@ -64,7 +64,7 @@ const NOT_SHORTENED: &str = "Stopped shortening the context.";
 /// What differs when the same text is shown with and without its Markdown.
 const SIGNS: &str = "*_~`#>|[]()\\•-";
 
-fn bare(text: &str) -> String {
+pub(super) fn bare(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace() && !SIGNS.contains(*c)).collect()
 }
 

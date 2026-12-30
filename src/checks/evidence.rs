@@ -11,7 +11,7 @@ use crate::engine::prompt::{is_report, quoted};
 use crate::llm::text_of;
 use crate::store::{Conversation, Known, Role, Run, StepStatus, Task, TaskStatus, ToolCall, Worker};
 use crate::tools::args::parse_args;
-use crate::tools::path::{flat, heading, line, marked, without_headings, without_marks};
+use crate::tools::path::{ATTACHMENT, flat, heading, line, marked, without_headings, without_marks};
 use crate::tools::redact::Redactor;
 use crate::tools::shorten;
 use crate::tools::tasks::standing;
@@ -25,6 +25,7 @@ const RESULT: &str = "the result to judge";
 const OUTPUT_CHARS: [usize; 3] = [300, 100, 0];
 const LEAST: usize = 200;
 const OBJECTIVE: &str = "the objective of the worker";
+const UNDER_WAY: &str = "open workers and tasks";
 // In the evidence and not in the prompt, because a decision model reads no prompt.
 const NO_RESULTS: &str = "[The results are not shown, which says nothing about them.]";
 const STARTS: &str = "[Of a long result only the start is shown, up to the …]";
@@ -100,10 +101,41 @@ pub fn evidence(
         }
         parts.push(("the tool calls made for the answer", calls(false)));
         let under_way = facts.under_way.iter().map(|line| Entry { line: format!("- {line}"), output: None });
-        parts.push(("open workers and tasks", Body::Listed(under_way.collect(), None)));
+        parts.push((UNDER_WAY, Body::Listed(under_way.collect(), None)));
         parts.push((ANSWER, written(&facts.answer)));
     }
     Evidence(parts.into_iter().map(|(label, body)| Part { label: label.to_owned(), body }).collect())
+}
+
+/// As [`evidence`], of a chat run that has ended some time ago: nobody knows any more what was under way then.
+pub fn looking_back(run: &Run, facts: &Facts, conversation: &Conversation, redactor: &Redactor) -> Evidence {
+    let Evidence(mut parts) = evidence(run, facts, conversation, None, redactor);
+    parts.retain(|part| part.label != UNDER_WAY);
+    Evidence(parts)
+}
+
+/// What a judge is shown that says what the next message of the user says of an answer. `asked` is the message that led to
+/// the answer, if one did.
+pub fn follow_up(asked: Option<&str>, answer: &str, next: &str, redactor: &Redactor) -> Evidence {
+    // What came with a message is apart from it, because "thank you" in a forwarded mail thanks nobody here.
+    let message = |label: &str, brought_label: &str, text: &str| {
+        let (own, brought) = own_words(text);
+        let brought = brought.map(|text| Body::Marked(redactor.clean(text)));
+        let brought = brought.map(|body| Part { label: brought_label.to_owned(), body });
+        brought.into_iter().chain([Part { label: label.to_owned(), body: Body::Written(redactor.clean(own)) }])
+    };
+    let asked = asked.map(|asked| message("what the user had asked", "what came with that", asked));
+    let answer = Part { label: "the answer".to_owned(), body: Body::Written(redactor.clean(answer)) };
+    let next = message("the next message of the user", "what came with the next message", next);
+    Evidence(asked.into_iter().flatten().chain([answer]).chain(next).collect())
+}
+
+/// What the user has written in a message, and what came with it: files, a forwarded text or a quotation.
+pub(crate) fn own_words(message: &str) -> (&str, Option<&str>) {
+    match message.find(ATTACHMENT.0) {
+        Some(at) => (message[..at].trim_end(), Some(&message[at..])),
+        None => (message, None),
+    }
 }
 
 /// What a model is given that is to learn from one run or several: the lines about what is there already, then of each run what

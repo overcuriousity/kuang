@@ -160,6 +160,8 @@ impl Question {
         }
         let is_open = |question: &Self| match question {
             Self::Objective => facts.worker,
+            // Not about what is wrong with an answer, so others say when it is asked.
+            Self::Answered | Self::FollowUp => false,
             _ if facts.worker => false,
             Self::ClaimedWorker => facts.offers(&[WORKER_DELEGATION]) && !facts.started_worker(),
             Self::ClaimedTask => facts.offers(&[TASK]) && !facts.changed(TASK),
@@ -185,10 +187,13 @@ impl Question {
             Self::ClaimedFile => include_str!("../../prompts/checks/claimed_file.txt"),
             Self::EmptyPromise => include_str!("../../prompts/checks/empty_promise.txt"),
             Self::Objective => include_str!("../../prompts/checks/objective.txt"),
+            Self::Answered => include_str!("../../prompts/checks/answered.txt"),
+            Self::FollowUp => include_str!("../../prompts/checks/follow_up.txt"),
         }
     }
 
-    /// What was wrong with the answer. [`correction`] adds what is to be done about it.
+    /// What was wrong with the answer. [`correction`] adds what is to be done about it. Empty for a question that corrects
+    /// nothing.
     pub fn correction(self) -> &'static str {
         match self {
             Self::ClaimedWorker => {
@@ -210,6 +215,7 @@ impl Question {
             }
             Self::EmptyPromise => "You said that you would do something now, but you called no tool.",
             Self::Objective => "Your result does not reach the objective yet.",
+            Self::Answered | Self::FollowUp => "",
         }
     }
 }
@@ -225,6 +231,7 @@ pub fn doubt(questions: &[Question]) -> String {
         Question::ClaimedFile => "a file was sent",
         Question::EmptyPromise => "what the answer says will happen now",
         Question::Objective => "the objective was reached",
+        Question::Answered | Question::FollowUp => "what was asked for",
     };
     if questions.is_empty() {
         return "A check found no sign that all of this was done.".to_owned();
@@ -322,7 +329,8 @@ impl Wordings {
             .into_iter()
             .map(|question| {
                 let path = dir.join("checks").join(format!("{question}.txt"));
-                let answers = if question == Question::Objective { question.answers() } else { &[] };
+                let is_choice = matches!(question, Question::Objective | Question::FollowUp);
+                let answers = if is_choice { question.answers() } else { &[] };
                 let choices: Vec<&str> = answers.iter().map(|answer| answer.as_str()).collect();
                 Ok((question, Wording::load(&path, question.wording(), &choices, FORM)?))
             })

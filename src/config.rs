@@ -260,6 +260,10 @@ pub struct Checks {
     /// Whether the model is told what a check has found, and has one chance to put it right. Otherwise that is only
     /// marked.
     pub correct: bool,
+    /// Whether the librarian asks how the runs of the owner went. Always, but where only the runs themselves are to be
+    /// measured, so it is no setting.
+    #[serde(skip)]
+    pub afterwards: bool,
 }
 
 impl Checks {
@@ -277,7 +281,7 @@ impl Checks {
 
 impl Default for Checks {
     fn default() -> Self {
-        Self { answers: true, workers: true, learned: true, correct: true }
+        Self { answers: true, workers: true, learned: true, correct: true, afterwards: true }
     }
 }
 

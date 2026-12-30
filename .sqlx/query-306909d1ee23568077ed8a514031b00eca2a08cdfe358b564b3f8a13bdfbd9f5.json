@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT run_id FROM asked_runs INDEXED BY asked_runs_open\n             WHERE topic = 'answered' AND NOT done AND (again_at IS NULL OR julianday(again_at) <= julianday(?))\n             ORDER BY run_id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "asked_runs",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "306909d1ee23568077ed8a514031b00eca2a08cdfe358b564b3f8a13bdfbd9f5"
+}

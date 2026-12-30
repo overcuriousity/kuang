@@ -227,6 +227,10 @@ impl Engine {
         Ok(self.base(&scope).primary().clone())
     }
 
+    pub(crate) fn redactor(&self) -> &Redactor {
+        &self.parts.redactor
+    }
+
     pub(crate) fn toolbox(&self) -> &Toolbox {
         self.parts.path.toolbox()
     }

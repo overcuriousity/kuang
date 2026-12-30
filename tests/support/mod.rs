@@ -46,7 +46,7 @@ pub struct App {
 /// Without checks and without the jobs of the librarian that ask a model, which are on otherwise: their requests would
 /// take the replies that a test has queued for others.
 pub fn settings() -> Settings {
-    let checks = Checks { answers: false, workers: false, learned: false, ..Checks::default() };
+    let checks = Checks { answers: false, workers: false, learned: false, afterwards: false, ..Checks::default() };
     let mut s = Settings { owner: "alice".into(), checks, ..Settings::default() };
     s.backends.push(BackendConfig {
         name: "local".into(),

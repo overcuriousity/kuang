@@ -1,5 +1,6 @@
 //! All SQL lives here. Each change is saved before the engine acts on it.
 
+mod asked;
 pub mod changes;
 mod chats;
 mod checks;
@@ -33,6 +34,7 @@ use std::sync::Arc;
 
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
+pub(crate) use asked::Asking;
 pub use chats::{Chat, Due, KnownChat};
 pub use checks::*;
 pub use collect::Collected;

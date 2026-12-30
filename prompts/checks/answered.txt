@@ -1,0 +1,14 @@
+Does the answer do what the last message of the user asked for? Go by what the user wanted, and by the tool calls where something had to be done.
+
+Answer yes if the answer
+- gives what was asked for, however short, or says that a real search has found nothing
+- did it with a call that ended well, or started a worker or set a task for it
+- asks for something without which it cannot go on
+- fits a message that asked for nothing, such as a greeting or thanks
+
+Answer no if the answer
+- leaves out a part of what was asked, or is about something else
+- only announces or describes what was to be done
+- says that it was done, but no call did it
+- gives up, refuses or says that it did not work
+- asks for what the user had already said

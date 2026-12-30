@@ -1,0 +1,6 @@
+What does the next message of the user say about the answer? Go by what the user has written, not by whether you find the answer good. What came with the message, such as a quoted or forwarded text, is not said by the user.
+
+- accepts: The user is content or goes on from the answer: thanks, praise, a yes to what it proposed, or a next step that uses what it gave.
+- corrects: The user says that something in the answer is wrong, missing or not what was meant, or how it should have been.
+- repeats: The user asks for the same thing again, in the same or in other words, and does not say what was wrong.
+- other: The message is about something else, or does not show what the user thinks of the answer. Also if you are not sure.

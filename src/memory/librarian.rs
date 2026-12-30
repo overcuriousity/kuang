@@ -20,6 +20,7 @@ use super::unjudged::{Unjudged, UnjudgedParts};
 use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
 use crate::error::Error;
+use crate::evolution::verdicts::{VerdictParts, Verdicts};
 use crate::llm::LlmError;
 use crate::service::ServiceParts;
 use crate::store::Store;
@@ -78,7 +79,7 @@ pub trait Job: Send + Sync {
 
 /// The step that [`Job::wants_model`] has found, for the call of [`Job::next`] with the same time, so that it is looked
 /// for once in each turn.
-pub(super) struct Planned<S>(Mutex<Option<(OffsetDateTime, Option<S>)>>);
+pub(crate) struct Planned<S>(Mutex<Option<(OffsetDateTime, Option<S>)>>);
 
 impl<S> Default for Planned<S> {
     fn default() -> Self {
@@ -91,12 +92,12 @@ impl<S> Planned<S> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn keep(&self, now: OffsetDateTime, step: Option<S>) {
+    pub(crate) fn keep(&self, now: OffsetDateTime, step: Option<S>) {
         *self.kept() = Some((now, step));
     }
 
     /// Nothing if none was looked for at this time. What is kept can be had once.
-    pub(super) fn take(&self, now: OffsetDateTime) -> Option<Option<S>> {
+    pub(crate) fn take(&self, now: OffsetDateTime) -> Option<Option<S>> {
         self.kept().take().filter(|(at, _)| *at == now).map(|(_, step)| step)
     }
 }
@@ -156,6 +157,10 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             memories: settings.memory.enabled,
             skills: settings.skills.enabled,
         })));
+    }
+    if settings.checks.answers && settings.checks.afterwards {
+        let (engine, owner) = (parts.engine.clone(), settings.owner.trim().to_owned());
+        jobs.push(boxed(Verdicts::new(VerdictParts { store: store.clone(), engine, owner })));
     }
     if kinds.contains(&Indexed::Message) {
         jobs.push(boxed(Messages::new(store.clone(), &settings.owner)));

@@ -13,8 +13,8 @@ use time::OffsetDateTime;
 use utoipa::ToSchema;
 
 use super::{
-    NewMessage, Run, RunStatus, StepEnd, StepStatus, Store, Verdict, VerdictSource, may_have_run, messages, runs,
-    verdicts,
+    NewMessage, Run, RunStatus, StepEnd, StepStatus, Store, Verdict, VerdictSource, asked, may_have_run, messages,
+    runs, verdicts,
 };
 use crate::engine::context::has_marks;
 use crate::error::Error;
@@ -32,8 +32,12 @@ pub enum Question {
     ClaimedChange,
     ClaimedFile,
     EmptyPromise,
-    /// Whether a worker has reached its objective. All the others are answered with yes or no.
+    /// Whether a worker has reached its objective.
     Objective,
+    /// Whether a chat answer does what it was asked for.
+    Answered,
+    /// What the owner's next message says of an answer. All but this one and `Objective` are answered with yes or no.
+    FollowUp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
@@ -45,6 +49,10 @@ pub enum CheckAnswer {
     Met,
     NotMet,
     Blocked,
+    Accepts,
+    Corrects,
+    Repeats,
+    Other,
     /// No judge gave a usable answer.
     Unknown,
 }
@@ -166,7 +174,8 @@ pub struct CheckCount {
 }
 
 impl Question {
-    pub const ALL: [Self; 7] = [
+    /// Those whose answers are in `checks`. The others only give a run its verdict, and theirs are in `decisions`.
+    pub const CHECKS: [Self; 7] = [
         Self::ClaimedWorker,
         Self::ClaimedTask,
         Self::ClaimedLookup,
@@ -174,6 +183,17 @@ impl Question {
         Self::ClaimedFile,
         Self::EmptyPromise,
         Self::Objective,
+    ];
+    pub const ALL: [Self; 9] = [
+        Self::ClaimedWorker,
+        Self::ClaimedTask,
+        Self::ClaimedLookup,
+        Self::ClaimedChange,
+        Self::ClaimedFile,
+        Self::EmptyPromise,
+        Self::Objective,
+        Self::Answered,
+        Self::FollowUp,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -185,6 +205,8 @@ impl Question {
             Self::ClaimedFile => "claimed_file",
             Self::EmptyPromise => "empty_promise",
             Self::Objective => "objective",
+            Self::Answered => "answered",
+            Self::FollowUp => "follow_up",
         }
     }
 
@@ -196,14 +218,27 @@ impl Question {
             | Self::ClaimedLookup
             | Self::ClaimedChange
             | Self::ClaimedFile
-            | Self::EmptyPromise => &[CheckAnswer::Yes, CheckAnswer::No],
+            | Self::EmptyPromise
+            | Self::Answered => &[CheckAnswer::Yes, CheckAnswer::No],
             Self::Objective => &[CheckAnswer::Met, CheckAnswer::NotMet, CheckAnswer::Blocked],
+            Self::FollowUp => &[CheckAnswer::Accepts, CheckAnswer::Corrects, CheckAnswer::Repeats, CheckAnswer::Other],
         }
     }
 }
 
 impl CheckAnswer {
-    const ALL: [Self; 6] = [Self::Yes, Self::No, Self::Met, Self::NotMet, Self::Blocked, Self::Unknown];
+    const ALL: [Self; 10] = [
+        Self::Yes,
+        Self::No,
+        Self::Met,
+        Self::NotMet,
+        Self::Blocked,
+        Self::Accepts,
+        Self::Corrects,
+        Self::Repeats,
+        Self::Other,
+        Self::Unknown,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -212,11 +247,15 @@ impl CheckAnswer {
             Self::Met => "met",
             Self::NotMet => "not_met",
             Self::Blocked => "blocked",
+            Self::Accepts => "accepts",
+            Self::Corrects => "corrects",
+            Self::Repeats => "repeats",
+            Self::Other => "other",
             Self::Unknown => "unknown",
         }
     }
 
-    /// Something is wrong with the judged answer that its model may put right. A worker that was blocked is none: what
+    /// Of a question in [`Question::CHECKS`]: something is wrong with the judged answer that its model may put right. A worker that was blocked is none: what
     /// it says of itself is right.
     pub fn is_flagged(self) -> bool {
         matches!(self, Self::Yes | Self::NotMet)
@@ -279,7 +318,25 @@ impl NewCheck {
             CheckAnswer::NotMet => Some(Verdict::NotMet),
             CheckAnswer::Blocked => Some(Verdict::Blocked),
             CheckAnswer::Unknown => Some(Verdict::Unknown),
-            CheckAnswer::Yes | CheckAnswer::No => None,
+            _ => None,
+        }
+    }
+
+    /// The model that has answered. Of a language model that is not known, the name of its backend.
+    pub(super) fn judged_by(&self) -> Option<&str> {
+        match self.judge? {
+            Judged::Decision => self.decision_model.as_deref(),
+            Judged::Language => self.model.as_deref().or(self.backend.as_deref()),
+        }
+    }
+
+    /// What the answer to a question outside of [`Question::CHECKS`] says of the run. Nothing if it says nothing.
+    pub(super) fn hindsight(&self) -> Option<Verdict> {
+        match (self.question, self.answer) {
+            (Question::Answered, CheckAnswer::Yes) | (Question::FollowUp, CheckAnswer::Accepts) => Some(Verdict::Met),
+            (Question::Answered, CheckAnswer::No)
+            | (Question::FollowUp, CheckAnswer::Corrects | CheckAnswer::Repeats) => Some(Verdict::NotMet),
+            _ => None,
         }
     }
 }
@@ -292,6 +349,9 @@ impl Store {
     /// answer gives `unknown`, and only a step that was cut off has to be made again. The verdict is that of the check
     /// of the objective, because it is found out from there again when a mark is taken back. There can be one
     /// correction in a run. It need not come from a check: what code finds by itself has none.
+    ///
+    /// [`Question::Answered`] is no check: it gives the run a verdict, and leads to no correction. If another one does, it
+    /// was about an answer that the user will not have.
     pub async fn end_check(
         &self,
         step: i64,
@@ -334,6 +394,11 @@ impl Store {
             verdicts::forget(&mut tx, judged.run).await?;
         }
         let mut shown: Vec<(String, i64)> = Vec::new();
+        let (answered, checks): (Vec<_>, Vec<_>) =
+            checks.into_iter().partition(|check| check.question == Question::Answered);
+        if let Some(answered) = answered.first().filter(|_| !corrects) {
+            asked::end_in_check(&mut tx, judged.run, answered, now).await?;
+        }
         for check in checks {
             let corrected = corrects && check.answer.is_flagged();
             let outside = check.is_outside(judged.outside);
@@ -435,7 +500,7 @@ impl Store {
     ) -> Result<Vec<Check>, Error> {
         let flagged = CheckAnswer::ALL.into_iter().filter(|answer| answer.is_flagged());
         let flagged = Json(flagged.map(CheckAnswer::as_str).collect::<Vec<_>>());
-        let questions = filter.question.map_or(Question::ALL.to_vec(), |question| vec![question]);
+        let questions = filter.question.map_or(Question::CHECKS.to_vec(), |question| vec![question]);
         let questions = Json(questions.into_iter().map(Question::as_str).collect::<Vec<_>>());
         let before = before.unwrap_or(i64::MAX);
         // The ids come from the index alone. The plus signs keep SQLite from going through the rows in their order.

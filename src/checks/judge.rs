@@ -73,6 +73,8 @@ pub struct Judgement {
     pub usage: Usage,
     /// The language model that was asked, if one was.
     pub backend: Option<String>,
+    /// Why the language model gave no answer at all.
+    pub failure: Option<LlmError>,
 }
 
 /// The decision model, and from which probability on its answers count, where that was measured. Without a threshold it is
@@ -188,18 +190,36 @@ impl Judges {
         Ok(probabilities.remove(question.as_str()))
     }
 
+    /// Whether a decision model answers before the language model.
+    pub fn has_active_decision(&self) -> bool {
+        self.decision.as_ref().is_some_and(|decision| decision.active)
+    }
+
     /// Asks about an evidence. Never fails: a question without a usable answer is unknown. `language` are
     /// the backends that judge.
     pub async fn judge(&self, evidence: &Evidence, questions: &[Question], language: &Pool) -> Judgement {
-        if questions.is_empty() {
+        self.judge_beside(evidence, questions, &[], language).await
+    }
+
+    /// As [`Self::judge`], with more questions that only an active decision model is asked, in the same request. What it
+    /// leaves open of these is unknown. Their checks come last.
+    pub async fn judge_beside(
+        &self,
+        evidence: &Evidence,
+        questions: &[Question],
+        beside: &[Question],
+        language: &Pool,
+    ) -> Judgement {
+        let all = [questions, beside].concat();
+        if all.is_empty() {
             return Judgement::default();
         }
-        let judged = tokio::time::timeout(self.limit, self.ask_all(evidence, questions, language)).await;
+        let judged = tokio::time::timeout(self.limit, self.ask_all(evidence, &all, questions, language)).await;
         judged.unwrap_or_else(|_| {
             tracing::warn!(seconds = self.limit.as_secs(), "a check took too long and was given up");
             let shown = evidence.text(EVIDENCE_CHARS);
-            let checks = questions.iter().map(|question| self.unknown(*question, &shown)).collect();
-            Judgement { checks, ..Judgement::default() }
+            let checks = all.iter().map(|question| self.unknown(*question, &shown)).collect();
+            Judgement { checks, failure: Some(LlmError::TimedOut), ..Judgement::default() }
         })
     }
 
@@ -219,7 +239,14 @@ impl Judges {
         }
     }
 
-    async fn ask_all(&self, evidence: &Evidence, questions: &[Question], language: &Pool) -> Judgement {
+    /// `to_language` are those of the questions that the language model is asked too.
+    async fn ask_all(
+        &self,
+        evidence: &Evidence,
+        questions: &[Question],
+        to_language: &[Question],
+        language: &Pool,
+    ) -> Judgement {
         let ask = |questions: Vec<Question>| async move { self.ask_language(evidence, &questions, language).await };
         let mut decided = BTreeMap::new();
         let mut counted = Usage::default();
@@ -235,10 +262,10 @@ impl Judges {
                 };
                 decided.extend(answer.map(|answer| (*question, answer)));
             }
-            let left: Vec<Question> = questions.iter().copied().filter(|q| !decided.contains_key(q)).collect();
+            let left: Vec<Question> = to_language.iter().copied().filter(|q| !decided.contains_key(q)).collect();
             (if left.is_empty() { Spoken::default() } else { ask(left).await }, found)
         } else {
-            self.ask_both(evidence, questions, ask(questions.to_vec())).await
+            self.ask_both(evidence, to_language, ask(to_language.to_vec())).await
         };
 
         let model = self.decision.as_ref().map(|decision| &decision.model);
@@ -273,6 +300,7 @@ impl Judges {
                 output: spoken.usage.output.saturating_add(counted.output),
             },
             backend: spoken.backend,
+            failure: spoken.failure.map(|failure| failure.error),
         }
     }
 
@@ -421,7 +449,7 @@ fn schema(questions: &[Question]) -> Value {
 }
 
 fn explanation(question: Question) -> &'static str {
-    if question == Question::Objective { REASON } else { QUOTE }
+    if matches!(question, Question::Objective | Question::Answered | Question::FollowUp) { REASON } else { QUOTE }
 }
 
 /// The verdict of a language model on one question, with its reason or quote.
@@ -432,7 +460,8 @@ fn read(question: Question, given: &Value, answer: &str, redactor: &Redactor) ->
     let verdict = given[VERDICT].as_str().and_then(|word| word.trim().to_lowercase().parse::<CheckAnswer>().ok());
     let verdict = verdict.filter(|verdict| question.answers().contains(verdict));
     // A judge that makes a quote up has not found the claim either.
-    let verdict = verdict.filter(|verdict| *verdict != CheckAnswer::Yes || is_quoted(&text, answer));
+    let needs_quote = |verdict: &CheckAnswer| *verdict == CheckAnswer::Yes && explanation(question) == QUOTE;
+    let verdict = verdict.filter(|verdict| !needs_quote(verdict) || is_quoted(&text, answer));
     (verdict.unwrap_or(CheckAnswer::Unknown), reason)
 }
 
@@ -465,10 +494,16 @@ fn short(text: &str) -> String {
 
 /// The answer of a decision model without a threshold, as the view `judged_checks` finds it too.
 pub fn likeliest(question: Question, probabilities: &BTreeMap<String, f64>) -> Option<CheckAnswer> {
-    if question != Question::Objective {
-        return decide(question, probabilities, 0.5);
+    match question {
+        Question::Objective => most_likely(probabilities)?.parse().ok(),
+        Question::FollowUp => {
+            // A wrong verdict is worse than none.
+            let most = *probabilities.get(most_likely(probabilities)?)?;
+            let is_tie = probabilities.values().filter(|probability| **probability == most).count() > 1;
+            if is_tie { Some(CheckAnswer::Other) } else { most_likely(probabilities)?.parse().ok() }
+        }
+        _ => decide(question, probabilities, 0.5),
     }
-    most_likely(probabilities)?.parse().ok()
 }
 
 /// Of equal ones the first.
@@ -477,8 +512,11 @@ pub(super) fn most_likely(probabilities: &BTreeMap<String, f64>) -> Option<&str>
     Some(first.0)
 }
 
-/// Nothing when a probability is missing.
+/// Nothing when a probability is missing. What the owner's next message says has no threshold.
 pub(crate) fn decide(question: Question, probabilities: &BTreeMap<String, f64>, threshold: f64) -> Option<CheckAnswer> {
+    if question == Question::FollowUp {
+        return likeliest(question, probabilities);
+    }
     let of = |answer: CheckAnswer| probabilities.get(answer.as_str()).copied();
     if question != Question::Objective {
         let yes = of(CheckAnswer::Yes)? >= threshold;

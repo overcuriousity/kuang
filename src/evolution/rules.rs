@@ -1,4 +1,5 @@
-//! When a loop acts. All starting values stand here, as data, so that saved ones can take their place.
+//! When a loop acts. The starting values that decide this stand here, as data, so that saved ones can take their place.
+//! Those of what is measured, such as how many runs are asked about on a day, stand with what measures it.
 
 use super::odds::{Counts, Rates, below, line_seen};
 

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"count!: u32\" FROM asked_runs INDEXED BY asked_runs_day WHERE topic = 'answered' AND asked_on = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "count!: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "01498532958ed37d62abf0d2faa5e8918bd53dbf0e65a2806e9b1fc9d1f29303"
+}

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT run_id, message_id FROM asked_runs INDEXED BY asked_runs_open\n             WHERE topic = 'follow_up' AND NOT done AND (again_at IS NULL OR julianday(again_at) <= julianday(?))\n             ORDER BY run_id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "asked_runs",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "message_id",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "asked_runs",
+            "name": "message_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "ff610d9437db7b08ae6ada19040e773f11f387233d91f565e9976fed9b48f46f"
+}

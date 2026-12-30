@@ -34,7 +34,9 @@ UPDATE runs SET verdict_source = CASE WHEN EXISTS (SELECT 1 FROM verdicts WHERE 
 -- The reason of the judge belongs to its own verdict. Without any verdict it is the one why there is none.
 DROP VIEW worker_reasons;
 CREATE VIEW worker_reasons AS
-  SELECT w.run_id, CASE WHEN r.verdict_source IS NULL OR r.verdict_source = 'model' THEN w.reason END AS reason
+  SELECT w.run_id, CASE WHEN r.verdict_source IS NULL
+                          OR r.verdict = (SELECT verdict FROM verdicts WHERE run_id = w.run_id AND source = 'model')
+                        THEN w.reason END AS reason
   FROM workers w JOIN runs r ON r.id = w.run_id;
 
 ALTER TABLE shown ADD COLUMN withheld INTEGER NOT NULL DEFAULT 0;
@@ -44,7 +46,22 @@ CREATE TABLE effects (           -- what a run did with what it was shown
   PRIMARY KEY (kind, item, run_id)) WITHOUT ROWID;
 CREATE TABLE asked_runs (        -- so that nothing is asked twice, also when the answer was unusable
   run_id INTEGER NOT NULL REFERENCES runs(id), topic TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
-  done INTEGER NOT NULL DEFAULT 0, again_at TEXT, PRIMARY KEY (topic, run_id)) WITHOUT ROWID;
+  done INTEGER NOT NULL DEFAULT 0, again_at TEXT,
+  message_id INTEGER REFERENCES messages(id),   -- the follow-up that it is about
+  asked_on TEXT,                 -- the UTC day on which the librarian last asked
+  PRIMARY KEY (topic, run_id)) WITHOUT ROWID;
+-- What is still to be asked, and how much was asked on a day, without reading what is done.
+CREATE INDEX asked_runs_open ON asked_runs(topic, run_id) WHERE NOT done;
+CREATE INDEX asked_runs_day ON asked_runs(topic, asked_on) WHERE asked_on IS NOT NULL;
+CREATE INDEX asked_runs_message ON asked_runs(message_id) WHERE message_id IS NOT NULL;
+-- A chat run that has ended well waits to be asked whether its answer does what was asked for. One that was asked in its
+-- check is there already.
+CREATE TRIGGER runs_answered AFTER UPDATE OF status ON runs
+  WHEN NEW.status = 'done' AND OLD.status <> 'done' AND NEW.kind = 'chat'
+BEGIN INSERT OR IGNORE INTO asked_runs (run_id, topic) VALUES (NEW.id, 'answered'); END;
+-- Up to which message it is known what it follows. Those from before are not looked at.
+CREATE TABLE followed (last_message INTEGER NOT NULL);
+INSERT INTO followed SELECT COALESCE(MAX(id), 0) FROM messages;
 CREATE TABLE judge_rates (
   judge TEXT NOT NULL, question TEXT NOT NULL, wording TEXT NOT NULL,
   good_accepted REAL NOT NULL, good REAL NOT NULL, bad_caught REAL NOT NULL, bad REAL NOT NULL,

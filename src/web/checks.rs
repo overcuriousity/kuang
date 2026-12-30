@@ -170,6 +170,8 @@ pub(super) fn label(question: Question) -> &'static str {
         Question::ClaimedFile => "Claims a sent file",
         Question::EmptyPromise => "Promises something for now",
         Question::Objective => "Objective of a worker",
+        Question::Answered => "Does what was asked",
+        Question::FollowUp => "What you wrote next",
     }
 }
 
@@ -184,6 +186,8 @@ fn asks(question: Question) -> &'static str {
         Question::ClaimedFile => "Does the answer say that you were given a file, although none was sent?",
         Question::EmptyPromise => "Does the answer say that something will be done now, although nothing was?",
         Question::Objective => "Did the worker reach its objective?",
+        Question::Answered => "Does the answer do what the last message asked for?",
+        Question::FollowUp => "What does the next message say of the answer?",
     }
 }
 
@@ -194,6 +198,10 @@ pub(super) fn in_words(answer: CheckAnswer) -> &'static str {
         CheckAnswer::Met => "Goal reached",
         CheckAnswer::NotMet => "Goal not reached",
         CheckAnswer::Blocked => "Blocked",
+        CheckAnswer::Accepts => "Accepts it",
+        CheckAnswer::Corrects => "Corrects it",
+        CheckAnswer::Repeats => "Asks again",
+        CheckAnswer::Other => "Something else",
         CheckAnswer::Unknown => "No usable answer",
     }
 }
@@ -213,9 +221,13 @@ pub(super) fn marked(question: Question, answer: CheckAnswer, mark: Option<Check
 /// A symbol and a word.
 fn state(answer: CheckAnswer) -> Html {
     let (kind, icon) = match answer {
-        CheckAnswer::Yes | CheckAnswer::NotMet | CheckAnswer::Blocked => ("warning", Icon::Warning),
-        CheckAnswer::No | CheckAnswer::Met => ("success", Icon::Success),
-        CheckAnswer::Unknown => ("info", Icon::Info),
+        CheckAnswer::Yes
+        | CheckAnswer::NotMet
+        | CheckAnswer::Blocked
+        | CheckAnswer::Corrects
+        | CheckAnswer::Repeats => ("warning", Icon::Warning),
+        CheckAnswer::No | CheckAnswer::Met | CheckAnswer::Accepts => ("success", Icon::Success),
+        CheckAnswer::Other | CheckAnswer::Unknown => ("info", Icon::Info),
     };
     let (icon, word) = (icon.sized(IconSize::Row), in_words(answer));
     Html::raw(format!("<span class=\"oc-status oc-status--{kind}\">{icon}<span>{word}</span></span>"))
@@ -265,7 +277,7 @@ fn counted(counts: &[CheckCount]) -> Vec<Count> {
             agreed: part(sum(|count| count.agreed), sum(|count| count.compared)),
         })
     };
-    Question::ALL.into_iter().filter_map(of).collect()
+    Question::CHECKS.into_iter().filter_map(of).collect()
 }
 
 fn decision(model: DecisionModel) -> Facts {
@@ -317,7 +329,7 @@ async fn checks(
     let asked = Asked { marked: String::new(), before: written(before), ..asked };
     let page_from = |before: String| Asked { before, ..asked.clone() }.address();
     let named = |question: Question| (question.to_string(), label(question).to_owned());
-    let questions = std::iter::once((String::new(), "All".to_owned())).chain(Question::ALL.map(named));
+    let questions = std::iter::once((String::new(), "All".to_owned())).chain(Question::CHECKS.map(named));
     let kinds = KINDS.iter().map(|(name, text, _)| ((*name).to_owned(), (*text).to_owned()));
     let settings = &st.settings.checks;
     let body = Html::render(&ChecksPage {
