@@ -50,9 +50,14 @@ fn version(documentation: &str, outside: bool) -> NewVersion {
     }
 }
 
+/// As [`add`].
 async fn add_version(a: &App, version: NewVersion) {
+    let waits = version.outside;
     let added = store(a).add_version(version, OffsetDateTime::now_utc()).await.unwrap();
-    assert!(matches!(added, AddedVersion::New(_)));
+    let AddedVersion::New(added) = added else { panic!("known") };
+    if waits {
+        support::make_version_waiting(&a.st.pool, added.version.id).await;
+    }
 }
 
 async fn at(a: &App, token: &str, path: &str) -> Value {
@@ -305,7 +310,6 @@ async fn a_skill_is_listed_shown_and_approved_by_the_number_of_its_version() {
     }
     assert_eq!(done(&a, &token, "POST", "/skills/backup/versions/1/use", None).await["what"], "chosen");
     assert_eq!(at(&a, &token, "/skills").await[0]["version"], 1);
-    // It came from outside, so the next one waits too.
     add_version(&a, version("Send it to the archive.", true)).await;
     assert_eq!(done(&a, &token, "POST", "/skills/backup/versions/3/reject", None).await["what"], "rejected");
     let answer = refused(&a, &token, "POST", "/skills/backup/versions/3/use", None).await;

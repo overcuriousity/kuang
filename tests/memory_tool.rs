@@ -17,8 +17,8 @@ use kuang::store::{
     NewMessage, NewTask, NewWorker, Origin, Parent, Role, Run, RunStatus, Spawned, StepStatus, TaskMode,
 };
 use kuang::tools::path::{Event, marked};
-use serde_json::{Map, Value, json};
-use support::engine::{Fixture, calls, engine, engine_with, until};
+use serde_json::{Value, json};
+use support::engine::{Fixture, calls, engine, engine_with, judged_by, until};
 use support::model_server::{ModelServer, Reply};
 use support::path::KEY;
 use support::tools::Site;
@@ -143,25 +143,6 @@ async fn worker(f: &Fixture, parent: &Run, profile: &str) -> Run {
     assert!(f.store.store.hand_over(parent.id).await.unwrap());
     f.store.store.settle(OffsetDateTime::now_utc(), &WorkerTexts::default()).await.unwrap();
     f.store.store.run(run).await.unwrap()
-}
-
-/// Has a server of its own as the judge, which answers every question with this. Nothing is an answer that nobody can use.
-async fn judged_by(answer: Option<&'static str>) -> (Fixture, ModelServer) {
-    let judge = ModelServer::start().await;
-    judge.follow_with(move |request| {
-        let answers = request["response_format"]["json_schema"]["schema"]["properties"].as_object().unwrap();
-        let answers: Value = answers.keys().map(|name| (name.clone(), answer.into())).collect::<Map<_, _>>().into();
-        (Duration::ZERO, Reply::Text(answers.to_string()))
-    });
-    let url = judge.url();
-    let f = engine_with(|settings| {
-        let mut backend = settings.backends[0].clone();
-        (backend.name, backend.model, backend.base_url) = ("judge".into(), "small".into(), Some(url));
-        settings.backends.push(backend);
-        settings.roles.checks = vec!["judge".into()];
-    })
-    .await;
-    (f, judge)
 }
 
 /// What a judge was shown.

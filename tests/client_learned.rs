@@ -115,9 +115,14 @@ impl Setup {
         self.store.memory(id).await.unwrap().unwrap().state
     }
 
+    /// As [`Setup::add`].
     async fn add_version(&self, version: NewVersion) {
+        let waits = version.outside;
         let added = self.store.add_version(version, OffsetDateTime::now_utc()).await.unwrap();
-        assert!(matches!(added, AddedVersion::New(_)));
+        let AddedVersion::New(added) = added else { panic!("known") };
+        if waits {
+            support::make_version_waiting(&self.app.st.pool, added.version.id).await;
+        }
     }
 
     async fn in_use(&self) -> Option<u32> {

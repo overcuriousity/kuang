@@ -1,17 +1,18 @@
 //! The tool `skill`: procedures that a model saves once they have worked, and reads before it does the same again.
 //!
-//! What is read is text that the model is meant to follow, and not marked as outside content. So it is given nothing but
-//! the version in use, which is never one that still waits for the owner.
+//! What is read is text that the model is meant to follow, and not marked as outside content. So a judge is asked before
+//! a version is saved while such content is in view: it could be what that wants done.
 
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
 use crate::engine::prompt::SkillList;
-use crate::error::Error;
 use crate::memory::valid::{self, SkillText};
+use crate::store::decisions::About;
 use crate::store::memories::{Asked as AskedBy, Source};
-use crate::store::skills::{AddedVersion, NewVersion, Skill, SkillVersion, VersionState, Versioned, WhyItWaits};
+use crate::store::skills::{AddedVersion, NewVersion, Skill, SkillVersion, VersionState, Versioned};
 use crate::tools::path::{without_headings, without_marks};
+use crate::tools::planted::PLANTED;
 use crate::tools::{Caller, Refusal, ToolOutput, Toolbox, text_arg};
 
 const NOT_POSSIBLE: &str = "The skills cannot be reached because of an internal error; try again later.";
@@ -60,6 +61,18 @@ impl Toolbox {
     }
 
     async fn save_skill(&self, text: SkillText, caller: Caller<'_>) -> Result<String, Refusal> {
+        let judged = if caller.outside {
+            let whole =
+                format!("{}: {}\n{}", text.name, text.summary.as_deref().unwrap_or_default(), text.documentation);
+            self.is_planted(&whole, &self.view(caller.run).await?, caller).await
+        } else {
+            None
+        };
+        let now = OffsetDateTime::now_utc();
+        if let Some(judged) = judged.as_ref().filter(|judged| judged.decided.is_yes()) {
+            self.store.save_decision(judged, About::Skill(None), Some(caller.run), now).await?;
+            return Err(PLANTED.into());
+        }
         let SkillText { name, summary, documentation } = text;
         let version = NewVersion {
             name,
@@ -69,19 +82,10 @@ impl Toolbox {
             outside: caller.outside,
             asked: Some(AskedBy { run: caller.run, message: caller.message, call: caller.call.to_owned() }),
         };
-        Ok(match self.store.add_version(version, OffsetDateTime::now_utc()).await? {
-            AddedVersion::New(saved) => self.saved_skill(&saved).await?,
-            AddedVersion::Known(Versioned { skill, version }) if version.state == VersionState::Waiting => format!(
-                "Version {} of the skill {} says that already and waits for the owner's approval.",
-                version.version, skill.name
-            ),
+        Ok(match self.store.add_judged_version(version, judged.as_ref(), now).await? {
+            AddedVersion::New(version) => saved(&version),
             AddedVersion::Known(Versioned { skill, .. }) => format!("The skill {} says that already.", skill.name),
         })
-    }
-
-    /// The answer to a call that has saved this version, also when it is made again.
-    pub(super) async fn saved_skill(&self, saved: &Versioned) -> Result<String, Error> {
-        Ok(self::saved(saved, self.store.why_it_waits(saved).await?))
     }
 
     async fn read_skill(&self, name: &str, run: i64) -> Result<String, Refusal> {
@@ -112,26 +116,14 @@ impl Toolbox {
     }
 }
 
-fn saved(Versioned { skill, version }: &Versioned, why: WhyItWaits) -> String {
+/// The answer to a call that has saved this version, also when it is made again.
+pub(super) fn saved(Versioned { skill, version }: &Versioned) -> String {
     let (name, number) = (&skill.name, version.version);
     let in_use = skill.current.as_ref().filter(|_| skill.is_active());
     match version.state {
+        // From before an update.
         VersionState::Waiting => {
-            let why = match why {
-                WhyItWaits::InUseFromOutside => "the version in use was written with outside content in view",
-                WhyItWaits::ReadFromOutside => {
-                    "a skill that was written with outside content in view was read in this conversation"
-                }
-                WhyItWaits::Outside => "outside content is in view",
-                WhyItWaits::InUseOfOwner => "the owner wrote the version in use",
-                WhyItWaits::Draft | WhyItWaits::TakenBack => "the owner has not approved it",
-            };
-            let stays = in_use.map(|current| format!(" Version {} stays in use.", current.version));
-            format!(
-                "Version {number} of the skill {name} waits for the owner's approval on the page Skills, because \
-                 {why}.{}",
-                stays.unwrap_or_default()
-            )
+            format!("Version {number} of the skill {name} waits for the owner's approval on the page Skills.")
         }
         VersionState::Approved if in_use.is_some_and(|current| current.id == version.id) => {
             format!("Saved as version {number} of the skill {name}.")

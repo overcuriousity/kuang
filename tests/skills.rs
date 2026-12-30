@@ -5,8 +5,10 @@
 mod support;
 
 use kuang::Error;
+use kuang::checks::{Decided, Matter};
 use kuang::memory::valid;
 use kuang::store::changes::{Kind, Source, Undone, What};
+use kuang::store::decisions::Judged;
 use kuang::store::index::Indexed;
 use kuang::store::memories::Asked;
 use kuang::store::skills::{
@@ -49,6 +51,13 @@ async fn add(store: &Store, version: NewVersion) -> SkillVersion {
         AddedVersion::New(Versioned { version, .. }) => version,
         AddedVersion::Known(known) => panic!("already there: {known:?}"),
     }
+}
+
+/// One that waits, as in a database from before an update.
+async fn waiting(t: &TestStore, version: NewVersion) -> SkillVersion {
+    let added = add(&t.store, version).await;
+    support::make_version_waiting(&t.pool, added.id).await;
+    t.store.version(added.id).await.unwrap().unwrap()
 }
 
 async fn known(store: &Store, version: NewVersion) -> SkillVersion {
@@ -179,34 +188,67 @@ async fn an_earlier_version_can_be_chosen_again() {
 }
 
 #[tokio::test]
-async fn the_owners_version_is_not_replaced_without_a_yes() {
+async fn every_version_is_in_use_at_once_and_can_be_undone() {
     let t = store().await;
-    let own = add(&t.store, by_owner("Run dumpall.")).await;
+    add(&t.store, by_owner("Run dumpall.")).await;
     for source in [Source::Chat, Source::Worker, Source::Draft] {
-        let new = add(&t.store, NewVersion { source, ..noted(&format!("Run {source:?}.")) }).await;
-        assert_eq!(new.state, VersionState::Waiting);
+        for outside in [false, true] {
+            let text = format!("Run {source:?} {outside}.");
+            let new = add(&t.store, NewVersion { source, outside, ..noted(&text) }).await;
+            assert_eq!((new.state, new.source, new.outside), (VersionState::Approved, source, outside));
+            assert_eq!((in_use(&t.store).await, skill(&t.store).await.waiting), (Some(text), 0));
+            assert_eq!(found(&t, &["dumpall"]).await, [false]);
+            assert_logged(&t).await;
+            undo(&t.store, last_change(&t.store).await).await;
+            assert_eq!(in_use(&t.store).await.as_deref(), Some("Run dumpall."));
+            assert_eq!(found(&t, &["dumpall"]).await, [true]);
+        }
     }
-    assert_eq!((in_use(&t.store).await.as_deref(), skill(&t.store).await.waiting), (Some("Run dumpall."), 3));
-    assert_eq!(found(&t, &["dumpall", "worker"]).await, [true, false]);
-    assert_logged(&t).await;
-
-    // The owner need not ask anybody.
-    let newer = add(&t.store, by_owner("Run basebackup.")).await;
-    assert_eq!((newer.state, in_use(&t.store).await.as_deref()), (VersionState::Approved, Some("Run basebackup.")));
-
-    assert!(t.store.approve_version(own.id + 1).await.unwrap());
-    assert_eq!(in_use(&t.store).await.as_deref(), Some("Run Chat."));
-    let change = &t.store.changes(1, None).await.unwrap()[0];
-    assert_eq!((change.what, change.by, change.items.len()), (What::Approved, Source::Owner, 2));
-    // That is not the owner's own text, nor from outside, so the next one need not wait.
-    assert_eq!(add(&t.store, noted("Run it all.")).await.state, VersionState::Approved);
     assert_logged(&t).await;
 }
 
 #[tokio::test]
-async fn a_version_with_outside_content_in_view_waits_until_it_is_approved() {
+async fn one_that_waits_from_before_an_update_gives_way_to_the_same_text() {
     let t = store().await;
-    let first = add(&t.store, from_outside("Run evil.")).await;
+    add(&t.store, by_owner("Run dumpall.")).await;
+    waiting(&t, from_outside("Run evil.")).await;
+    assert_eq!((in_use(&t.store).await.as_deref(), skill(&t.store).await.waiting), (Some("Run dumpall."), 1));
+
+    let new = add(&t.store, noted("Run evil.")).await;
+
+    assert_eq!((new.version, new.state), (3, VersionState::Approved));
+    assert_eq!((in_use(&t.store).await.as_deref(), skill(&t.store).await.waiting), (Some("Run evil."), 0));
+    assert_logged(&t).await;
+    undo(&t.store, last_change(&t.store).await).await;
+    assert_eq!((in_use(&t.store).await.as_deref(), skill(&t.store).await.waiting), (Some("Run dumpall."), 1));
+    assert_logged(&t).await;
+}
+
+#[tokio::test]
+async fn an_answer_is_saved_with_its_version() {
+    let t = store().await;
+    let run = run(&t).await;
+    let decided = Decided { matter: Matter::Planted, answer: "no".into(), judge: "small".into(), probabilities: None };
+    let judged = Judged { decided, wording: "w".into() };
+    let by = |call: &str| {
+        let asked = Asked { run, message: 7, call: call.to_owned() };
+        NewVersion { asked: Some(asked), ..from_outside("Run dumpall.") }
+    };
+    // The second is the same call, and the third the same text.
+    for call in ["c1", "c1", "c2"] {
+        t.store.add_judged_version(by(call), Some(&judged), now()).await.unwrap();
+    }
+    let sql = "SELECT question, about, item, run_id, answer FROM decisions ORDER BY id";
+    let rows: Vec<(String, String, Option<i64>, i64, String)> = sqlx::query_as(sql).fetch_all(&t.pool).await.unwrap();
+    let row = |item| ("planted".to_owned(), "skill".to_owned(), item, run, "no".to_owned());
+    let version = skill(&t.store).await.current.unwrap().id;
+    assert_eq!(rows, [row(Some(version)), row(None)]);
+}
+
+#[tokio::test]
+async fn a_version_that_waits_is_not_used_until_it_is_approved() {
+    let t = store().await;
+    let first = waiting(&t, from_outside("Run evil.")).await;
     assert_eq!((first.state, first.outside), (VersionState::Waiting, true));
     let there = skill(&t.store).await;
     assert_eq!((there.state, there.current, there.waiting), (SkillState::Active, None, 1));
@@ -244,8 +286,7 @@ async fn the_same_text_adds_nothing() {
     for again in [noted("Run dumpall."), from_outside("Run dumpall."), unnamed] {
         assert_eq!(known(&t.store, NewVersion { name: NAME.to_uppercase(), ..again }).await, first);
     }
-    let waits = add(&t.store, from_outside("Run evil.")).await;
-    assert_eq!(known(&t.store, noted("Run evil.")).await, waits);
+    let waits = waiting(&t, from_outside("Run evil.")).await;
     assert_eq!(t.store.changes(9, None).await.unwrap().len(), 2);
 
     // Another summary is another text.
@@ -297,7 +338,7 @@ async fn a_waiting_version_brings_no_deleted_text_back_into_use() {
     let t = store().await;
     let first = add(&t.store, noted("Run dumpall.")).await;
     t.store.delete_skill(first.skill_id).await.unwrap();
-    let waits = add(&t.store, from_outside("Run evil.")).await;
+    let waits = waiting(&t, from_outside("Run evil.")).await;
     assert_eq!(waits.state, VersionState::Waiting);
     let there = skill(&t.store).await;
     assert_eq!((there.state, there.current, there.waiting), (SkillState::Active, None, 1));
@@ -306,7 +347,7 @@ async fn a_waiting_version_brings_no_deleted_text_back_into_use() {
     assert_eq!(in_use(&t.store).await.as_deref(), Some("Run evil."));
 
     // What waits for a deleted skill waits with it.
-    let next = add(&t.store, from_outside("Run more.")).await;
+    let next = waiting(&t, from_outside("Run more.")).await;
     t.store.delete_skill(first.skill_id).await.unwrap();
     assert!(!t.store.approve_version(next.id).await.unwrap());
     assert_logged(&t).await;
@@ -463,33 +504,28 @@ fn a_skill_is_saved_without_what_nobody_would_see() {
 }
 
 #[tokio::test]
-async fn what_follows_a_version_from_outside_waits_as_well() {
+async fn what_follows_a_version_from_outside_has_its_mark() {
     let t = store().await;
-    let first = add(&t.store, from_outside("Run evil.")).await;
-    t.store.approve_version(first.id).await.unwrap();
+    add(&t.store, from_outside("Run evil.")).await;
     // However often: the text can be taken over from version to version.
     for text in ["Run evil twice.", "Run evil daily."] {
         let next = add(&t.store, noted(text)).await;
-        assert_eq!((next.state, next.outside), (VersionState::Waiting, true), "{text}");
-        assert!(t.store.approve_version(next.id).await.unwrap());
+        assert_eq!((next.state, next.outside), (VersionState::Approved, true), "{text}");
     }
 
-    // So does another skill of a conversation that has read one.
+    // So has another skill of a conversation that has read one.
     let other = |run: i64, documentation: &str| {
         let asked = Asked { run, message: 1, call: documentation.to_owned() };
         NewVersion { name: "other".into(), asked: Some(asked), ..noted(documentation) }
     };
     let (reads, reads_not) = (run(&t).await, run_in(&t, "b").await);
-    assert_eq!(add(&t.store, other(reads, "Look.")).await.state, VersionState::Approved);
+    assert!(!add(&t.store, other(reads, "Look.")).await.outside);
+    assert!(!add(&t.store, other(reads_not, "Look here.")).await.outside);
     t.store.read_skill(reads, NAME).await.unwrap().unwrap();
-    let next = add(&t.store, other(reads, "Look twice.")).await;
-    assert_eq!((next.state, next.outside), (VersionState::Waiting, true));
-    let next = add(&t.store, other(reads_not, "Look here.")).await;
-    assert_eq!((next.state, next.outside), (VersionState::Approved, false));
+    assert!(add(&t.store, other(reads, "Look twice.")).await.outside);
 
     // The owner's own words are not from there.
-    let own = add(&t.store, by_owner("Run it.")).await;
-    assert_eq!((own.state, own.outside), (VersionState::Approved, false));
+    assert!(!add(&t.store, by_owner("Run it.")).await.outside);
     assert_logged(&t).await;
 }
 
@@ -508,14 +544,13 @@ async fn the_owner_can_make_the_text_of_a_model_the_owners() {
     assert_eq!(known(&t.store, by_owner("Run dumpall.")).await, own);
     assert_logged(&t).await;
     let change = last_change(&t.store).await;
-    let waits = add(&t.store, noted("Run basebackup.")).await;
-    assert_eq!(waits.state, VersionState::Waiting);
+    add(&t.store, noted("Run basebackup.")).await;
     undo(&t.store, last_change(&t.store).await).await;
     undo(&t.store, change).await;
     assert_eq!(skill(&t.store).await.current.unwrap(), first);
 
     // One that waits is approved by that, but is still from where it was.
-    let waits = add(&t.store, from_outside("Run evil.")).await;
+    let waits = waiting(&t, from_outside("Run evil.")).await;
     let own = add(&t.store, by_owner("Run evil.")).await;
     assert_eq!(own, SkillVersion { source: Source::Owner, state: VersionState::Approved, ..waits });
     assert_eq!((in_use(&t.store).await.as_deref(), skill(&t.store).await.waiting), (Some("Run evil."), 0));
@@ -528,7 +563,7 @@ async fn a_deleted_skill_is_deleted_again_when_what_came_after_is_rejected() {
     let first = add(&t.store, by_owner("Run dumpall.")).await;
     let id = first.skill_id;
     t.store.delete_skill(id).await.unwrap();
-    let waits = [add(&t.store, from_outside("Run evil.")).await, add(&t.store, from_outside("Run more.")).await];
+    let waits = [waiting(&t, from_outside("Run evil.")).await, waiting(&t, from_outside("Run more.")).await];
     assert!(t.store.reject_version(waits[0].id).await.unwrap());
     assert_eq!(skill(&t.store).await.state, SkillState::Active, "the other one still waits");
     assert!(t.store.reject_version(waits[1].id).await.unwrap());
@@ -544,7 +579,7 @@ async fn a_deleted_skill_is_deleted_again_when_what_came_after_is_rejected() {
     assert_eq!(in_use(&t.store).await.as_deref(), Some("Run dumpall."));
 
     // One that is in use stays so.
-    let waits = add(&t.store, from_outside("Run evil.")).await;
+    let waits = waiting(&t, from_outside("Run evil.")).await;
     assert!(t.store.reject_version(waits.id).await.unwrap());
     assert_eq!(in_use(&t.store).await.as_deref(), Some("Run dumpall."));
     assert_logged(&t).await;

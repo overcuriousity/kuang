@@ -10,6 +10,7 @@ use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
 use super::changes::{Changed, Kind, NewChange, Source, WITH_OUTSIDE, What, record};
+use super::decisions::{self, About, Judged};
 use super::index::{Indexed, drop_words, set_words};
 use super::memories::Asked;
 use super::{Store, Verdict};
@@ -28,7 +29,7 @@ pub enum SkillState {
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum VersionState {
-    /// For the owner's approval. No model is given it.
+    /// For the owner's approval, from before an update: no version is made like this any more. No model is given it.
     Waiting,
     /// It is or was in use, or can be.
     Approved,
@@ -98,8 +99,18 @@ pub struct Versioned {
 pub enum AddedVersion {
     /// Also when the same call comes again, or when the text of a model has become the owner's.
     New(Versioned),
-    /// This one has the same text, and may be waiting. Something automatic is also given one that is no longer used.
+    /// This one has the same text. Something automatic is also given one that is not in use.
     Known(Versioned),
+}
+
+impl AddedVersion {
+    /// What an answer about it is saved with.
+    pub(super) fn about(&self) -> About {
+        match self {
+            Self::New(saved) => About::Skill(Some(saved.version.id)),
+            Self::Known(_) => About::Skill(None),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,19 +179,31 @@ struct VersionStanding {
 }
 
 impl Store {
-    /// Adds a version, and the skill if there is none of this name. It is in use at once, unless content from outside was
-    /// in view or went into the version in use or into one that the conversation has read, or the version in use is the
-    /// owner's, or it is a draft, which nobody has asked for: then it waits, and what is in use stays. Nothing is
-    /// added if the version in use has the same text; from the owner, that makes it the owner's. A deleted skill comes
-    /// back with the new version, but not with its earlier text.
+    /// Adds a version, which is in use at once, and the skill if there is none of this name. Nothing is added if the
+    /// version in use has the same text; from the owner, that makes it the owner's. A deleted skill comes back with the
+    /// new version, but not with its earlier text.
     pub async fn add_version(&self, version: NewVersion, now: OffsetDateTime) -> Result<AddedVersion, Error> {
+        self.add_judged_version(version, None, now).await
+    }
+
+    /// As [`Store::add_version`], with what a judge has said about it before.
+    pub async fn add_judged_version(
+        &self,
+        version: NewVersion,
+        judged: Option<&Judged>,
+        now: OffsetDateTime,
+    ) -> Result<AddedVersion, Error> {
         let mut tx = self.write().await?;
         if let Some(asked) = &version.asked
             && let Some(before) = saved_by(&mut tx, asked.run, asked.message, &asked.call).await?
         {
             return Ok(AddedVersion::New(before));
         }
+        let run = version.asked.as_ref().map(|asked| asked.run);
         let added = add(&mut tx, version, now).await?;
+        if let Some(Judged { decided, wording }) = judged {
+            decisions::save(&mut tx, decided, wording, added.about(), run, now).await?;
+        }
         tx.commit().await?;
         self.nudge_librarian();
         Ok(added)
@@ -447,7 +470,7 @@ pub(super) async fn add(
     } else if new.source.is_automatic() {
         // Nobody has asked for what was replaced, rejected or deleted to come back.
         versions.iter().find(same)
-    } else if is_active {
+    } else if is_active && new.source == Source::Owner {
         versions.iter().filter(|version| version.waits()).find(same)
     } else {
         None
@@ -459,7 +482,6 @@ pub(super) async fn add(
         return Ok(AddedVersion::Known(Versioned { skill, version: version.clone() }));
     }
 
-    let of_owner = in_use.as_ref().is_some_and(|version| version.source == Source::Owner);
     let follows_outside = in_use.as_ref().is_some_and(|version| version.outside)
         || match &new.asked {
             Some(asked) => has_read_outside(db, &[asked.run]).await?,
@@ -467,8 +489,7 @@ pub(super) async fn add(
         };
     // What a model writes after it has read such a text can be that text again. What the owner writes is the owner's.
     let outside = new.outside || new.source != Source::Owner && follows_outside;
-    let waits = new.source == Source::Draft || new.source != Source::Owner && (outside || of_owner);
-    let state = if waits { VersionState::Waiting } else { VersionState::Approved };
+    let state = VersionState::Approved;
     let id = match &there {
         Some(skill) => skill.id,
         None => insert_skill(db, &new.name, now).await?,
@@ -478,8 +499,7 @@ pub(super) async fn add(
         insert_version(db, id, number, &NewVersion { summary: Some(summary), outside, ..new.clone() }, state, now)
             .await?;
 
-    let version_id = if waits { in_use.map(|version| version.id) } else { Some(version) };
-    let after = Standing { state: SkillState::Active, version_id };
+    let after = Standing { state: SkillState::Active, version_id: Some(version) };
     let added = Changed {
         kind: Kind::Version,
         item: version,
@@ -487,6 +507,10 @@ pub(super) async fn add(
         after: written(VersionStanding { state, source: new.source })?,
     };
     let mut items = vec![added];
+    // There is nothing left for the owner to decide about one from before an update with the same text.
+    for waiting in versions.iter().filter(|version| is_active && version.waits()).filter(same) {
+        items.push(changed_version(waiting, VersionState::Approved, waiting.source)?);
+    }
     match &there {
         None => items.push(Changed { kind: Kind::Skill, item: id, before: None, after: written(after)? }),
         Some(skill) if skill.standing() != after => items.push(changed(skill, after)?),

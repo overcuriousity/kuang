@@ -207,8 +207,9 @@ impl Store {
 
     /// Saves what a model has learned from these runs, nothing or a skill, and that they are done with, all at once.
     ///
-    /// The skill waits for the owner. It is from outside if one of the runs was. One that the owner has deleted or
-    /// refused does not come back, and neither does its text under another name.
+    /// The skill is in use at once. It is from outside if one of the runs was. A skill of the same name stays as it is,
+    /// because the judge has said that this is another kind of work. One that the owner has deleted or refused does not
+    /// come back, and neither does its text under another name.
     pub async fn end_draft(
         &self,
         group: &Group,
@@ -282,13 +283,12 @@ async fn is_outside(db: &mut SqliteConnection, group: &Group) -> Result<bool, Er
     Ok(is_marked || has_read_outside(db, &group.runs.iter().map(|run| run.run).collect::<Vec<_>>()).await?)
 }
 
-/// Whether the owner has deleted the skill of this name or one with this text, or has refused each version of it or one
-/// with this text.
+/// Whether there is a skill of this name, which a draft neither changes nor brings back, or whether the owner has deleted
+/// one with this text or has refused the text.
 async fn is_refused(db: &mut SqliteConnection, text: &SkillText) -> Result<bool, Error> {
     Ok(sqlx::query_scalar!(
         r#"SELECT EXISTS (
-             SELECT 1 FROM skills s WHERE s.name = ?1 AND (s.state = 'deleted' OR s.version_id IS NULL
-               AND NOT EXISTS (SELECT 1 FROM skill_versions WHERE skill_id = s.id AND state = 'waiting')))
+             SELECT 1 FROM skills WHERE name = ?1)
              OR EXISTS (SELECT 1 FROM skill_versions v JOIN skills s ON s.id = v.skill_id
                         WHERE (s.state = 'deleted' OR v.state = 'rejected') AND v.documentation = ?2) AS "refused!: bool""#,
         text.name,

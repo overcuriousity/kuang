@@ -81,6 +81,39 @@ pub async fn make_waiting(pool: &sqlx::SqlitePool, memory: i64) {
     }
 }
 
+/// The same for the newest version of a skill: the one before it is in use again, if there is one. Nothing may have
+/// changed the skill since.
+pub async fn make_version_waiting(pool: &sqlx::SqlitePool, version: i64) {
+    let sql = "SELECT v.skill_id, c.change_id, c.before ->> 'state' = 'active', c.before ->> 'version_id'
+               FROM skill_versions v JOIN changed c ON c.kind = 'skill' AND c.item = v.skill_id
+               WHERE v.id = ? AND c.after ->> 'version_id' = v.id ORDER BY c.change_id DESC LIMIT 1";
+    let (skill, change, was_active, before): (i64, i64, Option<bool>, Option<i64>) =
+        sqlx::query_as(sql).bind(version).fetch_one(pool).await.unwrap();
+    let was_active = was_active.unwrap_or(false);
+    let before = before.filter(|_| was_active);
+    for sql in [
+        "UPDATE skill_versions SET state = 'waiting' WHERE id = ?",
+        "UPDATE changed SET after = json_set(after, '$.state', 'waiting') WHERE kind = 'version' AND item = ?",
+    ] {
+        sqlx::query(sql).bind(version).execute(pool).await.unwrap();
+    }
+    let sql = if was_active {
+        "DELETE FROM changed WHERE kind = 'skill' AND change_id = ?"
+    } else {
+        "UPDATE changed SET after = json_set(after, '$.version_id', NULL) WHERE kind = 'skill' AND change_id = ?"
+    };
+    sqlx::query(sql).bind(change).execute(pool).await.unwrap();
+    sqlx::query("UPDATE skills SET version_id = ? WHERE id = ?").bind(before).bind(skill).execute(pool).await.unwrap();
+    sqlx::query("DELETE FROM words_skills WHERE rowid = ?").bind(skill).execute(pool).await.unwrap();
+    let sql = "SELECT s.name || char(10) || v.summary || char(10) || v.documentation
+               FROM skills s JOIN skill_versions v ON v.id = s.version_id WHERE s.id = ?";
+    if let Some(text) = sqlx::query_scalar::<_, String>(sql).bind(skill).fetch_optional(pool).await.unwrap() {
+        let words = kuang::memory::words::indexed(&text);
+        let sql = "INSERT INTO words_skills (rowid, text) VALUES (?, ?)";
+        sqlx::query(sql).bind(skill).bind(words).execute(pool).await.unwrap();
+    }
+}
+
 /// A running app with a signed-out browser.
 pub async fn app() -> App {
     app_with(OcConfig::default(), |_| {}).await

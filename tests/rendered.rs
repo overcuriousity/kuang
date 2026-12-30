@@ -146,6 +146,9 @@ async fn every_rendered_page_passes_the_html_rules() {
         let AddedVersion::New(added) = store.add_version(version, OffsetDateTime::now_utc()).await.unwrap() else {
             panic!("known")
         };
+        if outside {
+            support::make_version_waiting(&a.st.pool, added.version.id).await;
+        }
         skill = added.skill.id;
     }
     store.look_up(judged, &[1], &[skill]).await.unwrap();

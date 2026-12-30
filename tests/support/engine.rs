@@ -20,7 +20,7 @@ use kuang::tools::path::{Envelope, Event, Events, ToolPath};
 use kuang::tools::redact::Redactor;
 use oc_kit::config::Secret;
 use oc_kit::identity::users::{self, User};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::broadcast::Receiver;
 use tokio_util::sync::CancellationToken;
 
@@ -354,4 +354,23 @@ pub fn reply(sent: Sent) -> String {
 pub fn failed(run: &Run) -> &str {
     assert_eq!(run.status, RunStatus::Failed);
     run.error.as_deref().unwrap()
+}
+
+/// Has a server of its own as the judge, which answers every question with this. Nothing is an answer that nobody can use.
+pub async fn judged_by(answer: Option<&'static str>) -> (Fixture, ModelServer) {
+    let judge = ModelServer::start().await;
+    judge.follow_with(move |request| {
+        let answers = request["response_format"]["json_schema"]["schema"]["properties"].as_object().unwrap();
+        let answers: Value = answers.keys().map(|name| (name.clone(), answer.into())).collect::<Map<_, _>>().into();
+        (Duration::ZERO, Reply::Text(answers.to_string()))
+    });
+    let url = judge.url();
+    let f = engine_with(|settings| {
+        let mut backend = settings.backends[0].clone();
+        (backend.name, backend.model, backend.base_url) = ("judge".into(), "small".into(), Some(url));
+        settings.backends.push(backend);
+        settings.roles.checks = vec!["judge".into()];
+    })
+    .await;
+    (f, judge)
 }

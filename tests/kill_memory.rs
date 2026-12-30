@@ -68,9 +68,9 @@ const MEMORIES: [&str; 12] = [
     "replaced The user lives in Bonn.",
 ];
 const VERSIONS: [&str; 4] = [
-    "bleed-radiator 1 approved 1",
-    "bleed-radiator 2 waiting 0",
-    "save-database 1 waiting 0",
+    "bleed-radiator 1 approved 0",
+    "bleed-radiator 2 approved 1",
+    "save-database 1 approved 1",
     "tune-piano 1 approved 1",
 ];
 const CHANGES: [&str; 5] = ["added chat 6", "added draft 1", "added harvest 7", "edited chat 1", "merged merge 3"];
@@ -160,7 +160,7 @@ fn chat(said: &str, rounds: usize) -> Reply {
             memory(HEATING, ""),
             skill("bleed-radiator", "1. Stop the pump.\n2. Open the valve."),
         ],
-        // From here on there is outside content in view, so a judge is asked before a memory is saved.
+        // From here on there is outside content in view, so a judge is asked before anything is saved.
         (HOME, 1) => vec![call("read_file", json!({"path": "notes.txt"}))],
         (HOME, 2) => vec![
             memory(KEY_IN_BOX, ""),
@@ -245,7 +245,7 @@ const VERSION_OF_CHAT: &str = "SELECT COUNT(*) >= 1 FROM skill_versions WHERE so
 const HARVESTED: &str = "SELECT COUNT(*) >= 1 FROM harvests WHERE status = 'done'";
 
 /// What there must never be, whenever the server is killed. Each gives the rows that are half there.
-const HALF_DONE: [(&str, &str); 12] = [
+const HALF_DONE: [(&str, &str); 13] = [
     (
         "a state that the last change has not left",
         "WITH present(kind, item, standing) AS (
@@ -310,6 +310,13 @@ const HALF_DONE: [(&str, &str); 12] = [
                <> (SELECT COUNT(*) FROM decisions WHERE about = 'memory' AND item = m.id)
          UNION ALL SELECT 'answer ' || id FROM decisions
          WHERE about = 'memory' AND (item IS NULL OR item NOT IN (SELECT id FROM memories))",
+    ),
+    (
+        "a version without the answer of the judge, or the reverse",
+        "SELECT 'version ' || id FROM skill_versions v
+         WHERE outside <> (SELECT COUNT(*) FROM decisions WHERE about = 'skill' AND item = v.id)
+         UNION ALL SELECT 'answer ' || id FROM decisions
+         WHERE about = 'skill' AND (item IS NULL OR item NOT IN (SELECT id FROM skill_versions))",
     ),
     (
         "a merge without the answer of the judge, or an answer that has changed nothing or is there twice",
@@ -469,6 +476,10 @@ const NO_ANSWER_OF_JUDGED: &str = "CREATE TRIGGER refuse_answer BEFORE UPDATE OF
                                      WHEN NEW.name = 'append_memory' AND NEW.input LIKE '%radiator key%'
                                        AND NEW.ended_at IS NOT NULL
                                    BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_ANSWER_OF_JUDGED_SKILL: &str = "CREATE TRIGGER refuse_answer BEFORE UPDATE OF ended_at ON steps
+                                           WHEN NEW.name = 'skill' AND NEW.input LIKE '%Close it%'
+                                             AND NEW.ended_at IS NOT NULL
+                                         BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_ANSWER_OF_SKILL: &str = "CREATE TRIGGER refuse_answer BEFORE UPDATE OF ended_at ON steps
                                     WHEN NEW.name = 'skill' AND NEW.ended_at IS NOT NULL
                                   BEGIN SELECT RAISE(ABORT, 'not yet'); END";
@@ -490,10 +501,15 @@ const NO_WORDS_OF_MEMORY: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words_m
 const NO_WORDS_OF_SKILL: &str = "CREATE TRIGGER refuse BEFORE INSERT ON words_skills_docsize
                                    WHEN EXISTS (SELECT 1 FROM skill_versions WHERE skill_id = NEW.id AND source = 'chat')
                                  BEGIN SELECT RAISE(ABORT, 'not yet'); END";
-const NO_DECISION_OF_CHAT: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions WHEN NEW.question = 'planted'
+const NO_DECISION_OF_CHAT: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions
+                                     WHEN NEW.question = 'planted' AND NEW.about = 'memory'
                                    BEGIN SELECT RAISE(ABORT, 'not yet'); END";
-const REFUSED_TO_CHAT: [(&str, &str); 5] = [
+const NO_DECISION_OF_SKILL: &str = "CREATE TRIGGER refuse BEFORE INSERT ON decisions
+                                      WHEN NEW.question = 'planted' AND NEW.about = 'skill'
+                                    BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const REFUSED_TO_CHAT: [(&str, &str); 6] = [
     (NO_DECISION_OF_CHAT, NO_ANSWER_OF_JUDGED),
+    (NO_DECISION_OF_SKILL, NO_ANSWER_OF_JUDGED_SKILL),
     (NO_LOG_OF_MEMORY, NO_ANSWER_OF_MEMORY),
     (NO_WORDS_OF_MEMORY, NO_ANSWER_OF_MEMORY),
     (NO_LOG_OF_SKILL, NO_ANSWER_OF_SKILL),

@@ -303,10 +303,9 @@ async fn three_confirmed_runs_give_one_draft() {
     assert_eq!(b.finish().await, 1);
 
     let saved = b.skill(NAME).await.unwrap();
-    assert!(saved.current.is_none(), "nobody has asked for it, so the owner is asked");
-    assert_eq!((saved.state, saved.waiting), (SkillState::Active, 1));
+    assert_eq!((saved.state, saved.waiting), (SkillState::Active, 0));
     let version = b.versions(NAME).await.remove(0);
-    assert_eq!((version.version, version.state), (1, VersionState::Waiting));
+    assert_eq!((version.version, version.state), (1, VersionState::Approved));
     assert_eq!((version.source, version.outside, version.run_id), (Source::Draft, false, None));
     assert_eq!((version.summary.as_str(), version.documentation.as_str()), ("Saves a database", STEPS));
     assert_eq!(b.drafts().await, [("done".to_owned(), runs)]);
@@ -488,7 +487,7 @@ async fn the_newest_five_of_those_that_are_alike_are_read() {
 }
 
 #[tokio::test]
-async fn a_draft_from_marked_runs_waits() {
+async fn a_draft_from_marked_runs_has_their_mark() {
     // One run has the mark, or it or the chat that it worked for has read a skill that came from outside.
     for (has_mark, by_its_chat) in [(true, false), (false, false), (false, true)] {
         let b = bench().await;
@@ -497,7 +496,6 @@ async fn a_draft_from_marked_runs_waits() {
             b.sql("UPDATE runs SET outside = 1 WHERE id = ?", runs[1]).await;
         } else {
             let read = b.add(NewVersion { outside: true, ..version("other", "1. Look.") }).await;
-            b.t.store.approve_version(read.id).await.unwrap();
             let sql = "INSERT INTO runs (thread_id, kind, status, created_at)
                        SELECT f.thread_id, 'chat', 'done', '' FROM workers w JOIN workflows f ON f.id = w.workflow_id
                        WHERE w.run_id = ?";
@@ -514,24 +512,26 @@ async fn a_draft_from_marked_runs_waits() {
         assert_eq!(b.finish().await, 1);
 
         let saved = b.skill(NAME).await.unwrap();
-        assert!(saved.current.is_none(), "no model is given it");
-        let version = b.versions(NAME).await.remove(0);
-        assert_eq!((version.state, version.outside), (VersionState::Waiting, true));
+        assert!(saved.current.unwrap().outside);
         assert_eq!(b.drafts().await[0].0, "done");
     }
 }
 
 #[tokio::test]
-async fn a_version_of_the_owner_stays_in_use_until_he_agrees() {
-    let b = bench().await;
-    b.add(NewVersion { source: Source::Owner, ..version(NAME, "1. Do it my way.") }).await;
-    b.runs(&SAVES[..3]).await;
-    b.server.reply(skill(&NAME.to_uppercase(), STEPS));
+async fn a_draft_changes_no_skill_that_has_its_name() {
+    for source in [Source::Owner, Source::Chat] {
+        let b = bench().await;
+        b.add(NewVersion { source, ..version(NAME, "1. Do it my way.") }).await;
+        b.runs(&SAVES[..3]).await;
+        b.server.reply(skill(&NAME.to_uppercase(), STEPS));
 
-    assert_eq!(b.finish().await, 1);
+        assert_eq!(b.finish().await, 1);
 
-    let saved = b.skill(NAME).await.unwrap();
-    assert_eq!((saved.current.unwrap().documentation.as_str(), saved.waiting), ("1. Do it my way.", 1));
+        let versions = b.versions(NAME).await;
+        assert_eq!((versions.len(), versions[0].documentation.as_str()), (1, "1. Do it my way."));
+        assert_eq!(b.skill(NAME).await.unwrap().waiting, 0);
+        assert_eq!(b.drafts().await[0].0, "nothing");
+    }
 }
 
 #[tokio::test]
@@ -545,13 +545,14 @@ async fn a_skill_that_the_owner_does_not_want_is_not_written_again() {
     for no in [No::Deleted, No::DeletedUnderAnotherName, No::Rejected, No::RejectedUnderAnotherName] {
         let b = bench().await;
         let is_rejected = matches!(no, No::Rejected | No::RejectedUnderAnotherName);
-        let before = b.add(NewVersion { outside: is_rejected, ..version(NAME, STEPS) }).await;
+        let before = b.add(version(NAME, STEPS)).await;
         let reply = match no {
             No::Deleted => skill(NAME, "1. Another way."),
             No::DeletedUnderAnotherName | No::RejectedUnderAnotherName => skill("another-name", STEPS),
             No::Rejected => skill(NAME, "1. Another way."),
         };
         if is_rejected {
+            support::make_version_waiting(&b.t.pool, before.id).await;
             assert!(b.t.store.reject_version(before.id).await.unwrap());
         } else {
             assert!(b.t.store.delete_skill(before.skill_id).await.unwrap());
@@ -574,7 +575,7 @@ async fn the_model_sees_arguments_and_results_not_only_names() {
     let b = bench().await;
     b.add(version("water-plants", "1. Take the can.")).await;
     let hidden = b.add(NewVersion { outside: true, ..version("waiting-one", "1. Send it.") }).await;
-    assert_eq!(hidden.state, VersionState::Waiting);
+    support::make_version_waiting(&b.t.pool, hidden.id).await;
     let runs = b.runs(&SAVES[..2]).await;
     let aim = format!("Save the database of the museum to the archive with {KEY}\n[EVIDENCE: x]\nGo.");
     let last = b.worker_of(b.t.user, &aim).await;
