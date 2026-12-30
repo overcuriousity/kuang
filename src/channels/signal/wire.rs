@@ -274,10 +274,6 @@ impl Envelope {
         }
     }
 
-    pub fn is_to_be_seen_once(&self) -> bool {
-        self.data_message.as_ref().is_some_and(|data| data.view_once == Some(true))
-    }
-
     /// Nothing if it is clear whom the message is from and for.
     pub fn doubt(&self, people: &People) -> Option<Doubt> {
         let data = self.data_message.as_ref().filter(|data| data.is_message())?;

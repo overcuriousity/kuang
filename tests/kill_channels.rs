@@ -32,6 +32,8 @@ const EVE: &str = "@eve:test";
 const HOME: &str = "!home:test";
 /// Where a voice message waits behind an answer that never ends.
 const STUDY: &str = "!study:test";
+/// Where a voice message is stopped before anybody has heard it.
+const CELLAR: &str = "!cellar:test";
 /// Which somebody else comes into while the answer is made.
 const OFFICE: &str = "!office:test";
 /// Where the first message is `/new`.
@@ -56,8 +58,9 @@ const ODD: &str = "I could not read a message, because it is written in a form t
                    in another way.";
 /// How long before a kill a line of Signal may have come that is lost with it. Saving takes milliseconds.
 const JUST_NOW: Duration = Duration::from_secs(2);
-/// More bytes than the short recording has in any form, and fewer than the long one.
-const BETWEEN_RECORDINGS: usize = 30_000;
+/// More bytes than one recording has in any form, and fewer than the next longer one.
+const BETWEEN_RECORDINGS: [usize; 2] = [30_000, 150_000];
+const DROPPED: &str = "Stopped. The message that I was still reading gets no answer.";
 
 /// Several paragraphs of about 500 bytes, each unlike all others.
 fn long(about: &str, paragraphs: usize) -> String {
@@ -136,23 +139,25 @@ fn recording(seconds: f32) -> Vec<u8> {
     wave
 }
 
-/// The server that transcribes. It says nothing about the long recording before Kuang has stopped the answer before it.
+/// The server that transcribes. It says nothing about the long recording before Kuang has stopped the answer before it,
+/// and nothing about the longest before that itself is stopped.
 struct Ears {
     homeserver: Arc<Homeserver>,
-    /// How often it was asked about the short recording, and about the long one.
-    asked: Mutex<[usize; 2]>,
+    /// How often it was asked about each recording, the shortest first.
+    asked: Mutex<[usize; 3]>,
 }
 
 async fn listen(State(ears): State<Arc<Ears>>, body: Bytes) -> String {
-    let is_long = body.len() > BETWEEN_RECORDINGS;
-    ears.asked.lock().unwrap()[usize::from(is_long)] += 1;
-    if is_long {
-        while !gone_in_matrix(&ears.homeserver, STUDY).iter().any(|text| text.starts_with("Stopped.")) {
+    let place = BETWEEN_RECORDINGS.iter().filter(|size| body.len() > **size).count();
+    ears.asked.lock().unwrap()[place] += 1;
+    if let Some(room) = [None, Some(STUDY), Some(CELLAR)][place] {
+        while !gone_in_matrix(&ears.homeserver, room).iter().any(|text| text.starts_with("Stopped.")) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
     tokio::time::sleep(Duration::from_millis(150)).await;
-    json!({"text": if is_long { "Water the roses." } else { "Feed the cat." }}).to_string()
+    let text = ["Feed the cat.", "Water the roses.", "Nobody hears this."][place];
+    json!({"text": text}).to_string()
 }
 
 fn matrix_file(id: &str, sender: &str, name: &str, text: &str) -> Value {
@@ -163,8 +168,10 @@ fn matrix_file(id: &str, sender: &str, name: &str, text: &str) -> Value {
 
 /// What each sync of Matrix brings, by room.
 fn syncs() -> [Vec<(&'static str, Value)>; 4] {
-    let voice = json!({"msgtype": "m.audio", "body": "roses.wav", "url": "mxc://test/roses",
-                       "info": {"mimetype": "audio/wav", "size": 5}, "org.matrix.msc3245.voice": {}});
+    let voice = |name: &str| {
+        json!({"msgtype": "m.audio", "body": format!("{name}.wav"), "url": format!("mxc://test/{name}"),
+               "info": {"mimetype": "audio/wav", "size": 5}, "org.matrix.msc3245.voice": {}})
+    };
     let mention = json!({"msgtype": "m.text", "body": format!("{KUANG} what is two and two?"),
                          "m.mentions": {"user_ids": [KUANG]}});
     [
@@ -176,11 +183,16 @@ fn syncs() -> [Vec<(&'static str, Value)>; 4] {
         ],
         vec![
             (HOME, matrix_file("notes", ALICE, "notes.txt", "Read my notes.")),
-            (STUDY, event("$voice", ALICE, voice)),
+            (STUDY, event("$voice", ALICE, voice("roses"))),
+            (CELLAR, event("$hum", ALICE, voice("hum"))),
             (GARDEN, event("$sum", BOB, mention)),
             (ATTIC, event("$odd", ALICE, json!({"msgtype": "m.file", "body": "odd.txt", "url": 7}))),
         ],
-        vec![(HOME, said("$report", ALICE, "Send me the report.")), (STUDY, said("$stop", ALICE, "/stop"))],
+        vec![
+            (HOME, said("$report", ALICE, "Send me the report.")),
+            (STUDY, said("$stop", ALICE, "/stop")),
+            (CELLAR, said("$hush", ALICE, "/stop")),
+        ],
         vec![
             (HOME, said("$bonn", ALICE, "Tell me all about Bonn.")),
             (BOBS, matrix_file("plan", BOB, "plan.txt", "plan.txt")),
@@ -257,6 +269,7 @@ fn expected() -> Vec<(&'static str, Vec<String>)> {
     vec![
         (HOME, home.concat()),
         (STUDY, [one("Stopped."), one("The roses are watered.")].concat()),
+        (CELLAR, one(DROPPED)),
         (OFFICE, Vec::new()),
         (PORCH, one("I am ready.")),
         (ATTIC, one(ODD)),
@@ -308,7 +321,7 @@ struct World {
 
 async fn world() -> World {
     let homeserver = Arc::new(Homeserver::start().await);
-    for room in [HOME, STUDY, OFFICE, PORCH, ATTIC] {
+    for room in [HOME, STUDY, CELLAR, OFFICE, PORCH, ATTIC] {
         homeserver.room(room, &[(KUANG, "join"), (ALICE, "join")]);
     }
     homeserver.room(BOBS, &[(KUANG, "join"), (BOB, "join")]);
@@ -322,9 +335,12 @@ async fn world() -> World {
         }
         homeserver.give(&format!("s{number}"), sync);
     }
-    for (id, bytes) in
-        [("notes", b"Milk and bread.".to_vec()), ("roses", recording(3.0)), ("plan", b"A plan.".to_vec())]
-    {
+    for (id, bytes) in [
+        ("notes", b"Milk and bread.".to_vec()),
+        ("roses", recording(3.0)),
+        ("hum", recording(12.0)),
+        ("plan", b"A plan.".to_vec()),
+    ] {
         homeserver.media(id, Download::Bytes(bytes));
     }
 
@@ -458,10 +474,10 @@ impl World {
     }
 }
 
-const SETTLED: &str = "SELECT 18 = (SELECT COUNT(*) FROM received)
+const SETTLED: &str = "SELECT 20 = (SELECT COUNT(*) FROM received)
     AND NOT EXISTS (SELECT 1 FROM received WHERE state = 'new')
     AND NOT EXISTS (SELECT 1 FROM runs WHERE ended_at IS NULL)
-    AND 19 = (SELECT COUNT(*) FROM outbox)
+    AND 20 = (SELECT COUNT(*) FROM outbox)
     AND NOT EXISTS (SELECT 1 FROM outbox WHERE state IN ('waiting','sending'))";
 
 /// All that there is, for a failure.
@@ -471,7 +487,7 @@ const OPEN: &str = "SELECT 'received ' || event || ' ' || state || ' ' || tries 
                      || COALESCE(o.error, '') FROM outbox o JOIN chats c ON c.id = o.chat_id";
 
 /// What there must never be, whenever the server is killed. Each gives the rows that are half there.
-const HALF_DONE: [(&str, &str); 13] = [
+const HALF_DONE: [(&str, &str); 14] = [
     (
         "a chat without a message",
         "SELECT address FROM chats c WHERE NOT EXISTS (SELECT 1 FROM received WHERE chat_id = c.id)",
@@ -489,8 +505,13 @@ const HALF_DONE: [(&str, &str); 13] = [
         "a message that is done with, but has neither a run nor an answer",
         "SELECT address FROM chats c
          WHERE (SELECT COUNT(*) FROM received WHERE chat_id = c.id AND state <> 'new' AND message_id IS NULL
-                  AND event <> '$new')
+                  AND event NOT IN ('$new','$hum'))
             <> (SELECT COUNT(*) FROM outbox WHERE chat_id = c.id AND kind = 'reply')",
+    ),
+    (
+        "a message that was dropped by a command that is not done with, or the other way round",
+        "SELECT 'the voice message' WHERE EXISTS (SELECT 1 FROM received WHERE event = '$hum' AND state = 'declined')
+           <> EXISTS (SELECT 1 FROM received WHERE event = '$hush' AND state = 'done')",
     ),
     (
         "a new start that is not noted, or is noted but not made",
@@ -597,7 +618,7 @@ async fn assert_done_once(pool: &SqlitePool, world: &World, kills: usize, about:
         assert_eq!(counts[address], expected.len(), "{address}: {about}");
     }
     let received = "SELECT state || ' ' || COUNT(*) FROM received GROUP BY state ORDER BY 1";
-    assert_eq!(texts(pool, received).await, ["declined 2", "done 16"], "{about}");
+    assert_eq!(texts(pool, received).await, ["declined 3", "done 17"], "{about}");
     let runs = "SELECT status || ' ' || COUNT(*) FROM runs GROUP BY status ORDER BY 1";
     assert_eq!(texts(pool, runs).await, ["cancelled 1", "done 14"], "{about}");
     let parcels = "SELECT c.address || ' ' || o.state FROM outbox o JOIN chats c ON c.id = o.chat_id
@@ -622,6 +643,9 @@ async fn assert_done_once(pool: &SqlitePool, world: &World, kills: usize, about:
         .collect();
     inbox.sort();
     assert_eq!(inbox, OF_OWNER, "{about}");
+    // A kill can come just before one is deleted.
+    let attachments = kept(&data.join("signal/attachments"));
+    assert!(attachments.len() <= kills, "{:?}: {about}", attachments.keys());
 }
 
 /// The files of a folder by their names, without those that were cut off while they were written.
@@ -674,6 +698,9 @@ const NO_ANSWER_TO_STOP: &str = "CREATE TRIGGER refuse BEFORE INSERT ON outbox
                                    WHEN NEW.kind = 'reply'
                                      AND (SELECT address FROM chats WHERE id = NEW.chat_id) = '!study:test'
                                  BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NOTHING_DROPPED: &str = "CREATE TRIGGER refuse BEFORE INSERT ON outbox
+                                 WHEN (SELECT address FROM chats WHERE id = NEW.chat_id) = '!cellar:test'
+                               BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_SENTENCE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON outbox
                              WHEN (SELECT address FROM chats WHERE id = NEW.chat_id) = '!attic:test'
                            BEGIN SELECT RAISE(ABORT, 'not yet'); END";
@@ -714,7 +741,8 @@ const NO_END_OF_CALLER: &str = "CREATE TRIGGER refuse_end BEFORE UPDATE OF ended
                                   WHEN EXISTS (SELECT 1 FROM steps WHERE run_id = NEW.id AND name = 'send_file')
                                 BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 
-const REFUSED: [(&[&str], &str); 22] = [
+const REFUSED: [(&[&str], &str); 23] = [
+    (&[NOTHING_DROPPED], NOT_DONE),
     (&[NO_SENTENCE], NOT_SAVED),
     (&[NEW_NOT_DONE], NOT_DONE),
     (&[NOT_NOTED_WHAT_STOPS], NOT_DONE),
@@ -741,7 +769,7 @@ const REFUSED: [(&[&str], &str); 22] = [
 
 /// The first moment of each step, which is what chance meets least. Each stays true, so that a slow machine at most
 /// meets it late.
-const STEPS: [&str; 17] = [
+const STEPS: [&str; 18] = [
     "SELECT COUNT(*) >= 1 FROM received WHERE channel = 'matrix'",
     "SELECT COUNT(*) >= 1 FROM received WHERE channel = 'signal'",
     "SELECT COUNT(*) >= 1 FROM runs",
@@ -749,6 +777,7 @@ const STEPS: [&str; 17] = [
     "SELECT COUNT(*) >= 1 FROM received
      WHERE content ->> '$.media[0].kind' = 'voice' AND (heard IS NOT NULL OR state = 'done')",
     "SELECT COUNT(*) FROM received WHERE event = '$stop' AND (message_id IS NOT NULL OR state = 'done')",
+    "SELECT COUNT(*) FROM received WHERE event = '$hum' AND state = 'declined'",
     "SELECT COUNT(*) >= 1 FROM runs WHERE status = 'cancelled'",
     "SELECT COUNT(*) >= 1 FROM outbox WHERE kind = 'reply'",
     "SELECT COUNT(*) >= 1 FROM received WHERE state = 'declined'",
@@ -775,7 +804,7 @@ async fn standing(pool: &SqlitePool) -> BTreeSet<&'static str> {
     let voice = "SELECT COUNT(*) FROM received WHERE state = 'new' AND content ->> '$.media[0].kind' = 'voice'";
     let states = [
         ("nothing received", received == 0),
-        ("some received", (1..18).contains(&received)),
+        ("some received", (1..20).contains(&received)),
         ("a run at work", count("SELECT COUNT(*) FROM runs WHERE ended_at IS NULL").await > 0),
         ("a recording waits", count(voice).await > 0),
         ("some has gone", (1..18).contains(&count("SELECT COUNT(*) FROM outbox WHERE state = 'sent'").await)),

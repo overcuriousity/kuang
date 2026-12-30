@@ -1,11 +1,13 @@
 //! What comes from the messengers.
 
-use std::sync::{Arc, PoisonError};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(feature = "matrix")]
 use std::time::Duration;
 
 use oc_kit::OcError;
 use oc_kit::identity::users::User;
+use tokio_util::sync::CancellationToken;
 
 use super::{NO_ATTACHMENT, Sent, Service, ServiceParts, refusal_as_reply};
 use crate::channels::{Arrived, Channel, ChannelName, ChatKind, NOT_UNDER_WAY, Parcel, State, Verification};
@@ -58,6 +60,26 @@ pub(crate) enum Why {
     NewKeys,
     /// Its key is from where nobody says whose it is.
     Unproven,
+}
+
+/// Something is being done with a received message for as long as this is there.
+pub(crate) struct Preparing {
+    all: Arc<Mutex<HashMap<i64, CancellationToken>>>,
+    received: i64,
+    token: CancellationToken,
+}
+
+impl Preparing {
+    /// Nothing if a `/stop` has dropped the message.
+    pub(crate) async fn unless_dropped<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        self.token.run_until_cancelled(work).await
+    }
+}
+
+impl Drop for Preparing {
+    fn drop(&mut self) {
+        self.all.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.received);
+    }
 }
 
 /// Everything about the messengers that the owner is shown.
@@ -302,6 +324,21 @@ impl Service {
         }
     }
 
+    /// To be called before it is read whether the message is still to be dealt with, so that no `/stop` is missed.
+    pub(crate) fn prepare(&self, received: i64) -> Preparing {
+        let token = CancellationToken::new();
+        self.preparing.lock().unwrap_or_else(PoisonError::into_inner).insert(received, token.clone());
+        Preparing { all: self.preparing.clone(), received, token }
+    }
+
+    /// Ends what is being done with a message that is dropped.
+    pub(super) fn give_up(&self, received: i64) {
+        let preparing = self.preparing.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(token) = preparing.get(&received) {
+            token.cancel();
+        }
+    }
+
     /// Does what the text of a received message asks for if it is a command, and saves the answer. False when it is
     /// none.
     pub(crate) async fn obey(&self, message: &Received, user: &User, thread: i64) -> Result<bool, Error> {
@@ -359,9 +396,11 @@ impl Service {
     ) -> Result<(), Error> {
         let parts = self.parts.clone();
         to_the_end(async move {
-            let run = parts.store.accept_and_tell(received, message, files, told.as_deref()).await?;
-            parts.engine.send_queued(&run);
-            parts.runner.wake(run.thread_id);
+            // Nothing if a `/stop` has dropped it meanwhile.
+            if let Some(run) = parts.store.accept(received, message, files, told.as_deref()).await? {
+                parts.engine.send_queued(&run);
+                parts.runner.wake(run.thread_id);
+            }
             Ok(())
         })
         .await

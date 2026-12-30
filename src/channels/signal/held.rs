@@ -118,6 +118,10 @@ impl Held {
         self.messages.iter().filter_map(|message| message.end(group_limit)).min()
     }
 
+    pub fn lines(&self) -> impl Iterator<Item = &[u8]> {
+        self.messages.iter().map(|message| message.line.as_slice())
+    }
+
     pub fn content(&self) -> Vec<u8> {
         self.messages.iter().flat_map(|message| message.line.iter().chain(b"\n")).copied().collect()
     }

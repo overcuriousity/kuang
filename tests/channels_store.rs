@@ -111,8 +111,8 @@ impl Fixture {
 
     async fn accept(&self, chat: i64) -> Run {
         let received = self.store.next_received(chat, now()).await.unwrap().unwrap();
-        let run = self.store.accept(received.id, message(Role::User, &received.arrived.text), Vec::new()).await;
-        let run = run.unwrap();
+        let run = self.store.accept(received.id, message(Role::User, &received.arrived.text), Vec::new(), None).await;
+        let run = run.unwrap().unwrap();
         self.store.set_status(run.id, RunStatus::Running).await.unwrap();
         run
     }
@@ -384,7 +384,8 @@ async fn an_accepted_message_is_a_run_with_its_files() {
     f.store.receive(MATRIX, &[arrived("1", ChatKind::Owner)], None).await.unwrap();
     let chat = f.store.chats_with_received(now()).await.unwrap()[0];
     let received = f.store.next_received(chat, now()).await.unwrap().unwrap();
-    let run = f.store.accept(received.id, message(Role::User, "Look."), vec![file(), file()]).await.unwrap();
+    let run =
+        f.store.accept(received.id, message(Role::User, "Look."), vec![file(), file()], None).await.unwrap().unwrap();
     assert_eq!((run.thread_id, run.status), (f.thread(chat).await, RunStatus::Queued));
     let messages = f.store.run_messages(&run).await.unwrap();
     let saved: Vec<(i64, i64, String, i64, String)> =
@@ -398,7 +399,7 @@ async fn an_accepted_message_is_a_run_with_its_files() {
         sqlx::query_as("SELECT state, message_id FROM received").fetch_one(&f.t.pool).await.unwrap();
     assert_eq!(row, ("done".to_owned(), messages[0].id));
 
-    f.store.accept(received.id, message(Role::User, "Look."), Vec::new()).await.unwrap_err();
+    assert!(f.store.accept(received.id, message(Role::User, "Look."), Vec::new(), None).await.unwrap().is_none());
     assert!(!f.store.decline(received.id, Some("No.")).await.unwrap());
     assert!(!f.store.answer_command(received.id, "No.").await.unwrap());
     assert_eq!((count(&f.t.pool, "runs").await, count(&f.t.pool, "outbox").await), (1, 0));
@@ -417,7 +418,7 @@ async fn an_interrupted_accept_leaves_nothing_half() {
         ("CREATE TRIGGER c BEFORE UPDATE ON received BEGIN SELECT RAISE(ABORT, 'no'); END", "DROP TRIGGER c"),
     ] {
         execute(&f.t.pool, trigger).await;
-        f.store.accept(received.id, message(Role::User, "Look."), vec![file()]).await.unwrap_err();
+        f.store.accept(received.id, message(Role::User, "Look."), vec![file()], None).await.unwrap_err();
         for table in ["runs", "messages", "files"] {
             assert_eq!(count(&f.t.pool, table).await, 0, "{table}: {trigger}");
         }

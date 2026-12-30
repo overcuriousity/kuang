@@ -194,7 +194,12 @@ impl World {
         for chat in self.store().chats_with_received(now()).await.unwrap() {
             let received = self.store().next_received(chat, now()).await.unwrap().unwrap();
             if received.arrived.address == address {
-                let run = self.store().accept(received.id, message(Role::User, "go"), Vec::new()).await.unwrap();
+                let run = self
+                    .store()
+                    .accept(received.id, message(Role::User, "go"), Vec::new(), None)
+                    .await
+                    .unwrap()
+                    .unwrap();
                 self.store().set_status(run.id, RunStatus::Running).await.unwrap();
                 return run;
             }
@@ -868,6 +873,24 @@ async fn a_stop_ends_no_run_that_began_after_it_was_sent() {
     w.courier.take().unwrap().shutdown().await;
     w.start();
     assert_eq!(w.channel.told(OWN, 2).await[1], "No answer is under way.");
+}
+
+#[tokio::test]
+async fn a_stop_ends_a_compaction_that_is_under_way() {
+    let w = world_with(|s| s.context.keep_recent = 1).await;
+    for (event, text) in [("1", "One?"), ("2", "Two?")] {
+        w.says(&"word ".repeat(200));
+        w.arrive(vec![from(OWN, event, text)]).await;
+        w.channel.told(OWN, event.parse().unwrap()).await;
+    }
+    w.f.server.reply(Reply::Slow(Duration::from_secs(60)));
+    w.arrive(vec![from(OWN, "3", "/compact"), from(OWN, "4", "/tasks")]).await;
+    until(|| w.f.server.requests().len() == 3).await;
+    w.arrive(vec![from(OWN, "5", "/stop")]).await;
+    let mut told = w.channel.told(OWN, 4).await.split_off(2);
+    told.sort();
+    assert_eq!(told, ["Stopped shortening the context.", "There are no active or paused tasks in this thread."]);
+    assert_eq!(w.count("summaries").await, 0);
 }
 
 #[tokio::test]

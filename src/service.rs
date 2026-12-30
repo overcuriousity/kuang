@@ -31,9 +31,9 @@ use crate::memory::embed::Embedder;
 use crate::memory::librarian::{self, Librarian, LibrarianParts};
 use crate::store::index::IndexStatus;
 use crate::store::{
-    Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, KeptFile, Known, Message, NewMessage,
-    Origin, Received, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus, Store, Task, TaskFilter,
-    TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer,
+    Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, KeptFile, Known, Message, NOTHING_TO_STOP,
+    NewMessage, Origin, Received, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus, Stopping, Store, Task,
+    TaskFilter, TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer,
     first_answer_stands,
 };
 use crate::tools::path::{DECLINED, Envelope, marked};
@@ -150,14 +150,16 @@ pub struct Service {
     strangers: Arc<Mutex<HashSet<(ChannelName, String)>>>,
     /// Those that run. They have the service too, so they are let go of before it ends.
     channels: Arc<Mutex<Vec<Arc<dyn Channel>>>>,
+    /// The received messages that something is being done with and that a `/stop` can drop.
+    preparing: Arc<Mutex<HashMap<i64, CancellationToken>>>,
 }
 
 impl Service {
     pub fn new(parts: ServiceParts) -> Self {
         let (closing, restarting) = (CancellationToken::new(), CancellationToken::new());
         let (keeper, librarian) = (Arc::default(), Arc::default());
-        let (strangers, channels) = (Arc::default(), Arc::default());
-        Self { parts: Arc::new(parts), keeper, librarian, closing, restarting, strangers, channels }
+        let (strangers, channels, preparing) = (Arc::default(), Arc::default(), Arc::default());
+        Self { parts: Arc::new(parts), keeper, librarian, closing, restarting, strangers, channels, preparing }
     }
 
     pub fn is_owner(&self, user: &User) -> bool {
@@ -821,6 +823,8 @@ impl Service {
             Command::Stop => self.stop_command(thread, received).await?,
             Command::Allow(rest) => self.decide_command(user, &rest, true, received.is_some()).await?,
             Command::Deny(rest) => self.decide_command(user, &rest, false, received.is_some()).await?,
+            // Dropped with the message if a `/stop` comes.
+            Command::Compact if received.is_some() => self.compact(thread).await?,
             Command::Compact => {
                 let service = self.clone();
                 // It takes as long as the model does, and a client may give up before that.
@@ -869,10 +873,20 @@ impl Service {
     async fn stop_command(&self, thread: i64, received: Option<&Received>) -> Result<String, Error> {
         let ServiceParts { store, runner, .. } = &*self.parts;
         let run = match received {
-            Some(received) => store.to_stop_for(received, thread).await?,
-            None => store.next_run(thread).await?.map(|run| run.id),
+            Some(received) => match store.to_stop_for(received, thread).await? {
+                Stopping::Run(run) => run,
+                Stopping::Told { reply, dropped } => {
+                    if let Some(dropped) = dropped {
+                        self.give_up(dropped);
+                    }
+                    return Ok(reply.to_owned());
+                }
+            },
+            None => match store.next_run(thread).await? {
+                Some(run) => run.id,
+                None => return Ok(NOTHING_TO_STOP.to_owned()),
+            },
         };
-        let Some(run) = run else { return Ok("No answer is under way.".to_owned()) };
         let others = store.open_runs_in(thread).await?.into_iter().filter(|other| *other != run).count();
         runner.cancel(run).await?;
         Ok(match others {

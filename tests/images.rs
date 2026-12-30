@@ -322,7 +322,7 @@ async fn send(f: &Fixture, kind: ChatKind, text: &str, images: &[(&str, Vec<u8>)
         hidden: false,
         outside: false,
     };
-    store.accept(received.id, message, kept).await.unwrap()
+    store.accept(received.id, message, kept, None).await.unwrap().unwrap()
 }
 
 /// As `send`, up to the end of the run.

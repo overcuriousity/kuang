@@ -73,6 +73,8 @@ const PATIENCE: Duration = Duration::from_secs(5);
 const LAST_LINES: Duration = Duration::from_secs(1);
 /// An answer that has not come by then will not come any more.
 const SEND_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// A file that is older and that no message waits for is deleted at the next start of the program.
+const OLD: Duration = Duration::from_secs(24 * 60 * 60);
 const LONGEST_SAVE_PAUSE: Duration = Duration::from_secs(30);
 
 pub struct SignalParts {
@@ -295,6 +297,7 @@ impl Inner {
             Err(error) => return format!("signal-cli could not be started: {error}."),
         };
         self.restore_held(stopping).await;
+        self.sweep().await;
         let mut broken = self.talk(&mut process, stopping).await;
         let patience = if matches!(broken, Broken::Ended) { PATIENCE } else { Duration::ZERO };
         *lock(&self.link) = None;
@@ -705,7 +708,7 @@ impl Inner {
                 if let Some(stranger) = other.filter(|_| !is_named) {
                     _ = self.parts.service.arrived(SIGNAL, vec![stranger], None).await;
                 }
-                self.forget_files(envelope).await;
+                self.forget_files(envelope.files()).await;
                 return true;
             }
         };
@@ -713,9 +716,9 @@ impl Inner {
             (Some(_), Some(number)) if envelope.is_direct() => Some(format!("user:{number}")),
             _ => None,
         };
-        if envelope.is_to_be_seen_once() {
-            self.forget_files(envelope).await;
-        }
+        // Such as that of a long text, which the message has too, or what was to be seen once.
+        let files = envelope.files().filter(|id| !arrived.media.iter().any(|media| id_of(media) == Some(id)));
+        self.forget_files(files).await;
         self.save(arrived, old.as_deref(), stopping).await
     }
 
@@ -770,11 +773,38 @@ impl Inner {
     }
 
     /// Anybody can send files to the number of Kuang, and `signal-cli` keeps all of them.
-    async fn forget_files(&self, envelope: &Envelope) {
-        for id in envelope.files() {
+    async fn forget_files(&self, ids: impl Iterator<Item = &str>) {
+        for id in ids {
             if let Some(path) = self.attachment(id) {
                 _ = tokio::fs::remove_file(path).await;
             }
+        }
+    }
+
+    /// The names of the files that messages still wait for.
+    async fn awaited(&self) -> Result<HashSet<String>, Error> {
+        let media = self.parts.service.parts().store.media_to_fetch(SIGNAL).await?;
+        let mut awaited: HashSet<String> = media.iter().filter_map(id_of).map(str::to_owned).collect();
+        for incoming in lock(&self.held).lines().filter_map(received) {
+            awaited.extend(incoming.envelope.files().map(str::to_owned));
+        }
+        Ok(awaited)
+    }
+
+    /// Deletes old files that were left behind: after a kill, or because they are of something that Kuang does not
+    /// read. A young one can be of a message that the program has not given yet.
+    async fn sweep(&self) {
+        let awaited = match self.awaited().await {
+            Ok(awaited) => awaited,
+            Err(error) => {
+                tracing::error!(%error, "it is not known which files from Signal are still needed, so all are kept");
+                return;
+            }
+        };
+        let folder = self.folder.join(ATTACHMENTS);
+        let swept = tokio::task::spawn_blocking(move || remove_old(&folder, &awaited)).await;
+        if let Err(error) = swept.map_err(io::Error::other).flatten() {
+            tracing::warn!(%error, "old files from Signal could not be deleted");
         }
     }
 
@@ -847,6 +877,28 @@ impl Inner {
             tracing::debug!(method, "signal-cli has not done this");
         }
     }
+}
+
+/// The name that `signal-cli` has given the file.
+fn id_of(media: &Media) -> Option<&str> {
+    media.source["id"].as_str()
+}
+
+fn remove_old(folder: &Path, but: &HashSet<String>) -> io::Result<()> {
+    let entries = match std::fs::read_dir(folder) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let about = entry.metadata()?;
+        let is_old = about.modified()?.elapsed().is_ok_and(|age| age > OLD);
+        let is_awaited = entry.file_name().to_str().is_some_and(|name| but.contains(name));
+        if is_old && !is_awaited && !about.is_dir() {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// A line that has been understood before.
@@ -1028,7 +1080,7 @@ impl Channel for Signal {
 
     fn fetch<'a>(&'a self, media: &'a Media, most: u64) -> BoxFuture<'a, Result<Vec<u8>, SendError>> {
         async move {
-            let path = media.source["id"].as_str().and_then(|id| self.inner.attachment(id));
+            let path = id_of(media).and_then(|id| self.inner.attachment(id));
             let missing = || SendError::Never("signal-cli has not downloaded it.".to_owned());
             let path = path.ok_or_else(missing)?;
             let read = tokio::task::spawn_blocking(move || read_file(&path, most)).await;
@@ -1040,6 +1092,17 @@ impl Channel for Signal {
                 return Err(SendError::Never("It is too large.".to_owned()));
             }
             Ok(bytes)
+        }
+        .boxed()
+    }
+
+    fn forget<'a>(&'a self, media: &'a Media) -> BoxFuture<'a, ()> {
+        async move {
+            let Some(id) = id_of(media) else { return };
+            // The same file can have come with another message.
+            if self.inner.awaited().await.is_ok_and(|awaited| !awaited.contains(id)) {
+                self.inner.forget_files(std::iter::once(id)).await;
+            }
         }
         .boxed()
     }

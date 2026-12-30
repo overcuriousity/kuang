@@ -20,6 +20,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 
+use crate::commands::{self, Command, Input};
 use crate::error::Error;
 use crate::service::Service;
 use crate::store::{Chat, Store};
@@ -55,6 +56,11 @@ pub trait Channel: Send + Sync {
 
     /// The bytes of what has come with a message. An error if there are more than `most`.
     fn fetch<'a>(&'a self, media: &'a Media, most: u64) -> BoxFuture<'a, Result<Vec<u8>, SendError>>;
+
+    /// Kuang has dealt with the message that this came with, so nothing fetches it any more.
+    fn forget<'a>(&'a self, _media: &'a Media) -> BoxFuture<'a, ()> {
+        std::future::ready(()).boxed()
+    }
 
     /// Asked for again every few seconds while it is on.
     fn typing<'a>(&'a self, chat: &'a Chat, on: bool) -> BoxFuture<'a, ()>;
@@ -256,6 +262,17 @@ pub struct Arrived {
     pub media: Vec<Media>,
     #[serde(with = "time::serde::rfc3339")]
     pub sent_at: OffsetDateTime,
+}
+
+impl Arrived {
+    /// Whether it can take long until something is done with it, so that some commands do not wait for that.
+    pub(crate) fn takes_long(&self) -> bool {
+        !self.media.is_empty() || self.is_compaction()
+    }
+
+    pub(crate) fn is_compaction(&self) -> bool {
+        !self.forwarded && commands::parse(&self.text) == Input::Command(Command::Compact)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

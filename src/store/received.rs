@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 
 use super::threads::touch;
 use super::{Chat, Due, NewFile, NewMessage, Run, Store, files, messages, outbox, runs};
-use crate::channels::{Arrived, ChannelName, ChatKind, Parcel};
+use crate::channels::{Arrived, ChannelName, ChatKind, Media, Parcel};
 use crate::commands::overtakes;
 use crate::error::Error;
 use crate::files::Saved;
@@ -46,6 +46,21 @@ pub(crate) struct Overtaking {
     pub channel: ChannelName,
     pub kind: ChatKind,
 }
+
+/// What a received `/stop` is for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Stopping {
+    Run(i64),
+    /// The command is done with, and so is this message before it if there is one, which must not go on.
+    Told {
+        reply: &'static str,
+        dropped: Option<i64>,
+    },
+}
+
+pub(crate) const NOTHING_TO_STOP: &str = "No answer is under way.";
+const DROPPED: &str = "Stopped. The message that I was still reading gets no answer.";
+const NOT_SHORTENED: &str = "Stopped shortening the context.";
 
 /// What differs when the same text is shown with and without its Markdown.
 const SIGNS: &str = "*_~`#>|[]()\\•-";
@@ -261,27 +276,42 @@ impl Store {
         }))
     }
 
-    /// The commands that do not wait for the first message of their chat while its files are fetched or its recordings
-    /// transcribed, in their order: of this chat, or of all. A server that never answers would hold them too.
+    /// The commands that do not wait for the first message of their chat if that [takes long](Arrived::takes_long), in
+    /// their order: of this chat, or of all. A server that never answers would hold them too.
     pub(crate) async fn overtaking(&self, chat: Option<i64>) -> Result<Vec<Overtaking>, Error> {
         // What is damaged must not keep the others from being found.
         let rows = sqlx::query!(
             r#"SELECT r.id AS "id!", r.chat_id AS chat, c.channel AS "channel: ChannelName", c.kind AS "kind: ChatKind",
-                      json_extract(CASE WHEN json_valid(r.content) THEN r.content END, '$.text') AS "text: String"
-               FROM received r INDEXED BY received_new JOIN chats c ON c.id = r.chat_id
-               WHERE r.state = 'new' AND (?1 IS NULL OR r.chat_id = ?1)
+                      json_extract(CASE WHEN json_valid(r.content) THEN r.content END, '$.text') AS "text: String",
+                      f.content AS first
+               FROM received r INDEXED BY received_new JOIN chats c ON c.id = r.chat_id JOIN received f
+                 ON f.id = (SELECT id FROM received INDEXED BY received_new
+                            WHERE chat_id = r.chat_id AND state = 'new' ORDER BY id LIMIT 1)
+               WHERE r.state = 'new' AND f.id < r.id AND (?1 IS NULL OR r.chat_id = ?1)
                  AND json_extract(CASE WHEN json_valid(r.content) THEN r.content END, '$.forwarded') = 0
                  AND json_array_length(CASE WHEN json_valid(r.content) THEN r.content END, '$.media') = 0
-                 AND (SELECT json_array_length(CASE WHEN json_valid(f.content) THEN f.content END, '$.media')
-                      FROM received f INDEXED BY received_new
-                      WHERE f.chat_id = r.chat_id AND f.state = 'new' ORDER BY f.id LIMIT 1) > 0
                ORDER BY r.id"#,
             chat
         )
         .fetch_all(&self.pool)
         .await?;
-        let urgent = rows.into_iter().filter(|row| row.text.as_deref().is_some_and(overtakes));
+        let takes_long = |first: &str| serde_json::from_str::<Arrived>(first).is_ok_and(|first| first.takes_long());
+        let urgent =
+            rows.into_iter().filter(|row| row.text.as_deref().is_some_and(overtakes) && takes_long(&row.first));
         Ok(urgent.map(|row| Overtaking { id: row.id, chat: row.chat, channel: row.channel, kind: row.kind }).collect())
+    }
+
+    /// What has come with the messages of the channel that nothing was done with yet.
+    pub(crate) async fn media_to_fetch(&self, channel: ChannelName) -> Result<Vec<Media>, Error> {
+        let rows = sqlx::query_scalar!(
+            "SELECT content FROM received INDEXED BY received_new WHERE state = 'new' AND channel = ?",
+            channel
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        // Nobody can do anything with one that is damaged.
+        let arrived = rows.iter().filter_map(|row| serde_json::from_str::<Arrived>(row).ok());
+        Ok(arrived.flat_map(|arrived| arrived.media).collect())
     }
 
     /// Keeps the texts of recordings until something is done with the message, because they took minutes to make and may
@@ -307,8 +337,9 @@ impl Store {
     }
 
     /// The run that a received `/stop` is for: the oldest one that is open, unless it began after the command. It is
-    /// noted before anything is stopped, so that after a kill the command does not stop the run after it.
-    pub(crate) async fn to_stop_for(&self, received: &Received, thread: i64) -> Result<Option<i64>, Error> {
+    /// noted before anything is stopped, so that after a kill the command does not stop the run after it. Without one,
+    /// the command is for the first message before it if that takes long, and is answered at once.
+    pub(crate) async fn to_stop_for(&self, received: &Received, thread: i64) -> Result<Stopping, Error> {
         // In one transaction, because both loops of the inbox can have come to the same command. For the later one the run
         // is noted already, or the command is done with, and then it must not find the next run.
         let mut tx = self.write().await?;
@@ -319,9 +350,9 @@ impl Store {
         )
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(command) = command else { return Ok(None) };
-        if command.run.is_some() {
-            return Ok(command.run);
+        let Some(command) = command else { return Ok(Stopping::Told { reply: NOTHING_TO_STOP, dropped: None }) };
+        if let Some(run) = command.run {
+            return Ok(Stopping::Run(run));
         }
         let first = sqlx::query!(
             r#"SELECT r.id AS "run!", r.created_at AS "created_at: OffsetDateTime", m.id AS "message!",
@@ -332,16 +363,39 @@ impl Store {
         )
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(first) = first else { return Ok(None) };
         // What has arrived before the command can have got its run after that.
-        if !first.has_arrived && first.created_at > received.created_at {
-            return Ok(None);
+        if let Some(first) = first.filter(|first| first.has_arrived || first.created_at <= received.created_at) {
+            sqlx::query!("UPDATE received SET message_id = ? WHERE id = ?", first.message, received.id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            return Ok(Stopping::Run(first.run));
         }
-        sqlx::query!("UPDATE received SET message_id = ? WHERE id = ?", first.message, received.id)
-            .execute(&mut *tx)
-            .await?;
+        let before = sqlx::query!(
+            r#"SELECT id AS "id!", content FROM received INDEXED BY received_new
+               WHERE chat_id = ? AND state = 'new' ORDER BY id LIMIT 1"#,
+            received.chat
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let content = serde_json::from_str::<Arrived>(&before.content).ok().filter(|_| before.id < received.id);
+        let dropped = content.filter(Arrived::takes_long);
+        let reply = match &dropped {
+            Some(dropped) if dropped.is_compaction() => NOT_SHORTENED,
+            Some(_) => DROPPED,
+            None => NOTHING_TO_STOP,
+        };
+        let dropped = dropped.map(|_| before.id);
+        if let Some(dropped) = dropped {
+            decline(&mut tx, dropped).await?;
+        }
+        // In the same transaction, or the other loop could find a run for the command that has begun meanwhile.
+        let chat = answered(&mut tx, received.id).await?;
+        settle(&mut tx, chat, Some(reply)).await?;
         tx.commit().await?;
-        Ok(Some(first.run))
+        self.courier_nudge.nudge();
+        self.inbox_nudge.nudge();
+        Ok(Stopping::Told { reply, dropped })
     }
 
     /// Whether the words are those of a message in the thread of the chat that has nothing from outside, whoever is
@@ -394,19 +448,15 @@ impl Store {
         Ok(Some(run))
     }
 
-    /// Queues the run that answers the message. Fails when something was done with the message before.
-    pub async fn accept(&self, received: i64, message: NewMessage, files: Vec<NewFile>) -> Result<Run, Error> {
-        self.accept_and_tell(received, message, files, None).await
-    }
-
-    /// As [`Store::accept`], and tells the chat something that the model is not told.
-    pub(crate) async fn accept_and_tell(
+    /// Queues the run that answers the message, and tells the chat what is in `told`, which the model is not told.
+    /// Nothing when something was done with the message before.
+    pub async fn accept(
         &self,
         received: i64,
         mut message: NewMessage,
         files: Vec<NewFile>,
         told: Option<&str>,
-    ) -> Result<Run, Error> {
+    ) -> Result<Option<Run>, Error> {
         // Its model may read in an image what somebody else has written there.
         message.outside |= files.iter().any(|file| file.mime.starts_with("image/"));
         let now = OffsetDateTime::now_utc();
@@ -417,8 +467,8 @@ impl Store {
             received
         )
         .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::Impossible)?;
+        .await?;
+        let Some(row) = row else { return Ok(None) };
         let (chat, thread) = (row.id, row.thread_id);
         let run = runs::queue(&mut tx, thread, &message, 0, now).await?;
         let message = sqlx::query_scalar!(r#"SELECT id AS "id!" FROM messages WHERE run_id = ?"#, run.id)
@@ -440,19 +490,14 @@ impl Store {
         }
         tx.commit().await?;
         self.courier_nudge.nudge();
-        Ok(run)
+        Ok(Some(run))
     }
 
     /// Leaves the message without a run, and says why if there is a `reply`. False when something was done with it
     /// before.
     pub async fn decline(&self, received: i64, reply: Option<&str>) -> Result<bool, Error> {
         let mut tx = self.write().await?;
-        let chat = sqlx::query_scalar!(
-            "UPDATE received SET state = 'declined', heard = NULL WHERE id = ? AND state = 'new' RETURNING chat_id",
-            received
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
+        let chat = decline(&mut tx, received).await?;
         let done = settle(&mut tx, chat, reply).await?;
         tx.commit().await?;
         self.courier_nudge.nudge();
@@ -462,17 +507,30 @@ impl Store {
     /// Of a command, which starts no run. False when something was done with it before.
     pub async fn answer_command(&self, received: i64, reply: &str) -> Result<bool, Error> {
         let mut tx = self.write().await?;
-        let chat = sqlx::query_scalar!(
-            "UPDATE received SET state = 'done', message_id = NULL WHERE id = ? AND state = 'new' RETURNING chat_id",
-            received
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
+        let chat = answered(&mut tx, received).await?;
         let done = settle(&mut tx, chat, Some(reply)).await?;
         tx.commit().await?;
         self.courier_nudge.nudge();
         Ok(done)
     }
+}
+
+/// Gives the chat, or nothing when something was done with the message before.
+async fn decline(db: &mut SqliteConnection, received: i64) -> Result<Option<i64>, Error> {
+    let done = sqlx::query_scalar!(
+        "UPDATE received SET state = 'declined', heard = NULL WHERE id = ? AND state = 'new' RETURNING chat_id",
+        received
+    );
+    Ok(done.fetch_optional(db).await?)
+}
+
+/// As [`decline`], for a command.
+async fn answered(db: &mut SqliteConnection, received: i64) -> Result<Option<i64>, Error> {
+    let done = sqlx::query_scalar!(
+        "UPDATE received SET state = 'done', message_id = NULL WHERE id = ? AND state = 'new' RETURNING chat_id",
+        received
+    );
+    Ok(done.fetch_optional(db).await?)
 }
 
 async fn settle(db: &mut SqliteConnection, chat: Option<i64>, reply: Option<&str>) -> Result<bool, Error> {

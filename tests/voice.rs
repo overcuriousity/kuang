@@ -808,9 +808,9 @@ async fn stop_and_answers_to_approvals_overtake_what_waits_for_a_text() {
     assert_eq!(left, "3,4,8,9");
     assert_eq!(w.number("SELECT COUNT(*) FROM runs WHERE status = 'cancelled'").await, 1);
 
-    // One that comes later as well, and it stops nothing that waits.
-    w.arrive(from(OWN, "10", "/stop", Vec::new())).await;
-    assert_eq!(w.channel.told(OWN, 5).await[4], "No answer is under way.");
+    // One that comes later as well.
+    w.arrive(from(OWN, "10", "/deny 9", Vec::new())).await;
+    assert_eq!(w.channel.told(OWN, 5).await[4], "There is no call 9 that waits for you.");
     ears.hears("Hello.");
     w.replies("Hello.");
     w.replies("I leave that.");
@@ -820,12 +820,58 @@ async fn stop_and_answers_to_approvals_overtake_what_waits_for_a_text() {
     assert_eq!(w.asked().await[1], plain("[Voice message] Hello."));
 }
 
+const DROPPED: &str = "Stopped. The message that I was still reading gets no answer.";
+
+#[tokio::test]
+async fn a_stop_while_no_run_is_open_drops_the_message_that_is_being_prepared() {
+    let ears = Ears::start().await;
+    // Never cancelled, so only a drop lets the next message go on.
+    ears.wait_for(&CancellationToken::new());
+    let w = world(&ears).await;
+    w.channel.media("voice.ogg", Ok(OGG.to_vec()));
+    w.arrive(from(OWN, "1", "", vec![recording("voice.ogg")])).await;
+    w.arrive(from(OWN, "2", "And the weather?", Vec::new())).await;
+    until(|| ears.asked().len() == 1).await;
+    w.replies("It is fine.");
+    w.arrive(from(OWN, "3", "/stop", Vec::new())).await;
+    let mut told = w.channel.told(OWN, 2).await;
+    told.sort();
+    assert_eq!(told, ["It is fine.", DROPPED]);
+    assert_eq!(w.asked().await, [plain("And the weather?")]);
+    w.until("SELECT state = 'declined' FROM received WHERE event = '1'").await;
+    w.until("SELECT COUNT(*) = 2 FROM received WHERE state = 'done'").await;
+    // Nothing is left to stop.
+    w.arrive(from(OWN, "4", "/stop", Vec::new())).await;
+    assert_eq!(w.channel.told(OWN, 3).await[2], "No answer is under way.");
+}
+
+/// Both parts are saved together, and the command drops only what came before it.
+#[tokio::test]
+async fn a_stop_that_cannot_be_saved_drops_nothing_and_is_done_once() {
+    let ears = Ears::start().await;
+    ears.wait_for(&CancellationToken::new());
+    let w = world(&ears).await;
+    w.channel.media("voice.ogg", Ok(OGG.to_vec()));
+    w.arrive(from(OWN, "1", "", vec![recording("voice.ogg")])).await;
+    until(|| ears.asked().len() == 1).await;
+    let refuse = "CREATE TRIGGER no BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'no'); END";
+    sqlx::raw_sql(refuse).execute(&w.f.store.pool).await.unwrap();
+    w.arrive(from(OWN, "2", "/stop", Vec::new())).await;
+    w.arrive(from(OWN, "3", "", vec![recording("voice.ogg")])).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(w.number("SELECT COUNT(*) FROM received WHERE state = 'new'").await, 3);
+    sqlx::raw_sql("DROP TRIGGER no").execute(&w.f.store.pool).await.unwrap();
+    assert_eq!(w.channel.told(OWN, 1).await, [DROPPED]);
+    until(|| ears.asked().len() == 2).await;
+    assert_eq!(w.number("SELECT COUNT(*) FROM received WHERE state = 'new' AND event = '3'").await, 1);
+}
+
 #[tokio::test]
 async fn a_stop_overtakes_what_waits_for_another_try() {
     let w = world_with(Some(settings(nowhere().as_str())), "no-ffmpeg").await;
     w.say(BOB, "1").await;
     w.until("SELECT tries = 1 FROM received WHERE id = 1").await;
     w.arrive(from(BOB, "2", "/stop", Vec::new())).await;
-    assert_eq!(w.channel.told(BOB, 1).await, ["No answer is under way."]);
-    assert_eq!(w.number("SELECT COUNT(*) FROM received WHERE state = 'new' AND event = '1'").await, 1);
+    assert_eq!(w.channel.told(BOB, 1).await, [DROPPED]);
+    assert_eq!(w.number("SELECT COUNT(*) FROM received WHERE state = 'new'").await, 0);
 }

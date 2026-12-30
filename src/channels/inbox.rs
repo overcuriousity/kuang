@@ -136,13 +136,18 @@ async fn answer_all(
             Turn::Overtaking => store.overtaking(Some(chat.id)).await?.first().map(|urgent| urgent.id),
         };
         let Some(first) = first else { return Ok(()) };
-        match guarded(answer_one(&parts, channel, &chat, first)).await {
+        match guarded(answer_one(&parts, channel, &chat, first, turn)).await {
             Ok(true) => failures = 0,
             Ok(false) => return Ok(()),
             // Or nothing after it is ever answered.
             Err(error) if failures + 1 >= MOST_FAILURES => {
                 tracing::error!(received = first, %error, "a message could not be answered and is given up");
+                // It can be the message itself that cannot be read.
+                let given_up = store.new_received(first).await.ok().flatten();
                 store.decline(first, Some(BROKEN)).await?;
+                if let Some((received, _)) = given_up {
+                    forget(channel, &received).await;
+                }
                 failures = 0;
             }
             Err(error) => return Err(error),
@@ -152,21 +157,43 @@ async fn answer_all(
 }
 
 /// False when nothing more is to be done now.
-async fn answer_one(parts: &ChannelParts, channel: &Arc<dyn Channel>, chat: &Chat, id: i64) -> Result<bool, Error> {
+async fn answer_one(
+    parts: &ChannelParts,
+    channel: &Arc<dyn Channel>,
+    chat: &Chat,
+    id: i64,
+    turn: Turn,
+) -> Result<bool, Error> {
+    // What overtakes the others is not dropped itself, and the other lane can have the same one.
+    let preparing = (turn == Turn::InOrder).then(|| parts.service.prepare(id));
     // The other lane may have dealt with it meanwhile.
     let Some((received, next)) = parts.store().new_received(id).await? else { return Ok(true) };
     if next.is_some_and(|next| next > OffsetDateTime::now_utc()) {
         return Ok(false);
     }
-    if !received.arrived.media.is_empty() {
+    if received.arrived.takes_long() {
         // What may overtake it from now on has perhaps arrived long ago.
         parts.store().nudge_inbox();
     }
-    if (Answering { parts, channel, chat, received: &received }).answer().await? {
+    let answering = Answering { parts, channel, chat, received: &received };
+    let is_read = match &preparing {
+        Some(preparing) => preparing.unless_dropped(answering.answer()).await.unwrap_or(Ok(false))?,
+        None => answering.answer().await?,
+    };
+    if is_read {
         let read = channel.read(chat, &received.arrived.event, &received.arrived.sender);
         _ = timeout(COURTESY, read).await;
     }
+    if !received.arrived.media.is_empty() && parts.store().new_received(id).await?.is_none() {
+        forget(channel, &received).await;
+    }
     Ok(true)
+}
+
+async fn forget(channel: &Arc<dyn Channel>, received: &Received) {
+    for media in &received.arrived.media {
+        _ = timeout(COURTESY, channel.forget(media)).await;
+    }
 }
 
 struct Answering<'a> {
@@ -461,8 +488,8 @@ impl Answering<'_> {
         text.map_or_else(Written::Failed, Written::Text)
     }
 
-    /// Only that of the owner. Of a guest's voice message nothing stays but the text. The message goes on without the
-    /// recording if it cannot be kept.
+    /// Only that of the owner. Of a guest's voice message nothing stays but the text, because [`Channel::forget`] takes
+    /// away what the messenger itself has kept. The message goes on without the recording if it cannot be kept.
     async fn keep_recording(&self, name: &str, bytes: Vec<u8>) -> Option<Saved> {
         if self.chat.kind != ChatKind::Owner {
             return None;

@@ -173,6 +173,14 @@ impl World {
         self.data().join("signal/attachments")
     }
 
+    /// The names of what is there.
+    fn kept(&self) -> Vec<String> {
+        let entries = fs::read_dir(self.attachments()).unwrap().map(|entry| entry.unwrap().file_name());
+        let mut names: Vec<String> = entries.map(|name| name.into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
     fn keep(&self, id: &str, bytes: &[u8]) {
         fs::create_dir_all(self.attachments()).unwrap();
         fs::write(self.attachments().join(id), bytes).unwrap();
@@ -875,6 +883,68 @@ async fn a_question_is_answered_from_end_to_end() {
     assert_eq!(w.asked("send"), [sent]);
     assert_eq!(w.asked("sendReceipt")[0]["recipient"], ALICE_ACI);
     tokio::join!(inbox.shutdown(), courier.shutdown());
+}
+
+#[tokio::test]
+async fn what_has_come_with_a_message_goes_once_that_is_dealt_with() {
+    let w = world().await;
+    w.service.resume().await.unwrap();
+    let parts = ChannelParts { service: w.service.clone(), channels: vec![w.signal().clone()] };
+    let ids = ["moss.txt", "long.txt", "guest.txt", "photo.png", "twice.txt", "spoken.aac"];
+    ids.iter().for_each(|id| w.keep(id, b"Moss."));
+    let mut voice = attachment("spoken.aac", "audio/aac", None);
+    voice["isVoiceNote"] = true.into();
+    let text = |id: &str| attachment(id, "text/plain", Some(id));
+    let long = attachment("long.txt", "text/x-signal-plain", None);
+    w.made_of(&[
+        alice(SENT_AT, json!({"message": "Look.", "attachments": [text("moss.txt"), text("twice.txt"), long]})),
+        // Declined, and no longer an image than its sender says.
+        bob(SENT_AT, json!({"message": null, "attachments": [text("guest.txt")]})),
+        bob(SENT_AT + 1, json!({"message": null, "attachments": [attachment("photo.png", "image/png", None)]})),
+        bob(SENT_AT + 2, json!({"message": null, "attachments": [voice]})),
+    ])
+    .await;
+    // The text of a long message is in the message.
+    assert_eq!(w.kept(), ["guest.txt", "moss.txt", "photo.png", "spoken.aac", "twice.txt"]);
+    // Some clients pass on a file under the same id, and this message is not dealt with yet.
+    let again = Arrived {
+        event: "again".into(),
+        media: vec![w.saved().await[0].media[1].clone()],
+        ..w.saved().await[0].clone()
+    };
+    w.service.arrived(ChannelName::Signal, vec![again], None).await.unwrap();
+    w.sql("UPDATE received SET next_at = '2999-01-01T00:00:00Z' WHERE event = 'again'").await;
+    (0..5).for_each(|_| w.f.server.reply(Reply::Text("Moss.".into())));
+    let inbox = Inbox::start(parts);
+    until(|| w.kept() == ["twice.txt"]).await;
+    w.sql("UPDATE received SET next_at = NULL").await;
+    w.say(&bob(SENT_AT + 3, json!({"message": "Thank you."})));
+    until(|| w.kept().is_empty()).await;
+    inbox.shutdown().await;
+}
+
+/// A kill can come before a file is deleted, and `signal-cli` gives some files that Kuang does not know of.
+#[tokio::test]
+async fn old_files_that_no_message_waits_for_go_at_a_start() {
+    let mut w = with_a_pni().await;
+    w.answer(&json!({"method": "getUserStatus", "silent": true}));
+    let file = |id: &str| json!([attachment(id, "text/plain", Some(id))]);
+    w.say(&hidden(SENT_AT, json!({"message": "one", "attachments": file("held.txt")})));
+    until(|| w.asked("getUserStatus").len() == 2).await;
+    w.say(&bob(SENT_AT, json!({"message": "two", "attachments": file("waits.txt")})));
+    w.arrived(1).await;
+    w.signal().shutdown().await;
+    for id in ["held.txt", "waits.txt", "old.txt", "young.txt"] {
+        w.keep(id, b"Moss.");
+        let age = Duration::from_secs(if id == "young.txt" { 23 } else { 25 } * 60 * 60);
+        let file = fs::OpenOptions::new().write(true).open(w.attachments().join(id)).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age).unwrap();
+    }
+    fs::create_dir(w.attachments().join("folder")).unwrap();
+    w.start();
+    until(|| !w.attachments().join("old.txt").exists()).await;
+    w.connected().await;
+    assert_eq!(w.kept(), ["folder", "held.txt", "waits.txt", "young.txt"]);
 }
 
 #[tokio::test]
