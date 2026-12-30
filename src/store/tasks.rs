@@ -339,8 +339,9 @@ impl Store {
             return Ok(false);
         }
         let next = time_to_resume(&mut tx, &task, now, timezone).await?;
-        let is_wanted = by_owner && task.reason.as_deref() == Some(PLANTED_TASK);
-        let cleared = judged.map_or(task.cleared || is_wanted, |of| of.judged.clears());
+        let was_planted = task.reason.as_deref() == Some(PLANTED_TASK);
+        // Which text has ordered it, a judge that is asked in a later run may not see.
+        let cleared = judged.map_or(task.cleared || by_owner && was_planted, |of| of.judged.clears() && !was_planted);
         sqlx::query!(
             "UPDATE tasks SET status = 'active', reason = NULL, failures = 0, next_at = ?, cleared = ? WHERE id = ?",
             next,
