@@ -83,7 +83,7 @@ impl Store {
     }
 
     /// Those of these memories, each as its number and text, that may say what a text from outside wants: they have its
-    /// mark, no judge has said that it did not order them, and the owner has neither approved nor edited them, which
+    /// mark, no judge that was shown all such texts has said that it did not order them, and the owner has neither approved nor edited them, which
     /// takes reading them. One that a merge has made is cleared if all were that it was made of.
     pub(crate) async fn uncleared_among(&self, memories: &[i64]) -> Result<Vec<(i64, String)>, Error> {
         let memories = Json(memories);
@@ -105,7 +105,7 @@ impl Store {
                  SELECT o.memory FROM origin o JOIN memories source ON source.id = o.item
                  WHERE source.outside AND source.source <> 'merge'
                    AND NOT EXISTS (SELECT 1 FROM decisions WHERE question = 'planted' AND about = 'memory'
-                                     AND item = source.id AND answer = 'no'))
+                                     AND item = source.id AND answer = 'no' AND NOT left_out))
                ORDER BY m.id"#,
             memories
         );

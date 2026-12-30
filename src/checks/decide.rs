@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::checks::evidence::{Evidence, labelled};
-use crate::checks::judge::{FRAME, fitted, most_likely};
+use crate::checks::judge::{FRAME, bytes_left, fitted, most_likely};
 use crate::checks::questions::{QUESTIONS, Wording};
 use crate::config::Settings;
 use crate::engine::prompt::template;
@@ -32,6 +32,8 @@ const FORM: u32 = 1;
 const MAX_TOKENS: u32 = 1024;
 /// More than the name of a question and its answer take.
 const TOKENS_OF_ANSWER: u32 = 24;
+/// More than the form of one answer takes in a request, with what is said at its end.
+const TOKENS_OF_FORM: u32 = 200;
 /// `/v1/decisions` takes no more questions in one request.
 const MOST_QUESTIONS: usize = 400;
 /// In characters, more than the label of an item takes.
@@ -235,6 +237,21 @@ impl Decider {
     /// With how it was asked for, to be saved.
     pub fn judged(&self, decided: Decided) -> Judged {
         Judged { wording: self.wording(decided.matter).to_owned(), decided, left_out: false }
+    }
+
+    /// In characters, how long the evidence of one question can be so that no judge has to be given a shortened one.
+    pub(crate) fn room_beside(&self, matter: Matter, about: &str) -> usize {
+        let item = about.chars().count() + LABEL;
+        let active = self.decision.as_ref().filter(|decision| decision.active);
+        // As `text` divides it: an item has half of the room at most.
+        let of_decision = active.map(|decision| decision.evidence_chars - item.min(decision.evidence_chars / 2));
+        let of_language = (!self.language.is_empty()).then(|| {
+            let wording = self.of(matter).map_or(0, |wording| estimate(&wording.text));
+            let taken = estimate(&self.system) + wording + TOKENS_OF_FORM + FRAME;
+            bytes_left(&self.language, taken, self.language.longest_answer(MAX_TOKENS))
+                .saturating_sub(about.len() + LABEL)
+        });
+        of_decision.into_iter().chain(of_language).min().unwrap_or(usize::MAX)
     }
 
     /// The answers in the order of the questions, each within `limit` or not at all. Never fails.

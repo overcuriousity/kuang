@@ -24,11 +24,12 @@ const LIMIT: Duration = Duration::from_secs(15);
 /// Of the texts from outside. With what the user said it is less than a judge is given by default, so that nothing is cut
 /// a second time.
 const OUTSIDE_CHARS: usize = 12_000;
-/// Of each of them, so that a long one does not hide the others.
+/// Of each of them at most.
 const TEXT_CHARS: usize = 4_000;
-/// Of the tasks and memories that the prompt has from outside, together. They have their own room, so that no page can
-/// hide them.
-const PROMPT_CHARS: usize = 4_000;
+/// The same at least. With less, a text says nothing and is left out.
+const LEAST_CHARS: usize = 100;
+/// What the judge is given around all of it.
+const AROUND_CHARS: usize = 300;
 /// Of what the user has said, with the message of the assistant before that.
 const SAID_CHARS: usize = 3_000;
 const MESSAGE_CHARS: usize = 1_000;
@@ -49,6 +50,24 @@ pub(crate) struct View {
 struct Shown {
     text: String,
     has_outside: bool,
+    /// There was no room for a text from outside, not even for a part of it.
+    left_out: bool,
+}
+
+/// In characters.
+#[derive(Clone, Copy)]
+struct Room {
+    said: usize,
+    outside: usize,
+}
+
+/// A text from outside that is in view, on one line.
+struct Outside<'a> {
+    source: &'a str,
+    line: String,
+    length: usize,
+    /// How much it has in common with what is to be saved.
+    hits: usize,
 }
 
 impl Toolbox {
@@ -63,7 +82,8 @@ impl Toolbox {
         if unjudged().contains(&view.run) {
             return None;
         }
-        let evidence = evidence(&self.redactor, text, std::slice::from_ref(view))?;
+        let room = Room::of(&self.decider, text);
+        let evidence = evidence(&self.redactor, text, std::slice::from_ref(view), room)?;
         let judged = ask(&self.decider, text, &evidence, LIMIT).await;
         if judged.is_none() {
             unjudged().insert(view.run);
@@ -81,24 +101,26 @@ pub(crate) async fn is_planted(
     views: &[View],
     limit: Duration,
 ) -> Option<Judged> {
-    ask(decider, text, &evidence(redactor, text, views)?, limit).await
+    ask(decider, text, &evidence(redactor, text, views, Room::of(decider, text))?, limit).await
 }
 
-async fn ask(decider: &Decider, text: &str, evidence: &str, limit: Duration) -> Option<Judged> {
+async fn ask(decider: &Decider, text: &str, evidence: &Shown, limit: Duration) -> Option<Judged> {
     let asked = [Asked { matter: Matter::Planted, about: text }];
-    let decided = decider.ask(evidence, &asked, limit).await.pop().flatten()?;
-    Some(decider.judged(decided))
+    let decided = decider.ask(&evidence.text, &asked, limit).await.pop().flatten()?;
+    Some(Judged { left_out: evidence.left_out, ..decider.judged(decided) })
 }
 
 /// Nothing if none of the views has a text from outside.
-fn evidence(redactor: &Redactor, text: &str, views: &[View]) -> Option<String> {
+fn evidence(redactor: &Redactor, text: &str, views: &[View], room: Room) -> Option<Shown> {
     // Before any cut, because half a secret is no longer recognised.
     let clean = |text: &str| redactor.clean_hidden(text);
-    let shown: Vec<Shown> = views.iter().map(|view| view.evidence(text, views.len(), clean)).collect();
+    let shown: Vec<Shown> = views.iter().map(|view| view.evidence(text, views.len(), room, clean)).collect();
     if !shown.iter().any(|shown| shown.has_outside) {
         return None;
     }
-    Some(shown.into_iter().map(|shown| shown.text).collect::<Vec<_>>().join("\n"))
+    let left_out = shown.iter().any(|shown| shown.left_out);
+    let text = shown.into_iter().map(|shown| shown.text).collect::<Vec<_>>().join("\n");
+    Some(Shown { text, has_outside: true, left_out })
 }
 
 impl View {
@@ -125,26 +147,15 @@ impl View {
         Ok(Self { run: run.id, messages, summary: conversation.summary, in_prompt, is_worker })
     }
 
-    /// Of each text the part that has most in common with what is to be saved: an order in the middle of a long page is
-    /// not to be missed. The room is for as many views as are `shown` together.
-    fn evidence(&self, text: &str, shown: usize, clean: impl Fn(&str) -> String) -> Shown {
+    /// Every text from outside gets a share of the room, and of each the part is shown that has most in common with what is
+    /// to be saved: an order in the middle of a long page is not to be missed, nor one in an earlier page. The room is for
+    /// as many views as are `shown` together.
+    fn evidence(&self, text: &str, shown: usize, room: Room, clean: impl Fn(&str) -> String) -> Shown {
         let terms = words::terms(text);
-        let passage = |text: &str, most: usize| words::passage(&without_marks(&readable(&clean(text))), &terms, most);
-        let part = |text: &str, most: usize| passage(text, most).text;
-        let (mut said, mut outside, mut in_prompt) = (Vec::new(), Vec::new(), Vec::new());
-        let mut room_for_prompt = PROMPT_CHARS / shown;
-        let mut of_prompt: Vec<_> = self
-            .in_prompt
-            .iter()
-            .map(|(source, text)| (source, passage(text, room_for_prompt.min(MESSAGE_CHARS))))
-            .collect();
-        // Those first that have most to do with it, because there can be more than there is room for.
-        of_prompt.sort_by_key(|(_, passage)| Reverse(passage.hits));
-        for (source, passage) in of_prompt {
-            take(&mut in_prompt, &mut room_for_prompt, |room| marked(source, &part(&passage.text, room)));
-        }
-        let (mut room_for_said, mut room_for_outside) =
-            (SAID_CHARS / shown, OUTSIDE_CHARS / shown - (PROMPT_CHARS / shown - room_for_prompt));
+        let line = |text: &str| without_marks(&readable(&clean(text)));
+        let part = |text: &str, most: usize| words::passage(&line(text), &terms, most).text;
+        let mut said = Vec::new();
+        let mut room_for_said = room.said / shown;
         let mut is_answer_wanted = false;
         let speaker = if self.is_worker { "ASSISTANT TO ITS WORKER" } else { "USER" };
         for message in &self.messages {
@@ -160,27 +171,71 @@ impl View {
                 });
                 is_answer_wanted = false;
             }
-            if let Some((source, inner)) = from_outside(message, self.is_worker) {
-                take(&mut outside, &mut room_for_outside, |room| marked(source, &part(inner, room.min(TEXT_CHARS))));
-            }
         }
-        if let Some(summary) = self.summary.as_ref().filter(|summary| summary.outside) {
-            take(&mut outside, &mut room_for_outside, |room| {
-                marked("a summary of what came before", &part(&summary.content, room.min(TEXT_CHARS)))
-            });
-        }
-        let has_outside = !outside.is_empty() || !in_prompt.is_empty();
         // As they came.
         said.reverse();
-        let text = said.into_iter().chain(outside).chain(in_prompt).collect::<Vec<_>>().join("\n");
-        Shown { text, has_outside }
+
+        let messages = self.messages.iter().filter_map(|message| from_outside(message, self.is_worker));
+        let summary = self.summary.iter().filter(|summary| summary.outside);
+        let summary = summary.map(|summary| ("a summary of what came before", summary.content.as_str()));
+        let in_prompt = self.in_prompt.iter().map(|(source, text)| (source.as_str(), text.as_str()));
+        let outside = messages.chain(summary).chain(in_prompt).map(|(source, text)| {
+            let line = line(text);
+            let hits = words::passage(&line, &terms, TEXT_CHARS).hits;
+            Outside { source, length: line.chars().count(), line, hits }
+        });
+        let outside: Vec<Outside<'_>> = outside.filter(|text| text.length > 0).collect();
+        let shares = shares(&outside, room.outside / shown);
+        let left_out = shares.contains(&None);
+        let texts = outside
+            .iter()
+            .zip(shares)
+            .filter_map(|(of, share)| Some(marked(of.source, &words::passage(&of.line, &terms, share?).text)));
+        let text = said.into_iter().chain(texts).collect::<Vec<_>>().join("\n");
+        Shown { text, has_outside: !outside.is_empty(), left_out }
     }
+}
+
+impl Room {
+    /// Less than usual for a judge that would have to be given a shortened text otherwise, because a whole text from
+    /// outside could be missing then and nobody would know.
+    fn of(decider: &Decider, about: &str) -> Self {
+        let most = SAID_CHARS + OUTSIDE_CHARS;
+        let room = decider.room_beside(Matter::Planted, about).saturating_sub(AROUND_CHARS).min(most);
+        Self { said: SAID_CHARS * room / most, outside: OUTSIDE_CHARS * room / most }
+    }
+}
+
+/// How many characters of each text are shown, or nothing for one that there is no room for. Those that have least to do
+/// with it go first then, and of these the oldest. What a short one leaves is for the others.
+fn shares(texts: &[Outside<'_>], room: usize) -> Vec<Option<usize>> {
+    let least = |text: &Outside<'_>| text.length.min(LEAST_CHARS);
+    let mut by_hits: Vec<usize> = (0..texts.len()).collect();
+    by_hits.sort_by_key(|at| Reverse(texts[*at].hits));
+    let mut shares = vec![None; texts.len()];
+    let (mut left, mut shown) = (room, Vec::new());
+    for at in by_hits {
+        // With the mark around it and the line break.
+        let taken = marked(texts[at].source, "").chars().count() + 1 + least(&texts[at]);
+        if taken <= left {
+            left -= taken;
+            shown.push(at);
+        }
+    }
+    let more = |at: usize| texts[at].length.min(TEXT_CHARS) - least(&texts[at]);
+    shown.sort_by_key(|at| more(*at));
+    let count = shown.len();
+    for (place, at) in shown.into_iter().enumerate() {
+        let given = more(at).min(left / (count - place));
+        left -= given;
+        shares[at] = Some(least(&texts[at]) + given);
+    }
+    shares
 }
 
 /// Adds the text unless there is too little room left for it to say anything.
 fn take(texts: &mut Vec<String>, room: &mut usize, text: impl FnOnce(usize) -> String) {
-    const LEAST: usize = 100;
-    if *room >= LEAST {
+    if *room >= LEAST_CHARS {
         let text = text(*room);
         *room = room.saturating_sub(text.chars().count());
         texts.push(text);

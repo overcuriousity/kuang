@@ -380,11 +380,7 @@ impl Judges {
 
 /// As much of the evidence as each of the backends has room for, beside the `taken` tokens and its answer.
 pub(super) fn fitted(evidence: &Evidence, language: &Pool, taken: u32, max_tokens: u32) -> String {
-    let room = |config: &BackendConfig| {
-        config.context_size.saturating_sub(max_tokens.min(config.max_tokens)).saturating_sub(taken)
-    };
-    // The reverse of `estimate`.
-    let bytes = language.configs().map(room).min().unwrap_or_default() as usize * 3;
+    let bytes = bytes_left(language, taken, max_tokens);
     let mut chars = EVIDENCE_CHARS.min(bytes).max(FEWEST_CHARS);
     loop {
         let text = evidence.text(chars);
@@ -393,6 +389,15 @@ pub(super) fn fitted(evidence: &Evidence, language: &Pool, taken: u32, max_token
         }
         chars = (chars * bytes / text.len()).max(FEWEST_CHARS);
     }
+}
+
+/// Beside the `taken` tokens and the answer, whichever backend it goes to.
+pub(super) fn bytes_left(language: &Pool, taken: u32, max_tokens: u32) -> usize {
+    let room = |config: &BackendConfig| {
+        config.context_size.saturating_sub(max_tokens.min(config.max_tokens)).saturating_sub(taken)
+    };
+    // The reverse of `estimate`.
+    language.configs().map(room).min().unwrap_or_default() as usize * 3
 }
 
 fn schema(questions: &[Question]) -> Value {

@@ -13,7 +13,7 @@ use crate::engine::prompt::MemoryList;
 use crate::error::Error;
 use crate::memory::search::Search;
 use crate::memory::{valid, words};
-use crate::store::decisions::About;
+use crate::store::decisions::{About, Judged};
 use crate::store::index::{Indexed, MessageFilter};
 use crate::store::memories::{Added, Asked, FoundIn, Memory, MemoryState, NewMemory, Source};
 use crate::store::{Message, Role};
@@ -66,7 +66,7 @@ impl Toolbox {
             content,
             source: if is_worker { Source::Worker } else { Source::Chat },
             // A page can come with words that the user did say, but that have nothing to do with what it wants saved.
-            stated: quote.is_some() && (!caller.outside || judged.is_some()),
+            stated: quote.is_some() && (!caller.outside || judged.as_ref().is_some_and(Judged::clears)),
             outside: caller.outside,
             quote,
             asked: Some(Asked { run: caller.run, message: caller.message, call: caller.call.to_owned() }),
