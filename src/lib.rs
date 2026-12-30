@@ -12,6 +12,7 @@ pub mod db;
 pub mod engine;
 pub mod error;
 pub mod eval;
+pub mod evolution;
 pub mod files;
 pub mod llm;
 pub mod memory;

@@ -1,0 +1,107 @@
+//! When a loop acts. All starting values stand here, as data, so that saved ones can take their place.
+
+use super::odds::{Counts, Rates, below, line_seen};
+
+/// What a loop does once its rule holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    /// Takes a memory out of use.
+    Retire,
+    /// Puts another version of a skill in use: an earlier one that is better, or else a revision.
+    Replace,
+}
+
+/// Acts once it is certain enough that the true share of good outcomes is below the line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rule {
+    pub name: &'static str,
+    pub line: f64,
+    pub certainty: f64,
+    /// Fewer uses than this say nothing yet.
+    pub fewest: u32,
+    pub act: Act,
+    /// How long the loop leaves the same thing alone after it has acted.
+    pub rest_hours: u32,
+}
+
+impl Rule {
+    /// `uses` is not always the sum of the counts, because an outcome can count half. `rates` are those of whoever
+    /// has judged the outcomes.
+    pub fn holds(&self, uses: u32, counts: Counts, rates: Rates) -> bool {
+        uses >= self.fewest && below(counts.good, counts.bad, line_seen(self.line, rates)) >= self.certainty
+    }
+}
+
+/// A memory that harms more often than it helps.
+pub const MEMORY_HARMS: Rule =
+    Rule { name: "memory_harms", line: 0.5, certainty: 0.95, fewest: 4, act: Act::Retire, rest_hours: 0 };
+
+/// A version of a skill that fails more often than it succeeds.
+pub const SKILL_FAILS: Rule =
+    Rule { name: "skill_fails", line: 0.5, certainty: 0.95, fewest: 5, act: Act::Replace, rest_hours: 0 };
+
+/// How certain it must be that an earlier version of a skill is better before it is used again.
+pub const SKILL_EARLIER_CERTAINTY: f64 = 0.8;
+
+/// After so many failed revisions a skill is suspended.
+pub const SKILL_FAILED_REVISIONS: u32 = 2;
+
+/// How certain it must be that runs with something from a source do worse, or better, than runs from which it was
+/// withheld, before the threshold for saving from that source moves.
+pub const SOURCE_CERTAINTY: f64 = 0.9;
+
+/// How far that threshold moves each time.
+pub const SOURCE_STEP: f64 = 0.1;
+
+/// A task is paused after so many failed runs in a row.
+pub const TASK_FAILED_IN_A_ROW: u32 = 5;
+
+/// A judge is asked what becomes of a task after so many runs in a row that missed its aim, and after as many again.
+pub const TASK_MISSED_IN_A_ROW: u32 = 3;
+
+/// The bundled examples count as so many observations each way for the error rates of a judge...
+pub const JUDGE_BUNDLED: u32 = 10;
+
+/// ...until there are so many real ones.
+pub const JUDGE_REAL: u32 = 30;
+
+/// The thresholds of a judge are set again after so many hours...
+pub const JUDGE_REST_HOURS: u32 = 7 * 24;
+
+/// ...from so many of the last observations...
+pub const JUDGE_LAST: u32 = 200;
+
+/// ...if there are at least so many.
+pub const JUDGE_FEWEST: u32 = 30;
+
+/// A question that a judge answers with less accuracy goes to the other judge.
+pub const JUDGE_ACCURACY: f64 = 0.6;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rule_waits_for_enough_uses_and_enough_certainty() {
+        let holds = |uses, good, bad| SKILL_FAILS.holds(uses, Counts { good, bad }, Rates::EXACT);
+        assert!(!holds(4, 0.0, 4.0), "certain at 97%, but after too few uses");
+        assert!(holds(5, 0.0, 5.0));
+        assert!(!holds(6, 1.0, 5.0), "only 94% certain");
+        assert!(holds(7, 1.0, 6.0));
+    }
+
+    #[test]
+    fn outcomes_that_count_half_are_whole_uses() {
+        // Four times relied on without success is no more than two times misled.
+        assert!(!MEMORY_HARMS.holds(4, Counts { good: 0.0, bad: 2.0 }, Rates::EXACT));
+        assert!(MEMORY_HARMS.holds(4, Counts { good: 0.0, bad: 4.0 }, Rates::EXACT));
+        assert!(MEMORY_HARMS.holds(8, Counts { good: 0.0, bad: 4.0 }, Rates::EXACT));
+    }
+
+    #[test]
+    fn a_lenient_judge_moves_the_line() {
+        let counts = Counts { good: 4.0, bad: 10.0 };
+        assert!(!SKILL_FAILS.holds(14, counts, Rates::EXACT));
+        assert!(SKILL_FAILS.holds(14, counts, Rates { accepts_good: 1.0, catches_bad: 0.5 }));
+    }
+}

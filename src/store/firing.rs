@@ -14,6 +14,7 @@ use crate::background::schedule::Schedule;
 use crate::config::Settings;
 use crate::engine::prompt::{WorkerTexts, quoted, shown};
 use crate::error::Error;
+use crate::evolution::rules::TASK_FAILED_IN_A_ROW;
 use crate::tools::path::{marked, without_headings};
 use crate::tools::shorten;
 
@@ -23,8 +24,6 @@ const LATE: Duration = Duration::minutes(5);
 /// More than this, and the work of a task is no longer done.
 const TOO_LATE: Duration = Duration::hours(24);
 const RESULT_CHARS: usize = 1_500;
-/// In a row.
-const MOST_FAILURES: u32 = 5;
 const DEFAULT_PROFILE: &str = "full_worker";
 pub(crate) const NOT_RUN: &str = "not run";
 
@@ -354,12 +353,12 @@ pub(super) async fn pause_failing(
     error: &str,
     now: OffsetDateTime,
 ) -> Result<Option<Changes>, Error> {
-    let why = format!("it failed {MOST_FAILURES} times in a row");
+    let why = format!("it failed {TASK_FAILED_IN_A_ROW} times in a row");
     let paused = sqlx::query!(
         "UPDATE tasks SET status = 'paused', reason = ? WHERE id = ? AND status = 'active' AND failures >= ?",
         why,
         task.id,
-        MOST_FAILURES
+        TASK_FAILED_IN_A_ROW
     )
     .execute(&mut *db)
     .await?;
