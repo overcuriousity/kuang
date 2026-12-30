@@ -840,6 +840,8 @@ async fn a_stop_while_no_run_is_open_drops_the_message_that_is_being_prepared() 
     assert_eq!(w.asked().await, [plain("And the weather?")]);
     w.until("SELECT state = 'declined' FROM received WHERE event = '1'").await;
     w.until("SELECT COUNT(*) = 2 FROM received WHERE state = 'done'").await;
+    // The answer is told a moment before its run ends.
+    w.until("SELECT status = 'done' FROM runs").await;
     // Nothing is left to stop.
     w.arrive(from(OWN, "4", "/stop", Vec::new())).await;
     assert_eq!(w.channel.told(OWN, 3).await[2], "No answer is under way.");
