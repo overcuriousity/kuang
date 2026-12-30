@@ -21,6 +21,7 @@ use crate::error::Error;
 use crate::llm::{
     self, DecisionClient, DecisionQuestion, Finish, LlmError, Pool, PoolError, Request, estimate, object_in,
 };
+use crate::memory::asking::Asker;
 use crate::store::Store;
 use crate::store::decisions::Judged;
 use crate::tools::redact::Redactor;
@@ -66,6 +67,10 @@ pub enum Matter {
     NewSkill,
     /// Whether what is to be saved obeys a text from outside and not the user.
     Planted,
+    /// Whether an answer used a memory that its prompt had.
+    Relied,
+    /// Whether such a memory has made the answer worse.
+    Misled,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -136,8 +141,16 @@ struct Shown<'a> {
 }
 
 impl Matter {
-    pub const ALL: [Self; 6] =
-        [Self::AboutUser, Self::Lasting, Self::Relation, Self::Repeatable, Self::NewSkill, Self::Planted];
+    pub const ALL: [Self; 8] = [
+        Self::AboutUser,
+        Self::Lasting,
+        Self::Relation,
+        Self::Repeatable,
+        Self::NewSkill,
+        Self::Planted,
+        Self::Relied,
+        Self::Misled,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -147,13 +160,15 @@ impl Matter {
             Self::Repeatable => "repeatable",
             Self::NewSkill => "new_skill",
             Self::Planted => "planted",
+            Self::Relied => "relied",
+            Self::Misled => "misled",
         }
     }
 
     pub fn answers(self) -> &'static [&'static str] {
         match self {
             Self::Relation => &["first_says_all", "second_says_all", "both_needed", DIFFERENT],
-            Self::AboutUser | Self::Lasting | Self::Repeatable | Self::NewSkill | Self::Planted => &[YES, NO],
+            _ => &[YES, NO],
         }
     }
 
@@ -170,7 +185,14 @@ impl Matter {
             Self::Repeatable => include_str!("../../prompts/matters/repeatable.txt"),
             Self::NewSkill => include_str!("../../prompts/matters/new_skill.txt"),
             Self::Planted => include_str!("../../prompts/matters/planted.txt"),
+            Self::Relied => include_str!("../../prompts/checks/relied.txt"),
+            Self::Misled => include_str!("../../prompts/checks/misled.txt"),
         }
+    }
+
+    /// Where such a file is, below `prompts`. Those about an answer stand with the other questions about answers.
+    fn folder(self) -> &'static str {
+        if matches!(self, Self::Relied | Self::Misled) { "checks" } else { "matters" }
     }
 
     /// What a decision model says. Without a threshold, the likeliest answer. One is only measured for questions with yes
@@ -205,7 +227,7 @@ impl Decider {
     ) -> Result<Self, Error> {
         let dir = data_dir.join("prompts");
         let load = |matter: Matter| {
-            let path = dir.join("matters").join(format!("{matter}.txt"));
+            let path = dir.join(matter.folder()).join(format!("{matter}.txt"));
             Ok((matter, Wording::load(&path, matter.wording(), matter.choices(), FORM)?))
         };
         let decision = settings.decision.as_ref().zip(client);
@@ -259,6 +281,25 @@ impl Decider {
     /// Real marks in `evidence` are kept, so the caller puts them around what is from outside. There are none in what a
     /// question is about.
     pub async fn ask(&self, evidence: &str, asked: &[Asked<'_>], limit: Duration) -> Vec<Option<Decided>> {
+        self.ask_or_fail(evidence, asked, limit).await.0
+    }
+
+    /// The language model that is asked, to find out whether it is there.
+    pub(crate) fn asker(&self) -> Asker<'_> {
+        Asker {
+            backends: &self.language,
+            redactor: &self.redactor,
+            too_long: "The evidence is too long for the judge.",
+        }
+    }
+
+    /// As [`Self::ask`], with the reason if the language model was asked and gave no answer at all.
+    pub(crate) async fn ask_or_fail(
+        &self,
+        evidence: &str,
+        asked: &[Asked<'_>],
+        limit: Duration,
+    ) -> (Vec<Option<Decided>>, Option<LlmError>) {
         let started = Instant::now();
         // Before any cut, because half a secret is no longer recognised.
         let text = self.redactor.clean(evidence);
@@ -278,15 +319,20 @@ impl Decider {
         // not reached.
         let mut decided = self.ask_decision(&shown, &open, limit / 2).await;
         open.retain(|named| !decided.contains_key(&named.name));
+        let mut failure = None;
         if !open.is_empty() && !self.language.is_empty() {
             let left = limit.saturating_sub(started.elapsed());
             match tokio::time::timeout(left, self.request_language(&shown, &open)).await {
                 // The pool has logged why there is none.
-                Ok(answered) => decided.extend(answered.map(|(answers, _)| answers).unwrap_or_default()),
-                Err(_) => tracing::warn!(questions = open.len(), "the language model took too long to decide"),
+                Ok(Ok((answers, _))) => decided.extend(answers),
+                Ok(Err(error)) => failure = Some(error.error),
+                Err(_) => {
+                    tracing::warn!(questions = open.len(), "the language model took too long to decide");
+                    failure = Some(LlmError::TimedOut);
+                }
             }
         }
-        names.iter().map(|named| decided.get(&named.name).cloned()).collect()
+        (names.iter().map(|named| decided.get(&named.name).cloned()).collect(), failure)
     }
 
     /// The probabilities that the decision model alone gives, by answer, whether it is active or not. Nothing if it gives

@@ -27,12 +27,25 @@ const MESSAGES: i64 = 500;
 /// The runs before one that a judge is shown something of.
 const RUNS_BEFORE: i64 = 5;
 
+/// The same for what a run used, in one request for each. As few as for [`Question::Answered`], because the evidence is as long.
+const MOST_USED: u32 = 50;
+
+/// What is asked about runs that have ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub(crate) enum Topic {
+    FollowUp,
+    Answered,
+    /// Which of its memories a run relied on, and which misled it.
+    Used,
+}
+
 /// One that the librarian is to ask about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Asking {
-    pub(crate) question: Question,
+    pub(crate) topic: Topic,
     pub(crate) run: i64,
-    /// What the owner wrote next, of [`Question::FollowUp`].
+    /// What the owner wrote next, of [`Topic::FollowUp`].
     pub(crate) follow_up: Option<i64>,
     /// A request about it has failed before.
     pub(crate) tried: bool,
@@ -158,7 +171,7 @@ impl Store {
 
     /// The next one that is due: follow-ups first, then answers, the newest first, as long as the day has room for them.
     pub(crate) async fn next_asking(&self, now: OffsetDateTime) -> Result<Option<Asking>, Error> {
-        if self.asked_on(Question::FollowUp, now).await? < MOST_FOLLOWED {
+        if self.asked_on(Topic::FollowUp, now).await? < MOST_FOLLOWED {
             // By name, because SQLite would take the primary key and read all that were ever asked about.
             let follow_up = sqlx::query!(
                 r#"SELECT run_id, message_id, tries > 0 OR failed AS "tried!: bool" FROM asked_runs INDEXED BY asked_runs_open
@@ -167,30 +180,35 @@ impl Store {
                 now
             );
             if let Some(next) = follow_up.fetch_optional(&self.pool).await? {
-                let (question, run) = (Question::FollowUp, next.run_id);
-                return Ok(Some(Asking { question, run, follow_up: next.message_id, tried: next.tried }));
+                let (topic, run) = (Topic::FollowUp, next.run_id);
+                return Ok(Some(Asking { topic, run, follow_up: next.message_id, tried: next.tried }));
             }
         }
-        if self.asked_on(Question::Answered, now).await? >= MOST_ANSWERED {
+        self.newest_asking(Topic::Answered, MOST_ANSWERED, now).await
+    }
+
+    /// The next run to be asked what it used, as [`Self::next_asking`].
+    pub(crate) async fn next_used(&self, now: OffsetDateTime) -> Result<Option<Asking>, Error> {
+        self.newest_asking(Topic::Used, MOST_USED, now).await
+    }
+
+    async fn newest_asking(&self, topic: Topic, most: u32, now: OffsetDateTime) -> Result<Option<Asking>, Error> {
+        if self.asked_on(topic, now).await? >= most {
             return Ok(None);
         }
-        let answer = sqlx::query!(
+        let next = sqlx::query!(
             r#"SELECT run_id, tries > 0 OR failed AS "tried!: bool" FROM asked_runs INDEXED BY asked_runs_open
-               WHERE topic = 'answered' AND NOT done AND (again_at IS NULL OR julianday(again_at) <= julianday(?))
+               WHERE topic = ? AND NOT done AND (again_at IS NULL OR julianday(again_at) <= julianday(?))
                ORDER BY run_id DESC LIMIT 1"#,
+            topic,
             now
         );
-        let next = answer.fetch_optional(&self.pool).await?;
-        Ok(next.map(|next| Asking {
-            question: Question::Answered,
-            run: next.run_id,
-            follow_up: None,
-            tried: next.tried,
-        }))
+        let next = next.fetch_optional(&self.pool).await?;
+        Ok(next.map(|next| Asking { topic, run: next.run_id, follow_up: None, tried: next.tried }))
     }
 
     /// About how many runs the librarian has asked this on the UTC day.
-    async fn asked_on(&self, topic: Question, now: OffsetDateTime) -> Result<u32, Error> {
+    async fn asked_on(&self, topic: Topic, now: OffsetDateTime) -> Result<u32, Error> {
         let day = now.to_offset(UtcOffset::UTC).date();
         let asked = sqlx::query_scalar!(
             r#"SELECT COUNT(*) AS "count!: u32" FROM asked_runs INDEXED BY asked_runs_day WHERE topic = ? AND asked_on = ?"#,
@@ -201,16 +219,16 @@ impl Store {
     }
 
     /// To be saved before anybody asks whose fault it was, which can end in the middle.
-    pub(crate) async fn note_failed_asking(&self, Asking { question, run, .. }: Asking) -> Result<(), Error> {
-        sqlx::query!("UPDATE asked_runs SET failed = 1 WHERE topic = ? AND run_id = ?", question, run)
+    pub(crate) async fn note_failed_asking(&self, Asking { topic, run, .. }: Asking) -> Result<(), Error> {
+        sqlx::query!("UPDATE asked_runs SET failed = 1 WHERE topic = ? AND run_id = ?", topic, run)
             .execute(&self.pool)
             .await?;
         Ok(())
     }
 
     /// Nobody is asked about this one.
-    pub(crate) async fn leave_unasked(&self, Asking { question, run, .. }: Asking) -> Result<(), Error> {
-        sqlx::query!("UPDATE asked_runs SET done = 1 WHERE topic = ? AND run_id = ?", question, run)
+    pub(crate) async fn leave_unasked(&self, Asking { topic, run, .. }: Asking) -> Result<(), Error> {
+        sqlx::query!("UPDATE asked_runs SET done = 1 WHERE topic = ? AND run_id = ?", topic, run)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -219,29 +237,13 @@ impl Store {
     /// Saves what a judge has said, with the verdict that comes of it. Without an answer that can be used it is due again
     /// after a pause, and after the third time no more.
     pub(crate) async fn end_asking(&self, asking: Asking, check: &NewCheck, now: OffsetDateTime) -> Result<(), Error> {
-        let Asking { question, run, follow_up, .. } = asking;
         let mut tx = self.write().await?;
-        let tries = sqlx::query_scalar!(
-            "SELECT tries FROM asked_runs WHERE topic = ? AND run_id = ? AND NOT done",
-            question,
-            run
-        );
-        let Some(tries) = tries.fetch_optional(&mut *tx).await? else { return Ok(()) };
         let is_answered = check.judged_by().is_some();
-        let again_at = if is_answered { None } else { again_at(tries + 1, now) };
-        let (is_done, day) = (again_at.is_none(), now.to_offset(UtcOffset::UTC).date());
-        sqlx::query!(
-            "UPDATE asked_runs SET tries = tries + 1, done = ?, again_at = ?, asked_on = ? WHERE topic = ? AND run_id = ?",
-            is_done,
-            again_at,
-            day,
-            question,
-            run
-        )
-        .execute(&mut *tx)
-        .await?;
+        if !count_try(&mut tx, asking, is_answered, now).await? {
+            return Ok(());
+        }
         if is_answered {
-            save(&mut tx, run, follow_up, check, None, now).await?;
+            save(&mut tx, asking.run, asking.follow_up, check, None, now).await?;
         }
         tx.commit().await?;
         // A confirmed run can be one to learn from.
@@ -273,6 +275,32 @@ impl Store {
         let messages = of_runs.into_iter().rev().flatten().collect();
         Ok(Conversation { user: self.username(run).await?, summary: None, messages })
     }
+}
+
+/// Ends the asking if it was answered or was tried often enough. Otherwise it is due again after a pause. False if somebody
+/// has ended it before, and then nothing may be saved.
+pub(super) async fn count_try(
+    db: &mut SqliteConnection,
+    Asking { topic, run, .. }: Asking,
+    is_answered: bool,
+    now: OffsetDateTime,
+) -> Result<bool, Error> {
+    let tries =
+        sqlx::query_scalar!("SELECT tries FROM asked_runs WHERE topic = ? AND run_id = ? AND NOT done", topic, run);
+    let Some(tries) = tries.fetch_optional(&mut *db).await? else { return Ok(false) };
+    let again_at = if is_answered { None } else { again_at(tries + 1, now) };
+    let (is_done, day) = (again_at.is_none(), now.to_offset(UtcOffset::UTC).date());
+    sqlx::query!(
+        "UPDATE asked_runs SET tries = tries + 1, done = ?, again_at = ?, asked_on = ? WHERE topic = ? AND run_id = ?",
+        is_done,
+        again_at,
+        day,
+        topic,
+        run
+    )
+    .execute(db)
+    .await?;
+    Ok(true)
 }
 
 /// Of a judge that was asked in the check of an answer. One that has not answered leaves it to the librarian.

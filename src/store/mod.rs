@@ -36,10 +36,11 @@ use std::sync::Arc;
 
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
-pub(crate) use asked::Asking;
+pub(crate) use asked::{Asking, Topic};
 pub use chats::{Chat, Due, KnownChat};
 pub use checks::*;
 pub use collect::Collected;
+pub(crate) use effects::Effect;
 pub use files::{KeptFile, NewFile};
 pub use firing::*;
 pub use measure::*;

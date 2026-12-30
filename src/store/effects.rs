@@ -5,12 +5,46 @@ use std::collections::HashMap;
 use sqlx::types::Json;
 use time::{Duration, OffsetDateTime};
 
-use super::Store;
+use super::asked::count_try;
 use super::changes::Source;
+use super::{Asking, Store};
 use crate::error::Error;
 use crate::evolution::odds::Counts;
 
+/// What a run did with a memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Effect {
+    pub(crate) memory: i64,
+    pub(crate) relied: bool,
+    pub(crate) misled: bool,
+    /// The model and the hash of the wording, of each of the two answers.
+    pub(crate) judge: String,
+}
+
 impl Store {
+    /// Saves what a judge has said of the memories of a run. With none it had no answer that can be used, and is asked again
+    /// as [`Store::end_asking`] says.
+    pub(crate) async fn end_using(&self, asking: Asking, effects: &[Effect], now: OffsetDateTime) -> Result<(), Error> {
+        let mut tx = self.write().await?;
+        if !count_try(&mut tx, asking, !effects.is_empty(), now).await? {
+            return Ok(());
+        }
+        for Effect { memory, relied, misled, judge } in effects {
+            sqlx::query!(
+                "INSERT INTO effects (run_id, kind, item, relied, misled, judge) VALUES (?, 'memory', ?, ?, ?, ?)",
+                asking.run,
+                memory,
+                relied,
+                misled,
+                judge
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// How often each of these memories has helped and how often it has harmed, by what is known of the runs now. One that
     /// an answer relied on without success counts half, because something else can have been the reason. Those that no run
     /// was asked about are missing.

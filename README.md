@@ -61,7 +61,7 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 
 Kuang keeps what will still be true later, in the same database as everything else:
 
-- **Memories**: facts about you, such as where you live or how you like your answers. Kuang saves them in the chat, and also looks for them in the background in conversations that have been quiet for a while. Each says where it came from.
+- **Memories**: facts about you, such as where you live or how you like your answers. Kuang saves them in the chat, and also looks for them in the background in conversations that have been quiet for a while. Each says where it came from. When there is no room for all, those come first that have helped earlier answers. About one in ten is left out of an answer by chance, to see whether it helps; Kuang can still look it up.
 - **Skills**: how something is done, step by step. Kuang saves them in the chat, and writes one by itself after work with at least three tool calls that was confirmed, by a check of a worker, by a judge who finds that an answer did what you had asked for, by your next message or by your `/good`. The list of skills that the model is given counts all of these as confirmed. A judge says first whether such work can come up again and whether there is a skill for it already.
 - **Your earlier messages** can be searched, by you and by Kuang.
 

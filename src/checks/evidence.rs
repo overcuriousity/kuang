@@ -207,6 +207,23 @@ pub(crate) fn work(known: &[String], aim: &str, earlier: &[String], calls: &[Cal
     )
 }
 
+/// What a judge is given that says which memories an answer relied on. In the form of the examples in `evals/matters.jsonl`.
+/// `asked` is the last message of the user before it. It leaves room for ten memories in a request to a decision model with
+/// the usual `context_chars`, see [`Decider`](super::Decider).
+pub(crate) fn used(asked: &str, calls: &[Call], answer: &str, redactor: &Redactor) -> String {
+    const ASKED: usize = 2_000;
+    const BROUGHT: usize = 1_000;
+    const CALLS: usize = 3_000;
+    const ANSWER: usize = 5_000;
+    let (own, brought) = own_words(asked);
+    let own = Body::Written(redactor.clean(own)).render(ASKED);
+    let brought = brought.map(|text| Body::Marked(redactor.clean(text)).render(BROUGHT));
+    let brought = brought.map(|text| format!("\n\nWhat came with that:\n{text}")).unwrap_or_default();
+    let calls = Body::Listed(calls.iter().map(|call| entry(call, true, redactor)).collect(), None).render(CALLS);
+    let answer = Body::Written(redactor.clean(answer)).render(ANSWER);
+    format!("What the user asked:\n{own}{brought}\n\nThe tool calls:\n{calls}\n\nThe answer:\n{answer}")
+}
+
 fn earlier_calls(run: &Run, conversation: &Conversation, redactor: &Redactor) -> Body {
     let messages = conversation.messages.iter().filter(|message| message.run_id != run.id);
     let calls: Vec<&ToolCall> = messages.flat_map(|message| &message.tool_calls).collect();

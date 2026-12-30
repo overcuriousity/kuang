@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT run_id, tries > 0 OR failed AS \"tried!: bool\" FROM asked_runs INDEXED BY asked_runs_open\n               WHERE topic = 'answered' AND NOT done AND (again_at IS NULL OR julianday(again_at) <= julianday(?))\n               ORDER BY run_id DESC LIMIT 1",
+  "query": "SELECT run_id, tries > 0 OR failed AS \"tried!: bool\" FROM asked_runs INDEXED BY asked_runs_open\n               WHERE topic = ? AND NOT done AND (again_at IS NULL OR julianday(again_at) <= julianday(?))\n               ORDER BY run_id DESC LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -22,12 +22,12 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 2
     },
     "nullable": [
       false,
       false
     ]
   },
-  "hash": "043c3b735fb9cf2aca1e643925a7f388dda1b9901a3e03935ddd81be5ee70677"
+  "hash": "6ec39ad28664673186a9c4553c83115c8c388927c6a7a82b2c6404960561582a"
 }

@@ -20,6 +20,7 @@ use super::unjudged::{Unjudged, UnjudgedParts};
 use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
 use crate::error::Error;
+use crate::evolution::effects::{EffectParts, Effects};
 use crate::evolution::verdicts::{VerdictParts, Verdicts};
 use crate::llm::LlmError;
 use crate::service::ServiceParts;
@@ -160,7 +161,11 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
     }
     if settings.checks.look_back() {
         let (engine, owner) = (parts.engine.clone(), settings.owner.trim().to_owned());
-        jobs.push(boxed(Verdicts::new(VerdictParts { store: store.clone(), engine, owner })));
+        jobs.push(boxed(Verdicts::new(VerdictParts { store: store.clone(), engine, owner: owner.clone() })));
+        if settings.memory.enabled {
+            let (decider, redactor) = (parts.decider.clone(), parts.redactor.clone());
+            jobs.push(boxed(Effects::new(EffectParts { store: store.clone(), decider, redactor, owner })));
+        }
     }
     if kinds.contains(&Indexed::Message) {
         jobs.push(boxed(Messages::new(store.clone(), &settings.owner)));

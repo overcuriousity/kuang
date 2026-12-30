@@ -882,7 +882,7 @@ async fn no_round_reads_all_runs_or_messages() {
     let queries = [
         ("the messages since", "m.id > ? AND m.id <= ? AND m.role = 'user'", "SEARCH m USING INTEGER PRIMARY KEY"),
         ("the next follow-up", "WHERE topic = 'follow_up' AND NOT done", "asked_runs_open (topic=?)"),
-        ("the next answer", "WHERE topic = 'answered' AND NOT done", "asked_runs_open (topic=?)"),
+        ("the next answer", "WHERE topic = ? AND NOT done AND", "asked_runs_open (topic=?)"),
         ("those of the day", "WHERE topic = ? AND asked_on", "asked_runs_day (topic=? AND asked_on=?)"),
         ("the last answer", "tool_calls IS NULL AS \"is_text!: bool\"", "messages_spoken (thread_id=? AND run_id<?)"),
         ("a greeting", "AND id >= ? AND id < ? AND kind = 'chat'", "SEARCH runs USING"),

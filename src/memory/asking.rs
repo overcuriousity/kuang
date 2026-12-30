@@ -12,10 +12,10 @@ use crate::memory::valid::sameness;
 use crate::store::Usage;
 use crate::tools::redact::Redactor;
 
-pub(super) const NO_ANSWER: &str = "The model gave no answer that can be used.";
+pub(crate) const NO_ANSWER: &str = "The model gave no answer that can be used.";
 
 /// For judges that the librarian asks: as long as any other request of it may take, because nobody waits.
-pub(super) const LONGEST: Duration = Duration::from_secs(5 * 60);
+pub(crate) const LONGEST: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) struct Asker<'a> {
     pub(crate) backends: &'a Pool,

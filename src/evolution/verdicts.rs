@@ -1,17 +1,16 @@
 //! Asks judges how the owner's runs went: by what the owner wrote next, and whether an answer does what it was asked for.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use time::OffsetDateTime;
 
+use super::asking::{Asked, Asks, answered, ask_about};
 use crate::checks::{Evidence, Facts, Judgement, follow_up, looking_back};
 use crate::engine::Engine;
 use crate::error::Error;
+use crate::memory::asking::Asker;
 use crate::memory::librarian::{Did, Job, Planned};
-use crate::store::{Asking, CheckAnswer, Message, Role, Run, RunKind, RunStatus, Store, final_answer};
-
-const NO_ANSWER: &str = "No judge gave an answer that can be used.";
+use crate::store::{Asking, CheckAnswer, Message, NewCheck, Question, Role, Run, RunKind, Store, Topic};
 
 pub struct VerdictParts {
     pub store: Store,
@@ -31,16 +30,30 @@ impl Verdicts {
         Self { parts, planned: Planned::default() }
     }
 
-    /// Nothing if there is nothing to ask about it.
-    async fn evidence(&self, asking: Asking) -> Result<Option<Evidence>, Error> {
-        let VerdictParts { store, engine, owner } = &self.parts;
-        let run = store.run(asking.run).await?;
-        if run.status != RunStatus::Done || !store.username(&run).await?.eq_ignore_ascii_case(owner.trim()) {
+    /// The message that has led to the answer. A report follows from the last one before it, and a reminder from none.
+    async fn asked(&self, run: &Run) -> Result<Option<String>, Error> {
+        if run.kind != RunKind::Chat {
             return Ok(None);
         }
-        // As the owner has it before them, also if a correction has led to nothing.
-        let answer = final_answer(store.run_messages(&run).await?, store.first_answer_stands(run.id).await?);
-        let Some(answer) = answer.filter(|answer| !answer.text.trim().is_empty()) else { return Ok(None) };
+        Ok(self.parts.store.last_said(run.thread_id, run.id).await?.map(|message| message.content))
+    }
+}
+
+impl Asks for Verdicts {
+    type Evidence = Evidence;
+    type Said = NewCheck;
+
+    fn store(&self) -> &Store {
+        &self.parts.store
+    }
+
+    fn asker(&self) -> Asker<'_> {
+        self.parts.engine.judging()
+    }
+
+    async fn evidence(&self, asking: Asking) -> Result<Option<Evidence>, Error> {
+        let VerdictParts { store, engine, owner } = &self.parts;
+        let Some((run, answer)) = answered(store, owner, asking.run).await? else { return Ok(None) };
         let redactor = engine.redactor();
         if let Some(next) = asking.follow_up {
             let Some((next, _)) = store.message_in_thread(next).await? else { return Ok(None) };
@@ -57,12 +70,15 @@ impl Verdicts {
         Ok(Some(looking_back(&run, &facts, &conversation, redactor)))
     }
 
-    /// The message that has led to the answer. A report follows from the last one before it, and a reminder from none.
-    async fn asked(&self, run: &Run) -> Result<Option<String>, Error> {
-        if run.kind != RunKind::Chat {
-            return Ok(None);
-        }
-        Ok(self.parts.store.last_said(run.thread_id, run.id).await?.map(|message| message.content))
+    async fn ask(&self, asking: Asking, evidence: &Evidence) -> Result<Asked<NewCheck>, Error> {
+        let question = if asking.topic == Topic::FollowUp { Question::FollowUp } else { Question::Answered };
+        let Judgement { checks, failure, .. } = self.parts.engine.judge(evidence, question).await;
+        let said = checks.into_iter().next().ok_or(Error::Impossible)?;
+        Ok(Asked { is_answered: said.answer != CheckAnswer::Unknown, said, failure })
+    }
+
+    async fn save(&self, asking: Asking, said: &NewCheck, now: OffsetDateTime) -> Result<(), Error> {
+        self.parts.store.end_asking(asking, said, now).await
     }
 }
 
@@ -79,8 +95,7 @@ impl Job for Verdicts {
 
     /// Asks about one run.
     async fn next(&self, now: OffsetDateTime) -> Result<Did, Error> {
-        let started = Instant::now();
-        let VerdictParts { store, engine, owner } = &self.parts;
+        let VerdictParts { store, owner, .. } = &self.parts;
         if store.pair_follow_ups(owner.trim()).await? {
             return Ok(Did::Something);
         }
@@ -89,32 +104,6 @@ impl Job for Verdicts {
             None => store.next_asking(now).await?,
         };
         let Some(asking) = next else { return Ok(Did::Nothing) };
-        let Some(evidence) = self.evidence(asking).await? else {
-            store.leave_unasked(asking).await?;
-            return Ok(Did::Something);
-        };
-        let asker = engine.judging();
-        // Before the request, because that may end the judge, and then nobody could say whose fault it was.
-        if asking.tried {
-            asker.is_there().await?;
-        }
-        let Judgement { checks, failure, .. } = engine.judge(&evidence, asking.question).await;
-        let check = checks.first().ok_or(Error::Impossible)?;
-        let is_answered = check.answer != CheckAnswer::Unknown;
-        if !is_answered && let Some(error) = failure {
-            store.note_failed_asking(asking).await?;
-            // One that is away says nothing about the text, which would otherwise be passed over.
-            if !asking.tried && !asker.is_about_the_text(&error).await {
-                return Err(Error::Endpoint(error.to_string()));
-            }
-        }
-        store.end_asking(asking, check, now + started.elapsed()).await?;
-        if !is_answered {
-            // So the job pauses, and a judge that hangs does not hold up the others for each of the runs.
-            return Err(Error::Endpoint(NO_ANSWER.to_owned()));
-        }
-        let (run, question, answer) = (asking.run, asking.question, check.answer);
-        tracing::debug!(run, %question, %answer, "a judge was asked how a run went");
-        Ok(Did::Something)
+        ask_about(self, asking, now).await
     }
 }
