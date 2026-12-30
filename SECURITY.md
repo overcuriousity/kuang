@@ -8,10 +8,11 @@ Supported: the latest release.
 
 Kuang saves memories, skills and tasks without asking you. So a web page, a file or the output of a command can lead to one that lasts: a memory that every later chat is given, a skill that Kuang follows, or a task whose worker acts again and again.
 
-- **What stands against it**: a model is asked whether the text has ordered what is to be saved, and then it is not saved. That model can err, and a text can be written to deceive it. If it does not answer within 15 seconds, or no text from outside is left in view to show it, what is to be saved is saved.
-- **An error of it lasts**: once it has said no about a memory or a task, chats that are given that no longer count as having read a text from elsewhere, and what they save is not judged because of it. The same holds for a task once you give it another text of what is to be done, so read all of it when you do. A new name alone does not count.
+- **What stands against it**: a model is asked whether the text has ordered what is to be saved, and then it is not saved. That model can err, and a text can be written to deceive it. A chat waits 15 seconds for it at most, for all that is saved in one answer. If it has not answered by then, or no text from outside is left in view to show it, what is to be saved is saved with a mark.
+- **It is asked again in the background** about each memory, skill and active task that has the mark and no answer yet, also those from before the update. If it says yes then, a memory or a skill is taken out of use and a task is paused. Until there is an answer they stay in use. By then the text that led to one may be gone, and the model has only the entry itself to go by. `learned = false` under `[app.checks]` turns this off.
+- **An error of it lasts**: once it has said no about a memory, a skill or a task, chats that are given that no longer count as having read a text from elsewhere, and what they save is not judged because of it. The same holds for what you approve, edit or bring back after such a yes, and for a task once you give it another text of what is to be done. So read all of it when you do. A new name of a task alone does not count.
 - **How to see it**: the pages Memories, Skills and Tasks mark what was written after such a text, and link the run that added it. The log of changes on the first two does so too.
-- **How to take it back**: Undo in that log, or `kuang memory undo`. Delete a task, or change it. What was done with it meanwhile stays done.
+- **How to take it back**: Undo in that log, or `kuang memory undo`. Delete a task, or change it. If the model was wrong to reject something, Undo brings it back, and a paused task can be resumed. What was done with it meanwhile stays done.
 - **How to be asked first**:
 
   ```toml
@@ -21,7 +22,7 @@ Kuang saves memories, skills and tasks without asking you. So a web page, a file
   task = "ask"
   ```
 
-  This is about calls in chats and of workers, which then wait for you. Kuang also writes skills by itself, from confirmed work that can have read such a text: `draft = false` under `[app.skills]` turns that off. When it looks for facts in earlier conversations, it leaves out pages, attachments and answers that may follow them.
+  This is about calls in chats and of workers, which then wait for you. No model judges what you say yes to. Kuang also writes skills by itself, from confirmed work that can have read such a text: `draft = false` under `[app.skills]` turns that off. When it looks for facts in earlier conversations, it leaves out pages, attachments and answers that may follow them.
 
 ## What the messengers protect, and what not
 

@@ -49,7 +49,7 @@ passkeys = true
 # compaction = []                # empty: the same as base
 # translation = []               # empty: the same as base; only used with app.plain_calls
 # checks = []                    # who judges answers, workers and what is saved after text from elsewhere; empty: the same as base
-# memory = []                    # harvest, merging and drafts of skills, and who judges them; empty: the same as base
+# memory = []                    # harvest, merging and drafts of skills, and who judges these and what has no answer yet; empty: the same as base
 
 # [app.limits]
 # rounds = 30

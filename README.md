@@ -52,7 +52,7 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 - The times are those of `app.timezone`, which is UTC until you set it.
 - If the server was off, a reminder comes late and says when it was due. Work that is more than a day late is left out.
 - A task whose worker fails five times in a row is paused, and Kuang tells you.
-- Tasks change without a question. After a text from elsewhere, a judge says first whether that text has ordered the work, and then nothing is changed. Without an answer they change. A task written after such a text is marked as one with text from a web page, a file or a command. With `task = "ask"` under `[app.tools]`, Kuang asks you about every call.
+- Tasks change without a question. After a text from elsewhere, a judge says first whether that text has ordered the work, and then nothing is changed. Without an answer they change. A task written after such a text is marked as one with text from a web page, a file or a command. If no judge has answered about it yet, one is asked in the background, and pauses the task if the text has ordered it. With `task = "ask"` under `[app.tools]`, Kuang asks you about every call.
 - A deleted task can be brought back on the Tasks page for 30 days.
 
 `/tasks` lists the tasks of a chat, and `/tasks pause 2` pauses one; `resume`, `complete` and `delete` work the same way. In the terminal, `kuang tasks` lists the active and the paused tasks of all chats; `--all` adds the completed ones, and `--json` is for scripts.
@@ -67,7 +67,7 @@ Kuang keeps what will still be true later, in the same database as everything el
 
 The pages Memories and Skills, linked from the chat, show all of it. You can add, edit and delete there, and take back each of the last changes with Undo. What you delete is no longer used, but stays in the database.
 
-Both are used at once, also a new version of a skill that you wrote. When Kuang wants to save one after it has read a web page, a file or the output of a command, a judge is asked first whether the text has ordered it, and then it is not saved. Without an answer it is saved, and its page says that it may come from such a text. The judge is asked even if Kuang quotes you, because your words can be about something else. Kuang follows a skill step by step, so look at those that it has written. [SECURITY.md](SECURITY.md) says what can go wrong there, and how to be asked before anything is saved.
+Both are used at once, also a new version of a skill that you wrote. When Kuang wants to save one after it has read a web page, a file or the output of a command, a judge is asked first whether the text has ordered it, and then it is not saved. Without an answer it is saved, and its page says that it may come from such a text. A judge is then asked again in the background, also about what is from before the update, and takes it out of use if the text has ordered it. The log says "by a judge", and you can undo it. The judge is asked even if Kuang quotes you, because your words can be about something else. Kuang follows a skill step by step, so look at those that it has written. [SECURITY.md](SECURITY.md) says what can go wrong there, and how to be asked before anything is saved.
 
 What waited for your approval before the update is put in use when the server starts: each memory, and the newest version of each skill. What you had taken back is rejected. The log of changes says "by the update", and each can be undone.
 
@@ -114,7 +114,7 @@ A model can say that it has done what it has not. So a judge is asked about each
 - **Cost**: one more request to a model for nearly every answer and every worker, and at least two more for a correction. You read the answer before its check, but your next message waits for the end of the run: at most two minutes for a check, with the correction and its own check on top.
 - **Errors**: the judge is a model too, so it misses false claims and doubts true ones. How often is not known: it has not been measured with real models yet.
 - **Data**: the judge gets parts of the conversation. It is the model that also answers, unless `app.roles.checks` names another. What it was shown is saved with each check, so the database grows, and nothing deletes it yet.
-- `[app.checks]` turns the checks of answers and those of workers off. With `correct = false`, what they find is only marked, a repeated answer is left alone, and a worker is not sent back to its work.
+- `[app.checks]` turns the checks of answers and those of workers off. With `correct = false`, what they find is only marked, a repeated answer is left alone, and a worker is not sent back to its work. With `learned = false`, no judge is asked in the background about what was saved after a text from elsewhere.
 
 The Checks page, linked from the chat, lists what the judge has said. Mark there whether it was right, or how a worker really ended. A false alarm that you mark as wrong goes from the chat, and your marks are what the judges are measured by. The answers to guests are checked too, but are not on the page.
 

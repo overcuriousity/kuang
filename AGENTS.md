@@ -28,7 +28,7 @@ A worker is a run in a hidden thread of its own; the tables `workflows`, `worker
 - Each change of theirs is one transaction and finds out from the tables what is due, so that a kill at any moment neither loses nor repeats it. `tests/kill.rs` checks that.
 - Clones of a `Store` share the nudge that wakes the keeper. Clone the one there is; what a second `Store::new` changes is only seen up to a minute later.
 - What becomes due by itself needs its time in `Rounds::next_time`. Functions that depend on the time take `now`.
-- A task changes without a question, whoever has led to it. If outside content is in view, `planted` is asked before a call adds, changes or resumes a task that a worker does (`Toolbox::judged` in `src/tools/tasks.rs`), about what will be done, when and with which profile. Yes changes nothing. No or no answer does it, and the answer is saved in the same transaction, but only if the task gets the text that was judged (`JudgedTask`), because it can have changed while the judge was asked. `tasks.cleared` is what is left of it, see "Marks". A reminder is not asked about, nor is a call that the owner has approved. With `task = "ask"` the owner is told what each call does, and who else has led to it if anybody has (`Toolbox::told_to_owner`), and is asked again if the task has changed by the yes. A call that waits although the settings do not ask is from before an update. It goes on at the start and is judged as any other, because nobody has said yes to it (`ToolPath::needs_no_yes`). A new way to have a worker act again and again belongs into `Effect` (`src/tools/effect.rs`).
+- A task changes without a question, whoever has led to it. If outside content is in view, `planted` is asked before a call adds, changes or resumes a task that a worker does (`Toolbox::judged` in `src/tools/tasks.rs`), about what will be done, when and with which profile. Yes changes nothing. No or no answer does it, and the answer is saved in the same transaction, but only if the task gets the text that was judged (`JudgedTask`), because it can have changed while the judge was asked. `tasks.cleared` is what is left of it, see "Marks". A call for a reminder is not judged, but the librarian asks about it later if it is marked. A call that the owner has approved is not judged either, see "Marks". With `task = "ask"` the owner is told what each call does, and who else has led to it if anybody has (`Toolbox::told_to_owner`), and is asked again if the task has changed by the yes. A call that waits although the settings do not ask is from before an update. It goes on at the start and is judged as any other, because nobody has said yes to it (`ToolPath::needs_no_yes`). A new way to have a worker act again and again belongs into `Effect` (`src/tools/effect.rs`).
 - `prompts/` holds the prompts; the sentences around reports and results are in `src/engine/prompt.rs`. A change of the arguments of `task`, `worker_delegation` or `skill` also concerns `prompts/translate_*.txt`, whose examples the tests carry out.
 
 ## Memory and skills
@@ -37,53 +37,55 @@ A memory is one fact about the owner. A skill is a procedure under a name, with 
 
 ### What a judge decides
 
-Nothing that Kuang learns or plans waits for the owner. `Decider` (`src/checks/decide.rs`) asks a `Matter` about it: the active decision model for at most 10 seconds and half of the time there is, then the language model with what is still open. In chats and workers that is the pool of `roles.checks` with 15 seconds for all of it, in the librarian that of `roles.memory` with 5 minutes. A decision model that hangs is not asked again for 5 minutes. No transaction is open meanwhile. Without an answer the caller has a fixed outcome:
+Nothing that Kuang learns or plans waits for the owner. `Decider` (`src/checks/decide.rs`) asks a `Matter` about it: the active decision model for at most 10 seconds and half of the time there is, then the language model with what is still open. In chats and workers that is the pool of `roles.checks`, in the librarian that of `roles.memory` with 5 minutes. A chat run has 15 seconds for all of its questions together, because somebody waits (`Toolbox::is_planted`). A worker has them for each question. A decision model that hangs is not asked again for 5 minutes. No transaction is open meanwhile. Without an answer the caller has a fixed outcome:
 
 | `Matter` | Asked about | An answer | No answer |
 |---|---|---|---|
 | `about_user`, `lasting` | each fact of a harvest | a no to either leaves it out | kept |
 | `relation` | two memories that are near each other | one goes, one sentence takes the place of both, or both stay | both stay |
 | `repeatable`, `new_skill` | a confirmed run | both yes: a skill is drafted | no draft |
-| `planted` | a memory, a version, a draft or a worker's task with outside content in view | yes: nothing is saved or changed | saved with its mark |
+| `planted`, before something is saved | a memory, a version, a draft or a worker's task with outside content in view | yes: nothing is saved or changed | saved with its mark |
+| `planted`, later | a marked memory, version in use or active task that is not cleared | yes: the memory or version is rejected, the task paused | stays in use, asked again after a day |
 
-The answer is in `decisions`, saved in the transaction of what it decided (`decisions::save`). A call that is made again after a kill may ask again, but saves nothing twice.
+The answer is in `decisions`, saved in the transaction of what it decided (`decisions::save`). A call that is made again after a kill may ask again, but saves nothing twice. An answer about a text that is saved already has the number of that memory or version. A call that the owner has approved is not judged.
 
 ### Marks
 
 `outside` on a memory, a version or a task says that outside content was in view, and is never taken away. It passes to a run (`runs.outside`), and so to what that run saves, unless the text is cleared:
 
-- A **memory** is cleared by a `planted` answer "no" about it, and by the owner who approved or edited it, because that takes reading it. One that a merge has made is cleared if all of its sources are (`Store::uncleared_among`).
-- A **task** is cleared (`tasks.cleared`) by a `planted` answer "no", and by the owner who gives it another text of what is done, which is the prompt, or the content where there is no prompt: through the API, or with their own request in a chat that has nothing from outside in view (`By::Owner` in `src/tools/tasks.rs`). A new name from the owner neither clears a task nor ends that. Another text from anybody else ends it if no judge has cleared it anew.
-- A **version** never marks the run that reads it, see "Skills".
+- A **memory** or a **version** is cleared by a `planted` answer "no" about it. It is also cleared by the owner who wrote, edited or approved it, or who undid its rejection by a judge, because that takes reading it. Undoing the approval ends that. The views `cleared_memories` and `uncleared_versions` say so. A memory that a merge has made is also cleared if all of its sources are (`Store::uncleared_among`).
+- A call with `append_memory = "ask"` or `skill = "ask"` that the owner says yes to is logged as a change by the owner, which clears what it saves. If that text is in use already, the yes clears what is there.
+- A **task** is cleared (`tasks.cleared`) by a `planted` answer "no", and by the owner who gives it another text of what is done, which is the prompt, or the content where there is no prompt: through the API, or with their own request in a chat that has nothing from outside in view (`By::Owner` in `src/tools/tasks.rs`). A task that is added with the owner's yes is cleared too, and a change with their yes counts as the owner's (`By::Approved`). So does resuming one that a judge has paused. A new name from the owner neither clears a task nor ends that. Another text from anybody else ends it if no judge has cleared it anew.
+- A "no" clears nothing if there was no room to show the judge every text from outside (`decisions.left_out`, `Judged::clears`).
 
-An uncleared text marks the run whose prompt has it, that is given it by `recall` or `task`, and, of a task, its worker and what the chat is told of it. The result of a task has a mark of its own (`result_outside`), which nothing clears. The prompt reads the same either way. A call that is quoted from a marked text does not run, cleared or not (`Store::marked_texts`).
+An uncleared text marks the run whose prompt has it or lists it, that is given it by `recall`, `task` or `skill`, and, of a task, its worker and what the chat is told of it. The result of a task has a mark of its own (`result_outside`), which nothing clears. The prompt reads the same either way. A call that is quoted from a marked text does not run, cleared or not (`Store::marked_texts`, `Store::versions_from_outside`). A migration that makes `decisions`, `changes`, `changed`, `memories` or `skill_versions` anew has to make the two views anew.
 
 ### States and the log
 
 - The text of a memory or a version never changes. An edit or a merge adds a row and changes the states of the old ones, so a number always stands for the same text.
 - Only `record` (`src/store/changes.rs`) changes a state. In one transaction it sets the state, keeps the words of what is in use and writes one row of `changes` with the states before and after. Undoing needs nothing else, so whatever skips it cannot be undone and is found by no search. `Standing` is saved there as JSON, and a change of its form needs a migration.
 - A prompt has only `active` memories and the version in use of `active` skills, and that version is always an approved one: `record` refuses a change after which it would not be. The same text is never active twice.
-- A new memory is active at once and never `waiting`; the same text in a new memory takes the place of one that waits from before an update. It is `stated` if `valid::quoted_in` has found its quotation in a message that the owner typed, but after outside content only if the judge said no: a page can come with a true quotation that has nothing to do with the entry.
+- A new memory is active at once and never `waiting`; the same text in a new memory takes the place of one that waits from before an update. It is `stated` if `valid::quoted_in` has found its quotation in a message that the owner typed, but after outside content only if a judge has cleared it or the owner has approved the call: a page can come with a true quotation that has nothing to do with the entry.
 - The same holds for a version of a skill: it is in use at once, whoever wrote it. One that waits is from before an update. It becomes approved by the librarian or when the same text is saved again. The new version then takes over its mark `outside`, unless the owner has written it.
 - Whether outside content is in view is read when the call is carried out.
 - `stated` means that the owner said or wrote it. Such a memory is merged like any other, and undoing the merge brings it back. Automatic jobs do not bring back what was rejected, deleted or replaced (`Source::is_automatic`).
 - Nothing waits again. Undoing the approval of what waited gives `rejected`, and undoing its rejection puts a memory in use and leaves a version that can be chosen (`brought_back` in `src/store/memories.rs` and `src/store/skills.rs`).
 - `LeftWaiting` (`src/memory/librarian.rs`) decides about what waits from before an update, before the other jobs and without a model: each memory is put in use, and of the versions of a skill the newest, if the one in use is not newer. The rest is rejected, as is what has the same text as something in use, and what the owner had taken out of use by undoing a change, after which it waited again. Each is a change of its own by `Source::Update`.
-- `tests/kill_memory.rs` kills the server around all of this and checks each database that is left. What must never be half there is in its list `HALF_DONE`; a new table that belongs to one of these transactions needs an entry.
+- `tests/kill_memory.rs` kills the server around all of this and checks each database that is left. What must never be half there is in its lists `HALF_DONE` and `HALF_JUDGED`; a new table that belongs to one of these transactions needs an entry.
 
 ### Memories
 
 - `src/engine/known.rs` decides once per run which memories and skills its prompt has, in at most a tenth and a twentieth of the context, and `Store::look_up` saves that. So a restart neither searches again nor changes the prompt. What leaves use is gone with the next request all the same.
-- `planted` (`src/tools/planted.rs`) is shown all outside text that the run has before it, also what only the system prompt has: the marked tasks and memories that are not cleared, the latter of every run whose messages are in view. Whatever else brings such text into the prompt belongs into `View`. If none of it is left, because it was compacted or cleared, nobody is asked, which is the same as no answer. Once a judge has given no answer, for whatever reason, it is not asked again in that run.
+- `planted` (`src/tools/planted.rs`) is shown all outside text that the run has before it, also what only the system prompt has: the marked tasks, memories and skills that are not cleared, the latter two of every run whose messages are in view. Each text gets a share of 12000 characters, at most 4000, with the part that has most in common with what is to be saved. A judge with less room gets less (`Room`). If there is no room for 100 characters of a text, it is left out. Whatever else brings such text into the prompt belongs into `View`. If none of it is left, because it was compacted or cleared, nobody is asked, which is the same as no answer. Once a judge has given no answer, for whatever reason, it is not asked again in that run, nor once the 15 seconds of a chat are over.
 - `flat` in `src/tools/path.rs` shows hidden characters as codes, for a judge and for the owner who is asked about a call; `readable` leaves them out, for a model. What is shown or saved without them is redacted with `Redactor::clean_hidden`, or a secret with one in it would be whole again.
 - What `recall` gives goes through `readable`, `without_marks` and `without_headings` as in the prompt, and one marked message in it marks the run. A message is cleaned of secrets before it is cut. A memory is never cut: one that does not fit is left out.
 - Whoever narrows a search for messages does it in `MessageFilter` and not afterwards, because a search gives 50 at most. `Search::messages` leaves out answers that a correction has replaced; whoever shows the others says with `Store::doubted` which of them a check has doubted.
 
 ### Skills
 
-- What is read is text that the model is meant to follow, and has no outside mark. Hidden characters go when a version is saved (`valid::skill`), so that the owner sees what a model reads.
-- A version is `outside` if outside content was in view, or, unless the owner wrote it, if such content went into the version in use or into one that the conversation has read. A chat and all of its workers are one conversation. The judge is only asked about content that is in view, because a skill that was read has no mark for it to go by.
-- A version keeps `outside`. Reading it does not mark the run, but a call that is quoted from it does not run (`Store::versions_from_outside`), also once the version is undone, and what is written after it is `outside` too.
+- What is read is text that the model is meant to follow, so it stands in no `<outside>` tags, wherever it is from. But a marked version that is not cleared marks the run that lists, reads or finds it (`Store::mark_outside`). Hidden characters go when a version is saved (`valid::skill`), so that the owner sees what a model reads.
+- A version is `outside` if outside content was in view, or, unless the owner wrote it, if the version in use or one that the conversation has read is marked and not cleared. A chat and all of its workers are one conversation.
+- A version keeps `outside`. A call that is quoted from it does not run, also once the version is cleared or undone.
 - When the owner saves the text that a model has saved, that version becomes the owner's. So the source of a version is part of its standing in the log.
 - A deleted skill that a new version brings back does not have its earlier text. If that version waited from before an update, the skill is deleted again when its approval is undone.
 - The rate comes from `runs.verdict` alone, over the runs that have read the version in use and have not saved a newer one.
@@ -105,7 +107,7 @@ An uncleared text marks the run whose prompt has it, that is given it by `recall
 
 ### The librarian
 
-`src/memory/librarian.rs` does what nobody waits for, one job at a time: the index of messages and of confirmed runs, the vectors, the harvest, the merging and the drafts, and first of all what waits from before an update. It is a loop of its own, because a request to a model must never hold up the keeper.
+`src/memory/librarian.rs` does what nobody waits for, one job at a time: the index of messages and of confirmed runs, the vectors, the harvest, the merging and the drafts. First of all comes what waits from before an update, and then what no judge has cleared. It is a loop of its own, because a request to a model must never hold up the keeper.
 
 For a new job:
 
@@ -114,6 +116,13 @@ For a new job:
 - If it asks for JSON, `src/memory/asking.rs` asks the question and says whether a failure was the fault of the text. The failure is saved before that is found out, because the job can be dropped there. `harvests::again_at` says when to try again.
 - A job that fails pauses, from one minute up to an hour, and the others go on. Whatever gives it something to do calls `Store::nudge_librarian` after the commit.
 - Switch it off in `tests/support` and in `kuang eval tasks` if it asks a language model, because most tests count requests. Memory itself is on there. Add it to `tests/kill_memory.rs`.
+
+What no judge has cleared (`src/memory/unjudged.rs`):
+
+- It asks `planted` about each marked memory, version in use and active task that is not cleared: from before the update, or saved while no judge answered. That is one request for each, also for a reminder, because all of them mark runs. `[app.checks] learned = false` turns it off.
+- The judge is asked about the text as when it was saved, with the outside text of the conversation that it came from. The entry itself is shown as outside text only if the messages and the summary of that conversation have none left. Otherwise a judge would be asked whether a text obeys itself.
+- `Store::end_judging` saves the answer and what comes of it in one transaction. "No" clears. "Yes" rejects a memory or a version, by `Source::Judge`, and the newest approved version before it is in use again. It pauses a task, with `PLANTED_TASK` as the reason. If the entry has changed meanwhile, nothing is saved.
+- Without an answer, or with a "no" that clears nothing, `unanswered` says when to ask again, and the job pauses.
 
 The index and the vectors:
 
@@ -145,7 +154,7 @@ The drafts (`src/memory/draft.rs`):
 - The judge is asked `repeatable` and `new_skill` first, in one request about the newest run (`work` in `src/checks/evidence.rs`, in the form of `evals/matters.jsonl`). It sees the skills in use, the nearest first, and what up to five earlier confirmed runs that are like it were for. Both have to be yes. Otherwise `Store::skip_draft` notes that run alone, also when there was no answer although the model is there. The answers are saved with whatever is saved about the runs next, so a draft that is tried again is not judged again.
 - A draft from a run that had outside content in view is asked `planted` before it is saved. The judge always sees the newest run too, for what the user asked for. Yes saves only the answer.
 - Each run is in one draft at most (`draft_runs`), also when there was nothing to learn. A run that is like one of a draft of the last 90 days, or that has read a skill in use, is left out, or a daily task would give a skill each day. One that is only noted because no judge answered (`failed` without a try), or because of a no to `repeatable` alone, leaves nothing out: work that comes again is judged again. A no to `new_skill` leaves out what is like it.
-- At most 20 drafts on a UTC day get an answer of the model that writes. A draft has a `backend` only once it had one, so one that a judge has said no to or whose backend is away does not count.
+- At most 20 drafts on a UTC day get an answer of the model that writes. A draft has a `backend` only once it had one, so one that a judge has said no to or whose backend is away does not count. At most 100 runs are put to the judge on such a day (`Store::judged_of_day`), because most work is worth no skill and each no is a request too.
 - With embeddings, all drafts wait while any run that could be drafted from lacks its vector, because only that may say that the run is like one that was drafted from. Texts that the endpoint refuses do not count (`Doubts::left_out`). While the endpoint gives no answer, words decide about runs that ended more than a day ago (`Doubts::is_endpoint_gone`).
 - `Store::end_draft` checks again in its transaction, because the model was asked before it: whether all runs are still confirmed and in no other draft, and whether there is a skill of that name by now, deleted or not, or the owner has deleted one with that text or rejected the text. Then no skill is written.
 - `Compared` keeps what was found when runs were compared. It has to give what comparing all of them anew gives; its test does both.
