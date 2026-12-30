@@ -888,26 +888,7 @@ async fn no_round_reads_all_runs_or_messages() {
         ("a greeting", "AND id >= ? AND id < ? AND kind = 'chat'", "SEARCH runs USING"),
         ("a quotation", "FROM received WHERE message_id = ? ORDER BY id", "received_message (message_id=?)"),
     ];
-    let t = support::store().await;
-    let mut found = Vec::new();
-    for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.sqlx")).unwrap() {
-        let saved: Value = serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
-        let query = saved["query"].as_str().unwrap();
-        let Some((name, _, index)) = queries.iter().find(|(_, part, _)| query.contains(part)) else { continue };
-        found.push(*name);
-        let plan = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&t.pool).await.unwrap();
-        let steps: Vec<String> = plan.into_iter().map(|(.., step)| step).collect();
-        assert!(steps.iter().any(|step| step.contains(index)), "{name}: {steps:#?}");
-        assert!(
-            !steps.iter().any(|step| step.starts_with("SCAN") || step.contains("TEMP B-TREE")),
-            "{name}: {steps:#?}"
-        );
-    }
-    found.sort_unstable();
-    let mut wanted = queries.map(|(name, ..)| name);
-    wanted.sort_unstable();
-    assert_eq!(found, wanted);
+    support::assert_plans(&queries, &[]).await;
 }
 
 /// Neither what ended or was written while it was off, nor what was still open when it was turned off.

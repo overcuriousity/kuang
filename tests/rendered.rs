@@ -148,7 +148,7 @@ async fn every_rendered_page_passes_the_html_rules() {
         };
         skill = added.skill.id;
     }
-    store.look_up(judged, &[1], &[skill]).await.unwrap();
+    store.look_up(judged, &[1], &[skill], 0.0).await.unwrap();
     store.read_skill(judged, "garden").await.unwrap().unwrap();
 
     let mut pages = vec![

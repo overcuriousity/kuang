@@ -1,19 +1,91 @@
 //! What the prompt of each run was given of memories and skills, so that it is the same after a restart.
 
+use sqlx::SqliteConnection;
 use sqlx::types::Json;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 use super::Store;
 use super::changes::Source;
 use super::memories::{Memory, MemoryState};
 use super::skills::{Rate, Skill, find, find_version};
 use crate::error::Error;
+use crate::tools::sha256;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Given {
     pub memories: Vec<Memory>,
     /// Their names and the versions that were in use then.
     pub skills: Vec<(String, u32)>,
+}
+
+/// How many prompts something was in before it is left out of one. Without these there would be nothing to compare with.
+const FEWEST_USES: i64 = 10;
+/// For how long something is new in the thread in which it was saved. Whoever has just said it expects it to be known, also
+/// after `/new`.
+const NEW: Duration = Duration::DAY;
+
+/// The run that looks up.
+struct Reader {
+    run: i64,
+    thread: i64,
+    created_at: OffsetDateTime,
+}
+
+/// Where and when something was saved.
+struct Saved {
+    run: Option<i64>,
+    at: OffsetDateTime,
+}
+
+impl Reader {
+    /// By chance, from 0 up to 1. Always the same for a run and an item, and with the time of the run it is another one in
+    /// each database.
+    #[expect(clippy::cast_precision_loss, reason = "only as many bits are left as fit")]
+    fn draws(&self, kind: &str, item: i64) -> f64 {
+        const BITS: u32 = 48;
+        let hash = sha256(format!("{} {} {kind} {item}", self.run, self.created_at.unix_timestamp_nanos()).as_bytes());
+        let drawn = u64::from_str_radix(&hash[..BITS as usize / 4], 16).unwrap_or(u64::MAX);
+        drawn as f64 / (1_u64 << BITS) as f64
+    }
+
+    /// Whether it may be left out: it was in enough prompts, and nobody in this conversation has reason to expect it.
+    async fn can_do_without(
+        &self,
+        db: &mut SqliteConnection,
+        kind: &str,
+        item: i64,
+        saved: Saved,
+    ) -> Result<bool, Error> {
+        let uses = sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "count!" FROM
+                 (SELECT 1 FROM shown INDEXED BY shown_item WHERE kind = ? AND item = ? AND withheld = 0 LIMIT ?)"#,
+            kind,
+            item,
+            FEWEST_USES
+        );
+        if uses.fetch_one(&mut *db).await? < FEWEST_USES {
+            return Ok(false);
+        }
+        let Some(from) = saved.run else { return Ok(true) };
+        let thread =
+            sqlx::query_scalar!("SELECT thread_id FROM runs WHERE id = ?", from).fetch_optional(&mut *db).await?;
+        if thread != Some(self.thread) {
+            return Ok(true);
+        }
+        if self.created_at - saved.at < NEW {
+            return Ok(false);
+        }
+        // A run that greets begins a new conversation. This one has not ended, and if it greets, nothing was said in it yet.
+        let begun = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM runs INDEXED BY runs_ended
+               WHERE thread_id = ? AND id > ? AND id < ? AND ended_at IS NOT NULL AND kind = 'chat' AND hops = 0
+                 AND (SELECT hidden FROM messages m WHERE m.run_id = runs.id ORDER BY m.id LIMIT 1) LIMIT 1"#,
+            self.thread,
+            from,
+            self.run
+        );
+        Ok(begun.fetch_optional(db).await?.is_some())
+    }
 }
 
 impl Store {
@@ -25,35 +97,68 @@ impl Store {
     }
 
     /// Saves what the prompt of the run is given, in this order. What was decided before stays.
-    pub async fn look_up(&self, run: i64, memories: &[i64], skills: &[i64]) -> Result<(), Error> {
+    ///
+    /// Each is left out by chance with the probability `leave_out`, to see whether runs with it go better than those
+    /// without. That is saved too.
+    pub async fn look_up(&self, run: i64, memories: &[i64], skills: &[i64], leave_out: f64) -> Result<(), Error> {
         let mut tx = self.write().await?;
-        let first =
-            sqlx::query!("UPDATE runs SET looked_up = 1 WHERE id = ? AND NOT looked_up", run).execute(&mut *tx).await?;
-        if first.rows_affected() == 0 {
-            return Ok(());
-        }
+        let first = sqlx::query_as!(
+            Reader,
+            r#"UPDATE runs SET looked_up = 1 WHERE id = ? AND NOT looked_up
+               RETURNING id AS "run!", thread_id AS "thread!", created_at AS "created_at!: OffsetDateTime""#,
+            run
+        );
+        let Some(reader) = first.fetch_optional(&mut *tx).await? else { return Ok(()) };
         for (item, place) in memories.iter().zip(0_i64..) {
-            sqlx::query!("INSERT INTO shown (run_id, kind, item, place) VALUES (?, 'memory', ?, ?)", run, item, place)
-                .execute(&mut *tx)
-                .await?;
+            let withheld = reader.draws("memory", *item) < leave_out && {
+                let saved = sqlx::query_as!(
+                    Saved,
+                    r#"SELECT run_id AS run, created_at AS "at: OffsetDateTime" FROM memories WHERE id = ?"#,
+                    item
+                );
+                let saved = saved.fetch_one(&mut *tx).await?;
+                reader.can_do_without(&mut tx, "memory", *item, saved).await?
+            };
+            sqlx::query!(
+                "INSERT INTO shown (run_id, kind, item, place, withheld) VALUES (?, 'memory', ?, ?, ?)",
+                run,
+                item,
+                place,
+                withheld
+            )
+            .execute(&mut *tx)
+            .await?;
         }
         for (item, place) in skills.iter().zip(0_i64..) {
             let Some(Skill { current: Some(version), rate, .. }) = find(&mut tx, *item).await? else { continue };
+            let saved = Saved { run: version.run_id, at: version.created_at };
+            let withheld = reader.draws("skill", *item) < leave_out
+                && reader.can_do_without(&mut tx, "skill", *item, saved).await?;
             sqlx::query!(
-                "INSERT INTO shown (run_id, kind, item, place, version_id, met, not_met)
-                 VALUES (?, 'skill', ?, ?, ?, ?, ?)",
+                "INSERT INTO shown (run_id, kind, item, place, version_id, met, not_met, withheld)
+                 VALUES (?, 'skill', ?, ?, ?, ?, ?, ?)",
                 run,
                 item,
                 place,
                 version.id,
                 rate.met,
-                rate.not_met
+                rate.not_met,
+                withheld
             )
             .execute(&mut *tx)
             .await?;
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Whether some memories were left out of the prompt of the run by chance.
+    pub(crate) async fn has_withheld_memories(&self, run: i64) -> Result<bool, Error> {
+        let withheld = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM shown WHERE run_id = ? AND kind = 'memory' AND withheld) AS "withheld!: bool""#,
+            run
+        );
+        Ok(withheld.fetch_one(&self.pool).await?)
     }
 
     /// The memories that the run was given, in their order, without those that are no longer active.
@@ -64,7 +169,7 @@ impl Store {
                       stated AS "stated: bool", outside AS "outside: bool", replaced_by, m.run_id, quote,
                       created_at AS "created_at: OffsetDateTime"
                FROM shown s JOIN memories m ON m.id = s.item
-               WHERE s.run_id = ? AND s.kind = 'memory' AND m.state = 'active' ORDER BY s.place"#,
+               WHERE s.run_id = ? AND s.kind = 'memory' AND NOT s.withheld AND m.state = 'active' ORDER BY s.place"#,
             run
         )
         .fetch_all(&self.pool)
@@ -76,7 +181,8 @@ impl Store {
     pub(crate) async fn uncleared_memories(&self, runs: &[i64]) -> Result<Vec<(i64, String)>, Error> {
         let runs = Json(runs);
         let shown = sqlx::query_scalar!(
-            "SELECT DISTINCT item FROM shown WHERE run_id IN (SELECT value FROM json_each(?)) AND kind = 'memory'",
+            "SELECT DISTINCT item FROM shown
+             WHERE run_id IN (SELECT value FROM json_each(?)) AND kind = 'memory' AND NOT withheld",
             runs
         );
         self.uncleared_among(&shown.fetch_all(&self.pool).await?).await
@@ -127,7 +233,7 @@ impl Store {
         let rows = sqlx::query!(
             r#"WITH these(id) AS (SELECT value FROM json_each(?)),
                     given(version, was_read) AS (
-                      SELECT version_id, FALSE FROM shown WHERE kind = 'skill' AND run_id IN these
+                      SELECT version_id, FALSE FROM shown WHERE kind = 'skill' AND NOT withheld AND run_id IN these
                       UNION ALL SELECT version_id, TRUE FROM skill_reads WHERE run_id IN these)
                SELECT s.name AS "name!", v.summary AS "summary!", v.documentation AS "documentation!",
                       MAX(g.was_read) AS "was_read!: bool"
@@ -161,7 +267,7 @@ impl Store {
         let rows = sqlx::query!(
             r#"SELECT s.id AS "id!", v.id AS "version!", x.met AS "met!: u32", x.not_met AS "not_met!: u32"
                FROM shown x JOIN skills s ON s.id = x.item JOIN skill_versions v ON v.id = x.version_id
-               WHERE x.run_id = ? AND x.kind = 'skill' AND s.state = 'active' AND s.version_id IS NOT NULL
+               WHERE x.run_id = ? AND x.kind = 'skill' AND NOT x.withheld AND s.state = 'active' AND s.version_id IS NOT NULL
                  AND v.state = 'approved' ORDER BY x.place"#,
             run
         )
@@ -186,7 +292,7 @@ impl Store {
                       stated AS "stated: bool", outside AS "outside: bool", replaced_by, m.run_id, quote,
                       created_at AS "created_at: OffsetDateTime"
                FROM shown s JOIN memories m ON m.id = s.item
-               WHERE s.run_id = ? AND s.kind = 'memory' ORDER BY s.place"#,
+               WHERE s.run_id = ? AND s.kind = 'memory' AND NOT s.withheld ORDER BY s.place"#,
             run
         )
         .fetch_all(&mut *tx)
@@ -194,7 +300,7 @@ impl Store {
         let skills = sqlx::query!(
             r#"SELECT s.name, v.version AS "version: u32" FROM shown x
                JOIN skills s ON s.id = x.item JOIN skill_versions v ON v.id = x.version_id
-               WHERE x.run_id = ? AND x.kind = 'skill' ORDER BY x.place"#,
+               WHERE x.run_id = ? AND x.kind = 'skill' AND NOT x.withheld ORDER BY x.place"#,
             run
         )
         .fetch_all(&mut *tx)
@@ -210,5 +316,25 @@ impl Store {
         )
         .fetch_optional(&self.pool)
         .await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_in_ten_is_left_out() {
+        let created_at = OffsetDateTime::UNIX_EPOCH;
+        let draws = (1..=1_000).flat_map(|run| {
+            let reader = Reader { run, thread: 1, created_at };
+            (1..=5).flat_map(move |item| [reader.draws("memory", item), reader.draws("skill", item)])
+        });
+        let draws: Vec<f64> = draws.collect();
+        assert_eq!(draws.len(), 10_000);
+        assert!(draws.iter().all(|draw| (0.0..1.0).contains(draw)));
+        let left_out = crate::config::Evolution::default().left_out();
+        let share = draws.iter().filter(|draw| **draw < left_out).count() as f64 / 10_000.0;
+        assert!((share - 0.1).abs() <= 0.01, "{share}");
     }
 }

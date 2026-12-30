@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT DISTINCT item FROM shown WHERE run_id IN (SELECT value FROM json_each(?)) AND kind = 'memory'",
+  "query": "SELECT DISTINCT item FROM shown\n             WHERE run_id IN (SELECT value FROM json_each(?)) AND kind = 'memory' AND NOT withheld",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "ad1cc49daf7d0f44da257b1d70d41bc08fd66780073d5b160ca1aa673ff731e5"
+  "hash": "4aa272fd4ca24b692b5a7a8a4c0b8c115aaaaca3c657c2b7977117f3c2aeac40"
 }

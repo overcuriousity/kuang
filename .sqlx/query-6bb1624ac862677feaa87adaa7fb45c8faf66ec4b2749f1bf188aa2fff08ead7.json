@@ -1,0 +1,42 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH of_source(run, good, withheld) AS (\n                 SELECT DISTINCT r.id, r.verdict = 'met', s.withheld\n                 FROM runs r INDEXED BY runs_judged CROSS JOIN shown s ON s.run_id = r.id\n                 LEFT JOIN memories m ON s.kind = 'memory' AND m.id = s.item\n                 LEFT JOIN skill_versions v ON s.kind = 'skill' AND v.id = s.version_id\n                 WHERE r.verdict IN ('met','not_met') AND julianday(r.ended_at) >= julianday(?) AND r.kind <> 'nightly'\n                   AND COALESCE(m.source, v.source) = ?)\n               SELECT COUNT(*) FILTER (WHERE good AND NOT withheld) AS \"good!: f64\",\n                      COUNT(*) FILTER (WHERE NOT good AND NOT withheld) AS \"bad!: f64\",\n                      COUNT(*) FILTER (WHERE good AND withheld) AS \"good_without!: f64\",\n                      COUNT(*) FILTER (WHERE NOT good AND withheld) AS \"bad_without!: f64\"\n               FROM of_source",
+  "describe": {
+    "columns": [
+      {
+        "name": "good!: f64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "bad!: f64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "good_without!: f64",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "bad_without!: f64",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "6bb1624ac862677feaa87adaa7fb45c8faf66ec4b2749f1bf188aa2fff08ead7"
+}

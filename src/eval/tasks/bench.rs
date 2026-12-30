@@ -95,6 +95,7 @@ impl Bench {
         // Work beside the tasks would count as theirs, and nothing of them is worth keeping.
         (settings.memory.harvest, settings.memory.merge, settings.skills.draft) = (false, false, false);
         (settings.checks.learned, settings.checks.afterwards) = (false, false);
+        settings.evolution.leave_out = 0.0;
         let mut protected = policy::protected(&cfg.data_dir(APP), config);
         protected.extend(policy::secret_files(config)?);
         let redactor = Redactor::new(secrets(&cfg, &settings));

@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET looked_up = 1 WHERE id = ? AND NOT looked_up\n               RETURNING id AS \"run!\", thread_id AS \"thread!\", created_at AS \"created_at!: OffsetDateTime\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "thread!",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "created_at!: OffsetDateTime",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "de6488ef8f2364a8a06329532b1b47bba595efa5478004e9abbf3b54673c123a"
+}

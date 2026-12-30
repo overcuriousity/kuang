@@ -37,6 +37,9 @@ pub struct Settings {
     pub decision: Option<DecisionSettings>,
     pub memory: Memory,
     pub skills: Skills,
+    /// Not a setting yet.
+    #[serde(skip)]
+    pub evolution: Evolution,
     pub matrix: Option<Matrix>,
     pub signal: Option<Signal>,
     pub transcription: Option<Transcription>,
@@ -65,6 +68,7 @@ impl Default for Settings {
             decision: None,
             memory: Memory::default(),
             skills: Skills::default(),
+            evolution: Evolution::default(),
             matrix: None,
             signal: None,
             transcription: None,
@@ -405,6 +409,28 @@ pub struct Skills {
 impl Default for Skills {
     fn default() -> Self {
         Self { enabled: true, shown: 20, draft: true }
+    }
+}
+
+/// What Kuang does to find out whether what it has learned helps, and what it makes of that.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Evolution {
+    /// Without it, memories come in the order of the search, and nothing is left out.
+    pub enabled: bool,
+    /// How probable it is that a memory or skill that a prompt would get is left out of it. Only tests, and work that is
+    /// itself measured, take another value.
+    pub leave_out: f64,
+}
+
+impl Evolution {
+    pub(crate) fn left_out(&self) -> f64 {
+        if self.enabled { self.leave_out } else { 0.0 }
+    }
+}
+
+impl Default for Evolution {
+    fn default() -> Self {
+        Self { enabled: true, leave_out: 0.1 }
     }
 }
 

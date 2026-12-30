@@ -61,6 +61,7 @@ pub struct EngineParts {
     pub context: ContextSettings,
     pub memory: config::Memory,
     pub skills: config::Skills,
+    pub evolution: config::Evolution,
     pub search: Arc<Search>,
     pub events: Events,
     /// The same one that `path` and its tools have, or saved calls no longer match their results.

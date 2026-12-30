@@ -1,17 +1,18 @@
 //! Which memories and skills a prompt is given: decided once for each run, and saved so that a restart changes nothing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::engine::advance::{Engine, EngineParts};
 use crate::engine::prompt::{MemoryList, SkillList};
 use crate::engine::scope::Scope;
 use crate::error::Error;
-use crate::memory::search::{Found, Wanted};
+use crate::evolution::odds::Counts;
+use crate::memory::search::{Found, RANK_OFFSET, Wanted};
 use crate::memory::valid::{FEWEST_CHARS, own_words};
 use crate::store::memories::{Memory, MemoryFilter, MemoryState};
 use crate::store::skills::{Skill, SkillFilter};
 use crate::store::{Run, RunKind};
-use crate::tools::defs::SKILL;
+use crate::tools::defs::{RECALL, SKILL};
 
 /// Of the context of the model: what is left has to hold the conversation, and `fit` cannot shorten memories.
 pub(crate) const PART_OF_CONTEXT: u32 = 10;
@@ -44,7 +45,7 @@ impl Engine {
             let subject = Wanted::new(self.subject(run, scope).await?);
             let memories = if of_memories { self.memories_about(&subject, run, scope).await? } else { Vec::new() };
             let skills = if of_skills { self.skills_about(&subject, run, scope).await? } else { Vec::new() };
-            store.look_up(run.id, &memories, &skills).await?;
+            store.look_up(run.id, &memories, &skills, self.parts.evolution.left_out()).await?;
         }
         let memories = if of_memories { store.shown_memories(run.id).await? } else { Vec::new() };
         let skills = if of_skills { store.shown_skills(run.id).await? } else { Vec::new() };
@@ -58,7 +59,11 @@ impl Engine {
         {
             store.mark_outside(run.id).await?;
         }
-        Ok((MemoryList::new(&memories), SkillList::new(skills)))
+        let mut known = MemoryList::new(&memories);
+        if of_memories && store.has_withheld_memories(run.id).await? {
+            known = Some(MemoryList::incomplete(known, self.parts.path.may_use(scope, RECALL)));
+        }
+        Ok((known, SkillList::new(skills)))
     }
 
     /// What the prompt has to do with: the objective of a worker, or what the user wrote last. In a run that a report has
@@ -72,9 +77,10 @@ impl Engine {
     }
 
     /// The numbers of all active memories if there is room for them. Otherwise those come first that have to do with
-    /// what the user wrote last, then the newest that the owner has stated, as far as they fit.
+    /// what the user wrote last, then the newest that the owner has stated, as far as they fit. How useful each has been
+    /// moves it up or down among these.
     async fn memories_about(&self, subject: &Wanted, run: &Run, scope: &Scope) -> Result<Vec<i64>, Error> {
-        let EngineParts { store, memory, search, .. } = &self.parts;
+        let EngineParts { store, memory, search, evolution, .. } = &self.parts;
         let few = self.few_memories().await?;
         if let Some(few) = &few
             && self.chosen_memories(few.clone(), scope).len() == few.len()
@@ -87,8 +93,14 @@ impl Engine {
         // There are places for these too, only not enough room for all.
         ranked.extend(few.iter().flatten().rev().map(|memory| memory.id));
 
+        let mut ranked: Vec<i64> = without_repeats(ranked).collect();
+        if evolution.enabled {
+            let counts = store.usefulness(&ranked).await?;
+            ranked = by_usefulness(ranked, &counts);
+        }
+
         let mut choice = Choice::of_memories(memory.shown, self.room(scope, PART_OF_CONTEXT));
-        for id in without_repeats(ranked) {
+        for id in ranked {
             if choice.is_over() {
                 break;
             }
@@ -223,6 +235,18 @@ fn numbers(run: &Run, found: Result<Vec<Found>, Error>) -> Vec<i64> {
 fn without_repeats(ranked: Vec<i64>) -> impl Iterator<Item = i64> {
     let mut seen = HashSet::new();
     ranked.into_iter().filter(move |id| seen.insert(*id))
+}
+
+/// The best first. One that has never been used stands where it was among the others of its kind.
+fn by_usefulness(ranked: Vec<i64>, counts: &HashMap<i64, Counts>) -> Vec<i64> {
+    let score = |(id, rank): (i64, u32)| {
+        let Counts { good, bad } = counts.get(&id).copied().unwrap_or_default();
+        let usefulness = (good + 1.0) / (good + bad + 2.0);
+        (id, (0.5 + usefulness) / (RANK_OFFSET + f64::from(rank)))
+    };
+    let mut scored: Vec<(i64, f64)> = ranked.into_iter().zip(1..).map(score).collect();
+    scored.sort_by(|(_, one), (_, other)| other.total_cmp(one));
+    scored.into_iter().map(|(id, _)| id).collect()
 }
 
 /// Memories or skills in the order in which they are offered. One that is too long for the room that is left is passed

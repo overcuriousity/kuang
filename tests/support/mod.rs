@@ -61,6 +61,8 @@ pub fn settings() -> Settings {
     });
     s.roles.base.push("local".into());
     (s.memory.harvest, s.memory.merge, s.skills.draft) = (false, false, false);
+    // Chance would make every test about a prompt fail now and then.
+    s.evolution.leave_out = 0.0;
     s
 }
 
@@ -322,4 +324,29 @@ pub async fn index_words(pool: &sqlx::SqlitePool, kind: &str, item: i64, text: &
     let sql = format!("INSERT OR REPLACE INTO words_{kind} (rowid, text) VALUES (?, ?)");
     let words = kuang::memory::words::indexed(text);
     sqlx::query(sqlx::AssertSqlSafe(sql)).bind(item).bind(words).execute(pool).await.unwrap();
+}
+
+/// Finds each of the saved queries by a part of it, and looks whether SQLite goes through this index and reads no table from
+/// end to end. Each entry is a name for the test, that part, and that index. `fine` are
+/// the beginnings of steps that only go through what was found before.
+pub async fn assert_plans(queries: &[(&str, &str, &str)], fine: &[&str]) {
+    let t = store().await;
+    let mut found = Vec::new();
+    for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.sqlx")).unwrap() {
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
+        let query = saved["query"].as_str().unwrap();
+        let Some((name, _, index)) = queries.iter().find(|(_, part, _)| query.contains(part)) else { continue };
+        found.push(*name);
+        let plan = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&t.pool).await.unwrap();
+        let steps: Vec<String> = plan.into_iter().map(|(.., step)| step).collect();
+        assert!(steps.iter().any(|step| step.contains(index)), "{name}: {steps:#?}");
+        let is_fine = |step: &str| fine.iter().any(|fine| step.starts_with(fine));
+        let reads_all = |step: &str| step.starts_with("SCAN") || step.contains("TEMP B-TREE");
+        assert!(!steps.iter().any(|step| reads_all(step) && !is_fine(step)), "{name}: {steps:#?}");
+    }
+    found.sort_unstable();
+    let mut wanted = queries.iter().map(|(name, ..)| *name).collect::<Vec<_>>();
+    wanted.sort_unstable();
+    assert_eq!(found, wanted);
 }

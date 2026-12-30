@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT s.name, v.version AS \"version: u32\" FROM shown x\n               JOIN skills s ON s.id = x.item JOIN skill_versions v ON v.id = x.version_id\n               WHERE x.run_id = ? AND x.kind = 'skill' ORDER BY x.place",
+  "query": "SELECT s.name, v.version AS \"version: u32\" FROM shown x\n               JOIN skills s ON s.id = x.item JOIN skill_versions v ON v.id = x.version_id\n               WHERE x.run_id = ? AND x.kind = 'skill' AND NOT x.withheld ORDER BY x.place",
   "describe": {
     "columns": [
       {
@@ -34,5 +34,5 @@
       false
     ]
   },
-  "hash": "4c12fe7b8c2c59e79c28c2d986f1a3306b37f4032b764356beb0342e4f6c4136"
+  "hash": "63c9baf4c0246e072812d4ad402d2df745ca6c8d613bf1ac2564798ef3ce410d"
 }

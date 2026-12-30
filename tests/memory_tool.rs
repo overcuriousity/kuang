@@ -1109,7 +1109,7 @@ async fn a_stop_between_the_search_and_the_first_request_changes_nothing() {
     }
     let run = f.send("Is my bike red?").await;
     // All that is saved by then.
-    f.store.store.look_up(run.id, &[1], &[]).await.unwrap();
+    f.store.store.look_up(run.id, &[1], &[], 0.0).await.unwrap();
     f.reboot().await;
     f.server.reply(Reply::Text("Yes.".into()));
     assert_eq!(f.drive(&run).await.status, RunStatus::Done);
@@ -1118,7 +1118,7 @@ async fn a_stop_between_the_search_and_the_first_request_changes_nothing() {
 
     // Also if there was nothing to show.
     let run = f.send("Is my bike red?").await;
-    f.store.store.look_up(run.id, &[], &[]).await.unwrap();
+    f.store.store.look_up(run.id, &[], &[], 0.0).await.unwrap();
     f.reboot().await;
     f.server.reply(Reply::Text("Yes.".into()));
     f.drive(&run).await;

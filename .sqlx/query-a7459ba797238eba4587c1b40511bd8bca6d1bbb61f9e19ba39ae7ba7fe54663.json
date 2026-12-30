@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT s.id AS \"id!\", v.id AS \"version!\", x.met AS \"met!: u32\", x.not_met AS \"not_met!: u32\"\n               FROM shown x JOIN skills s ON s.id = x.item JOIN skill_versions v ON v.id = x.version_id\n               WHERE x.run_id = ? AND x.kind = 'skill' AND s.state = 'active' AND s.version_id IS NOT NULL\n                 AND v.state = 'approved' ORDER BY x.place",
+  "query": "SELECT s.id AS \"id!\", v.id AS \"version!\", x.met AS \"met!: u32\", x.not_met AS \"not_met!: u32\"\n               FROM shown x JOIN skills s ON s.id = x.item JOIN skill_versions v ON v.id = x.version_id\n               WHERE x.run_id = ? AND x.kind = 'skill' AND NOT x.withheld AND s.state = 'active' AND s.version_id IS NOT NULL\n                 AND v.state = 'approved' ORDER BY x.place",
   "describe": {
     "columns": [
       {
@@ -58,5 +58,5 @@
       true
     ]
   },
-  "hash": "857f8c13b32b32cd3c334d6a86abfa221877410f3e49406cb282fe407625277e"
+  "hash": "a7459ba797238eba4587c1b40511bd8bca6d1bbb61f9e19ba39ae7ba7fe54663"
 }

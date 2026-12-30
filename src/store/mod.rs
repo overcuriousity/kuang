@@ -8,6 +8,7 @@ mod clean_files;
 mod collect;
 pub mod decisions;
 pub mod drafts;
+mod effects;
 mod files;
 mod firing;
 pub mod harvests;
