@@ -41,7 +41,6 @@ use crate::tools::redact::Redactor;
 use crate::tools::tasks::{self, Act};
 use crate::tools::workers;
 
-#[cfg(feature = "matrix")]
 pub(crate) use self::channels::Why;
 
 const ATTACHMENT_CHARS: usize = 200_000;

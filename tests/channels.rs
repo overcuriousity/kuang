@@ -191,7 +191,7 @@ impl World {
     /// A run in a new chat that no engine works on.
     async fn run_by_hand(&self, address: &str) -> Run {
         self.store().receive(MATRIX, &[from(address, address, "go")], None).await.unwrap();
-        for chat in self.store().chats_with_received(now()).await.unwrap() {
+        for chat in support::chats_with_received(self.store(), now()).await {
             let received = self.store().next_received(chat, now()).await.unwrap().unwrap();
             if received.arrived.address == address {
                 let run = self
@@ -231,7 +231,7 @@ impl World {
         for text in texts {
             let event = format!("{address} {text}");
             self.store().receive(MATRIX, &[from(address, &event, "/x")], None).await.unwrap();
-            for chat in self.store().chats_with_received(now()).await.unwrap() {
+            for chat in support::chats_with_received(self.store(), now()).await {
                 let received = self.store().next_received(chat, now()).await.unwrap().unwrap();
                 assert!(self.store().answer_command(received.id, text).await.unwrap());
             }
@@ -804,7 +804,7 @@ async fn a_forwarded_text_is_no_word_of_the_user_and_no_command() {
     assert_eq!(w.asked().await, [(expected.to_owned(), true)]);
 }
 
-const BROKEN: &str = "Kuang could not deal with a message because of an error of its own, which is in the log.";
+const BROKEN: &str = "I could not deal with this message because of an error of my own.";
 
 #[tokio::test]
 async fn a_message_that_always_fails_is_declined_and_the_next_one_answered() {

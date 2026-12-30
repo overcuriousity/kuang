@@ -10,7 +10,11 @@ pub mod running;
 pub mod signal;
 mod typing;
 
-use std::sync::Arc;
+use std::fs::{DirBuilder, Permissions};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -184,6 +188,39 @@ pub enum State {
     },
     /// What is wrong and what helps.
     Failing(String),
+}
+
+/// How the connection of a channel is.
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Starting,
+    Connected(OffsetDateTime),
+    /// It stays until something has worked, or the page would mostly say that it is starting.
+    Down(String),
+}
+
+impl Phase {
+    /// Since when there is a connection, or the state if there is none.
+    fn since(&self) -> Result<OffsetDateTime, State> {
+        match self {
+            Self::Starting => Err(State::Starting),
+            Self::Down(sentence) => Err(State::Failing(sentence.clone())),
+            Self::Connected(since) => Ok(*since),
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Makes the folder of a channel. Also when it was there before with other permissions.
+fn keep_private(folder: &Path) -> io::Result<()> {
+    match DirBuilder::new().recursive(true).mode(0o700).create(folder) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(error),
+        _ => std::fs::set_permissions(folder, Permissions::from_mode(0o700)),
+    }
 }
 
 fn too_slow<T>() -> Result<T, SendError> {

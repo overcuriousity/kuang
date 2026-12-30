@@ -12,7 +12,7 @@ use crate::error::Error;
 
 /// Whether a program is where the sandbox looks for it.
 pub(crate) fn is_installed(program: &str) -> bool {
-    child::PATH.split(':').any(|folder| std::path::Path::new(folder).join(program).is_file())
+    PATH.split(':').any(|folder| std::path::Path::new(folder).join(program).is_file())
 }
 
 pub use policy::{Policy, Unavailable, unavailable, unconfinable};
@@ -52,6 +52,8 @@ pub enum Op {
 
 /// A real file, in which a program can go back.
 pub(crate) const INPUT: &str = "/proc/self/fd/0";
+/// Where commands and the programs of Kuang are looked for, unless something else is set.
+pub(crate) const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// The code of a program that is not there, as of a shell.
 pub(crate) const NOT_FOUND: u8 = 127;
 

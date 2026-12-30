@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-#[cfg(feature = "matrix")]
 use std::time::Duration;
 
 use oc_kit::OcError;
@@ -25,10 +24,8 @@ const UNREAD: &str = "I could not decrypt a message, because its key has not arr
 #[cfg(feature = "matrix")]
 const UNREAD_IN_GROUP: &str = "I could not decrypt a message here, because its key has not arrived, so I do not know \
     whether it was for me. If it was, please send it again.";
-#[cfg(feature = "matrix")]
 const ODD: &str = "I could not read a message, because it is written in a form that I do not know. Please send it again in \
     another way.";
-#[cfg(feature = "matrix")]
 const UNREAD_AGAIN: Duration = Duration::from_secs(60 * 60);
 
 #[cfg(feature = "matrix")]
@@ -50,19 +47,23 @@ const NOT_FAILED: &str = "This message is no longer among those that were not se
 const NOT_DISCARDED: &str = "This message was not discarded, or it is back already.";
 
 /// Why a message is not answered.
-#[cfg(feature = "matrix")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Why {
+    #[cfg(feature = "matrix")]
     NoKey,
     /// In a group, only what says that it is for Kuang.
     OddForm,
     /// It is from a device that the owner has not signed, although Kuang knows the keys of the owner.
+    #[cfg(feature = "matrix")]
     Unsigned,
     /// It is from an owner who has verified Kuang, in a room without encryption, where anybody else could have written it.
+    #[cfg(feature = "matrix")]
     OpenRoom,
     /// The owner or Kuang has other keys than those that were verified.
+    #[cfg(feature = "matrix")]
     NewKeys,
     /// Its key is from where nobody says whose it is.
+    #[cfg(feature = "matrix")]
     Unproven,
 }
 
@@ -218,6 +219,12 @@ impl Service {
         Ok(Connections { messengers, failed, all_failed })
     }
 
+    /// Whether the page about the messengers has anything to say.
+    pub(crate) async fn has_connections(&self) -> Result<bool, Error> {
+        let settings = &self.parts.settings;
+        Ok(settings.matrix.is_some() || settings.signal.is_some() || self.parts.store.has_unsent().await?)
+    }
+
     /// Without the chats and without the database, for a page that asks again and again.
     pub fn messengers(&self, user: &User) -> Result<Vec<Messenger>, Error> {
         self.check_owner(user)?;
@@ -300,16 +307,21 @@ impl Service {
 
     /// Saves that a message has come which is not answered, and tells the chat so, but not more than once an hour for
     /// the same reason.
-    #[cfg(feature = "matrix")]
     pub(crate) async fn arrived_unread(&self, channel: ChannelName, message: &Arrived, why: Why) -> Result<(), Error> {
         let sentence = match why {
+            #[cfg(feature = "matrix")]
             // In a group most is not for Kuang, and it cannot see whether this was.
             Why::NoKey if message.kind == ChatKind::Group => UNREAD_IN_GROUP,
+            #[cfg(feature = "matrix")]
             Why::NoKey => UNREAD,
             Why::OddForm => ODD,
+            #[cfg(feature = "matrix")]
             Why::Unsigned => UNSIGNED,
+            #[cfg(feature = "matrix")]
             Why::OpenRoom => OPEN_ROOM,
+            #[cfg(feature = "matrix")]
             Why::NewKeys => NEW_KEYS,
+            #[cfg(feature = "matrix")]
             Why::Unproven => UNPROVEN,
         };
         self.parts.store.receive_unread(channel, message, sentence, UNREAD_AGAIN).await

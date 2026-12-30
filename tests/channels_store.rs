@@ -105,7 +105,7 @@ impl Fixture {
     /// A chat of this kind with the run of its first message, under way.
     async fn chat(&self, kind: ChatKind) -> (i64, Run) {
         self.store.receive(MATRIX, &[arrived("first", kind)], None).await.unwrap();
-        let chat = self.store.chats_with_received(now()).await.unwrap()[0];
+        let chat = support::chats_with_received(&self.store, now()).await[0];
         (chat, self.accept(chat).await)
     }
 
@@ -211,7 +211,7 @@ async fn an_event_that_comes_again_after_its_answer_is_skipped_and_makes_no_chat
     // The room has another member by now.
     assert_eq!(f.store.receive(MATRIX, &[arrived("first", ChatKind::Group)], None).await.unwrap(), 0);
     assert_eq!(count(&f.t.pool, "chats").await, 1);
-    assert_eq!(f.store.chats_with_received(now()).await.unwrap(), [0; 0]);
+    assert_eq!(support::chats_with_received(&f.store, now()).await, [0; 0]);
 }
 
 #[tokio::test]
@@ -254,7 +254,7 @@ async fn what_has_arrived_comes_back_as_it_was() {
         ..arrived("1", ChatKind::Owner)
     };
     f.store.receive(MATRIX, std::slice::from_ref(&sent), None).await.unwrap();
-    let chat = f.store.chats_with_received(now()).await.unwrap()[0];
+    let chat = support::chats_with_received(&f.store, now()).await[0];
     assert_eq!(f.store.next_received(chat, now()).await.unwrap().unwrap().arrived, sent);
 }
 
@@ -353,7 +353,7 @@ async fn messages_of_a_chat_stay_in_order_while_the_first_waits_for_another_try(
     let f = fixture().await;
     let all = [arrived("1", ChatKind::Owner), arrived("2", ChatKind::Owner), arrived("3", ChatKind::Guest)];
     f.store.receive(MATRIX, &all, None).await.unwrap();
-    let chats = f.store.chats_with_received(now()).await.unwrap();
+    let chats = support::chats_with_received(&f.store, now()).await;
     assert_eq!(chats.len(), 2);
     let soon = now() + seconds(10);
     sqlx::query("UPDATE received SET tries = 1, next_at = ? WHERE event = '1'")
@@ -361,9 +361,9 @@ async fn messages_of_a_chat_stay_in_order_while_the_first_waits_for_another_try(
         .execute(&f.t.pool)
         .await
         .unwrap();
-    assert_eq!(f.store.chats_with_received(now()).await.unwrap(), chats[1..]);
+    assert_eq!(support::chats_with_received(&f.store, now()).await, chats[1..]);
     assert_eq!(f.store.next_received(chats[0], now()).await.unwrap(), None);
-    assert_eq!(f.store.chats_with_received(soon).await.unwrap(), chats);
+    assert_eq!(support::chats_with_received(&f.store, soon).await, chats);
     let first = f.store.next_received(chats[0], soon).await.unwrap().unwrap();
     assert_eq!((first.arrived.event.as_str(), first.tries), ("1", 1));
 }
@@ -382,7 +382,7 @@ fn file() -> NewFile {
 async fn an_accepted_message_is_a_run_with_its_files() {
     let f = fixture().await;
     f.store.receive(MATRIX, &[arrived("1", ChatKind::Owner)], None).await.unwrap();
-    let chat = f.store.chats_with_received(now()).await.unwrap()[0];
+    let chat = support::chats_with_received(&f.store, now()).await[0];
     let received = f.store.next_received(chat, now()).await.unwrap().unwrap();
     let run =
         f.store.accept(received.id, message(Role::User, "Look."), vec![file(), file()], None).await.unwrap().unwrap();
@@ -409,7 +409,7 @@ async fn an_accepted_message_is_a_run_with_its_files() {
 async fn an_interrupted_accept_leaves_nothing_half() {
     let f = fixture().await;
     f.store.receive(MATRIX, &[arrived("1", ChatKind::Owner)], None).await.unwrap();
-    let chat = f.store.chats_with_received(now()).await.unwrap()[0];
+    let chat = support::chats_with_received(&f.store, now()).await[0];
     let received = f.store.next_received(chat, now()).await.unwrap().unwrap();
     // Each with its own name, because a connection can still know one that another has dropped.
     for (trigger, drop) in [
@@ -433,7 +433,7 @@ async fn a_command_and_a_declined_message_start_no_run() {
     let f = fixture().await;
     let all = ["1", "2", "3"].map(|event| arrived(event, ChatKind::Owner));
     f.store.receive(MATRIX, &all, None).await.unwrap();
-    let chat = f.store.chats_with_received(now()).await.unwrap()[0];
+    let chat = support::chats_with_received(&f.store, now()).await[0];
     let next = async || f.store.next_received(chat, now()).await.unwrap().unwrap().id;
     assert!(f.store.answer_command(next().await, "Two tasks.").await.unwrap());
     assert!(f.store.decline(next().await, Some("Too long.")).await.unwrap());
@@ -498,7 +498,7 @@ async fn one_chat_that_cannot_be_told_is_not_in_the_way_of_another() {
 impl Fixture {
     async fn chat_of_guest(&self) -> (i64, Run) {
         self.store.receive(MATRIX, &[arrived("guest", ChatKind::Guest)], None).await.unwrap();
-        let chat = self.store.chats_with_received(now()).await.unwrap()[0];
+        let chat = support::chats_with_received(&self.store, now()).await[0];
         (chat, self.accept(chat).await)
     }
 }
@@ -953,7 +953,7 @@ async fn the_order_is_kept_while_an_earlier_entry_waits() {
     let f = fixture().await;
     let all = ["1", "2"].map(|event| arrived(event, ChatKind::Owner));
     f.store.receive(MATRIX, &all, None).await.unwrap();
-    let chat = f.store.chats_with_received(now()).await.unwrap()[0];
+    let chat = support::chats_with_received(&f.store, now()).await[0];
     for reply in ["one", "two"] {
         let received = f.store.next_received(chat, now()).await.unwrap().unwrap().id;
         f.store.answer_command(received, reply).await.unwrap();
@@ -980,7 +980,7 @@ async fn a_failed_entry_lets_the_next_one_go_and_can_be_sent_again_or_discarded(
     let f = fixture().await;
     let all = ["1", "2"].map(|event| arrived(event, ChatKind::Owner));
     f.store.receive(MATRIX, &all, None).await.unwrap();
-    let chat = f.store.chats_with_received(now()).await.unwrap()[0];
+    let chat = support::chats_with_received(&f.store, now()).await[0];
     for reply in ["one", "two"] {
         let received = f.store.next_received(chat, now()).await.unwrap().unwrap().id;
         f.store.answer_command(received, reply).await.unwrap();

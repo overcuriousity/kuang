@@ -132,6 +132,53 @@ impl People {
     }
 }
 
+/// Of a message in a form that is not known, whom it is from and in which chat, as far as it is one for Kuang.
+pub(super) fn odd(line: &[u8], people: &People) -> Option<Arrived> {
+    let line: Value = serde_json::from_slice(line).ok()?;
+    let params = &line["params"];
+    let envelope = params.get("result").unwrap_or(params).get("envelope")?;
+    let data = envelope.get("dataMessage").filter(|data| data.is_object())?;
+    let is_about_another = ["reaction", "remoteDelete", "storyContext"].iter().any(|name| !data[*name].is_null());
+    if is_about_another || data["isExpirationUpdate"] == true {
+        return None;
+    }
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    let person = |aci: &Value, number: &Value| Person::new(text(aci).as_ref(), text(number).as_ref());
+    let sender = people.completed(person(&envelope["sourceUuid"], &envelope["sourceNumber"]));
+    if people.is_kuang(&sender) {
+        return None;
+    }
+    let (id, (listed_as, listed)) = (sender.id()?, people.listed(&sender)?);
+    let (kind, address) = match &data["groupInfo"] {
+        Value::Null => (listed_as, format!("user:{id}")),
+        group => {
+            let mut mentions = data["mentions"].as_array()?.iter();
+            if !mentions.any(|mention| people.is_kuang(&person(&mention["uuid"], &mention["number"]))) {
+                return None;
+            }
+            (ChatKind::Group, format!("group:{}", group["groupId"].as_str()?))
+        }
+    };
+    let at = data["timestamp"].as_i64().or_else(|| envelope["timestamp"].as_i64())?;
+    Some(Arrived {
+        event: format!("{id}:{at}"),
+        chat_name: text(&envelope["sourceName"]).unwrap_or_else(|| address.clone()),
+        address,
+        sender: listed.to_owned(),
+        kind,
+        text: String::new(),
+        quoted: None,
+        forwarded: false,
+        media: Vec::new(),
+        sent_at: sent_at(at),
+    })
+}
+
+fn sent_at(milliseconds: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(milliseconds) * 1_000_000)
+        .unwrap_or_else(|_| OffsetDateTime::now_utc())
+}
+
 /// The parameters of a `receive`, which has them in `result` if it was subscribed to.
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -358,8 +405,7 @@ impl Envelope {
             // Signal does not say it.
             forwarded: false,
             media,
-            sent_at: OffsetDateTime::from_unix_timestamp_nanos(i128::from(data.timestamp) * 1_000_000)
-                .unwrap_or_else(|_| OffsetDateTime::now_utc()),
+            sent_at: sent_at(data.timestamp),
         })
     }
 }

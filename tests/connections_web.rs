@@ -70,7 +70,7 @@ async fn told(g: &Garden, address: &str, kind: ChatKind, sender: &str, text: &st
         sent_at: now(),
     };
     g.store.receive(MATRIX, &[message], None).await.unwrap();
-    for chat in g.store.chats_with_received(now()).await.unwrap() {
+    for chat in support::chats_with_received(&g.store, now()).await {
         let received = g.store.next_received(chat, now()).await.unwrap().unwrap();
         assert!(g.store.answer_command(received.id, text).await.unwrap());
     }
@@ -97,7 +97,25 @@ async fn without_a_messenger_the_page_says_how_to_set_one_up() {
     for absent in ["Verification", "Chats", "Not sent"] {
         assert!(!page.contains(&format!(">{absent}")), "{absent}");
     }
-    has(&g.page(&format!("/threads/{}", g.thread)).await, &["href=\"/connections\""]);
+}
+
+#[tokio::test]
+async fn the_chat_leads_to_the_page_only_if_there_is_something_on_it() {
+    let link = "href=\"/connections\"";
+    let mut g = garden().await;
+    g.store = g.store.owned_by("alice");
+    let chat = format!("/threads/{}", g.thread);
+    assert!(!g.page(&chat).await.contains(link));
+    // Of a messenger that is no longer configured.
+    let waits = told(&g, "!own:example.org", ChatKind::Owner, "@alice:example.org", "one").await;
+    has(&g.page(&chat).await, &[link]);
+    g.store.fail(waits, "No.").await.unwrap();
+    has(&g.page(&chat).await, &[link]);
+    g.store.discard(waits).await.unwrap();
+    assert!(!g.page(&chat).await.contains(link));
+
+    let g = garden_with(|settings| settings.matrix = Some(matrix())).await;
+    has(&g.page(&format!("/threads/{}", g.thread)).await, &[link]);
 }
 
 #[tokio::test]

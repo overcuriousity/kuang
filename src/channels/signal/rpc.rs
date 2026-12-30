@@ -22,13 +22,12 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::wire::Refusal;
+use crate::sandbox::{NOT_FOUND, PATH};
 
 /// Below the folder of the program: what it unpacks.
 pub(super) const UNPACKED: &str = "tmp";
 const TMPDIR_OF_JAVA: &str = "-Djava.io.tmpdir=";
-pub(in crate::channels) const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-/// The code of a program that is not there, and of one that cannot be run, as of a shell.
-const NOT_FOUND: u8 = 127;
+/// The code of a program that cannot be run, as of a shell.
 const NOT_RUNNABLE: u8 = 126;
 /// What is longer is no line of `signal-cli`, which gives files by their names.
 const LONGEST_LINE: usize = 16 << 20;
@@ -82,9 +81,8 @@ fn inherited_path() -> OsString {
 ///
 /// It unpacks libraries and loads them, with all rights of Kuang. In `/tmp`, commands of the agent could change them
 /// before that, so it is given a folder that they cannot reach.
-pub(in crate::channels) fn clean(command: &mut Command, home: &Path) {
+pub(in crate::channels) fn clean(command: &mut Command, home: &Path, unpacked: &Path) {
     let inherited = |name| std::env::var_os(name);
-    let unpacked = home.join(UNPACKED);
     command.env_clear();
     command.env("PATH", inherited_path());
     command.env("HOME", inherited("HOME").unwrap_or_else(|| home.into()));
@@ -93,8 +91,8 @@ pub(in crate::channels) fn clean(command: &mut Command, home: &Path) {
     if let Some(java) = inherited("JAVA_HOME") {
         command.env("JAVA_HOME", java);
     }
-    command.env("TMPDIR", &unpacked);
-    command.env("JAVA_TOOL_OPTIONS", java_options(&unpacked));
+    command.env("TMPDIR", unpacked);
+    command.env("JAVA_TOOL_OPTIONS", java_options(unpacked));
 }
 
 /// Java also keeps numbers about itself in `/tmp`, wherever its folder is, and a command that cuts that file short
@@ -142,8 +140,9 @@ impl Process {
     pub fn start(exe: &Path, program: &Path, args: &[OsString], home: &Path) -> io::Result<Self> {
         let mut command = Command::new(exe);
         command.arg("signal-run").arg(std::process::id().to_string()).arg("--").arg(program);
-        command.args(unpacking_argument(program, &home.join(UNPACKED))).args(args);
-        clean(&mut command, home);
+        let unpacked = home.join(UNPACKED);
+        command.args(unpacking_argument(program, &unpacked)).args(args);
+        clean(&mut command, home, &unpacked);
         // In a group of its own, so that a Ctrl+C for the server does not end it before its last lines are saved.
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
         let mut child = command.kill_on_drop(true).spawn()?;
@@ -312,7 +311,11 @@ impl Rpc {
 
     pub async fn call(&self, method: &str, params: Value) -> Answer {
         let id = self.0.next.fetch_add(1, Ordering::Relaxed);
-        let line = format!("{}\n", json!({"jsonrpc": "2.0", "method": method, "params": params, "id": id}));
+        let mut request = json!({"jsonrpc": "2.0", "method": method, "id": id});
+        // Without a copy, and so that nothing of a large file is left while the answer is waited for.
+        request["params"] = params;
+        let line = format!("{request}\n");
+        drop(request);
         let answer = {
             let mut open = self.0.open.lock().unwrap_or_else(PoisonError::into_inner);
             let open = open.as_mut().ok_or(NoResult::Gone)?;

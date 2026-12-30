@@ -67,6 +67,9 @@ impl Saved {
     }
 }
 
+/// How many images that no model can be given are remembered.
+const MOST_REFUSED: usize = 1_000;
+
 /// Keeps the bytes of files under their hash, out of reach of the sandbox.
 #[derive(Debug, Clone)]
 pub struct Files {
@@ -180,6 +183,15 @@ impl Files {
         }
     }
 
+    fn refuse(&self, sha256: &str, error: ImageError) {
+        let mut refusals = self.refusals();
+        if refusals.len() >= MOST_REFUSED {
+            // Those that are still shown are looked at once more.
+            refusals.clear();
+        }
+        refusals.insert(sha256.to_owned(), error);
+    }
+
     fn refusals(&self) -> MutexGuard<'_, HashMap<String, ImageError>> {
         self.refused.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -208,7 +220,7 @@ impl Files {
         });
         work.await.unwrap_or_else(|error| {
             tracing::error!(sha256, %error, "the decoder of an image has failed");
-            self.refusals().insert(sha256.to_owned(), ImageError::Damaged);
+            self.refuse(sha256, ImageError::Damaged);
             Err(ImageError::Damaged)
         })
     }
@@ -228,9 +240,7 @@ impl Files {
             tracing::warn!(sha256, %error, "an image cannot be read");
             ImageError::Gone
         })?;
-        let (small, mime) = scaled(&bytes).inspect_err(|error| {
-            self.refusals().insert(sha256.to_owned(), *error);
-        })?;
+        let (small, mime) = scaled(&bytes).inspect_err(|error| self.refuse(sha256, *error))?;
         if let Err(error) = self.write(&scaled_name(sha256), &small) {
             tracing::warn!(sha256, %error, "a scaled image could not be kept");
         }
@@ -509,6 +519,15 @@ pub(crate) fn disposition(name: &str, shown: bool) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_refused_is_not_remembered_without_end() {
+        let files = Files::new(Path::new("data"));
+        for number in 0..2 * MOST_REFUSED {
+            files.refuse(&number.to_string(), ImageError::Damaged);
+            assert!(files.refusals().len() <= MOST_REFUSED && files.refusals().contains_key(&number.to_string()));
+        }
+    }
 
     #[tokio::test]
     async fn a_stop_does_not_let_a_second_image_in_beside_the_first() {

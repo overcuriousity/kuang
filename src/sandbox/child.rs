@@ -27,10 +27,9 @@ use uuid::Uuid;
 
 use super::domain::Domain;
 use super::policy::{Policy, kernel_abi};
-use super::{Failure, LEFT_RUNNING, NOT_FOUND, Op, Report, Request};
+use super::{Failure, LEFT_RUNNING, NOT_FOUND, Op, PATH, Report, Request};
 use crate::files::numbered;
 
-pub(super) const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const LISTING_ATTEMPTS: u32 = 1000;
 /// How many files of one name and one day are told apart.
 const NUMBERS: u32 = 1000;

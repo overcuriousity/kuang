@@ -307,7 +307,7 @@ async fn send(f: &Fixture, kind: ChatKind, text: &str, images: &[(&str, Vec<u8>)
         sent_at: support::now(),
     };
     store.receive(ChannelName::Matrix, &[arrived], None).await.unwrap();
-    let chat = store.chats_with_received(support::now()).await.unwrap()[0];
+    let chat = support::chats_with_received(&store, support::now()).await[0];
     let received = store.next_received(chat, support::now()).await.unwrap().unwrap();
     let mut kept = Vec::new();
     for (name, bytes) in images {

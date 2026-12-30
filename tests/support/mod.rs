@@ -163,6 +163,14 @@ pub fn message(role: Role, content: &str) -> NewMessage {
 }
 
 /// What a call of `send_file` leaves behind. Gives the id of the file.
+/// The chats whose first message is due.
+pub async fn chats_with_received(store: &kuang::store::Store, now: time::OffsetDateTime) -> Vec<i64> {
+    let due = store.chats_to_answer().await.unwrap().into_iter().filter(|due| due.at.is_none_or(|time| time <= now));
+    let mut chats: Vec<i64> = due.map(|due| due.chat).collect();
+    chats.sort_unstable();
+    chats
+}
+
 pub async fn sent_file(store: &kuang::store::Store, run: i64, call: &str, caption: &str, file: NewFile) -> i64 {
     let ask = NewMessage {
         tool_calls: vec![ToolCall { id: call.into(), name: "send_file".into(), arguments: "{}".into() }],

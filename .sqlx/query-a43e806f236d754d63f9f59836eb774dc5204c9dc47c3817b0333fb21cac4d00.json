@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT (EXISTS (SELECT 1 FROM outbox WHERE state IN ('waiting','sending'))\n                       OR EXISTS (SELECT 1 FROM outbox WHERE state = 'failed')) AS \"is_there!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_there!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a43e806f236d754d63f9f59836eb774dc5204c9dc47c3817b0333fb21cac4d00"
+}

@@ -29,7 +29,7 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const AGAIN: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(60)];
 /// The chat waits as long, so a server cannot ask for any time.
 const LONGEST_PAUSE: Duration = Duration::from_secs(10 * 60);
-const BROKEN: &str = "Kuang could not deal with a message because of an error of its own, which is in the log.";
+const BROKEN: &str = "I could not deal with this message because of an error of my own.";
 const NOTHING_SAID: &str = "I heard nothing in this recording.";
 const NOT_SET_UP: &str = "Voice messages are not transcribed, because no server for it is configured. Add \
     [app.transcription] with base_url and model to the configuration and restart Kuang.";

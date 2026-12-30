@@ -1,9 +1,9 @@
 //! The sign-in, what is kept of it, and the keys of Kuang.
 
 use std::convert::Infallible;
-use std::fs::{DirBuilder, OpenOptions, Permissions};
+use std::fs::{OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -26,7 +26,9 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use super::rescue::{Rescued, Unread, is_of_whole_sync, stores};
-use super::{Broken, Inner, LONG_REST, Refused, Trouble, lock, pause};
+use super::{Broken, Inner, LONG_REST, Refused, SHORTEST_PAUSE, Trouble};
+use crate::background::looping::growing;
+use crate::channels::{keep_private, lock};
 
 pub(in crate::channels) const SESSION: &str = "session.json";
 const RECOVERY_KEY: &str = "recovery-key";
@@ -99,13 +101,6 @@ fn is_useless(error: &SecretStorageError) -> bool {
         | SecretStorageError::Decryption(_) => true,
         SecretStorageError::ImportError { error, .. } => !matches!(error, ImportError::Sdk(_)),
         _ => false,
-    }
-}
-
-fn keep_private(folder: &Path) -> io::Result<()> {
-    match DirBuilder::new().recursive(true).mode(0o700).create(folder) {
-        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(error),
-        _ => std::fs::set_permissions(folder, Permissions::from_mode(0o700)),
     }
 }
 
@@ -356,7 +351,7 @@ impl Inner {
                 }
                 Err(Missing::Else(sentence)) => {
                     failures += 1;
-                    (Some(pause(failures + 1, LONG_REST)), Some(sentence), None)
+                    (Some(growing(SHORTEST_PAUSE, failures + 1, LONG_REST)), Some(sentence), None)
                 }
             };
             {

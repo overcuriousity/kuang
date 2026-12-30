@@ -18,8 +18,9 @@ use serde_json::Value;
 use tokio::time::{Instant, sleep};
 
 use super::rescue::is_of_content;
-use super::{Inner, LONG_REST, NOT_THERE, Trouble, lock, pause};
-use crate::channels::ChatKind;
+use super::{Inner, LONG_REST, NOT_THERE, SHORTEST_PAUSE, Trouble};
+use crate::background::looping::growing;
+use crate::channels::{ChatKind, lock};
 use crate::config;
 
 /// How often it is looked whether there are invitations. They are known from the last sync, so it asks nobody.
@@ -79,7 +80,7 @@ impl Rests {
             return;
         };
         let (failures, until) = self.rooms.entry(room.to_owned()).or_insert((0, Instant::now()));
-        *until = Instant::now() + pause(*failures, LONG_REST);
+        *until = Instant::now() + growing(SHORTEST_PAUSE, *failures, LONG_REST);
         *failures += 1;
         if let Trouble::Later { after: Some(after), .. } = trouble {
             self.all = self.all.max(Some(Instant::now() + after));

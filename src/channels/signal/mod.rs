@@ -10,11 +10,11 @@ mod wire;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs::{DirBuilder, OpenOptions, Permissions};
+use std::fs::{DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -29,19 +29,20 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
+use super::courier::TOO_OLD;
 use super::format::{Styled, cut_for_signal, styled};
-use super::{Arrived, Channel, ChannelName, ChatKind, Media, Part, SendError, State};
-use crate::background::looping::{Looping, guarded};
+use super::{Arrived, Channel, ChannelName, ChatKind, Media, Part, Phase, SendError, State, keep_private, lock};
+use crate::background::looping::{Looping, growing, guarded};
 use crate::beside_service::{AS_THE_SERVICE, is_the_service, quoted};
 use crate::config::{self, TrustNewIdentities};
 use crate::error::Error;
-use crate::service::Service;
+use crate::service::{Service, Why};
 use crate::store::Chat;
 use held::{Held, Message};
 use rpc::{Complaint, End, NoResult, Process, Rpc, Said, UNPACKED};
 use wire::{Doubt, Envelope, Failure, Given, Incoming, People, Person, Refusal, Status};
 
-pub(super) use rpc::{PATH, clean, found};
+pub(super) use rpc::{clean, found};
 
 pub use rpc::become_program;
 
@@ -109,9 +110,9 @@ struct Inner {
     link: Mutex<Option<Rpc>>,
     /// When saving is given up, once there is a shutdown.
     last_save: Mutex<Option<Instant>>,
-    /// What is being sent, by its key. An attempt that was given up goes on, and the next one with this key gets what
-    /// comes of it.
-    sending: Mutex<HashMap<String, Sending>>,
+    /// What is being sent, by its key, and since when. An attempt that was given up goes on, and the next one with this
+    /// key gets what comes of it.
+    sending: Mutex<HashMap<String, (Instant, Sending)>>,
 }
 
 type Sending = Shared<BoxFuture<'static, Result<(), SendError>>>;
@@ -138,19 +139,6 @@ enum Asked {
     Gone,
 }
 
-#[derive(Default)]
-enum Phase {
-    #[default]
-    Starting,
-    Connected(OffsetDateTime),
-    /// It stays until the next start has worked, or the page would mostly say that it is starting.
-    Down(String),
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Why the program has to be started again.
 enum Broken {
     Said(String),
@@ -161,7 +149,7 @@ enum Broken {
 }
 
 impl Signal {
-    /// Nothing if it is not configured. Whatever is wrong with the program is only said by [`Signal::state`].
+    /// Nothing if it is not configured. Whatever is wrong with the program is only said by its state.
     pub fn start(parts: SignalParts) -> Option<Arc<Self>> {
         let config = parts.service.parts().settings.signal.clone()?;
         let people = People {
@@ -190,10 +178,6 @@ impl Signal {
         Some(Arc::new(Self { inner, looping }))
     }
 
-    pub fn state(&self) -> State {
-        self.inner.state()
-    }
-
     /// Saves what the program still gives, and ends it.
     pub async fn shutdown(&self) {
         self.looping.shutdown().await;
@@ -203,10 +187,9 @@ impl Signal {
 impl Inner {
     fn state(&self) -> State {
         let health = lock(&self.health);
-        let since = match &health.phase {
-            Phase::Starting => return State::Starting,
-            Phase::Down(sentence) => return State::Failing(sentence.clone()),
-            Phase::Connected(since) => *since,
+        let since = match health.phase.since() {
+            Ok(since) => since,
+            Err(state) => return state,
         };
         if let Some(sentence) = &health.unsaved {
             return State::Failing(sentence.clone());
@@ -278,7 +261,7 @@ impl Inner {
                 break;
             }
             failures = if began.elapsed() >= RAN_WELL { 0 } else { failures };
-            let pause = SHORTEST_PAUSE.saturating_mul(2_u32.saturating_pow(failures)).min(LONGEST_PAUSE);
+            let pause = growing(SHORTEST_PAUSE, failures, LONGEST_PAUSE);
             failures = failures.saturating_add(1);
             tracing::warn!("signal-cli has ended and is started again in {} s", pause.as_secs());
             tracing::debug!(sentence, "why signal-cli has ended");
@@ -650,8 +633,21 @@ impl Inner {
                 let incoming = given.incoming();
                 self.receive(line, &incoming, stopping).await;
             }
-            Err(_) => tracing::warn!("a message from Signal has a form that Kuang does not know, and was left out"),
+            Err(_) => {
+                tracing::warn!("a message from Signal has a form that Kuang does not know, and was left out");
+                self.hear_odd(line, stopping).await;
+            }
         }
+    }
+
+    /// Tells the chat, if somebody in the lists has written there to Kuang.
+    async fn hear_odd(&self, line: &[u8], stopping: &CancellationToken) {
+        let Some(arrived) = wire::odd(line, &lock(&self.people)) else { return };
+        if !self.parts.service.parts().settings.admits(SIGNAL, &arrived) {
+            return;
+        }
+        let save = || self.parts.service.arrived_unread(SIGNAL, &arrived, Why::OddForm).boxed();
+        self.keep_trying(save, stopping).await;
     }
 
     /// Takes the message, or lets it wait. In a chat, none overtakes another.
@@ -901,6 +897,11 @@ fn remove_old(folder: &Path, but: &HashSet<String>) -> io::Result<()> {
     Ok(())
 }
 
+/// Forgets the attempts that have failed, because this is the next one, and those after which nobody tries again.
+fn forget_over(sending: &mut HashMap<String, (Instant, Sending)>) {
+    sending.retain(|_, (began, sending)| began.elapsed() < TOO_OLD && !matches!(sending.peek(), Some(Err(_))));
+}
+
 /// A line that has been understood before.
 fn received(line: &[u8]) -> Option<Incoming> {
     let mut line: Value = serde_json::from_slice(line).ok()?;
@@ -956,14 +957,6 @@ pub(super) fn too_old(version: &str) -> Option<String> {
     let numbers: Vec<u32> = version.split('.').map_while(digits).collect();
     let is_too_old = !numbers.is_empty() && numbers[..] < OLDEST[..];
     is_too_old.then(|| format!("signal-cli {version} is too old; install version 0.14.9 or later."))
-}
-
-/// Also when it was there before with other permissions.
-fn keep_private(folder: &Path) -> io::Result<()> {
-    match DirBuilder::new().mode(0o700).create(folder) {
-        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(error),
-        _ => std::fs::set_permissions(folder, Permissions::from_mode(0o700)),
-    }
 }
 
 /// Empty, because the program leaves behind what it has unpacked.
@@ -1059,16 +1052,16 @@ impl Channel for Signal {
             };
             let sending = {
                 let mut all = lock(&self.inner.sending);
-                // One that has failed is over, and this is the next attempt.
-                all.retain(|_, sending| !matches!(sending.peek(), Some(Err(_))));
+                forget_over(&mut all);
                 all.entry(key.to_owned())
                     .or_insert_with(|| {
                         let inner = Arc::clone(&self.inner);
                         let task = tokio::spawn(async move { inner.deliver(params, person.as_deref()).await });
                         let broken_off =
                             |_| Err(SendError::Later { after: None, reason: "Sending was broken off.".to_owned() });
-                        task.map(move |sent| sent.unwrap_or_else(broken_off)).boxed().shared()
+                        (Instant::now(), task.map(move |sent| sent.unwrap_or_else(broken_off)).boxed().shared())
                     })
+                    .1
                     .clone()
             };
             let sent = sending.await;
@@ -1127,5 +1120,26 @@ impl Channel for Signal {
             self.inner.mention("sendReceipt", params).await;
         }
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn what_came_of_an_attempt_is_not_remembered_for_ever() {
+        let mut all = HashMap::new();
+        let mut add = |key: &str, result: Result<(), SendError>| {
+            let sending = std::future::ready(result).boxed().shared();
+            _ = sending.clone().now_or_never();
+            all.insert(key.to_owned(), (Instant::now(), sending));
+        };
+        add("old", Ok(()));
+        tokio::time::advance(TOO_OLD).await;
+        add("failed", Err(SendError::Never("No.".to_owned())));
+        add("sent", Ok(()));
+        forget_over(&mut all);
+        assert_eq!(all.into_keys().collect::<Vec<_>>(), ["sent"]);
     }
 }

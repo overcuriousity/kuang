@@ -209,6 +209,16 @@ impl Store {
         Ok(done.rows_affected() == 1)
     }
 
+    /// Whether anything still has to be sent, or has failed and was not discarded.
+    pub async fn has_unsent(&self) -> Result<bool, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT (EXISTS (SELECT 1 FROM outbox WHERE state IN ('waiting','sending'))
+                       OR EXISTS (SELECT 1 FROM outbox WHERE state = 'failed')) AS "is_there!: bool""#
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// The newest ones that have failed, and how many there are in all.
     pub async fn failed_parcels(&self, most: u32) -> Result<(Vec<FailedParcel>, u32), Error> {
         let rows = sqlx::query!(

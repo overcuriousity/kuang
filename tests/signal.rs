@@ -1461,6 +1461,40 @@ async fn a_question_that_is_dropped_for_a_mention_is_in_the_log() {
 }
 
 #[tokio::test]
+async fn whoever_is_in_a_list_is_told_that_a_message_has_an_unknown_form() {
+    let odd = "I could not read a message, because it is written in a form that I do not know. Please send it again in \
+               another way.";
+    let w = world().await;
+    let strange = |mut envelope: Value| {
+        envelope["dataMessage"]["message"] = json!({"new": "form"});
+        envelope
+    };
+    let eve = envelope(Some(EVE_ACI), None, SENT_AT + 2, json!({}));
+    let mentioned = json!({"groupInfo": garden(), "mentions": [mention(KUANG_ACI, 0)]});
+    let made = w
+        .made_of(&[
+            strange(bob(SENT_AT, json!({}))),
+            // The chat knows it already.
+            strange(bob(SENT_AT + 1, json!({}))),
+            strange(eve),
+            strange(bob(SENT_AT + 3, json!({"reaction": {"emoji": "x"}}))),
+            strange(bob(SENT_AT + 4, json!({"groupInfo": garden()}))),
+            strange(bob(SENT_AT + 5, mentioned)),
+        ])
+        .await;
+    let addresses: Vec<&str> = made.iter().map(|message| message.address.as_str()).collect();
+    let of_bob = format!("user:{BOB_ACI}");
+    assert_eq!(addresses, [of_bob.as_str(), &of_bob, &format!("group:{GARDEN}")]);
+    let told: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.address, o.content ->> '$.text.markdown' FROM outbox o JOIN chats c ON c.id = o.chat_id ORDER BY o.id",
+    )
+    .fetch_all(&w.f.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(told, [(of_bob, odd.to_owned()), (format!("group:{GARDEN}"), odd.to_owned())]);
+}
+
+#[tokio::test]
 async fn what_waited_and_cannot_be_read_is_put_aside() {
     let aside = |w: &World| {
         let names = fs::read_dir(w.data().join("signal")).unwrap().map(|entry| entry.unwrap().file_name());

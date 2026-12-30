@@ -742,12 +742,22 @@ impl Matrix {
             );
         }
         if !is_matrix_id(&self.user_id) {
-            return refuse("Set app.matrix.user_id to the Matrix ID of Kuang, such as @kuang:example.org.");
+            return refuse(
+                "Set app.matrix.user_id to the Matrix ID of Kuang in small letters, such as @kuang:example.org.",
+            );
         }
         if self.owners.is_empty() {
             return refuse("Add your own Matrix ID to app.matrix.owners, or nobody can write to Kuang there.");
         }
         for (name, people) in [("owners", &self.owners), ("guests", &self.guests)] {
+            if let Some(person) = people.iter().find(|person| person.contains(char::is_uppercase)) {
+                return refuse(format!(
+                    "app.matrix.{name} has {person}, which has capital letters; write it in small ones, as Matrix does."
+                ));
+            }
+            if people.contains(&self.user_id) {
+                return refuse(itself("matrix", name));
+            }
             if let Some(person) = people.iter().find(|person| !is_matrix_id(person)) {
                 return refuse(format!(
                     "app.matrix.{name} has {person}, which is not a Matrix ID; use one such as @you:example.org."
@@ -767,7 +777,12 @@ impl Matrix {
 /// What is written in another way would let nobody in.
 fn is_matrix_id(text: &str) -> bool {
     let parts = text.strip_prefix('@').and_then(|rest| rest.split_once(':'));
-    parts.is_some_and(|(name, server)| !name.is_empty() && !server.is_empty()) && !text.contains(char::is_whitespace)
+    let is_odd = |c: char| c.is_whitespace() || c.is_uppercase();
+    parts.is_some_and(|(name, server)| !name.is_empty() && !server.is_empty()) && !text.contains(is_odd)
+}
+
+fn itself(messenger: &str, list: &str) -> String {
+    format!("app.{messenger}.{list} has the account of Kuang itself; it is not to answer itself.")
 }
 
 impl Signal {
@@ -784,6 +799,9 @@ impl Signal {
             return refuse("Add your own number or ACI to app.signal.owners, or nobody can write to Kuang there.");
         }
         for (name, people) in [("owners", &self.owners), ("guests", &self.guests)] {
+            if people.contains(&self.account) {
+                return refuse(itself("signal", name));
+            }
             if let Some(person) = people.iter().find(|person| !is_number(person) && !is_aci(person)) {
                 return refuse(format!(
                     "app.signal.{name} has {person}, which is neither a number such as +4915112345678 nor an ACI in \

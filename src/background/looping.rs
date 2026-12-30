@@ -62,11 +62,12 @@ pub(crate) async fn guarded<T>(work: impl Future<Output = Result<T, Error>>) -> 
 
 /// How long to wait after this many failures and one more.
 pub(crate) fn pause(failures: u32) -> Duration {
-    growing(SHORTEST_PAUSE, failures)
+    growing(SHORTEST_PAUSE, failures, LONGEST_PAUSE)
 }
 
-fn growing(first: Duration, failures: u32) -> Duration {
-    first.saturating_mul(2_u32.saturating_pow(failures)).min(LONGEST_PAUSE)
+/// As [`pause`], from `first` up to `most`.
+pub(crate) fn growing(first: Duration, failures: u32, most: Duration) -> Duration {
+    first.saturating_mul(2_u32.saturating_pow(failures)).min(most)
 }
 
 /// Work for several chats side by side, never twice at once for the same one. A chat whose work has failed rests for a
@@ -122,7 +123,7 @@ impl Lanes {
             return;
         };
         let failures = self.failed.get(&chat).map_or(0, |(failures, _)| *failures);
-        let pause = growing(FIRST_REST, failures);
+        let pause = growing(FIRST_REST, failures, LONGEST_PAUSE);
         tracing::error!(chat, %error, "the work for this chat has failed and is tried again in {} s", pause.as_secs());
         self.failed.insert(chat, (failures.saturating_add(1), Instant::now() + pause));
     }

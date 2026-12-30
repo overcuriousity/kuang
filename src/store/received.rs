@@ -1,7 +1,6 @@
 //! What has arrived from a messenger, from before anything is done with it until it is a run or has been answered.
 
 use std::collections::BTreeMap;
-#[cfg(feature = "matrix")]
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
@@ -126,7 +125,6 @@ impl Store {
 
     /// Saves a message that nobody can read as one that is declined, and has the `sentence` sent unless the chat was told
     /// it less than `apart` ago.
-    #[cfg(feature = "matrix")]
     pub(crate) async fn receive_unread(
         &self,
         channel: ChannelName,
@@ -219,19 +217,6 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?)
-    }
-
-    /// The chats for which [`Store::next_received`] gives something.
-    pub async fn chats_with_received(&self, now: OffsetDateTime) -> Result<Vec<i64>, Error> {
-        let mut due: Vec<i64> = self
-            .chats_to_answer()
-            .await?
-            .into_iter()
-            .filter(|due| due.at.is_none_or(|time| time <= now))
-            .map(|due| due.chat)
-            .collect();
-        due.sort_unstable();
-        Ok(due)
     }
 
     /// The oldest message of the chat that nothing was done with yet, whether it is due or not. Unlike

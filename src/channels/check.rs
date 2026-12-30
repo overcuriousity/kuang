@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -11,12 +11,14 @@ use rustix::process::geteuid;
 use serde_json::Value;
 use tokio::process::Command;
 use tokio::time::timeout;
+use uuid::Uuid;
 
 #[cfg(feature = "matrix")]
 use super::matrix;
 use super::signal::{self, FOLDER, command_line, not_found, not_runnable, too_old};
+use crate::beside_service::is_the_service;
 use crate::config::{self, Settings};
-use crate::sandbox::is_installed;
+use crate::sandbox::{PATH, is_installed};
 
 /// Java starts slowly on a small machine.
 const VERSION_LIMIT: Duration = Duration::from_secs(30);
@@ -115,48 +117,56 @@ async fn of_signal(config: &config::Signal, folder: &Path, program: Program<'_>)
 
 impl Program<'_> {
     async fn problem(&self, folder: &Path) -> Option<String> {
-        // Those of the service, whoever asks.
-        let folders =
-            if self.of_service { signal::PATH.into() } else { std::env::var_os("PATH").unwrap_or(signal::PATH.into()) };
+        let folders = std::env::var_os("PATH").filter(|_| !self.is_for_another()).unwrap_or(PATH.into());
         let file = signal::found(self.command, &folders);
         let real = file.as_ref().and_then(|file| file.canonicalize().ok());
-        let seen = [Some(self.command), file.as_deref(), real.as_deref()];
-        if let Some(path) = seen.into_iter().flatten().find(|path| self.of_service && is_in_a_home(path)) {
+        let way = file.as_deref().map(way_to).unwrap_or_default();
+        let seen = std::iter::once(self.command).chain(way.iter().map(PathBuf::as_path)).chain(real.as_deref());
+        if let Some(path) = seen.clone().find(|path| self.of_service && is_in_a_home(path)) {
             return Some(format!(
                 "The service cannot see {}, because it is in a home directory; move it, such as into /opt.",
                 path.display()
             ));
         }
-        let Some(real) = real else {
+        let Some(real) = &real else {
             let is_there = self.command.components().count() > 1 && self.command.exists();
             return Some(if is_there { not_runnable(self.command) } else { not_found(self.command) });
         };
-        let open = self.open.iter().any(|open| real.starts_with(open)).then(|| {
-            format!(
+        // A link in there can be pointed elsewhere, wherever it leads now.
+        if let Some(open) = seen.rev().find(|path| self.open.iter().any(|open| path.starts_with(open))) {
+            return Some(format!(
                 "Commands of the agent can change {}, which Kuang runs outside of the sandbox; move it, such as into \
                  /opt.",
-                real.display()
-            )
-        });
-        if open.is_some() {
-            return open;
+                open.display()
+            ));
         }
-        if geteuid().is_root() && !only_root_can_change(&real) {
+        if geteuid().is_root() && !only_root_can_change(real) {
             return Some(format!(
                 "{} was not asked for its version, because this is root and others can change it; give it and its \
                  folders to root.",
                 real.display()
             ));
         }
-        self.version(&real, folder).await
+        self.version(real, folder).await
+    }
+
+    /// The service has another environment than this process. In its unit, this one has that of the service.
+    fn is_for_another(&self) -> bool {
+        self.of_service && !is_the_service()
     }
 
     /// What is wrong with it, if anything is.
     async fn version(&self, real: &Path, folder: &Path) -> Option<String> {
+        let unpacked = match Unpacked::new(folder) {
+            Ok(unpacked) => unpacked,
+            Err(error) => {
+                return Some(format!("signal-cli was not asked for its version, because it gets no folder: {error}."));
+            }
+        };
         let mut command = Command::new(real);
-        signal::clean(&mut command, folder);
-        if self.of_service {
-            command.env("PATH", signal::PATH).env_remove("JAVA_HOME");
+        signal::clean(&mut command, folder, &unpacked.0);
+        if self.is_for_another() {
+            command.env("PATH", PATH).env_remove("JAVA_HOME");
         }
         // By its own name, because some programs that start others go by that.
         let command = command.arg0(self.command).arg("--version").stdin(Stdio::null()).kill_on_drop(true);
@@ -172,6 +182,40 @@ impl Program<'_> {
             None => Some(format!("{} --version does not work; start it by hand to see why.", self.command.display())),
         }
     }
+}
+
+/// Where the program unpacks its libraries for this one call.
+struct Unpacked(PathBuf);
+
+impl Unpacked {
+    /// What it loads from there runs with the rights of this process, so it is no folder of the service if this is root,
+    /// and otherwise, if there is another one, not in `/tmp`, where commands of the agent have the same rights.
+    fn new(folder: &Path) -> std::io::Result<Self> {
+        let place = if !geteuid().is_root() && folder.is_dir() { folder.to_owned() } else { std::env::temp_dir() };
+        let unpacked = place.join(format!("kuang-check-{}", Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&unpacked)?;
+        Ok(Self(unpacked))
+    }
+}
+
+impl Drop for Unpacked {
+    fn drop(&mut self) {
+        _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The file and each one that a link on the way to it leads to, as they are named and as they are.
+fn way_to(file: &Path) -> Vec<PathBuf> {
+    // As many links as Linux follows.
+    const MOST_LINKS: usize = 40;
+    let (mut way, mut next) = (Vec::new(), Some(file.to_owned()));
+    while let Some(file) = next.take().filter(|_| way.len() <= 2 * MOST_LINKS) {
+        let Some((folder, name)) = file.parent().zip(file.file_name()) else { break };
+        way.extend(std::path::absolute(&file));
+        way.extend(folder.canonicalize().map(|folder| folder.join(name)));
+        next = fs::read_link(&file).ok().map(|target| folder.join(target));
+    }
+    way
 }
 
 /// What `ProtectHome=` hides.

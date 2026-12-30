@@ -23,7 +23,7 @@ const READERS_TIMEOUT: Duration = Duration::from_secs(30);
 const TEXT_TIMEOUT: Duration = Duration::from_secs(60);
 const FILE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// What cannot be sent for as long is given up.
-const TOO_OLD: Duration = Duration::from_secs(24 * 60 * 60);
+pub(super) const TOO_OLD: Duration = Duration::from_secs(24 * 60 * 60);
 /// What has waited for as long, because its messenger was away, is of no use to anybody without being looked at.
 const FORGOTTEN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const WAITED: &str = "This has waited for more than a week, so it was not sent by itself.";

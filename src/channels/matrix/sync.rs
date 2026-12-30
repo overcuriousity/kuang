@@ -27,8 +27,9 @@ use super::message::{
 };
 use super::rescue::{Rescued, Unread, is_of_content};
 use super::rooms::Seen;
-use super::{Broken, Inner, LONGEST_PAUSE, MATRIX, Refused, Trouble, lock, pause};
-use crate::channels::{Arrived, Author, ChatKind, Quoted};
+use super::{Broken, Inner, LONGEST_PAUSE, MATRIX, Refused, SHORTEST_PAUSE, Trouble};
+use crate::background::looping::growing;
+use crate::channels::{Arrived, Author, ChatKind, Quoted, lock};
 use crate::error::Error;
 use crate::service::Why;
 
@@ -301,7 +302,7 @@ impl Inner {
             Trouble::Later { after, reason } => (after, reason),
             Trouble::Never(reason) => (None, reason),
         };
-        let rest = pause(*failures, LONGEST_PAUSE).max(after.unwrap_or_default());
+        let rest = growing(SHORTEST_PAUSE, *failures, LONGEST_PAUSE).max(after.unwrap_or_default());
         if *failures == 0 {
             tracing::warn!(reason, "Matrix does not work at the moment and is tried again");
         }
@@ -317,7 +318,7 @@ impl Inner {
             Error::Config(sentence) => format!("Messages from Matrix cannot be saved. {sentence}"),
             _ => "Messages from Matrix cannot be saved; look at the log and at the free space of the disk.".to_owned(),
         });
-        sleep(pause(*failures, LONGEST_PAUSE)).await;
+        sleep(growing(SHORTEST_PAUSE, *failures, LONGEST_PAUSE)).await;
         *failures += 1;
     }
 

@@ -591,11 +591,20 @@ fn check_config_says_where_signal_cli_must_not_be() {
         program.display()
     );
     assert_eq!(warnings(dir.path(), &app), std::slice::from_ref(&changeable));
-    // By a link too.
+    // By a link too, and by one that commands can point elsewhere.
     let link = dir.path().join("link");
     std::os::unix::fs::symlink(&program, &link).unwrap();
-    let app = SIGNAL.replace("[app.signal]", &format!("[app.signal]\ncommand = \"{}\"", link.display()));
-    assert_eq!(warnings(dir.path(), &app), [changeable]);
+    let by = |link: &Path| SIGNAL.replace("[app.signal]", &format!("[app.signal]\ncommand = \"{}\"", link.display()));
+    assert_eq!(warnings(dir.path(), &by(&link)), std::slice::from_ref(&changeable));
+    signal_cli(dir.path(), "echo signal-cli 0.14.11");
+    let open = workspace.join("link");
+    std::os::unix::fs::symlink(dir.path().join("signal-cli"), &open).unwrap();
+    let of_link = changeable.replace("workspace/signal-cli", "workspace/link");
+    assert_eq!(warnings(dir.path(), &by(&open)), std::slice::from_ref(&of_link));
+    let (start, end) = (dir.path().join("start"), dir.path().join("end"));
+    std::os::unix::fs::symlink(&open, &start).unwrap();
+    std::os::unix::fs::symlink(&start, &end).unwrap();
+    assert_eq!(warnings(dir.path(), &by(&end)), [of_link]);
 
     let app = SIGNAL.replace("[app.signal]", "[app.signal]\ncommand = \"/home/you/signal-cli\"");
     let mut service = checked(dir.path(), &config("owner = \"alice\"", &format!("{BACKEND}{app}")));
@@ -605,17 +614,31 @@ fn check_config_says_where_signal_cli_must_not_be() {
 }
 
 #[test]
+fn in_the_unit_its_own_environment_counts() {
+    let dir = tempdir();
+    register(dir.path(), true);
+    signal_cli(dir.path(), "echo signal-cli 0.14.11; echo \"$JAVA_HOME\" >\"$0\".java");
+    let app = SIGNAL.replace("[app.signal]", "[app.signal]\ncommand = \"signal-cli\"");
+    let mut service = checked(dir.path(), &config("owner = \"alice\"", &format!("{BACKEND}{app}")));
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    service.env("STATE_DIRECTORY", dir.path().join("data")).env("PATH", path).env("JAVA_HOME", "/opt/java");
+    assert_eq!(warnings_of(&mut service), Vec::<String>::new());
+    assert_eq!(std::fs::read_to_string(dir.path().join("signal-cli.java")).unwrap(), "/opt/java\n");
+}
+
+#[test]
 fn check_config_changes_nothing_and_says_what_it_cannot_read() {
     let dir = tempdir();
-    let app = signal_cli(dir.path(), "echo signal-cli 0.14.11; echo \"$TMPDIR\" >>\"$0\".tmp");
+    let app = signal_cli(dir.path(), "echo signal-cli 0.14.11; stat -c '%n %a' \"$TMPDIR\" >\"$0\".tmp");
     register(dir.path(), true);
     assert_eq!(warnings(dir.path(), &app), Vec::<String>::new());
     let folder = dir.path().join("data/signal");
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("signal-cli.tmp")).unwrap(),
-        format!("{}/tmp\n", folder.display())
-    );
-    assert!(!folder.join("tmp").exists());
+    let unpacked = std::fs::read_to_string(dir.path().join("signal-cli.tmp")).unwrap();
+    // The service, or a command of its agent, could change what is unpacked in a folder of its own.
+    let (place, mode) = unpacked.trim_end().split_once(' ').unwrap();
+    assert_eq!(mode, "700");
+    assert_ne!(Path::new(place), folder.join("tmp"));
+    assert!(!Path::new(place).exists() && !folder.join("tmp").exists());
 
     std::fs::write(folder.join("data/accounts.json"), "{").unwrap();
     let unknown = format!(
@@ -710,6 +733,14 @@ fn a_messenger_that_cannot_be_used_is_refused() {
             ("@kuang:example.org", "kuang", "Set app.matrix.user_id to the Matrix ID of Kuang"),
             ("@alice:example.org", "alice", no_id),
             ("owners =", "guests = [\"@bob\"]\nowners =", "app.matrix.guests has @bob, which is not a Matrix ID"),
+            ("@alice", "@Alice", "app.matrix.owners has @Alice:example.org, which has capital letters"),
+            ("@kuang:example", "@kuang:Example", "Set app.matrix.user_id to the Matrix ID of Kuang in small letters"),
+            ("@alice", "@kuang", "app.matrix.owners has the account of Kuang itself; it is not to answer itself."),
+            (
+                "owners =",
+                "guests = [\"@kuang:example.org\"]\nowners =",
+                "app.matrix.guests has the account of Kuang itself",
+            ),
             ("owners =", "groups = [\"#all:example.org\"]\nowners =", "app.matrix.groups has #all:example.org"),
             ("owners =", "ownrs = []\nowners =", "ownrs"),
         ],
@@ -720,6 +751,7 @@ fn a_messenger_that_cannot_be_used_is_refused() {
             ("+4915112345678", "015112345678", "Set app.signal.account to the number of Kuang"),
             ("+4915187654321", "+49 151 87654321", "app.signal.owners has +49 151 87654321, which is neither"),
             ("0a1b2c3d", "0A1B2C3D", "nor an ACI in small letters"),
+            ("+4915187654321", "+4915112345678", "app.signal.owners has the account of Kuang itself; it is not to"),
             ("owners =", "command = \"\"\nowners =", "Set app.signal.command to the program signal-cli."),
             ("owners =", "groups = [\"\"]\nowners =", "app.signal.groups has an empty entry"),
             ("owners =", "trust_new_identities = \"never\"\nowners =", "on-first-use"),

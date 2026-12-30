@@ -13,7 +13,7 @@ mod verify;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use futures_util::FutureExt;
@@ -37,8 +37,8 @@ use self::rescue::Unread;
 use self::rooms::Doors;
 use self::verify::Verifying;
 use super::format::{cut_for_matrix, to_html};
-use super::{Channel, ChannelName, ChatKind, Media, Part, SendError, State, Verification};
-use crate::background::looping::{Looping, guarded};
+use super::{Channel, ChannelName, ChatKind, Media, Part, Phase, SendError, State, Verification, lock};
+use crate::background::looping::{Looping, growing, guarded};
 use crate::config;
 use crate::service::Service;
 use crate::store::Chat;
@@ -110,15 +110,6 @@ struct Health {
     confirm_at: Option<String>,
 }
 
-#[derive(Default)]
-enum Phase {
-    #[default]
-    Starting,
-    Connected(OffsetDateTime),
-    /// It stays until something has worked, or the page would mostly say that it is starting.
-    Down(String),
-}
-
 /// Why a session has ended.
 struct Broken {
     sentence: String,
@@ -142,17 +133,8 @@ enum Trouble {
     Never(String),
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// How long to wait after this many failures and one more.
-fn pause(failures: u32, most: Duration) -> Duration {
-    SHORTEST_PAUSE.saturating_mul(2_u32.saturating_pow(failures)).min(most)
-}
-
 impl Matrix {
-    /// Nothing if it is not configured. Whatever is wrong is only said by [`Matrix::state`].
+    /// Nothing if it is not configured. Whatever is wrong is only said by its state.
     pub fn start(parts: MatrixParts) -> Option<Arc<Self>> {
         let config = parts.service.parts().settings.matrix.clone()?;
         let inner = Arc::new(Inner {
@@ -174,16 +156,6 @@ impl Matrix {
         Some(Arc::new(Self { inner, looping }))
     }
 
-    pub fn state(&self) -> State {
-        self.inner.state()
-    }
-
-    /// Where the owner has to confirm in the browser that Kuang gets new keys for cross-signing. Kuang goes on by
-    /// itself after that.
-    pub fn confirm_at(&self) -> Option<String> {
-        lock(&self.inner.health).confirm_at.clone()
-    }
-
     /// What was under way is done again at the next start.
     pub async fn shutdown(&self) {
         self.looping.shutdown().await;
@@ -195,10 +167,9 @@ impl Matrix {
 impl Inner {
     fn state(&self) -> State {
         let health = lock(&self.health);
-        let since = match &health.phase {
-            Phase::Starting => return State::Starting,
-            Phase::Down(sentence) => return State::Failing(sentence.clone()),
-            Phase::Connected(since) => *since,
+        let since = match health.phase.since() {
+            Ok(since) => since,
+            Err(state) => return state,
         };
         let sentence = health.unsaved.as_ref().or(health.keys.as_ref());
         sentence.map_or(State::Connected { since, hint: None }, |sentence| State::Failing(sentence.clone()))
@@ -241,7 +212,7 @@ impl Inner {
                 Broken { sentence: sentence.to_owned(), rest: Duration::ZERO, refused: None }
             });
             failures = if began.elapsed() >= RAN_WELL { 0 } else { failures };
-            let rest = pause(failures, LONGEST_PAUSE).max(broken.rest);
+            let rest = growing(SHORTEST_PAUSE, failures, LONGEST_PAUSE).max(broken.rest);
             failures = failures.saturating_add(1);
             tracing::warn!(reason = broken.sentence, "Matrix is tried again in {} s", rest.as_secs());
             refused = broken.refused;
