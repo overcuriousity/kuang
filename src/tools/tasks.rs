@@ -18,7 +18,7 @@ use crate::tools::args::{coerce_args, wrong_args};
 use crate::tools::defs::{TASK, ToolDef};
 use crate::tools::effect::{Effect, led_by};
 use crate::tools::path::{flat, without_headings, without_marks};
-use crate::tools::planted::PLANTED;
+use crate::tools::planted::PLANTED_WORK;
 use crate::tools::workers::{DEFAULT_PROFILE, profiles};
 use crate::tools::{Caller, MAX_CHARS, Refusal, ToolOutput, Toolbox, and, shorten, text_arg};
 
@@ -449,7 +449,7 @@ impl Toolbox {
         if let Some(judged) = judged.as_ref().filter(|judged| judged.decided.is_yes()) {
             let now = OffsetDateTime::now_utc();
             self.store.save_decision(judged, About::Task(None), Some(caller.run), now).await?;
-            return Err(PLANTED.into());
+            return Err(PLANTED_WORK.into());
         }
         Ok(judged.map(|judged| JudgedTask { judged, run: caller.run, content: work.content, prompt: work.prompt }))
     }
