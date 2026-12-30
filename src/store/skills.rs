@@ -273,6 +273,33 @@ impl Store {
         self.record_by_owner(tx, What::Rejected, &items).await
     }
 
+    /// Decides about one version that waits from before an update: the newest of a skill is put in use, and those
+    /// before it are rejected first. It is rejected too if the version in use is newer or has the same text. False when
+    /// none waits. What waits for a deleted skill does so until that is brought back.
+    pub(crate) async fn use_waiting_version(&self, now: OffsetDateTime) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        let id = sqlx::query_scalar!(
+            r#"SELECT v.id AS "id!" FROM skill_versions v JOIN skills s ON s.id = v.skill_id
+               WHERE v.state = 'waiting' AND s.state = 'active' ORDER BY v.skill_id, v.version LIMIT 1"#
+        );
+        let Some(id) = id.fetch_optional(&mut *tx).await? else { return Ok(false) };
+        let Versioned { skill, version } = versioned(&mut tx, id).await?;
+        let gives_way = skill.waiting > 1
+            || skill.current.as_ref().is_some_and(|current| {
+                current.version > version.version
+                    || (&current.summary, &current.documentation) == (&version.summary, &version.documentation)
+            });
+        let (what, items) = if gives_way {
+            (What::Rejected, vec![changed_version(&version, VersionState::Rejected, version.source)?])
+        } else {
+            let in_use = changed(&skill, Standing { version_id: Some(version.id), ..skill.standing() })?;
+            (What::Approved, vec![changed_version(&version, VersionState::Approved, version.source)?, in_use])
+        };
+        record(&mut tx, NewChange::by_update(what, now), &items).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Its versions stay. False when it is not active.
     pub async fn delete_skill(&self, id: i64) -> Result<bool, Error> {
         let mut tx = self.write().await?;
@@ -779,6 +806,33 @@ pub(super) async fn set_version_standing(db: &mut SqliteConnection, id: i64, sta
     let VersionStanding { state, source } = read(standing)?;
     sqlx::query!("UPDATE skill_versions SET state = ?, source = ? WHERE id = ?", state, source, id).execute(db).await?;
     Ok(())
+}
+
+/// What becomes of a skill that was so before a change which is undone. One that was deleted, and that only the version
+/// brought back which is taken out of use now, is deleted again.
+pub(super) async fn brought_back(db: &mut SqliteConnection, id: i64, before: Value) -> Result<Value, Error> {
+    let Standing { state: SkillState::Active, version_id: None } = read(&before)? else { return Ok(before) };
+    let Some(skill) = find(db, id).await?.filter(Skill::is_active) else { return Ok(before) };
+    let deleted = if skill.waiting == 0 { deleted_before(db, id).await? } else { None };
+    deleted.map_or(Ok(before), written)
+}
+
+/// As [`brought_back`], of a version. Nothing waits any more: it is rejected then, unless that is what is undone.
+pub(super) fn version_brought_back(before: &Value, after: &Value) -> Result<Value, Error> {
+    let (before, after): (VersionStanding, VersionStanding) = (read(before)?, read(after)?);
+    let state = match (before.state, after.state) {
+        (VersionState::Waiting, VersionState::Rejected) => VersionState::Approved,
+        (VersionState::Waiting, _) => VersionState::Rejected,
+        (state, _) => state,
+    };
+    written(VersionStanding { state, ..before })
+}
+
+/// Whether a version that a change has left waiting is as it was, but for having been rejected.
+pub(super) fn rejected_since(after: &Value, present: &Value) -> Result<bool, Error> {
+    let (after, present): (VersionStanding, VersionStanding) = (read(after)?, read(present)?);
+    let rejected = VersionStanding { state: VersionState::Rejected, ..after };
+    Ok(after.state == VersionState::Waiting && present == rejected)
 }
 
 /// What becomes of a skill when the change that added it is undone.

@@ -82,10 +82,8 @@ impl Toolbox {
 pub(super) fn saved(memory: &Memory) -> String {
     let id = memory.id;
     match memory.state {
-        // From before an update.
-        MemoryState::Waiting => format!("Memory {id} waits for the owner's approval on the page Memories."),
         MemoryState::Active => format!("Saved as memory {id}."),
-        MemoryState::Replaced | MemoryState::Rejected | MemoryState::Deleted => {
+        MemoryState::Waiting | MemoryState::Replaced | MemoryState::Rejected | MemoryState::Deleted => {
             format!("Memory {id} was saved, but is no longer used.")
         }
     }

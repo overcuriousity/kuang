@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH RECURSIVE known(item) AS (\n                 SELECT read.item FROM changed read JOIN changes c ON c.id = read.change_id\n                 WHERE read.kind = 'memory' AND c.by = 'owner' AND c.what IN ('added','edited','approved')\n                   AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = c.id)),\n               origin(memory, item) AS (\n                 SELECT value, value FROM json_each(?) WHERE value NOT IN known\n                 UNION\n                 SELECT o.memory, part.item FROM origin o\n                 JOIN changed made ON made.kind = 'memory' AND made.item = o.item AND made.before IS NULL\n                 JOIN changes c ON c.id = made.change_id AND c.what = 'merged'\n                 JOIN changed part ON part.change_id = c.id AND part.kind = 'memory' AND part.item <> o.item\n                 WHERE part.item NOT IN known)\n               SELECT m.id AS \"id!\", m.content FROM memories m\n               WHERE m.outside AND m.id IN (\n                 SELECT o.memory FROM origin o JOIN memories source ON source.id = o.item\n                 WHERE source.outside AND source.source <> 'merge'\n                   AND NOT EXISTS (SELECT 1 FROM decisions WHERE question = 'planted' AND about = 'memory'\n                                     AND item = source.id AND answer = 'no'))\n               ORDER BY m.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "content",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "content"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null,
+      false
+    ]
+  },
+  "hash": "9c3598f6552f12f9c32e6a5295a6a5d60b7a458d7105e8377483356ba8a61aaf"
+}

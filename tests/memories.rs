@@ -214,7 +214,7 @@ async fn what_waits_gives_way_to_the_same_text() {
 
             undo(&t.store, last_change(&t.store).await).await;
             assert_eq!(state(&t.store, new.id).await, MemoryState::Deleted);
-            assert_eq!(t.store.memory(waits.id).await.unwrap().unwrap(), waits);
+            assert_eq!(state(&t.store, waits.id).await, MemoryState::Rejected, "nothing waits again");
         }
     }
 }
@@ -432,10 +432,17 @@ async fn a_rejected_memory_can_be_restored() {
     assert_eq!(state(&t.store, waits.id).await, MemoryState::Rejected);
     assert_eq!(t.store.waiting().await.unwrap().memories, 0);
 
-    // It has still not been approved.
+    // The rejection is undone in the same way.
+    let rejection = last_change(&t.store).await;
+    let in_use = Memory { state: MemoryState::Active, ..waits.clone() };
+    let undone = undo(&t.store, rejection).await;
+    assert_eq!(t.store.memory(waits.id).await.unwrap().unwrap(), in_use);
+    undo(&t.store, undone).await;
+    assert_eq!(state(&t.store, waits.id).await, MemoryState::Rejected);
     assert!(t.store.restore_memory(waits.id).await.unwrap());
-    assert_eq!(t.store.memory(waits.id).await.unwrap().unwrap(), waits);
+    assert_eq!(t.store.memory(waits.id).await.unwrap().unwrap(), in_use);
     assert_eq!(changes(&t.store).await[0].what, What::Restored);
+    assert_logged(&t).await;
 
     let used = add(&t.store, noted("The user has a cat.")).await;
     assert!(!t.store.reject_memory(used.id).await.unwrap());
@@ -444,12 +451,12 @@ async fn a_rejected_memory_can_be_restored() {
     assert_eq!(t.store.memory(used.id).await.unwrap().unwrap(), used);
     assert!(!t.store.restore_memory(99).await.unwrap());
 
-    // One that undoing took away was not approved either.
-    let added = changes(&t.store).await.last().unwrap().id;
-    undo(&t.store, added).await;
-    assert_eq!(state(&t.store, waits.id).await, MemoryState::Deleted);
-    assert!(t.store.restore_memory(waits.id).await.unwrap());
-    assert_eq!(state(&t.store, waits.id).await, MemoryState::Waiting);
+    // Also one that undoing took away before anybody had decided about it.
+    let other = waiting(&t, from_outside("The user has a dog.")).await;
+    undo(&t.store, last_change(&t.store).await).await;
+    assert_eq!(state(&t.store, other.id).await, MemoryState::Deleted);
+    assert!(t.store.restore_memory(other.id).await.unwrap());
+    assert_eq!(state(&t.store, other.id).await, MemoryState::Active);
     assert_logged(&t).await;
 }
 
@@ -509,8 +516,16 @@ async fn approving_is_only_possible_while_it_waits() {
     assert!(t.store.reject_memory(other.id).await.unwrap());
     assert!(!t.store.approve_memory(other.id).await.unwrap());
 
-    undo(&t.store, approval).await;
-    assert_eq!(state(&t.store, approved.id).await, MemoryState::Waiting);
+    let undone = undo(&t.store, approval).await;
+    assert_eq!(state(&t.store, approved.id).await, MemoryState::Rejected);
+    // Nor is anything in the way of undoing that it was saved.
+    let added = changes(&t.store).await.last().unwrap().id;
+    assert_eq!(t.store.later_changes(&[added]).await.unwrap(), [].into());
+    undo(&t.store, undone).await;
+    assert_eq!(state(&t.store, approved.id).await, MemoryState::Active);
+    undo(&t.store, last_change(&t.store).await).await;
+    undo(&t.store, added).await;
+    assert_eq!(state(&t.store, approved.id).await, MemoryState::Deleted);
     assert_logged(&t).await;
 }
 

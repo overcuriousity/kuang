@@ -8,11 +8,16 @@ use crate::background::schedule::{LONGEST_INTERVAL, SHORTEST_INTERVAL, Schedule}
 use crate::background::when::{clock, moment};
 use crate::config::Settings;
 use crate::engine::prompt::{WorkerTexts, quoted, shown, zoned};
+use crate::engine::scope::Scope;
 use crate::error::Error;
-use crate::store::{Added, AskedBy, Finding, NewTask, Task, TaskChange, TaskFilter, TaskMode, TaskStatus};
+use crate::store::decisions::{About, Judged};
+use crate::store::{
+    Added, AskedBy, Finding, NewTask, Run, RunKind, Task, TaskChange, TaskFilter, TaskMode, TaskStatus,
+};
 use crate::tools::args::{coerce_args, wrong_args};
 use crate::tools::defs::{TASK, ToolDef};
 use crate::tools::path::{flat, without_headings, without_marks};
+use crate::tools::planted::PLANTED;
 use crate::tools::workers::{DEFAULT_PROFILE, profiles};
 use crate::tools::{Caller, MAX_CHARS, Refusal, ToolOutput, Toolbox, and, shorten, text_arg};
 
@@ -50,7 +55,7 @@ const NO_SCHEDULE_TYPE: &str = "Give schedule_type as one of once, daily, weekly
 const JUST_CHANGED: &str = "The task was changed at the same moment; look at it again before you repeat this.";
 const SWITCHED_OFF: &str =
     "The tool task is switched off in app.tools, so no task can be added or changed; allow it there first.";
-pub(super) const NOT_POSSIBLE: &str = "The tasks cannot be reached because of an internal error; try again later.";
+const NOT_POSSIBLE: &str = "The tasks cannot be reached because of an internal error; try again later.";
 
 /// What the arguments of a call ask for. They have passed `check_args`.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,6 +94,13 @@ pub struct Edit {
     mode: Option<TaskMode>,
     prompt: Option<String>,
     profile: Option<String>,
+}
+
+/// What a call does to a task that a worker does by itself, or would do.
+enum Effect {
+    Adds(Draft),
+    Resumes(Task),
+    Changes(Task, TaskChange),
 }
 
 impl Asked {
@@ -397,19 +409,97 @@ impl Toolbox {
     async fn manage(&self, args: &Map<String, Value>, caller: Caller<'_>) -> Result<ToolOutput, Refusal> {
         let asked = Asked::read(&self.cleaned(args), caller.said_at, &self.timezone)?;
         let thread = self.chat_thread(caller).await?;
+        let judged = self.judged(&asked, thread, caller).await?;
         match asked {
-            Asked::Add(draft) => self.add_task(draft, thread, caller).await,
+            Asked::Add(draft) => self.add_task(draft, thread, judged.as_ref(), caller).await,
             Asked::List(filter) => {
                 let tasks = self.store.tasks_in(thread, filter).await?;
                 Ok(list(tasks, filter, &self.timezone, &self.texts))
             }
-            Asked::To(id, act) => self.act(id, act, thread, caller).await,
+            Asked::To(id, act) => self.act(id, act, thread, judged.as_ref(), caller).await,
         }
     }
 
-    async fn add_task(&self, draft: Draft, thread: i64, caller: Caller<'_>) -> Result<ToolOutput, Refusal> {
+    /// What a judge has said about the call, if one is to be asked: a text from outside is in view, and the call has a
+    /// worker act. Refuses what is only the order of such a text, and what cannot be done in any case.
+    async fn judged(&self, asked: &Asked, thread: i64, caller: Caller<'_>) -> Result<Option<Judged>, Refusal> {
+        if !caller.outside || caller.is_approved {
+            return Ok(None);
+        }
+        let effect = self.effect(asked, thread, caller.said_at).await?;
+        let Some(text) = effect.and_then(|effect| effect.to_be_done(&self.timezone)) else { return Ok(None) };
+        let judged = self.is_planted(&text, &self.view(caller.run).await?).await;
+        if let Some(judged) = judged.as_ref().filter(|judged| judged.decided.is_yes()) {
+            let now = OffsetDateTime::now_utc();
+            self.store.save_decision(judged, About::Task(None), Some(caller.run), now).await?;
+            return Err(PLANTED.into());
+        }
+        Ok(judged)
+    }
+
+    /// Nothing for a call after which no worker does more than before. Refuses what the tool would, and with the same
+    /// sentence, so that nobody is asked about it.
+    async fn effect(&self, asked: &Asked, thread: i64, said_at: OffsetDateTime) -> Result<Option<Effect>, Refusal> {
+        let (id, act) = match asked {
+            Asked::List(_) => return Ok(None),
+            Asked::Add(draft) => {
+                let acts = draft.mode != TaskMode::Reminder;
+                if acts {
+                    self.usable_profile(draft.profile.as_deref())?;
+                }
+                self.store.check_add(thread).await?;
+                return Ok(acts.then(|| Effect::Adds(draft.clone())));
+            }
+            Asked::To(id, act) => (*id, act),
+        };
+        let task = self.task_in(thread, id, *act == Act::Delete).await?;
+        let acts = task.mode != TaskMode::Reminder;
+        Ok(match (act, task.status) {
+            (Act::Update(_) | Act::Resume | Act::Pause, TaskStatus::Completed) => return Err(completed(id)),
+            (Act::Resume, TaskStatus::Paused) => {
+                self.store.check_resume(id, OffsetDateTime::now_utc(), &self.timezone).await?;
+                acts.then_some(Effect::Resumes(task))
+            }
+            (Act::Update(edit), TaskStatus::Active | TaskStatus::Paused) => {
+                let change = self.usable_change(edit.clone(), &task, said_at)?;
+                let will_act = change.mode.unwrap_or(task.mode) != TaskMode::Reminder;
+                (acts || will_act).then_some(Effect::Changes(task, change))
+            }
+            // These have less done, or nothing at all because the task stands so already.
+            _ => None,
+        })
+    }
+
+    /// For the owner, whom the settings ask about each call: who else has led to it, and what it does. Nothing if the
+    /// owner alone has, or if there is nothing to say of it. An `Err` is the answer to a call that cannot be done, about
+    /// which nobody should be asked. `run` is as it is now, and the times of the call count from `said_at`. The text is
+    /// the same again only for the same task, marks of the run and `said_at`: another moment can give a relative time
+    /// another meaning.
+    pub(super) async fn told_to_owner(
+        &self,
+        args: &Map<String, Value>,
+        run: &Run,
+        scope: &Scope,
+        said_at: OffsetDateTime,
+    ) -> Result<Option<String>, String> {
+        let thread = scope.worker.as_ref().map_or(run.thread_id, |worker| worker.thread);
+        let effect = match Asked::read(args, said_at, &self.timezone) {
+            Ok(asked) => self.effect(&asked, thread, said_at).await,
+            Err(sentence) => Err(sentence.into()),
+        };
+        let effect = effect.map_err(|refusal| refusal.told(run.id, NOT_POSSIBLE).text)?;
+        Ok(led_by(run).zip(effect).map(|(led_by, effect)| format!("{led_by} {}", effect.told(&self.timezone))))
+    }
+
+    async fn add_task(
+        &self,
+        draft: Draft,
+        thread: i64,
+        judged: Option<&Judged>,
+        caller: Caller<'_>,
+    ) -> Result<ToolOutput, Refusal> {
         let asked = AskedBy { run: caller.run, message: caller.message, call: caller.call.to_owned() };
-        let id = self.save_task(draft, thread, caller.outside, Some(asked)).await?;
+        let id = self.save_task(draft, thread, caller.outside, Some(asked), judged).await?;
         Ok(self.added(id).await?)
     }
 
@@ -419,6 +509,7 @@ impl Toolbox {
         thread: i64,
         outside: bool,
         asked: Option<AskedBy>,
+        judged: Option<&Judged>,
     ) -> Result<i64, Refusal> {
         if draft.mode != TaskMode::Reminder {
             self.usable_profile(draft.profile.as_deref())?;
@@ -426,7 +517,7 @@ impl Toolbox {
         let Draft { content, schedule, mode, prompt, profile } = draft;
         let task = NewTask { thread, content, schedule, mode, prompt, profile, outside, asked };
         let (Added::New(id) | Added::Already(id)) =
-            self.store.add_task(task, OffsetDateTime::now_utc(), &self.timezone).await?;
+            self.store.add_judged_task(task, judged, OffsetDateTime::now_utc(), &self.timezone).await?;
         Ok(id)
     }
 
@@ -434,7 +525,7 @@ impl Toolbox {
     pub(crate) async fn add_for_user(&self, thread: i64, args: Map<String, Value>) -> Result<i64, Refusal> {
         let now = OffsetDateTime::now_utc();
         match self.read_for_user("add", None, args, now)? {
-            Asked::Add(draft) => self.save_task(draft, thread, false, None).await,
+            Asked::Add(draft) => self.save_task(draft, thread, false, None, None).await,
             Asked::List(_) | Asked::To(..) => Err(Error::Impossible.into()),
         }
     }
@@ -443,7 +534,7 @@ impl Toolbox {
     pub(crate) async fn change_for_user(&self, task: &Task, args: Map<String, Value>) -> Result<(), Refusal> {
         let now = OffsetDateTime::now_utc();
         match self.read_for_user("update", Some(task.id), args, now)? {
-            Asked::To(_, act) => self.apply(task, act, false, now).await.map(drop),
+            Asked::To(_, act) => self.apply(task, act, false, None, now).await.map(drop),
             Asked::Add(_) | Asked::List(_) => Err(Error::Impossible.into()),
         }
     }
@@ -488,7 +579,7 @@ impl Toolbox {
     }
 
     /// For the worker that a task will start.
-    pub(super) fn usable_profile(&self, profile: Option<&str>) -> Result<(), Refusal> {
+    fn usable_profile(&self, profile: Option<&str>) -> Result<(), Refusal> {
         let profile = profile.unwrap_or(DEFAULT_PROFILE);
         let offered = self.offered_profiles(0, TASK);
         if offered.contains(&profile) {
@@ -502,13 +593,21 @@ impl Toolbox {
         Err(format!("A worker with the profile {profile} would have no tool; {instead}.").into())
     }
 
-    async fn act(&self, id: i64, act: Act, thread: i64, caller: Caller<'_>) -> Result<ToolOutput, Refusal> {
+    async fn act(
+        &self,
+        id: i64,
+        act: Act,
+        thread: i64,
+        judged: Option<&Judged>,
+        caller: Caller<'_>,
+    ) -> Result<ToolOutput, Refusal> {
         let task = self.task_in(thread, id, act == Act::Delete).await?;
-        self.apply(&task, act, caller.outside, caller.said_at).await
+        let judged = judged.map(|judged| (judged, caller.run));
+        self.apply(&task, act, caller.outside, judged, caller.said_at).await
     }
 
     /// The task of this number, if it belongs to the chat thread.
-    pub(super) async fn task_in(&self, thread: i64, id: i64, deleted_too: bool) -> Result<Task, Refusal> {
+    async fn task_in(&self, thread: i64, id: i64, deleted_too: bool) -> Result<Task, Refusal> {
         let task = self.store.task(id).await?.filter(|task| task.thread_id == thread);
         match task.filter(|task| task.status != TaskStatus::Deleted || deleted_too) {
             Some(task) => Ok(task),
@@ -517,7 +616,7 @@ impl Toolbox {
     }
 
     /// What the edit does to the task. Its worker will have a tool to work with.
-    pub(super) fn usable_change(&self, edit: Edit, task: &Task, now: OffsetDateTime) -> Result<TaskChange, Refusal> {
+    fn usable_change(&self, edit: Edit, task: &Task, now: OffsetDateTime) -> Result<TaskChange, Refusal> {
         let names_worker = edit.mode.is_some() || edit.profile.is_some();
         let change = edit.change(task, now, &self.timezone)?;
         if names_worker && change.mode.unwrap_or(task.mode) != TaskMode::Reminder {
@@ -527,12 +626,13 @@ impl Toolbox {
     }
 
     /// Does this to a task that the one who asks may change. `outside`: what is asked for may have come from outside.
-    /// The times in it count from `said_at`.
+    /// `judged` is what a judge has said about it, and in which run. The times in it count from `said_at`.
     pub(crate) async fn apply(
         &self,
         task: &Task,
         act: Act,
         outside: bool,
+        judged: Option<(&Judged, i64)>,
         said_at: OffsetDateTime,
     ) -> Result<ToolOutput, Refusal> {
         let now = OffsetDateTime::now_utc();
@@ -556,11 +656,11 @@ impl Toolbox {
             (Act::Pause, TaskStatus::Paused) => return already("is paused"),
             (Act::Pause, TaskStatus::Active) => ("Paused", store.pause_task(id).await?),
             (Act::Resume, TaskStatus::Active) => return already("is active"),
-            (Act::Resume, TaskStatus::Paused) => ("Resumed", store.resume_task(id, now, timezone).await?),
+            (Act::Resume, TaskStatus::Paused) => ("Resumed", store.resume_task(id, judged, now, timezone).await?),
             (Act::Update(edit), _) => {
                 let change = TaskChange { outside, ..self.usable_change(edit, task, said_at)? };
                 effect = effects(&change, task);
-                ("Changed", store.change_task(id, change, now, timezone).await?)
+                ("Changed", store.change_task(id, change, judged, now, timezone).await?)
             }
         };
         if !done {
@@ -591,8 +691,90 @@ impl Toolbox {
     }
 }
 
+impl Effect {
+    /// The task as it will be, for a judge. Nothing if it becomes a reminder, which only shows a text.
+    fn to_be_done(&self, timezone: &str) -> Option<String> {
+        let (content, prompt, schedule) = match self {
+            Self::Adds(draft) => (&draft.content, &draft.prompt, &draft.schedule),
+            Self::Resumes(task) => (&task.content, &task.prompt, &task.schedule),
+            Self::Changes(task, change) => {
+                if change.mode.unwrap_or(task.mode) == TaskMode::Reminder {
+                    return None;
+                }
+                (
+                    change.content.as_ref().unwrap_or(&task.content),
+                    change.prompt.as_ref().unwrap_or(&task.prompt),
+                    change.schedule.as_ref().unwrap_or(&task.schedule),
+                )
+            }
+        };
+        let when = schedule.as_ref().map(|schedule| format!(", {}", schedule.describe(timezone))).unwrap_or_default();
+        let prompt = flat(prompt.as_ref().unwrap_or(content));
+        Some(format!("A worker is to do this by itself{when}: {prompt} (The name of the task: {})", flat(content)))
+    }
+
+    fn told(&self, timezone: &str) -> String {
+        let when = |schedule: &Schedule| schedule.describe(timezone);
+        match self {
+            Self::Adds(draft) => {
+                let when = draft.schedule.as_ref().map(|schedule| format!(", {}", when(schedule)));
+                format!("It adds a task that a worker does by itself{}.", when.unwrap_or_default())
+            }
+            Self::Resumes(task) => {
+                format!("It has a worker do task {} by itself again, which is: {}.", task.id, in_full(task, timezone))
+            }
+            Self::Changes(task, change) => {
+                let new = change.schedule.as_ref().and_then(Option::as_ref);
+                let new = new.map(|new| format!(" The new time is: {}.", when(new))).unwrap_or_default();
+                let (id, task_now) = (task.id, in_full(task, timezone));
+                if task.mode == TaskMode::Reminder {
+                    format!("It has a worker do task {id} by itself, which is a reminder: {task_now}.{new}")
+                } else {
+                    format!("It changes task {id}, which a worker does by itself and is: {task_now}.{new}")
+                }
+            }
+        }
+    }
+}
+
+/// Not shortened, because it is what the owner says yes to. When it is due next is left out: that changes each time it
+/// was due, and the yes would never do.
+fn in_full(task: &Task, timezone: &str) -> String {
+    let mut text = flat(&task.content);
+    if let Some(schedule) = &task.schedule {
+        text.push_str(&format!(", {}", schedule.describe(timezone)));
+    }
+    if task.status == TaskStatus::Paused {
+        text.push_str(", paused");
+    }
+    if task.mode != TaskMode::Reminder {
+        let profile = task.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
+        let prompt = flat(task.prompt.as_deref().unwrap_or(&task.content));
+        text.push_str(&format!("; {}, profile {profile}, ai_prompt: {prompt}", mode_name(task.mode)));
+    }
+    text.trim_end_matches('.').to_owned()
+}
+
+/// Who has led to the run besides the owner. Nothing if the owner alone has.
+fn led_by(run: &Run) -> Option<&'static str> {
+    Some(match (run.kind == RunKind::Worker, run.is_unasked(), run.outside) {
+        (true, _, false) => "A worker asks for this and not you.",
+        (true, _, true) => "A worker that has read text from elsewhere asks for this and not you.",
+        (false, true, false) => "Work in the background has led to this and no message of yours.",
+        (false, true, true) => {
+            "Work in the background and text from elsewhere have led to this and no message of yours."
+        }
+        // The list of tasks in the prompt marks a run too.
+        (false, false, true) => {
+            "Kuang has read text from elsewhere, in this conversation or in a task of this chat, which may have led to \
+             this."
+        }
+        (false, false, false) => return None,
+    })
+}
+
 /// Such a task can only be deleted.
-pub(super) fn completed(id: i64) -> Refusal {
+fn completed(id: i64) -> Refusal {
     Refusal::State(format!("Task {id} has been completed; add a new one instead."))
 }
 
@@ -743,7 +925,7 @@ fn status_name(status: TaskStatus) -> &'static str {
     }
 }
 
-pub(super) fn mode_name(mode: TaskMode) -> &'static str {
+fn mode_name(mode: TaskMode) -> &'static str {
     match mode {
         TaskMode::Reminder => "reminder",
         TaskMode::AutonomousNotify => "autonomous_notify",

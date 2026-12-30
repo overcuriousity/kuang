@@ -143,7 +143,8 @@ pub(crate) fn kinds(settings: &Settings) -> Vec<Indexed> {
 pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
     let ServiceParts { store, settings, embedder, .. } = parts;
     let kinds = kinds(settings);
-    let mut jobs = Vec::new();
+    // First, so that the others find all of it in its place.
+    let mut jobs = vec![boxed(LeftWaiting::new(store.clone()))];
     if kinds.contains(&Indexed::Message) {
         jobs.push(boxed(Messages::new(store.clone(), &settings.owner)));
     }
@@ -359,6 +360,30 @@ impl Turn {
                 pause
             }
         }
+    }
+}
+
+/// Puts in use what still waits for the owner's approval from before an update. Nothing is made like that any more, and
+/// undoing does not make it wait again, so each is taken up once.
+pub struct LeftWaiting {
+    store: Store,
+}
+
+impl LeftWaiting {
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+impl Job for LeftWaiting {
+    fn name(&self) -> &'static str {
+        "left waiting"
+    }
+
+    /// All in one turn, because the other jobs are to come after it.
+    async fn next(&self, now: OffsetDateTime) -> Result<Did, Error> {
+        while self.store.use_waiting_memory(now).await? || self.store.use_waiting_version(now).await? {}
+        Ok(Did::Nothing)
     }
 }
 

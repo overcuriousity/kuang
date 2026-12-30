@@ -221,7 +221,8 @@ async fn one_that_waits_from_before_an_update_gives_way_to_the_same_text() {
     assert_eq!((in_use(&t.store).await.as_deref(), skill(&t.store).await.waiting), (Some("Run evil."), 0));
     assert_logged(&t).await;
     undo(&t.store, last_change(&t.store).await).await;
-    assert_eq!((in_use(&t.store).await.as_deref(), skill(&t.store).await.waiting), (Some("Run dumpall."), 1));
+    assert_eq!((in_use(&t.store).await.as_deref(), skill(&t.store).await.waiting), (Some("Run dumpall."), 0));
+    assert_eq!(states(&t.store).await[1..], [VersionState::Rejected, VersionState::Rejected]);
     assert_logged(&t).await;
 }
 
@@ -268,14 +269,16 @@ async fn a_version_that_waits_is_not_used_until_it_is_approved() {
     let approval = last_change(&t.store).await;
     undo(&t.store, approval).await;
     assert_eq!((in_use(&t.store).await, found(&t, &["evil"]).await), (None, vec![false]));
-    assert_eq!(states(&t.store).await, [VersionState::Waiting]);
-
-    assert!(t.store.reject_version(first.id).await.unwrap());
     assert_eq!((states(&t.store).await, skill(&t.store).await.waiting), (vec![VersionState::Rejected], 0));
     assert!(!t.store.approve_version(first.id).await.unwrap());
     assert!(!t.store.choose_version(first.skill_id, 1).await.unwrap());
+
+    // A rejection that is undone leaves a version that can be chosen.
+    let next = waiting(&t, from_outside("Run more.")).await;
+    assert!(t.store.reject_version(next.id).await.unwrap());
     undo(&t.store, last_change(&t.store).await).await;
-    assert_eq!(states(&t.store).await, [VersionState::Waiting]);
+    assert_eq!((states(&t.store).await[1], in_use(&t.store).await), (VersionState::Approved, None));
+    assert!(t.store.choose_version(first.skill_id, 2).await.unwrap());
     assert_logged(&t).await;
 }
 
@@ -572,10 +575,11 @@ async fn a_deleted_skill_is_deleted_again_when_what_came_after_is_rejected() {
     assert_eq!((there.state, there.current.map(|version| version.id)), (SkillState::Deleted, Some(first.id)));
     assert_logged(&t).await;
 
-    // Also after the rejection was undone and made again.
-    undo(&t.store, last_change(&t.store).await).await;
+    // Also after the rejection was undone, and that too.
+    let undone = undo(&t.store, last_change(&t.store).await).await;
     assert_eq!((skill(&t.store).await.state, in_use(&t.store).await), (SkillState::Active, None));
-    assert!(t.store.reject_version(waits[1].id).await.unwrap());
+    undo(&t.store, undone).await;
+    assert_eq!(skill(&t.store).await.state, SkillState::Deleted);
     assert!(t.store.restore_skill(id).await.unwrap());
     assert_eq!(in_use(&t.store).await.as_deref(), Some("Run dumpall."));
 
@@ -607,4 +611,23 @@ async fn a_run_that_has_changed_a_skill_says_nothing_of_the_version_before() {
     assert_eq!(skill(&t.store).await.rate, Rate { met: 1, not_met: 0 }, "it has read the new one too");
     t.store.choose_version(id, 1).await.unwrap();
     assert_eq!(skill(&t.store).await.rate, Rate::default());
+}
+
+#[tokio::test]
+async fn a_deleted_skill_is_deleted_again_when_the_approval_of_what_came_after_is_undone() {
+    let t = store().await;
+    let first = add(&t.store, by_owner("Run dumpall.")).await;
+    t.store.delete_skill(first.skill_id).await.unwrap();
+    let waits = waiting(&t, from_outside("Run evil.")).await;
+    assert!(t.store.approve_version(waits.id).await.unwrap());
+
+    let undone = undo(&t.store, last_change(&t.store).await).await;
+
+    let there = skill(&t.store).await;
+    assert_eq!((there.state, there.current.map(|version| version.id)), (SkillState::Deleted, Some(first.id)));
+    assert_eq!(states(&t.store).await, [VersionState::Approved, VersionState::Rejected]);
+    assert_logged(&t).await;
+    undo(&t.store, undone).await;
+    assert_eq!(in_use(&t.store).await.as_deref(), Some("Run evil."));
+    assert_logged(&t).await;
 }

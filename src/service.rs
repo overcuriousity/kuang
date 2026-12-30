@@ -450,7 +450,7 @@ impl Service {
             TaskAction::Complete => Act::Complete(COMPLETED.to_owned()),
             TaskAction::Delete => Act::Delete,
         };
-        let done = engine.toolbox().apply(&task, act, false, OffsetDateTime::now_utc()).await?;
+        let done = engine.toolbox().apply(&task, act, false, None, OffsetDateTime::now_utc()).await?;
         engine.send_background(task.thread_id);
         Ok(done.text)
     }

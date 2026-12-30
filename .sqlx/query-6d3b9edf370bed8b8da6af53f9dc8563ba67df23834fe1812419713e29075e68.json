@@ -1,26 +1,26 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT item FROM shown WHERE run_id = ? AND kind = 'memory'",
+  "query": "SELECT id AS \"id!\" FROM memories WHERE state = 'waiting' ORDER BY id LIMIT 1",
   "describe": {
     "columns": [
       {
-        "name": "item",
+        "name": "id!",
         "ordinal": 0,
         "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "shown",
-            "name": "item"
+            "table": "memories",
+            "name": "id"
           }
         }
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 0
     },
     "nullable": [
       false
     ]
   },
-  "hash": "e8e1af2652abc62422a20fa17eb61191062197982333b87bda7b679e6509ad31"
+  "hash": "6d3b9edf370bed8b8da6af53f9dc8563ba67df23834fe1812419713e29075e68"
 }

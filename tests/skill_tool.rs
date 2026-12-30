@@ -223,7 +223,7 @@ async fn a_version_that_waits_from_before_an_update_cannot_be_read() {
     support::make_version_waiting(&f.store.pool, waits.id).await;
     let run = f.send("go").await;
     let told = one(&f, &run, read("send")).await;
-    assert_eq!(told, "The skill send waits for the owner's approval, so it cannot be read yet.");
+    assert_eq!(told, "There is no skill send; look for one with the action search.");
     let told = one(&f, &run, json!({"action": "search", "query": "send files"})).await;
     assert_eq!(told, "No skill was found with these words. Try others, or do without one.");
     assert_eq!(shown(&f, "And now?").await, [] as [&str; 0]);

@@ -1,5 +1,4 @@
 pub mod args;
-mod consent;
 pub mod defs;
 mod files;
 mod html;
@@ -60,7 +59,7 @@ pub struct Toolbox {
     store: Store,
     /// Asks the backends of the role `checks`.
     decider: Arc<Decider>,
-    /// The runs for which a judge gave no answer in time. Their next calls are not to wait for it again.
+    /// The runs for which a judge gave no answer. Their next calls are not to wait for it again.
     unjudged: Mutex<HashSet<i64>>,
     search: Arc<Search>,
     sandbox: Sandbox,
@@ -83,6 +82,8 @@ pub struct Caller<'a> {
     pub scope: &'a Scope,
     /// The run has seen outside content, which then may be in what it writes.
     pub outside: bool,
+    /// The owner was asked about this very call, and has said yes.
+    pub is_approved: bool,
     /// When the call was made or, if the owner was asked, what he was shown. Its times count from here.
     pub said_at: OffsetDateTime,
     pub run: i64,
@@ -189,8 +190,12 @@ impl Toolbox {
             ("fetch_url", Some(web)) => web.fetch_url(&args, caller.scope.owner, cancel).await,
             (SEND_FILE, _) => self.send_file(&args, cancel).await,
             (WORKER_DELEGATION, _) => self.worker_delegation(&args, caller).await,
-            (TASK, _) => self.task(&args, caller).await,
             // Each of these can ask a model.
+            (TASK, _) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => ToolOutput::failed(CANCELLED),
+                output = self.task(&args, caller) => output,
+            },
             (APPEND_MEMORY, _) => tokio::select! {
                 biased;
                 () = cancel.cancelled() => ToolOutput::failed(CANCELLED),

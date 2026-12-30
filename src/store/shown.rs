@@ -71,26 +71,35 @@ impl Store {
         .await?)
     }
 
-    /// Those of the memories the run was given that are [uncleared](Store::uncleared_among). Also those that are no longer
-    /// active, because the run has read them.
-    pub(crate) async fn uncleared_memories(&self, run: i64) -> Result<Vec<(i64, String)>, Error> {
-        let shown = sqlx::query_scalar!("SELECT item FROM shown WHERE run_id = ? AND kind = 'memory'", run);
+    /// Those of the memories these runs were given that are [uncleared](Store::uncleared_among). Also those that are no
+    /// longer active, because the runs have read them.
+    pub(crate) async fn uncleared_memories(&self, runs: &[i64]) -> Result<Vec<(i64, String)>, Error> {
+        let runs = Json(runs);
+        let shown = sqlx::query_scalar!(
+            "SELECT DISTINCT item FROM shown WHERE run_id IN (SELECT value FROM json_each(?)) AND kind = 'memory'",
+            runs
+        );
         self.uncleared_among(&shown.fetch_all(&self.pool).await?).await
     }
 
     /// Those of these memories, each as its number and text, that may say what a text from outside wants: they have its
-    /// mark, and no judge has said that it did not order them. One that a merge has made is cleared if all were that it
-    /// was made of.
+    /// mark, no judge has said that it did not order them, and the owner has neither approved nor edited them, which
+    /// takes reading them. One that a merge has made is cleared if all were that it was made of.
     pub(crate) async fn uncleared_among(&self, memories: &[i64]) -> Result<Vec<(i64, String)>, Error> {
         let memories = Json(memories);
         let rows = sqlx::query!(
-            r#"WITH RECURSIVE origin(memory, item) AS (
-                 SELECT value, value FROM json_each(?)
+            r#"WITH RECURSIVE known(item) AS (
+                 SELECT read.item FROM changed read JOIN changes c ON c.id = read.change_id
+                 WHERE read.kind = 'memory' AND c.by = 'owner' AND c.what IN ('added','edited','approved')
+                   AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = c.id)),
+               origin(memory, item) AS (
+                 SELECT value, value FROM json_each(?) WHERE value NOT IN known
                  UNION
                  SELECT o.memory, part.item FROM origin o
                  JOIN changed made ON made.kind = 'memory' AND made.item = o.item AND made.before IS NULL
                  JOIN changes c ON c.id = made.change_id AND c.what = 'merged'
-                 JOIN changed part ON part.change_id = c.id AND part.kind = 'memory' AND part.item <> o.item)
+                 JOIN changed part ON part.change_id = c.id AND part.kind = 'memory' AND part.item <> o.item
+                 WHERE part.item NOT IN known)
                SELECT m.id AS "id!", m.content FROM memories m
                WHERE m.outside AND m.id IN (
                  SELECT o.memory FROM origin o JOIN memories source ON source.id = o.item

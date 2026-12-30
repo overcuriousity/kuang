@@ -318,7 +318,7 @@ async fn a_single_time_that_comes_while_the_run_before_is_open_is_not_lost_in_si
     f.fire("2026-12-27 09:00").await;
     f.started("2026-12-27 09:00").await;
     let change = TaskChange { schedule: Some(Some(once("2026-12-27 10:00"))), ..TaskChange::default() };
-    assert!(f.t.store.change_task(id, change, at("2026-12-27 09:10"), ZONE).await.unwrap());
+    assert!(f.t.store.change_task(id, change, None, at("2026-12-27 09:10"), ZONE).await.unwrap());
 
     f.fire("2026-12-27 10:00").await;
 
@@ -441,7 +441,7 @@ async fn a_task_that_was_given_a_new_time_while_it_ran_is_not_completed() {
         f.fire("2026-12-27 09:00").await;
         let worker = f.started("2026-12-27 09:00").await;
         let change = TaskChange { schedule: Some(schedule), ..TaskChange::default() };
-        assert!(f.t.store.change_task(id, change, at("2026-12-27 09:01"), ZONE).await.unwrap());
+        assert!(f.t.store.change_task(id, change, None, at("2026-12-27 09:01"), ZONE).await.unwrap());
         f.finish(worker, "Dry.").await;
         f.settle("2026-12-27 09:03").await;
         ids.push(id);
@@ -566,8 +566,8 @@ async fn a_paused_task_does_not_fire_and_goes_on_from_now_when_resumed() {
     f.fire("2026-12-29 10:00").await;
     assert!(f.seen().await.is_empty());
 
-    assert!(f.t.store.resume_task(id, at("2026-12-29 10:00"), ZONE).await.unwrap());
-    assert!(!f.t.store.resume_task(id, at("2026-12-29 10:00"), ZONE).await.unwrap());
+    assert!(f.t.store.resume_task(id, None, at("2026-12-29 10:00"), ZONE).await.unwrap());
+    assert!(!f.t.store.resume_task(id, None, at("2026-12-29 10:00"), ZONE).await.unwrap());
 
     f.fire("2026-12-29 10:00").await;
     assert!(f.seen().await.is_empty());
@@ -604,7 +604,7 @@ async fn a_deleted_task_comes_back_paused_if_it_has_times_and_else_as_it_was() {
 
     // Its time has come while it was away, and it waits for somebody to resume it.
     assert!(f.fire("2026-12-28 09:00").await.touched.is_empty());
-    assert!(f.t.store.resume_task(timed, at("2026-12-28 10:00"), ZONE).await.unwrap());
+    assert!(f.t.store.resume_task(timed, None, at("2026-12-28 10:00"), ZONE).await.unwrap());
     assert_eq!(f.task(timed).await.next_at, Some(at("2026-12-29 09:00")));
 }
 
@@ -659,12 +659,12 @@ async fn a_resumed_interval_keeps_its_beat_and_its_window() {
     let schedule = Schedule::Interval { seconds: 7200, window: Some((clock(9, 0), clock(18, 0))) };
     let id = f.add(f.reminder(schedule)).await;
     f.t.store.pause_task(id).await.unwrap();
-    f.t.store.resume_task(id, at("2026-12-27 12:30"), ZONE).await.unwrap();
+    f.t.store.resume_task(id, None, at("2026-12-27 12:30"), ZONE).await.unwrap();
     assert_eq!(f.task(id).await.next_at, Some(at("2026-12-27 14:00")));
 
     // The time at 20:00 waits for the window, which opens after the task is resumed.
     f.t.store.pause_task(id).await.unwrap();
-    f.t.store.resume_task(id, at("2026-12-28 07:00"), ZONE).await.unwrap();
+    f.t.store.resume_task(id, None, at("2026-12-28 07:00"), ZONE).await.unwrap();
     assert_eq!(f.task(id).await.next_at, Some(at("2026-12-28 09:00")));
     f.fire("2026-12-28 09:00").await;
     assert_eq!(f.task(id).await.next_at, Some(at("2026-12-28 10:00")));
@@ -677,7 +677,7 @@ async fn a_task_whose_time_has_passed_cannot_be_added_or_resumed() {
     assert_eq!(refusal(past), "The time of this task has passed; give it a later one.");
     let id = f.add(f.reminder(once("2026-12-27 09:00"))).await;
     f.t.store.pause_task(id).await.unwrap();
-    let late = f.t.store.resume_task(id, at("2026-12-27 10:00"), ZONE).await;
+    let late = f.t.store.resume_task(id, None, at("2026-12-27 10:00"), ZONE).await;
     assert_eq!(refusal(late), "The time of this task has passed; give it a later one.");
     assert_eq!(f.task(id).await.status, TaskStatus::Paused);
 }
@@ -716,12 +716,12 @@ async fn a_broken_task_is_paused_and_told_of_once_and_the_others_fire() {
     assert_eq!(f.task(profile).await.reason.as_deref(), Some("there is no profile painter any more"));
     assert!(f.workers().await.is_empty());
 
-    let resumed = f.t.store.resume_task(schedule, at("2026-12-27 09:10"), ZONE).await;
+    let resumed = f.t.store.resume_task(schedule, None, at("2026-12-27 09:10"), ZONE).await;
     assert_eq!(refusal(resumed), "The schedule of this task cannot be read; give it a new one.");
     let change = || TaskChange { schedule: Some(Some(daily())), ..TaskChange::default() };
     for id in [schedule, time] {
-        assert!(f.t.store.change_task(id, change(), at("2026-12-27 09:10"), ZONE).await.unwrap());
-        assert!(f.t.store.resume_task(id, at("2026-12-27 09:10"), ZONE).await.unwrap());
+        assert!(f.t.store.change_task(id, change(), None, at("2026-12-27 09:10"), ZONE).await.unwrap());
+        assert!(f.t.store.resume_task(id, None, at("2026-12-27 09:10"), ZONE).await.unwrap());
         let task = f.task(id).await;
         assert_eq!((task.next_at, task.reason), (Some(at("2026-12-28 09:00")), None));
     }
@@ -915,7 +915,7 @@ async fn a_change_leaves_alone_what_it_does_not_name() {
     let now = at("2026-12-27 08:10");
 
     let words = TaskChange { content: Some("Water the fern".into()), ..TaskChange::default() };
-    assert!(store.change_task(id, words, now, ZONE).await.unwrap());
+    assert!(store.change_task(id, words, None, now, ZONE).await.unwrap());
     let task = f.task(id).await;
     assert_eq!(
         (task.content.as_str(), task.schedule, task.mode),
@@ -931,7 +931,7 @@ async fn a_change_leaves_alone_what_it_does_not_name() {
         outside: true,
         ..TaskChange::default()
     };
-    assert!(store.change_task(id, change, now, ZONE).await.unwrap());
+    assert!(store.change_task(id, change, None, now, ZONE).await.unwrap());
     let task = f.task(id).await;
     assert_eq!((task.prompt.as_deref(), task.profile.as_deref()), (Some("Look"), Some("researcher")));
     assert!(task.outside && task.mode == TaskMode::AutonomousSilent && task.content == "Water the fern");
@@ -940,7 +940,7 @@ async fn a_change_leaves_alone_what_it_does_not_name() {
     assert!(store.complete_task(id, "The fern has died", false).await.unwrap());
     assert!(!store.complete_task(id, "again", false).await.unwrap());
     let words = TaskChange { content: Some("x".into()), ..TaskChange::default() };
-    assert!(!store.change_task(id, words, now, ZONE).await.unwrap());
+    assert!(!store.change_task(id, words, None, now, ZONE).await.unwrap());
     let task = f.task(id).await;
     assert_eq!((task.status, task.reason.as_deref()), (TaskStatus::Completed, Some("The fern has died")));
     assert!(task.ended_at.is_some());
@@ -1102,7 +1102,7 @@ async fn an_autonomous_task_that_fails_five_times_in_a_row_is_paused() {
         f.fire("2027-01-06 09:00").await;
         assert_eq!(f.workers().await.len(), 5);
 
-        assert!(f.t.store.resume_task(id, at("2027-01-06 10:00"), ZONE).await.unwrap());
+        assert!(f.t.store.resume_task(id, None, at("2027-01-06 10:00"), ZONE).await.unwrap());
         assert_eq!(f.task(id).await.failures, 0);
         failed_on(&f, 7).await;
         assert_eq!(f.task(id).await.status, TaskStatus::Active);

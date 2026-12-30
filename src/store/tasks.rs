@@ -6,6 +6,7 @@ use sqlx::SqliteConnection;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
+use super::decisions::{self, About, Judged};
 use super::{FIRED, Finding, Run, Store, Verdict};
 use crate::background::schedule::Schedule;
 use crate::error::Error;
@@ -125,6 +126,17 @@ pub enum TaskFilter {
 impl Store {
     /// The task is first due after `now`. Refused when it never is.
     pub async fn add_task(&self, task: NewTask, now: OffsetDateTime, timezone: &str) -> Result<Added, Error> {
+        self.add_judged_task(task, None, now, timezone).await
+    }
+
+    /// As [`Store::add_task`], with what a judge has said about it before.
+    pub(crate) async fn add_judged_task(
+        &self,
+        task: NewTask,
+        judged: Option<&Judged>,
+        now: OffsetDateTime,
+        timezone: &str,
+    ) -> Result<Added, Error> {
         let now = now.to_offset(UtcOffset::UTC);
         let mut tx = self.write().await?;
         let (run, message, call) = match task.asked {
@@ -159,16 +171,19 @@ impl Store {
         .execute(&mut *tx)
         .await?
         .last_insert_rowid();
+        save_answer(&mut tx, judged.zip(run), id, now).await?;
         tx.commit().await?;
         self.nudge();
         Ok(Added::New(id))
     }
 
-    /// False when the task has ended. A new schedule is first due after `now`, and refused when it never is.
+    /// False when the task has ended. A new schedule is first due after `now`, and refused when it never is. `judged` is
+    /// what a judge has said about it before, and in which run.
     pub async fn change_task(
         &self,
         id: i64,
         change: TaskChange,
+        judged: Option<(&Judged, i64)>,
         now: OffsetDateTime,
         timezone: &str,
     ) -> Result<bool, Error> {
@@ -199,6 +214,7 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
+        save_answer(&mut tx, judged, id, now).await?;
         tx.commit().await?;
         Ok(self.changed(true))
     }
@@ -228,7 +244,14 @@ impl Store {
     }
 
     /// The task is next due after `now`, whatever it has missed. Refused when it never is; false when it is not paused.
-    pub async fn resume_task(&self, id: i64, now: OffsetDateTime, timezone: &str) -> Result<bool, Error> {
+    /// `judged` is as in [`Store::change_task`].
+    pub async fn resume_task(
+        &self,
+        id: i64,
+        judged: Option<(&Judged, i64)>,
+        now: OffsetDateTime,
+        timezone: &str,
+    ) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let paused = |task: &TaskRow| task.status == TaskStatus::Paused;
         let Some(task) = find(&mut tx, id).await?.filter(paused) else { return Ok(false) };
@@ -240,6 +263,7 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
+        save_answer(&mut tx, judged, id, now).await?;
         tx.commit().await?;
         Ok(self.changed(true))
     }
@@ -386,13 +410,14 @@ impl Store {
         self.tasks(Some(thread), None, filter).await
     }
 
-    /// Those of the thread that may say what a text from outside wants and that were active at some moment of the run,
-    /// each as its number and what it says. The prompt of the run can have had them.
+    /// Those of the thread that may say what a text from outside wants and that can have been active at some moment of the
+    /// run, each as its number and what it says. The prompt of the run can have had them. Nothing says since when one is
+    /// paused, so all of those are among them.
     pub(crate) async fn tasks_from_outside(&self, run: &Run) -> Result<Vec<(i64, String)>, Error> {
         let rows = sqlx::query!(
             r#"SELECT id AS "id!", content FROM tasks
                WHERE thread_id = ?1 AND outside AND (?3 IS NULL OR julianday(created_at) <= julianday(?3))
-                 AND (status = 'active' OR julianday(ended_at) >= julianday(?2))
+                 AND (status IN ('active','paused') OR julianday(ended_at) >= julianday(?2))
                ORDER BY id"#,
             run.thread_id,
             run.created_at,
@@ -461,6 +486,17 @@ impl Store {
         let task = if owned.is_some() { find(&mut tx, id).await? } else { None };
         task.map(Task::from).ok_or(Error::Kit(OcError::NotFound))
     }
+}
+
+/// In the transaction of what was decided.
+async fn save_answer(
+    db: &mut SqliteConnection,
+    judged: Option<(&Judged, i64)>,
+    task: i64,
+    now: OffsetDateTime,
+) -> Result<(), Error> {
+    let Some((Judged { decided, wording }, run)) = judged else { return Ok(()) };
+    decisions::save(db, decided, wording, About::Task(Some(task)), Some(run), now).await
 }
 
 async fn check_room(db: &mut SqliteConnection, thread: i64) -> Result<(), Error> {

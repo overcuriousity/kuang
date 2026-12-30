@@ -66,6 +66,7 @@ impl Tools {
         Caller {
             scope: &self.scope,
             outside: false,
+            is_approved: false,
             said_at: OffsetDateTime::now_utc(),
             run: 1,
             message: 1,

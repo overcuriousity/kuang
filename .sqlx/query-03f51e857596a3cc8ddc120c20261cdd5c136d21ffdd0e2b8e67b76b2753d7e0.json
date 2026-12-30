@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT item AS \"item!\" FROM changed WHERE change_id = ? AND kind = 'memory'\n             AND before ->> 'state' = 'active' AND after ->> 'state' IN ('waiting','rejected','deleted')",
+  "describe": {
+    "columns": [
+      {
+        "name": "item!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "item"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "03f51e857596a3cc8ddc120c20261cdd5c136d21ffdd0e2b8e67b76b2753d7e0"
+}

@@ -309,6 +309,14 @@ async fn a_stage_four_database_keeps_everything() {
           (31, 'Alice likes moss.', 'alice likes moss.', 'active', 'chat', 5, '2026-12-29T10:01:00Z');
         INSERT INTO skills VALUES (41, 'water', 'active', NULL, '2026-12-29T10:01:00Z');
         INSERT INTO changes VALUES (51, 'added', 'chat', 5, NULL, '2026-12-29T10:01:00Z');
+        INSERT INTO changes VALUES (52, 'deleted', 'owner', NULL, NULL, '2026-12-29T10:02:00Z');
+        INSERT INTO changes VALUES (53, 'undone', 'owner', NULL, 52, '2026-12-29T10:03:00Z');
+        INSERT INTO changed VALUES
+          (51, 'memory', 31, NULL, '{{"state":"active","stated":false,"replaced_by":null}}'),
+          (52, 'memory', 31, '{{"state":"active","stated":false,"replaced_by":null}}',
+           '{{"state":"deleted","stated":false,"replaced_by":null}}'),
+          (53, 'memory', 31, '{{"state":"deleted","stated":false,"replaced_by":null}}',
+           '{{"state":"active","stated":false,"replaced_by":null}}');
         INSERT INTO shown VALUES (5, 'memory', 31, 0, NULL, NULL, NULL);
         "#
     );
@@ -318,6 +326,11 @@ async fn a_stage_four_database_keeps_everything() {
         let columns = columns(&pool, table).await;
         old.push((table, rows(&pool, table, &columns).await, columns));
     }
+    let logged = async |pool: &SqlitePool| -> Vec<String> {
+        let sql = "SELECT json_array(change_id, kind, item, before, after) FROM changed ORDER BY 1";
+        sqlx::query_scalar(sql).fetch_all(pool).await.unwrap()
+    };
+    let old_log = logged(&pool).await;
     let old_indexes = indexes(&pool).await;
     pool.close().await;
 
@@ -326,6 +339,7 @@ async fn a_stage_four_database_keeps_everything() {
     for (table, old, columns) in old {
         assert_eq!(rows(&pool, table, &columns).await, old, "{table}");
     }
+    assert_eq!((logged(&pool).await, old_log.len()), (old_log, 3));
     assert!(old_indexes.is_subset(&indexes(&pool).await));
     let alone: Vec<bool> = sqlx::query_scalar("SELECT alone FROM threads").fetch_all(&pool).await.unwrap();
     assert_eq!(alone, [false]);
@@ -334,6 +348,9 @@ async fn a_stage_four_database_keeps_everything() {
     // Nobody is told in a messenger of what was there before.
     assert_eq!(store.collect(time::OffsetDateTime::now_utc(), None).await.unwrap().added, 0);
     assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&pool).await.unwrap().is_empty());
+    // The log goes on where it was.
+    assert!(store.delete_memory(31).await.unwrap());
+    assert_eq!(store.changes(1, None).await.unwrap()[0].id, 54);
 }
 
 #[tokio::test]

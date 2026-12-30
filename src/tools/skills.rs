@@ -89,14 +89,7 @@ impl Toolbox {
             let documentation = without_headings(&without_marks(&documentation));
             return Ok(format!("The skill {name}, version {version}:\n\n{documentation}"));
         }
-        let waits = |skill: &Skill| skill.is_active() && skill.waiting > 0;
-        Err(match self.store.skill(name).await?.filter(waits) {
-            Some(Skill { name, .. }) => {
-                format!("The skill {name} waits for the owner's approval, so it cannot be read yet.")
-            }
-            None => format!("There is no skill {name}; look for one with the action search."),
-        }
-        .into())
+        Err(format!("There is no skill {name}; look for one with the action search.").into())
     }
 
     async fn find_skills(&self, query: &str) -> Result<String, Refusal> {
@@ -116,14 +109,10 @@ pub(super) fn saved(Versioned { skill, version }: &Versioned) -> String {
     let (name, number) = (&skill.name, version.version);
     let in_use = skill.current.as_ref().filter(|_| skill.is_active());
     match version.state {
-        // From before an update.
-        VersionState::Waiting => {
-            format!("Version {number} of the skill {name} waits for the owner's approval on the page Skills.")
-        }
         VersionState::Approved if in_use.is_some_and(|current| current.id == version.id) => {
             format!("Saved as version {number} of the skill {name}.")
         }
-        VersionState::Approved | VersionState::Rejected => {
+        VersionState::Waiting | VersionState::Approved | VersionState::Rejected => {
             format!("Version {number} of the skill {name} was saved, but is not in use now.")
         }
     }

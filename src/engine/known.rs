@@ -50,7 +50,7 @@ impl Engine {
         // The text stays unmarked, as it is for any memory. What the run writes is another matter: it can repeat this one.
         if !run.outside
             && memories.iter().any(|memory| memory.outside)
-            && !store.uncleared_memories(run.id).await?.is_empty()
+            && !store.uncleared_memories(&[run.id]).await?.is_empty()
         {
             store.mark_outside(run.id).await?;
         }

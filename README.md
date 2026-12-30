@@ -52,7 +52,7 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 - The times are those of `app.timezone`, which is UTC until you set it.
 - If the server was off, a reminder comes late and says when it was due. Work that is more than a day late is left out.
 - A task whose worker fails five times in a row is paused, and Kuang tells you.
-- Kuang asks for your yes when a worker, a report or a text from elsewhere may be behind a task that a worker is to do. A task written after such a text is marked as one with text from a web page, a file or a command.
+- Tasks change without a question. After a text from elsewhere, a judge says first whether that text has ordered the work, and then nothing is changed. A task written after such a text is marked as one with text from a web page, a file or a command. With `task = "ask"` under `[app.tools]`, Kuang asks you about every call.
 - A deleted task can be brought back on the Tasks page for 30 days.
 
 `/tasks` lists the tasks of a chat, and `/tasks pause 2` pauses one; `resume`, `complete` and `delete` work the same way. In the terminal, `kuang tasks` lists the active and the paused tasks of all chats; `--all` adds the completed ones, and `--json` is for scripts.
@@ -69,7 +69,7 @@ The pages Memories and Skills, linked from the chat, show all of it. You can add
 
 Both are used at once, also a new version of a skill that you wrote. When Kuang wants to save one after it has read a web page, a file or the output of a command, a judge is asked first whether the text has ordered it, and then it is not saved. Without an answer it is saved, and its page says that it may come from such a text. The judge is asked even if Kuang quotes you, because the words of yours can be about something else. Kuang follows a skill step by step, so look at those that it has written.
 
-What waits from before an update still needs your approval, and the chat page shows how much that is.
+What waited for your approval before an update is put in use when the server starts. The log of changes says "by the update", and each can be undone.
 
 In the terminal, `kuang memory` shows what waits and then the active memories, and `kuang skills` lists the skills. You approve by the number of what you have read:
 

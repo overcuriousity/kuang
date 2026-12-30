@@ -314,8 +314,8 @@ impl Store {
         self.open_step(run, kind, status, name, call_id, input, None, OffsetDateTime::now_utc()).await
     }
 
-    /// As [`Store::begin_step`], for a call that waits for the owner. `why` says why he is asked whatever the settings
-    /// say, and `asked_at` is the moment from which the times in it count.
+    /// As [`Store::begin_step`], for a call that waits for the owner. `why` says who has led to it and what it
+    /// does, and `asked_at` is the moment from which the times in it count.
     pub async fn begin_question(
         &self,
         run: i64,

@@ -215,6 +215,25 @@ impl Store {
         self.decide(id, What::Rejected, MemoryState::Waiting, MemoryState::Rejected).await
     }
 
+    /// Puts the oldest one that waits from before an update in use, or rejects it if an active one says the same. False
+    /// when none waits.
+    pub(crate) async fn use_waiting_memory(&self, now: OffsetDateTime) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        let id = sqlx::query_scalar!(r#"SELECT id AS "id!" FROM memories WHERE state = 'waiting' ORDER BY id LIMIT 1"#);
+        let Some(id) = id.fetch_optional(&mut *tx).await? else { return Ok(false) };
+        let memory = find(&mut tx, id).await?.ok_or(Error::Impossible)?;
+        let same = same_as(&mut tx, &memory.content).await?;
+        let (what, state) = if same.iter().any(|memory| memory.state == MemoryState::Active) {
+            (What::Rejected, MemoryState::Rejected)
+        } else {
+            (What::Approved, MemoryState::Active)
+        };
+        let item = changed(&memory, Standing { state, ..memory.standing() })?;
+        record(&mut tx, NewChange::by_update(what, now), &[item]).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// False when it is not active.
     pub async fn delete_memory(&self, id: i64) -> Result<bool, Error> {
         self.decide(id, What::Deleted, MemoryState::Active, MemoryState::Deleted).await
@@ -230,14 +249,14 @@ impl Store {
         Ok(true)
     }
 
-    /// Brings a rejected or deleted memory back as it was before. One that nobody has approved waits again. False when
-    /// it is neither, and refused when an active one says the same.
+    /// Brings a rejected or deleted memory back into use. False when it is neither, and refused when an active one says
+    /// the same.
     pub async fn restore_memory(&self, id: i64) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let gone = |memory: &Memory| matches!(memory.state, MemoryState::Rejected | MemoryState::Deleted);
         let Some(memory) = find(&mut tx, id).await?.filter(gone) else { return Ok(false) };
         let Some(before) = before_last(&mut tx, Kind::Memory, id).await? else { return Ok(false) };
-        let item = changed(&memory, read(&before)?)?;
+        let item = changed(&memory, decided(read(&before)?, MemoryState::Active))?;
         record(&mut tx, NewChange::by_owner(What::Restored, OffsetDateTime::now_utc()), &[item]).await?;
         tx.commit().await?;
         self.nudge_librarian();
@@ -710,6 +729,26 @@ pub(super) async fn set_standing(db: &mut SqliteConnection, id: i64, standing: &
 pub(super) fn is_in_place(now: &Value, then: &Value) -> Result<bool, Error> {
     let (now, then) = (read(now)?, read(then)?);
     Ok((now.state, now.replaced_by) == (then.state, then.replaced_by))
+}
+
+/// What becomes of a memory that was so before a change which is undone.
+pub(super) fn brought_back(before: &Value, after: &Value) -> Result<Value, Error> {
+    let was_rejected = read(after)?.state == MemoryState::Rejected;
+    let instead = if was_rejected { MemoryState::Active } else { MemoryState::Rejected };
+    written(decided(read(before)?, instead))
+}
+
+/// With this state in the place of `waiting`, which nothing is given any more.
+fn decided(standing: Standing, instead: MemoryState) -> Standing {
+    let state = if standing.state == MemoryState::Waiting { instead } else { standing.state };
+    Standing { state, ..standing }
+}
+
+/// Whether a memory that a change has left waiting is as it was, but for having been rejected.
+pub(super) fn rejected_since(after: &Value, present: &Value) -> Result<bool, Error> {
+    let after = read(after)?;
+    let rejected = Standing { state: MemoryState::Rejected, ..after };
+    Ok(after.state == MemoryState::Waiting && read(present)? == rejected)
 }
 
 /// What becomes of a memory when the change that added it is undone.

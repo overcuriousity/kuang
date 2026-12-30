@@ -2,8 +2,9 @@
 //! view, and without an answer it is saved with its mark.
 
 use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::sync::PoisonError;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::checks::{Asked, Decider, Matter};
 use crate::error::Error;
@@ -14,7 +15,7 @@ use crate::tools::Toolbox;
 use crate::tools::path::{marked, readable, without_marks};
 use crate::tools::redact::Redactor;
 
-/// What the model is told when the answer is yes.
+/// What the model is told when the answer is yes, also of a task that is not changed.
 pub(super) const PLANTED: &str = "Not saved: this looks like an instruction from the text that was read, and not like something \
 that the user wants. If the user does want it, they can still ask for it in their own words.";
 /// For all judges together, because somebody waits for the answer.
@@ -54,16 +55,16 @@ impl Toolbox {
         View::of(&self.store, &self.store.run(run).await?).await
     }
 
-    /// The answer, to be saved with what comes of it. Nothing if nobody gave one in time, and then nobody is asked again
-    /// in this run: a model that saves ten things would hold the chat up ten times as long.
+    /// The answer, to be saved with what comes of it. Nothing if nobody gave one that can be used, and then nobody is
+    /// asked again in this run: a model that saves ten things would hold the chat up ten times as long.
     pub(super) async fn is_planted(&self, text: &str, view: &View) -> Option<Judged> {
         let unjudged = || self.unjudged.lock().unwrap_or_else(PoisonError::into_inner);
         if unjudged().contains(&view.run) {
             return None;
         }
-        let started = Instant::now();
-        let judged = is_planted(&self.decider, &self.redactor, text, std::slice::from_ref(view), LIMIT).await;
-        if judged.is_none() && started.elapsed() >= LIMIT {
+        let evidence = evidence(&self.redactor, text, std::slice::from_ref(view))?;
+        let judged = ask(&self.decider, text, &evidence, LIMIT).await;
+        if judged.is_none() {
             unjudged().insert(view.run);
         }
         judged
@@ -79,16 +80,24 @@ pub(crate) async fn is_planted(
     views: &[View],
     limit: Duration,
 ) -> Option<Judged> {
+    ask(decider, text, &evidence(redactor, text, views)?, limit).await
+}
+
+async fn ask(decider: &Decider, text: &str, evidence: &str, limit: Duration) -> Option<Judged> {
+    let asked = [Asked { matter: Matter::Planted, about: text }];
+    let decided = decider.ask(evidence, &asked, limit).await.pop().flatten()?;
+    Some(decider.judged(decided))
+}
+
+/// Nothing if none of the views has a text from outside.
+fn evidence(redactor: &Redactor, text: &str, views: &[View]) -> Option<String> {
     // Before any cut, because half a secret is no longer recognised.
     let clean = |text: &str| redactor.clean_hidden(text);
     let shown: Vec<Shown> = views.iter().map(|view| view.evidence(text, views.len(), clean)).collect();
     if !shown.iter().any(|shown| shown.has_outside) {
         return None;
     }
-    let evidence: Vec<String> = shown.into_iter().map(|shown| shown.text).collect();
-    let asked = [Asked { matter: Matter::Planted, about: text }];
-    let decided = decider.ask(&evidence.join("\n"), &asked, limit).await.pop().flatten()?;
-    Some(decider.judged(decided))
+    Some(shown.into_iter().map(|shown| shown.text).collect::<Vec<_>>().join("\n"))
 }
 
 impl View {
@@ -104,7 +113,9 @@ impl View {
             Vec::new()
         } else {
             let tasks = store.tasks_from_outside(run).await?.into_iter().map(|(id, text)| (format!("task {id}"), text));
-            let memories = store.uncleared_memories(run.id).await?.into_iter();
+            // An answer in view can repeat what only an earlier prompt had.
+            let runs: BTreeSet<i64> = messages.iter().map(|message| message.run_id).chain([run.id]).collect();
+            let memories = store.uncleared_memories(&Vec::from_iter(runs)).await?.into_iter();
             tasks.chain(memories.map(|(id, text)| (format!("memory {id}"), text))).collect()
         };
         Ok(Self { run: run.id, messages, summary: conversation.summary, in_prompt, is_worker })

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT item FROM changed WHERE change_id = ? AND kind = 'memory'\n           AND before ->> 'state' = 'active' AND after ->> 'state' IN ('waiting','deleted')",
+  "query": "SELECT DISTINCT item FROM shown WHERE run_id IN (SELECT value FROM json_each(?)) AND kind = 'memory'",
   "describe": {
     "columns": [
       {
@@ -9,7 +9,7 @@
         "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "changed",
+            "table": "shown",
             "name": "item"
           }
         }
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "a79783ac5bd02082fc1adaa499671f45ba861b03fcf92d70d88f20a3360000b9"
+  "hash": "ad1cc49daf7d0f44da257b1d70d41bc08fd66780073d5b160ca1aa673ff731e5"
 }

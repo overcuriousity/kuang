@@ -147,6 +147,7 @@ fn who(by: Source) -> &'static str {
         Source::Worker => "a worker",
         Source::Harvest | Source::Merge | Source::Draft | Source::Dream => "Kuang in the background",
         Source::Import => "an import",
+        Source::Update => "the update",
     }
 }
 
@@ -161,6 +162,7 @@ pub(super) fn origin(source: Source) -> &'static str {
         Source::Draft => "Drafted from confirmed runs",
         Source::Dream => "From the nightly work",
         Source::Import => "Imported",
+        Source::Update => "From the update",
     }
 }
 
