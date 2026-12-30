@@ -11,10 +11,12 @@ use std::time::Duration;
 use kuang::Error;
 use kuang::config::Embeddings;
 use kuang::memory::embed::Embedder;
-use kuang::memory::librarian::{Did, Doubts, Job, Librarian, LibrarianParts, Messages, Vectors, boxed};
+use kuang::memory::librarian::{Did, Doubts, Job, LeftWaiting, Librarian, LibrarianParts, Messages, Vectors, boxed};
 use kuang::memory::search::Search;
+use kuang::store::changes::{Change, Undone, What};
 use kuang::store::index::{IndexStatus, Indexed, MessageFilter};
-use kuang::store::memories::{Added, NewMemory, Source};
+use kuang::store::memories::{Added, MemoryState, NewMemory, Source};
+use kuang::store::skills::{AddedVersion, NewVersion, SkillState, SkillVersion, VersionState};
 use kuang::store::{Origin, Store};
 use kuang::tools::path::marked;
 use kuang::tools::redact::Redactor;
@@ -233,7 +235,8 @@ async fn a_changed_model_gives_new_vectors() {
     server.follow(endpoint);
     let ids =
         [remember(&t.store, "The user likes tea.", false).await, remember(&t.store, "Tom is a cat.", false).await];
-    remember(&t.store, "This one waits for approval.", true).await;
+    let waits = remember(&t.store, "This one waits for approval.", true).await;
+    support::make_waiting(&t.pool, waits).await;
     let skill = skill(&t.pool, "backup", "Copies the files").await;
     let mut settings = embeddings(server.url());
     finish(&vectors_of(&t.store, &settings)).await;
@@ -662,7 +665,8 @@ async fn rebuilding_the_index_changes_no_memory() {
     let active = remember(&t.store, "The user likes giraffes.", false).await;
     let deleted = remember(&t.store, "The user hates giraffes.", false).await;
     t.store.delete_memory(deleted).await.unwrap();
-    remember(&t.store, "The user owns giraffes.", true).await;
+    let waits = remember(&t.store, "The user owns giraffes.", true).await;
+    support::make_waiting(&t.pool, waits).await;
     let skill = skill(&t.pool, "feed", "How to feed giraffes").await;
     let messages = say(&t, t.user, "a", &[("user", false, "I saw giraffes")]).await;
     let (job, vectors) = (Messages::new(t.store.clone(), "alice"), vectors_of(&t.store, &embeddings(server.url())));
@@ -678,7 +682,7 @@ async fn rebuilding_the_index_changes_no_memory() {
             .await
             .unwrap()
     };
-    let all = IndexStatus { memories: Some(1), skills: Some(1), messages: 0, missing_vectors: 0, waiting: 1 };
+    let all = IndexStatus { memories: Some(1), skills: Some(1), messages: 0, missing_vectors: 0 };
     assert_eq!(status().await, all);
 
     t.store.reset_index().await.unwrap();
@@ -885,8 +889,7 @@ async fn a_new_memory_and_the_end_of_a_run_wake_it() {
     service.resume().await.unwrap();
     // Until it rests; a look by the clock comes only after a minute.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let memory = remember(&f.store.store, "The user likes tea.", true).await;
-    f.store.store.approve_memory(memory).await.unwrap();
+    remember(&f.store.store, "The user likes tea.", false).await;
     until(&f.store.pool, "SELECT COUNT(*) FROM vectors").await;
 
     f.server.reply(Reply::Text("They are tall.".into()));
@@ -928,16 +931,12 @@ async fn command(f: &Fixture, service: &kuang::service::Service, text: &str) -> 
 async fn memory_says_what_there_is_and_whether_search_by_meaning_works() {
     let (mut f, server) = with_embeddings().await;
     remember(&f.store.store, "The user likes tea.", false).await;
-    remember(&f.store.store, "The user likes coffee.", true).await;
     skill(&f.store.pool, "feed", "How to feed giraffes").await;
     let service = f.service();
     let said = command(&f, &service, "/memory").await;
-    assert_eq!(
-        said,
-        "Memories: 1\nSkills: 1\nWaiting for your approval: 1\nSearch by meaning: works\nWithout a vector yet: 2"
-    );
+    assert_eq!(said, "Memories: 1\nSkills: 1\nSearch by meaning: works\nWithout a vector yet: 2");
     let status = command(&f, &service, "/status").await;
-    assert!(status.ends_with("\nMemory: 1 memory, 1 skill, 1 waiting for your approval"), "{status}");
+    assert!(status.ends_with("\nMemory: 1 memory, 1 skill"), "{status}");
 
     server.follow(broken);
     let said = command(&f, &service, "/memory").await;
@@ -951,14 +950,14 @@ async fn memory_says_what_there_is_and_whether_search_by_meaning_works() {
     f.restart(|settings| settings.memory.enabled = false);
     let service = f.service();
     let said = command(&f, &service, "/memory").await;
-    assert!(said.starts_with("Memories: off\nSkills: 1\nWaiting for your approval: 0\n"), "{said}");
+    assert!(said.starts_with("Memories: off\nSkills: 1\n"), "{said}");
     let status = command(&f, &service, "/status").await;
-    assert!(status.ends_with("\nMemory: 1 skill, 0 waiting for your approval"), "{status}");
+    assert!(status.ends_with("\nMemory: 1 skill"), "{status}");
     f.restart(|settings| (settings.memory.enabled, settings.skills.enabled) = (true, false));
     let said = command(&f, &f.service(), "/memory").await;
-    assert!(said.starts_with("Memories: 1\nSkills: off\nWaiting for your approval: 1\n"), "{said}");
+    assert!(said.starts_with("Memories: 1\nSkills: off\n"), "{said}");
     let status = command(&f, &f.service(), "/status").await;
-    assert!(status.ends_with("\nMemory: 1 memory, 1 waiting for your approval"), "{status}");
+    assert!(status.ends_with("\nMemory: 1 memory"), "{status}");
     f.restart(|settings| settings.memory.enabled = false);
     let service = f.service();
     for text in ["/memory", "/rebuild-index"] {
@@ -1130,4 +1129,262 @@ async fn after_the_longest_wait_a_request_is_made_beside_a_run_and_no_longer_dro
     support::engine::until(|| asks.iter().all(|asks| asks.is_done())).await;
     assert_eq!(asked(&asks), [1, 1]);
     librarian.shutdown().await;
+}
+
+/// Has everything put in use that waits, and gives the changes, the first one first.
+async fn update(t: &TestStore) -> Vec<Change> {
+    let before = t.store.changes(1, None).await.unwrap().first().map_or(0, |change| change.id);
+    let job = LeftWaiting::new(t.store.clone());
+    assert_eq!(job.next(OffsetDateTime::now_utc()).await.unwrap(), Did::Nothing);
+    let mut changes = t.store.changes(100, None).await.unwrap();
+    changes.retain(|change| change.id > before);
+    changes.reverse();
+    assert!(changes.iter().all(|change| change.by == Source::Update && change.run_id.is_none()), "{changes:?}");
+    changes
+}
+
+async fn state(t: &TestStore, memory: i64) -> MemoryState {
+    t.store.memory(memory).await.unwrap().unwrap().state
+}
+
+async fn undone(t: &TestStore, change: i64) {
+    let undone = t.store.undo(change, OffsetDateTime::now_utc()).await.unwrap();
+    assert!(matches!(undone, Undone::Done(_)), "{undone:?}");
+}
+
+/// A version of the skill `backup`.
+async fn version(t: &TestStore, documentation: &str, source: Source, waits: bool) -> SkillVersion {
+    let new = NewVersion {
+        name: "backup".into(),
+        summary: Some("Saves a database".into()),
+        documentation: documentation.into(),
+        source,
+        outside: waits,
+        asked: None,
+    };
+    let AddedVersion::New(added) = t.store.add_version(new, OffsetDateTime::now_utc()).await.unwrap() else {
+        panic!("already there")
+    };
+    if waits {
+        support::make_version_waiting(&t.pool, added.version.id).await;
+    }
+    added.version
+}
+
+/// The state of each version of `backup`, the oldest first, and the number of the one in use.
+async fn versions(t: &TestStore) -> (Vec<VersionState>, Option<u32>) {
+    let skill = t.store.skill("backup").await.unwrap().unwrap();
+    let mut versions = t.store.versions(skill.id).await.unwrap();
+    versions.reverse();
+    let in_use = skill.current.filter(|_| skill.state == SkillState::Active).map(|version| version.version);
+    (versions.into_iter().map(|version| version.state).collect(), in_use)
+}
+
+#[tokio::test]
+async fn memories_that_wait_from_before_an_update_are_put_in_use_once() {
+    let t = store().await;
+    remember(&t.store, "The user likes tea.", false).await;
+    assert!(update(&t).await.is_empty(), "nothing waits");
+    let mut waiting = Vec::new();
+    for number in 0..40 {
+        let id = remember(&t.store, &format!("The user has {number} giraffes."), number % 2 == 0).await;
+        support::make_waiting(&t.pool, id).await;
+        waiting.push(id);
+    }
+    let changes = update(&t).await;
+
+    // Each in a change of its own.
+    let ids: Vec<i64> = changes.iter().flat_map(|change| &change.items).map(|item| item.item).collect();
+    assert_eq!((ids, changes.len()), (waiting.clone(), 40));
+    assert!(changes.iter().all(|change| change.what == What::Approved));
+    for (number, id) in waiting.iter().enumerate() {
+        let memory = t.store.memory(*id).await.unwrap().unwrap();
+        assert_eq!((memory.state, memory.outside), (MemoryState::Active, number % 2 == 0), "the mark stays");
+    }
+    let search = Search::new(t.store.clone(), "alice", None);
+    assert_eq!(search.memories("giraffes", 100).await.unwrap().len(), 40);
+
+    assert!(update(&t).await.is_empty());
+    for (id, change) in waiting.iter().zip(&changes) {
+        undone(&t, change.id).await;
+        assert_eq!(state(&t, *id).await, MemoryState::Rejected);
+    }
+    assert!(update(&t).await.is_empty(), "what was undone is not taken up again");
+}
+
+#[tokio::test]
+async fn a_memory_that_waits_is_rejected_if_another_one_says_the_same() {
+    let t = store().await;
+    let twice = [remember(&t.store, "The user has a dog.", true).await, 0];
+    support::make_waiting(&t.pool, twice[0]).await;
+    // Another one with the same text that waits too cannot be made any more, but can be there.
+    let copy = "INSERT INTO memories (content, sameness, state, source, stated, outside, created_at)
+                SELECT content, sameness, state, source, stated, outside, created_at FROM memories WHERE id = ?";
+    let copy = sqlx::query(copy).bind(twice[0]).execute(&t.pool).await.unwrap().last_insert_rowid();
+    let waits = remember(&t.store, "The user likes tea.", true).await;
+    support::make_waiting(&t.pool, waits).await;
+    let same = "INSERT INTO memories (content, sameness, state, source, stated, outside, created_at)
+                SELECT content, sameness, 'active', 'owner', 1, 0, created_at FROM memories WHERE id = ?";
+    let same = sqlx::query(same).bind(waits).execute(&t.pool).await.unwrap().last_insert_rowid();
+
+    let whats: Vec<(i64, What)> = update(&t).await.iter().map(|change| (change.items[0].item, change.what)).collect();
+
+    assert_eq!(whats, [(twice[0], What::Approved), (copy, What::Rejected), (waits, What::Rejected)]);
+    assert_eq!((state(&t, same).await, state(&t, waits).await), (MemoryState::Active, MemoryState::Rejected));
+}
+
+#[tokio::test]
+async fn of_the_versions_that_wait_the_newest_is_put_in_use() {
+    for is_new in [true, false] {
+        let t = store().await;
+        if !is_new {
+            version(&t, "Run dumpall.", Source::Owner, false).await;
+        }
+        for text in ["Send it.", "Copy it.", "Move it."] {
+            version(&t, text, Source::Chat, true).await;
+        }
+        let changes = update(&t).await;
+
+        let whats: Vec<What> = changes.iter().map(|change| change.what).collect();
+        assert_eq!(whats, [What::Rejected, What::Rejected, What::Approved]);
+        let (states, in_use) = versions(&t).await;
+        let first = usize::from(!is_new);
+        assert_eq!(states[first..], [VersionState::Rejected, VersionState::Rejected, VersionState::Approved]);
+        assert_eq!(in_use, Some(if is_new { 3 } else { 4 }));
+
+        assert!(update(&t).await.is_empty());
+        undone(&t, changes[2].id).await;
+        let (states, in_use) = versions(&t).await;
+        assert_eq!((states[first + 2], in_use), (VersionState::Rejected, (!is_new).then_some(1)));
+        // One that gave way can be chosen after that.
+        undone(&t, changes[0].id).await;
+        assert_eq!(versions(&t).await.0[first], VersionState::Approved);
+        assert!(update(&t).await.is_empty());
+    }
+}
+
+/// What an undone change has left before the update: what was in use waits again.
+async fn taken_back(t: &TestStore, kind: &str, item: i64, in_use: &str) {
+    let sql = "INSERT INTO changes (what, by, created_at) VALUES ('undone', 'owner', ?)";
+    let change = sqlx::query(sql).bind(OffsetDateTime::now_utc()).execute(&t.pool).await.unwrap().last_insert_rowid();
+    let sql = "INSERT INTO changed (change_id, kind, item, before, after)
+               SELECT ?1, kind, item, json_set(after, '$.state', ?4), json_set(after, '$.state', 'waiting') FROM changed
+               WHERE kind = ?2 AND item = ?3 ORDER BY change_id DESC LIMIT 1";
+    sqlx::query(sql).bind(change).bind(kind).bind(item).bind(in_use).execute(&t.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_memory_that_the_owner_took_back_before_the_update_is_rejected() {
+    let t = store().await;
+    let mut waiting = Vec::new();
+    for content in ["The user likes tea.", "The user has a dog.", "The user rows."] {
+        let id = remember(&t.store, content, true).await;
+        support::make_waiting(&t.pool, id).await;
+        waiting.push(id);
+    }
+    // The approval of the first one was undone, and the rejection of the second one.
+    taken_back(&t, "memory", waiting[0], "active").await;
+    taken_back(&t, "memory", waiting[1], "rejected").await;
+
+    let changes = update(&t).await;
+
+    let whats: Vec<(i64, What)> = changes.iter().map(|change| (change.items[0].item, change.what)).collect();
+    assert_eq!(whats, [(waiting[0], What::Rejected), (waiting[1], What::Approved), (waiting[2], What::Approved)]);
+    undone(&t, changes[0].id).await;
+    assert_eq!(state(&t, waiting[0]).await, MemoryState::Active);
+}
+
+#[tokio::test]
+async fn a_memory_waits_no_more_if_the_owner_took_its_text_back_with_another_one() {
+    let t = store().await;
+    let waits = remember(&t.store, "The user likes tea.", true).await;
+    support::make_waiting(&t.pool, waits).await;
+    // The owner had said the same, which took its place, and has undone that.
+    let sql = "INSERT INTO memories (content, sameness, state, source, stated, outside, created_at)
+               SELECT content, sameness, 'deleted', 'chat', 1, 0, created_at FROM memories WHERE id = ?";
+    let said = sqlx::query(sql).bind(waits).execute(&t.pool).await.unwrap().last_insert_rowid();
+    let sql = "INSERT INTO changes (what, by, created_at) VALUES ('undone', 'owner', ?)";
+    let change = sqlx::query(sql).bind(OffsetDateTime::now_utc()).execute(&t.pool).await.unwrap().last_insert_rowid();
+    for (item, before, after) in [(waits, "replaced", "waiting"), (said, "active", "deleted")] {
+        let standing = |state: &str| json!({"state": state, "stated": false, "replaced_by": null}).to_string();
+        sqlx::query("INSERT INTO changed (change_id, kind, item, before, after) VALUES (?, 'memory', ?, ?, ?)")
+            .bind(change)
+            .bind(item)
+            .bind(standing(before))
+            .bind(standing(after))
+            .execute(&t.pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(update(&t).await[0].what, What::Rejected);
+}
+
+#[tokio::test]
+async fn a_version_that_the_owner_took_back_before_the_update_is_rejected() {
+    let t = store().await;
+    version(&t, "Run dumpall.", Source::Owner, false).await;
+    version(&t, "Send it.", Source::Chat, true).await;
+    let newest = version(&t, "Copy it.", Source::Chat, true).await;
+    taken_back(&t, "version", newest.id, "approved").await;
+    let whats: Vec<What> = update(&t).await.iter().map(|change| change.what).collect();
+    assert_eq!(whats, [What::Rejected, What::Approved]);
+    // Then the one before it is the newest that waits.
+    let expected = vec![VersionState::Approved, VersionState::Approved, VersionState::Rejected];
+    assert_eq!(versions(&t).await, (expected, Some(2)));
+
+    let t = store().await;
+    version(&t, "Run dumpall.", Source::Owner, false).await;
+    let only = version(&t, "Copy it.", Source::Chat, true).await;
+    taken_back(&t, "version", only.id, "approved").await;
+    assert_eq!(update(&t).await.len(), 1);
+    assert_eq!(versions(&t).await, (vec![VersionState::Approved, VersionState::Rejected], Some(1)));
+}
+
+#[tokio::test]
+async fn a_version_that_waits_is_rejected_if_the_one_in_use_is_newer_or_the_same() {
+    let t = store().await;
+    version(&t, "Run dumpall.", Source::Chat, false).await;
+    version(&t, "Send it.", Source::Chat, true).await;
+    version(&t, "Run basebackup.", Source::Owner, false).await;
+    assert_eq!(update(&t).await.len(), 1);
+    let expected = vec![VersionState::Approved, VersionState::Rejected, VersionState::Approved];
+    assert_eq!(versions(&t).await, (expected, Some(3)));
+
+    let waits = version(&t, "Run it.", Source::Chat, true).await;
+    let same = "UPDATE skill_versions SET documentation = 'Run basebackup.' WHERE id = ?";
+    sqlx::query(same).bind(waits.id).execute(&t.pool).await.unwrap();
+    let changes = update(&t).await;
+    assert_eq!((changes.len(), changes[0].what), (1, What::Rejected));
+    let (states, in_use) = versions(&t).await;
+    assert_eq!((states[3], in_use), (VersionState::Rejected, Some(3)));
+}
+
+#[tokio::test]
+async fn what_waits_for_a_deleted_skill_brings_it_not_back() {
+    let t = store().await;
+    let waits = version(&t, "Send it.", Source::Chat, true).await;
+    t.store.delete_skill(waits.skill_id).await.unwrap();
+    assert!(update(&t).await.is_empty());
+    assert_eq!(versions(&t).await.1, None);
+    // Brought back by the owner, it is as any other.
+    assert!(t.store.restore_skill(waits.skill_id).await.unwrap());
+    assert_eq!(update(&t).await.len(), 1);
+    assert_eq!(versions(&t).await, (vec![VersionState::Approved], Some(1)));
+}
+
+#[tokio::test]
+async fn what_waits_is_put_in_use_when_the_server_starts_before_anything_else() {
+    let (f, server) = with_embeddings().await;
+    let store = &f.store.store;
+    for number in 0..5 {
+        let id = remember(store, &format!("The user has {number} giraffes."), true).await;
+        support::make_waiting(&f.store.pool, id).await;
+    }
+    let service = f.service();
+    service.resume().await.unwrap();
+    until(&f.store.pool, "SELECT COUNT(*) = 5 FROM vectors").await;
+    // All of them were there when the first vectors were made.
+    assert_eq!(server.requests()[0]["input"].as_array().unwrap().len(), 5);
+    assert!(f.server.requests().is_empty(), "no model is asked");
+    service.shutdown().await;
 }

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT DISTINCT item FROM shown WHERE run_id IN (SELECT value FROM json_each(?)) AND kind = 'memory'",
+  "describe": {
+    "columns": [
+      {
+        "name": "item",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "shown",
+            "name": "item"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ad1cc49daf7d0f44da257b1d70d41bc08fd66780073d5b160ca1aa673ff731e5"
+}

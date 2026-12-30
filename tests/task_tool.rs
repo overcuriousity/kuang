@@ -721,8 +721,6 @@ async fn a_task_from_outside_content_stays_marked() {
     for _ in 0..2 {
         f.advance(&chat).await;
     }
-    assert!(f.engine.decide(f.waiting_step(chat.id).await, true).await.unwrap());
-    f.advance(&chat).await;
     let id = tasks(&f).await.last().unwrap().id;
     assert!(task(&f, id).await.outside);
     f.server.reply(Reply::Text("Hello.".into()));

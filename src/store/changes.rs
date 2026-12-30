@@ -12,10 +12,6 @@ use utoipa::ToSchema;
 use super::{Store, memories, skills};
 use crate::error::Error;
 
-/// Why a memory or a version waits that Kuang wrote with content from outside in view. For the owner.
-pub(super) const WITH_OUTSIDE: &str =
-    "because Kuang had text from a web page, a file or a command before it when it wrote this";
-
 /// Who made something, and who changed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
@@ -30,6 +26,10 @@ pub enum Source {
     Draft,
     Dream,
     Import,
+    /// Of changes only: it has decided about what waited for the owner.
+    Update,
+    /// Of changes only: it has rejected what a text from outside had ordered.
+    Judge,
 }
 
 impl Source {
@@ -37,7 +37,7 @@ impl Source {
     pub(super) fn is_automatic(self) -> bool {
         match self {
             Self::Owner | Self::Chat | Self::Worker | Self::Import => false,
-            Self::Harvest | Self::Merge | Self::Draft | Self::Dream => true,
+            Self::Harvest | Self::Merge | Self::Draft | Self::Dream | Self::Update | Self::Judge => true,
         }
     }
 }
@@ -113,6 +113,14 @@ pub(super) struct NewChange {
 impl NewChange {
     pub(super) fn by_owner(what: What, now: OffsetDateTime) -> Self {
         Self { what, by: Source::Owner, run: None, undoes: None, now }
+    }
+
+    pub(super) fn by_judge(what: What, now: OffsetDateTime) -> Self {
+        Self { what, by: Source::Judge, run: None, undoes: None, now }
+    }
+
+    pub(super) fn by_update(what: What, now: OffsetDateTime) -> Self {
+        Self { what, by: Source::Update, run: None, undoes: None, now }
     }
 }
 
@@ -235,8 +243,9 @@ impl Store {
     }
 
     /// Gives everything that the change touched the state from before, or changes nothing. What the change has added
-    /// becomes deleted, and a version of a skill rejected. Undoing is a change too, so it can be undone in turn. Refused
-    /// when a memory would come back that another one says already, or a version that is no longer approved.
+    /// becomes deleted, and a version of a skill rejected. Nothing waits again: what did before the change is rejected
+    /// then, unless the change was that. Undoing is a change too, so it can be undone in turn. Refused when a memory
+    /// would come back that another one says already, or a version that is no longer approved.
     pub async fn undo(&self, change: i64, now: OffsetDateTime) -> Result<Undone, Error> {
         let mut tx = self.write().await?;
         let undone = undo(&mut tx, change, now).await?;
@@ -315,8 +324,8 @@ impl Store {
 
 async fn merge_behind(db: &mut SqliteConnection, change: i64) -> Result<Option<MergedInto>, Error> {
     let left = sqlx::query_scalar!(
-        "SELECT item FROM changed WHERE change_id = ? AND kind = 'memory'
-           AND before ->> 'state' = 'active' AND after ->> 'state' IN ('waiting','deleted')",
+        r#"SELECT item AS "item!" FROM changed WHERE change_id = ? AND kind = 'memory'
+             AND before ->> 'state' = 'active' AND after ->> 'state' IN ('waiting','rejected','deleted')"#,
         change
     )
     .fetch_all(&mut *db)
@@ -368,7 +377,9 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime) -> Re
         };
         let restored = match (before, kind) {
             _ if was_left => present.clone(),
-            (Some(before), _) => before,
+            (Some(before), Kind::Memory) => memories::brought_back(&before, &after)?,
+            (Some(before), Kind::Skill) => skills::brought_back(db, item, before).await?,
+            (Some(before), Kind::Version) => skills::version_brought_back(&before, &after)?,
             (None, Kind::Memory) => memories::taken_back(&after)?,
             (None, Kind::Skill) => skills::taken_back()?,
             (None, Kind::Version) => skills::version_taken_back(&after)?,
@@ -382,13 +393,18 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime) -> Re
     record(db, new, &back).await.map(Undone::Done)
 }
 
-/// Whether a row is still as the change has left it.
+/// Whether a row is still as the change has left it. One that was left waiting is, if it was rejected since: nothing
+/// waits again, so no undoing could bring that back.
 fn is_in_place(kind: Kind, before: Option<&Value>, after: &Value, present: &Value) -> Result<bool, Error> {
     if kind == Kind::Memory && before == Some(after) {
-        memories::is_in_place(present, after)
-    } else {
-        Ok(present == after)
+        return memories::is_in_place(present, after);
     }
+    let was_rejected = match kind {
+        Kind::Memory => memories::rejected_since(after, present)?,
+        Kind::Version => skills::rejected_since(after, present)?,
+        Kind::Skill => false,
+    };
+    Ok(present == after || was_rejected)
 }
 
 /// Why the change cannot be undone, if it was undone before. When that was undone in turn, the change counts again, and

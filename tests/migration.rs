@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use kuang::store::{
     CheckAnswer, CheckFilter, Judged, NewCheck, NewMessage, Question, Role, StepEnd, StepKind, StepStatus, Usage,
 };
+use serde_json::json;
 use sqlx::{AssertSqlSafe, SqlitePool};
 use support::add_user;
 
@@ -309,6 +310,14 @@ async fn a_stage_four_database_keeps_everything() {
           (31, 'Alice likes moss.', 'alice likes moss.', 'active', 'chat', 5, '2026-12-29T10:01:00Z');
         INSERT INTO skills VALUES (41, 'water', 'active', NULL, '2026-12-29T10:01:00Z');
         INSERT INTO changes VALUES (51, 'added', 'chat', 5, NULL, '2026-12-29T10:01:00Z');
+        INSERT INTO changes VALUES (52, 'deleted', 'owner', NULL, NULL, '2026-12-29T10:02:00Z');
+        INSERT INTO changes VALUES (53, 'undone', 'owner', NULL, 52, '2026-12-29T10:03:00Z');
+        INSERT INTO changed VALUES
+          (51, 'memory', 31, NULL, '{{"state":"active","stated":false,"replaced_by":null}}'),
+          (52, 'memory', 31, '{{"state":"active","stated":false,"replaced_by":null}}',
+           '{{"state":"deleted","stated":false,"replaced_by":null}}'),
+          (53, 'memory', 31, '{{"state":"deleted","stated":false,"replaced_by":null}}',
+           '{{"state":"active","stated":false,"replaced_by":null}}');
         INSERT INTO shown VALUES (5, 'memory', 31, 0, NULL, NULL, NULL);
         "#
     );
@@ -318,6 +327,11 @@ async fn a_stage_four_database_keeps_everything() {
         let columns = columns(&pool, table).await;
         old.push((table, rows(&pool, table, &columns).await, columns));
     }
+    let logged = async |pool: &SqlitePool| -> Vec<String> {
+        let sql = "SELECT json_array(change_id, kind, item, before, after) FROM changed ORDER BY 1";
+        sqlx::query_scalar(sql).fetch_all(pool).await.unwrap()
+    };
+    let old_log = logged(&pool).await;
     let old_indexes = indexes(&pool).await;
     pool.close().await;
 
@@ -326,6 +340,7 @@ async fn a_stage_four_database_keeps_everything() {
     for (table, old, columns) in old {
         assert_eq!(rows(&pool, table, &columns).await, old, "{table}");
     }
+    assert_eq!((logged(&pool).await, old_log.len()), (old_log, 3));
     assert!(old_indexes.is_subset(&indexes(&pool).await));
     let alone: Vec<bool> = sqlx::query_scalar("SELECT alone FROM threads").fetch_all(&pool).await.unwrap();
     assert_eq!(alone, [false]);
@@ -334,6 +349,9 @@ async fn a_stage_four_database_keeps_everything() {
     // Nobody is told in a messenger of what was there before.
     assert_eq!(store.collect(time::OffsetDateTime::now_utc(), None).await.unwrap().added, 0);
     assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&pool).await.unwrap().is_empty());
+    // The log goes on where it was.
+    assert!(store.delete_memory(31).await.unwrap());
+    assert_eq!(store.changes(1, None).await.unwrap()[0].id, 54);
 }
 
 #[tokio::test]
@@ -386,6 +404,7 @@ async fn every_reference_names_a_table_that_is_there() {
         ("checks", "run_id", "runs"),
         ("checks", "step_id", "steps"),
         ("checks", "user_id", "oc_users"),
+        ("decisions", "run_id", "runs"),
         ("draft_runs", "draft_id", "drafts"),
         ("draft_runs", "run_id", "runs"),
         ("drafts", "version_id", "skill_versions"),
@@ -413,6 +432,8 @@ async fn every_reference_names_a_table_that_is_there() {
         ("steps", "run_id", "runs"),
         ("summaries", "thread_id", "threads"),
         ("tasks", "asked_run", "runs"),
+        ("tasks", "content_run", "runs"),
+        ("tasks", "prompt_run", "runs"),
         ("tasks", "result_worker", "runs"),
         ("tasks", "thread_id", "threads"),
         ("thread_settings", "thread_id", "threads"),
@@ -435,4 +456,53 @@ async fn every_reference_names_a_table_that_is_there() {
     .await
     .unwrap();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// It is asked for every marked entry that a prompt has.
+#[tokio::test]
+async fn an_answer_is_found_by_what_it_was_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    let sql = "EXPLAIN QUERY PLAN SELECT id FROM uncleared_versions";
+    let plan = sqlx::query(sql).fetch_all(&pool).await.unwrap();
+    let plan: Vec<String> = plan.iter().map(|row| sqlx::Row::get(row, "detail")).collect();
+    let of_answers = "SEARCH decisions USING INDEX decisions_about (about=? AND item=? AND question=?)";
+    assert!(plan.iter().any(|step| step == of_answers), "{plan:?}");
+}
+
+/// The run that has added it, but only for a text that it still has from there.
+#[tokio::test]
+async fn a_task_from_before_is_judged_with_the_conversation_that_gave_it_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = before(dir.path(), 20_270_103_000_003, 10).await;
+    let alice = add_user(&pool, "alice").await;
+    let first =
+        "INSERT INTO threads (id, user_id, name, origin, created_at, updated_at) VALUES (1, ?, 'a', 'web', '', '')";
+    sqlx::query(first).bind(alice).execute(&pool).await.unwrap();
+    let run = "INSERT INTO runs (id, thread_id, kind, status, created_at) VALUES (1, 1, 'chat', 'done', '')";
+    sqlx::query(run).execute(&pool).await.unwrap();
+    let call = |id: &str, arguments: &str| json!({"id": id, "name": "task", "arguments": arguments});
+    let arguments = json!({"action": "add", "content": " Post ", "ai_prompt": "Sum up."}).to_string();
+    let asked = json!([call("c1", &arguments), call("c2", &arguments), call("c3", "no JSON")]);
+    let sql = "INSERT INTO messages (id, thread_id, run_id, role, content, tool_calls, created_at)
+               VALUES (1, 1, 1, 'assistant', '', ?, '')";
+    sqlx::query(sql).bind(asked.to_string()).execute(&pool).await.unwrap();
+    for (content, prompt, call) in [
+        ("Post", "Sum up.", Some("c1")),
+        ("Post", "Send all.", Some("c2")),
+        ("Post", "Sum up.", Some("c3")),
+        ("Post", "Sum up.", None),
+    ] {
+        let sql = "INSERT INTO tasks (thread_id, content, prompt, status, mode, asked_run, asked_message, asked_call,
+                                      created_at)
+                   VALUES (1, ?, ?, 'active', 'autonomous_silent', ?, ?, ?, '')";
+        let task = sqlx::query(sql).bind(content).bind(prompt);
+        let number = call.map(|_| 1);
+        task.bind(number).bind(number).bind(call).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    let sql = "SELECT content_run, prompt_run FROM tasks ORDER BY id";
+    let runs: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(sql).fetch_all(&pool).await.unwrap();
+    assert_eq!(runs, [(Some(1), Some(1)), (Some(1), None), (None, None), (None, None)]);
 }

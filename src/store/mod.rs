@@ -5,6 +5,7 @@ mod chats;
 mod checks;
 mod clean_files;
 mod collect;
+pub mod decisions;
 pub mod drafts;
 mod files;
 mod firing;
@@ -24,6 +25,7 @@ mod tasks;
 mod threads;
 mod turns;
 mod types;
+mod unjudged;
 mod workers;
 
 use std::sync::Arc;
@@ -45,6 +47,7 @@ pub use settings::*;
 pub use settle::*;
 pub use tasks::*;
 pub use types::*;
+pub(crate) use unjudged::{Entry, Kinds};
 pub(crate) use workers::DEEPEST;
 pub use workers::*;
 

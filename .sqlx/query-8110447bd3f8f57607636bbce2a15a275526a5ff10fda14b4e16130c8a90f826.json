@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR REPLACE INTO unanswered (about, item, again_at, tries) VALUES (?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "8110447bd3f8f57607636bbce2a15a275526a5ff10fda14b4e16130c8a90f826"
+}

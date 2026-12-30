@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT content AS \"text!\" FROM tasks WHERE outside\n               UNION SELECT prompt FROM tasks WHERE outside AND prompt IS NOT NULL\n               UNION SELECT content FROM memories WHERE outside",
+  "describe": {
+    "columns": [
+      {
+        "name": "text!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "content"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "066040c1a388828fd7542dea7afd7b34e1e731ac6b82a090226fc5912011a23c"
+}

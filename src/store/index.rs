@@ -43,23 +43,20 @@ pub struct IndexStatus {
     pub messages: u32,
     /// What cannot be found by meaning yet, or not at all because the endpoint refuses the text.
     pub missing_vectors: u32,
-    /// Memories and versions of skills that the owner has not decided about.
-    pub waiting: u32,
 }
 
 impl IndexStatus {
     pub fn in_words(&self) -> String {
-        in_words(self.memories, self.skills, Some(self.waiting))
+        in_words(self.memories, self.skills)
     }
 }
 
-/// `2 memories, 1 skill, 0 waiting for your approval`
-pub(crate) fn in_words(memories: Option<u32>, skills: Option<u32>, waiting: Option<u32>) -> String {
+/// `2 memories, 1 skill`
+pub(crate) fn in_words(memories: Option<u32>, skills: Option<u32>) -> String {
     let count = |count: Option<u32>, one: &str, many: &str| {
         count.map(|count| format!("{count} {}", if count == 1 { one } else { many }))
     };
-    let waiting = waiting.map(|waiting| format!("{waiting} waiting for your approval"));
-    let there = [count(memories, "memory", "memories"), count(skills, "skill", "skills"), waiting];
+    let there = [count(memories, "memory", "memories"), count(skills, "skill", "skills")];
     there.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
@@ -320,10 +317,7 @@ impl Store {
                  )
                  + (SELECT COUNT(*) FROM (SELECT rowid FROM words_runs WHERE ?6 AND ?5 IS NOT NULL
                                           EXCEPT SELECT item FROM vectors WHERE kind = 'run' AND model = ?5)
-                 ) AS "missing_vectors!: u32",
-                 (SELECT COUNT(*) FROM memories WHERE ?3 AND state = 'waiting')
-                 + (SELECT COUNT(*) FROM skill_versions v JOIN skills s ON s.id = v.skill_id
-                    WHERE ?4 AND v.state = 'waiting' AND s.state = 'active') AS "waiting!: u32""#,
+                 ) AS "missing_vectors!: u32""#,
             of_messages,
             username,
             of_memories,

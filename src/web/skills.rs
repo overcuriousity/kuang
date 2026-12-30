@@ -11,17 +11,16 @@ use oc_kit::OcError;
 use oc_kit::ui::{CopyButton, Html, Icon};
 use serde::Deserialize;
 
-use super::diff::compared;
 use super::learned::{Refused, done, log, number, origin, refusal};
 use super::markdown::to_html;
 use super::turn::visible;
 use super::{Ctx, Fields, owners_only, workbench};
 use crate::engine::prompt::shown;
-use crate::service::learned::{SkillAction, VersionAction, WaitingVersion};
+use crate::service::learned::SkillAction;
 use crate::state::AppState;
 use crate::store::Verdict;
 use crate::store::changes::Area;
-use crate::store::skills::{Reader, Skill, SkillVersion, VersionState, Versioned};
+use crate::store::skills::{Reader, Skill, VersionState};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -30,7 +29,7 @@ pub fn routes() -> Router<AppState> {
         .route("/skills/{name}/edit", post(edit))
         .route("/skills/{name}/delete", post(delete))
         .route("/skills/{name}/restore", post(restore))
-        .route("/skills/{name}/versions/{number}/{action}", post(act))
+        .route("/skills/{name}/versions/{number}/use", post(use_version))
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -56,7 +55,6 @@ struct SkillForm {
 struct SkillsPage {
     is_off: bool,
     refused: Html,
-    waiting: Vec<Html>,
     add: Option<(bool, SkillForm)>,
     skills: Vec<SkillView>,
     log: Html,
@@ -77,7 +75,6 @@ struct SkillPage {
     is_off: bool,
     refused: Html,
     skill: SkillView,
-    waiting: Vec<Html>,
     documentation: Option<(Html, CopyButton)>,
     edit: Option<SkillForm>,
     versions: Vec<VersionView>,
@@ -94,32 +91,11 @@ struct VersionView {
     origin: &'static str,
     outside: bool,
     run: Option<i64>,
-    in_use: bool,
-    /// Of a deleted skill. Others have an entry of their own.
-    waits: bool,
-    is_rejected: bool,
-    can_use: bool,
-}
-
-/// An entry for a version that the owner is to decide about.
-#[derive(Template)]
-#[template(path = "waiting_version.html")]
-struct WaitingView {
-    id: i64,
-    name: String,
-    number: u32,
-    why: &'static str,
+    /// The confirmed runs that a draft was made of.
     made_of: Vec<i64>,
-    created: String,
-    origin: &'static str,
-    outside: bool,
-    run: Option<i64>,
-    summary: Html,
-    documentation: Html,
-    /// The number of the version in use, and what is different in the summary and in the documentation.
-    changes: Option<(u32, Option<Html>, Html)>,
-    /// It stands on the page of all skills, which is where the owner stays then.
-    is_listed: bool,
+    /// Unless it could be used and is not.
+    state: Option<&'static str>,
+    can_use: bool,
 }
 
 impl SkillView {
@@ -138,31 +114,6 @@ impl SkillView {
                 1 => format!("Right in {} of 1 run", skill.rate.met),
                 runs => format!("Right in {} of {runs} runs", skill.rate.met),
             },
-        }
-    }
-}
-
-impl WaitingView {
-    fn new(waiting: WaitingVersion, timezone: &str, is_listed: bool) -> Self {
-        let WaitingVersion { of: Versioned { skill, version }, why, made_of } = waiting;
-        let changes = skill.current.map(|current| {
-            let summary = (current.summary != version.summary).then(|| compared(&current.summary, &version.summary));
-            (current.version, summary, compared(&current.documentation, &version.documentation))
-        });
-        Self {
-            id: version.id,
-            name: skill.name,
-            number: version.version,
-            why: why.in_words(),
-            made_of,
-            created: shown(version.created_at, timezone, "%Y-%m-%d %H:%M"),
-            origin: origin(version.source),
-            outside: version.outside,
-            run: version.run_id,
-            summary: visible(&version.summary),
-            documentation: visible(&version.documentation),
-            changes,
-            is_listed,
         }
     }
 }
@@ -203,17 +154,10 @@ pub(super) async fn refused(
 async fn list(st: &AppState, ctx: &Ctx, asked: Asked, outcome: Outcome) -> Result<Response, OcError> {
     let is_off = !st.settings.skills.enabled;
     let skills = st.service.skills(&ctx.user).await.map_err(owners_only)?;
-    let mut waiting = Vec::new();
-    for skill in &skills {
-        waiting.extend(st.service.waiting_versions(&ctx.user, skill).await?);
-    }
-    waiting.sort_by_key(|waiting| std::cmp::Reverse(waiting.of.version.id));
-    let entry = |waiting| Html::render(&WaitingView::new(waiting, &st.settings.timezone, true));
     let is_open = skills.is_empty() || outcome.form.is_some();
     let body = Html::render(&SkillsPage {
         is_off,
         refused: outcome.refused,
-        waiting: waiting.into_iter().map(entry).collect(),
         add: (!is_off).then(|| (is_open, outcome.form.unwrap_or_default())),
         skills: skills.iter().map(SkillView::new).collect(),
         log: log(st, ctx, Area::Skills, number(&asked.changes)?).await?,
@@ -247,25 +191,27 @@ async fn one(st: &AppState, ctx: &Ctx, name: &str, asked: Asked, outcome: Outcom
     let is_off = !st.settings.skills.enabled;
     let skill = service.skill(user, name).await.map_err(owners_only)?;
     let is_active = skill.is_active();
-    let waiting = service.waiting_versions(user, &skill).await?;
     let in_use = skill.current.as_ref().map(|version| version.id);
-    let versions = service.versions(user, &skill).await?;
-    // Of a deleted skill, those that wait have no entry of their own.
-    let rest = versions.into_iter().filter(|version| !(is_active && version.waits()));
-    let version = |version: SkillVersion| VersionView {
-        id: version.id,
-        number: version.version,
-        summary: visible(&version.summary),
-        documentation: visible(&version.documentation),
-        created: shown(version.created_at, timezone, "%Y-%m-%d %H:%M"),
-        origin: origin(version.source),
-        outside: version.outside,
-        run: version.run_id,
-        in_use: in_use == Some(version.id),
-        waits: version.waits(),
-        is_rejected: version.state == VersionState::Rejected,
-        can_use: is_active && version.state == VersionState::Approved && in_use != Some(version.id),
-    };
+    let mut versions = Vec::new();
+    for version in service.versions(user, &skill).await? {
+        versions.push(VersionView {
+            id: version.id,
+            number: version.version,
+            summary: visible(&version.summary),
+            documentation: visible(&version.documentation),
+            created: shown(version.created_at, timezone, "%Y-%m-%d %H:%M"),
+            origin: origin(version.source),
+            outside: version.outside,
+            run: version.run_id,
+            made_of: service.made_of(user, &version).await?,
+            state: match version.state {
+                VersionState::Rejected => Some("Rejected"),
+                VersionState::Waiting => Some("Not in use yet"),
+                VersionState::Approved => (is_active && in_use == Some(version.id)).then_some("In use"),
+            },
+            can_use: is_active && version.state == VersionState::Approved && in_use != Some(version.id),
+        });
+    }
     let reader = |Reader { run, version, verdict, at }: Reader| {
         let verdict = match verdict {
             Verdict::Met => "Goal reached",
@@ -287,12 +233,11 @@ async fn one(st: &AppState, ctx: &Ctx, name: &str, asked: Asked, outcome: Outcom
         is_off,
         refused: outcome.refused,
         skill: SkillView::new(&skill),
-        waiting: waiting.into_iter().map(|waiting| Html::render(&WaitingView::new(waiting, timezone, false))).collect(),
         documentation: current.map(|version| {
             (to_html(&version.documentation), CopyButton::new(version.documentation.as_str(), "documentation"))
         }),
         edit,
-        versions: rest.map(version).collect(),
+        versions,
         readers: service.readers(user, &skill).await?.into_iter().map(reader).collect(),
     });
     let place = (format!("/skills/{}", skill.name), skill.name.clone());
@@ -381,43 +326,20 @@ async fn change(st: &AppState, ctx: &Ctx, name: &str, action: SkillAction) -> Re
     }
 }
 
-#[derive(Default, Deserialize)]
-struct From {
-    /// `list` for the page of all skills.
-    #[serde(default)]
-    back: String,
-    /// The version that one to approve was compared with, or 0 for none.
-    in_use: Option<u32>,
-}
-
-async fn act(
+async fn use_version(
     State(st): State<AppState>,
     ctx: Ctx,
-    asked: Result<Path<(String, u32, String)>, PathRejection>,
-    Fields(from): Fields<From>,
+    asked: Result<Path<(String, u32)>, PathRejection>,
 ) -> Result<Response, OcError> {
-    let Path((name, number, action)) = asked.map_err(|_| OcError::NotFound)?;
-    let action = match action.as_str() {
-        "use" => VersionAction::Use,
-        "approve" => VersionAction::Approve { in_use: from.in_use },
-        "reject" => VersionAction::Reject,
-        _ => return Err(OcError::NotFound),
-    };
-    let is_listed = from.back == "list";
-    match st.service.version_action(&ctx.user, &name, number, action).await.map_err(owners_only) {
-        Ok(change) if is_listed => Ok(Redirect::to(&format!("/skills?done={change}")).into_response()),
+    let Path((name, number)) = asked.map_err(|_| OcError::NotFound)?;
+    match st.service.use_version(&ctx.user, &name, number).await.map_err(owners_only) {
         Ok(change) => {
             let skill = st.service.skill(&ctx.user, &name).await?;
             Ok(place_after(&skill, Some(change)))
         }
         Err(error) => {
             let (status, sentence) = refusal(error)?;
-            let outcome = Outcome::new(status, sentence.into());
-            if is_listed {
-                list(&st, &ctx, Asked::default(), outcome).await
-            } else {
-                one(&st, &ctx, &name, Asked::default(), outcome).await
-            }
+            one(&st, &ctx, &name, Asked::default(), Outcome::new(status, sentence.into())).await
         }
     }
 }

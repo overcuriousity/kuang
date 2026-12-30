@@ -1,11 +1,12 @@
 pub mod args;
-mod consent;
 pub mod defs;
+pub(crate) mod effect;
 mod files;
 mod html;
 pub mod invented;
 pub mod memory;
 pub mod path;
+pub(crate) mod planted;
 pub mod redact;
 pub mod rescue;
 mod send_file;
@@ -17,7 +18,9 @@ mod web;
 pub mod workers;
 
 use std::borrow::Cow;
-use std::sync::{Arc, LazyLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use oc_kit::OcError;
 use regex::Regex;
@@ -25,6 +28,7 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
+use crate::checks::Decider;
 use crate::config::{Permission, Settings};
 use crate::engine::prompt::WorkerTexts;
 use crate::engine::scope::Scope;
@@ -55,6 +59,10 @@ pub struct ToolOutput {
 
 pub struct Toolbox {
     store: Store,
+    /// Asks the backends of the role `checks`.
+    decider: Arc<Decider>,
+    /// How long runs that go on have waited for judges.
+    waited: Mutex<HashMap<i64, Duration>>,
     search: Arc<Search>,
     sandbox: Sandbox,
     files: Files,
@@ -76,6 +84,8 @@ pub struct Caller<'a> {
     pub scope: &'a Scope,
     /// The run has seen outside content, which then may be in what it writes.
     pub outside: bool,
+    /// The owner was asked about this very call, and has said yes.
+    pub is_approved: bool,
     /// When the call was made or, if the owner was asked, what he was shown. Its times count from here.
     pub said_at: OffsetDateTime,
     pub run: i64,
@@ -96,6 +106,11 @@ impl Toolbox {
         &self.sandbox
     }
 
+    /// To be called once the run has ended.
+    pub(crate) fn forget(&self, run: i64) {
+        self.waited.lock().unwrap_or_else(PoisonError::into_inner).remove(&run);
+    }
+
     pub fn new(
         store: Store,
         search: Arc<Search>,
@@ -103,6 +118,7 @@ impl Toolbox {
         files: Files,
         settings: &Settings,
         redactor: Redactor,
+        decider: Arc<Decider>,
     ) -> Self {
         let web = Web::new(settings, redactor.clone())
             .inspect_err(|error| tracing::error!(%error, "the web tools are off because no connection can be set up"))
@@ -133,6 +149,8 @@ impl Toolbox {
         let (timezone, worker_seconds) = (settings.timezone.clone(), settings.workers.seconds);
         Self {
             store,
+            decider,
+            waited: Mutex::default(),
             search,
             sandbox,
             files,
@@ -179,9 +197,17 @@ impl Toolbox {
             ("fetch_url", Some(web)) => web.fetch_url(&args, caller.scope.owner, cancel).await,
             (SEND_FILE, _) => self.send_file(&args, cancel).await,
             (WORKER_DELEGATION, _) => self.worker_delegation(&args, caller).await,
-            (TASK, _) => self.task(&args, caller).await,
-            (APPEND_MEMORY, _) => self.append_memory(&args, caller).await,
-            // A search can ask an embeddings model.
+            // Each of these can ask a model.
+            (TASK, _) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => ToolOutput::failed(CANCELLED),
+                output = self.task(&args, caller) => output,
+            },
+            (APPEND_MEMORY, _) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => ToolOutput::failed(CANCELLED),
+                output = self.append_memory(&args, caller) => output,
+            },
             (SKILL, _) => tokio::select! {
                 biased;
                 () = cancel.cancelled() => ToolOutput::failed(CANCELLED),
@@ -202,7 +228,7 @@ impl Toolbox {
             Made::Worker(worker) => Ok(ToolOutput::done(workers::started(worker))),
             Made::Task(task) => self.added(task).await,
             Made::Memory(memory) => Ok(ToolOutput::done(memory::saved(&memory))),
-            Made::Skill(version) => Ok(ToolOutput::done(self.saved_skill(&version).await?)),
+            Made::Skill(version) => Ok(ToolOutput::done(skills::saved(&version))),
         }
     }
 

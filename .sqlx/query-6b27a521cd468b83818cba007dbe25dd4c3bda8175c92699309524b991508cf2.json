@@ -1,0 +1,81 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE tasks SET status = 'paused', reason = ?, next_at = NULL WHERE id = ? AND status = 'active'\n           RETURNING id AS \"id!\", thread_id, content, mode AS \"mode: TaskMode\", outside AND NOT cleared AS \"outside!: bool\",\n                     status AS \"status: TaskStatus\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "thread_id",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "content",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "content"
+          }
+        }
+      },
+      {
+        "name": "mode: TaskMode",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "mode"
+          }
+        }
+      },
+      {
+        "name": "outside!: bool",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "status: TaskStatus",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "status"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "6b27a521cd468b83818cba007dbe25dd4c3bda8175c92699309524b991508cf2"
+}

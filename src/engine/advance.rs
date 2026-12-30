@@ -172,7 +172,7 @@ impl Engine {
             }
         }
         let tasks = self.active_tasks(scope, run.thread_id).await?;
-        if tasks.as_ref().is_some_and(|tasks| !tasks.outside.is_empty()) {
+        if tasks.as_ref().is_some_and(|tasks| tasks.is_uncleared) {
             self.parts.store.mark_outside(run.id).await?;
         }
         let listed = Listed { run: run.id, changed, tasks: tasks.clone() };
@@ -282,7 +282,7 @@ impl Engine {
         if open.iter().any(|step| step.status == StepStatus::Started) {
             return Err(Error::Impossible);
         }
-        if open.iter().any(is_waiting) {
+        if open.iter().any(|step| is_waiting(step) && !self.parts.path.needs_no_yes(step)) {
             return self.wait(&run).await;
         }
         // False also for a run that was already running when the server stopped.
@@ -467,6 +467,7 @@ impl Engine {
     }
 
     pub(super) fn send_ended(&self, run: &Run, status: RunStatus, error: Option<&str>) {
+        self.toolbox().forget(run.id);
         self.send(run, Event::Ended { status, error: error.map(str::to_owned) });
     }
 

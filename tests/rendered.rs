@@ -151,7 +151,7 @@ async fn every_rendered_page_passes_the_html_rules() {
     store.read_skill(judged, "garden").await.unwrap().unwrap();
 
     let mut pages = vec![
-        ("/memories".to_owned(), "Waiting for your approval"),
+        ("/memories".to_owned(), "With text from a web page, a file or a command"),
         (format!("/memories?done={edited}"), "Undo"),
         ("/memories?known=1".to_owned(), "says that already"),
         ("/memories?q=garden".to_owned(), "1 memory"),

@@ -4,16 +4,6 @@
   <p class="oc-notice oc-notice--info">{{ Icon::Info }}<span class="oc-notice__text">Skills are off, so Kuang neither reads nor writes any. Turn them on in the configuration, with enabled = true under app.skills.</span></p>
   {%- endif %}
   {{ refused }}
-  {%- if !waiting.is_empty() %}
-  <section aria-labelledby="waiting">
-    <h2 class="oc-text-section" id="waiting">Waiting for your approval <span class="oc-muted">{{ waiting.len() }}</span></h2>
-    <ul class="kg-tasks" role="list">
-    {%- for version in waiting %}
-{{ version }}
-    {%- endfor %}
-    </ul>
-  </section>
-  {%- endif %}
   {%- if let Some((is_open, form)) = add %}
   <details class="kg-add" id="add-skill"{% if *is_open %} open{% endif %}>
     <summary>Add a skill</summary>

@@ -317,8 +317,15 @@ async fn one_address_has_a_limit_of_its_own_also_behind_a_trusted_proxy() {
 }
 
 #[tokio::test]
-async fn a_question_that_the_settings_do_not_ask_says_why() {
-    let (a, server, token) = api_app().await;
+async fn a_question_about_a_task_says_who_asks_and_what_it_does() {
+    let server = ModelServer::start().await;
+    let url = server.url();
+    let a = app_with(OcConfig::default(), |s| {
+        s.backends[0].base_url = Some(url);
+        s.tools.insert("task".into(), Permission::Ask);
+    })
+    .await;
+    let token = token(&a, "alice").await;
     let thread = thread(&a, &token, "garden").await;
     let task = json!({"action": "add", "content": "Mail", "execution_mode": "autonomous_silent",
                       "ai_prompt": "Sum up the new mail.", "schedule_type": "daily", "at": "09:00"});
@@ -342,7 +349,10 @@ async fn a_question_that_the_settings_do_not_ask_says_why() {
         (&approval["input"], &approval["why"]),
         (
             &task,
-            &json!("A worker asks for this and not you. It adds a task that a worker does by itself, daily at 09:00.")
+            &json!(
+                "A worker asks for this and not you. It adds a task that a worker with the profile \
+                   full_worker does by itself, daily at 09:00."
+            )
         )
     );
 

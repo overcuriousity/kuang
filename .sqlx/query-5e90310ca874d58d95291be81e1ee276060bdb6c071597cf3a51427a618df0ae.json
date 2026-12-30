@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", tries AS \"tries: u32\",\n                      EXISTS (SELECT 1 FROM decisions WHERE question = 'new_skill' AND answer = 'yes' AND about = 'run'\n                                AND item = (SELECT MAX(run_id) FROM draft_runs WHERE draft_id = d.id))\n                        AS \"is_wanted!: bool\"\n               FROM drafts d\n               WHERE status = 'trying' AND julianday(again_at) <= julianday(?1)\n                 AND EXISTS (SELECT 1 FROM draft_runs x JOIN runs r ON r.id = x.run_id\n                             JOIN threads t ON t.id = r.thread_id JOIN oc_users u ON u.id = t.user_id\n                             WHERE x.draft_id = d.id AND u.username = ?2 COLLATE NOCASE)\n               ORDER BY again_at, id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "drafts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "tries: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "drafts",
+            "name": "tries"
+          }
+        }
+      },
+      {
+        "name": "is_wanted!: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "5e90310ca874d58d95291be81e1ee276060bdb6c071597cf3a51427a618df0ae"
+}

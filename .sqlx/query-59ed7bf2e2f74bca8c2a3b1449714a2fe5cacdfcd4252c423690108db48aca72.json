@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT m.id AS \"memory!\", r.id AS \"run!\", t.id AS \"thread!\", t.name AS thread_name\n               FROM memories m JOIN runs r ON r.id = m.run_id JOIN threads t ON t.id = r.thread_id\n               WHERE m.id IN (SELECT value FROM json_each(?)) AND m.source = 'harvest' AND m.quote IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "memory!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "run!",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "thread!",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "threads",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "thread_name",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "threads",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "59ed7bf2e2f74bca8c2a3b1449714a2fe5cacdfcd4252c423690108db48aca72"
+}

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM tasks t\n               WHERE status = 'active' AND outside AND NOT cleared AND (mode = 'reminder') = ?\n                 AND NOT EXISTS (SELECT 1 FROM unanswered WHERE about = 'task' AND item = t.id\n                                   AND (tries >= ? OR julianday(again_at) > julianday(?)))\n               ORDER BY id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9e8b1b90580bcbeab376e90943058d24b28101a31cc9867958cbc381c79f437c"
+}

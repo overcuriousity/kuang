@@ -314,8 +314,8 @@ impl Store {
         self.open_step(run, kind, status, name, call_id, input, None, OffsetDateTime::now_utc()).await
     }
 
-    /// As [`Store::begin_step`], for a call that waits for the owner. `why` says why he is asked whatever the settings
-    /// say, and `asked_at` is the moment from which the times in it count.
+    /// As [`Store::begin_step`], for a call that waits for the owner. `why` says who has led to it and what it
+    /// does, and `asked_at` is the moment from which the times in it count.
     pub async fn begin_question(
         &self,
         run: i64,
@@ -542,6 +542,18 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    /// As [`Store::start_step`], for a call that waits for a yes which the settings no longer want.
+    pub(crate) async fn start_waiting_step(&self, step: i64) -> Result<bool, Error> {
+        let done = sqlx::query!(
+            "UPDATE steps SET status = 'started' WHERE id = ? AND status = 'waiting' AND ended_at IS NULL
+             AND EXISTS (SELECT 1 FROM runs WHERE id = steps.run_id AND status IN ('queued','running','waiting'))",
+            step
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(self.changed(done.rows_affected() == 1))
     }
 
     /// Saves the result of a step and its messages. False, with nothing saved, when the step has already ended or

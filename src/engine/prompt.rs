@@ -259,8 +259,8 @@ pub struct Lists {
 #[derive(Debug, Clone)]
 pub struct MemoryList {
     pub text: String,
-    /// Those that were written with outside content in view, as shown and as saved. The owner has approved them, but a call
-    /// in one is still a quote.
+    /// Those that were written with outside content in view, as shown and as saved. A call in one is a
+    /// quote and not one of the model.
     pub outside: Vec<String>,
 }
 
@@ -328,6 +328,8 @@ pub struct TaskList {
     pub text: String,
     /// What those tasks say that may have been written with outside content in view, as it is shown and as it was saved.
     pub outside: Vec<String>,
+    /// One of those is not cleared, so what the run writes can repeat an order from outside.
+    pub is_uncleared: bool,
 }
 
 impl TaskList {
@@ -356,7 +358,8 @@ impl TaskList {
         if tasks.len() > shown.len() {
             text.push_str(&format!("\n… and {} more; use task with action list.", tasks.len() - shown.len()));
         }
-        Some(Self { text, outside })
+        let is_uncleared = shown.iter().any(Task::is_uncleared);
+        Some(Self { text, outside, is_uncleared })
     }
 }
 

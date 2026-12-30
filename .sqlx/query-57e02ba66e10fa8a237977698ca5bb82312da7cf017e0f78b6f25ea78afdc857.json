@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM draft_runs WHERE draft_id = ? AND run_id <> ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "57e02ba66e10fa8a237977698ca5bb82312da7cf017e0f78b6f25ea78afdc857"
+}

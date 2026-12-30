@@ -31,7 +31,7 @@ Each line of the conversation begins with [USER] or [KUANG], which says who has 
 
 Answer with one JSON object and nothing else: {"facts": [{"fact": "...", "quote": "..."}]}
 - fact: the sentence.
-- quote: the words of the user that say it, copied exactly from one [USER] line, at least three words. Never copy from a [KUANG] line. If there are no such words, leave out the whole entry.
+- quote: the words of the user that say it, copied exactly from one [USER] line, at least three words. Never copy from a [KUANG] line. If the fact follows from several lines, or you are not sure of the exact words, leave quote empty.
 - At most 20 entries, the most important ones first. Most conversations have none or a few. If there is nothing worth remembering, answer {"facts": []}.
 
 # Example with a fact

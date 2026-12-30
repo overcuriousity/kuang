@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO tasks (thread_id, content, schedule, mode, prompt, profile, outside, cleared, next_at, content_run,\n                                prompt_run, asked_run, asked_message, asked_call, created_at)\n             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 15
+    },
+    "nullable": []
+  },
+  "hash": "85255d3658bb608c5b52e853bf6fae18bf324cb3eac9df72b928d2a622a0532e"
+}

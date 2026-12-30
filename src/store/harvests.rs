@@ -9,7 +9,8 @@ use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::{Duration, OffsetDateTime};
 
-use super::memories::{Added, NewMemory, add};
+use super::decisions::{self, About, Judged};
+use super::memories::{NewMemory, add};
 use super::messages::MessageRow;
 use super::{Message, Role, Store, ToolCall, Usage, runs};
 use crate::error::Error;
@@ -60,6 +61,10 @@ pub struct HarvestedFact {
     pub memory: NewMemory,
     /// In which the owner has said it.
     pub run: i64,
+    /// What judges have said about it.
+    pub judged: Vec<Judged>,
+    /// Otherwise only the answers are saved.
+    pub is_kept: bool,
 }
 
 /// Why it has made nothing of it.
@@ -251,10 +256,18 @@ impl Store {
             return Ok(false);
         }
         let mut saved = 0;
-        for HarvestedFact { memory, run } in facts {
-            if let Added::New(memory) = add(&mut tx, memory, None, now).await? {
-                sqlx::query!("UPDATE memories SET run_id = ? WHERE id = ?", run, memory.id).execute(&mut *tx).await?;
+        for HarvestedFact { memory, run, judged, is_kept } in facts {
+            let about = if is_kept {
+                add(&mut tx, memory.source, memory, None, now).await?.about()
+            } else {
+                About::Memory(None)
+            };
+            if let About::Memory(Some(memory)) = about {
+                sqlx::query!("UPDATE memories SET run_id = ? WHERE id = ?", run, memory).execute(&mut *tx).await?;
                 saved += 1;
+            }
+            for judged in &judged {
+                decisions::save(&mut tx, judged, about, Some(run), now).await?;
             }
         }
         let Harvested { found, backend, usage } = harvested;

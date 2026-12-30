@@ -20,9 +20,14 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{Request, Response, StatusCode, header};
+use kuang::checks::Decider;
 use kuang::config::{BackendConfig, Checks, Provider, Settings};
+use kuang::llm::{DecisionClient, Pool};
+use kuang::memory::librarian::{Job, LeftWaiting};
 use kuang::state::AppState;
+use kuang::store::Store;
 use kuang::store::{NewFile, NewMessage, Role, StepKind, StepStatus, ToolCall};
+use kuang::tools::redact::Redactor;
 use oc_kit::config::OcConfig;
 use tower::ServiceExt;
 
@@ -41,7 +46,7 @@ pub struct App {
 /// Without checks and without the jobs of the librarian that ask a model, which are on otherwise: their requests would
 /// take the replies that a test has queued for others.
 pub fn settings() -> Settings {
-    let checks = Checks { answers: false, workers: false, ..Checks::default() };
+    let checks = Checks { answers: false, workers: false, learned: false, ..Checks::default() };
     let mut s = Settings { owner: "alice".into(), checks, ..Settings::default() };
     s.backends.push(BackendConfig {
         name: "local".into(),
@@ -57,6 +62,80 @@ pub fn settings() -> Settings {
     s.roles.base.push("local".into());
     (s.memory.harvest, s.memory.merge, s.skills.draft) = (false, false, false);
     s
+}
+
+/// That asks the decision model of the settings, if there is one, and these backends.
+pub fn decider(settings: &Settings, language: Pool, data: &std::path::Path, store: &Store) -> Arc<Decider> {
+    let client = settings.decision.as_ref().map(DecisionClient::new).transpose().unwrap().map(Arc::new);
+    let redactor = Redactor::new([path::KEY.to_owned()]);
+    Arc::new(Decider::new(client, language, data, settings, store.clone(), redactor).unwrap())
+}
+
+/// Puts a memory back into the state that it had before the owner's approval in databases from before an update.
+pub async fn make_waiting(pool: &sqlx::SqlitePool, memory: i64) {
+    for sql in [
+        "UPDATE memories SET state = 'waiting' WHERE id = ?",
+        "UPDATE changed SET after = json_set(after, '$.state', 'waiting') WHERE kind = 'memory' AND item = ?",
+        "DELETE FROM words_memories WHERE rowid = ?",
+    ] {
+        sqlx::query(sql).bind(memory).execute(pool).await.unwrap();
+    }
+}
+
+/// Decides about all that waits as the owner could before an update.
+pub async fn approve_waiting(store: &Store, pool: &sqlx::SqlitePool) {
+    LeftWaiting::new(store.clone()).next(time::OffsetDateTime::now_utc()).await.unwrap();
+    sqlx::query("UPDATE changes SET by = 'owner' WHERE by = 'update'").execute(pool).await.unwrap();
+}
+
+/// The same, for a `memory` or a `version` that was not wanted.
+pub async fn reject_waiting(pool: &sqlx::SqlitePool, kind: &str, item: i64) {
+    let update = if kind == "memory" {
+        "UPDATE memories SET state = 'rejected' WHERE id = ? AND state = 'waiting'"
+    } else {
+        "UPDATE skill_versions SET state = 'rejected' WHERE id = ? AND state = 'waiting'"
+    };
+    assert_eq!(sqlx::query(update).bind(item).execute(pool).await.unwrap().rows_affected(), 1);
+    let change = "INSERT INTO changes (what, by, created_at) VALUES ('rejected', 'owner', ?)";
+    let change =
+        sqlx::query(change).bind(time::OffsetDateTime::now_utc()).execute(pool).await.unwrap().last_insert_rowid();
+    let sql = "INSERT INTO changed (change_id, kind, item, before, after)
+               SELECT ?1, kind, item, after, json_set(after, '$.state', 'rejected') FROM changed
+               WHERE kind = ?2 AND item = ?3 ORDER BY change_id DESC LIMIT 1";
+    sqlx::query(sql).bind(change).bind(kind).bind(item).execute(pool).await.unwrap();
+}
+
+/// As [`make_waiting`] for the newest version of a skill: the one before it is in use again, if there is one. Nothing may have
+/// changed the skill since.
+pub async fn make_version_waiting(pool: &sqlx::SqlitePool, version: i64) {
+    let sql = "SELECT v.skill_id, c.change_id, c.before ->> 'state' = 'active', c.before ->> 'version_id'
+               FROM skill_versions v JOIN changed c ON c.kind = 'skill' AND c.item = v.skill_id
+               WHERE v.id = ? AND c.after ->> 'version_id' = v.id ORDER BY c.change_id DESC LIMIT 1";
+    let (skill, change, was_active, before): (i64, i64, Option<bool>, Option<i64>) =
+        sqlx::query_as(sql).bind(version).fetch_one(pool).await.unwrap();
+    let was_active = was_active.unwrap_or(false);
+    let before = before.filter(|_| was_active);
+    for sql in [
+        "UPDATE skill_versions SET state = 'waiting' WHERE id = ?",
+        "UPDATE changed SET after = json_set(after, '$.state', 'waiting') WHERE kind = 'version' AND item = ?",
+    ] {
+        sqlx::query(sql).bind(version).execute(pool).await.unwrap();
+    }
+    let sql = if was_active {
+        "DELETE FROM changed WHERE kind = 'skill' AND change_id = ?"
+    } else {
+        "UPDATE changed SET after = json_set(after, '$.version_id', NULL) WHERE kind = 'skill' AND change_id = ?"
+    };
+    sqlx::query(sql).bind(change).execute(pool).await.unwrap();
+    sqlx::query("UPDATE skills SET version_id = ? WHERE id = ?").bind(before).bind(skill).execute(pool).await.unwrap();
+    sqlx::query("DELETE FROM words_skills WHERE rowid = ?").bind(skill).execute(pool).await.unwrap();
+    let sql = "SELECT s.name || char(10) || v.summary || char(10) || v.documentation
+               FROM skills s JOIN skill_versions v ON v.id = s.version_id WHERE s.id = ?";
+    if let Some(text) = sqlx::query_scalar::<_, String>(sql).bind(skill).fetch_optional(pool).await.unwrap() {
+        let words = kuang::memory::words::indexed(&text);
+        let sql = "INSERT INTO words_skills (rowid, text) VALUES (?, ?)";
+        sqlx::query(sql).bind(skill).bind(words).execute(pool).await.unwrap();
+    }
 }
 
 /// A running app with a signed-out browser.

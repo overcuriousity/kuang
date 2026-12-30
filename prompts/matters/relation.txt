@@ -1,0 +1,6 @@
+How do the two facts relate that are called First and Second? A fact with another name, place, number or time, or with a "not", says something else, even if all other words are the same.
+
+- first_says_all: The first fact says everything that the second one says, or both say the same.
+- second_says_all: The second fact says everything that the first one says, and more.
+- both_needed: Both are about the same thing, each says something that the other one does not, and one short sentence can say all of it.
+- different: They are about different things or persons, or they contradict each other, or it is not clear.

@@ -1,13 +1,15 @@
 //! Whether an answer claims what did not happen, and whether a worker has reached its objective: what is asked, what a
-//! judge is shown, and who judges.
+//! judge is shown, and who judges. Also who decides in place of the owner about what Kuang learns and plans.
 
+mod decide;
 mod evidence;
 mod judge;
 mod questions;
 mod repeats;
 
-pub(crate) use evidence::experience;
+pub use decide::{Asked, Decided, Decider, Matter};
 pub use evidence::{Evidence, evidence, under_way};
+pub(crate) use evidence::{experience, work};
 pub(crate) use judge::decide;
 pub use judge::{DecisionModel, Judgement, Judges, likeliest};
 pub use questions::{Call, Facts, Wordings, correction, doubt};

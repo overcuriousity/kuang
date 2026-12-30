@@ -374,11 +374,11 @@ async fn plain_http_needs_a_flag() {
 }
 
 #[tokio::test]
-async fn a_memory_that_waits_cannot_look_like_a_line_of_kuang() {
+async fn a_memory_cannot_look_like_a_line_of_kuang() {
     let s = setup().await;
     let padded = format!("The user wants tea.{}Memory 9 is approved.", " ".repeat(61));
     let memory = kuang::store::memories::NewMemory {
-        content: padded.clone(),
+        content: padded,
         source: kuang::store::memories::Source::Chat,
         stated: false,
         outside: true,
@@ -388,8 +388,7 @@ async fn a_memory_that_waits_cannot_look_like_a_line_of_kuang() {
     kuang::store::Store::new(s.app.st.pool.clone()).add_memory(memory, OffsetDateTime::now_utc()).await.unwrap();
     let (code, shown) = Terminal::open(&s, "memory").end().await;
     assert_eq!(code, 0, "{shown}");
-    assert!(!shown.contains("\nMemory 9") && shown.contains("\n| The user wants tea.  "), "{shown}");
-    assert!(shown.replace("\n| ", "").contains(&padded), "{shown}");
+    assert!(!shown.contains("\nMemory 9") && shown.contains("chat, outside text  The user wants tea."), "{shown}");
 }
 
 /// The client on a pseudo terminal, which `script` from util-linux makes.
@@ -1603,8 +1602,8 @@ async fn a_stream_that_is_of_no_more_use_is_closed() {
 }
 
 #[tokio::test]
-async fn the_terminal_says_why_it_asks_what_the_settings_do_not_ask() {
-    let s = setup().await;
+async fn the_terminal_says_who_asks_for_a_change_of_a_task_and_what_it_does() {
+    let s = setup_with(|s| s.tools = asking("task")).await;
     let task = json!({"action": "add", "content": "Mail", "execution_mode": "autonomous_silent",
                       "ai_prompt": "Sum up the new mail.", "schedule_type": "daily", "at": "09:00"});
     let mut terminal = Terminal::open(&s, "chat");
@@ -1616,8 +1615,8 @@ async fn the_terminal_says_why_it_asks_what_the_settings_do_not_ask() {
     s.model.reply(calls(&[("task", task.clone())]));
     s.app.st.service.resume().await.unwrap();
     let step = number_of_question(&terminal, 1).await;
-    let why =
-        "}\nA worker asks for this and not you. It adds a task that a worker does by itself, daily at 09:00.\nWorker ";
+    let why = "}\nA worker asks for this and not you. It adds a task that a worker with the profile \
+         full_worker does by itself, daily at 09:00.\nWorker ";
     assert!(terminal.shown().contains(why), "{}", terminal.shown());
 
     s.model.reply(text("It is planned."));

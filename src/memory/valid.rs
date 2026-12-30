@@ -74,13 +74,20 @@ pub struct SkillText {
     pub documentation: String,
 }
 
+impl SkillText {
+    /// For a judge.
+    pub(crate) fn whole(&self) -> String {
+        format!("{}: {}\n{}", self.name, self.summary.as_deref().unwrap_or_default(), self.documentation)
+    }
+}
+
 /// The texts as they are saved, or a sentence that says why they are no skill.
 pub fn skill(name: &str, summary: &str, documentation: &str) -> Result<SkillText, &'static str> {
     static NAME: LazyLock<Regex> = LazyLock::new(|| pattern(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z"));
     if [summary, documentation].iter().any(|text| text.contains('\0')) {
         return Err("This text is garbled; write the skill again.");
     }
-    // What is approved has to be what is read.
+    // What the owner sees has to be what a model reads.
     let (summary, documentation) = (readable(summary), readable_lines(documentation));
     let (name, documentation) = (name.trim(), documentation.trim());
     if !NAME.is_match(name) {

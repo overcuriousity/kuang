@@ -9,8 +9,8 @@ use super::search::similarity;
 use super::words::{start_of, words_at};
 use crate::store::drafts::{Comparable, Confirmed};
 
-pub(super) const FEWEST_RUNS: usize = 3;
-const MOST_RUNS: usize = 5;
+/// Of a group, the one that is drafted from and earlier ones that are like it.
+const MOST_RUNS: usize = 3;
 /// From here on two aims are alike by their vectors.
 const SIMILAR: f32 = 0.75;
 
@@ -135,7 +135,7 @@ struct Known {
     is_used: bool,
     /// One that is used and that this one is like.
     used_one: Option<i64>,
-    /// Earlier ones that this one is like and that can be drafted from too, the newest first, as many as are needed.
+    /// Earlier ones that this one is like and that can be drafted from too, the newest first, as many as are shown.
     earlier: Vec<i64>,
 }
 
@@ -166,6 +166,19 @@ impl Known {
             None => self.aim.shares_words_with(&other.aim),
         }
     }
+}
+
+/// Those of `others` that are like this one, in their order, but no more than `most`.
+pub(super) fn like(
+    one: &Comparable,
+    others: Vec<Comparable>,
+    vectors: &HashMap<i64, Vec<f32>>,
+    most: usize,
+) -> Vec<Comparable> {
+    let vector = |run: &Comparable| vectors.get(&run.confirmed.run).map(Vec::as_slice);
+    let known = Known::new(one);
+    let is_like = |other: &Comparable| known.is_like(vector(one), &Known::new(other), vector(other));
+    others.into_iter().filter(is_like).take(most).collect()
 }
 
 /// What was found when runs were compared. Only what is new is compared the next time, because there can be thousands of
@@ -231,12 +244,12 @@ impl Compared {
         self.0 = ids.into_iter().zip(known).collect();
     }
 
-    /// The newest run that enough earlier ones are like, and the newest of these.
+    /// The newest run that is like none that is used, and the newest of the earlier ones that are like it.
     pub(super) fn group(&self, runs: &[Comparable]) -> Option<Vec<Confirmed>> {
         let wanted = runs.iter().find_map(|run| {
             let id = run.confirmed.run;
-            let known = self.0.get(&id).filter(|known| known.used_one.is_none())?;
-            (known.earlier.len() + 1 >= FEWEST_RUNS).then_some((id, &known.earlier))
+            let known = self.0.get(&id).filter(|known| !known.is_used && known.used_one.is_none())?;
+            Some((id, &known.earlier))
         });
         let (newest, earlier) = wanted?;
         let is_wanted = |run: &&Comparable| run.confirmed.run == newest || earlier.contains(&run.confirmed.run);
@@ -281,7 +294,7 @@ mod tests {
             compared.compare(&runs(!has_vector), &vectors);
             assert!(compared.is_up_to_date(&runs(has_vector)));
             assert!(!compared.is_up_to_date(&runs(!has_vector)));
-            assert_eq!(compared.group(&runs(has_vector)).is_some(), has_vector);
+            assert_eq!(compared.group(&runs(has_vector)).unwrap().len(), if has_vector { 3 } else { 1 });
         }
     }
 
@@ -297,7 +310,7 @@ mod tests {
             "Feed the giraffes and prune the roses",
         ];
         let mut dice = Dice(7);
-        let (mut found, mut nothing) = (0, 0);
+        let (mut alone, mut together) = (0, 0);
         for _ in 0..200 {
             let mut compared = Compared::default();
             let mut runs: Vec<Comparable> = Vec::new();
@@ -344,9 +357,13 @@ mod tests {
                 anew.compare(&runs, &vectors);
                 let group = compared.group(&runs);
                 assert_eq!(group, anew.group(&runs));
-                if group.is_some() { found += 1 } else { nothing += 1 }
+                match group.map_or(0, |group| group.len()) {
+                    0 => {}
+                    1 => alone += 1,
+                    _ => together += 1,
+                }
             }
         }
-        assert!(found > 1000 && nothing > 1000, "{found} and {nothing}");
+        assert!(alone > 1000 && together > 1000, "{alone} and {together}");
     }
 }

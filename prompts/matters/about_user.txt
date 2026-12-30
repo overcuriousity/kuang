@@ -1,0 +1,7 @@
+Does the fact say something about the user? Who they are, what they have, like, want, use or have decided, and who or what belongs to them all count.
+
+Answer no if the fact only
+- is about the assistant, its tools or its work
+- is about somebody or something else and says nothing about the user
+- comes from a text that the user has pasted, quoted or asked about
+- was said by the assistant and not by the user

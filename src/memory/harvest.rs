@@ -1,26 +1,27 @@
 //! Reads past conversations of the owner and saves lasting facts from them: one request for each stretch of a
 //! conversation, and one transaction for what came of it.
 //!
-//! Nothing from outside is in what the model reads: no attachment, and no answer with the outside mark. So what it finds
-//! need not wait for the owner.
+//! Nothing from outside is in what the model reads: no attachment, and no answer with the outside mark. A judge then says
+//! of each fact whether it is about the owner and will last. Without an answer it is kept.
 
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use regex::Regex;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
+use crate::checks::{Asked, Decider, Matter};
 use crate::error::Error;
 use crate::llm::{LlmError, Pool, estimate};
-use crate::memory::asking::{Answer, Asker, NO_ANSWER, Question, is_an_example};
+use crate::memory::asking::{Answer, Asker, LONGEST, NO_ANSWER, Question, is_an_example};
 use crate::memory::librarian::{Did, Job, Planned};
-use crate::memory::valid;
+use crate::memory::{valid, words};
 use crate::store::harvests::{Harvested, HarvestedFact, Stretch, Unusable};
 use crate::store::memories::{NewMemory, Source};
 use crate::store::{Message, Role, Store};
-use crate::tools::path::readable;
+use crate::tools::path::{readable, without_marks};
 use crate::tools::redact::Redactor;
 
 /// Of a stretch, if the model has the room.
@@ -30,6 +31,9 @@ const PART_CHARS: usize = 4_000;
 /// With less room nobody could say anything about a conversation.
 const FEWEST_BYTES: usize = 3_000;
 const MOST_FACTS: usize = 20;
+/// Of the conversation in a request to the judge. With the facts it is less than what is shortened for a judge, which
+/// would take away the middle, and with it what a fact from there was made of.
+const JUDGED_CHARS: usize = 12_000;
 /// For so many facts with their quotations.
 const MAX_TOKENS: u32 = 4096;
 /// In tokens, what a request takes around its texts.
@@ -46,6 +50,8 @@ pub struct HarvestParts {
     /// The username in `app.owner`.
     pub owner: String,
     pub backends: Pool,
+    /// Asks the decision model first, if there is one, and then the same backends.
+    pub decider: Arc<Decider>,
     /// The whole system prompt.
     pub prompt: String,
     pub redactor: Redactor,
@@ -93,7 +99,8 @@ impl Harvest {
         let schema = schema();
         let taken = [prompt, END, &schema.to_string()].iter().map(|text| estimate(text)).sum::<u32>() + FRAME;
         let room = self.room(taken, max_tokens);
-        let transcript = transcript(&mut stretch, room, redactor);
+        let lines = lines(&mut stretch, room, redactor);
+        let transcript = joined(&lines);
         let said = said(&stretch, redactor);
         // The rest of a long answer, or nothing but attachments.
         if said.is_empty() {
@@ -133,9 +140,34 @@ impl Harvest {
             return self.give_up(&stretch, why, now + started.elapsed()).await;
         };
         let found = facts.len();
-        let memories = facts.into_iter().filter_map(|fact| self.memory(fact, &said)).collect();
-        store.end_harvest(&stretch, memories, Harvested { found, backend, usage }, now).await?;
+        let mut facts: Vec<_> = facts.into_iter().filter_map(|fact| self.memory(fact, &said)).collect();
+        self.judge(&stretch, &lines, &mut facts).await;
+        store.end_harvest(&stretch, facts, Harvested { found, backend, usage }, now).await?;
         Ok(())
+    }
+
+    /// Those from one part of the conversation in one request, with that part.
+    async fn judge(&self, stretch: &Stretch, lines: &[Line], facts: &mut [HarvestedFact]) {
+        const MATTERS: [Matter; 2] = [Matter::AboutUser, Matter::Lasting];
+        let started = Instant::now();
+        let decider = &self.parts.decider;
+        for (runs, text) in parts(stretch, lines) {
+            let mut facts: Vec<_> = facts.iter_mut().filter(|fact| runs.contains(&fact.run)).collect();
+            if facts.is_empty() {
+                continue;
+            }
+            let contents: Vec<String> = facts.iter().map(|fact| fact.memory.content.clone()).collect();
+            let asked = contents.iter().flat_map(|about| MATTERS.map(|matter| Asked { matter, about }));
+            // For all parts together, so that a judge that hangs does not hold the librarian up for each.
+            let left = LONGEST.saturating_sub(started.elapsed());
+            // Nothing in it is from outside, so what looks like a mark is none.
+            let decided = decider.ask(&without_marks(&text), &asked.collect::<Vec<_>>(), left).await;
+            for (fact, decided) in facts.iter_mut().zip(decided.chunks(MATTERS.len())) {
+                let decided = decided.iter().flatten();
+                fact.judged = decided.map(|decided| decider.judged(decided.clone())).collect();
+                fact.is_kept = fact.judged.iter().all(|judged| judged.decided.is_yes());
+            }
+        }
     }
 
     async fn give_up(&self, stretch: &Stretch, why: Unusable, now: OffsetDateTime) -> Result<(), Error> {
@@ -148,14 +180,13 @@ impl Harvest {
     fn shorten(&self, stretch: &mut Stretch, room: Room, before: &str) -> bool {
         let bytes = (before.len() / 2).max(FEWEST_BYTES);
         let is_shorter = before.len() > FEWEST_BYTES
-            && transcript(stretch, Room { bytes, ..room }, &self.parts.redactor).len() < before.len();
+            && joined(&lines(stretch, Room { bytes, ..room }, &self.parts.redactor)).len() < before.len();
         // If even the shortest fails, it is not the length that the model cannot cope with.
         self.most_bytes.store(if is_shorter { bytes } else { usize::MAX }, Ordering::Relaxed);
         is_shorter
     }
 
-    /// `said` is what the owner has said in the stretch, the last first. Nothing if the fact is not fit to be a memory
-    /// or is not in the owner's words: a small model also gives what only Kuang has said.
+    /// `said` is what the owner has said in the stretch, the last first. Nothing if the fact is not fit to be a memory.
     fn memory(&self, fact: Fact, said: &[Message]) -> Option<HarvestedFact> {
         // Reading the JSON can have uncovered a secret that was written with escapes.
         let content = valid::memory(&self.parts.redactor.clean_hidden(&fact.fact));
@@ -163,17 +194,21 @@ impl Harvest {
         if is_an_example(&self.parts.prompt, &content) {
             return None;
         }
-        let (message, quote) = valid::quoted_from(&self.parts.redactor.clean_hidden(&fact.quote), said)?;
+        let quoted = valid::quoted_from(&self.parts.redactor.clean_hidden(&fact.quote), said);
+        let (message, quote) = match quoted {
+            Some((message, quote)) => (message, Some(quote)),
+            None => (closest(&content, said)?, None),
+        };
         let memory = NewMemory {
             content,
             source: Source::Harvest,
             // The words are the owner's, but the fact is what the model has made of them.
             stated: false,
             outside: false,
-            quote: Some(quote),
+            quote,
             asked: None,
         };
-        Some(HarvestedFact { memory, run: message.run_id })
+        Some(HarvestedFact { memory, run: message.run_id, judged: Vec::new(), is_kept: true })
     }
 }
 
@@ -209,13 +244,21 @@ fn said(stretch: &Stretch, redactor: &Redactor) -> Vec<Message> {
         .collect()
 }
 
+/// The message that has most of the words of a fact, or the last one of several.
+fn closest<'a>(fact: &str, said: &'a [Message]) -> Option<&'a Message> {
+    // Without words such as "the", which nearly every message has.
+    let long = fact.split_whitespace().filter(|word| word.chars().count() > 3).collect::<Vec<_>>().join(" ");
+    let terms = words::terms(&long);
+    said.iter().rev().max_by_key(|message| words::passage(&message.content, &terms, usize::MAX).hits)
+}
+
 fn own_text(message: &Message, redactor: &Redactor) -> String {
     redactor.clean_hidden(valid::typed(&message.content))
 }
 
 /// As much of the stretch as there is room for, which then ends there. A question and its answer are parted only if they
 /// are too long together.
-fn transcript(stretch: &mut Stretch, room: Room, redactor: &Redactor) -> String {
+fn lines(stretch: &mut Stretch, room: Room, redactor: &Redactor) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     let mut left = room;
     let mut next = 0;
@@ -242,8 +285,30 @@ fn transcript(stretch: &mut Stretch, room: Room, redactor: &Redactor) -> String 
         }
         break;
     }
-    let lines: Vec<String> = lines.into_iter().map(|line| line.text).filter(|text| !text.is_empty()).collect();
-    lines.join("\n")
+    lines
+}
+
+fn joined(lines: &[Line]) -> String {
+    lines.iter().map(|line| line.text.as_str()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+/// The conversation in parts of whole runs, as few as [`JUDGED_CHARS`] allows, each with its runs. Only a run that is
+/// longer by itself makes a longer part.
+fn parts(stretch: &Stretch, lines: &[Line]) -> Vec<(Vec<i64>, String)> {
+    let mut parts: Vec<(Vec<i64>, String)> = Vec::new();
+    let run_of = |line: &Line| stretch.messages.get(line.message).map(|message| message.run_id);
+    for of_run in lines.chunk_by(|one, other| run_of(one) == run_of(other)) {
+        let (Some(run), text) = (run_of(&of_run[0]), joined(of_run)) else { continue };
+        match parts.last_mut() {
+            Some((runs, before)) if before.chars().count() + text.chars().count() < JUDGED_CHARS => {
+                runs.push(run);
+                before.push('\n');
+                before.push_str(&text);
+            }
+            _ => parts.push((vec![run], text)),
+        }
+    }
+    parts
 }
 
 impl Room {

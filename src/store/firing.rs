@@ -4,7 +4,7 @@ use sqlx::SqliteConnection;
 use time::{Duration, OffsetDateTime, UtcOffset};
 
 use super::messages::insert;
-use super::tasks::{TaskRow, find, read};
+use super::tasks::{PLANTED_TASK, TaskRow, find, read};
 use super::threads::touch;
 use super::workers::spawn_in;
 use super::{
@@ -147,8 +147,8 @@ impl Store {
 
 impl TaskRow {
     fn subject(&self) -> Subject {
-        let Self { id, thread_id, mode, outside, status, .. } = *self;
-        Subject { id, thread_id, content: self.content.clone(), mode, outside, status }
+        let Self { id, thread_id, mode, status, .. } = *self;
+        Subject { id, thread_id, content: self.content.clone(), mode, outside: self.is_uncleared(), status }
     }
 }
 
@@ -209,7 +209,7 @@ async fn fire_in(
                         needs: Vec::new(),
                         not_before: None,
                         run_if_failed: false,
-                        outside: task.outside || task.result_outside,
+                        outside: task.is_uncleared() || task.result_outside,
                     };
                     spawn_in(db, &worker, now).await?;
                     // One that is not due again is completed when its workflow ends.
@@ -337,7 +337,7 @@ async fn pause(db: &mut SqliteConnection, task: i64, why: &str) -> Result<Option
     Ok(sqlx::query_as!(
         Subject,
         r#"UPDATE tasks SET status = 'paused', reason = ?, next_at = NULL WHERE id = ? AND status = 'active'
-           RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode", outside AS "outside: bool",
+           RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode", outside AND NOT cleared AS "outside!: bool",
                      status AS "status: TaskStatus""#,
         why,
         task
@@ -375,13 +375,32 @@ pub(super) async fn pause_failing(
     tell(db, task, text, now).await.map(Some)
 }
 
+/// Pauses a task that a judge says a text from outside has ordered, and tells the owner, who would not know otherwise why
+/// it is no longer done.
+pub(super) async fn pause_planted(
+    db: &mut SqliteConnection,
+    task: TaskRow,
+    now: OffsetDateTime,
+) -> Result<Changes, Error> {
+    let id = task.id;
+    sqlx::query!("UPDATE tasks SET status = 'paused', reason = ? WHERE id = ?", PLANTED_TASK, id)
+        .execute(&mut *db)
+        .await?;
+    let text = format!(
+        "Task {id} is paused, because a judge says that a text from outside has ordered it. Resume it on the page Tasks or \
+         with /tasks resume {id} if you want it: {}",
+        task.content
+    );
+    tell(db, &task.subject(), text, now).await
+}
+
 /// What others need to know of a task. It can be read also when the times of the task cannot.
 pub(super) struct Subject {
     pub(super) id: i64,
     pub(super) thread_id: i64,
     pub(super) content: String,
     pub(super) mode: TaskMode,
-    /// Of what is told of it here.
+    /// Of what is told of it here. Not that of a task that is cleared.
     pub(super) outside: bool,
     pub(super) status: TaskStatus,
 }
@@ -423,7 +442,7 @@ pub(super) async fn take_result(
                             failures = CASE ? WHEN 'done' THEN 0 WHEN 'cancelled' THEN failures ELSE failures + 1 END
            WHERE id = ?
            RETURNING id AS "id!", thread_id, content, mode AS "mode: TaskMode",
-                     outside AS "outside: bool", status AS "status: TaskStatus""#,
+                     outside AND NOT cleared AS "outside!: bool", status AS "status: TaskStatus""#,
         result,
         status,
         worker,

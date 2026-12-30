@@ -1,0 +1,345 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", thread_id, content, status AS \"status: TaskStatus\", schedule, mode AS \"mode: TaskMode\",\n                  prompt, profile, outside AS \"outside: bool\", cleared AS \"cleared: bool\",\n                  result_outside AS \"result_outside: bool\", next_at AS \"next_at: OffsetDateTime\",\n                  fired AS \"fired: u32\", failures AS \"failures: u32\",\n                  last_fired_at AS \"last_fired_at: OffsetDateTime\", last_result, result_worker,\n                      (SELECT verdict FROM runs WHERE id = result_worker) AS \"result_verdict?: Verdict\",\n                      (SELECT reason FROM worker_reasons WHERE run_id = result_worker) AS \"result_reason?: String\",\n                      reason, content_run, prompt_run, asked_run,\n                  asked_message, asked_call, created_at AS \"created_at: OffsetDateTime\",\n                  ended_at AS \"ended_at: OffsetDateTime\", deleted_at AS \"deleted_at: OffsetDateTime\"\n           FROM tasks WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "thread_id",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "content",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "content"
+          }
+        }
+      },
+      {
+        "name": "status: TaskStatus",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "schedule",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "schedule"
+          }
+        }
+      },
+      {
+        "name": "mode: TaskMode",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "mode"
+          }
+        }
+      },
+      {
+        "name": "prompt",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "prompt"
+          }
+        }
+      },
+      {
+        "name": "profile",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "profile"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "cleared: bool",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "cleared"
+          }
+        }
+      },
+      {
+        "name": "result_outside: bool",
+        "ordinal": 10,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "result_outside"
+          }
+        }
+      },
+      {
+        "name": "next_at: OffsetDateTime",
+        "ordinal": 11,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "next_at"
+          }
+        }
+      },
+      {
+        "name": "fired: u32",
+        "ordinal": 12,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "fired"
+          }
+        }
+      },
+      {
+        "name": "failures: u32",
+        "ordinal": 13,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "failures"
+          }
+        }
+      },
+      {
+        "name": "last_fired_at: OffsetDateTime",
+        "ordinal": 14,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "last_fired_at"
+          }
+        }
+      },
+      {
+        "name": "last_result",
+        "ordinal": 15,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "last_result"
+          }
+        }
+      },
+      {
+        "name": "result_worker",
+        "ordinal": 16,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "result_worker"
+          }
+        }
+      },
+      {
+        "name": "result_verdict?: Verdict",
+        "ordinal": 17,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "verdict"
+          }
+        }
+      },
+      {
+        "name": "result_reason?: String",
+        "ordinal": 18,
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "name": "reason",
+        "ordinal": 19,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "name": "content_run",
+        "ordinal": 20,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "content_run"
+          }
+        }
+      },
+      {
+        "name": "prompt_run",
+        "ordinal": 21,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "prompt_run"
+          }
+        }
+      },
+      {
+        "name": "asked_run",
+        "ordinal": 22,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "asked_run"
+          }
+        }
+      },
+      {
+        "name": "asked_message",
+        "ordinal": 23,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "asked_message"
+          }
+        }
+      },
+      {
+        "name": "asked_call",
+        "ordinal": 24,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "asked_call"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 25,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "ended_at: OffsetDateTime",
+        "ordinal": 26,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "ended_at"
+          }
+        }
+      },
+      {
+        "name": "deleted_at: OffsetDateTime",
+        "ordinal": 27,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "deleted_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "b165bca86418a81571c834208b3baa8fa931bf569c86c5b60a9cd59c85b39630"
+}

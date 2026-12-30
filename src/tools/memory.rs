@@ -1,8 +1,7 @@
-//! The tools `append_memory` and `recall`: what is saved and what of that has to wait for the owner, and what is found
-//! again of memories and earlier messages.
+//! The tools `append_memory` and `recall`: what is saved, and what is found again of memories and earlier messages.
 //!
-//! With content from outside in view, the model may only repeat what that wants it to save. So nothing it writes then
-//! is used without the owner's yes, and only what code has found in the owner's own message is.
+//! With content from outside in view, the model may only repeat what that wants it to save. So a judge is asked then, and
+//! what is saved all the same keeps a mark.
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -14,16 +13,16 @@ use crate::engine::prompt::MemoryList;
 use crate::error::Error;
 use crate::memory::search::Search;
 use crate::memory::{valid, words};
+use crate::store::decisions::{About, Judged};
 use crate::store::index::{Indexed, MessageFilter};
-use crate::store::memories::{Added, Asked, Memory, MemoryState, NewMemory, Source};
+use crate::store::memories::{Added, Asked, FoundIn, Memory, MemoryState, NewMemory, Source};
 use crate::store::{Message, Role};
 use crate::tools::defs::RECALL;
 use crate::tools::path::{marked, readable, start_of, without_headings, without_marks};
+use crate::tools::planted::PLANTED;
 use crate::tools::tasks::local;
 use crate::tools::{Caller, Refusal, ToolOutput, Toolbox, number_arg, text_arg};
 
-const UNFIT_QUOTE: &str = "The owner's words around this quote are too short or not fit to be a memory by themselves; \
-call append_memory again without quote, and entry waits for the owner's approval.";
 const NOT_POSSIBLE: &str = "The memories cannot be reached because of an internal error; try again later.";
 
 const MOST_MEMORIES: usize = 5;
@@ -46,63 +45,51 @@ impl Toolbox {
     }
 
     async fn save_memory(&self, args: &Map<String, Value>, caller: Caller<'_>) -> Result<ToolOutput, Refusal> {
+        let content = valid::memory(&self.redactor.clean_hidden(text_arg(args, "entry")))?;
         // A worker does not see the conversation, so what it takes for a quotation is what somebody told it.
         let is_worker = caller.scope.worker.is_some();
-        let quote = if is_worker { None } else { self.own_words(text_arg(args, "quote"), caller.run).await? };
-        let content = match &quote {
-            Some(quote) if caller.outside => valid::memory(quote).map_err(|_| UNFIT_QUOTE)?,
-            _ => valid::memory(&self.redactor.clean_hidden(text_arg(args, "entry")))?,
+        let quote = if is_worker { "" } else { text_arg(args, "quote") };
+        let view = if caller.outside || !quote.trim().is_empty() { Some(self.view(caller.run).await?) } else { None };
+        // What the user has typed around the quoted words, the last time that they did.
+        let quote = view.as_ref().and_then(|view| valid::quoted_in(quote, &view.messages));
+        let quote = quote.map(|words| self.redactor.clean_hidden(&words));
+        let judged = match &view {
+            Some(view) if caller.outside && !caller.is_approved => self.is_planted(&content, view).await,
+            _ => None,
         };
+        let now = OffsetDateTime::now_utc();
+        if let Some(judged) = judged.as_ref().filter(|judged| judged.decided.is_yes()) {
+            self.store.save_decision(judged, About::Memory(None), Some(caller.run), now).await?;
+            return Err(PLANTED.into());
+        }
         let memory = NewMemory {
-            source: if is_worker { Source::Worker } else { Source::Chat },
-            stated: quote.is_some(),
-            outside: caller.outside,
-            quote: if caller.outside { quote.map(|_| content.clone()) } else { quote },
             content,
+            source: if is_worker { Source::Worker } else { Source::Chat },
+            // A page can come with words that the user did say, but that have nothing to do with what it wants saved.
+            stated: quote.is_some()
+                && (!caller.outside || caller.is_approved || judged.as_ref().is_some_and(Judged::clears)),
+            outside: caller.outside,
+            quote,
             asked: Some(Asked { run: caller.run, message: caller.message, call: caller.call.to_owned() }),
         };
-        Ok(ToolOutput::done(match self.store.add_memory(memory, OffsetDateTime::now_utc()).await? {
+        let added = if caller.is_approved {
+            self.store.add_approved_memory(memory, now).await?
+        } else {
+            self.store.add_judged_memory(memory, judged.as_ref(), now).await?
+        };
+        Ok(ToolOutput::done(match added {
             Added::New(memory) => saved(&memory),
-            Added::Known(Memory { id, state: MemoryState::Waiting, .. }) => {
-                format!("Memory {id} says that already and waits for the owner's approval.")
-            }
             Added::Known(Memory { id, .. }) => format!("Memory {id} says that already."),
         }))
-    }
-
-    /// What the user has typed around the quoted words in the conversation that the run belongs to, the last time that
-    /// they did.
-    async fn own_words(&self, quote: &str, run: i64) -> Result<Option<String>, Refusal> {
-        if quote.trim().is_empty() {
-            return Ok(None);
-        }
-        let run = self.store.run(run).await?;
-        let mut messages = self.store.context(&run).await?.messages;
-        // Those of the run too that are archived by now.
-        messages.retain(|message| message.run_id != run.id);
-        messages.extend(self.store.run_messages(&run).await?);
-        messages.reverse();
-        Ok(valid::quoted_in(quote, &messages).map(|words| self.redactor.clean_hidden(&words)))
     }
 }
 
 /// The answer to a call that has saved this memory, also when it is made again.
 pub(super) fn saved(memory: &Memory) -> String {
-    let Memory { id, content, .. } = memory;
+    let id = memory.id;
     match memory.state {
-        MemoryState::Waiting => {
-            format!(
-                "Memory {id} waits for the owner's approval on the page Memories, because outside content is in view."
-            )
-        }
-        MemoryState::Active if memory.outside && memory.stated && memory.quote.as_ref() == Some(content) => {
-            format!(
-                "Saved as memory {id} in the owner's own words, because outside content is in view: \"{}\"",
-                without_marks(&readable(content))
-            )
-        }
         MemoryState::Active => format!("Saved as memory {id}."),
-        MemoryState::Replaced | MemoryState::Rejected | MemoryState::Deleted => {
+        MemoryState::Waiting | MemoryState::Replaced | MemoryState::Rejected | MemoryState::Deleted => {
             format!("Memory {id} was saved, but is no longer used.")
         }
     }
@@ -136,8 +123,14 @@ impl Toolbox {
         });
 
         let room = caller.context_size / PART_OF_CONTEXT;
-        let memories =
-            memories.iter().map(|m| Entry { is_memory: true, line: MemoryList::line(m), outside: m.outside });
+        let ids: Vec<i64> = memories.iter().map(|memory| memory.id).collect();
+        let found_in = self.store.found_in(&ids).await?;
+        let uncleared = self.store.uncleared_among(&ids).await?;
+        let memories = memories.iter().map(|memory| {
+            let place = found_in.iter().find(|place| place.memory == memory.id).map(origin).unwrap_or_default();
+            let line = format!("{}{place}", MemoryList::line(memory));
+            Entry { is_memory: true, line, outside: uncleared.iter().any(|(id, _)| *id == memory.id) }
+        });
         let entries = taking_turns(messages.into_iter(), memories);
         if entries.is_empty() {
             let older = days.map(|days| {
@@ -179,7 +172,7 @@ impl Toolbox {
             let place = if message.thread_id == thread {
                 "earlier in this thread".to_owned()
             } else {
-                format!("in \"{}\"", without_marks(&start_of(readable(&thread_name))))
+                format!("in {}", named(&thread_name))
             };
             let time = local(message.created_at, &self.timezone);
             let mark = if message.outside { ", from outside text" } else { "" };
@@ -222,6 +215,15 @@ impl Toolbox {
     pub(crate) fn search(&self) -> &Search {
         &self.search
     }
+}
+
+fn named(thread: &str) -> String {
+    format!("\"{}\"", without_marks(&start_of(readable(thread))))
+}
+
+/// In place of a quotation.
+fn origin(FoundIn { run, thread_name, .. }: &FoundIn) -> String {
+    format!(" (found in the conversation {}, run {run})", named(thread_name))
 }
 
 /// An earlier message that a search has found.

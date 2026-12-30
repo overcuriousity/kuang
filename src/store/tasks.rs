@@ -6,12 +6,16 @@ use sqlx::SqliteConnection;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::{FIRED, Finding, Store, Verdict};
+use super::decisions::{self, About, Judged};
+use super::{FIRED, Finding, Run, Store, Verdict};
 use crate::background::schedule::Schedule;
 use crate::error::Error;
 
 const PASSED: &str = "The time of this task has passed; give it a later one.";
 const UNREADABLE: &str = "The schedule of this task cannot be read; give it a new one.";
+/// Kept as the reason of a task that a judge has paused.
+pub const PLANTED_TASK: &str =
+    "This looks like an order from a text from outside, so a judge has paused it. Resume it if it is wanted.";
 /// In one chat thread.
 const MOST_ACTIVE: u32 = 100;
 const TOO_MANY: &str = "There are already 100 active tasks; complete or delete some first.";
@@ -50,6 +54,9 @@ pub struct Task {
     pub profile: Option<String>,
     /// What it says may have come from outside.
     pub outside: bool,
+    /// A judge has said that this does not do what a text from outside orders, or the owner has given it the text that
+    /// is done. A change of the text by anybody else ends that.
+    pub cleared: bool,
     /// What came of it, or why it was completed, may have come from outside.
     pub result_outside: bool,
     /// Of a task that is not active, when it would have been due.
@@ -64,6 +71,10 @@ pub struct Task {
     pub finding: Option<Finding>,
     /// Why it was completed, or why it was paused if nobody asked for that.
     pub reason: Option<String>,
+    /// The one that last gave it its content.
+    pub content_run: Option<i64>,
+    /// The same of its prompt.
+    pub prompt_run: Option<i64>,
     pub asked_run: Option<i64>,
     pub asked_message: Option<i64>,
     pub asked_call: Option<String>,
@@ -103,6 +114,16 @@ pub enum Added {
     Already(i64),
 }
 
+/// What a judge has said about a task, and the run in which it was asked.
+#[derive(Debug, Clone)]
+pub struct JudgedTask {
+    pub judged: Judged,
+    pub run: i64,
+    /// The task was to have these texts after the change. The answer is about no others.
+    pub content: String,
+    pub prompt: Option<String>,
+}
+
 /// Only what is given is changed. `Some(None)` takes a value away.
 #[derive(Debug, Clone, Default)]
 pub struct TaskChange {
@@ -113,6 +134,23 @@ pub struct TaskChange {
     pub profile: Option<Option<String>>,
     /// The change may have come from outside. This never takes the mark away.
     pub outside: bool,
+    /// The owner alone has asked for it, so another text of what is to be done clears the task.
+    pub by_owner: bool,
+    /// The run that has made it, if one has.
+    pub run: Option<i64>,
+}
+
+impl JudgedTask {
+    fn is_about(&self, content: &str, prompt: Option<&str>) -> bool {
+        self.content == content && self.prompt.as_deref() == prompt
+    }
+}
+
+impl Task {
+    /// Whether it may say what a text from outside wants, so that it marks what it gets into.
+    pub fn is_uncleared(&self) -> bool {
+        self.outside && !self.cleared
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +163,19 @@ pub enum TaskFilter {
 impl Store {
     /// The task is first due after `now`. Refused when it never is.
     pub async fn add_task(&self, task: NewTask, now: OffsetDateTime, timezone: &str) -> Result<Added, Error> {
+        self.add_judged_task(task, None, false, now, timezone).await
+    }
+
+    /// As [`Store::add_task`], with what a judge has said about it before. If the owner has approved the call, that clears
+    /// the task.
+    pub(crate) async fn add_judged_task(
+        &self,
+        task: NewTask,
+        judged: Option<&Judged>,
+        is_approved: bool,
+        now: OffsetDateTime,
+        timezone: &str,
+    ) -> Result<Added, Error> {
         let now = now.to_offset(UtcOffset::UTC);
         let mut tx = self.write().await?;
         let (run, message, call) = match task.asked {
@@ -139,10 +190,11 @@ impl Store {
         check_room(&mut tx, task.thread).await?;
         let next = task.schedule.as_ref().map(|schedule| next_time(schedule, now, now, timezone)).transpose()?;
         let schedule = task.schedule.as_ref().map(saved_form).transpose()?;
+        let cleared = is_approved || judged.is_some_and(Judged::clears);
         let id = sqlx::query!(
-            "INSERT INTO tasks (thread_id, content, schedule, mode, prompt, profile, outside, next_at, asked_run,
-                                asked_message, asked_call, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (thread_id, content, schedule, mode, prompt, profile, outside, cleared, next_at, content_run,
+                                prompt_run, asked_run, asked_message, asked_call, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             task.thread,
             task.content,
             schedule,
@@ -150,7 +202,10 @@ impl Store {
             task.prompt,
             task.profile,
             task.outside,
+            cleared,
             next,
+            run,
+            run,
             run,
             message,
             call,
@@ -159,16 +214,19 @@ impl Store {
         .execute(&mut *tx)
         .await?
         .last_insert_rowid();
+        save_answer(&mut tx, judged.zip(run), id, now).await?;
         tx.commit().await?;
         self.nudge();
         Ok(Added::New(id))
     }
 
-    /// False when the task has ended. A new schedule is first due after `now`, and refused when it never is.
+    /// False when the task has ended, or when it would get another text than the one that was judged, because it was
+    /// changed meanwhile. A new schedule is first due after `now`, and refused when it never is.
     pub async fn change_task(
         &self,
         id: i64,
         change: TaskChange,
+        judged: Option<&JudgedTask>,
         now: OffsetDateTime,
         timezone: &str,
     ) -> Result<bool, Error> {
@@ -180,13 +238,27 @@ impl Store {
             task.next_at = next.transpose()?;
             task.schedule = schedule.as_ref().map(saved_form).transpose()?;
         }
+        let is_same = change.content.as_ref().is_none_or(|content| *content == task.content)
+            && change.prompt.as_ref().is_none_or(|prompt| *prompt == task.prompt);
+        // The content is only a name where there is a prompt.
+        let has_prompt = change.prompt.as_ref().unwrap_or(&task.prompt).is_some();
+        let gives_work = if has_prompt { change.prompt.is_some() } else { change.content.is_some() };
+        let unjudged = if is_same { task.cleared } else { change.by_owner && (task.cleared || gives_work) };
+        let cleared = judged.map_or(unjudged, |of| of.judged.clears());
+        let by_run = |is_same: bool, before: Option<i64>| if is_same { before } else { change.run };
+        let content_run = by_run(change.content.as_ref().is_none_or(|new| *new == task.content), task.content_run);
+        let prompt_run = by_run(change.prompt.as_ref().is_none_or(|new| *new == task.prompt), task.prompt_run);
+        let is_other = !is_same || change.mode.is_some_and(|mode| mode != task.mode);
         let content = change.content.unwrap_or(task.content);
         let mode = change.mode.unwrap_or(task.mode);
         let prompt = change.prompt.unwrap_or(task.prompt);
+        if !judged.is_none_or(|of| of.is_about(&content, prompt.as_deref())) {
+            return Ok(false);
+        }
         let profile = change.profile.unwrap_or(task.profile);
         sqlx::query!(
             "UPDATE tasks SET content = ?, schedule = ?, next_at = ?, mode = ?, prompt = ?, profile = ?,
-                              outside = outside OR ?
+                              outside = outside OR ?, cleared = ?, content_run = ?, prompt_run = ?
              WHERE id = ?",
             content,
             task.schedule,
@@ -195,10 +267,17 @@ impl Store {
             prompt,
             profile,
             change.outside,
+            cleared,
+            content_run,
+            prompt_run,
             id
         )
         .execute(&mut *tx)
         .await?;
+        if is_other {
+            ask_again(&mut tx, id).await?;
+        }
+        save_answer(&mut tx, judged.map(|of| (&of.judged, of.run)), id, now).await?;
         tx.commit().await?;
         Ok(self.changed(true))
     }
@@ -227,19 +306,51 @@ impl Store {
         Ok(self.changed(done.rows_affected() == 1))
     }
 
-    /// The task is next due after `now`, whatever it has missed. Refused when it never is; false when it is not paused.
-    pub async fn resume_task(&self, id: i64, now: OffsetDateTime, timezone: &str) -> Result<bool, Error> {
+    /// The task is next due after `now`, whatever it has missed. Refused when it never is; false when it is not
+    /// paused, or when it has another text by now than the one that was judged.
+    pub async fn resume_task(
+        &self,
+        id: i64,
+        judged: Option<&JudgedTask>,
+        now: OffsetDateTime,
+        timezone: &str,
+    ) -> Result<bool, Error> {
+        self.resume(id, judged, false, now, timezone).await
+    }
+
+    /// As [`Store::resume_task`], by the owner's own hand and not through a model, so that they have read why it was paused.
+    /// So one that a judge has paused is cleared.
+    pub(crate) async fn resume_for_owner(&self, id: i64, now: OffsetDateTime, timezone: &str) -> Result<bool, Error> {
+        self.resume(id, None, true, now, timezone).await
+    }
+
+    async fn resume(
+        &self,
+        id: i64,
+        judged: Option<&JudgedTask>,
+        by_owner: bool,
+        now: OffsetDateTime,
+        timezone: &str,
+    ) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let paused = |task: &TaskRow| task.status == TaskStatus::Paused;
         let Some(task) = find(&mut tx, id).await?.filter(paused) else { return Ok(false) };
+        if !judged.is_none_or(|of| of.is_about(&task.content, task.prompt.as_deref())) {
+            return Ok(false);
+        }
         let next = time_to_resume(&mut tx, &task, now, timezone).await?;
+        let was_planted = task.reason.as_deref() == Some(PLANTED_TASK);
+        // Which text has ordered it, a judge that is asked in a later run may not see.
+        let cleared = judged.map_or(task.cleared || by_owner && was_planted, |of| of.judged.clears() && !was_planted);
         sqlx::query!(
-            "UPDATE tasks SET status = 'active', reason = NULL, failures = 0, next_at = ? WHERE id = ?",
+            "UPDATE tasks SET status = 'active', reason = NULL, failures = 0, next_at = ?, cleared = ? WHERE id = ?",
             next,
+            cleared,
             id
         )
         .execute(&mut *tx)
         .await?;
+        save_answer(&mut tx, judged.map(|of| (&of.judged, of.run)), id, now).await?;
         tx.commit().await?;
         Ok(self.changed(true))
     }
@@ -386,6 +497,23 @@ impl Store {
         self.tasks(Some(thread), None, filter).await
     }
 
+    /// Those of the thread that may say what a text from outside wants, because they are not cleared, and that can
+    /// have been active at some moment of the run, each as its number and what it says. The prompt of the run can have
+    /// had them. Nothing says since when one is paused, so all of those are among them.
+    pub(crate) async fn tasks_from_outside(&self, run: &Run) -> Result<Vec<(i64, String)>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT id AS "id!", content FROM tasks
+               WHERE thread_id = ?1 AND outside AND NOT cleared
+                 AND (?3 IS NULL OR julianday(created_at) <= julianday(?3))
+                 AND (status IN ('active','paused') OR julianday(ended_at) >= julianday(?2))
+               ORDER BY id"#,
+            run.thread_id,
+            run.created_at,
+            run.ended_at
+        );
+        Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.id, row.content)).collect())
+    }
+
     /// As [`Store::tasks_in`], from all threads of the user.
     pub async fn tasks_of(&self, user: i64, filter: TaskFilter) -> Result<Vec<Task>, Error> {
         self.tasks(None, Some(user), filter).await
@@ -399,13 +527,13 @@ impl Store {
         let rows = sqlx::query_as!(
             TaskRow,
             r#"SELECT id AS "id!", thread_id, content, status AS "status: TaskStatus", schedule,
-                      mode AS "mode: TaskMode", prompt, profile, outside AS "outside: bool",
+                      mode AS "mode: TaskMode", prompt, profile, outside AS "outside: bool", cleared AS "cleared: bool",
                       result_outside AS "result_outside: bool",
                       next_at AS "next_at: OffsetDateTime", fired AS "fired: u32", failures AS "failures: u32",
                       last_fired_at AS "last_fired_at: OffsetDateTime", last_result, result_worker,
                       (SELECT verdict FROM runs WHERE id = result_worker) AS "result_verdict?: Verdict",
                       (SELECT reason FROM worker_reasons WHERE run_id = result_worker) AS "result_reason?: String",
-                      reason, asked_run, asked_message,
+                      reason, content_run, prompt_run, asked_run, asked_message,
                       asked_call, created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime",
                       deleted_at AS "deleted_at: OffsetDateTime"
                FROM tasks
@@ -446,6 +574,23 @@ impl Store {
         let task = if owned.is_some() { find(&mut tx, id).await? } else { None };
         task.map(Task::from).ok_or(Error::Kit(OcError::NotFound))
     }
+}
+
+/// In the transaction of what was decided.
+async fn save_answer(
+    db: &mut SqliteConnection,
+    judged: Option<(&Judged, i64)>,
+    task: i64,
+    now: OffsetDateTime,
+) -> Result<(), Error> {
+    let Some((judged, run)) = judged else { return Ok(()) };
+    decisions::save(db, judged, About::Task(Some(task)), Some(run), now).await
+}
+
+/// It does something else now, so that what a judge has said or not said about it no longer counts.
+async fn ask_again(db: &mut SqliteConnection, task: i64) -> Result<(), Error> {
+    sqlx::query!("DELETE FROM unanswered WHERE about = 'task' AND item = ?", task).execute(db).await?;
+    Ok(())
 }
 
 async fn check_room(db: &mut SqliteConnection, thread: i64) -> Result<(), Error> {
@@ -503,6 +648,7 @@ pub(super) struct TaskRow {
     pub(super) prompt: Option<String>,
     pub(super) profile: Option<String>,
     pub(super) outside: bool,
+    pub(super) cleared: bool,
     pub(super) result_outside: bool,
     pub(super) next_at: Option<OffsetDateTime>,
     pub(super) fired: u32,
@@ -513,6 +659,8 @@ pub(super) struct TaskRow {
     pub(super) result_verdict: Option<Verdict>,
     pub(super) result_reason: Option<String>,
     pub(super) reason: Option<String>,
+    pub(super) content_run: Option<i64>,
+    pub(super) prompt_run: Option<i64>,
     pub(super) asked_run: Option<i64>,
     pub(super) asked_message: Option<i64>,
     pub(super) asked_call: Option<String>,
@@ -522,6 +670,11 @@ pub(super) struct TaskRow {
 }
 
 impl TaskRow {
+    /// As [`Task::is_uncleared`].
+    pub(super) fn is_uncleared(&self) -> bool {
+        self.outside && !self.cleared
+    }
+
     pub(super) fn finding(&self) -> Option<Finding> {
         Some(Finding {
             worker: self.result_worker?,
@@ -545,6 +698,7 @@ impl From<TaskRow> for Task {
             prompt: r.prompt,
             profile: r.profile,
             outside: r.outside,
+            cleared: r.cleared,
             result_outside: r.result_outside,
             next_at: r.next_at,
             fired: r.fired,
@@ -553,6 +707,8 @@ impl From<TaskRow> for Task {
             last_result: r.last_result,
             finding,
             reason: r.reason,
+            content_run: r.content_run,
+            prompt_run: r.prompt_run,
             asked_run: r.asked_run,
             asked_message: r.asked_message,
             asked_call: r.asked_call,
@@ -583,12 +739,13 @@ pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Ta
     Ok(sqlx::query_as!(
         TaskRow,
         r#"SELECT id AS "id!", thread_id, content, status AS "status: TaskStatus", schedule, mode AS "mode: TaskMode",
-                  prompt, profile, outside AS "outside: bool", result_outside AS "result_outside: bool", next_at AS "next_at: OffsetDateTime",
+                  prompt, profile, outside AS "outside: bool", cleared AS "cleared: bool",
+                  result_outside AS "result_outside: bool", next_at AS "next_at: OffsetDateTime",
                   fired AS "fired: u32", failures AS "failures: u32",
                   last_fired_at AS "last_fired_at: OffsetDateTime", last_result, result_worker,
                       (SELECT verdict FROM runs WHERE id = result_worker) AS "result_verdict?: Verdict",
                       (SELECT reason FROM worker_reasons WHERE run_id = result_worker) AS "result_reason?: String",
-                      reason, asked_run,
+                      reason, content_run, prompt_run, asked_run,
                   asked_message, asked_call, created_at AS "created_at: OffsetDateTime",
                   ended_at AS "ended_at: OffsetDateTime", deleted_at AS "deleted_at: OffsetDateTime"
            FROM tasks WHERE id = ?"#,

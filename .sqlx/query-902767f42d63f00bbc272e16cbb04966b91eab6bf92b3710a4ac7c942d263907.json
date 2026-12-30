@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT v.id AS \"id!\", EXISTS (\n                 SELECT 1 FROM changed c JOIN skill_versions o ON o.id = c.item\n                 WHERE c.kind = 'version' AND o.skill_id = v.skill_id\n                   AND o.summary = v.summary AND o.documentation = v.documentation\n                   AND c.change_id = (SELECT MAX(change_id) FROM changed WHERE kind = 'version' AND item = v.id)\n                   AND c.before ->> 'state' = 'approved' AND c.after ->> 'state' <> 'approved'\n               ) AS \"taken_back!: bool\"\n               FROM skill_versions v JOIN skills s ON s.id = v.skill_id\n               WHERE v.state = 'waiting' AND s.state = 'active' ORDER BY v.skill_id, 2 DESC, v.version LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "taken_back!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "902767f42d63f00bbc272e16cbb04966b91eab6bf92b3710a4ac7c942d263907"
+}

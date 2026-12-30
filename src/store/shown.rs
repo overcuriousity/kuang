@@ -1,5 +1,6 @@
 //! What the prompt of each run was given of memories and skills, so that it is the same after a restart.
 
+use sqlx::types::Json;
 use time::OffsetDateTime;
 
 use super::Store;
@@ -68,6 +69,88 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// Those of the memories these runs were given that are [uncleared](Store::uncleared_among). Also those that are no
+    /// longer active, because the runs have read them.
+    pub(crate) async fn uncleared_memories(&self, runs: &[i64]) -> Result<Vec<(i64, String)>, Error> {
+        let runs = Json(runs);
+        let shown = sqlx::query_scalar!(
+            "SELECT DISTINCT item FROM shown WHERE run_id IN (SELECT value FROM json_each(?)) AND kind = 'memory'",
+            runs
+        );
+        self.uncleared_among(&shown.fetch_all(&self.pool).await?).await
+    }
+
+    /// Those of these memories, each as its number and text, that may say what a text from outside wants: they have its
+    /// mark, no judge that was shown all such texts has said that it did not order them, and the owner has neither approved
+    /// nor edited them nor brought them back after a judge had rejected them, which takes reading them. One that a merge
+    /// has made is cleared too if all were that it was made of.
+    pub(crate) async fn uncleared_among(&self, memories: &[i64]) -> Result<Vec<(i64, String)>, Error> {
+        let memories = Json(memories);
+        let rows = sqlx::query!(
+            r#"WITH RECURSIVE origin(memory, item) AS (
+                 SELECT value, value FROM json_each(?)
+                 WHERE NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = value)
+                 UNION
+                 SELECT o.memory, part.item FROM origin o
+                 JOIN changed made ON made.kind = 'memory' AND made.item = o.item AND made.before IS NULL
+                 JOIN changes c ON c.id = made.change_id AND c.what = 'merged'
+                 JOIN changed part ON part.change_id = c.id AND part.kind = 'memory' AND part.item <> o.item
+                 WHERE NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = part.item))
+               SELECT m.id AS "id!", m.content FROM memories m
+               WHERE m.outside AND m.id IN (
+                 SELECT o.memory FROM origin o JOIN memories source ON source.id = o.item
+                 WHERE source.outside AND source.source <> 'merge')
+               ORDER BY m.id"#,
+            memories
+        );
+        Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.id, row.content)).collect())
+    }
+
+    /// Those of these versions of skills that may say what a text from outside wants, as the view `uncleared_versions`
+    /// has them.
+    pub(crate) async fn uncleared_versions_among(&self, versions: &[i64]) -> Result<Vec<i64>, Error> {
+        let versions = Json(versions);
+        Ok(sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM uncleared_versions WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id"#,
+            versions
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Those uncleared versions that these runs had in their list or have read, each as the name of its skill and what the
+    /// runs know of it.
+    pub(crate) async fn uncleared_versions_of(&self, runs: &[i64]) -> Result<Vec<(String, String)>, Error> {
+        let runs = Json(runs);
+        let rows = sqlx::query!(
+            r#"WITH these(id) AS (SELECT value FROM json_each(?)),
+                    given(version, was_read) AS (
+                      SELECT version_id, FALSE FROM shown WHERE kind = 'skill' AND run_id IN these
+                      UNION ALL SELECT version_id, TRUE FROM skill_reads WHERE run_id IN these)
+               SELECT s.name AS "name!", v.summary AS "summary!", v.documentation AS "documentation!",
+                      MAX(g.was_read) AS "was_read!: bool"
+               FROM given g JOIN skill_versions v ON v.id = g.version JOIN skills s ON s.id = v.skill_id
+               WHERE v.id IN (SELECT id FROM uncleared_versions) GROUP BY v.id ORDER BY v.id"#,
+            runs
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let known = |documentation: String, was_read: bool| if was_read { documentation } else { String::new() };
+        let text = |summary: String, rest: String| format!("{summary}\n{rest}").trim_end().to_owned();
+        Ok(rows.into_iter().map(|row| (row.name, text(row.summary, known(row.documentation, row.was_read)))).collect())
+    }
+
+    /// What all tasks and memories say that have the mark `outside`, also those that are cleared or deleted: a call that
+    /// is written there is a quotation all the same.
+    pub(crate) async fn marked_texts(&self) -> Result<Vec<String>, Error> {
+        let rows = sqlx::query_scalar!(
+            r#"SELECT content AS "text!" FROM tasks WHERE outside
+               UNION SELECT prompt FROM tasks WHERE outside AND prompt IS NOT NULL
+               UNION SELECT content FROM memories WHERE outside"#
+        );
+        Ok(rows.fetch_all(&self.pool).await?)
     }
 
     /// The skills that the run was given, in their order, each with the version and the rate that it had then. What

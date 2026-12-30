@@ -186,14 +186,10 @@ async fn every_route_is_in_the_openapi_document() {
             "POST /api/v1/connections/outbox/{id}/retry",
             "POST /api/v1/connections/verification/{id}",
             "POST /api/v1/memories",
-            "POST /api/v1/memories/{id}/approve",
-            "POST /api/v1/memories/{id}/reject",
             "POST /api/v1/memories/{id}/restore",
             "POST /api/v1/runs/{id}/cancel",
             "POST /api/v1/skills",
             "POST /api/v1/skills/{name}/restore",
-            "POST /api/v1/skills/{name}/versions/{version}/approve",
-            "POST /api/v1/skills/{name}/versions/{version}/reject",
             "POST /api/v1/skills/{name}/versions/{version}/use",
             "POST /api/v1/steps/{id}/decision",
             "POST /api/v1/tasks/{id}/complete",
@@ -968,7 +964,7 @@ async fn hand_over(a: &App, user: i64) {
 #[tokio::test]
 async fn the_status_says_which_checks_are_on() {
     for (correct, line) in [(true, "of answers only"), (false, "of answers only, without corrections")] {
-        let checks = Checks { answers: true, workers: false, correct };
+        let checks = Checks { answers: true, workers: false, correct, learned: false };
         let a = app_with(OcConfig::default(), |s| s.checks = checks).await;
         let token = token(&a, "alice").await;
         let status = json(get(&a, "/api/v1/status", &token).await).await;

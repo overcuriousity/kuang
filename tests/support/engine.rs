@@ -20,7 +20,7 @@ use kuang::tools::path::{Envelope, Event, Events, ToolPath};
 use kuang::tools::redact::Redactor;
 use oc_kit::config::Secret;
 use oc_kit::identity::users::{self, User};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::broadcast::Receiver;
 use tokio_util::sync::CancellationToken;
 
@@ -80,15 +80,16 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
     let store = store.store.clone();
     let redactor = Redactor::new([KEY.to_owned()]);
     let search = Arc::new(Search::new(store.clone(), &settings.owner, embedder(settings)));
-    let tools =
-        Toolbox::new(store.clone(), search.clone(), place.sandbox.clone(), files(place), settings, redactor.clone());
-    let path = ToolPath::new(store.clone(), tools, settings.clone().into(), redactor.clone(), events.clone());
     let backends: Vec<_> = settings.backends.iter().map(|b| Arc::new(NamedBackend::new(b).unwrap())).collect();
     let pool = |names: &[String]| {
         let named = |name: &String| backends.iter().find(|b| b.config.name == *name).unwrap().clone();
         Pool::new(names.iter().map(named).collect())
     };
     let data = place.workspace.parent().unwrap();
+    let decider = super::decider(settings, pool(settings.roles.for_checks()), data, &store);
+    let sandbox = place.sandbox.clone();
+    let tools = Toolbox::new(store.clone(), search.clone(), sandbox, files(place), settings, redactor.clone(), decider);
+    let path = ToolPath::new(store.clone(), tools, settings.clone().into(), redactor.clone(), events.clone());
     Engine::new(EngineParts {
         judges: Judges::new(data, settings, store.clone(), redactor.clone()).unwrap(),
         judging: pool(&settings.roles.checks),
@@ -138,6 +139,8 @@ impl Fixture {
         let backends: Vec<_> = self.settings.backends.iter().map(|b| Arc::new(NamedBackend::new(b).unwrap())).collect();
         let asked = self.settings.roles.for_memory();
         let remembering = backends.iter().filter(|backend| asked.contains(&backend.config.name)).cloned().collect();
+        let remembering = Pool::new(remembering);
+        let data = self.place.workspace.parent().unwrap();
         Service::new(ServiceParts {
             store: self.store.store.clone(),
             files: files(&self.place),
@@ -148,7 +151,8 @@ impl Fixture {
             backends,
             embedder: embedder(&self.settings),
             transcriber: self.transcriber(),
-            remembering: Pool::new(remembering),
+            decider: super::decider(&self.settings, remembering.clone(), data, &self.store.store),
+            remembering,
             redactor: Redactor::new([KEY.to_owned()]),
             shell: self.place.sandbox.shell_available().map_err(|reason| reason.to_string()),
             supervised: self.supervised,
@@ -350,4 +354,23 @@ pub fn reply(sent: Sent) -> String {
 pub fn failed(run: &Run) -> &str {
     assert_eq!(run.status, RunStatus::Failed);
     run.error.as_deref().unwrap()
+}
+
+/// Has a server of its own as the judge, which answers every question with this. Nothing is an answer that nobody can use.
+pub async fn judged_by(answer: Option<&'static str>) -> (Fixture, ModelServer) {
+    let judge = ModelServer::start().await;
+    judge.follow_with(move |request| {
+        let answers = request["response_format"]["json_schema"]["schema"]["properties"].as_object().unwrap();
+        let answers: Value = answers.keys().map(|name| (name.clone(), answer.into())).collect::<Map<_, _>>().into();
+        (Duration::ZERO, Reply::Text(answers.to_string()))
+    });
+    let url = judge.url();
+    let f = engine_with(|settings| {
+        let mut backend = settings.backends[0].clone();
+        (backend.name, backend.model, backend.base_url) = ("judge".into(), "small".into(), Some(url));
+        settings.backends.push(backend);
+        settings.roles.checks = vec!["judge".into()];
+    })
+    .await;
+    (f, judge)
 }

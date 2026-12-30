@@ -16,6 +16,7 @@ use super::draft::{DraftParts, Drafts};
 use super::embed::{Embedder, sentence};
 use super::harvest::{Harvest, HarvestParts};
 use super::merge::{MergeParts, Merges};
+use super::unjudged::{Unjudged, UnjudgedParts};
 use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
 use crate::error::Error;
@@ -143,7 +144,19 @@ pub(crate) fn kinds(settings: &Settings) -> Vec<Indexed> {
 pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
     let ServiceParts { store, settings, embedder, .. } = parts;
     let kinds = kinds(settings);
-    let mut jobs = Vec::new();
+    // First, so that the others find all of it in its place.
+    let mut jobs = vec![boxed(LeftWaiting::new(store.clone()))];
+    if settings.checks.learned {
+        jobs.push(boxed(Unjudged::new(UnjudgedParts {
+            store: store.clone(),
+            decider: parts.decider.clone(),
+            redactor: parts.redactor.clone(),
+            engine: parts.engine.clone(),
+            timezone: settings.timezone.clone(),
+            memories: settings.memory.enabled,
+            skills: settings.skills.enabled,
+        })));
+    }
     if kinds.contains(&Indexed::Message) {
         jobs.push(boxed(Messages::new(store.clone(), &settings.owner)));
     }
@@ -160,6 +173,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             store: store.clone(),
             owner: settings.owner.trim().to_owned(),
             backends: parts.remembering.clone(),
+            decider: parts.decider.clone(),
             prompt: parts.prompts.harvest.clone(),
             redactor: parts.redactor.clone(),
         })));
@@ -169,6 +183,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             store: store.clone(),
             embedder: embedder.clone(),
             backends: parts.remembering.clone(),
+            decider: parts.decider.clone(),
             prompt: parts.prompts.merge.clone(),
             redactor: parts.redactor.clone(),
         })));
@@ -180,6 +195,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             embedder: embedder.clone(),
             doubts,
             backends: parts.remembering.clone(),
+            decider: parts.decider.clone(),
             prompt: parts.prompts.draft.clone(),
             redactor: parts.redactor.clone(),
         })));
@@ -356,6 +372,30 @@ impl Turn {
                 pause
             }
         }
+    }
+}
+
+/// Puts in use what still waits for the owner's approval from before an update. Nothing is made like that any more, and
+/// undoing does not make it wait again, so each is taken up once.
+pub struct LeftWaiting {
+    store: Store,
+}
+
+impl LeftWaiting {
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+impl Job for LeftWaiting {
+    fn name(&self) -> &'static str {
+        "left waiting"
+    }
+
+    /// All in one turn, because the other jobs are to come after it.
+    async fn next(&self, now: OffsetDateTime) -> Result<Did, Error> {
+        while self.store.use_waiting_memory(now).await? || self.store.use_waiting_version(now).await? {}
+        Ok(Did::Nothing)
     }
 }
 

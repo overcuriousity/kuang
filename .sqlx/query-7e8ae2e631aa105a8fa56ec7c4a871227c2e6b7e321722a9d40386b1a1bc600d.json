@@ -1,0 +1,52 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!: i64\", aim AS \"aim!: String\", task_id AS \"task: i64\",\n                      ended_at AS \"ended_at!: OffsetDateTime\"\n               FROM confirmed_runs\n               WHERE username = ?1 COLLATE NOCASE AND id <= ?2 AND julianday(ended_at) >= julianday(?3)\n               ORDER BY id DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "aim!: String",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "name": "task: i64",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "ended_at!: OffsetDateTime",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "ended_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "7e8ae2e631aa105a8fa56ec7c4a871227c2e6b7e321722a9d40386b1a1bc600d"
+}

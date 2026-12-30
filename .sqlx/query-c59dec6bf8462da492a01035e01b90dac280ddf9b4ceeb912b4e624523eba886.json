@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE drafts SET status = ?, version_id = ?, backend = COALESCE(?, backend), tokens = tokens + ?,\n                               tries = ?, again_at = ?,\n                               -- `drafts_of_day`: the day of the last answer, once there was one.\n                               created_at = CASE WHEN ? IS NULL AND backend IS NOT NULL THEN created_at ELSE ? END\n             WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": []
+  },
+  "hash": "c59dec6bf8462da492a01035e01b90dac280ddf9b4ceeb912b4e624523eba886"
+}

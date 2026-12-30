@@ -96,6 +96,8 @@ struct TaskView {
     next: Option<String>,
     mode: Option<&'static str>,
     outside: bool,
+    /// Of a call that has added it.
+    run: Option<i64>,
     prompt: Option<String>,
     profile: String,
     last: Option<String>,
@@ -366,6 +368,7 @@ impl TaskView {
                 TaskMode::AutonomousSilent => Some("done by a worker, which reports only failures"),
             },
             outside: task.outside,
+            run: task.asked_run,
             prompt: task.prompt,
             profile: task.profile.unwrap_or_else(|| DEFAULT_PROFILE.to_owned()),
             last: task.last_fired_at.map(local),

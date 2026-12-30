@@ -70,7 +70,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// List the memories that wait for your approval and the active ones, or change them. For the owner only.
+    /// List, search or change the memories. For the owner only.
     Memory {
         #[command(subcommand)]
         action: Option<memory::Action>,

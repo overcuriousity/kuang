@@ -48,6 +48,16 @@ impl Engine {
         }
         let memories = if of_memories { store.shown_memories(run.id).await? } else { Vec::new() };
         let skills = if of_skills { store.shown_skills(run.id).await? } else { Vec::new() };
+        // The texts stay unmarked, as they are for any memory or skill. What the run writes is another matter: it can
+        // repeat one of these.
+        let from_outside: Vec<i64> =
+            skills.iter().filter_map(|skill| skill.current.as_ref()).filter(|of| of.outside).map(|of| of.id).collect();
+        if !run.outside
+            && (memories.iter().any(|memory| memory.outside) && !store.uncleared_memories(&[run.id]).await?.is_empty()
+                || !from_outside.is_empty() && !store.uncleared_versions_among(&from_outside).await?.is_empty())
+        {
+            store.mark_outside(run.id).await?;
+        }
         Ok((MemoryList::new(&memories), SkillList::new(skills)))
     }
 

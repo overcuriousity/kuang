@@ -1,7 +1,7 @@
 //! Makes one of two memories that say nearly the same: each new one is compared once with the one that is nearest to it by
-//! its meaning, and a model says whether both are needed.
+//! its meaning, and a judge says how the two relate. Without an answer both stay.
 //!
-//! Nothing from outside that the owner has not approved is in what the model reads, because both memories are active.
+//! Nothing is looked for in the texts to refuse a merge: both originals are kept, and each merge can be undone.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -10,37 +10,38 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
+use crate::checks::{Asked, Decider, Matter};
 use crate::error::Error;
 use crate::llm::Pool;
-use crate::memory::asking::{Answer, Asker, NO_ANSWER, Question, is_an_example};
-use crate::memory::details::Details;
+use crate::memory::asking::{Answer, Asker, Failure, LONGEST, NO_ANSWER, Question, is_an_example};
 use crate::memory::embed::Embedder;
 use crate::memory::librarian::{Did, Job, Planned};
 use crate::memory::search::similarity;
 use crate::memory::valid;
 use crate::store::Store;
 use crate::store::index::Indexed;
-use crate::store::memories::{Beside, Memory, MemoryState, Relation};
-use crate::tools::path::readable;
+use crate::store::memories::{Beside, JudgedPair, Memory, MemoryState, Relation};
+use crate::tools::path::{readable, without_marks};
 use crate::tools::redact::Redactor;
 
 /// Of a merged text, unless one of the two was longer.
 const MOST_CHARS: usize = 300;
 /// For the longest memory that there can be.
 const MAX_TOKENS: u32 = 2048;
-const END: &str = "How do they relate? Answer with JSON only.";
+const END: &str = "Write one sentence for both. Answer with JSON only.";
 const TOO_LONG: &str = "Two memories do not fit the model. Check context_size of its backend.";
 
 const FIRST_SAYS_ALL: &str = "first_says_all";
 const SECOND_SAYS_ALL: &str = "second_says_all";
 const BOTH_NEEDED: &str = "both_needed";
-const DIFFERENT: &str = "different";
 
 pub struct MergeParts {
     pub store: Store,
     pub embedder: Arc<Embedder>,
     pub backends: Pool,
-    /// The whole system prompt.
+    /// Asks the decision model first, if there is one, and then the same backends.
+    pub decider: Arc<Decider>,
+    /// The whole system prompt for the one sentence that takes the place of two.
     pub prompt: String,
     pub redactor: Redactor,
 }
@@ -54,7 +55,7 @@ pub struct Merges {
 enum Step {
     /// Nothing is near enough to it.
     Alone(i64),
-    /// The owner has stated both, so no answer would change anything, or has undone it when they were merged before.
+    /// The owner has undone it when they were merged before.
     Settled(Beside),
     Ask(Box<Pair>),
 }
@@ -92,78 +93,100 @@ impl Merges {
         if store.were_merged(older.id, newer.id).await? {
             return Ok(Some(Step::Settled(beside)));
         }
-        Ok(Some(match (older.stated, newer.stated) {
-            (true, true) => Step::Settled(beside),
-            (false, true) => Step::Ask(Box::new(Pair { first: newer, second: older, beside, tried })),
-            _ => Step::Ask(Box::new(Pair { first: older, second: newer, beside, tried })),
-        }))
+        let (first, second) = if newer.stated && !older.stated { (newer, older) } else { (older, newer) };
+        Ok(Some(Step::Ask(Box::new(Pair { first, second, beside, tried }))))
     }
 
     async fn ask(&self, pair: Box<Pair>, now: OffsetDateTime) -> Result<(), Error> {
         let started = Instant::now();
-        let MergeParts { store, backends, prompt, redactor, .. } = &self.parts;
+        let MergeParts { store, backends, decider, redactor, .. } = &self.parts;
         let Pair { first, second, beside, tried } = *pair;
         // As JSON, so that no text can end its quotation.
-        let shown = [&first, &second].map(|memory| readable(&redactor.clean_hidden(&memory.content)));
-        let text = format!("First: {}\nSecond: {}\n\n{END}", json!(shown[0]), json!(shown[1]));
-        let schema = schema();
-        let max_tokens = backends.longest_answer(MAX_TOKENS);
+        let [one, other] = [&first, &second].map(|memory| json!(readable(&redactor.clean_hidden(&memory.content))));
+        // The mark of what is from outside is with the memory, so what looks like one in its text is none.
+        let facts = without_marks(&format!("First: {one}\nSecond: {other}"));
         let asker = Asker { backends, redactor, too_long: TOO_LONG };
-        let asked = Question { system: prompt, text, schema: &schema, max_tokens, tried };
-        let Answer { object, backend, usage } = match asker.ask(asked).await? {
-            Ok(answer) => answer,
-            Err(failure) => {
-                if !tried {
-                    store.fail_comparison(beside, false, now + started.elapsed()).await?;
-                }
-                let counts = tried || asker.is_about_the_text(&failure).await;
-                self.give_up(beside, counts, &failure.sentence, now + started.elapsed()).await?;
-                return if counts { Ok(()) } else { Err(Error::Endpoint(failure.sentence)) };
-            }
-        };
-        let most_chars = [&first, &second].map(|memory| memory.content.chars().count()).into_iter().max();
-        let most_chars = most_chars.unwrap_or_default().max(MOST_CHARS);
-        let Some(relation) = object.and_then(|object| self.relation(&object, &shown, most_chars)) else {
-            return self.give_up(beside, true, NO_ANSWER, now + started.elapsed()).await;
-        };
-        let is_merged = store.merge(first.id, second.id, &relation, &beside.compared(), now).await?;
-        if !is_merged {
-            store.set_compared(beside).await?;
+        // Before the texts, because these may end the server, and then nobody could say whose fault it was.
+        if tried {
+            asker.is_there().await?;
         }
-        let (first, second, input, output) = (first.id, second.id, usage.input, usage.output);
-        tracing::info!(first, second, is_merged, backend, input, output, "two memories were compared");
+        let asked = [Asked { matter: Matter::Relation, about: "" }];
+        let Some(decided) = decider.ask(&facts, &asked, LONGEST).await.pop().flatten() else {
+            if !tried {
+                // Before the next request, which this can end in: then it is known that these texts have failed.
+                store.fail_comparison(beside, false, None, now + started.elapsed()).await?;
+                asker.is_there().await?;
+            }
+            return self.give_up(beside, NO_ANSWER, None, now + started.elapsed()).await;
+        };
+        let judged = decider.judged(decided);
+        let pair = (first.id, second.id);
+        let relation = match judged.decided.answer.as_str() {
+            FIRST_SAYS_ALL => Relation::FirstSaysAll,
+            SECOND_SAYS_ALL => Relation::SecondSaysAll,
+            BOTH_NEEDED => match self.sentence(&asker, facts, [&first, &second]).await? {
+                Ok(text) => text.map_or(Relation::Different, Relation::BothNeeded),
+                Err(failure) => {
+                    let judged = Some((&judged, pair));
+                    if !tried {
+                        store.fail_comparison(beside, false, judged, now + started.elapsed()).await?;
+                        if !asker.is_about_the_text(&failure).await {
+                            return Err(Error::Endpoint(failure.sentence));
+                        }
+                    }
+                    return self.give_up(beside, &failure.sentence, judged, now + started.elapsed()).await;
+                }
+            },
+            _ => Relation::Different,
+        };
+        let is_merged = store.merge(first.id, second.id, &relation, Some(&judged), &beside.compared(), now).await?;
+        if !is_merged {
+            store.set_compared(beside, Some((&judged, pair)), now).await?;
+        }
+        let (first, second) = pair;
+        tracing::info!(first, second, answer = judged.decided.answer, is_merged, "two memories were compared");
         Ok(())
     }
 
-    async fn give_up(&self, beside: Beside, counts: bool, why: &str, now: OffsetDateTime) -> Result<(), Error> {
-        tracing::warn!(memory = beside.memory, nearest = beside.nearest, why, "two memories were not compared");
-        self.parts.store.fail_comparison(beside, counts, now).await
-    }
-
-    /// Nothing if the answer has not the form that was asked for. One by which something would be invented or lost counts
-    /// as different, because two memories are better than a wrong one.
-    fn relation(&self, object: &Value, shown: &[String; 2], most_chars: usize) -> Option<Relation> {
-        let [first, second] = shown.each_ref().map(|text| Details::of(text));
-        let or_different = |is_sound: bool, relation| if is_sound { relation } else { Relation::Different };
-        Some(match object["relation"].as_str()? {
-            FIRST_SAYS_ALL => or_different(first.says_all_of(&second), Relation::FirstSaysAll),
-            SECOND_SAYS_ALL => or_different(second.says_all_of(&first), Relation::SecondSaysAll),
-            DIFFERENT => Relation::Different,
-            BOTH_NEEDED => {
-                let text = self.merged(object["text"].as_str()?, most_chars);
-                let text = text.filter(|text| Details::of(text).joins([&first, &second]));
-                text.map_or(Relation::Different, Relation::BothNeeded)
-            }
-            _ => return None,
-        })
-    }
-
-    /// Nothing if the text is not fit to take the place of two memories.
-    fn merged(&self, text: &str, most_chars: usize) -> Option<String> {
+    /// One for both, which only a language model can write. Nothing if it wrote none that is fit to take their place.
+    async fn sentence(
+        &self,
+        asker: &Asker<'_>,
+        facts: String,
+        both: [&Memory; 2],
+    ) -> Result<Result<Option<String>, Failure>, Error> {
+        let MergeParts { backends, prompt, redactor, .. } = &self.parts;
+        let schema = schema();
+        let max_tokens = backends.longest_answer(MAX_TOKENS);
+        // The caller has made sure that the model is there.
+        let asked =
+            Question { system: prompt, text: format!("{facts}\n\n{END}"), schema: &schema, max_tokens, tried: false };
+        let Answer { object, backend, usage } = match asker.ask(asked).await? {
+            Ok(answer) => answer,
+            Err(failure) => return Ok(Err(failure)),
+        };
+        let (input, output) = (usage.input, usage.output);
+        tracing::debug!(backend, input, output, "a sentence for two memories was asked for");
+        let longest = both.map(|memory| memory.content.chars().count()).into_iter().max().unwrap_or_default();
         // Reading the JSON can have uncovered a secret that was written with escapes.
-        let text = valid::memory(&self.parts.redactor.clean_hidden(text));
-        let text = text.inspect_err(|why| tracing::debug!(why, "a merged text is not saved")).ok()?;
-        (text.chars().count() <= most_chars && !is_an_example(&self.parts.prompt, &text)).then_some(text)
+        let text = object.map(|object| redactor.clean_hidden(object["text"].as_str().unwrap_or_default()));
+        let text = text.and_then(|text| {
+            valid::memory(&text).inspect_err(|why| tracing::debug!(why, "a merged text is not saved")).ok()
+        });
+        let is_fit = |text: &String| text.chars().count() <= longest.max(MOST_CHARS) && !is_an_example(prompt, text);
+        Ok(Ok(text.filter(is_fit)))
+    }
+
+    /// That counts, because the model answers to something else.
+    async fn give_up(
+        &self,
+        beside: Beside,
+        why: &str,
+        judged: Option<JudgedPair<'_>>,
+        now: OffsetDateTime,
+    ) -> Result<(), Error> {
+        tracing::warn!(memory = beside.memory, nearest = beside.nearest, why, "two memories were not compared");
+        self.parts.store.fail_comparison(beside, true, judged, now).await
     }
 }
 
@@ -187,7 +210,7 @@ impl Job for Merges {
         match step {
             None => return Ok(Did::Nothing),
             Some(Step::Alone(memory)) => self.parts.store.set_alone(memory).await?,
-            Some(Step::Settled(beside)) => self.parts.store.set_compared(beside).await?,
+            Some(Step::Settled(beside)) => self.parts.store.set_compared(beside, None, now).await?,
             Some(Step::Ask(pair)) => self.ask(pair, now).await?,
         }
         Ok(Did::Something)
@@ -207,10 +230,7 @@ fn nearest(of: i64, vectors: &[(i64, Vec<f32>)], least: f32) -> Option<i64> {
 
 fn schema() -> Value {
     json!({
-        "type": "object", "required": ["relation", "text"], "additionalProperties": false,
-        "properties": {
-            "relation": {"type": "string", "enum": [FIRST_SAYS_ALL, SECOND_SAYS_ALL, BOTH_NEEDED, DIFFERENT]},
-            "text": {"type": "string"},
-        },
+        "type": "object", "required": ["text"], "additionalProperties": false,
+        "properties": {"text": {"type": "string"}},
     })
 }

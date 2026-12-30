@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", EXISTS (\n                 SELECT 1 FROM changed c JOIN memories m ON m.id = c.item\n                 WHERE c.kind = 'memory' AND m.sameness = w.sameness\n                   AND c.change_id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = w.id)\n                   AND c.before ->> 'state' = 'active' AND c.after ->> 'state' <> 'active'\n               ) AS \"taken_back!: bool\"\n               FROM memories w WHERE state = 'waiting' ORDER BY id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "taken_back!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "6f23e7e902b4f9da9d5953eb52bf3aea8bb395ebb7022f139c4e44f7b1bcd6e0"
+}

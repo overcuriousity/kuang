@@ -2,7 +2,6 @@ pub mod account;
 mod chat;
 mod checks;
 mod connections;
-mod diff;
 pub mod errors;
 pub(crate) mod files;
 mod learned;

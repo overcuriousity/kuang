@@ -609,6 +609,11 @@ impl Store {
 
     /// The probability from which on an answer of this decision model counts, if one was measured for this wording.
     pub async fn threshold(&self, model: &str, question: Question, wording: &str) -> Result<Option<f64>, Error> {
+        self.threshold_of(model, question.as_str(), wording).await
+    }
+
+    /// As [`Store::threshold`], for a question by its name, which can also be a [`crate::checks::Matter`].
+    pub(crate) async fn threshold_of(&self, model: &str, question: &str, wording: &str) -> Result<Option<f64>, Error> {
         Ok(sqlx::query_scalar!(
             "SELECT value FROM thresholds WHERE model = ? AND question = ? AND wording = ?",
             model,

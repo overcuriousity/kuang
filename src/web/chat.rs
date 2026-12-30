@@ -58,8 +58,8 @@ struct Chat {
     connections: bool,
     /// Some answers are checked, and this user may see how.
     checks: bool,
-    memories: Option<Entry>,
-    skills: Option<Entry>,
+    memories: bool,
+    skills: bool,
     settings: SettingsForm,
     turns: Html,
     workers: Html,
@@ -70,11 +70,6 @@ struct Chat {
     text: String,
     /// False for a page of older messages, where nothing happens any more.
     live: bool,
-}
-
-/// Of the navigation. Nothing leads to what is off and empty.
-struct Entry {
-    waiting: u32,
 }
 
 /// What a page says about the message that was just sent.
@@ -225,12 +220,12 @@ async fn page(st: &AppState, ctx: &Ctx, id: i64, before: Option<i64>, outcome: O
         (thread, is_unread)
     });
     let owner = st.service.is_owner(user);
-    let (mut memories, mut skills) = (None, None);
+    // Nothing leads to what is off and empty.
+    let (mut memories, mut skills) = (false, false);
     if owner {
-        let there = st.service.waiting(user).await?;
-        let entry = |is_there: bool, waiting: u32| is_there.then_some(Entry { waiting });
-        memories = entry(st.settings.memory.enabled || there.has_memories, there.memories);
-        skills = entry(st.settings.skills.enabled || there.has_skills, there.versions);
+        let there = st.service.has_learned(user).await?;
+        memories = st.settings.memory.enabled || there.memories;
+        skills = st.settings.skills.enabled || there.skills;
     }
     let body = Html::render(&Chat {
         memories,

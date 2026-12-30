@@ -173,7 +173,7 @@ pub struct Step {
     pub name: String,
     pub call_id: Option<String>,
     pub input: Value,
-    /// Why the owner is asked about the call whatever the settings say.
+    /// Who has led to a change of a task besides the owner, and what it does. Only if the owner is asked about it.
     pub why: Option<String>,
     pub output: Option<String>,
     pub backend: Option<String>,

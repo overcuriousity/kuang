@@ -1,6 +1,8 @@
 //! One question to the model of the role `memory` that is answered with a JSON object, and whether it was the fault of
 //! the text when it is not.
 
+use std::time::Duration;
+
 use serde_json::Value;
 
 use crate::engine::question;
@@ -11,6 +13,9 @@ use crate::store::Usage;
 use crate::tools::redact::Redactor;
 
 pub(super) const NO_ANSWER: &str = "The model gave no answer that can be used.";
+
+/// For judges that the librarian asks: as long as any other request of it may take, because nobody waits.
+pub(super) const LONGEST: Duration = Duration::from_secs(5 * 60);
 
 pub(super) struct Asker<'a> {
     pub(super) backends: &'a Pool,
@@ -49,7 +54,7 @@ impl Asker<'_> {
         let Question { system, text, schema, max_tokens, tried } = asked;
         // Before the text, because that may end the server, and then nobody could say whose fault it was.
         if tried {
-            self.probe().await.map_err(|error| Error::Endpoint(self.sentence(&error)))?;
+            self.is_there().await?;
         }
         let messages = [question(text)];
         let request = Request { system, messages: &messages, tools: &[], max_tokens, schema: Some(schema) };
@@ -72,6 +77,11 @@ impl Asker<'_> {
             LlmError::ContextTooLarge => self.too_long.to_owned(),
             _ => self.redactor.clean(&error.to_string()),
         }
+    }
+
+    /// An error if the model does not even answer a small request.
+    pub(super) async fn is_there(&self) -> Result<(), Error> {
+        self.probe().await.map_err(|error| Error::Endpoint(self.sentence(&error)))
     }
 
     /// A small request that every model can answer.

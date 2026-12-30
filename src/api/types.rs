@@ -170,7 +170,7 @@ pub(super) enum EventKind {
     ApprovalNeeded {
         step: i64,
         line: String,
-        /// Why you are asked whatever the settings say.
+        /// Who has led to a change of a task besides you, and what it does.
         why: Option<String>,
     },
     /// A saved message of the model, which takes the place of the text before it.
@@ -307,7 +307,7 @@ pub(super) struct StepView {
     pub(super) call_id: Option<String>,
     /// In full, so that you see what you approve.
     pub(super) input: Value,
-    /// Why you are, or were, asked about the call whatever the settings say.
+    /// Who has led to a change of a task besides you, and what it does. Only if you are, or were, asked about it.
     pub(super) why: Option<String>,
     pub(super) output: Option<String>,
     pub(super) backend: Option<String>,
@@ -501,6 +501,8 @@ pub(super) struct TaskView {
     pub(super) profile: Option<String>,
     /// What it says may have come from elsewhere than you.
     pub(super) outside: bool,
+    /// The run that has added it. Nothing when you have.
+    pub(super) run: Option<i64>,
     /// What came of it, or why it was completed, may have come from elsewhere than you.
     pub(super) result_outside: bool,
     pub(super) fired: u32,
@@ -538,6 +540,7 @@ impl TaskView {
             ai_prompt: task.prompt,
             profile: task.profile,
             outside: task.outside,
+            run: task.asked_run,
             result_outside: task.result_outside,
             fired: task.fired,
             failures: task.failures,
@@ -596,7 +599,7 @@ pub(super) struct ApprovalView {
     pub(super) line: String,
     /// In full, so that you see what you approve.
     pub(super) input: Value,
-    /// Why you are asked whatever the settings say.
+    /// Who has led to a change of a task besides you, and what it does.
     pub(super) why: Option<String>,
 }
 
@@ -762,7 +765,7 @@ pub(super) struct ChecksView {
 }
 
 impl From<Checks> for ChecksView {
-    fn from(Checks { answers, workers, correct }: Checks) -> Self {
+    fn from(Checks { answers, workers, correct, .. }: Checks) -> Self {
         Self { answers, workers, correct }
     }
 }

@@ -225,11 +225,6 @@ section > .kg-reply h3 { font-size: inherit; }
 .kg-emoji { display: grid; grid-template-columns: repeat(auto-fit, minmax(4.5rem, 1fr)); gap: var(--space-2); margin: 0; padding: 0; list-style: none; text-align: center; font-size: var(--text-micro); }
 .kg-emoji > li { display: flex; flex-direction: column; align-items: center; gap: var(--space-1); min-width: 0; overflow-wrap: anywhere; }
 .kg-emoji > li > span { font-size: 2rem; line-height: 1.25; }
-.kg-waits { float: right; color: var(--color-warning); font-weight: 500; }
-/* Each changed line also begins with a sign. */
-.kg-diff > :is(ins, del) { text-decoration: none; }
-.kg-diff > ins { color: var(--color-success); }
-.kg-diff > del { color: var(--color-danger); }
 .oc-notice > form { margin-left: auto; }
 .oc-notice > form + form { margin-left: 0; }
 .kg-add > form { padding: var(--space-3) 0; }

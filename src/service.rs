@@ -18,7 +18,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::background::keeper::{Keeper, KeeperParts};
 use crate::channels::{Channel, ChannelName, State};
-use crate::checks::DecisionModel;
+use crate::checks::{Decider, DecisionModel};
 use crate::commands::{self, Command, Input, TaskAction};
 use crate::config::{Checks, Settings};
 use crate::engine::prompt::{Prompts, WorkerTexts};
@@ -38,7 +38,7 @@ use crate::store::{
 };
 use crate::tools::path::{DECLINED, Envelope, marked};
 use crate::tools::redact::Redactor;
-use crate::tools::tasks::{self, Act};
+use crate::tools::tasks::{self, Act, By};
 use crate::tools::workers;
 
 pub(crate) use self::channels::{MOST_STRANGERS, Why};
@@ -129,6 +129,8 @@ pub struct ServiceParts {
     pub transcriber: Option<Transcriber>,
     /// Those that the librarian asks: the ones of the role `memory`, or of `base` if that has none.
     pub remembering: Pool,
+    /// Asks the same ones.
+    pub decider: Arc<Decider>,
     pub redactor: Redactor,
     pub shell: Result<(), String>,
     /// Something starts the server again when it ends with a failure.
@@ -448,7 +450,7 @@ impl Service {
             TaskAction::Complete => Act::Complete(COMPLETED.to_owned()),
             TaskAction::Delete => Act::Delete,
         };
-        let done = engine.toolbox().apply(&task, act, false, OffsetDateTime::now_utc()).await?;
+        let done = engine.toolbox().apply(&task, act, By::Owner, None, None, OffsetDateTime::now_utc()).await?;
         engine.send_background(task.thread_id);
         Ok(done.text)
     }

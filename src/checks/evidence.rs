@@ -106,7 +106,7 @@ pub fn evidence(
     Evidence(parts.into_iter().map(|(label, body)| Part { label: label.to_owned(), body }).collect())
 }
 
-/// What a model is given that is to learn from several runs: the lines about what is there already, then of each run what
+/// What a model is given that is to learn from one run or several: the lines about what is there already, then of each run what
 /// it was for and its calls, and last what is asked. No judge is given this, so it is no concern of [`FORM`].
 pub(crate) fn experience(
     known: Vec<String>,
@@ -131,6 +131,39 @@ pub(crate) fn experience(
     }
     parts.push(Part { label: "what to answer".to_owned(), body: Body::Written(asked.to_owned()) });
     Evidence(parts)
+}
+
+/// What a judge is given that says whether a skill is to be drafted from a piece of work. In the form of the examples in
+/// `evals/matters.jsonl`. `known` are the lines about the skills that are there, the nearest first, of which as many are
+/// shown as there is room for. `earlier` are those about work before that was like it.
+pub(crate) fn work(known: &[String], aim: &str, earlier: &[String], calls: &[Call], redactor: &Redactor) -> String {
+    /// Of each.
+    const EARLIER: usize = 300;
+    const KNOWN: usize = 4_000;
+    const AIM: usize = 2_000;
+    const CALLS: usize = 6_000;
+    let mut left = KNOWN;
+    let mut skills: Vec<String> = Vec::new();
+    for line in known {
+        let line = format!("- {}", without_marks(&flat(&redactor.clean(line))));
+        let taken = length(&line) + 1;
+        if taken > left {
+            break;
+        }
+        left -= taken;
+        skills.push(line);
+    }
+    let skills = if skills.is_empty() { "None.".to_owned() } else { skills.join("\n") };
+    let aim = Body::Written(redactor.clean(aim)).render(AIM);
+    let earlier: String = earlier
+        .iter()
+        .map(|line| format!("\n- {}", cut(&without_marks(&flat(&redactor.clean(line))), EARLIER)))
+        .collect();
+    let earlier = if earlier.is_empty() { earlier } else { format!("\n\nEarlier work that was like it:{earlier}") };
+    let calls = Body::Listed(calls.iter().map(|call| entry(call, true, redactor)).collect(), None).render(CALLS);
+    format!(
+        "The skills that are there:\n{skills}\n\nWhat the work was for:\n{aim}{earlier}\n\nThe tool calls:\n{calls}"
+    )
 }
 
 fn earlier_calls(run: &Run, conversation: &Conversation, redactor: &Redactor) -> Body {
@@ -322,6 +355,21 @@ fn without_middle(entries: &[Entry], room: usize) -> String {
 }
 
 impl Evidence {
+    /// A text in which marks are real, and what is asked about it, each with its number. Without secrets.
+    pub(super) fn with_items<'a>(text: &str, items: impl Iterator<Item = (usize, &'a str)>) -> Self {
+        let text = Part { label: "the text".to_owned(), body: Body::Marked(text.to_owned()) };
+        let item = |(number, item): (usize, &str)| Part {
+            label: format!("item {number}"),
+            body: Body::Written(item.to_owned()),
+        };
+        Self(std::iter::once(text).chain(items.map(item)).collect())
+    }
+
+    /// How many of the items are not whole in what [`Self::text`] has made of it.
+    pub(super) fn shortened_items(&self, text: &str) -> usize {
+        self.0.iter().skip(1).filter(|item| !text.contains(&item.body.render(usize::MAX))).count()
+    }
+
     /// From a text that was saved with a check. One without any label is an answer.
     pub fn read(text: &str) -> Self {
         #[expect(clippy::expect_used, reason = "the pattern is a constant that the tests use")]

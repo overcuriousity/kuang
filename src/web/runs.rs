@@ -81,7 +81,7 @@ struct StepView {
     backend: Option<String>,
     duration: Option<String>,
     input: Vec<(Html, Html)>,
-    /// Why the owner was asked whatever the settings say.
+    /// Who had led to a change of a task besides the owner, and what it does.
     why: Option<Html>,
     output: Option<(Html, CopyButton)>,
     check: Option<CheckView>,

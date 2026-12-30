@@ -52,7 +52,7 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 - The times are those of `app.timezone`, which is UTC until you set it.
 - If the server was off, a reminder comes late and says when it was due. Work that is more than a day late is left out.
 - A task whose worker fails five times in a row is paused, and Kuang tells you.
-- Kuang asks for your yes when a worker, a report or a text from elsewhere may be behind a task that a worker is to do. A task written after such a text is marked as one with text from a web page, a file or a command.
+- Tasks change without a question. After a text from elsewhere, a judge says first whether that text has ordered the work, and then nothing is changed. Without an answer they change. A task written after such a text is marked as one with text from a web page, a file or a command. If no judge has answered about it yet, one is asked in the background, and pauses the task if the text has ordered it. Kuang then tells you in its chat. A reminder is never paused for that. With `task = "ask"` under `[app.tools]`, Kuang asks you about every call.
 - A deleted task can be brought back on the Tasks page for 30 days.
 
 `/tasks` lists the tasks of a chat, and `/tasks pause 2` pauses one; `resume`, `complete` and `delete` work the same way. In the terminal, `kuang tasks` lists the active and the paused tasks of all chats; `--all` adds the completed ones, and `--json` is for scripts.
@@ -62,26 +62,25 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 Kuang keeps what will still be true later, in the same database as everything else:
 
 - **Memories**: facts about you, such as where you live or how you like your answers. Kuang saves them in the chat, and also looks for them in the background in conversations that have been quiet for a while. Each says where it came from.
-- **Skills**: how something is done, step by step. Kuang saves them in the chat, and suggests one once three pieces of work that were alike, with at least three tool calls each, were confirmed, by a check of a worker or by your `/good`.
+- **Skills**: how something is done, step by step. Kuang saves them in the chat, and writes one by itself after work with at least three tool calls that was confirmed, by a check of a worker or by your `/good`. A judge says first whether such work can come up again and whether there is a skill for it already.
 - **Your earlier messages** can be searched, by you and by Kuang.
 
 The pages Memories and Skills, linked from the chat, show all of it. You can add, edit and delete there, and take back each of the last changes with Undo. What you delete is no longer used, but stays in the database.
 
-Some things wait for your approval, and the chat page shows how many:
+Both are used at once, also a new version of a skill that you wrote. When Kuang wants to save one after it has read a web page, a file or the output of a command, a judge is asked first whether the text has ordered it, and then it is not saved. Without an answer it is saved, and its page says that it may come from such a text. A judge is then asked again in the background, also about what is from before the update, and takes it out of use if the text has ordered it. The log says "by a judge", and you can undo it. The judge is asked even if Kuang quotes you, because your words can be about something else. Kuang follows a skill step by step, so look at those that it has written. [SECURITY.md](SECURITY.md) says what can go wrong there, and how to be asked before anything is saved.
 
-- What Kuang writes after it has read a web page, a file or the output of a command. A page could otherwise tell it what to remember, and that would be in every later conversation. Your own words are saved at once.
-- Each skill that Kuang suggests by itself, and a new version of a skill that you wrote. A new version also waits if the one in use, or a skill that was read in the conversation, came from outside text. Kuang follows a skill step by step, so read it before you approve it.
+What waited for your approval before the update is put in use when the server starts: each memory, and the newest version of each skill. What you had taken back is rejected. The log of changes says "by the update", and each can be undone.
 
-In the terminal, `kuang memory` shows what waits and then the active memories, and `kuang skills` lists the skills. You approve by the number of what you have read:
+In the terminal, `kuang memory` lists the active memories and `kuang skills` the skills:
 
 ```sh
 kuang memory
-kuang memory approve 12
+kuang memory delete 12
 kuang skills show save-database
-kuang skills approve save-database 2
+kuang skills use save-database 1
 ```
 
-`kuang memory` also searches, adds and deletes; `kuang memory changes` lists the last changes, and `kuang memory undo 34` takes one back.
+`kuang memory` also searches and adds; `kuang memory changes` lists the last changes, and `kuang memory undo 34` takes one back.
 
 In a chat, `/memory` says how much there is, and `/rebuild-index` makes the search index again.
 
@@ -103,7 +102,7 @@ model = "embeddinggemma-300m"
 [app.memory]
 enabled = false   # or only harvest = false, to stop looking for facts in the background
 [app.skills]
-enabled = false   # or only draft = false, for the suggestions
+enabled = false   # or only draft = false, to stop writing skills in the background
 ```
 
 What is there stays, and you can still delete it.
@@ -115,7 +114,7 @@ A model can say that it has done what it has not. So a judge is asked about each
 - **Cost**: one more request to a model for nearly every answer and every worker, and at least two more for a correction. You read the answer before its check, but your next message waits for the end of the run: at most two minutes for a check, with the correction and its own check on top.
 - **Errors**: the judge is a model too, so it misses false claims and doubts true ones. How often is not known: it has not been measured with real models yet.
 - **Data**: the judge gets parts of the conversation. It is the model that also answers, unless `app.roles.checks` names another. What it was shown is saved with each check, so the database grows, and nothing deletes it yet.
-- `[app.checks]` turns the checks of answers and those of workers off. With `correct = false`, what they find is only marked, a repeated answer is left alone, and a worker is not sent back to its work.
+- `[app.checks]` turns the checks of answers and those of workers off. With `correct = false`, what they find is only marked, a repeated answer is left alone, and a worker is not sent back to its work. With `learned = false`, no judge is asked in the background about what was saved after a text from elsewhere.
 
 The Checks page, linked from the chat, lists what the judge has said. Mark there whether it was right, or how a worker really ended. A false alarm that you mark as wrong goes from the chat, and your marks are what the judges are measured by. The answers to guests are checked too, but are not on the page.
 
@@ -130,13 +129,15 @@ base_url = "http://127.0.0.1:8090/v1"
 model = "kev-4b"
 ```
 
-At first it is only asked beside the language model, which still decides. That is one more request for each check, with the same parts of the conversation. Once active, it decides a question only from a threshold on, which takes at least 50 examples of that question, 20 of them marked by you. For the objective of workers, it also takes at least five answers "not reached", with nine in ten of them right. This proposes thresholds, if the model separates the cases well enough, and saves them:
+It is asked first, about answers and workers and about what Kuang learns and plans, and its likeliest answer counts. The language model is only asked what it leaves open, or when it does not answer. With `active = false` the language model decides, and the answers of the decision model are only saved beside, so that you can compare them on the Checks page.
+
+Instead of the likeliest answer, a measured threshold can count: the probability from which on enough of its answers are right. It takes at least 50 examples of a question, 20 of them marked by you. For the objective of workers, it also takes at least five answers "not reached", with nine in ten of them right. This proposes thresholds, if the model separates the cases well enough, and saves them:
 
 ```sh
 kuang --config config.toml eval checks --judge decision --save
 ```
 
-Then add `active = true` and restart Kuang. Questions without a threshold stay with the language model. When the wording of a question changes, through a new version or a file of your own in `prompts/checks/` of the data directory, its threshold and your marks for it no longer count, and you have to mark again.
+They count at once. When the wording of a question changes, through a new version or a file of your own in `prompts/checks/` of the data directory, its threshold and your marks for it no longer count: the likeliest answer counts again until you have marked and measured anew.
 
 ### Measuring your models
 
@@ -148,7 +149,7 @@ kuang --config eval.toml eval tasks --checks both
 kuang --config eval.toml eval tasks --memory both
 ```
 
-The first counts how often each judge is right about the examples that come with Kuang, which a language model has written, and about the checks that you have marked. Where Kuang runs as a service, it prints the command that reaches the data of that.
+The first counts how often each judge is right about the examples that come with Kuang, which a language model has written, and about the checks that you have marked. Some of the examples are about what is worth learning, such as whether a fact is about you and will last; these questions have no thresholds. Where Kuang runs as a service, it prints the command that reaches the data of that.
 
 The second lets the model do nineteen small tasks, with and without checks, and counts how many it gets right. The third does the same with and without memories and skills; four of the tasks need memory, so they are expected to fail without. Your own memories are not used. Both need no data and do not run as root, so beside a service give them a configuration of your own, with a key that you can read:
 

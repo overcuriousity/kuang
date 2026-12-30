@@ -15,8 +15,8 @@ use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::sandbox::LEFT_RUNNING;
 use crate::store::{
-    NewMessage, Question, Role, Run, RunKind, RunStatus, STOPPED_WHILE_RUNNING, StepEnd, StepKind, StepStatus, Store,
-    ToolCall, Usage,
+    NewMessage, Question, Role, Run, RunKind, RunStatus, STOPPED_WHILE_RUNNING, Step, StepEnd, StepKind, StepStatus,
+    Store, ToolCall, Usage,
 };
 use crate::tools::args::{check_args, coerce_args, parse_args};
 use crate::tools::defs::{APPEND_MEMORY, RECALL, SEND_FILE, SKILL, TASK, ToolDef, WORKER_DELEGATION};
@@ -61,7 +61,7 @@ pub enum Event {
     ApprovalNeeded {
         step: i64,
         line: String,
-        /// Why the owner is asked whatever the settings say.
+        /// Who has led to it besides the owner, and what it does.
         why: Option<String>,
     },
     Reply {
@@ -226,9 +226,14 @@ impl ToolPath {
         // Only an open step can be this call's: some servers give the same id again in a later answer.
         let open = self.store.open_steps(run.id).await?;
         let earlier = open.iter().find(|s| s.kind == StepKind::Tool && s.call_id.as_deref() == Some(&id));
+        let mut is_approved = false;
         let approved = match earlier.map(|step| (step.id, step.status)) {
             None => None,
-            Some((id, StepStatus::Approved)) => Some(id),
+            Some((id, StepStatus::Approved)) => {
+                is_approved = true;
+                Some(id)
+            }
+            Some((id, StepStatus::Waiting)) if earlier.is_some_and(|step| self.needs_no_yes(step)) => Some(id),
             Some((_, StepStatus::Waiting)) => return Ok(Outcome::NeedsApproval),
             // It may be running or have run, so it is never run from here.
             Some(_) => return Err(Error::Impossible),
@@ -305,7 +310,7 @@ impl ToolPath {
         // A time such as `09:00` means what it meant when the owner was asked.
         let mut said_at = shown.map_or_else(OffsetDateTime::now_utc, |step| step.started_at);
         // The tool refuses an approved call with the same sentence.
-        let mut why = match self.needs_consent(run, scope, def, &args, said_at).await? {
+        let mut why = match self.told_to_owner(run, scope, def, &args, said_at).await? {
             Err(_) if approved.is_some() => Ok(None),
             why => why,
         };
@@ -315,7 +320,7 @@ impl ToolPath {
         if let Some(step) = outdated {
             // The new question is about the times as they are now, and the next yes is for those.
             said_at = OffsetDateTime::now_utc();
-            why = self.needs_consent(run, scope, def, &args, said_at).await?;
+            why = self.told_to_owner(run, scope, def, &args, said_at).await?;
             let end = ended(StepStatus::Failed, ASKED_ANEW.to_owned(), false, Duration::ZERO);
             if !self.store.end_step(step.id, end, Vec::new()).await? {
                 return Ok(Outcome::Cancelled);
@@ -334,12 +339,17 @@ impl ToolPath {
 
         let step = match approved {
             Some(step) => {
-                if !self.store.start_step(step).await? {
+                let has_started = if is_approved {
+                    self.store.start_step(step).await?
+                } else {
+                    self.store.start_waiting_step(step).await?
+                };
+                if !has_started {
                     return Ok(Outcome::Cancelled);
                 }
                 step
             }
-            None if why.is_some() || self.permission(&def.name) == Permission::Ask => {
+            None if self.permission(&def.name) == Permission::Ask => {
                 // Nobody could answer, and the run would wait for ever.
                 if !scope.owner {
                     self.store.reject_call(run.id, &name, &id, &input, NO_OWNER).await?;
@@ -357,7 +367,7 @@ impl ToolPath {
         let caller = {
             let outside = self.store.run(run.id).await?.outside;
             let context_size = self.settings.context_size(scope.backend.as_deref());
-            Caller { scope, outside, said_at, run: run.id, message, call: &id, context_size }
+            Caller { scope, outside, is_approved, said_at, run: run.id, message, call: &id, context_size }
         };
         let began = Instant::now();
         let output = self.tools.run(&def.name, &args, caller, cancel).await;
@@ -407,8 +417,8 @@ impl ToolPath {
         Ok(!since.iter().any(|(tool, given)| changes(tool, given) && (tool != name || given != input)))
     }
 
-    /// As [`Toolbox::needs_consent`], for a call of any tool.
-    async fn needs_consent(
+    /// What the owner is to be told of a call that the settings ask about, as [`Toolbox::told_to_owner`] gives it.
+    async fn told_to_owner(
         &self,
         run: &Run,
         scope: &Scope,
@@ -416,13 +426,18 @@ impl ToolPath {
         args: &Map<String, Value>,
         said_at: OffsetDateTime,
     ) -> Result<Result<Option<String>, String>, Error> {
-        if def.name != TASK {
+        if def.name != TASK || self.permission(&def.name) != Permission::Ask {
             return Ok(Ok(None));
         }
         // Read now, because an earlier call of the same answer may have brought outside content in.
         let now = self.store.run(run.id).await?;
-        let asks = self.permission(&def.name) == Permission::Ask;
-        Ok(self.tools.needs_consent(args, &now, scope, said_at, asks).await)
+        Ok(self.tools.told_to_owner(args, &now, scope, said_at).await.map(Some))
+    }
+
+    /// Whether this step waits for the owner, who is no longer to be asked: before an update some calls of `task` were
+    /// asked about whatever the settings said. Nobody has approved such a call, so it is then judged as any other.
+    pub(crate) fn needs_no_yes(&self, step: &Step) -> bool {
+        step.status == StepStatus::Waiting && step.name == TASK && self.permission(TASK) != Permission::Ask
     }
 
     fn permission(&self, name: &str) -> Permission {

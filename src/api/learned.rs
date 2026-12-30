@@ -12,9 +12,7 @@ use utoipa_axum::routes;
 
 use super::types::ErrorBody;
 use super::{Answer, ApiUser, Sends};
-use crate::service::learned::{
-    Logged, MemoryAction, MemoryDetail, MemoryQuery, SavedMemory, SkillAction, Touched, VersionAction, WaitingVersion,
-};
+use crate::service::learned::{Logged, MemoryAction, MemoryDetail, MemoryQuery, SavedMemory, SkillAction, Touched};
 use crate::state::AppState;
 use crate::store::changes::{Area, Kind, Source, Undone, What};
 use crate::store::memories::{Memory, MemoryState};
@@ -25,8 +23,6 @@ pub(super) fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(memories, add_memory))
         .routes(routes!(edit_memory, delete_memory))
-        .routes(routes!(approve_memory))
-        .routes(routes!(reject_memory))
         .routes(routes!(restore_memory))
         .routes(routes!(search))
         .routes(routes!(changes))
@@ -35,14 +31,11 @@ pub(super) fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(skill, edit_skill, delete_skill))
         .routes(routes!(restore_skill))
         .routes(routes!(use_version))
-        .routes(routes!(approve_version))
-        .routes(routes!(reject_version))
 }
 
 #[derive(Clone, Copy, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum StateOfMemories {
-    Waiting,
     Active,
     Replaced,
     Rejected,
@@ -53,7 +46,6 @@ pub(super) enum StateOfMemories {
 impl From<StateOfMemories> for Option<MemoryState> {
     fn from(state: StateOfMemories) -> Self {
         match state {
-            StateOfMemories::Waiting => Some(MemoryState::Waiting),
             StateOfMemories::Active => Some(MemoryState::Active),
             StateOfMemories::Replaced => Some(MemoryState::Replaced),
             StateOfMemories::Rejected => Some(MemoryState::Rejected),
@@ -83,9 +75,6 @@ struct MemoryView {
     stated: bool,
     /// It was written with content from elsewhere than you in view.
     outside: bool,
-    /// Why it waits for you, such as `because Kuang had text from a web page, a file or a command before it when it
-    /// wrote this`.
-    why: Option<String>,
     /// Your own words for it.
     quote: Option<String>,
     /// The run that has saved it. Of one that was found later in a conversation, the run in which you said it.
@@ -104,7 +93,6 @@ impl From<SavedMemory> for SavedView {
 impl From<Memory> for MemoryView {
     fn from(memory: Memory) -> Self {
         Self {
-            why: memory.why_it_waits().map(str::to_owned),
             id: memory.id,
             content: memory.content,
             state: memory.state,
@@ -123,10 +111,6 @@ impl From<Memory> for MemoryView {
 struct MemoriesView {
     /// Memory is off in the configuration: nothing is added, and Kuang is given none of these.
     off: bool,
-    /// Those that wait for your approval, at most 20. Only without parameters.
-    waiting: Vec<MemoryView>,
-    /// There are more that wait.
-    more_waiting: bool,
     memories: Vec<MemoryView>,
     /// There are older ones, which `before` gives.
     older: bool,
@@ -136,7 +120,7 @@ fn views(memories: Vec<MemoryDetail>) -> Vec<MemoryView> {
     memories.into_iter().map(|detail| detail.memory.into()).collect()
 }
 
-/// At most 20 memories, the newest first. Without parameters, those that wait for you too.
+/// At most 20 memories, the newest first.
 #[utoipa::path(get, path = "/memories", params(MemoriesQuery),
     responses((status = 200, body = MemoriesView), (status = 403, body = ErrorBody)))]
 async fn memories(
@@ -144,17 +128,11 @@ async fn memories(
     State(st): State<AppState>,
     Query(MemoriesQuery { state, source, before }): Query<MemoriesQuery>,
 ) -> Answer<MemoriesView> {
-    let (waiting, more_waiting) = if state.is_none() && source.is_none() && before.is_none() {
-        let query = MemoryQuery { state: Some(MemoryState::Waiting), ..MemoryQuery::default() };
-        st.service.memories(&user, &query).await?
-    } else {
-        (Vec::new(), false)
-    };
     let state = state.unwrap_or(StateOfMemories::Active).into();
     let (memories, older) =
         st.service.memories(&user, &MemoryQuery { text: String::new(), state, source, before }).await?;
     let off = !st.settings.memory.enabled;
-    Ok(Json(MemoriesView { off, waiting: views(waiting), more_waiting, memories: views(memories), older }))
+    Ok(Json(MemoriesView { off, memories: views(memories), older }))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -188,7 +166,7 @@ async fn add_memory(
     Ok(Json(saved.into()))
 }
 
-/// Put another text in the place of a memory that is active or waits. The answer has the new one, because the text of
+/// Put another text in the place of an active memory. The answer has the new one, because the text of
 /// a memory never changes.
 #[utoipa::path(patch, path = "/memories/{id}", params(("id" = i64, Path)), request_body = MemoryText,
     responses((status = 200, body = SavedView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
@@ -205,23 +183,6 @@ async fn edit_memory(
 
 async fn act_on_memory(st: &AppState, user: &User, id: i64, action: MemoryAction) -> Answer<ChangeView> {
     made(st, user, st.service.memory_action(user, id, action).await?).await
-}
-
-/// Approve a memory that waits. Its number stands for the text that you have read: another text has another number.
-#[utoipa::path(post, path = "/memories/{id}/approve", params(("id" = i64, Path)),
-    responses((status = 200, body = ChangeView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
-        (status = 409, description = "It does not wait any more.", body = ErrorBody),
-        (status = 422, description = "Another one says the same.", body = ErrorBody)))]
-async fn approve_memory(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<ChangeView> {
-    act_on_memory(&st, &user, id, MemoryAction::Approve).await
-}
-
-/// Reject a memory that waits.
-#[utoipa::path(post, path = "/memories/{id}/reject", params(("id" = i64, Path)),
-    responses((status = 200, body = ChangeView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
-        (status = 409, description = "It does not wait any more.", body = ErrorBody)))]
-async fn reject_memory(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<ChangeView> {
-    act_on_memory(&st, &user, id, MemoryAction::Reject).await
 }
 
 /// Delete an active memory. It can be brought back.
@@ -361,6 +322,12 @@ struct ItemView {
     version: Option<u32>,
     /// A memory, or the summary of a version.
     text: Option<String>,
+    /// Where it was written. Of a skill, the version in use, like what follows.
+    source: Option<Source>,
+    /// It was written with content from elsewhere than you in view.
+    outside: bool,
+    /// The run that has saved it.
+    run: Option<i64>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -375,16 +342,33 @@ struct MergeView {
 
 impl From<Touched> for ItemView {
     fn from(item: Touched) -> Self {
-        let nothing = Self { kind: Kind::Memory, memory: None, skill: None, version: None, text: None };
+        let of = |kind: Kind, source: Option<Source>, outside: bool, run: Option<i64>| Self {
+            kind,
+            memory: None,
+            skill: None,
+            version: None,
+            text: None,
+            source,
+            outside,
+            run,
+        };
         match item {
-            Touched::Memory(memory) => Self { memory: Some(memory.id), text: Some(memory.content), ..nothing },
-            Touched::Skill(skill) => Self { kind: Kind::Skill, skill: Some(skill.name), ..nothing },
+            Touched::Memory(memory) => Self {
+                memory: Some(memory.id),
+                text: Some(memory.content),
+                ..of(Kind::Memory, Some(memory.source), memory.outside, memory.run_id)
+            },
+            Touched::Skill(Skill { name, current, .. }) => {
+                let current = current.as_ref();
+                let outside = current.is_some_and(|version| version.outside);
+                let run = current.and_then(|version| version.run_id);
+                Self { skill: Some(name), ..of(Kind::Skill, current.map(|version| version.source), outside, run) }
+            }
             Touched::Version(name, version) => Self {
-                kind: Kind::Version,
                 skill: Some(name),
                 version: Some(version.version),
                 text: Some(version.summary),
-                ..nothing
+                ..of(Kind::Version, Some(version.source), version.outside, version.run_id)
             },
         }
     }
@@ -448,7 +432,7 @@ async fn undo(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path
 struct SkillView {
     name: String,
     state: SkillState,
-    /// The number of the version in use. Of a deleted skill, the one that was. Nothing while none is approved.
+    /// The number of the version in use. Of a deleted skill, the one that was. Nothing while none is in use.
     version: Option<u32>,
     /// Of that version, like what follows.
     summary: Option<String>,
@@ -458,8 +442,6 @@ struct SkillView {
     /// How many runs that have read it reached what they were for.
     met: u32,
     not_met: u32,
-    /// How many versions wait for your approval.
-    waiting: u32,
 }
 
 impl From<&Skill> for SkillView {
@@ -474,7 +456,6 @@ impl From<&Skill> for SkillView {
             outside: current.is_some_and(|version| version.outside),
             met: skill.rate.met,
             not_met: skill.rate.not_met,
-            waiting: if skill.is_active() { skill.waiting } else { 0 },
         }
     }
 }
@@ -497,9 +478,7 @@ struct VersionView {
     source: Source,
     /// It was written with content from elsewhere than you in view, or after a version that was.
     outside: bool,
-    /// Why it waits for you, such as `because the version in use is yours`.
-    why: Option<String>,
-    /// The confirmed runs that a draft which waits was made of.
+    /// The confirmed runs that a draft was made of.
     made_of: Vec<i64>,
     /// The run that has saved it.
     run: Option<i64>,
@@ -508,7 +487,7 @@ struct VersionView {
 }
 
 impl VersionView {
-    fn new(version: SkillVersion, waiting: Option<WaitingVersion>) -> Self {
+    fn new(version: SkillVersion, made_of: Vec<i64>) -> Self {
         Self {
             version: version.version,
             state: version.state,
@@ -516,8 +495,7 @@ impl VersionView {
             documentation: version.documentation,
             source: version.source,
             outside: version.outside,
-            why: waiting.as_ref().map(|waiting| waiting.why.in_words().to_owned()),
-            made_of: waiting.map(|waiting| waiting.made_of).unwrap_or_default(),
+            made_of,
             run: version.run_id,
             created_at: version.created_at,
         }
@@ -532,12 +510,12 @@ async fn skills(ApiUser(user): ApiUser, State(st): State<AppState>) -> Answer<Ve
 }
 
 async fn detail(st: &AppState, user: &User, skill: &Skill) -> Answer<SkillDetail> {
-    let mut waiting = st.service.waiting_versions(user, skill).await?;
-    let versions = st.service.versions(user, skill).await?.into_iter().map(|version| {
-        let at = waiting.iter().position(|waiting| waiting.of.version.id == version.id);
-        VersionView::new(version, at.map(|at| waiting.swap_remove(at)))
-    });
-    Ok(Json(SkillDetail { skill: skill.into(), versions: versions.collect() }))
+    let mut versions = Vec::new();
+    for version in st.service.versions(user, skill).await? {
+        let made_of = st.service.made_of(user, &version).await?;
+        versions.push(VersionView::new(version, made_of));
+    }
+    Ok(Json(SkillDetail { skill: skill.into(), versions }))
 }
 
 /// A skill with all of its versions.
@@ -621,60 +599,15 @@ async fn restore_skill(
     made(&st, &user, st.service.skill_action(&user, &name, SkillAction::Restore).await?).await
 }
 
-async fn act_on_version(
-    st: &AppState,
-    user: &User,
-    (name, version): (String, u32),
-    action: VersionAction,
-) -> Answer<ChangeView> {
-    made(st, user, st.service.version_action(user, &name, version, action).await?).await
-}
-
-/// Put an approved version in use.
+/// Put a version in use again, or one that never was.
 #[utoipa::path(post, path = "/skills/{name}/versions/{version}/use",
     params(("name" = String, Path), ("version" = u32, Path)),
     responses((status = 200, body = ChangeView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
-        (status = 409, description = "It is in use already, or not approved.", body = ErrorBody)))]
+        (status = 409, description = "It is in use already, or was rejected.", body = ErrorBody)))]
 async fn use_version(
     ApiUser(user): ApiUser,
     State(st): State<AppState>,
-    Path(of): Path<(String, u32)>,
+    Path((name, version)): Path<(String, u32)>,
 ) -> Answer<ChangeView> {
-    act_on_version(&st, &user, of, VersionAction::Use).await
-}
-
-#[derive(Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-struct ApproveQuery {
-    /// The number of the version in use that you have compared it with, or 0 for none. If another one is in use by now,
-    /// nothing is approved.
-    in_use: Option<u32>,
-}
-
-/// Approve a version that waits, which puts it in use. Its number stands for the text that you have read: another text
-/// has another number.
-#[utoipa::path(post, path = "/skills/{name}/versions/{version}/approve",
-    params(("name" = String, Path), ("version" = u32, Path), ApproveQuery),
-    responses((status = 200, body = ChangeView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
-        (status = 409, description = "It does not wait any more, or another version is in use by now.", body = ErrorBody)))]
-async fn approve_version(
-    ApiUser(user): ApiUser,
-    State(st): State<AppState>,
-    Path(of): Path<(String, u32)>,
-    Query(ApproveQuery { in_use }): Query<ApproveQuery>,
-) -> Answer<ChangeView> {
-    act_on_version(&st, &user, of, VersionAction::Approve { in_use }).await
-}
-
-/// Reject a version that waits.
-#[utoipa::path(post, path = "/skills/{name}/versions/{version}/reject",
-    params(("name" = String, Path), ("version" = u32, Path)),
-    responses((status = 200, body = ChangeView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
-        (status = 409, description = "It does not wait any more.", body = ErrorBody)))]
-async fn reject_version(
-    ApiUser(user): ApiUser,
-    State(st): State<AppState>,
-    Path(of): Path<(String, u32)>,
-) -> Answer<ChangeView> {
-    act_on_version(&st, &user, of, VersionAction::Reject).await
+    made(&st, &user, st.service.use_version(&user, &name, version).await?).await
 }

@@ -209,7 +209,12 @@ impl Engine {
         // One can have been read in an earlier run of the conversation, so not only those of this run.
         let skills: Vec<String> = self.parts.store.versions_from_outside().await?.iter().flat_map(given).collect();
         let skills = skills.iter().map(String::as_str);
-        let texts = summary.chain(messages).chain(memories).chain(tasks).chain(skills);
+        // Those that are cleared are given without a mark, to the worker of a task and by `task` and `recall`.
+        let marked = self.parts.store.marked_texts().await?;
+        let marked: Vec<String> =
+            marked.into_iter().flat_map(|text| [without_headings(&without_marks(&text)), text]).collect();
+        let marked = marked.iter().map(String::as_str);
+        let texts = summary.chain(messages).chain(memories).chain(tasks).chain(marked).chain(skills);
         let (own, quoted) = Outside::new(texts).split(found);
         let names = |calls: &[Rescued]| calls.iter().map(|c| c.call.name.clone()).collect::<Vec<_>>();
         if !own.is_empty() {

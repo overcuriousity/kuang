@@ -1,5 +1,5 @@
 //! Who answers the questions: a language model whose answer is bound to a schema, a decision model that gives
-//! probabilities, or both beside each other.
+//! probabilities, or both: an active decision model first, and one that is not active only beside the other.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -38,7 +38,7 @@ const EVIDENCE_CHARS: usize = 24_000;
 /// With less, a judge could only guess.
 const FEWEST_CHARS: usize = 2_000;
 /// In tokens, what a request takes around its texts.
-const FRAME: u32 = 64;
+pub(super) const FRAME: u32 = 64;
 
 // A server has its model write the keys of a schema in the order in which they come. The verdict has to be last, so that
 // the model has looked before it judges.
@@ -75,7 +75,8 @@ pub struct Judgement {
     pub backend: Option<String>,
 }
 
-/// The decision model, and from which probability on its answers count.
+/// The decision model, and from which probability on its answers count, where that was measured. Without a threshold it is
+/// the likeliest one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecisionModel {
     pub model: String,
@@ -216,21 +217,25 @@ impl Judges {
     }
 
     async fn ask_all(&self, evidence: &Evidence, questions: &[Question], language: &Pool) -> Judgement {
-        let thresholds = self.thresholds(questions).await;
         let ask = |questions: Vec<Question>| async move { self.ask_language(evidence, &questions, language).await };
         let mut decided = BTreeMap::new();
         let mut counted = Usage::default();
-        let (spoken, (probabilities, _)) = if thresholds.is_empty() {
-            self.ask_both(evidence, questions, ask(questions.to_vec())).await
-        } else {
+        let active = self.decision.as_ref().filter(|decision| decision.active);
+        let (spoken, (probabilities, _)) = if let Some(decision) = active {
             let found = self.ask_decision(evidence, questions).await;
             counted = found.1;
-            for (question, threshold) in thresholds {
-                let answer = found.0.get(question.as_str()).and_then(|of| decide(question, of, threshold));
-                decided.extend(answer.map(|answer| (question, answer)));
+            for question in questions {
+                let Some(probabilities) = found.0.get(question.as_str()) else { continue };
+                let answer = match self.threshold(decision, *question).await {
+                    Some(threshold) => decide(*question, probabilities, threshold),
+                    None => likeliest(*question, probabilities),
+                };
+                decided.extend(answer.map(|answer| (*question, answer)));
             }
             let left: Vec<Question> = questions.iter().copied().filter(|q| !decided.contains_key(q)).collect();
             (if left.is_empty() { Spoken::default() } else { ask(left).await }, found)
+        } else {
+            self.ask_both(evidence, questions, ask(questions.to_vec())).await
         };
 
         let model = self.decision.as_ref().map(|decision| &decision.model);
@@ -267,17 +272,11 @@ impl Judges {
         }
     }
 
-    /// Those of the questions that the decision model may answer.
-    async fn thresholds(&self, questions: &[Question]) -> Vec<(Question, f64)> {
-        let Some(decision) = self.decision.as_ref().filter(|decision| decision.active) else { return Vec::new() };
-        let mut thresholds = Vec::new();
-        for question in questions {
-            match self.store.threshold(&decision.model, *question, self.wordings.hash(*question)).await {
-                Ok(threshold) => thresholds.extend(threshold.map(|threshold| (*question, threshold))),
-                Err(error) => tracing::error!(%error, "a threshold cannot be read, so the language model judges"),
-            }
-        }
-        thresholds
+    async fn threshold(&self, decision: &Decision, question: Question) -> Option<f64> {
+        let threshold = self.store.threshold(&decision.model, question, self.wordings.hash(question)).await;
+        threshold
+            .inspect_err(|error| tracing::error!(%error, "a threshold cannot be read, so the likeliest answer counts"))
+            .unwrap_or_default()
     }
 
     /// The language model answers, and the decision model beside it as far as that costs little time.
@@ -380,12 +379,8 @@ impl Judges {
 }
 
 /// As much of the evidence as each of the backends has room for, beside the `taken` tokens and its answer.
-fn fitted(evidence: &Evidence, language: &Pool, taken: u32, max_tokens: u32) -> String {
-    let room = |config: &BackendConfig| {
-        config.context_size.saturating_sub(max_tokens.min(config.max_tokens)).saturating_sub(taken)
-    };
-    // The reverse of `estimate`.
-    let bytes = language.configs().map(room).min().unwrap_or_default() as usize * 3;
+pub(super) fn fitted(evidence: &Evidence, language: &Pool, taken: u32, max_tokens: u32) -> String {
+    let bytes = bytes_left(language, taken, max_tokens);
     let mut chars = EVIDENCE_CHARS.min(bytes).max(FEWEST_CHARS);
     loop {
         let text = evidence.text(chars);
@@ -394,6 +389,15 @@ fn fitted(evidence: &Evidence, language: &Pool, taken: u32, max_tokens: u32) -> 
         }
         chars = (chars * bytes / text.len()).max(FEWEST_CHARS);
     }
+}
+
+/// Beside the `taken` tokens and the answer, whichever backend it goes to.
+pub(super) fn bytes_left(language: &Pool, taken: u32, max_tokens: u32) -> usize {
+    let room = |config: &BackendConfig| {
+        config.context_size.saturating_sub(max_tokens.min(config.max_tokens)).saturating_sub(taken)
+    };
+    // The reverse of `estimate`.
+    language.configs().map(room).min().unwrap_or_default() as usize * 3
 }
 
 fn schema(questions: &[Question]) -> Value {
@@ -459,9 +463,13 @@ pub fn likeliest(question: Question, probabilities: &BTreeMap<String, f64>) -> O
     if question != Question::Objective {
         return decide(question, probabilities, 0.5);
     }
-    // Of equal ones the first.
+    most_likely(probabilities)?.parse().ok()
+}
+
+/// Of equal ones the first.
+pub(super) fn most_likely(probabilities: &BTreeMap<String, f64>) -> Option<&str> {
     let first = probabilities.iter().rev().max_by(|(_, one), (_, other)| one.total_cmp(other))?;
-    first.0.parse().ok()
+    Some(first.0)
 }
 
 /// Nothing when a probability is missing.
