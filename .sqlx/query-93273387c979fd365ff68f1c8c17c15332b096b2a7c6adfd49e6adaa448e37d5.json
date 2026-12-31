@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM decisions WHERE judge = ?1 AND question = ?2 AND wording = ?3)\n                   OR EXISTS (SELECT 1 FROM checks WHERE model = ?1 AND question = ?2 AND wording = ?3)\n                 AS \"has!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "has!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "93273387c979fd365ff68f1c8c17c15332b096b2a7c6adfd49e6adaa448e37d5"
+}

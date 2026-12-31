@@ -47,7 +47,8 @@ async fn ended(f: &Fixture) -> i64 {
 }
 
 async fn rate(f: &Fixture, run: i64, by: VerdictSource, verdict: Verdict) {
-    f.store.store.judge_run(run, by, Some(verdict), None, None, now()).await.unwrap();
+    let judge = matches!(by, VerdictSource::Model | VerdictSource::FollowUp).then_some("m w");
+    f.store.store.judge_run(run, by, Some(verdict), judge, None, now()).await.unwrap();
 }
 
 /// A run that the owner has judged so, and what it did with the memory.

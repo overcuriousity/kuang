@@ -136,12 +136,15 @@ pub const JUDGE_LAST: u32 = 200;
 /// ...if there are at least so many.
 pub const JUDGE_FEWEST: u32 = 30;
 
-/// A question that a judge answers with less accuracy, which is the mean of its two rates, goes to the other judge.
-pub const JUDGE_ACCURACY: f64 = 0.6;
+/// A question that a judge answers with less accuracy, which is the mean of its two rates, goes to the other judge...
+pub const JUDGE_POOR: f64 = 0.55;
 
-/// Of the answers with yes, how many have to be right from the threshold on. For the objective also of those with no, because
-/// each of these sends a worker back to its work.
-pub const JUDGE_RIGHT: f64 = 0.9;
+/// ...until it reaches this much. With one line for both, a judge close to it would lose and win the question all the time.
+pub const JUDGE_GOOD_AGAIN: f64 = 0.65;
+
+/// The owner has to mark so many of the checks with a yes, and as many of the others, or the marks say nothing of how good
+/// a judge is.
+pub const JUDGE_MARKED_EACH: u32 = 5;
 
 #[cfg(test)]
 mod tests {

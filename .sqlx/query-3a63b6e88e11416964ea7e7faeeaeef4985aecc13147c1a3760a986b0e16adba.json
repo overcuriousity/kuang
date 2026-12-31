@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE followed SET measures = ?1 WHERE measures <> ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "3a63b6e88e11416964ea7e7faeeaeef4985aecc13147c1a3760a986b0e16adba"
+}

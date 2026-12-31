@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT c.question AS \"question: Question\", c.wording, c.mark AS \"mark: CheckAnswer\", c.model,\n                  c.language_answer AS \"language_answer: CheckAnswer\", c.decision_model,\n                  c.probabilities AS \"probabilities: Json<BTreeMap<String, f64>>\", c.created_at AS \"at: OffsetDateTime\"\n           FROM steps s CROSS JOIN checks c ON c.step_id = s.id WHERE s.run_id = ? ORDER BY s.seq DESC",
+  "query": "SELECT c.question AS \"question: Question\", c.wording, c.mark AS \"mark: CheckAnswer\",\n                  c.answer AS \"answer: CheckAnswer\", c.model,\n                  c.language_answer AS \"language_answer: CheckAnswer\", c.decision_model,\n                  c.probabilities AS \"probabilities: Json<BTreeMap<String, f64>>\", c.created_at AS \"at: OffsetDateTime\"\n           FROM steps s CROSS JOIN checks c ON c.step_id = s.id WHERE s.run_id = ? ORDER BY s.seq DESC",
   "describe": {
     "columns": [
       {
@@ -37,8 +37,19 @@
         }
       },
       {
-        "name": "model",
+        "name": "answer: CheckAnswer",
         "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "answer"
+          }
+        }
+      },
+      {
+        "name": "model",
+        "ordinal": 4,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -49,7 +60,7 @@
       },
       {
         "name": "language_answer: CheckAnswer",
-        "ordinal": 4,
+        "ordinal": 5,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -60,7 +71,7 @@
       },
       {
         "name": "decision_model",
-        "ordinal": 5,
+        "ordinal": 6,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -71,7 +82,7 @@
       },
       {
         "name": "probabilities: Json<BTreeMap<String, f64>>",
-        "ordinal": 6,
+        "ordinal": 7,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -82,7 +93,7 @@
       },
       {
         "name": "at: OffsetDateTime",
-        "ordinal": 7,
+        "ordinal": 8,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -99,6 +110,7 @@
       false,
       false,
       true,
+      false,
       true,
       true,
       true,
@@ -106,5 +118,5 @@
       false
     ]
   },
-  "hash": "97fcc38e032a6f5af4aa75c5106a6930a2a17e1928217a2e93a9eaf295019994"
+  "hash": "25246a2dd17ba32df8a9dce04d000f365ebb26acba004bf2eeb24a392bd4bb68"
 }

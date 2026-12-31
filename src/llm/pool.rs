@@ -77,9 +77,9 @@ impl Pool {
         Self { backends: std::iter::once(first).chain(others).cloned().collect() }
     }
 
-    /// Only the backend that is asked first.
-    pub(crate) fn first(&self) -> Self {
-        Self { backends: self.backends.iter().take(1).cloned().collect() }
+    /// Only the first backend that has this model.
+    pub(crate) fn only(&self, model: &str) -> Self {
+        Self { backends: self.backends.iter().filter(|named| named.config.model == model).take(1).cloned().collect() }
     }
 
     /// Those whose model sees images first. The others only follow because an answer without the image is better than

@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use kuang::background::schedule::Schedule;
+use kuang::checks::Wordings;
 use kuang::memory::words;
 use kuang::store::changes::{Source, Undone, What};
 use kuang::store::memories::{Added, NewMemory};
 use kuang::store::skills::{AddedVersion, NewVersion};
-use kuang::store::{Added as AddedTask, NewTask, Origin, Store, TaskMode};
+use kuang::store::{Added as AddedTask, NewTask, Origin, Question, Store, TaskMode, Verdict, VerdictSource};
 use serde_json::{Map, Value, json};
 use sqlx::{Row, SqlitePool};
 use support::model_server::{ModelServer, Reply};
@@ -1510,5 +1511,109 @@ async fn what_the_loops_do_survives_a_kill_at_any_moment() {
     let cases: Vec<_> = refused.into_iter().chain(at_random).collect();
     futures_util::stream::iter(cases)
         .for_each_concurrent(ABREAST, |(refused, after)| killed_while_acting(refused, after))
+        .await;
+}
+
+/// What the judges are measured by, and what comes of it: in one transaction for some runs, and then for a threshold.
+const HALF_MEASURED: [(&str, &str); 3] = [
+    (
+        "a run that is still to be looked at and was, or neither",
+        "SELECT 'run ' || run_id FROM verdicts v WHERE source = 'owner' AND
+           (SELECT COUNT(*) FROM observations WHERE run_id = v.run_id)
+           + (SELECT COUNT(*) FROM to_weigh WHERE loop = 'judges' AND item = v.run_id) <> 1",
+    ),
+    (
+        "a threshold without its act, or the reverse",
+        "SELECT 'threshold ' || t.id FROM thresholds t WHERE (value IS NOT NULL) <> (
+           SELECT COUNT(*) FROM acts a JOIN changed c ON c.change_id = a.change_id AND c.kind = 'threshold'
+           WHERE a.loop = 'judges' AND a.item = t.id AND c.item = t.id AND c.after ->> 'value' = t.value)
+         UNION ALL SELECT 'act ' || id FROM acts WHERE item NOT IN (SELECT id FROM thresholds)",
+    ),
+    (
+        "a judge that was looked at this week and was not, or the reverse",
+        "SELECT judge FROM judge_rates WHERE (measured_at IS NOT NULL) <> (SELECT COUNT(*) FROM acts)
+           OR threshold IS NOT (SELECT value FROM thresholds)",
+    ),
+];
+
+const NOT_MEASURED: [&str; 5] = [
+    "CREATE TRIGGER refuse BEFORE INSERT ON observations WHEN (SELECT COUNT(*) FROM observations) = 20
+     BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    "CREATE TRIGGER refuse BEFORE INSERT ON judge_rates BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    "CREATE TRIGGER refuse BEFORE INSERT ON acts BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    "CREATE TRIGGER refuse BEFORE UPDATE OF value ON thresholds BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    "CREATE TRIGGER refuse BEFORE UPDATE OF threshold ON judge_rates WHEN NEW.threshold IS NOT NULL
+     BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+];
+
+async fn killed_while_measuring(refused: Option<&'static str>, after: Duration) {
+    let endpoint = ModelServer::start().await;
+    endpoint.follow(|_| (Duration::from_millis(10), Reply::Status(500, "{}".into())));
+    let quiet = format!(
+        "[app.checks]\nworkers = false\n[app.memory]\nharvest = false\nmerge = false\n[app.skills]\ndraft = false\n\
+         [app.decision]\nformat = \"systemone\"\nbase_url = \"{}\"\nmodel = \"kev-4b\"\n",
+        endpoint.url()
+    );
+    let server = Server::with(&endpoint, &quiet).await;
+    let pool = database(&server.file(), false).await;
+    let store = Store::new(pool.clone());
+    let user = numbers(&pool, "SELECT id FROM oc_users").await[0];
+    let thread = store.thread(user, Some("home"), Origin::Web).await.unwrap().id;
+    let wordings = Wordings::load(std::path::Path::new("/nonexistent")).unwrap();
+    // Too sure of itself in the half that is bad.
+    for at in 0..120 {
+        let (is_good, now) = (at % 2 == 0, OffsetDateTime::now_utc());
+        let sql = "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (?, 'chat', 'done', ?, ?)";
+        let run = sqlx::query(sql).bind(thread).bind(now).bind(now).execute(&pool).await.unwrap().last_insert_rowid();
+        let sql =
+            "INSERT INTO decisions (question, wording, about, item, judge, kind, probabilities, answer, created_at)
+                   VALUES ('answered', ?, 'run', ?, 'kev-4b', 'decision', ?, 'yes', ?)";
+        let row = sqlx::query(sql).bind(wordings.hash(Question::Answered)).bind(run);
+        row.bind(json!({"yes": if is_good { 0.8 } else { 0.6 }})).bind(now).execute(&pool).await.unwrap();
+        let verdict = if is_good { Verdict::Met } else { Verdict::NotMet };
+        store.judge_run(run, VerdictSource::Owner, Some(verdict), None, None, now).await.unwrap();
+    }
+    pool.close().await;
+    if let Some(trigger) = refused {
+        server.change(trigger).await;
+    }
+    let mut running = server.start().await;
+    match refused {
+        Some(_) => server.until_logged("the librarian failed and pauses job=\"loop of judges\"").await,
+        None => tokio::time::sleep(after).await,
+    }
+    running.kill().unwrap();
+    running.wait().unwrap();
+    let about = format!("{refused:?} {after:?}");
+    let pool = server.left_behind(true).await;
+    for (what, sql) in HALF_MEASURED {
+        assert_eq!(texts(&pool, sql).await, Vec::<String>::new(), "{what}: {about}");
+    }
+    pool.close().await;
+    server.change("DROP TRIGGER IF EXISTS refuse").await;
+
+    let mut last = server.start().await;
+    server.until("SELECT COUNT(*) >= 1 FROM acts").await;
+    // Time for something to be done a second time.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    last.kill().unwrap();
+    last.wait().unwrap();
+    let pool = database(&server.file(), false).await;
+    for (what, sql) in HALF_MEASURED {
+        assert_eq!(texts(&pool, sql).await, Vec::<String>::new(), "{what}: {about}");
+    }
+    let sql = "SELECT question || ' ' || round(threshold, 3) || ' ' || is_poor || ' ' ||
+                 (SELECT COUNT(*) FROM observations) || ' ' || (SELECT COUNT(*) FROM acts) FROM judge_rates";
+    assert_eq!(texts(&pool, sql).await, ["answered 0.7 0 120 1"], "{about}");
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn what_is_known_of_the_judges_survives_a_kill_at_any_moment() {
+    let refused = NOT_MEASURED.map(|refused| (Some(refused), Duration::ZERO));
+    let at_random = (0..6).map(|_| (None, Duration::from_millis(600).mul_f64(chance())));
+    let cases: Vec<_> = refused.into_iter().chain(at_random).collect();
+    futures_util::stream::iter(cases)
+        .for_each_concurrent(ABREAST, |(refused, after)| killed_while_measuring(refused, after))
         .await;
 }

@@ -78,6 +78,8 @@ enum Voice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Step {
     voice: Voice,
+    /// Of the backend that is asked.
+    model: String,
     /// The place in [`Judges::examples`].
     example: usize,
 }
@@ -124,15 +126,18 @@ impl Judges {
         of.map_or("", |(_, wording)| wording)
     }
 
-    /// Nothing if there is no such judge.
-    fn model(&self, voice: Voice) -> Option<&str> {
-        match voice {
-            Voice::Decision => self.measuring.decision_model.as_deref(),
-            Voice::Checking | Voice::Remembering => {
-                let backends = self.backends(voice);
-                (!backends.is_empty()).then(|| backends.primary().model.as_str())
+    /// The one that is asked first comes first.
+    fn models(&self, voice: Voice) -> Vec<&str> {
+        if voice == Voice::Decision {
+            return self.measuring.decision_model.as_deref().into_iter().collect();
+        }
+        let mut models: Vec<&str> = Vec::new();
+        for config in self.backends(voice).configs() {
+            if !models.contains(&config.model.as_str()) {
+                models.push(&config.model);
             }
         }
+        models
     }
 
     fn backends(&self, voice: Voice) -> &Pool {
@@ -150,8 +155,14 @@ impl Judges {
 
     /// The next examples for one judge, the decision model first. None that was asked already.
     async fn batch(&self) -> Result<Vec<Step>, Error> {
+        let mut judges: Vec<(Voice, &str)> = Vec::new();
         for voice in [Voice::Decision, Voice::Checking, Voice::Remembering] {
-            let Some(model) = self.model(voice) else { continue };
+            for model in self.models(voice) {
+                judges.push((voice, model));
+            }
+        }
+        for (voice, model) in judges {
+            let is_first = self.models(voice).first() == Some(&model);
             let asked = self.parts.store.asked_examples(model).await?;
             let mut needed: BTreeMap<Topic, bool> = BTreeMap::new();
             let mut steps = Vec::new();
@@ -160,7 +171,9 @@ impl Judges {
                 let is_its = match (voice, topic) {
                     (Voice::Decision, _) | (Voice::Checking, Topic::Check(_)) => true,
                     // Both decide it, one in chats and one in the background.
-                    (Voice::Checking, Topic::Matter(matter)) => is_asked_in_chats(matter) && !self.is_one_model(),
+                    (Voice::Checking, Topic::Matter(matter)) => {
+                        is_asked_in_chats(matter) && !self.models(Voice::Remembering).contains(&model)
+                    }
                     (Voice::Remembering, Topic::Matter(_)) => true,
                     (Voice::Remembering, Topic::Check(_)) => false,
                 };
@@ -171,14 +184,16 @@ impl Judges {
                 if voice != Voice::Decision {
                     let is_needed = match needed.get(&topic) {
                         Some(needed) => *needed,
-                        None => self.needs_language(topic).await?,
+                        // Another one only answers if those before it fail, or if they leave the question open.
+                        None if is_first && self.needs_language(topic).await? => true,
+                        None => self.parts.store.has_answered(model, topic.as_str(), self.wording(topic)).await?,
                     };
                     needed.insert(topic, is_needed);
                     if !is_needed {
                         continue;
                     }
                 }
-                steps.push(Step { voice, example: place });
+                steps.push(Step { voice, model: model.to_owned(), example: place });
                 if steps.len() == BATCH {
                     break;
                 }
@@ -190,17 +205,13 @@ impl Judges {
         Ok(Vec::new())
     }
 
-    fn is_one_model(&self) -> bool {
-        self.model(Voice::Checking) == self.model(Voice::Remembering)
-    }
-
     /// The answer, or nothing if there is none that can be used. An error if the judge is away.
     async fn ask(&self, step: &Step) -> Result<Observation, Error> {
         let failed = || self.failed.lock().unwrap_or_else(PoisonError::into_inner);
         let example = &self.examples[step.example];
         let tried = failed().as_ref() == Some(step);
         // Before the example, because that may end the judge, and then nobody could say whose fault it was.
-        if tried && let Err(error) = self.probe(step.voice).await {
+        if tried && let Err(error) = self.probe(step).await {
             return Err(self.away(&error));
         }
         match self.request(step, example).await {
@@ -213,7 +224,7 @@ impl Judges {
                     LlmError::ContextTooLarge => true,
                     LlmError::RateLimited { .. } | LlmError::Unauthorized => false,
                     LlmError::Unreachable => tried,
-                    _ => tried || self.probe(step.voice).await.is_ok(),
+                    _ => tried || self.probe(step).await.is_ok(),
                 };
                 if !is_about_the_text {
                     *failed() = Some(step.clone());
@@ -230,12 +241,12 @@ impl Judges {
     }
 
     /// Whether the judge answers to anything at all.
-    async fn probe(&self, voice: Voice) -> Result<(), LlmError> {
-        if voice == Voice::Decision {
+    async fn probe(&self, Step { voice, model, .. }: &Step) -> Result<(), LlmError> {
+        if *voice == Voice::Decision {
             let evidence = Evidence::read("Nothing was said.");
             return self.parts.engine.judges().ask_decision_alone(&evidence, Question::EmptyPromise).await.map(|_| ());
         }
-        let backends = &self.backends(voice).first();
+        let backends = &self.backends(*voice).only(model);
         let asker = Asker { backends, redactor: self.parts.engine.redactor(), too_long: "" };
         // The reason stands in the log of the pool.
         asker.is_there().await.map_err(|_| LlmError::Unreachable)
@@ -257,8 +268,8 @@ impl Judges {
             });
             (answer, probabilities)
         } else {
-            // Only the first one, so that the answer of another model is not taken for its own.
-            let backends = &self.backends(step.voice).first();
+            // Only this one, so that the answer of another model is not taken for its own.
+            let backends = &self.backends(step.voice).only(&step.model);
             let answer = match &example.case {
                 Case::Check(starter) => {
                     let evidence = Evidence::read(&starter.evidence);
@@ -362,7 +373,7 @@ impl Job for Judges {
             let said = self.ask(step).await?;
             let Example { topic, hash, .. } = &self.examples[step.example];
             let of = Asked {
-                judge: self.model(step.voice).unwrap_or_default().to_owned(),
+                judge: step.model.clone(),
                 question: topic.as_str().to_owned(),
                 wording: self.wording(*topic).to_owned(),
             };

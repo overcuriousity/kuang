@@ -14,12 +14,14 @@ use super::changes::{Changed, Kind, NewChange, What, record};
 use super::{CheckAnswer, Question, Store, Verdict, VerdictSource};
 use crate::checks::{has_threshold, likeliest};
 use crate::error::Error;
-use crate::evolution::accuracy::{Observation, Tally, Weighed, best_threshold, weighed};
+use crate::evolution::accuracy::{Observation, Tally, Weighed, better_threshold, weighed};
 use crate::evolution::odds::Rates;
-use crate::evolution::rules::{Act, JUDGE_FEWEST, JUDGE_LAST, JUDGE_REST_HOURS};
+use crate::evolution::rules::{Act, JUDGE_FEWEST, JUDGE_LAST, JUDGE_MARKED_EACH, JUDGE_REST_HOURS};
 
 /// Runs that are looked at in one transaction.
 const RUNS: usize = 50;
+/// Checks that are read at most to see how often each answer was given.
+const GIVEN: u32 = 5_000;
 
 /// What the settings and this version say of the judges.
 #[derive(Debug, Clone, Default)]
@@ -78,6 +80,8 @@ impl Moved {
 struct Known {
     of: Asked,
     observation: Observation,
+    /// Whether the page showed a yes when the owner marked it, if it is known from a mark.
+    shown: Option<bool>,
     created_at: OffsetDateTime,
 }
 
@@ -113,6 +117,27 @@ impl Store {
         )
         .fetch_one(&self.pool)
         .await?)
+    }
+
+    /// Whether this model has ever given an answer to it that could count.
+    pub(crate) async fn has_answered(&self, judge: &str, question: &str, wording: &str) -> Result<bool, Error> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM decisions WHERE judge = ?1 AND question = ?2 AND wording = ?3)
+                   OR EXISTS (SELECT 1 FROM checks WHERE model = ?1 AND question = ?2 AND wording = ?3)
+                 AS "has!: bool""#,
+            judge,
+            question,
+            wording
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Whether the judges are measured. To be called before any loop acts: as long as they are, no loop counts the
+    /// verdicts of one of whom nothing is known yet.
+    pub(crate) async fn measure_judges(&self, is_on: bool) -> Result<(), Error> {
+        sqlx::query!("UPDATE followed SET measures = ?1 WHERE measures <> ?1", is_on).execute(&self.pool).await?;
+        Ok(())
     }
 
     /// The question, the wording and the hash of each example that this judge was asked.
@@ -262,13 +287,13 @@ async fn observe(db: &mut SqliteConnection, run: i64, measuring: &Measuring) -> 
     let before = sqlx::query_as!(Asked, "SELECT judge, question, wording FROM observations WHERE run_id = ?", run);
     let mut touched = before.fetch_all(&mut *db).await?;
     sqlx::query!("DELETE FROM observations WHERE run_id = ?", run).execute(&mut *db).await?;
-    for Known { of, observation: Observation { said, probability, truth }, created_at } in
+    for Known { of, observation: Observation { said, probability, truth }, shown, created_at } in
         known(db, run, &measuring.owner).await?
     {
         let Asked { judge, question, wording } = &of;
         sqlx::query!(
-            "INSERT INTO observations (judge, question, wording, run_id, said, probability, truth, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO observations (judge, question, wording, run_id, said, probability, truth, shown, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             judge,
             question,
             wording,
@@ -276,6 +301,7 @@ async fn observe(db: &mut SqliteConnection, run: i64, measuring: &Measuring) -> 
             said,
             probability,
             truth,
+            shown,
             created_at
         )
         .execute(&mut *db)
@@ -298,16 +324,18 @@ async fn known(db: &mut SqliteConnection, run: i64, owner: &str) -> Result<Vec<K
     let Some(of) = of.fetch_optional(&mut *db).await? else { return Ok(Vec::new()) };
     let Higher { owner_or_code, any } = higher(db, run, of.outside).await?;
     let mut known = Vec::new();
-    let mut add = |judge: String, question: Question, wording: &str, answer: Answered, truth: bool, at| {
+    let mut add = |judge: String, question: Question, wording: &str, answer: Answered, truth: bool, shown, at| {
         known.push(Known {
             of: Asked { judge, question: question.to_string(), wording: wording.to_owned() },
             observation: Observation { said: answer.said, probability: answer.probability, truth },
+            shown,
             created_at: at,
         });
     };
 
     let checks = sqlx::query!(
-        r#"SELECT c.question AS "question: Question", c.wording, c.mark AS "mark: CheckAnswer", c.model,
+        r#"SELECT c.question AS "question: Question", c.wording, c.mark AS "mark: CheckAnswer",
+                  c.answer AS "answer: CheckAnswer", c.model,
                   c.language_answer AS "language_answer: CheckAnswer", c.decision_model,
                   c.probabilities AS "probabilities: Json<BTreeMap<String, f64>>", c.created_at AS "at: OffsetDateTime"
            FROM steps s CROSS JOIN checks c ON c.step_id = s.id WHERE s.run_id = ? ORDER BY s.seq DESC"#,
@@ -316,17 +344,18 @@ async fn known(db: &mut SqliteConnection, run: i64, owner: &str) -> Result<Vec<K
     let mut is_last = true;
     for check in checks.fetch_all(&mut *db).await? {
         let mut truth = check.mark.map(CheckAnswer::is_yes);
+        let shown = check.mark.map(|_| check.answer.is_yes());
         // The verdicts are about the last answer of a worker, and only its objective is about that.
         if check.question == Question::Objective && std::mem::take(&mut is_last) {
             truth = truth.or(any);
         }
         let Some(truth) = truth else { continue };
         if let (Some(model), Some(answer)) = (check.model, check.language_answer) {
-            add(model, check.question, &check.wording, Answered::of(answer), truth, check.at);
+            add(model, check.question, &check.wording, Answered::of(answer), truth, shown, check.at);
         }
         if let (Some(model), Some(probabilities)) = (check.decision_model, check.probabilities) {
             let answer = Answered::rated(check.question, &probabilities.0);
-            add(model, check.question, &check.wording, answer, truth, check.at);
+            add(model, check.question, &check.wording, answer, truth, shown, check.at);
         }
     }
 
@@ -342,7 +371,7 @@ async fn known(db: &mut SqliteConnection, run: i64, owner: &str) -> Result<Vec<K
             Some(probabilities) => Answered::rated(row.question, &probabilities.0),
             None => Answered::of(row.answer),
         };
-        add(row.judge, row.question, &row.wording, answer, truth, row.at);
+        add(row.judge, row.question, &row.wording, answer, truth, None, row.at);
     }
     Ok(known)
 }
@@ -368,16 +397,18 @@ impl Answered {
 }
 
 /// What the owner wrote next is read by a judge too. After text from outside, that could have led it, so it teaches nothing
-/// then.
+/// then, nor if no loop counts what this judge says.
 async fn higher(db: &mut SqliteConnection, run: i64, outside: bool) -> Result<Higher, Error> {
     let given = sqlx::query!(
-        r#"SELECT source AS "source: VerdictSource", verdict AS "verdict: Verdict" FROM verdicts
-           WHERE run_id = ? AND source <> 'model'"#,
+        r#"SELECT source AS "source: VerdictSource", verdict AS "verdict: Verdict",
+                  NOT EXISTS (SELECT 1 FROM doubtful_verdicts d WHERE d.run_id = v.run_id AND d.source = v.source)
+                    AS "counts!: bool"
+           FROM verdicts v WHERE run_id = ? AND source <> 'model'"#,
         run
     );
     let mut given = given.fetch_all(&mut *db).await?;
     given.sort_by_key(|given| given.source);
-    let mut counts = given.iter().filter(|given| given.source != VerdictSource::FollowUp || !outside);
+    let mut counts = given.iter().filter(|given| given.source != VerdictSource::FollowUp || given.counts && !outside);
     let first = counts.next();
     let owner_or_code = first.filter(|first| first.source != VerdictSource::FollowUp);
     let is_met = |verdict: Verdict| verdict == Verdict::Met;
@@ -391,23 +422,22 @@ struct Seen {
     said: Option<bool>,
     probability: Option<f64>,
     truth: bool,
-}
-
-impl From<Seen> for Observation {
-    fn from(Seen { said, probability, truth }: Seen) -> Self {
-        Self { said, probability, truth }
-    }
+    shown: Option<bool>,
+    created_at: OffsetDateTime,
 }
 
 /// The newest ones from runs since then, and no more than count.
 async fn from_runs(
     db: &mut SqliteConnection,
-    Asked { judge, question, wording }: &Asked,
+    of: &Asked,
     since: Option<OffsetDateTime>,
-) -> Result<Vec<Observation>, Error> {
+) -> Result<Vec<Weighed>, Error> {
+    let Asked { judge, question, wording } = of;
     let seen = sqlx::query_as!(
         Seen,
-        r#"SELECT said AS "said: bool", probability, truth AS "truth: bool" FROM observations INDEXED BY observations_newest
+        r#"SELECT said AS "said: bool", probability, truth AS "truth: bool", shown AS "shown: bool",
+                  created_at AS "created_at: OffsetDateTime"
+           FROM observations INDEXED BY observations_newest
            WHERE judge = ?1 AND question = ?2 AND wording = ?3 AND run_id IS NOT NULL
              AND (?4 IS NULL OR julianday(created_at) > julianday(?4))
            ORDER BY created_at DESC, id DESC LIMIT ?5"#,
@@ -417,7 +447,48 @@ async fn from_runs(
         since,
         JUDGE_LAST
     );
-    Ok(seen.fetch_all(db).await?.into_iter().map(Observation::from).collect())
+    let seen = seen.fetch_all(&mut *db).await?;
+    let weights = weights_of_marks(db, of, &seen).await?;
+    let weighed = seen.into_iter().filter_map(|Seen { said, probability, truth, shown, .. }| {
+        let weight = shown.map_or(Some(1.0), |yes| weights.map(|weights| weights[usize::from(yes)]))?;
+        Some((Observation { said, probability, truth }, weight))
+    });
+    Ok(weighed.collect())
+}
+
+/// How much a mark counts where the page has shown a no, and where it has shown a yes. The owner looks rather at what was
+/// flagged, so the marks of each count as often as that answer was given since the first of them, and all together as often
+/// as they are. Nothing if one of the answers has hardly any marks, because nobody knows how often it is right then.
+async fn weights_of_marks(
+    db: &mut SqliteConnection,
+    Asked { judge, question, wording }: &Asked,
+    seen: &[Seen],
+) -> Result<Option<[f64; 2]>, Error> {
+    let Some(first) = seen.iter().filter(|seen| seen.shown.is_some()).map(|seen| seen.created_at).min() else {
+        return Ok(None);
+    };
+    let marked = [false, true].map(|yes| seen.iter().filter(|seen| seen.shown == Some(yes)).count());
+    let given = sqlx::query!(
+        r#"SELECT COUNT(*) FILTER (WHERE answer NOT IN ('yes','met')) AS "no!: u32",
+                  COUNT(*) FILTER (WHERE answer IN ('yes','met')) AS "yes!: u32"
+           FROM (SELECT answer FROM checks INDEXED BY checks_given
+                 WHERE question = ?1 AND wording = ?2 AND created_at >= ?3 AND (model = ?4 OR decision_model = ?4)
+                 ORDER BY created_at LIMIT ?5)"#,
+        question,
+        wording,
+        first,
+        judge,
+        GIVEN
+    );
+    let given = given.fetch_one(db).await?;
+    let given = [given.no, given.yes].map(|given| given as usize);
+    if given.iter().zip(marked).any(|(given, marked)| marked < (*given).min(JUDGE_MARKED_EACH as usize)) {
+        return Ok(None);
+    }
+    let all = |of: [usize; 2]| (of[0] + of[1]) as f64;
+    // An answer that was never given has no marks, so its weight is of no use to anybody.
+    let weight = |at: usize| given[at] as f64 / marked[at].max(1) as f64 * all(marked) / all(given);
+    Ok(Some([weight(0), weight(1)]))
 }
 
 /// Nothing if too little is known of this judge yet.
@@ -445,12 +516,30 @@ async fn observations(
     Ok(weighed(is_whole.then_some(&bundled[..]), &real))
 }
 
-/// Counts anew how often this judge is right.
+/// Counts anew how often this judge is right. As long as too little is known, as when there are new examples, what was
+/// counted before stays.
 async fn count(db: &mut SqliteConnection, of: &Asked, measuring: &Measuring, now: OffsetDateTime) -> Result<(), Error> {
     let Asked { judge, question, wording } = of;
+    let (threshold, moved_at) = threshold_now(db, of, measuring, now).await?;
+    let before = sqlx::query!(
+        r#"SELECT is_poor AS "is_poor: bool", threshold, counts_from AS "counts_from: OffsetDateTime" FROM judge_rates
+           WHERE judge = ? AND question = ? AND wording = ?"#,
+        judge,
+        question,
+        wording
+    );
+    let before = before.fetch_optional(&mut *db).await?;
+    let counts_from = match &before {
+        Some(before) if before.threshold == threshold => before.counts_from,
+        Some(_) => Some(moved_at.unwrap_or(now)),
+        None => moved_at,
+    };
+    let counts_from = counts_from.map(|at| at.to_offset(UtcOffset::UTC));
     let Some(observations) = observations(db, of, measuring).await? else {
         sqlx::query!(
-            "DELETE FROM judge_rates WHERE judge = ? AND question = ? AND wording = ?",
+            "UPDATE judge_rates SET threshold = ?, counts_from = ? WHERE judge = ? AND question = ? AND wording = ?",
+            threshold,
+            counts_from,
             judge,
             question,
             wording
@@ -459,36 +548,20 @@ async fn count(db: &mut SqliteConnection, of: &Asked, measuring: &Measuring, now
         .await?;
         return Ok(());
     };
-    let threshold = if measuring.decision_model.as_ref() == Some(judge) {
-        let saved = sqlx::query_scalar!(
-            "SELECT value FROM thresholds WHERE model = ? AND question = ? AND wording = ?",
-            judge,
-            question,
-            wording
-        );
-        measuring.thresholds.get(question).copied().or(saved.fetch_optional(&mut *db).await?.flatten())
-    } else {
-        None
-    };
     let tally = Tally::of(&observations, threshold);
-    let (is_poor, at) = (tally.is_poor(), now.to_offset(UtcOffset::UTC));
-    let was_poor = sqlx::query_scalar!(
-        r#"SELECT is_poor AS "is_poor: bool" FROM judge_rates WHERE judge = ? AND question = ? AND wording = ?"#,
-        judge,
-        question,
-        wording
-    );
-    if was_poor.fetch_optional(&mut *db).await?.unwrap_or(false) != is_poor {
+    let was_poor = before.map(|before| before.is_poor);
+    let (is_poor, at) = (tally.is_poor(was_poor == Some(true)), now.to_offset(UtcOffset::UTC));
+    if was_poor.unwrap_or(false) != is_poor {
         tracing::info!(judge, question, is_poor, "whether a judge is good enough for a question has changed");
     }
     sqlx::query!(
         "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at, threshold,
-                                  is_poor)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  is_poor, counts_from)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (judge, question, wording) DO UPDATE SET
            good_accepted = excluded.good_accepted, good = excluded.good, bad_caught = excluded.bad_caught,
            bad = excluded.bad, updated_at = excluded.updated_at, threshold = excluded.threshold,
-           is_poor = excluded.is_poor",
+           is_poor = excluded.is_poor, counts_from = excluded.counts_from",
         judge,
         question,
         wording,
@@ -498,11 +571,46 @@ async fn count(db: &mut SqliteConnection, of: &Asked, measuring: &Measuring, now
         tally.bad,
         at,
         threshold,
-        is_poor
+        is_poor,
+        counts_from
     )
-    .execute(db)
+    .execute(&mut *db)
     .await?;
+    if question == Question::FollowUp.as_str() && was_poor != Some(is_poor) {
+        let name = format!("{judge} {wording}");
+        sqlx::query!(
+            "INSERT OR IGNORE INTO to_weigh (loop, item)
+             SELECT 'judges', run_id FROM verdicts WHERE source = 'follow_up' AND judge = ?",
+            name
+        )
+        .execute(db)
+        .await?;
+    }
     Ok(())
+}
+
+/// The threshold that counts for this judge, and since when if it is one that was saved or undone.
+async fn threshold_now(
+    db: &mut SqliteConnection,
+    Asked { judge, question, wording }: &Asked,
+    measuring: &Measuring,
+    now: OffsetDateTime,
+) -> Result<(Option<f64>, Option<OffsetDateTime>), Error> {
+    if measuring.decision_model.as_ref() != Some(judge) {
+        return Ok((None, None));
+    }
+    if let Some(configured) = measuring.thresholds.get(question) {
+        return Ok((Some(*configured), None));
+    }
+    let saved = sqlx::query!(
+        r#"SELECT value, created_at AS "created_at: OffsetDateTime" FROM thresholds
+           WHERE model = ? AND question = ? AND wording = ?"#,
+        judge,
+        question,
+        wording
+    );
+    // Not later than now, or what is said from now on would not count.
+    Ok(saved.fetch_optional(db).await?.map_or((None, None), |saved| (saved.value, Some(saved.created_at.min(now)))))
 }
 
 /// After the owner has undone a threshold or saved one, only what was observed since then counts.
@@ -513,16 +621,6 @@ async fn set_threshold(
     now: OffsetDateTime,
 ) -> Result<(), Error> {
     let Asked { judge, question, wording } = of;
-    let at = now.to_offset(UtcOffset::UTC);
-    sqlx::query!(
-        "UPDATE judge_rates SET measured_at = ? WHERE judge = ? AND question = ? AND wording = ?",
-        at,
-        judge,
-        question,
-        wording
-    )
-    .execute(&mut *db)
-    .await?;
     let by_owner = sqlx::query_scalar!(
         r#"SELECT c.created_at AS "at: OffsetDateTime" FROM thresholds t
              CROSS JOIN changed x ON x.kind = 'threshold' AND x.item = t.id JOIN changes c ON c.id = x.change_id
@@ -533,20 +631,29 @@ async fn set_threshold(
         wording
     );
     let observations = match by_owner.fetch_optional(&mut *db).await? {
-        Some(since) => from_runs(db, of, Some(since)).await?.into_iter().map(|one| (one, 1.0)).collect(),
-        None => observations(db, of, measuring).await?.unwrap_or_default(),
+        Some(since) => Some(from_runs(db, of, Some(since)).await?),
+        None => observations(db, of, measuring).await?,
     };
+    // Not all examples were asked yet, so it stays due.
+    let Some(observations) = observations else { return Ok(()) };
+    let at = now.to_offset(UtcOffset::UTC);
+    sqlx::query!(
+        "UPDATE judge_rates SET measured_at = ? WHERE judge = ? AND question = ? AND wording = ?",
+        at,
+        judge,
+        question,
+        wording
+    )
+    .execute(&mut *db)
+    .await?;
     let examples = u32::try_from(observations.iter().filter(|(one, _)| one.probability.is_some()).count());
     let examples = examples.unwrap_or(u32::MAX);
     if examples < JUDGE_FEWEST {
         return Ok(());
     }
-    let is_objective = question == Question::Objective.as_str();
-    let Some(value) = best_threshold(&observations, is_objective) else { return Ok(()) };
-    let (before, changed) = moved(db, of, value, examples, now).await?;
-    if before == Some(value) {
-        return Ok(());
-    }
+    let (present, _) = threshold_now(db, of, measuring, now).await?;
+    let Some(value) = better_threshold(&observations, present) else { return Ok(()) };
+    let (_, changed) = moved(db, of, value, examples, now).await?;
     let tally = Tally::of(&observations, Some(value));
     let measured = json!({
         "judge": judge, "question": question, "wording": wording, "uses": examples, "good": tally.good,

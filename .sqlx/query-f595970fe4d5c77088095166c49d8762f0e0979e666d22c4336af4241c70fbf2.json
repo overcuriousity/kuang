@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT said AS \"said: bool\", probability, truth AS \"truth: bool\", shown AS \"shown: bool\",\n                  created_at AS \"created_at: OffsetDateTime\"\n           FROM observations INDEXED BY observations_newest\n           WHERE judge = ?1 AND question = ?2 AND wording = ?3 AND run_id IS NOT NULL\n             AND (?4 IS NULL OR julianday(created_at) > julianday(?4))\n           ORDER BY created_at DESC, id DESC LIMIT ?5",
+  "describe": {
+    "columns": [
+      {
+        "name": "said: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "said"
+          }
+        }
+      },
+      {
+        "name": "probability",
+        "ordinal": 1,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "probability"
+          }
+        }
+      },
+      {
+        "name": "truth: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "truth"
+          }
+        }
+      },
+      {
+        "name": "shown: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "shown"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": [
+      true,
+      true,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "f595970fe4d5c77088095166c49d8762f0e0979e666d22c4336af4241c70fbf2"
+}

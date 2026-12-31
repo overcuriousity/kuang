@@ -271,6 +271,13 @@ pub struct Checks {
     pub afterwards: bool,
 }
 
+impl Settings {
+    /// Whether the judges are measured, by how the runs of the owner went.
+    pub(crate) fn measures_judges(&self) -> bool {
+        self.evolution.enabled && self.checks.look_back()
+    }
+}
+
 impl Checks {
     /// Whether anybody is asked how the runs of the owner went.
     pub(crate) fn look_back(&self) -> bool {

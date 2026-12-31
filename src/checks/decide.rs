@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::checks::evidence::{Evidence, labelled};
-use crate::checks::judge::{FRAME, bytes_left, fitted, goes_to_the_other, most_likely};
+use crate::checks::judge::{FRAME, bytes_left, fitted, is_poor, most_likely};
 use crate::checks::questions::{QUESTIONS, Wording};
-use crate::config::Settings;
+use crate::config::{BackendConfig, Settings};
 use crate::engine::prompt::template;
 use crate::engine::question;
 use crate::error::Error;
@@ -387,11 +387,24 @@ impl Decider {
         let mut decided = self.ask_decision(&shown, &open, limit / 2).await;
         open.retain(|named| !decided.contains_key(&named.name));
         let mut failure = None;
+        // For each question, the models that are wrong about it too often.
+        let mut poor: BTreeMap<Matter, BTreeSet<&str>> = BTreeMap::new();
+        for matter in open.iter().map(|named| named.matter).collect::<BTreeSet<_>>() {
+            for BackendConfig { model, .. } in self.language.configs() {
+                if self.is_poor(model, matter).await {
+                    poor.entry(matter).or_default().insert(model);
+                }
+            }
+        }
+        let is_poor = |matter: &Matter, model: &str| poor.get(matter).is_some_and(|of| of.contains(model));
+        open.retain(|named| self.language.configs().any(|config| !is_poor(&named.matter, &config.model)));
         if !open.is_empty() && !self.language.is_empty() {
             let left = limit.saturating_sub(started.elapsed());
             match tokio::time::timeout(left, self.request_language(&self.language, &shown, &open)).await {
                 // The pool has logged why there is none.
-                Ok(Ok((answers, _))) => decided.extend(answers),
+                Ok(Ok((answers, _))) => {
+                    decided.extend(answers.into_iter().filter(|(_, by)| !is_poor(&by.matter, &by.judge)));
+                }
                 Ok(Err(error)) => failure = Some(error.error),
                 Err(_) => {
                     tracing::warn!(questions = open.len(), "the language model took too long to decide");
@@ -447,13 +460,18 @@ impl Decider {
         self.wordings.iter().find(|(of, _)| *of == matter).map(|(_, wording)| wording)
     }
 
+    /// Of such a judge no answer is taken: whatever is decided here acts at once, and without one there is an outcome that
+    /// harms nobody.
+    async fn is_poor(&self, model: &str, matter: Matter) -> bool {
+        is_poor(&self.store, model, matter.as_str(), self.wording(matter)).await
+    }
+
     async fn ask_decision(&self, shown: &Shown<'_>, open: &[Named], limit: Duration) -> BTreeMap<String, Decided> {
         let usable = |decision: &&Decision| decision.active && !open.is_empty() && !decision.is_pausing();
         let Some(decision) = self.decision.as_ref().filter(usable) else { return BTreeMap::new() };
         let mut passed_on = Vec::new();
         for matter in open.iter().map(|named| named.matter).collect::<BTreeSet<_>>() {
-            let wording = self.wording(matter);
-            if goes_to_the_other(&self.store, &decision.model, &self.language, matter.as_str(), wording).await {
+            if self.is_poor(&decision.model, matter).await {
                 passed_on.push(matter);
             }
         }

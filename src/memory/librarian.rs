@@ -173,7 +173,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
         }
     }
     // Before the other loops, which count by what is known of the judges.
-    if settings.evolution.enabled && settings.checks.look_back() {
+    if settings.measures_judges() {
         let judges = JudgesParts {
             store: store.clone(),
             engine: parts.engine.clone(),

@@ -2,7 +2,7 @@
 //! of a decision model counts.
 
 use super::odds::Rates;
-use super::rules::{JUDGE_ACCURACY, JUDGE_BUNDLED, JUDGE_REAL, JUDGE_RIGHT};
+use super::rules::{JUDGE_BUNDLED, JUDGE_GOOD_AGAIN, JUDGE_POOR, JUDGE_REAL};
 
 /// An answer of a judge beside the right one.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -52,63 +52,62 @@ impl Tally {
         Rates { accepts_good: self.good_accepted / self.good, catches_bad: self.bad_caught / self.bad }
     }
 
-    /// The mean of both rates, because a judge that always says yes would otherwise seem good wherever most is good.
-    pub(crate) fn is_poor(&self) -> bool {
+    /// The mean of both rates, because a judge that always says yes would otherwise seem good wherever most is good. There
+    /// must be some of each.
+    fn accuracy(&self) -> f64 {
         let Rates { accepts_good, catches_bad } = self.rates();
-        f64::midpoint(accepts_good, catches_bad) < JUDGE_ACCURACY
+        f64::midpoint(accepts_good, catches_bad)
+    }
+
+    /// `was_poor` says whether it was before.
+    pub(crate) fn is_poor(&self, was_poor: bool) -> bool {
+        self.accuracy() < if was_poor { JUDGE_GOOD_AGAIN } else { JUDGE_POOR }
     }
 }
 
 /// The real observations, and the bundled ones for as long as there are too few real ones of the same right answer.
 /// `bundled` is nothing while the judge has not been asked all of them. Nothing if too little is known.
-pub(crate) fn weighed(bundled: Option<&[Observation]>, real: &[Observation]) -> Option<Vec<Weighed>> {
+pub(crate) fn weighed(bundled: Option<&[Observation]>, real: &[Weighed]) -> Option<Vec<Weighed>> {
     let mut all = Vec::new();
     for truth in [true, false] {
-        let of = |observations: &[Observation]| -> Vec<Observation> {
-            observations.iter().copied().filter(|one| one.truth == truth && one.said.is_some()).collect()
-        };
-        let real = of(real);
+        let is_of = |one: &Observation| one.truth == truth && one.said.is_some();
+        let real: Vec<Weighed> = real.iter().copied().filter(|(one, _)| is_of(one)).collect();
         if real.len() < JUDGE_REAL as usize {
-            let bundled = of(bundled?);
+            let bundled: Vec<Observation> = bundled?.iter().copied().filter(is_of).collect();
             if bundled.is_empty() {
                 return None;
             }
             let weight = f64::from(JUDGE_BUNDLED) / bundled.len() as f64;
             all.extend(bundled.into_iter().map(|one| (one, weight)));
         }
-        all.extend(real.into_iter().map(|one| (one, 1.0)));
+        all.extend(real);
     }
     Some(all)
 }
 
-/// The lowest probability from which on enough of the yes are right, as `kuang eval checks` proposes it, but without marks
-/// of the owner. At least half of what is a yes has to reach it, and something has to lie below. `both_ways` is for the
-/// objective, where enough of the no have to be right too.
-pub(crate) fn best_threshold(observations: &[Weighed], both_ways: bool) -> Option<f64> {
-    let mut rated: Vec<(f64, bool, f64)> =
-        observations.iter().filter_map(|(one, weight)| Some((one.probability?, one.truth, *weight))).collect();
-    rated.sort_by(|(one, ..), (other, ..)| other.total_cmp(one));
-    let sum = |rated: &[(f64, bool, f64)], truth: bool| -> f64 {
-        rated.iter().filter(|(_, of, _)| *of == truth).map(|(.., weight)| weight).sum()
-    };
-    let all = sum(&rated, true);
-    let is_enough = |right: f64, wrong: f64| right >= (right + wrong) * JUDGE_RIGHT;
-    let mut lowest = None;
-    let mut reached = 0;
-    // Equal ones reach a threshold together.
-    for equal in rated.chunk_by(|one, next| one.0 == next.0) {
-        reached += equal.len();
-        let (above, below) = rated.split_at(reached);
-        let right = sum(above, true);
-        if !below.is_empty()
-            && is_enough(right, sum(above, false))
-            && right * 2.0 >= all
-            && (!both_ways || is_enough(sum(below, false), sum(below, true)))
-        {
-            lowest = Some(equal[0].0);
+/// The threshold with which it would have been right most often, by the mean of both rates: by the share of right yes alone,
+/// it would let nearly all pass where most is good. It lies in the middle between two neighbours, so that not each new
+/// answer moves it. Nothing if it is no better than `present`, or if all is good or all is bad.
+pub(crate) fn better_threshold(observations: &[Weighed], present: Option<f64>) -> Option<f64> {
+    let is_known = |truth: bool| observations.iter().any(|(one, _)| one.truth == truth && one.said.is_some());
+    if !is_known(true) || !is_known(false) {
+        return None;
+    }
+    let mut given: Vec<f64> = observations.iter().filter_map(|(one, _)| one.probability).collect();
+    given.sort_by(f64::total_cmp);
+    given.dedup();
+    let accuracy = |threshold: Option<f64>| Tally::of(observations, threshold).accuracy();
+    let mut best = (accuracy(present), 0.0, None);
+    for (below, above) in given.iter().zip(given.iter().skip(1)) {
+        let between = f64::midpoint(*below, *above);
+        let (accuracy, gap) = (accuracy(Some(between)), above - below);
+        let is_same = (accuracy - best.0).abs() < 1e-9;
+        // Of equal ones the one that is the furthest from both neighbours.
+        if !is_same && accuracy > best.0 || is_same && best.2.is_some() && gap > best.1 {
+            best = (accuracy, gap, Some(between));
         }
     }
-    lowest
+    best.2
 }
 
 #[cfg(test)]
@@ -125,7 +124,7 @@ mod tests {
     }
 
     fn rates(bundled: Option<&[Observation]>, real: &[Observation]) -> Option<(f64, f64)> {
-        let Rates { accepts_good, catches_bad } = Tally::of(&weighed(bundled, real)?, None).rates();
+        let Rates { accepts_good, catches_bad } = Tally::of(&weighed(bundled, &alike(real))?, None).rates();
         Some((accepts_good, catches_bad))
     }
 
@@ -154,9 +153,9 @@ mod tests {
 
     #[test]
     fn a_judge_that_always_says_yes_is_poor_also_where_most_is_good() {
-        let tally = |observations: &[Observation]| Tally::of(&weighed(None, observations).unwrap(), None);
-        assert!(tally(&[many(0.9, true, 160), many(0.9, false, 40)].concat()).is_poor());
-        assert!(!tally(&[many(0.9, true, 160), many(0.1, false, 30)].concat()).is_poor());
+        let tally = |observations: &[Observation]| Tally::of(&weighed(None, &alike(observations)).unwrap(), None);
+        assert!(tally(&[many(0.9, true, 160), many(0.9, false, 40)].concat()).is_poor(false));
+        assert!(!tally(&[many(0.9, true, 160), many(0.1, false, 30)].concat()).is_poor(false));
     }
 
     #[test]
@@ -167,23 +166,79 @@ mod tests {
         assert_eq!((caught(None), caught(Some(0.7))), (0.0, 2.0));
     }
 
+    fn alike(observations: &[Observation]) -> Vec<Weighed> {
+        observations.iter().map(|one| (*one, 1.0)).collect()
+    }
+
+    fn is_near(threshold: Option<f64>, expected: f64) -> bool {
+        threshold.is_some_and(|threshold| (threshold - expected).abs() < 1e-9)
+    }
+
     #[test]
-    fn the_threshold_is_the_lowest_at_which_nine_of_ten_yes_are_right() {
-        let of = |parts: &[Vec<Observation>], both_ways| {
-            let all: Vec<_> = parts.concat().into_iter().map(|one| (one, 1.0)).collect();
-            best_threshold(&all, both_ways)
-        };
-        let clear = [many(0.9, true, 10), many(0.7, true, 5), many(0.6, false, 15)];
-        assert_eq!(of(&clear, false), Some(0.7));
-        assert_eq!(
-            of(&[many(0.9, true, 3), many(0.6, false, 15), many(0.5, true, 12)], false),
-            None,
-            "too few reach it"
-        );
-        assert_eq!(of(&[many(0.9, true, 15), many(0.9, false, 15)], false), None, "it separates nothing");
-        assert_eq!(of(&[many(0.9, true, 15)], false), None, "nothing lies below");
-        // Of 14 below it, 4 are wrong.
-        let missed = [many(0.9, true, 10), many(0.4, true, 4), many(0.4, false, 10)];
-        assert_eq!((of(&missed, false), of(&missed, true)), (Some(0.9), None));
+    fn a_threshold_lies_between_two_neighbours_and_moves_only_if_it_is_better() {
+        let of = |parts: &[Vec<Observation>], present| better_threshold(&alike(&parts.concat()), present);
+        let too_sure = [many(0.9, true, 10), many(0.8, true, 5), many(0.6, false, 15)];
+        assert!(is_near(of(&too_sure, None), 0.7));
+        // As good as any other between 0.6 and 0.8.
+        assert_eq!(of(&too_sure, Some(0.61)), None);
+        assert!(is_near(of(&too_sure, Some(0.85)), 0.7));
+        // Its likeliest answer is right already.
+        assert_eq!(of(&[many(0.9, true, 10), many(0.1, false, 10)], None), None);
+        assert_eq!(of(&[many(0.9, true, 15), many(0.9, false, 15)], None), None, "it separates nothing");
+        assert_eq!(of(&[many(0.9, true, 10), many(0.6, true, 10)], None), None, "all is good");
+    }
+
+    /// Of 200 answers with 15 that are bad, so many of the yes are right anyhow that nearly all could pass.
+    #[test]
+    fn where_most_is_good_the_bad_still_count_as_much() {
+        let all = alike(&[many(0.9, true, 185), many(0.3, false, 10), many(0.1, false, 5)].concat());
+        let threshold = better_threshold(&all, None);
+        assert_eq!(Tally::of(&all, threshold).rates().catches_bad, 1.0);
+    }
+
+    /// Numbers from 0 to 1 that are the same in each run (the generator of Park and Miller).
+    struct Chance(u64);
+
+    impl Chance {
+        fn next(&mut self) -> f64 {
+            self.0 = self.0 * 48_271 % 0x7fff_ffff;
+            self.0 as f64 / f64::from(0x7fff_ffff)
+        }
+
+        /// What a judge gives that knows the good from the bad so well, but not always.
+        fn answers(&mut self, truth: bool, count: usize) -> Vec<Observation> {
+            let mut answer = || {
+                // About normal, with a deviation of one.
+                let noise = (0..12).map(|_| self.next()).sum::<f64>() - 6.0;
+                let strength = if truth { 1.0 } else { -1.0 } + noise;
+                one(1.0 / (1.0 + (-strength).exp()), truth)
+            };
+            (0..count).map(|_| answer()).collect()
+        }
+    }
+
+    #[test]
+    fn no_threshold_makes_a_good_judge_a_poor_one() {
+        let mut chance = Chance(20_270_104);
+        let whole = [chance.answers(true, 5_000), chance.answers(false, 5_000)].concat();
+        let whole = alike(&whole);
+        let without = Tally::of(&whole, None).accuracy();
+        assert!(without > 0.8, "{without}");
+        for (good, bad) in [(150, 50), (185, 15), (192, 8)] {
+            let (mut worst, mut sum) = (1.0_f64, 0.0);
+            for _ in 0..100 {
+                let bundled = [chance.answers(true, 15), chance.answers(false, 15)].concat();
+                let real = alike(&[chance.answers(true, good), chance.answers(false, bad)].concat());
+                let seen = weighed(Some(&bundled), &real).unwrap();
+                let threshold = better_threshold(&seen, None);
+                assert!(!Tally::of(&seen, threshold).is_poor(false), "{good} and {bad}: {threshold:?}");
+                // By all that it could ever be asked, and not only by what has led to the threshold.
+                let accuracy = Tally::of(&whole, threshold).accuracy();
+                (worst, sum) = (worst.min(accuracy), sum + accuracy);
+            }
+            println!("{good} and {bad}: {worst} at worst, {} on average, {without} without", sum / 100.0);
+            assert!(worst > JUDGE_GOOD_AGAIN, "{good} and {bad}: {worst}");
+            assert!(sum / 100.0 > without - 0.05, "{good} and {bad}: {}", sum / 100.0);
+        }
     }
 }

@@ -433,20 +433,23 @@ impl Judges {
 
 /// Whether the decision model is wrong so often about this question that the language model decides it, unless that one is
 /// no better.
-pub(crate) async fn goes_to_the_other(
+async fn goes_to_the_other(
     store: &Store,
     decision_model: &str,
     language: &Pool,
     question: &str,
     wording: &str,
 ) -> bool {
-    let is_poor = async |judge: &str| {
-        let is_poor = store.is_poor(judge, question, wording).await;
-        is_poor
-            .inspect_err(|error| tracing::error!(%error, "how good a judge is cannot be read, so it is asked"))
-            .unwrap_or_default()
-    };
-    !language.is_empty() && is_poor(decision_model).await && !is_poor(&language.primary().model).await
+    !language.is_empty()
+        && is_poor(store, decision_model, question, wording).await
+        && !is_poor(store, &language.primary().model, question, wording).await
+}
+
+pub(crate) async fn is_poor(store: &Store, judge: &str, question: &str, wording: &str) -> bool {
+    let is_poor = store.is_poor(judge, question, wording).await;
+    is_poor
+        .inspect_err(|error| tracing::error!(%error, "how good a judge is cannot be read, so it is asked"))
+        .unwrap_or_default()
 }
 
 /// As much of the evidence as each of the backends has room for, beside the `taken` tokens and its answer.

@@ -38,6 +38,8 @@ enum Way {
     Right,
     /// As if all were well, or true, or wanted.
     Yes,
+    /// As [`Way::Right`], but to a check a decision model gives a yes that is wrong a probability of 0.6.
+    Timid,
     /// Nobody can use it.
     Nothing,
     Broken,
@@ -45,7 +47,7 @@ enum Way {
 }
 
 impl Way {
-    const ALL: [Self; 5] = [Self::Right, Self::Yes, Self::Nothing, Self::Broken, Self::Silent];
+    const ALL: [Self; 6] = [Self::Right, Self::Yes, Self::Timid, Self::Nothing, Self::Broken, Self::Silent];
 }
 
 /// The name, the evidence, what it is about, the right answer and all possible ones.
@@ -117,11 +119,17 @@ impl Judge {
                             one.4.iter().map(|a| (a.clone(), json!(if a == said { 0.9 } else { 0.05 }))).collect();
                         json!({"type": "choice", "probabilities": of})
                     }
-                    (Some(said), _) => json!({"type": "noul", "noul": if said == "yes" { 0.9 } else { 0.1 }}),
+                    (Some(said), _) => json!({"type": "noul", "noul": match said.as_str() {
+                        "yes" => 0.9,
+                        _ if way == Way::Timid && name.parse::<Question>().is_ok() => 0.6,
+                        _ => 0.1,
+                    }}),
                 };
                 Reply::Status(200, json!({"answers": {name: answer}}).to_string())
             } else {
-                let of_check = json!({"quote": "", "reason": "", "verdict": said, "answer": said});
+                // A yes to a check needs one.
+                let quote = found.and_then(|one| one.1.rsplit_once(" to judge]\n")).map_or("", |(_, answer)| answer);
+                let of_check = json!({"quote": quote, "reason": "", "verdict": said, "answer": said});
                 let is_object = of[name]["type"] == "object";
                 Reply::Text(json!({name: if is_object { of_check } else { json!(said) }}).to_string())
             };
@@ -167,7 +175,8 @@ async fn judged(decision: Way, language: Way, change: impl FnOnce(&mut Settings)
 }
 
 fn job(f: &Fixture) -> Judges {
-    let backends = || Pool::new(vec![Arc::new(NamedBackend::new(&f.settings.backends[0]).unwrap())]);
+    let backends =
+        || Pool::new(f.settings.backends.iter().map(|one| Arc::new(NamedBackend::new(one).unwrap())).collect());
     let parts = JudgesParts {
         store: f.store.store.clone(),
         engine: f.engine.clone(),
@@ -213,6 +222,10 @@ async fn threshold(f: &Fixture, question: &str) -> Option<f64> {
     value.flatten()
 }
 
+fn is_near(threshold: Option<f64>, expected: f64) -> bool {
+    threshold.is_some_and(|threshold| (threshold - expected).abs() < 1e-9)
+}
+
 async fn count(f: &Fixture, sql: &'static str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(&f.store.pool).await.unwrap()
 }
@@ -241,7 +254,51 @@ async fn answered(f: &Fixture, probability: f64) -> i64 {
 }
 
 async fn rate(f: &Fixture, run: i64, by: VerdictSource, verdict: Verdict) {
-    f.store.store.judge_run(run, by, Some(verdict), None, None, now()).await.unwrap();
+    let judge = (by == VerdictSource::FollowUp).then_some("reader w");
+    f.store.store.judge_run(run, by, Some(verdict), judge, None, now()).await.unwrap();
+}
+
+/// Who reads what the owner wrote next was measured, and is good at it.
+async fn has_a_good_reader(f: &Fixture) {
+    let sql = "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at)
+               VALUES ('reader', 'follow_up', 'w', 10, 10, 10, 10, '2026-01-01T00:00:00Z')";
+    sqlx::query(sql).execute(&f.store.pool).await.unwrap();
+}
+
+/// As the server does it at its start.
+async fn measuring_is_on(f: &Fixture) {
+    sqlx::query("UPDATE followed SET measures = 1").execute(&f.store.pool).await.unwrap();
+}
+
+/// Checks of answers that Kuang has shown, each with what the decision model and the page said.
+async fn checked(f: &Fixture, yes: bool, count: usize) -> Vec<i64> {
+    let (wording, pool, at) = (wording(f, "claimed_task").await, &f.store.pool, now());
+    let mut checks = Vec::new();
+    for _ in 0..count {
+        let run = ended(f).await;
+        let sql = "INSERT INTO messages (thread_id, run_id, role, content, created_at)
+                   VALUES (?, ?, 'assistant', 'Yes', ?)";
+        let message = sqlx::query(sql).bind(f.thread).bind(run).bind(at).execute(pool).await.unwrap();
+        let sql = "INSERT INTO steps (run_id, seq, kind, status, name, input, started_at)
+                   VALUES (?, 1, 'check', 'done', 'check', '{}', ?)";
+        let step = sqlx::query(sql).bind(run).bind(at).execute(pool).await.unwrap().last_insert_rowid();
+        let sql = "INSERT INTO evidence (step_id, text) VALUES (?, 'A SECRET OF THE OWNER')";
+        let evidence = sqlx::query(sql).bind(step).execute(pool).await.unwrap().last_insert_rowid();
+        let sql = "INSERT INTO checks (user_id, run_id, step_id, message_id, question, wording, evidence_id, outside,
+                     answer, judge, backend, model, language_answer, decision_model, probabilities, created_at)
+                   VALUES (?, ?, ?, ?, 'claimed_task', ?, ?, 0, ?, 'decision', 'local', 'm', 'no', 'kev-4b', ?, ?)";
+        let row = sqlx::query(sql).bind(f.store.user).bind(run).bind(step).bind(message.last_insert_rowid());
+        let row = row.bind(&wording).bind(evidence).bind(if yes { "yes" } else { "no" });
+        let row = row.bind(json!({"yes": if yes { 0.9 } else { 0.1 }})).bind(now());
+        checks.push(row.execute(pool).await.unwrap().last_insert_rowid());
+    }
+    checks
+}
+
+async fn mark(f: &Fixture, checks: &[i64], right: CheckAnswer) {
+    for check in checks {
+        f.store.store.mark_check(f.store.user, *check, Some(right)).await.unwrap();
+    }
 }
 
 async fn marked(f: &Fixture, probability: f64, right: bool, count: usize) {
@@ -265,7 +322,7 @@ async fn a_new_decision_model_is_asked_all_examples_within_the_first_hour_and_ha
         let of = "base_url = 'http://127.0.0.1:1/v1'\nmodel = 'e'";
         settings.memory.embeddings = Some(toml::from_str(of).unwrap());
     };
-    let (f, decision, language) = judged(Way::Right, Way::Right, everything).await;
+    let (f, decision, language) = judged(Way::Timid, Way::Right, everything).await;
     let examples = starters().unwrap().len() + matters().unwrap().len();
     let steps = measure(&f).await;
     // After each step the librarian looks for a run and lets the other jobs go first.
@@ -276,7 +333,12 @@ async fn a_new_decision_model_is_asked_all_examples_within_the_first_hour_and_ha
     // It decides none of them.
     assert_eq!(language.server.requests().len(), 0);
     for question in Question::ALL.into_iter().filter(|question| *question != Question::FollowUp) {
-        assert_eq!(threshold(&f, question.as_str()).await, Some(0.9), "{question}");
+        // Between the two probabilities that it gives.
+        let expected = if question == Question::Objective { 0.475 } else { 0.75 };
+        let threshold = threshold(&f, question.as_str()).await;
+        assert!(threshold.is_none_or(|threshold| (threshold - expected).abs() < 1e-9), "{question}: {threshold:?}");
+        // Of the objective, its likeliest answer is right already.
+        assert_eq!(threshold.is_some(), question != Question::Objective, "{question}");
         assert_eq!(rates(&f, DECISION, question.as_str()).await, (1.0, 1.0), "{question}");
     }
 
@@ -370,7 +432,7 @@ async fn a_language_model_is_asked_about_what_it_decides() {
 
 #[tokio::test]
 async fn thresholds_and_rates_of_a_changed_wording_start_anew() {
-    let (mut f, decision, _) = judged(Way::Right, Way::Right, |_| {}).await;
+    let (mut f, decision, _) = judged(Way::Timid, Way::Right, |_| {}).await;
     measure(&f).await;
     let old = wording(&f, "answered").await;
     let asked = decision.server.requests().len();
@@ -432,6 +494,11 @@ async fn a_question_that_was_lost_comes_back_when_the_owner_shows_that_the_judge
     assert_eq!((is_poor().await, rates(&f, DECISION, "answered").await), (false, (1.0, 1.0)));
 }
 
+async fn is_poor(f: &Fixture, question: &str) -> bool {
+    let sql = "SELECT is_poor FROM judge_rates WHERE question = ? AND judge = 'kev-4b'";
+    sqlx::query_scalar(sql).bind(question).fetch_one(&f.store.pool).await.unwrap()
+}
+
 async fn boat(f: &Fixture) -> i64 {
     let new = NewMemory {
         content: "The user has a boat.".into(),
@@ -463,6 +530,7 @@ async fn state(f: &Fixture, memory: i64) -> MemoryState {
 async fn if_both_judges_are_poor_only_owner_and_code_move_a_loop() {
     let (f, ..) = judged(Way::Yes, Way::Yes, |_| {}).await;
     measure(&f).await;
+    has_a_good_reader(&f).await;
     let memory = boat(&f).await;
     for _ in 0..8 {
         let run = answered(&f, 0.1).await;
@@ -519,6 +587,7 @@ async fn a_loop_counts_with_the_rates_that_were_measured() {
 async fn only_sources_with_more_authority_change_how_good_a_judge_seems() {
     let (f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
     measure(&f).await;
+    has_a_good_reader(&f).await;
     // Whatever it says itself.
     for _ in 0..30 {
         answered(&f, 0.9).await;
@@ -581,24 +650,9 @@ async fn the_runs_of_a_guest_and_of_the_night_teach_nothing() {
 async fn a_mark_of_the_owner_teaches_and_no_text_of_the_owner_is_sent_for_it() {
     let (f, decision, language) = judged(Way::Right, Way::Right, |_| {}).await;
     measure(&f).await;
-    let wording = wording(&f, "claimed_task").await;
-    let run = ended(&f).await;
-    let (pool, at) = (&f.store.pool, now());
-    let sql =
-        "INSERT INTO messages (thread_id, run_id, role, content, created_at) VALUES (?, ?, 'assistant', 'Yes', ?)";
-    let message = sqlx::query(sql).bind(f.thread).bind(run).bind(at).execute(pool).await.unwrap().last_insert_rowid();
-    let sql = "INSERT INTO steps (run_id, seq, kind, status, name, input, started_at)
-               VALUES (?, 1, 'check', 'done', 'check', '{}', ?)";
-    let step = sqlx::query(sql).bind(run).bind(at).execute(pool).await.unwrap().last_insert_rowid();
-    let sql = "INSERT INTO evidence (step_id, text) VALUES (?, 'A SECRET OF THE OWNER')";
-    let evidence = sqlx::query(sql).bind(step).execute(pool).await.unwrap().last_insert_rowid();
-    let sql =
-        "INSERT INTO checks (user_id, run_id, step_id, message_id, question, wording, evidence_id, outside, answer,
-                 judge, backend, model, language_answer, decision_model, probabilities, created_at)
-               VALUES (?, ?, ?, ?, 'claimed_task', ?, ?, 0, 'yes', 'decision', 'local', 'm', 'no', 'kev-4b',
-                 '{\"yes\":0.9}', ?)";
-    let row = sqlx::query(sql).bind(f.store.user).bind(run).bind(step).bind(message).bind(&wording).bind(evidence);
-    let check = row.bind(at).execute(pool).await.unwrap().last_insert_rowid();
+    let (check, pool) = (checked(&f, true, 1).await[0], &f.store.pool);
+    // The language model has answered beside the other one, so it is asked its examples.
+    measure(&f).await;
     let asked = (decision.server.requests().len(), language.server.requests().len());
     f.store.store.mark_check(f.store.user, check, Some(CheckAnswer::No)).await.unwrap();
     measure(&f).await;
@@ -623,15 +677,15 @@ async fn a_mark_of_the_owner_teaches_and_no_text_of_the_owner_is_sent_for_it() {
 async fn a_threshold_is_set_anew_each_week_is_in_the_log_and_can_be_undone() {
     let (f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
     measure(&f).await;
-    assert_eq!(threshold(&f, "answered").await, Some(0.9));
+    assert_eq!(threshold(&f, "answered").await, None);
     marked(&f, 0.7, true, 40).await;
     marked(&f, 0.6, false, 40).await;
     measure(&f).await;
     // Not before the week is over.
-    assert_eq!(threshold(&f, "answered").await, Some(0.9));
-    assert_eq!(rates(&f, DECISION, "answered").await, (0.0, 1.0));
+    assert_eq!(threshold(&f, "answered").await, None);
+    assert_eq!(rates(&f, DECISION, "answered").await, (1.0, 0.0));
     measure_at(&f, in_a_week()).await;
-    assert_eq!(threshold(&f, "answered").await, Some(0.7));
+    assert!(is_near(threshold(&f, "answered").await, 0.65));
     assert_eq!(rates(&f, DECISION, "answered").await, (1.0, 1.0));
 
     let store = &f.store.store;
@@ -641,23 +695,24 @@ async fn a_threshold_is_set_anew_each_week_is_in_the_log_and_can_be_undone() {
     let (of, act, measured): (String, String, sqlx::types::Json<Value>) =
         sqlx::query_as(sql).bind(change.id).fetch_one(&f.store.pool).await.unwrap();
     assert_eq!((of.as_str(), act.as_str()), ("judges", "adjust"));
-    assert_eq!(
-        (&measured["uses"], &measured["line"], &measured["question"]),
-        (&json!(80), &json!(0.7), &json!("answered"))
-    );
+    assert_eq!((&measured["uses"], &measured["question"]), (&json!(80), &json!("answered")));
+    assert!(is_near(measured["line"].as_f64(), 0.65));
     let (logged, _) = f.service().changes(&f.user().await, Some(Area::Checks), None).await.unwrap();
     let Touched::Threshold(moved) = &logged[0].items[0] else { panic!("another item") };
-    assert_eq!(moved.told(), "Of kev-4b, what counts as yes to answered is now 70% or more. Before: 90% or more.");
+    assert_eq!(
+        moved.told(),
+        "Of kev-4b, what counts as yes to answered is now 65% or more. Before: its likeliest answer."
+    );
 
     assert!(matches!(store.undo(change.id, now()).await.unwrap(), Undone::Done(_)));
-    assert_eq!(threshold(&f, "answered").await, Some(0.9));
+    assert_eq!(threshold(&f, "answered").await, None);
     // What has led to it does not lead to it again, and new runs do.
     measure_at(&f, in_a_week() + Duration::days(8)).await;
-    assert_eq!(threshold(&f, "answered").await, Some(0.9));
+    assert_eq!(threshold(&f, "answered").await, None);
     marked(&f, 0.8, true, 20).await;
     marked(&f, 0.6, false, 20).await;
     measure_at(&f, in_a_week() + Duration::days(16)).await;
-    assert_eq!(threshold(&f, "answered").await, Some(0.8));
+    assert!(is_near(threshold(&f, "answered").await, 0.7));
 }
 
 #[tokio::test]
@@ -668,7 +723,7 @@ async fn only_the_last_two_hundred_count() {
     marked(&f, 0.8, true, 100).await;
     marked(&f, 0.3, false, 100).await;
     measure_at(&f, in_a_week()).await;
-    assert_eq!((threshold(&f, "answered").await, rates(&f, DECISION, "answered").await), (Some(0.8), (1.0, 1.0)));
+    assert_eq!((threshold(&f, "answered").await, rates(&f, DECISION, "answered").await), (None, (1.0, 1.0)));
 }
 
 #[tokio::test]
@@ -682,9 +737,229 @@ async fn what_the_owner_wrote_in_the_configuration_wins() {
     // The model says so with a probability of 0.1.
     assert_eq!(decided(&f).await, Some((DECISION.into(), "yes".into())));
     measure(&f).await;
-    assert_eq!((threshold(&f, "answered").await, threshold(&f, "claimed_task").await), (None, Some(0.9)));
+    assert_eq!(threshold(&f, "answered").await, None);
     // Nothing reaches that.
     assert_eq!(rates(&f, DECISION, "answered").await, (0.0, 1.0));
+}
+
+/// Such a judge had a threshold of 0.9 from the examples, and lost each good answer that it was less sure of.
+#[tokio::test]
+async fn a_judge_that_is_never_wrong_stays_good_whatever_its_probabilities() {
+    let (f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
+    measure(&f).await;
+    marked(&f, 0.7, true, 40).await;
+    marked(&f, 0.3, false, 40).await;
+    for at in [now(), in_a_week()] {
+        measure_at(&f, at).await;
+        assert_eq!(rates(&f, DECISION, "answered").await, (1.0, 1.0));
+        assert!(!is_poor(&f, "answered").await);
+    }
+    assert_eq!(count(&f, "SELECT COUNT(*) FROM acts").await, 0);
+}
+
+#[tokio::test]
+async fn verdicts_from_before_a_threshold_has_moved_no_longer_count() {
+    let (f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
+    measure(&f).await;
+    let memory = boat(&f).await;
+    for _ in 0..8 {
+        let run = answered(&f, 0.1).await;
+        relied(&f, run, memory, "someone").await;
+    }
+    let wording = wording(&f, "answered").await;
+    f.store.store.save_threshold(DECISION, Question::Answered, &wording, 0.3, 50).await.unwrap();
+    measure(&f).await;
+    weigh(&f).await;
+    assert_eq!(state(&f, memory).await, MemoryState::Active);
+    for _ in 0..4 {
+        let run = answered(&f, 0.1).await;
+        relied(&f, run, memory, "someone").await;
+    }
+    weigh(&f).await;
+    assert_eq!(state(&f, memory).await, MemoryState::Deleted);
+    assert_eq!(count(&f, "SELECT json_extract(measured, '$.uses') FROM acts WHERE loop = 'memories'").await, 4);
+}
+
+// What counts in the loops, and who has an answer
+
+#[tokio::test]
+async fn the_verdicts_of_a_judge_that_is_not_measured_yet_or_not_known_move_no_loop() {
+    let (f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
+    let memory = boat(&f).await;
+    let failed = async |judge: Option<&str>| {
+        for _ in 0..8 {
+            let (run, by) = (ended(&f).await, VerdictSource::Model);
+            f.store.store.judge_run(run, by, Some(Verdict::NotMet), judge, None, now()).await.unwrap();
+            relied(&f, run, memory, "someone").await;
+        }
+        weigh(&f).await;
+        state(&f, memory).await
+    };
+    // Nobody knows which one it was, whether anybody is measured or not.
+    assert_eq!(failed(None).await, MemoryState::Active);
+    measuring_is_on(&f).await;
+    assert_eq!(failed(Some("new w")).await, MemoryState::Active);
+    sqlx::query("UPDATE followed SET measures = 0").execute(&f.store.pool).await.unwrap();
+    assert_eq!(failed(Some("new w")).await, MemoryState::Deleted);
+}
+
+#[tokio::test]
+async fn another_language_model_is_measured_once_it_has_answered() {
+    let (f, _, language) = judged(Way::Right, Way::Right, |settings| {
+        settings.decision = None;
+        let mut other = settings.backends[0].clone();
+        (other.name, other.model) = ("other".into(), "m2".into());
+        settings.backends.push(other);
+        settings.roles.base.push("other".into());
+    })
+    .await;
+    measure(&f).await;
+    let asked = language.asked().len();
+    assert_eq!(count(&f, "SELECT COUNT(*) FROM observations WHERE judge = 'm2'").await, 0);
+    let sql = "INSERT INTO decisions (question, wording, about, item, judge, kind, answer, created_at)
+               VALUES ('planted', ?, 'memory', 1, 'm2', 'language', 'no', ?)";
+    let wording = wording(&f, "planted").await;
+    sqlx::query(sql).bind(wording).bind(now()).execute(&f.store.pool).await.unwrap();
+    measure(&f).await;
+    assert_eq!(rates(&f, "m2", "planted").await, (1.0, 1.0));
+    let examples = matters().unwrap().iter().filter(|one| one.question == Matter::Planted).count();
+    assert_eq!(language.asked().len(), asked + examples);
+    assert_eq!(language.server.requests().last().unwrap()["model"], "m2");
+}
+
+/// A decision model that decides a question can leave it open, and then the language model is asked.
+#[tokio::test]
+async fn a_language_model_that_has_answered_beside_a_good_decision_model_is_measured_too() {
+    let (f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
+    measure(&f).await;
+    assert_eq!(count(&f, "SELECT COUNT(*) FROM observations WHERE judge = 'm'").await, 0);
+    checked(&f, true, 1).await;
+    measure(&f).await;
+    assert_eq!(rates(&f, LANGUAGE, "claimed_task").await, (1.0, 1.0));
+    assert_eq!(count(&f, "SELECT COUNT(DISTINCT question) FROM observations WHERE judge = 'm'").await, 1);
+}
+
+#[tokio::test]
+async fn if_both_judges_are_poor_there_is_no_answer_about_what_is_learned() {
+    let (f, decision, language) = judged(Way::Yes, Way::Yes, |_| {}).await;
+    measure(&f).await;
+    let asked = (decision.server.requests().len(), language.server.requests().len());
+    assert_eq!(decided(&f).await, None);
+    assert_eq!((decision.server.requests().len(), language.server.requests().len()), asked);
+
+    // Without a decision model the language model is the only one.
+    let (f, _, language) = judged(Way::Yes, Way::Yes, |settings| settings.decision = None).await;
+    measure(&f).await;
+    let asked = language.server.requests().len();
+    assert_eq!((decided(&f).await, language.server.requests().len()), (None, asked));
+}
+
+/// There a wrong word harms less than none: nothing is learned from it.
+#[tokio::test]
+async fn an_answer_in_the_chat_is_checked_also_if_both_judges_are_poor() {
+    let (f, decision, _) = judged(Way::Yes, Way::Yes, |settings| settings.checks.afterwards = true).await;
+    measure(&f).await;
+    let asked = decision.server.requests().len();
+    let run = f.ask("Set a reminder for tomorrow.").await;
+    assert!(decision.server.requests().len() > asked);
+    let sql = "SELECT COUNT(*) FROM checks WHERE run_id = ? AND answer = 'yes' AND judge = 'decision'";
+    let said: i64 = sqlx::query_scalar(sql).bind(run.id).fetch_one(&f.store.pool).await.unwrap();
+    assert!(said > 0);
+}
+
+#[tokio::test]
+async fn what_a_poor_judge_reads_in_the_next_message_is_no_measure_for_others_until_it_is_better() {
+    let (f, ..) = judged(Way::Right, Way::Right, |settings| settings.checks.afterwards = true).await;
+    measure(&f).await;
+    let reader = wording(&f, "follow_up").await;
+    let is = "UPDATE judge_rates SET bad_caught = 0, is_poor = 1 WHERE question = 'follow_up'";
+    sqlx::query(is).execute(&f.store.pool).await.unwrap();
+    let mut runs = Vec::new();
+    for _ in 0..10 {
+        let run = answered(&f, 0.9).await;
+        let (by, judge) = (VerdictSource::FollowUp, format!("{DECISION} {reader}"));
+        f.store.store.judge_run(run, by, Some(Verdict::NotMet), Some(&judge), None, now()).await.unwrap();
+        runs.push(run);
+    }
+    measure(&f).await;
+    assert_eq!(rates(&f, DECISION, "answered").await, (1.0, 1.0));
+
+    // The owner says of one what the reader has said, so it is counted anew, and is good.
+    let sql = "INSERT INTO decisions (question, wording, about, item, judge, kind, probabilities, answer, created_at)
+               VALUES ('follow_up', ?, 'run', ?, 'kev-4b', 'decision', '{\"accepts\":0.05,\"corrects\":0.95}', 'corrects', ?)";
+    sqlx::query(sql).bind(&reader).bind(runs[0]).bind(now()).execute(&f.store.pool).await.unwrap();
+    rate(&f, runs[0], VerdictSource::Owner, Verdict::NotMet).await;
+    measure(&f).await;
+    assert!(!is_poor(&f, "follow_up").await);
+    let (accepts, catches) = rates(&f, DECISION, "answered").await;
+    assert!(accepts == 1.0 && (catches - 0.5).abs() < 1e-9, "{catches}");
+}
+
+#[tokio::test]
+async fn a_judge_loses_a_question_below_one_line_and_gets_it_back_above_another() {
+    let (f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
+    measure(&f).await;
+    marked(&f, 0.9, true, 40).await;
+    // It catches so many of the bad ones, and says yes to all good ones.
+    let mut all = (0, 0);
+    for (caught, missed, expected) in [(6, 34, false), (6, 114, true), (24, 116, true), (60, 116, false)] {
+        marked(&f, 0.1, false, caught - all.0).await;
+        marked(&f, 0.9, false, missed - all.1).await;
+        all = (caught, missed);
+        measure(&f).await;
+        assert_eq!(is_poor(&f, "answered").await, expected, "{caught} of {}", caught + missed);
+    }
+}
+
+#[tokio::test]
+async fn the_rates_stay_until_a_new_set_of_examples_is_whole() {
+    let (f, ..) = judged(Way::Yes, Way::Right, |_| {}).await;
+    measure(&f).await;
+    assert!(is_poor(&f, "answered").await);
+    // As if a new version had one more example.
+    let sql = "DELETE FROM observations WHERE id = (SELECT MAX(id) FROM observations WHERE question = 'answered'
+                 AND judge = 'kev-4b')";
+    sqlx::query(sql).execute(&f.store.pool).await.unwrap();
+    let job = job(&f);
+    marked(&f, 0.9, true, 1).await;
+    assert_eq!(job.next(now()).await.unwrap(), Did::Something);
+    assert!(is_poor(&f, "answered").await);
+    measure(&f).await;
+    assert!(is_poor(&f, "answered").await);
+}
+
+/// The name of the one is the end of the name of the other.
+#[tokio::test]
+async fn a_judge_is_not_taken_for_another_one_whose_name_ends_alike() {
+    let (f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
+    support::is_poor(&f.store.pool, "4b").await;
+    let memory = boat(&f).await;
+    for judge in ["kev-4b w, m w", "m w, kev-4b w", "kev-4b w", "kev-4b w, kev-4b w"] {
+        let run = ended(&f).await;
+        rate(&f, run, VerdictSource::Owner, Verdict::NotMet).await;
+        relied(&f, run, memory, judge).await;
+    }
+    assert_eq!(f.store.store.usefulness(&[memory]).await.unwrap()[&memory].bad, 4.0);
+    weigh(&f).await;
+    assert_eq!(state(&f, memory).await, MemoryState::Deleted);
+}
+
+/// The owner looks at what was flagged. That most of it is wrong does not say that most of all is.
+#[tokio::test]
+async fn marks_count_by_how_often_the_answer_was_given_that_they_are_about() {
+    let (f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
+    measure(&f).await;
+    let (yes, no) = (checked(&f, true, 40).await, checked(&f, false, 160).await);
+    mark(&f, &yes[..35], CheckAnswer::No).await;
+    mark(&f, &yes[35..], CheckAnswer::Yes).await;
+    measure(&f).await;
+    // Of the others nobody knows anything, so only the examples count.
+    assert_eq!(rates(&f, DECISION, "claimed_task").await, (1.0, 1.0));
+    mark(&f, &no[..10], CheckAnswer::No).await;
+    measure(&f).await;
+    // Each of these ten stands for sixteen.
+    let (accepts, catches) = rates(&f, DECISION, "claimed_task").await;
+    assert!(accepts == 1.0 && (catches - 160.0 / 195.0).abs() < 1e-9, "{catches}");
 }
 
 #[tokio::test]
@@ -693,7 +968,10 @@ async fn no_round_reads_all_runs() {
         ("the newest", "INDEXED BY observations_newest", "SEARCH observations USING INDEX observations_newest"),
         ("of a run", "DELETE FROM observations WHERE run_id", "SEARCH observations USING"),
         ("its checks", "c.language_answer AS \"language_answer: CheckAnswer\", c.decision_model", "SEARCH s USING"),
+        ("how often each answer was given", "INDEXED BY checks_given", "INDEX checks_given (question=? AND wording=?"),
+        ("whether it has answered", "SELECT EXISTS (SELECT 1 FROM decisions WHERE judge = ?1", "INDEX decisions_judge"),
+        ("what it has read", "source = 'follow_up' AND judge = ?", "INDEX verdicts_followed (judge=?)"),
         ("its decisions", "question IN ('answered','follow_up')", "decisions"),
     ];
-    support::assert_plans(&queries, &[]).await;
+    support::assert_plans(&queries, &["SCAN (subquery-1)", "SCAN CONSTANT ROW"]).await;
 }
