@@ -75,9 +75,7 @@ impl Store {
                  0)
                CROSS JOIN runs r ON r.id = e.run_id
                WHERE r.verdict <> 'unknown' AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
-                 AND NOT EXISTS (
-                   SELECT 1 FROM judge_rates j
-                   WHERE j.is_poor AND instr(', ' || e.judge || ',', ', ' || j.judge || ' ' || j.wording || ','))
+                 AND NOT EXISTS (SELECT 1 FROM doubtful_effects WHERE kind = e.kind AND item = e.item AND run_id = e.run_id)
                GROUP BY e.item"#,
             memories,
             OTHER_USES
@@ -156,9 +154,7 @@ async fn uses(db: &mut SqliteConnection, memory: i64, rule: &Rule) -> Result<Use
              FROM effects e CROSS JOIN runs r ON r.id = e.run_id
              WHERE e.kind = 'memory' AND e.item = ?1 AND r.verdict <> 'unknown'
                AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
-               AND NOT EXISTS (
-                 SELECT 1 FROM judge_rates j
-                   WHERE j.is_poor AND instr(', ' || e.judge || ',', ', ' || j.judge || ' ' || j.wording || ','))
+               AND NOT EXISTS (SELECT 1 FROM doubtful_effects WHERE kind = e.kind AND item = e.item AND run_id = e.run_id)
                AND e.run_id > (
                SELECT COALESCE(MAX(measured ->> 'last_run'), 0) FROM acts WHERE loop = 'memories' AND item = ?1))
            SELECT COUNT(*) AS "uses!: u32", COALESCE(SUM(good), 0) AS "good!: f64", COALESCE(SUM(bad), 0) AS "bad!: f64",

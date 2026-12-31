@@ -136,6 +136,10 @@ pub const JUDGE_LAST: u32 = 200;
 /// ...if there are at least so many.
 pub const JUDGE_FEWEST: u32 = 30;
 
+/// A threshold moves only if the mean of both rates gets better by so much. What the judge said before a move no longer
+/// counts, and by chance alone another one nearly always seems a little better.
+pub const JUDGE_GAIN: f64 = 0.05;
+
 /// A question that a judge answers with less accuracy, which is the mean of its two rates, goes to the other judge...
 pub const JUDGE_POOR: f64 = 0.55;
 

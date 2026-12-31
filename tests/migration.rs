@@ -679,3 +679,23 @@ async fn how_strict_a_source_was_before_its_steps_were_in_the_log_is_kept() {
     let kept: Vec<_> = kept.iter().map(|(id, source, steps, since)| (*id, &**source, *steps, &**since)).collect();
     assert_eq!(kept, [(1, "harvest", 3, "a"), (2, "worker", 1, "b")]);
 }
+
+/// An undone one has no value, and has moved all the same.
+#[tokio::test]
+async fn what_was_said_before_a_threshold_was_saved_or_undone_is_known_after_the_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = before(dir.path(), 20_270_104_000_011, 22).await;
+    for (question, value) in [("answered", Some(0.7)), ("claimed_task", None)] {
+        let sql = "INSERT INTO thresholds (model, question, wording, value, examples, created_at) VALUES ('j', ?, 'w', ?, 30, 'then')";
+        sqlx::query(sql).bind(question).bind(value).execute(&pool).await.unwrap();
+    }
+    let sql = "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at)
+               SELECT 'j', value, 'w', 1, 1, 1, 1, 'later' FROM json_each('[\"answered\",\"claimed_task\",\"objective\"]')";
+    sqlx::query(sql).execute(&pool).await.unwrap();
+    pool.close().await;
+
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    let from: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT counts_from FROM judge_rates ORDER BY question").fetch_all(&pool).await.unwrap();
+    assert_eq!(from, [Some("then".to_owned()), Some("then".to_owned()), None]);
+}

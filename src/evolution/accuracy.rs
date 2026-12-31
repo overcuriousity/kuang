@@ -2,7 +2,7 @@
 //! of a decision model counts.
 
 use super::odds::Rates;
-use super::rules::{JUDGE_BUNDLED, JUDGE_GOOD_AGAIN, JUDGE_POOR, JUDGE_REAL};
+use super::rules::{JUDGE_BUNDLED, JUDGE_GAIN, JUDGE_GOOD_AGAIN, JUDGE_POOR, JUDGE_REAL};
 
 /// An answer of a judge beside the right one.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,16 +68,28 @@ impl Tally {
 /// The real observations, and the bundled ones for as long as there are too few real ones of the same right answer.
 /// `bundled` is nothing while the judge has not been asked all of them. Nothing if too little is known.
 pub(crate) fn weighed(bundled: Option<&[Observation]>, real: &[Weighed]) -> Option<Vec<Weighed>> {
+    with_bundled(bundled, real, |real| if real < JUDGE_REAL { JUDGE_BUNDLED } else { 0 })
+}
+
+/// As [`weighed`], but the bundled ones only take the place of those that are missing. They have led to what the owner has
+/// changed since, so they count as little as they can, and without them one bad case would weigh as much as all good ones.
+pub(crate) fn filled_up(bundled: Option<&[Observation]>, real: &[Weighed]) -> Option<Vec<Weighed>> {
+    with_bundled(bundled, real, |real| JUDGE_BUNDLED.saturating_sub(real))
+}
+
+/// `share` says as how many the bundled ones count beside so many real ones of the same right answer.
+fn with_bundled(bundled: Option<&[Observation]>, real: &[Weighed], share: impl Fn(u32) -> u32) -> Option<Vec<Weighed>> {
     let mut all = Vec::new();
     for truth in [true, false] {
         let is_of = |one: &Observation| one.truth == truth && one.said.is_some();
         let real: Vec<Weighed> = real.iter().copied().filter(|(one, _)| is_of(one)).collect();
-        if real.len() < JUDGE_REAL as usize {
+        let share = share(u32::try_from(real.len()).unwrap_or(u32::MAX));
+        if share > 0 {
             let bundled: Vec<Observation> = bundled?.iter().copied().filter(is_of).collect();
             if bundled.is_empty() {
                 return None;
             }
-            let weight = f64::from(JUDGE_BUNDLED) / bundled.len() as f64;
+            let weight = f64::from(share) / bundled.len() as f64;
             all.extend(bundled.into_iter().map(|one| (one, weight)));
         }
         all.extend(real);
@@ -87,7 +99,7 @@ pub(crate) fn weighed(bundled: Option<&[Observation]>, real: &[Weighed]) -> Opti
 
 /// The threshold with which it would have been right most often, by the mean of both rates: by the share of right yes alone,
 /// it would let nearly all pass where most is good. It lies in the middle between two neighbours, so that not each new
-/// answer moves it. Nothing if it is no better than `present`, or if all is good or all is bad.
+/// answer moves it. Nothing if it is not better than `present` by [`JUDGE_GAIN`], or if all is good or all is bad.
 pub(crate) fn better_threshold(observations: &[Weighed], present: Option<f64>) -> Option<f64> {
     let is_known = |truth: bool| observations.iter().any(|(one, _)| one.truth == truth && one.said.is_some());
     if !is_known(true) || !is_known(false) {
@@ -97,17 +109,22 @@ pub(crate) fn better_threshold(observations: &[Weighed], present: Option<f64>) -
     given.sort_by(f64::total_cmp);
     given.dedup();
     let accuracy = |threshold: Option<f64>| Tally::of(observations, threshold).accuracy();
-    let mut best = (accuracy(present), 0.0, None);
+    let least = accuracy(present) + JUDGE_GAIN - 1e-9;
+    let mut best: Option<(f64, f64, f64)> = None;
     for (below, above) in given.iter().zip(given.iter().skip(1)) {
         let between = f64::midpoint(*below, *above);
         let (accuracy, gap) = (accuracy(Some(between)), above - below);
-        let is_same = (accuracy - best.0).abs() < 1e-9;
         // Of equal ones the one that is the furthest from both neighbours.
-        if !is_same && accuracy > best.0 || is_same && best.2.is_some() && gap > best.1 {
-            best = (accuracy, gap, Some(between));
+        let is_better = best.is_none_or(
+            |(most, widest, _)| {
+                if (accuracy - most).abs() < 1e-9 { gap > widest } else { accuracy > most }
+            },
+        );
+        if accuracy >= least && is_better {
+            best = Some((accuracy, gap, between));
         }
     }
-    best.2
+    best.map(|(.., value)| value)
 }
 
 #[cfg(test)]
@@ -214,6 +231,39 @@ mod tests {
                 one(1.0 / (1.0 + (-strength).exp()), truth)
             };
             (0..count).map(|_| answer()).collect()
+        }
+    }
+
+    #[test]
+    fn a_threshold_that_is_hardly_better_stays_away() {
+        // Two bad ones more are caught of twenty, which is 0.05 of the mean.
+        let of = |good| {
+            alike(&[many(0.9, true, 19), many(good, true, 1), many(0.7, false, 2), many(0.1, false, 18)].concat())
+        };
+        assert!(is_near(better_threshold(&of(0.9), None), 0.8), "just enough");
+        assert_eq!(better_threshold(&of(0.6), None), None, "a good one is lost for it");
+    }
+
+    /// Each move makes what the judge has said before doubtful.
+    #[test]
+    fn the_threshold_of_a_steady_judge_moves_in_one_of_ten_weeks_at_most() {
+        let mut chance = Chance(20_270_104);
+        for (good, bad) in [(30, 10), (15, 15), (28, 2), (90, 10)] {
+            let (mut moves, mut weeks) = (0, 0);
+            for _ in 0..40 {
+                let bundled = [chance.answers(true, 15), chance.answers(false, 15)].concat();
+                let (mut real, mut present) = (Vec::new(), None);
+                for _ in 0..30 {
+                    real.extend(alike(&[chance.answers(true, good), chance.answers(false, bad)].concat()));
+                    let last = &real[real.len().saturating_sub(200)..];
+                    if let Some(better) = better_threshold(&weighed(Some(&bundled), last).unwrap(), present) {
+                        (present, moves) = (Some(better), moves + 1);
+                    }
+                    weeks += 1;
+                }
+            }
+            println!("{good} and {bad}: {moves} of {weeks}");
+            assert!(moves * 10 <= weeks, "{good} and {bad}: {moves} of {weeks}");
         }
     }
 

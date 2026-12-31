@@ -342,10 +342,11 @@ pub async fn assert_plans(queries: &[(&str, &str, &str)], fine: &[&str]) {
         let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&t.pool).await.unwrap();
         let steps: Vec<String> = plan.into_iter().map(|(.., step)| step).collect();
         assert!(steps.iter().any(|step| step.contains(index)), "{name}: {steps:#?}");
-        // It has only the judges that are wrong too often, and the other one a single row.
+        // They have only the judges that are wrong too often, a single row, and the judges of one answer.
         let is_fine = |step: &str| {
             step.ends_with("USING INDEX judge_rates_poor")
                 || step == "SCAN followed"
+                || step.starts_with("SCAN named VIRTUAL TABLE")
                 || fine.iter().any(|fine| step.starts_with(fine))
         };
         let reads_all = |step: &str| step.starts_with("SCAN") || step.contains("TEMP B-TREE");

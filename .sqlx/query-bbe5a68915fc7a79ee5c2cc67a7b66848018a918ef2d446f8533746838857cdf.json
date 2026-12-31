@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT is_poor AS \"is_poor: bool\", threshold, counts_from AS \"counts_from: OffsetDateTime\" FROM judge_rates\n           WHERE judge = ? AND question = ? AND wording = ?",
+  "query": "SELECT is_poor AS \"is_poor: bool\", threshold, counts_from AS \"counts_from: OffsetDateTime\",\n                  updated_at AS \"updated_at: OffsetDateTime\" FROM judge_rates\n           WHERE judge = ? AND question = ? AND wording = ?",
   "describe": {
     "columns": [
       {
@@ -35,6 +35,17 @@
             "name": "counts_from"
           }
         }
+      },
+      {
+        "name": "updated_at: OffsetDateTime",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "judge_rates",
+            "name": "updated_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -43,8 +54,9 @@
     "nullable": [
       false,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "7d12b4025cd86df89422a21df4a4103265c699871d980520c89589fc678d0c02"
+  "hash": "bbe5a68915fc7a79ee5c2cc67a7b66848018a918ef2d446f8533746838857cdf"
 }

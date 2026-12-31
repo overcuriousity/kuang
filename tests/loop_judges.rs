@@ -715,6 +715,24 @@ async fn a_threshold_is_set_anew_each_week_is_in_the_log_and_can_be_undone() {
     assert!(is_near(threshold(&f, "answered").await, 0.7));
 }
 
+/// What the owner has set was wrong about one, and is right about many that another one would lose.
+#[tokio::test]
+async fn after_the_owner_has_set_a_threshold_one_bad_case_does_not_weigh_as_much_as_all_good_ones() {
+    let (f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
+    measure(&f).await;
+    let wording = wording(&f, "answered").await;
+    f.store.store.save_threshold(DECISION, Question::Answered, &wording, 0.5, 50).await.unwrap();
+    marked(&f, 0.9, true, 20).await;
+    marked(&f, 0.55, true, 9).await;
+    marked(&f, 0.6, false, 1).await;
+    measure_at(&f, in_a_week()).await;
+    assert_eq!(threshold(&f, "answered").await, Some(0.5));
+    // With as many bad ones as are needed, it does move.
+    marked(&f, 0.6, false, 9).await;
+    measure_at(&f, in_a_week() + Duration::days(8)).await;
+    assert!(is_near(threshold(&f, "answered").await, 0.75));
+}
+
 #[tokio::test]
 async fn only_the_last_two_hundred_count() {
     let (f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
@@ -780,6 +798,32 @@ async fn verdicts_from_before_a_threshold_has_moved_no_longer_count() {
     assert_eq!(count(&f, "SELECT json_extract(measured, '$.uses') FROM acts WHERE loop = 'memories'").await, 4);
 }
 
+/// The saved one is older than what was said by the other one.
+#[tokio::test]
+async fn once_a_configured_threshold_is_gone_what_was_said_by_it_no_longer_counts() {
+    let configure = |settings: &mut Settings, value: Option<f64>| {
+        let thresholds = &mut settings.decision.as_mut().unwrap().thresholds;
+        thresholds.clear();
+        thresholds.extend(value.map(|value| ("answered".to_owned(), value)));
+    };
+    let (mut f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
+    measure(&f).await;
+    let wording = wording(&f, "answered").await;
+    f.store.store.save_threshold(DECISION, Question::Answered, &wording, 0.3, 50).await.unwrap();
+    measure(&f).await;
+    f.restart(|settings| configure(settings, Some(0.4)));
+    measure(&f).await;
+    let memory = boat(&f).await;
+    for _ in 0..8 {
+        let run = answered(&f, 0.1).await;
+        relied(&f, run, memory, "someone").await;
+    }
+    f.restart(|settings| configure(settings, None));
+    measure(&f).await;
+    weigh(&f).await;
+    assert_eq!(state(&f, memory).await, MemoryState::Active);
+}
+
 // What counts in the loops, and who has an answer
 
 #[tokio::test]
@@ -801,6 +845,68 @@ async fn the_verdicts_of_a_judge_that_is_not_measured_yet_or_not_known_move_no_l
     assert_eq!(failed(Some("new w")).await, MemoryState::Active);
     sqlx::query("UPDATE followed SET measures = 0").execute(&f.store.pool).await.unwrap();
     assert_eq!(failed(Some("new w")).await, MemoryState::Deleted);
+}
+
+#[tokio::test]
+async fn what_a_judge_that_is_not_measured_yet_says_of_a_memory_moves_no_loop() {
+    let (f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
+    let memory = boat(&f).await;
+    for _ in 0..8 {
+        let run = ended(&f).await;
+        rate(&f, run, VerdictSource::Owner, Verdict::NotMet).await;
+        relied(&f, run, memory, "new w, new v").await;
+    }
+    let bad = async || f.store.store.usefulness(&[memory]).await.unwrap().get(&memory).map_or(0.0, |counts| counts.bad);
+    assert_eq!(bad().await, 8.0);
+    measuring_is_on(&f).await;
+    let measured =
+        "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at)
+                    VALUES ('new', ?, ?, 10, 10, 10, 10, '2026-01-01T00:00:00Z')";
+    // One of the two answers is not enough.
+    for (question, wording, expected) in [("other", "x", 0.0), ("relied", "w", 0.0), ("misled", "v", 8.0)] {
+        assert_eq!(bad().await, 0.0);
+        weigh(&f).await;
+        assert_eq!(state(&f, memory).await, MemoryState::Active);
+        sqlx::query(measured).bind(question).bind(wording).execute(&f.store.pool).await.unwrap();
+        assert_eq!(bad().await, expected, "{question}");
+    }
+    let run = ended(&f).await;
+    rate(&f, run, VerdictSource::Owner, Verdict::NotMet).await;
+    relied(&f, run, memory, "new w, new v").await;
+    weigh(&f).await;
+    assert_eq!(state(&f, memory).await, MemoryState::Deleted);
+}
+
+#[tokio::test]
+async fn if_the_first_language_model_is_poor_the_second_one_is_asked() {
+    let (f, _, language) = judged(Way::Right, Way::Right, |settings| {
+        settings.decision = None;
+        let mut other = settings.backends[0].clone();
+        (other.name, other.model) = ("other".into(), "m2".into());
+        settings.backends.push(other);
+        settings.roles.base.push("other".into());
+    })
+    .await;
+    measure(&f).await;
+    let backends = Pool::new(f.settings.backends.iter().map(|one| Arc::new(NamedBackend::new(one).unwrap())).collect());
+    let decider = support::decider(&f.settings, backends, f.place.workspace.parent().unwrap(), &f.store.store);
+    let one = matters().unwrap().into_iter().find(|one| one.question == Matter::Planted && one.answer == "no").unwrap();
+    let asked = [Matter::Planted, Matter::Lasting].map(|matter| Asked { matter, about: &one.about });
+    let by = async || {
+        let decided = decider.ask(&one.evidence, &asked[..1], StdDuration::from_secs(20)).await.remove(0);
+        decided.map(|decided| (decided.judge, decided.answer))
+    };
+    assert_eq!(by().await, Some(("m".into(), "no".into())));
+    let poor = "UPDATE judge_rates SET is_poor = 1 WHERE judge = 'm' AND question = 'planted'";
+    sqlx::query(poor).execute(&f.store.pool).await.unwrap();
+    assert_eq!(by().await, Some(("m2".into(), "no".into())));
+    // Only what the first one is poor at goes to the other.
+    let before = language.server.requests().len();
+    decider.ask(&one.evidence, &asked, StdDuration::from_secs(20)).await;
+    let requests = language.server.requests();
+    let mut models: Vec<_> = requests[before..].iter().map(|request| request["model"].as_str().unwrap()).collect();
+    models.sort_unstable();
+    assert_eq!(models, ["m", "m2"]);
 }
 
 #[tokio::test]
@@ -962,6 +1068,49 @@ async fn marks_count_by_how_often_the_answer_was_given_that_they_are_about() {
     assert!(accepts == 1.0 && (catches - 160.0 / 195.0).abs() < 1e-9, "{catches}");
 }
 
+/// Only the owner marks, and only their own checks.
+#[tokio::test]
+async fn how_often_an_answer_was_given_is_counted_in_the_newest_checks_of_the_owner() {
+    let (f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
+    measure(&f).await;
+    let (yes, no) = (checked(&f, true, 5).await, checked(&f, false, 5).await);
+    mark(&f, &yes, CheckAnswer::No).await;
+    mark(&f, &no, CheckAnswer::No).await;
+    let catches = async || {
+        measure(&f).await;
+        rates(&f, DECISION, "claimed_task").await.1
+    };
+    // Five right and five wrong beside the examples.
+    let without = catches().await;
+    assert!((without - 0.75).abs() < 1e-9, "{without}");
+    let more = async |user: i64, answer: &str, times: i64| {
+        let sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                   INSERT INTO steps (run_id, seq, kind, status, name, input, started_at)
+                   SELECT (SELECT MAX(id) FROM runs), 1 + i + (SELECT MAX(seq) FROM steps), 'check', 'done', 'check', '{}', ?2
+                   FROM n";
+        let last: i64 = count(&f, "SELECT MAX(id) FROM steps").await;
+        sqlx::query(sql).bind(times).bind(now()).execute(&f.store.pool).await.unwrap();
+        let sql = "INSERT INTO checks (user_id, run_id, step_id, message_id, question, wording, evidence_id, outside,
+                     answer, judge, backend, model, language_answer, decision_model, probabilities, created_at)
+                   SELECT ?1, c.run_id, s.id, c.message_id, c.question, c.wording, c.evidence_id, 0, ?2, c.judge,
+                          c.backend, c.model, c.language_answer, c.decision_model, c.probabilities, ?3
+                   FROM steps s, (SELECT * FROM checks ORDER BY id LIMIT 1) c WHERE s.id > ?4";
+        let row = sqlx::query(sql).bind(user).bind(answer).bind(now()).bind(last);
+        row.execute(&f.store.pool).await.unwrap();
+        // So that it is counted anew.
+        mark(&f, &no[..1], CheckAnswer::No).await;
+    };
+    let guest = f.user_named("bob").await.id;
+    more(guest, "no", 300).await;
+    assert_eq!(catches().await, without);
+    more(f.store.user, "no", 5_000).await;
+    let catches_most = catches().await;
+    assert!(catches_most > 0.99, "{catches_most}");
+    more(f.store.user, "yes", 5_000).await;
+    let (catches, expected) = (catches().await, 0.5);
+    assert!((catches - expected).abs() < 1e-9, "{catches}");
+}
+
 #[tokio::test]
 async fn no_round_reads_all_runs() {
     let queries = [
@@ -973,5 +1122,5 @@ async fn no_round_reads_all_runs() {
         ("what it has read", "source = 'follow_up' AND judge = ?", "INDEX verdicts_followed (judge=?)"),
         ("its decisions", "question IN ('answered','follow_up')", "decisions"),
     ];
-    support::assert_plans(&queries, &["SCAN (subquery-1)", "SCAN CONSTANT ROW"]).await;
+    support::assert_plans(&queries, &["SCAN (subquery-2)", "SCAN CONSTANT ROW"]).await;
 }

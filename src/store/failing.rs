@@ -444,9 +444,11 @@ async fn reads(db: &mut SqliteConnection, skill: i64, owner: &str) -> Result<Vec
            WHERE good OR (
              EXISTS (SELECT 1 FROM asked_runs WHERE topic = 'caused' AND run_id = run AND done AND tries > 0)
              AND (outside AND by_owner AND verdict = 'not_met'
-                  OR NOT EXISTS (SELECT 1 FROM effects e WHERE e.kind = 'skill' AND e.item = version AND e.run_id = run
-                                                       AND NOT e.misled AND NOT EXISTS (
-                               SELECT 1 FROM judge_rates WHERE is_poor AND judge || ' ' || wording = e.judge))))"#,
+                  -- While its judge is not measured yet, a failure waits, whatever the answer is.
+                  OR NOT EXISTS (
+                    SELECT 1 FROM effects e LEFT JOIN doubtful_effects d ON d.kind = e.kind AND d.item = e.item AND d.run_id = e.run_id
+                    WHERE e.kind = 'skill' AND e.item = version AND e.run_id = run
+                      AND (d.is_new OR NOT e.misled AND d.run_id IS NULL))))"#,
         skill,
         owner,
         MOST_READS

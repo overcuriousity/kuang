@@ -682,6 +682,25 @@ async fn what_a_judge_says_that_is_wrong_too_often_moves_no_skill() {
     assert_eq!(l.did().await, ["rewrite"]);
 }
 
+/// Neither its "no" nor its "yes" counts until it is known how good it is.
+#[tokio::test]
+async fn a_failure_waits_for_a_judge_of_its_cause_that_is_measured() {
+    let l = Loop::new(revising()).await;
+    l.write(FIRST, Source::Draft, false).await;
+    l.failed(5).await;
+    l.finish(&l.causes).await;
+    sqlx::query("UPDATE effects SET judge = 'new w' WHERE kind = 'skill'").execute(&l.t.pool).await.unwrap();
+    sqlx::query("UPDATE followed SET measures = 1").execute(&l.t.pool).await.unwrap();
+    l.finish(&l.skills).await;
+    assert_eq!(l.did().await, Vec::<String>::new());
+    let sql = "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at)
+               VALUES ('new', 'caused', 'w', 10, 10, 10, 10, '2026-01-01T00:00:00Z')";
+    sqlx::query(sql).execute(&l.t.pool).await.unwrap();
+    sqlx::query("INSERT INTO to_weigh (loop, item) SELECT 'skills', id FROM skills").execute(&l.t.pool).await.unwrap();
+    l.finish(&l.skills).await;
+    assert_eq!(l.did().await, ["rewrite"]);
+}
+
 /// Until its last text the run gives none, so there is nothing that it could be right about.
 #[tokio::test]
 async fn a_failed_run_without_an_answer_is_asked_about_too() {

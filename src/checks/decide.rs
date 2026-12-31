@@ -360,7 +360,7 @@ impl Decider {
         }
     }
 
-    /// As [`Self::ask`], with the reason if the language model was asked and gave no answer at all.
+    /// As [`Self::ask`], with the reason if a request to the language model has failed.
     pub(crate) async fn ask_or_fail(
         &self,
         evidence: &str,
@@ -387,29 +387,37 @@ impl Decider {
         let mut decided = self.ask_decision(&shown, &open, limit / 2).await;
         open.retain(|named| !decided.contains_key(&named.name));
         let mut failure = None;
-        // For each question, the models that are wrong about it too often.
-        let mut poor: BTreeMap<Matter, BTreeSet<&str>> = BTreeMap::new();
+        // The questions by the models that are not wrong about them too often, because a pool stops at the first answer.
+        let mut by_models: BTreeMap<BTreeSet<&str>, Vec<Named>> = BTreeMap::new();
         for matter in open.iter().map(|named| named.matter).collect::<BTreeSet<_>>() {
+            let mut good = BTreeSet::new();
             for BackendConfig { model, .. } in self.language.configs() {
-                if self.is_poor(model, matter).await {
-                    poor.entry(matter).or_default().insert(model);
+                if !self.is_poor(model, matter).await {
+                    good.insert(model.as_str());
                 }
             }
+            if !good.is_empty() {
+                let of_matter = open.iter().filter(|named| named.matter == matter).cloned();
+                by_models.entry(good).or_default().extend(of_matter);
+            }
         }
-        let is_poor = |matter: &Matter, model: &str| poor.get(matter).is_some_and(|of| of.contains(model));
-        open.retain(|named| self.language.configs().any(|config| !is_poor(&named.matter, &config.model)));
-        if !open.is_empty() && !self.language.is_empty() {
+        let requests = by_models.iter().map(async |(models, open)| {
             let left = limit.saturating_sub(started.elapsed());
-            match tokio::time::timeout(left, self.request_language(&self.language, &shown, &open)).await {
+            match tokio::time::timeout(left, self.request_language(&self.language.of(models), &shown, open)).await {
+                Ok(Ok((answers, _))) => Ok(answers),
                 // The pool has logged why there is none.
-                Ok(Ok((answers, _))) => {
-                    decided.extend(answers.into_iter().filter(|(_, by)| !is_poor(&by.matter, &by.judge)));
-                }
-                Ok(Err(error)) => failure = Some(error.error),
+                Ok(Err(error)) => Err(error.error),
                 Err(_) => {
                     tracing::warn!(questions = open.len(), "the language model took too long to decide");
-                    failure = Some(LlmError::TimedOut);
+                    Err(LlmError::TimedOut)
                 }
+            }
+        });
+        // At once, so that each has the time that is left.
+        for answers in join_all(requests).await {
+            match answers {
+                Ok(answers) => decided.extend(answers),
+                Err(error) => failure = Some(error),
             }
         }
         (names.iter().map(|named| decided.get(&named.name).cloned()).collect(), failure)

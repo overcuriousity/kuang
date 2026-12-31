@@ -14,7 +14,7 @@ use super::changes::{Changed, Kind, NewChange, What, record};
 use super::{CheckAnswer, Question, Store, Verdict, VerdictSource};
 use crate::checks::{has_threshold, likeliest};
 use crate::error::Error;
-use crate::evolution::accuracy::{Observation, Tally, Weighed, better_threshold, weighed};
+use crate::evolution::accuracy::{Observation, Tally, Weighed, better_threshold, filled_up, weighed};
 use crate::evolution::odds::Rates;
 use crate::evolution::rules::{Act, JUDGE_FEWEST, JUDGE_LAST, JUDGE_MARKED_EACH, JUDGE_REST_HOURS};
 
@@ -430,6 +430,7 @@ struct Seen {
 async fn from_runs(
     db: &mut SqliteConnection,
     of: &Asked,
+    owner: &str,
     since: Option<OffsetDateTime>,
 ) -> Result<Vec<Weighed>, Error> {
     let Asked { judge, question, wording } = of;
@@ -448,7 +449,7 @@ async fn from_runs(
         JUDGE_LAST
     );
     let seen = seen.fetch_all(&mut *db).await?;
-    let weights = weights_of_marks(db, of, &seen).await?;
+    let weights = weights_of_marks(db, of, owner, &seen).await?;
     let weighed = seen.into_iter().filter_map(|Seen { said, probability, truth, shown, .. }| {
         let weight = shown.map_or(Some(1.0), |yes| weights.map(|weights| weights[usize::from(yes)]))?;
         Some((Observation { said, probability, truth }, weight))
@@ -462,6 +463,7 @@ async fn from_runs(
 async fn weights_of_marks(
     db: &mut SqliteConnection,
     Asked { judge, question, wording }: &Asked,
+    owner: &str,
     seen: &[Seen],
 ) -> Result<Option<[f64; 2]>, Error> {
     let Some(first) = seen.iter().filter(|seen| seen.shown.is_some()).map(|seen| seen.created_at).min() else {
@@ -473,12 +475,14 @@ async fn weights_of_marks(
                   COUNT(*) FILTER (WHERE answer IN ('yes','met')) AS "yes!: u32"
            FROM (SELECT answer FROM checks INDEXED BY checks_given
                  WHERE question = ?1 AND wording = ?2 AND created_at >= ?3 AND (model = ?4 OR decision_model = ?4)
-                 ORDER BY created_at LIMIT ?5)"#,
+                   AND user_id = (SELECT id FROM oc_users WHERE username = ?6 COLLATE NOCASE)
+                 ORDER BY created_at DESC LIMIT ?5)"#,
         question,
         wording,
         first,
         judge,
-        GIVEN
+        GIVEN,
+        owner
     );
     let given = given.fetch_one(db).await?;
     let given = [given.no, given.yes].map(|given| given as usize);
@@ -491,12 +495,12 @@ async fn weights_of_marks(
     Ok(Some([weight(0), weight(1)]))
 }
 
-/// Nothing if too little is known of this judge yet.
-async fn observations(
+/// What it has said of the examples that come with Kuang. Nothing if it was not asked all of them yet.
+async fn bundled(
     db: &mut SqliteConnection,
     of: &Asked,
     measuring: &Measuring,
-) -> Result<Option<Vec<Weighed>>, Error> {
+) -> Result<Option<Vec<Observation>>, Error> {
     let Asked { judge, question, wording } = of;
     let rows = sqlx::query!(
         r#"SELECT example AS "example!", said AS "said: bool", probability, truth AS "truth: bool" FROM observations
@@ -512,8 +516,7 @@ async fn observations(
     let bundled: Vec<Observation> =
         rows.map(|row| Observation { said: row.said, probability: row.probability, truth: row.truth }).collect();
     let is_whole = present.is_some_and(|present| present.len() == bundled.len());
-    let real = from_runs(db, of, None).await?;
-    Ok(weighed(is_whole.then_some(&bundled[..]), &real))
+    Ok(is_whole.then_some(bundled))
 }
 
 /// Counts anew how often this judge is right. As long as too little is known, as when there are new examples, what was
@@ -522,7 +525,8 @@ async fn count(db: &mut SqliteConnection, of: &Asked, measuring: &Measuring, now
     let Asked { judge, question, wording } = of;
     let (threshold, moved_at) = threshold_now(db, of, measuring, now).await?;
     let before = sqlx::query!(
-        r#"SELECT is_poor AS "is_poor: bool", threshold, counts_from AS "counts_from: OffsetDateTime" FROM judge_rates
+        r#"SELECT is_poor AS "is_poor: bool", threshold, counts_from AS "counts_from: OffsetDateTime",
+                  updated_at AS "updated_at: OffsetDateTime" FROM judge_rates
            WHERE judge = ? AND question = ? AND wording = ?"#,
         judge,
         question,
@@ -531,11 +535,14 @@ async fn count(db: &mut SqliteConnection, of: &Asked, measuring: &Measuring, now
     let before = before.fetch_optional(&mut *db).await?;
     let counts_from = match &before {
         Some(before) if before.threshold == threshold => before.counts_from,
-        Some(_) => Some(moved_at.unwrap_or(now)),
+        // One that was saved before the last count has come back because another one in the configuration is gone.
+        Some(before) => Some(moved_at.filter(|at| *at >= before.updated_at).unwrap_or(now)),
         None => moved_at,
     };
     let counts_from = counts_from.map(|at| at.to_offset(UtcOffset::UTC));
-    let Some(observations) = observations(db, of, measuring).await? else {
+    let bundled = bundled(db, of, measuring).await?;
+    let real = from_runs(db, of, &measuring.owner, None).await?;
+    let Some(observations) = weighed(bundled.as_deref(), &real) else {
         sqlx::query!(
             "UPDATE judge_rates SET threshold = ?, counts_from = ? WHERE judge = ? AND question = ? AND wording = ?",
             threshold,
@@ -613,7 +620,7 @@ async fn threshold_now(
     Ok(saved.fetch_optional(db).await?.map_or((None, None), |saved| (saved.value, Some(saved.created_at.min(now)))))
 }
 
-/// After the owner has undone a threshold or saved one, only what was observed since then counts.
+/// After the owner has undone a threshold or saved one, what was observed since then counts, filled up with the examples.
 async fn set_threshold(
     db: &mut SqliteConnection,
     of: &Asked,
@@ -630,10 +637,11 @@ async fn set_threshold(
         question,
         wording
     );
-    let observations = match by_owner.fetch_optional(&mut *db).await? {
-        Some(since) => Some(from_runs(db, of, Some(since)).await?),
-        None => observations(db, of, measuring).await?,
-    };
+    let since = by_owner.fetch_optional(&mut *db).await?;
+    let bundled = bundled(db, of, measuring).await?;
+    let real = from_runs(db, of, &measuring.owner, since).await?;
+    let observations =
+        if since.is_some() { filled_up(bundled.as_deref(), &real) } else { weighed(bundled.as_deref(), &real) };
     // Not all examples were asked yet, so it stays due.
     let Some(observations) = observations else { return Ok(()) };
     let at = now.to_offset(UtcOffset::UTC);
@@ -646,7 +654,9 @@ async fn set_threshold(
     )
     .execute(&mut *db)
     .await?;
-    let examples = u32::try_from(observations.iter().filter(|(one, _)| one.probability.is_some()).count());
+    // The examples alone must not do again what the owner has undone.
+    let counting = if since.is_some() { &real } else { &observations };
+    let examples = u32::try_from(counting.iter().filter(|(one, _)| one.probability.is_some()).count());
     let examples = examples.unwrap_or(u32::MAX);
     if examples < JUDGE_FEWEST {
         return Ok(());
