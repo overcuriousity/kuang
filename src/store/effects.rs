@@ -10,6 +10,7 @@ use time::OffsetDateTime;
 use super::acts::{self, Loop, NewAct};
 use super::asked::count_try;
 use super::changes::{Source, What};
+use super::judges::rates_of;
 use super::{Asking, Store, memories};
 use crate::error::Error;
 use crate::evolution::odds::{Counts, Rates};
@@ -73,7 +74,10 @@ impl Store {
                  (SELECT run_id FROM effects WHERE kind = 'memory' AND item = w.value ORDER BY run_id DESC LIMIT 1 OFFSET ?2),
                  0)
                CROSS JOIN runs r ON r.id = e.run_id
-               WHERE r.verdict <> 'unknown' GROUP BY e.item"#,
+               WHERE r.verdict <> 'unknown' AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
+                 AND NOT EXISTS (
+                   SELECT 1 FROM judge_rates j WHERE j.is_poor AND instr(e.judge, j.judge || ' ' || j.wording))
+               GROUP BY e.item"#,
             memories,
             OTHER_USES
         );
@@ -118,6 +122,7 @@ impl Store {
                  LEFT JOIN memories m ON s.kind = 'memory' AND m.id = s.item
                  LEFT JOIN skill_versions v ON s.kind = 'skill' AND v.id = s.version_id
                  WHERE r.verdict IN ('met','not_met') AND julianday(r.ended_at) >= julianday(?1) AND r.kind <> 'nightly'
+                   AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
                    AND s.could_be_withheld AND COALESCE(m.source, v.source) = ?2
                    AND (?3 IS NULL OR julianday(COALESCE(m.created_at, v.created_at)) >= julianday(?3))
                  GROUP BY r.id)
@@ -137,24 +142,35 @@ impl Store {
 }
 
 /// As [`Store::usefulness`] counts, but all of them, and without what a judge has said of misleading after text from
-/// outside: that could have been written so that a true memory is retired. A use is one that says something for the memory or against it.
+/// outside: that could have been written so that a true memory is retired. A use is one that says something for the memory
+/// or against it.
 async fn uses(db: &mut SqliteConnection, memory: i64, rule: &Rule) -> Result<Uses, Error> {
-    let row = sqlx::query!(
+    let rows = sqlx::query!(
         r#"WITH used AS (
              SELECT r.id, e.relied AND r.verdict = 'met' AS good,
                     CASE WHEN e.misled AND NOT r.outside THEN 1.0 WHEN e.relied AND r.verdict = 'not_met' THEN 0.5
                          ELSE 0.0 END AS bad,
-                    r.verdict_source IN ('owner','code') AS is_exact
+                    r.verdict_source IN ('owner','code') AS is_exact,
+                    (SELECT judge FROM verdicts WHERE run_id = r.id AND source = r.verdict_source) AS judge
              FROM effects e CROSS JOIN runs r ON r.id = e.run_id
-             WHERE e.kind = 'memory' AND e.item = ?1 AND r.verdict <> 'unknown' AND e.run_id > (
+             WHERE e.kind = 'memory' AND e.item = ?1 AND r.verdict <> 'unknown'
+               AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
+               AND NOT EXISTS (
+                 SELECT 1 FROM judge_rates j WHERE j.is_poor AND instr(e.judge, j.judge || ' ' || j.wording))
+               AND e.run_id > (
                SELECT COALESCE(MAX(measured ->> 'last_run'), 0) FROM acts WHERE loop = 'memories' AND item = ?1))
            SELECT COUNT(*) AS "uses!: u32", COALESCE(SUM(good), 0) AS "good!: f64", COALESCE(SUM(bad), 0) AS "bad!: f64",
-                  COUNT(*) FILTER (WHERE is_exact) AS "exact!: u32", COALESCE(MAX(id), 0) AS "last_run!: i64"
-           FROM used WHERE good OR bad > 0"#,
+                  COALESCE(MAX(id), 0) AS "last_run!: i64", is_exact AS "is_exact!: bool", judge AS "judge?: String"
+           FROM used WHERE good OR bad > 0 GROUP BY is_exact, judge"#,
         memory
     );
-    let row = row.fetch_one(db).await?;
-    let rates = Rates::together(&[(Rates::EXACT, row.exact), (Rates::ASSUMED, row.uses - row.exact)]);
-    let measured = rule.measured(row.uses, Counts { good: row.good, bad: row.bad }, rates);
-    Ok(Uses { measured, last_run: row.last_run })
+    let (mut uses, mut counts, mut last_run, mut judges) = (0, Counts::default(), 0, Vec::new());
+    for row in rows.fetch_all(&mut *db).await? {
+        uses += row.uses;
+        counts = Counts { good: counts.good + row.good, bad: counts.bad + row.bad };
+        last_run = last_run.max(row.last_run);
+        let rates = if row.is_exact { Rates::EXACT } else { rates_of(db, row.judge.as_deref()).await? };
+        judges.push((rates, row.uses));
+    }
+    Ok(Uses { measured: rule.measured(uses, counts, Rates::together(&judges)), last_run })
 }

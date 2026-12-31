@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO thresholds (model, question, wording, value, examples, created_at) VALUES (?, ?, ?, NULL, ?, ?)\n           ON CONFLICT (model, question, wording) DO UPDATE SET examples = excluded.examples\n           RETURNING id AS \"id!\", value",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "thresholds",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "value",
+        "ordinal": 1,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "thresholds",
+            "name": "value"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "3e0a3f46489e3a4b95ba878f1cb002c51323edb09d313be45242c9d8e4b2a49a"
+}

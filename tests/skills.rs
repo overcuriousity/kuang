@@ -142,7 +142,7 @@ async fn assert_logged(t: &TestStore) {
                     let sql = "SELECT json_object('state', state, 'source', source) FROM skill_versions WHERE id = ?";
                     sqlx::query_scalar::<_, String>(sql).bind(changed.item).fetch_one(&t.pool).await.unwrap()
                 }
-                Kind::Memory | Kind::Task | Kind::Source => panic!("there is none"),
+                Kind::Memory | Kind::Task | Kind::Source | Kind::Threshold => panic!("there is none"),
             };
             assert_eq!(changed.after, serde_json::from_str::<serde_json::Value>(&present).unwrap());
         }

@@ -240,6 +240,11 @@ impl CheckAnswer {
         Self::Unknown,
     ];
 
+    /// Any other answer counts as a no where only the two are told apart.
+    pub(crate) fn is_yes(self) -> bool {
+        matches!(self, Self::Yes | Self::Met | Self::Accepts)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Yes => "yes",
@@ -692,7 +697,8 @@ impl Store {
             wording
         )
         .fetch_optional(&self.pool)
-        .await?)
+        .await?
+        .flatten())
     }
 
     /// What was judged and what the right answer is, of the checks of this question in this wording that a person has
@@ -715,31 +721,6 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(|row| (row.text, row.mark)).collect())
-    }
-
-    /// Takes the place of the one before. `examples` is on how many it was measured.
-    pub async fn save_threshold(
-        &self,
-        model: &str,
-        question: Question,
-        wording: &str,
-        value: f64,
-        examples: u32,
-    ) -> Result<(), Error> {
-        let now = OffsetDateTime::now_utc();
-        sqlx::query!(
-            "INSERT OR REPLACE INTO thresholds (model, question, wording, value, examples, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
-            model,
-            question,
-            wording,
-            value,
-            examples,
-            now
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(())
     }
 }
 

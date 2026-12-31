@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR REPLACE INTO observations (judge, question, wording, example, said, probability, truth, created_at)\n             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 8
+    },
+    "nullable": []
+  },
+  "hash": "0f23e7eb881dfff37db7e495a1e986a8b4961d801546631a623e62e00a2eeb5b"
+}

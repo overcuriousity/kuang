@@ -167,7 +167,7 @@ impl Store {
 }
 
 /// Nothing unless a worker of this owner does the task, and each of its last runs has missed the aim. Runs whose verdict
-/// nobody knows neither count nor end the row.
+/// nobody knows, or only a judge that is wrong too often, neither count nor end the row.
 async fn missed(db: &mut SqliteConnection, task: i64, owner: &str) -> Result<Option<(TaskRow, Vec<i64>)>, Error> {
     let user = sqlx::query!(
         "SELECT u.username, t.counted_run FROM tasks t JOIN threads h ON h.id = t.thread_id
@@ -185,6 +185,7 @@ async fn missed(db: &mut SqliteConnection, task: i64, owner: &str) -> Result<Opt
         r#"SELECT r.id AS "id!", r.verdict IN ('not_met','blocked') AS "missed!: bool"
            FROM workflows f JOIN workers w ON w.workflow_id = f.id JOIN runs r ON r.id = w.run_id
            WHERE f.task_id = ? AND w.parent_run IS NULL AND r.id > ? AND r.status = 'done' AND r.verdict <> 'unknown'
+             AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
            ORDER BY f.id DESC LIMIT ?"#,
         task,
         of.counted_run,

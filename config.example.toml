@@ -104,6 +104,7 @@ passkeys = true
 # model = "kev-4b"
 # active = true                  # false: its answers are only saved beside the language model's
 # context_chars = 24000          # evidence is shortened in the middle to this, at least 2000
+# thresholds = { answered = 0.7 } # from which probability on a yes counts, by question; the others are measured
 
 # What Kuang remembers about you.
 # [app.memory]

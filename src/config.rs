@@ -8,6 +8,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::channels::{Arrived, ChannelName, ChatKind};
+use crate::checks::has_threshold;
 use crate::error::Error;
 use crate::tools::defs::{RECALL, SEND_FILE, TOOL_NAMES};
 
@@ -309,6 +310,9 @@ pub struct DecisionSettings {
     /// The evidence is shortened to this before it is sent.
     #[serde(default = "default_context_chars")]
     pub context_chars: usize,
+    /// By the name of a question, from which probability on its yes counts. The others are measured.
+    #[serde(default)]
+    pub thresholds: BTreeMap<String, f64>,
 }
 
 fn default_active() -> bool {
@@ -766,6 +770,17 @@ impl DecisionSettings {
         if self.context_chars < FEWEST_CONTEXT_CHARS {
             return refuse(format!("Set app.decision.context_chars to a number of at least {FEWEST_CONTEXT_CHARS}."));
         }
+        for (question, threshold) in &self.thresholds {
+            if !has_threshold(question) {
+                return refuse(format!(
+                    "app.decision.thresholds has {question}, which is no question with a threshold; `kuang eval checks \
+                     --judge decision` lists the questions."
+                ));
+            }
+            if !(0.0..=1.0).contains(threshold) {
+                return refuse(format!("Set app.decision.thresholds.{question} to a number from 0 to 1."));
+            }
+        }
         Ok(())
     }
 }
@@ -976,6 +991,7 @@ mod tests {
                 model: "m".into(),
                 active: false,
                 context_chars: default_context_chars(),
+                thresholds: BTreeMap::new(),
             }),
             memory: toml::from_str(
                 "[embeddings]\nbase_url = \"http://127.0.0.1:8081/v1\"\nmodel = \"m\"\napi_key = \" key-e \"",

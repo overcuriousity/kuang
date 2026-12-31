@@ -363,6 +363,7 @@ async fn ten_long_memories_fit_one_request_to_a_decision_model() {
             model: "kev-4b".into(),
             active: true,
             context_chars,
+            thresholds: Default::default(),
         });
     })
     .await;

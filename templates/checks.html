@@ -1,5 +1,6 @@
 <div class="kg-page oc-stack">
   <div class="oc-page-head"><h1 class="oc-text-page">Checks</h1></div>
+  {{ refused }}
   <p class="oc-secondary">A judge asks after an answer whether it claims what did not happen, and after a worker whether it reached its objective. It can be wrong. Your marks say how often it is right.</p>
   {%- if are_off %}
   <p class="oc-notice oc-notice--info">{{ Icon::Info }}<span class="oc-notice__text">Checks are off. Turn them on in the configuration, under app.checks.</span></p>
@@ -93,4 +94,5 @@
   </nav>
   {%- endif %}
   {%- endif %}
+  {{ log }}
 </div>

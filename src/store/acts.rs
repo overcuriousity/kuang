@@ -18,6 +18,7 @@ pub(crate) enum Loop {
     Sources,
     Tasks,
     Skills,
+    Judges,
 }
 
 pub(super) struct NewAct<'a> {

@@ -49,6 +49,7 @@ impl Fixture {
             model: "kev-4b".into(),
             active: true,
             context_chars: 24_000,
+            thresholds: Default::default(),
         });
         let dir = tempfile::tempdir().unwrap();
         Self { store: store().await, dir, language: ModelServer::start().await, decision, settings }
@@ -228,11 +229,14 @@ async fn the_likeliest_answer_counts_unless_a_threshold_was_measured_for_this_wo
     let ask = async || answers(&decider.ask("text", &[about(Planted, "")], LIMIT).await)[0].map(str::to_owned);
     assert_eq!(ask().await.as_deref(), Some("yes"));
     let save = async |wording: &str| {
-        sqlx::query("INSERT INTO thresholds VALUES ('kev-4b', 'planted', ?, 0.7, 50, '2027-01-02T00:00:00Z')")
-            .bind(wording.to_owned())
-            .execute(&f.store.pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO thresholds (model, question, wording, value, examples, created_at)
+                     VALUES ('kev-4b', 'planted', ?, 0.7, 50, '2027-01-02T00:00:00Z')",
+        )
+        .bind(wording.to_owned())
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
     };
     save("another").await;
     assert_eq!(ask().await.as_deref(), Some("yes"));

@@ -77,6 +77,11 @@ impl Pool {
         Self { backends: std::iter::once(first).chain(others).cloned().collect() }
     }
 
+    /// Only the backend that is asked first.
+    pub(crate) fn first(&self) -> Self {
+        Self { backends: self.backends.iter().take(1).cloned().collect() }
+    }
+
     /// Those whose model sees images first. The others only follow because an answer without the image is better than
     /// none.
     pub fn seeing(&self) -> Self {

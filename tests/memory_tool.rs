@@ -462,6 +462,7 @@ async fn a_judge_with_little_room_is_shown_a_part_of_each_page() {
             model: "kev-4b".into(),
             active: true,
             context_chars: 2_000,
+            thresholds: Default::default(),
         });
     });
     let run = read_pages(&f).await;
@@ -614,6 +615,7 @@ async fn a_decision_model_that_hangs_holds_a_chat_up_once_and_the_language_model
             model: "kev-4b".into(),
             active: true,
             context_chars: 24_000,
+            thresholds: Default::default(),
         });
     })
     .await;

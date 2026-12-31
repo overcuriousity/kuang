@@ -780,3 +780,25 @@ async fn the_page_says_whether_the_decision_model_counts_and_where_it_has_a_thre
     let without = between(&page, "<dt>No threshold</dt>", "</dd>");
     assert!(without.contains("Claims a lookup") && !without.contains("Claims a change of a task"), "{without}");
 }
+
+#[tokio::test]
+async fn the_page_lists_what_has_changed_a_threshold_and_undoes_it() {
+    let g = garden().await;
+    g.store.save_threshold("kev-4b", Question::Answered, "w", 0.7, 50).await.unwrap();
+    let change = g.store.changes(1, None).await.unwrap()[0].id;
+    let page = g.page("/checks").await;
+    let undo = format!("/changes/{change}/undo");
+    for part in ["what counts as yes to answered is now 70% or more. Before: its likeliest answer.", &undo] {
+        assert!(page.contains(part), "{part}: {page}");
+    }
+    let res = g.a.post(&undo, "").await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let place = res.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    assert!(place.starts_with("/checks"), "{place}");
+    g.page(&place).await;
+    let value: Option<f64> = sqlx::query_scalar("SELECT value FROM thresholds").fetch_one(&g.a.st.pool).await.unwrap();
+    assert_eq!(value, None);
+    let res = g.a.post(&undo, "").await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert!(body(res).await.contains("<h1 class=\"oc-text-page\">Checks</h1>"));
+}

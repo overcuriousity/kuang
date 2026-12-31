@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO decisions (question, wording, about, item, other, run_id, judge, kind, probabilities, answer,\n                                left_out, beside, created_at)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 13
+    },
+    "nullable": []
+  },
+  "hash": "a6c5d003669613a8e324c3a31526c67e1266423799604253091dd7ff77e4d4bb"
+}

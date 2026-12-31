@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.outside AS \"outside: bool\" FROM runs r JOIN threads t ON t.id = r.thread_id\n             JOIN oc_users u ON u.id = t.user_id\n           WHERE r.id = ? AND r.kind <> 'nightly' AND u.username = ? COLLATE NOCASE",
+  "describe": {
+    "columns": [
+      {
+        "name": "outside: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "outside"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2d5e258dd1370ced43ebee4184017d25c401cfae285700ed97d913153c19584c"
+}

@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT question, wording, example AS \"example!\" FROM observations WHERE judge = ? AND example IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "question",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "question"
+          }
+        }
+      },
+      {
+        "name": "wording",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "wording"
+          }
+        }
+      },
+      {
+        "name": "example!",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "example"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "7f757c5ea79017bcabec0bffd026db705ca1d7b4922d0e5a177c7e66318d3fea"
+}

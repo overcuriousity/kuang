@@ -24,6 +24,8 @@ pub enum Act {
     Pause,
     /// Takes a skill out of use until there is another version.
     Suspend,
+    /// Sets from which probability on a yes of a decision model counts.
+    Adjust,
 }
 
 /// What a rule was asked with and how certain that makes it, as it is saved with the act.
@@ -57,10 +59,12 @@ impl Rule {
         self.is_met(&self.measured(uses, counts, rates))
     }
 
-    /// As for [`Rule::holds`].
+    /// As for [`Rule::holds`]. Judges that are no better than chance make nothing certain: with their rates the line would lie
+    /// where any share is below it.
     pub fn measured(&self, uses: u32, Counts { good, bad }: Counts, rates: Rates) -> Measured {
         let line = line_seen(self.line, rates);
-        Measured { uses, good, bad, line, certainty: below(good, bad, line) }
+        let certainty = if rates.is_better_than_chance() { below(good, bad, line) } else { 0.0 };
+        Measured { uses, good, bad, line, certainty }
     }
 
     pub fn is_met(&self, measured: &Measured) -> bool {
@@ -132,8 +136,12 @@ pub const JUDGE_LAST: u32 = 200;
 /// ...if there are at least so many.
 pub const JUDGE_FEWEST: u32 = 30;
 
-/// A question that a judge answers with less accuracy goes to the other judge.
+/// A question that a judge answers with less accuracy, which is the mean of its two rates, goes to the other judge.
 pub const JUDGE_ACCURACY: f64 = 0.6;
+
+/// Of the answers with yes, how many have to be right from the threshold on. For the objective also of those with no, because
+/// each of these sends a worker back to its work.
+pub const JUDGE_RIGHT: f64 = 0.9;
 
 #[cfg(test)]
 mod tests {
@@ -154,6 +162,19 @@ mod tests {
         assert!(!MEMORY_HARMS.holds(4, Counts { good: 0.0, bad: 2.0 }, Rates::EXACT));
         assert!(MEMORY_HARMS.holds(4, Counts { good: 0.0, bad: 4.0 }, Rates::EXACT));
         assert!(MEMORY_HARMS.holds(8, Counts { good: 0.0, bad: 4.0 }, Rates::EXACT));
+    }
+
+    /// One that is always wrong says nothing that the arithmetic could use either.
+    #[test]
+    fn no_rule_holds_with_judges_that_are_no_better_than_chance() {
+        let counts = Counts { good: 0.0, bad: 50.0 };
+        for (accepts_good, catches_bad) in [(1.0, 0.0), (0.0, 1.0), (0.5, 0.5), (0.2, 0.3), (0.0, 0.0)] {
+            assert!(
+                !SKILL_FAILS.holds(50, counts, Rates { accepts_good, catches_bad }),
+                "{accepts_good} {catches_bad}"
+            );
+        }
+        assert!(SKILL_FAILS.holds(50, counts, Rates { accepts_good: 0.6, catches_bad: 0.5 }));
     }
 
     #[test]

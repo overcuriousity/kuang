@@ -7,6 +7,7 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
+use kuang::checks::Matter;
 use kuang::config::{DecisionFormat, DecisionSettings, Settings};
 use kuang::evolution::loops::memories::{Memories, Sources};
 use kuang::llm::{NamedBackend, Pool};
@@ -414,6 +415,7 @@ async fn deciding(yes: f64) -> (ModelServer, impl FnOnce(&mut Settings)) {
             model: "kev-4b".into(),
             active: true,
             context_chars: 24_000,
+            thresholds: Default::default(),
         });
     };
     (decision, change)
@@ -459,8 +461,31 @@ async fn a_harvest_that_is_stricter_keeps_only_what_is_more_certain() {
 /// There a yes says that a text from outside wants it, so less certainty is enough to refuse it.
 #[tokio::test]
 async fn a_chat_that_is_stricter_saves_less_after_text_from_outside() {
-    let (_decision, change) = deciding(0.45).await;
+    let said = saved_after_outside(0.45, None).await;
+    assert!(said[0].starts_with("Saved as memory") && said[1].starts_with("Not saved:"), "{said:?}");
+}
+
+#[tokio::test]
+async fn a_stricter_step_counts_from_the_measured_threshold() {
+    // A yes counts from 0.6 on, and after the step from 0.5 on.
+    for (yes, refused) in [(0.45, [false, false]), (0.55, [false, true]), (0.65, [true, true])] {
+        let said = saved_after_outside(yes, Some(0.6)).await;
+        assert_eq!([0, 1].map(|at: usize| said[at].starts_with("Not saved:")), refused, "{yes}: {said:?}");
+    }
+}
+
+/// What the tool has said, first without a step of the chat and then after one.
+async fn saved_after_outside(yes: f64, threshold: Option<f64>) -> Vec<String> {
+    let (_decision, change) = deciding(yes).await;
     let f = engine_with(change).await;
+    if let Some(threshold) = threshold {
+        let data = f.place.workspace.parent().unwrap();
+        let decider = support::decider(&f.settings, Pool::new(Vec::new()), data, &f.store.store);
+        let sql = "INSERT INTO thresholds (model, question, wording, value, examples, created_at)
+                   VALUES ('kev-4b', 'planted', ?, ?, 30, ?)";
+        let row = sqlx::query(sql).bind(decider.wording(Matter::Planted)).bind(threshold).bind(now());
+        row.execute(&f.store.pool).await.unwrap();
+    }
     let mut said = Vec::new();
     for (source, fact) in [("harvest", "The user has a boat."), ("chat", "The user has a dog.")] {
         stricter(&f, source).await;
@@ -476,7 +501,7 @@ async fn a_chat_that_is_stricter_saves_less_after_text_from_outside() {
         f.server.reply(Reply::Text("Fine.".into()));
         f.drive(&run).await;
     }
-    assert!(said[0].starts_with("Saved as memory") && said[1].starts_with("Not saved:"), "{said:?}");
+    said
 }
 
 /// However many there are: each query begins at a memory.
@@ -487,5 +512,5 @@ async fn no_round_reads_all_runs() {
         ("its uses", "WITH used AS", "SEARCH e USING PRIMARY KEY (kind=? AND item=? AND run_id>?)"),
         ("who was retired", "h.by = 'regulator' AND h.what = 'deleted'", "SEARCH c USING"),
     ];
-    support::assert_plans(&queries, &["SCAN w VIRTUAL TABLE"]).await;
+    support::assert_plans(&queries, &["SCAN w VIRTUAL TABLE", "USE TEMP B-TREE FOR GROUP BY"]).await;
 }

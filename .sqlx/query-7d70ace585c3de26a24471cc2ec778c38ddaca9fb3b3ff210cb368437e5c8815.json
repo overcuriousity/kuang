@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT example AS \"example!\", said AS \"said: bool\", probability, truth AS \"truth: bool\" FROM observations\n           WHERE judge = ? AND question = ? AND wording = ? AND example IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "example!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "example"
+          }
+        }
+      },
+      {
+        "name": "said: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "said"
+          }
+        }
+      },
+      {
+        "name": "probability",
+        "ordinal": 2,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "probability"
+          }
+        }
+      },
+      {
+        "name": "truth: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "truth"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "7d70ace585c3de26a24471cc2ec778c38ddaca9fb3b3ff210cb368437e5c8815"
+}

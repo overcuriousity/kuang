@@ -72,17 +72,17 @@ enum Asked {
 /// What is asked: whether an answer is right, or something about what Kuang learns and plans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(untagged)]
-enum Topic {
+pub(crate) enum Topic {
     Check(Question),
     Matter(Matter),
 }
 
 impl Topic {
-    fn all() -> impl Iterator<Item = Self> {
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
         Question::ALL.into_iter().map(Self::Check).chain(Matter::ALL.into_iter().map(Self::Matter))
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Check(question) => question.as_str(),
             Self::Matter(matter) => matter.as_str(),
@@ -90,7 +90,7 @@ impl Topic {
     }
 
     /// With more than one answer that is no yes, or more than one that is none.
-    fn has_several(self) -> bool {
+    pub(crate) fn has_several(self) -> bool {
         matches!(
             self,
             Self::Check(Question::Objective | Question::FollowUp) | Self::Matter(Matter::Relation | Matter::MissedTask)
@@ -143,7 +143,7 @@ pub struct MatterStarter {
 }
 
 impl MatterStarter {
-    fn asked(&self) -> checks::Asked<'_> {
+    pub(crate) fn asked(&self) -> checks::Asked<'_> {
         checks::Asked { matter: self.question, about: &self.about }
     }
 }
@@ -531,7 +531,7 @@ fn wanted(options: &Options, settings: &Settings) -> Result<(bool, bool), Error>
 }
 
 /// Asked with the backends of the role `checks`. The others are asked in the background, with those of `memory`.
-fn is_asked_in_chats(matter: Matter) -> bool {
+pub(crate) fn is_asked_in_chats(matter: Matter) -> bool {
     matter == Matter::Planted
 }
 
@@ -668,7 +668,7 @@ impl<F: AsyncFnMut(&Example) -> Result<Answer, (String, LlmError)>> Asking<F> {
     }
 }
 
-fn is_yes(answer: &str) -> bool {
+pub(crate) fn is_yes(answer: &str) -> bool {
     !["no", "not_met", "blocked", "different", "corrects", "repeats", "other", "continue"].contains(&answer)
 }
 

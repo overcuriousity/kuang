@@ -961,7 +961,10 @@ async fn only_what_the_owner_marked_in_the_present_wording_counts_and_only_save_
     threshold(&home.json(&[&args[..], &["--save"]].concat()).await, json!(0.93));
     assert_eq!(home.thresholds().await, [("kev-4b".into(), "claimed_task".into(), now, 0.93, 70)]);
     let mut after = everything(&home).await;
-    assert_ne!(after.remove("thresholds"), before.get("thresholds").cloned());
+    // With what the owner did in the log.
+    for table in ["thresholds", "changes", "changed"] {
+        assert_ne!(after.remove(table), before.get(table).cloned(), "{table}");
+    }
     assert!(after.iter().all(|(table, rows)| before[table] == *rows));
 }
 

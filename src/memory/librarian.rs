@@ -22,6 +22,7 @@ use crate::config::Settings;
 use crate::error::Error;
 use crate::evolution::causes::{CauseParts, Causes};
 use crate::evolution::effects::{EffectParts, Effects};
+use crate::evolution::loops::judges::{AFTER_START, Judges, JudgesParts};
 use crate::evolution::loops::memories::{Memories, Sources};
 use crate::evolution::loops::skills::{Skills, SkillsParts};
 use crate::evolution::loops::tasks::{Tasks, TasksParts};
@@ -169,6 +170,22 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
         if settings.memory.enabled {
             let (decider, redactor) = (parts.decider.clone(), parts.redactor.clone());
             jobs.push(boxed(Effects::new(EffectParts { store: store.clone(), decider, redactor, owner })));
+        }
+    }
+    // Before the other loops, which count by what is known of the judges.
+    if settings.evolution.enabled && settings.checks.look_back() {
+        let judges = JudgesParts {
+            store: store.clone(),
+            engine: parts.engine.clone(),
+            decider: parts.decider.clone(),
+            remembering: parts.remembering.clone(),
+            settings: settings.clone(),
+            after_start: AFTER_START,
+        };
+        match Judges::new(judges, OffsetDateTime::now_utc()) {
+            Ok(judges) => jobs.push(boxed(judges)),
+            // Only if an example that comes with Kuang is broken, which a test looks at.
+            Err(error) => tracing::error!(%error, "the judges are not measured"),
         }
     }
     if settings.evolution.enabled && settings.memory.enabled {

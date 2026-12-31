@@ -1,7 +1,7 @@
 //! Answers the questions about what Kuang learns and plans: a decision model first, then the language model about what
 //! that has left open. What neither answers stays open, and the caller has a fixed outcome for it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::checks::evidence::{Evidence, labelled};
-use crate::checks::judge::{FRAME, bytes_left, fitted, most_likely};
+use crate::checks::judge::{FRAME, bytes_left, fitted, goes_to_the_other, most_likely};
 use crate::checks::questions::{QUESTIONS, Wording};
 use crate::config::Settings;
 use crate::engine::prompt::template;
@@ -121,6 +121,8 @@ struct Decision {
     /// Otherwise it is only asked to be measured.
     active: bool,
     evidence_chars: usize,
+    /// Those that the owner has written in the configuration.
+    thresholds: BTreeMap<String, f64>,
     not_before: Mutex<Option<Instant>>,
 }
 
@@ -187,6 +189,10 @@ impl Matter {
             Self::MissedTask => &[Self::CONTINUE, Self::REWRITE, Self::PAUSE],
             _ => &[YES, NO],
         }
+    }
+
+    pub(crate) fn is_yes_or_no(self) -> bool {
+        self.on_a_tie().is_none()
     }
 
     fn choices(self) -> &'static [&'static str] {
@@ -285,6 +291,7 @@ impl Decider {
                 model: settings.model.clone(),
                 active: settings.active,
                 evidence_chars: settings.context_chars,
+                thresholds: settings.thresholds.clone(),
                 not_before: Mutex::default(),
             }),
             language,
@@ -382,7 +389,7 @@ impl Decider {
         let mut failure = None;
         if !open.is_empty() && !self.language.is_empty() {
             let left = limit.saturating_sub(started.elapsed());
-            match tokio::time::timeout(left, self.request_language(&shown, &open)).await {
+            match tokio::time::timeout(left, self.request_language(&self.language, &shown, &open)).await {
                 // The pool has logged why there is none.
                 Ok(Ok((answers, _))) => decided.extend(answers),
                 Ok(Err(error)) => failure = Some(error.error),
@@ -416,10 +423,20 @@ impl Decider {
         evidence: &str,
         asked: Asked<'_>,
     ) -> Result<(Option<String>, String), PoolError> {
+        self.ask_backends_alone(&self.language, evidence, asked).await
+    }
+
+    /// As [`Self::ask_language_alone`], of these backends.
+    pub(crate) async fn ask_backends_alone(
+        &self,
+        language: &Pool,
+        evidence: &str,
+        asked: Asked<'_>,
+    ) -> Result<(Option<String>, String), PoolError> {
         let (text, about) = (self.redactor.clean(evidence), self.redactor.clean(asked.about));
         let mut shown = Shown { text: &text, items: Vec::new() };
         let named = shown.name(asked.matter, &about);
-        let request = self.request_language(&shown, std::slice::from_ref(&named));
+        let request = self.request_language(language, &shown, std::slice::from_ref(&named));
         let (mut decided, backend) = tokio::time::timeout(ALONE, request).await.unwrap_or_else(|_| {
             Err(PoolError { error: LlmError::TimedOut, backend: String::new(), host: String::new() })
         })?;
@@ -433,9 +450,20 @@ impl Decider {
     async fn ask_decision(&self, shown: &Shown<'_>, open: &[Named], limit: Duration) -> BTreeMap<String, Decided> {
         let usable = |decision: &&Decision| decision.active && !open.is_empty() && !decision.is_pausing();
         let Some(decision) = self.decision.as_ref().filter(usable) else { return BTreeMap::new() };
+        let mut passed_on = Vec::new();
+        for matter in open.iter().map(|named| named.matter).collect::<BTreeSet<_>>() {
+            let wording = self.wording(matter);
+            if goes_to_the_other(&self.store, &decision.model, &self.language, matter.as_str(), wording).await {
+                passed_on.push(matter);
+            }
+        }
+        let open: Vec<Named> = open.iter().filter(|named| !passed_on.contains(&named.matter)).cloned().collect();
+        if open.is_empty() {
+            return BTreeMap::new();
+        }
         // At the same time, so that all of them together take no longer than one may. Each has the limit for itself, so
         // that a slow one does not take the answers of the others with it.
-        let requests = shown.split(open, decision.evidence_chars).into_iter().map(|part| async move {
+        let requests = shown.split(&open, decision.evidence_chars).into_iter().map(|part| async move {
             let started = Instant::now();
             let request = self.decide(decision, shown, part);
             let decided = tokio::time::timeout(limit, request).await.unwrap_or_else(|_| {
@@ -495,6 +523,9 @@ impl Decider {
     }
 
     async fn threshold(&self, decision: &Decision, matter: Matter) -> Option<f64> {
+        if let Some(threshold) = decision.thresholds.get(matter.as_str()) {
+            return Some(*threshold);
+        }
         let threshold = self.store.threshold_of(&decision.model, matter.as_str(), self.wording(matter)).await;
         threshold
             .inspect_err(|error| tracing::error!(%error, "a threshold cannot be read, so the likeliest answer counts"))
@@ -518,10 +549,10 @@ impl Decider {
     /// The answers that can be used, and the backend that gave them.
     async fn request_language(
         &self,
+        language: &Pool,
         shown: &Shown<'_>,
         open: &[Named],
     ) -> Result<(BTreeMap<String, Decided>, String), PoolError> {
-        let language = &self.language;
         let system = self.system.replace(QUESTIONS, &self.sections(open));
         let schema = schema(open);
         let names: Vec<&str> = open.iter().map(|named| named.name.as_str()).collect();

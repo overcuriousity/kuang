@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT question AS \"question: Question\", wording, judge, answer AS \"answer: CheckAnswer\",\n                  probabilities AS \"probabilities: Json<BTreeMap<String, f64>>\", created_at AS \"at: OffsetDateTime\"\n           FROM decisions WHERE about = 'run' AND item = ? AND question IN ('answered','follow_up')",
+  "describe": {
+    "columns": [
+      {
+        "name": "question: Question",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "decisions",
+            "name": "question"
+          }
+        }
+      },
+      {
+        "name": "wording",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "decisions",
+            "name": "wording"
+          }
+        }
+      },
+      {
+        "name": "judge",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "decisions",
+            "name": "judge"
+          }
+        }
+      },
+      {
+        "name": "answer: CheckAnswer",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "decisions",
+            "name": "answer"
+          }
+        }
+      },
+      {
+        "name": "probabilities: Json<BTreeMap<String, f64>>",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "decisions",
+            "name": "probabilities"
+          }
+        }
+      },
+      {
+        "name": "at: OffsetDateTime",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "decisions",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "5623264c6a5da2d8f0fd04cbb987dc15524e7016ca248c976bb2a67f71ad527d"
+}

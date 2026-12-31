@@ -4,17 +4,20 @@ use askama::Template;
 use axum::Router;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
-use axum::response::Redirect;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use oc_kit::OcError;
 use oc_kit::ui::{Fact, Facts, Html, HxAttrs, Icon, IconSize, Page, Select};
 use serde::Deserialize;
 
+use super::learned::{self, Refused, log};
 use super::turn::visible;
 use super::{Ctx, Fields, Id, owners_only, workbench};
 use crate::checks::DecisionModel;
 use crate::engine::prompt::shown;
 use crate::state::AppState;
+use crate::store::changes::Area;
 use crate::store::{Check, CheckAnswer, CheckCount, CheckFilter, Judged, OnlyChecks, Question};
 
 const KINDS: [(&str, &str, OnlyChecks); 6] = [
@@ -39,6 +42,10 @@ struct Asked {
     before: String,
     /// The check that was just marked.
     marked: String,
+    /// The first change of a threshold that is shown.
+    changes: String,
+    /// The change that was just made.
+    done: String,
 }
 
 impl Asked {
@@ -79,6 +86,7 @@ fn written(number: Option<i64>) -> String {
 #[derive(Template)]
 #[template(path = "checks.html")]
 struct ChecksPage {
+    refused: Html,
     are_off: bool,
     decision: Option<Facts>,
     counts: Vec<Count>,
@@ -90,6 +98,7 @@ struct ChecksPage {
     checks: Vec<View>,
     newest: Option<String>,
     older: Option<String>,
+    log: Html,
 }
 
 struct Gone {
@@ -315,6 +324,20 @@ async fn checks(
     asked: Result<Query<Asked>, QueryRejection>,
 ) -> Result<Page, OcError> {
     let Query(asked) = asked.map_err(|_| OcError::NotFound)?;
+    page(&st, &ctx, asked, Html::default()).await
+}
+
+/// The page, with why a change of a threshold was not undone.
+pub(super) async fn refused(
+    st: &AppState,
+    ctx: &Ctx,
+    status: StatusCode,
+    refused: Refused,
+) -> Result<Response, OcError> {
+    Ok((status, page(st, ctx, Asked::default(), Html::render(&refused)).await?).into_response())
+}
+
+async fn page(st: &AppState, ctx: &Ctx, asked: Asked, refused: Html) -> Result<Page, OcError> {
     let (user, timezone) = (&ctx.user, &st.settings.timezone);
     let before = number(&asked.before)?;
     let (checks, older) = st.service.checks(user, &asked.filter()?, before).await.map_err(owners_only)?;
@@ -326,13 +349,18 @@ async fn checks(
         },
         None => None,
     };
-    let asked = Asked { marked: String::new(), before: written(before), ..asked };
+    let log = log(st, ctx, Area::Checks, number(&asked.changes)?).await?;
+    let done_now = number(&asked.done)?;
+    let (marked, changes, done) = Default::default();
+    let asked = Asked { marked, changes, done, before: written(before), ..asked };
     let page_from = |before: String| Asked { before, ..asked.clone() }.address();
     let named = |question: Question| (question.to_string(), label(question).to_owned());
     let questions = std::iter::once((String::new(), "All".to_owned())).chain(Question::CHECKS.map(named));
     let kinds = KINDS.iter().map(|(name, text, _)| ((*name).to_owned(), (*text).to_owned()));
     let settings = &st.settings.checks;
     let body = Html::render(&ChecksPage {
+        refused,
+        log,
         are_off: !settings.answers && !settings.workers,
         decision: st.service.decision_model(user).await?.map(decision),
         counts: counted(&st.service.check_counts(user).await?),
@@ -346,7 +374,11 @@ async fn checks(
         checks: checks.into_iter().map(|check| View::new(check, timezone)).collect(),
         asked,
     });
-    Ok(workbench(&st, &ctx, &[("/checks".into(), "Checks".into())], "Checks", body))
+    let mut page = workbench(st, ctx, &[("/checks".into(), "Checks".into())], "Checks", body);
+    if let Some(change) = done_now {
+        page.notices = learned::done(st, ctx, change).await?;
+    }
+    Ok(page)
 }
 
 #[derive(Deserialize)]
@@ -370,7 +402,7 @@ async fn mark(
 ) -> Result<Redirect, OcError> {
     // First, so that a guest learns nothing from how a mark is refused.
     st.service.check(&ctx.user, id).await.map_err(owners_only)?;
-    let asked = Asked { question, only, before: written(number(&before)?), marked: id.to_string() };
+    let asked = Asked { question, only, before: written(number(&before)?), marked: id.to_string(), ..Asked::default() };
     asked.filter()?;
     let answer = Some(answer).filter(|answer| !answer.is_empty());
     let answer = answer.map(|answer| answer.parse::<CheckAnswer>()).transpose()?;

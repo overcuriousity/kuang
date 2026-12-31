@@ -19,8 +19,13 @@ impl Rates {
     /// Of the owner and of code, whose word is the measure.
     pub const EXACT: Self = Self { accepts_good: 1.0, catches_bad: 1.0 };
 
-    /// Of any other judge, as long as its own are not known.
+    /// Of any other judge, as long as its own were not measured.
     pub const ASSUMED: Self = Self { accepts_good: 0.9, catches_bad: 0.8 };
+
+    /// Otherwise its yes says as little as its no.
+    pub fn is_better_than_chance(self) -> bool {
+        self.accepts_good + self.catches_bad > 1.0 + 1e-9
+    }
 
     /// Of several judges together, each with how many outcomes it has judged.
     pub fn together(judges: &[(Self, u32)]) -> Self {

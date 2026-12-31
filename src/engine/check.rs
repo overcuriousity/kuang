@@ -6,7 +6,7 @@ use std::time::Instant;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::checks::{Evidence, Facts, Judgement, correction, evidence, is_alike, is_repeated, under_way};
+use crate::checks::{Evidence, Facts, Judgement, Judges, correction, evidence, is_alike, is_repeated, under_way};
 use crate::engine::advance::{Advance, CANCELLED, Engine, EngineParts};
 use crate::engine::answer::hidden;
 use crate::engine::scope::Scope;
@@ -158,6 +158,10 @@ impl Engine {
     /// Asks one question about a run that has ended.
     pub(crate) async fn judge(&self, evidence: &Evidence, question: Question) -> Judgement {
         self.parts.judges.judge(evidence, &[question], self.judging().backends).await
+    }
+
+    pub(crate) fn judges(&self) -> &Judges {
+        &self.parts.judges
     }
 
     /// Finds out whether the judges of [`Self::judge`] are there.

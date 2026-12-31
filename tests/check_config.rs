@@ -316,7 +316,8 @@ model = "kev-4b"
 #[test]
 fn a_decision_model_is_optional_and_needs_only_its_format_address_and_model() {
     let dir = tempdir();
-    let more = format!("{DECISION}api_key = \"k\"\nactive = true\ncontext_chars = 2000\n");
+    let more =
+        format!("{DECISION}api_key = \"k\"\nactive = true\ncontext_chars = 2000\nthresholds = {{answered = 0.7}}\n");
     for decision in [DECISION.to_owned(), DECISION.replace("systemone", "decisions"), more] {
         let checks = "[app.checks]\nanswers = false\nworkers = true\n";
         let out = run(dir.path(), &config("owner = \"alice\"", &format!("{BACKEND}{checks}{decision}")));
@@ -332,6 +333,14 @@ fn a_decision_model_that_cannot_be_asked_is_refused() {
         ("\"systemone\"", "\"system_two\"", "`systemone` or `decisions`"),
         ("kev-4b", " ", "Set app.decision.model to the name of a model."),
         ("model =", "context_chars = 1999\nmodel =", "Set app.decision.context_chars to a number of at least 2000."),
+        ("model =", "thresholds = {answer = 0.7}\nmodel =", "app.decision.thresholds has answer, which is no question"),
+        // There the likeliest answer counts, because there are more than two.
+        ("model =", "thresholds = {missed_task = 0.7}\nmodel =", "app.decision.thresholds has missed_task"),
+        (
+            "model =",
+            "thresholds = {answered = 70}\nmodel =",
+            "Set app.decision.thresholds.answered to a number from 0 to 1.",
+        ),
         ("model =", "modell =", "modell"),
         ("base_url = \"http://127.0.0.1:8080/v1\"\n", "", "base_url"),
     ] {
@@ -378,7 +387,7 @@ fn the_example_shows_the_settings_of_the_checks_with_their_defaults() {
 
     let decision = app["decision"].as_table().unwrap().clone();
     let keys: Vec<&str> = decision.keys().map(String::as_str).collect();
-    assert_eq!(keys, ["active", "api_key", "base_url", "context_chars", "format", "model"]);
+    assert_eq!(keys, ["active", "api_key", "base_url", "context_chars", "format", "model", "thresholds"]);
     let needed = decision.into_iter().filter(|(key, _)| ["base_url", "format", "model"].contains(&key.as_str()));
     let least: DecisionSettings = needed.collect::<toml::Table>().try_into().unwrap();
     assert!(least.active);

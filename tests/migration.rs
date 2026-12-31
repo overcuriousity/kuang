@@ -427,6 +427,7 @@ async fn every_reference_names_a_table_that_is_there() {
         ("memories", "run_id", "runs"),
         ("messages", "run_id", "runs"),
         ("messages", "thread_id", "threads"),
+        ("observations", "run_id", "runs"),
         ("outbox", "chat_id", "chats"),
         ("owner_words", "run_id", "runs"),
         ("received", "chat_id", "chats"),

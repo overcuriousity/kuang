@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at, threshold,\n                                  is_poor)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n         ON CONFLICT (judge, question, wording) DO UPDATE SET\n           good_accepted = excluded.good_accepted, good = excluded.good, bad_caught = excluded.bad_caught,\n           bad = excluded.bad, updated_at = excluded.updated_at, threshold = excluded.threshold,\n           is_poor = excluded.is_poor",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 10
+    },
+    "nullable": []
+  },
+  "hash": "83d3a6af4e7236cc58b8ef6e07e1e5dd2b3f80ace5578f1f0da954a1f67e36ef"
+}

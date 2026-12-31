@@ -637,6 +637,29 @@ async fn nothing_is_saved_if_the_owner_has_changed_the_skill_meanwhile() {
     l.finish(&l.skills).await;
 }
 
+#[tokio::test]
+async fn what_a_judge_says_that_is_wrong_too_often_moves_no_skill() {
+    let l = Loop::new(revising()).await;
+    support::is_poor(&l.t.pool, "bad").await;
+    l.write(FIRST, Source::Draft, false).await;
+    for _ in 0..6 {
+        let run = l.reads_in(l.thread, NAME, false).await;
+        assert!(l.store().end_run(run, RunStatus::Done, None).await.unwrap());
+        let (by, judge) = (VerdictSource::Model, Some("bad w"));
+        l.store().judge_run(run, by, Some(Verdict::NotMet), judge, None, now()).await.unwrap();
+    }
+    l.go_on().await;
+    assert_eq!(l.did().await, Vec::<String>::new());
+
+    // It also cannot take a failed run out.
+    l.say("caused_1", "no");
+    l.failed(5).await;
+    l.finish(&l.causes).await;
+    sqlx::query("UPDATE effects SET judge = 'bad w' WHERE kind = 'skill'").execute(&l.t.pool).await.unwrap();
+    l.finish(&l.skills).await;
+    assert_eq!(l.did().await, ["rewrite"]);
+}
+
 /// However many runs there are: each query begins at a skill or at a run.
 #[tokio::test]
 async fn no_query_reads_all_runs() {

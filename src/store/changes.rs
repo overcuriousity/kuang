@@ -9,7 +9,7 @@ use sqlx::types::Json;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::{Store, memories, skills, sources, tasks};
+use super::{Store, judges, memories, skills, sources, tasks};
 use crate::error::Error;
 
 /// Who made something, and who changed it.
@@ -75,12 +75,14 @@ pub enum Kind {
     Task,
     /// How strict saving from a source is. Only a loop changes that.
     Source,
+    /// From which probability on a yes of the decision model counts for a question.
+    Threshold,
 }
 
 impl Kind {
     /// Changes of these can leave the same state twice, so the state does not tell whether there was a later one.
     fn has_steps(self) -> bool {
-        matches!(self, Self::Task | Self::Source)
+        matches!(self, Self::Task | Self::Source | Self::Threshold)
     }
 }
 
@@ -167,6 +169,7 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
             Kind::Version => skills::set_version_standing(db, *item, after).await?,
             Kind::Task => tasks::set_standing(db, *item, after).await?,
             Kind::Source => sources::set_standing(db, *item, after, now).await?,
+            Kind::Threshold => judges::set_standing(db, *item, after, now).await?,
         }
         let (before, after) = (before.as_ref().map(Json), Json(after));
         sqlx::query!(
@@ -186,7 +189,7 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
             Kind::Memory => memories::check_alone(db, changed).await?,
             Kind::Skill => skills::check_in_use(db, changed.item).await?,
             // Whatever takes one back that is in use changes its skill too.
-            Kind::Version | Kind::Task | Kind::Source => {}
+            Kind::Version | Kind::Task | Kind::Source | Kind::Threshold => {}
         }
     }
     Ok(id)
@@ -201,6 +204,8 @@ pub enum Area {
     /// With their versions.
     Skills,
     Tasks,
+    /// From which probability on the decision model says yes.
+    Checks,
 }
 
 impl Area {
@@ -209,6 +214,7 @@ impl Area {
             Self::Memories => &["memory", "source"],
             Self::Skills => &["skill", "version"],
             Self::Tasks => &["task"],
+            Self::Checks => &["threshold"],
         }
     }
 }
@@ -227,6 +233,7 @@ impl Change {
         match self.items.first().map(|changed| changed.kind) {
             Some(Kind::Memory | Kind::Source) => Area::Memories,
             Some(Kind::Task) => Area::Tasks,
+            Some(Kind::Threshold) => Area::Checks,
             Some(Kind::Skill | Kind::Version) | None => Area::Skills,
         }
     }
@@ -423,6 +430,7 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime, timez
             Kind::Version => skills::version_standing(db, item).await?,
             Kind::Task => tasks::standing(db, item).await?,
             Kind::Source => sources::standing(db, item).await?,
+            Kind::Threshold => judges::standing(db, item).await?,
         };
         if kind.has_steps()
             && let Some(last) = later_step(db, change, kind, item, before.as_ref(), &after).await?
@@ -447,9 +455,9 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime, timez
             (Some(before), Kind::Skill) => skills::brought_back(db, item, before).await?,
             (Some(before), Kind::Version) => skills::version_brought_back(&before, &after)?,
             (Some(before), Kind::Task) => tasks::brought_back(&before, &after, &present)?,
-            (Some(before), Kind::Source) => before,
+            (Some(before), Kind::Source | Kind::Threshold) => before,
             // No change of the log adds one of these.
-            (None, Kind::Task | Kind::Source) => return Err(Error::Impossible),
+            (None, Kind::Task | Kind::Source | Kind::Threshold) => return Err(Error::Impossible),
             (None, Kind::Memory) => memories::taken_back(&after)?,
             (None, Kind::Skill) => skills::taken_back()?,
             (None, Kind::Version) => skills::version_taken_back(&after)?,
@@ -483,7 +491,7 @@ fn is_in_place(kind: Kind, before: Option<&Value>, after: &Value, present: &Valu
     let was_rejected = match kind {
         Kind::Memory => memories::rejected_since(after, present)?,
         Kind::Version => skills::rejected_since(after, present)?,
-        Kind::Skill | Kind::Task | Kind::Source => false,
+        Kind::Skill | Kind::Task | Kind::Source | Kind::Threshold => false,
     };
     Ok(present == after || was_rejected)
 }

@@ -340,6 +340,7 @@ async fn save(
     now: OffsetDateTime,
 ) -> Result<(), Error> {
     decisions::save_check(db, check, (run, follow_up), asked_in, now).await?;
+    decisions::save_beside(db, check, (run, follow_up), asked_in, now).await?;
     let source = if check.question == Question::FollowUp { VerdictSource::FollowUp } else { VerdictSource::Model };
     let judge = check.judged_by().map(|model| format!("{model} {}", check.wording));
     if let Some(verdict) = check.hindsight() {

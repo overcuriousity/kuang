@@ -13,7 +13,7 @@ use crate::store::index::{IndexStatus, MessageFilter};
 use crate::store::memories::{Added, FoundIn, Learned, Memory, MemoryFilter, MemoryState, NewMemory, Source};
 use crate::store::shown::Given;
 use crate::store::skills::{AddedVersion, NewVersion, Reader, Skill, SkillFilter, SkillVersion, VersionState};
-use crate::store::{Strictness, Task, text_before};
+use crate::store::{Moved, Strictness, Task, text_before};
 use crate::tools::memory::FoundMessage;
 use crate::tools::path::flat;
 
@@ -109,6 +109,7 @@ pub enum Touched {
     /// With what a worker was to do before the change, if that has changed it.
     Task(Box<Task>, Option<String>),
     Source(Strictness),
+    Threshold(Moved),
 }
 
 impl Service {
@@ -361,6 +362,7 @@ impl Service {
                 Kind::Memory => Touched::Memory(store.memory(changed.item).await?.ok_or(Error::Impossible)?),
                 Kind::Skill => Touched::Skill(store.skill_with_id(changed.item).await?.ok_or(Error::Impossible)?),
                 Kind::Source => Touched::Source(store.strictness_after(changed).await?),
+                Kind::Threshold => Touched::Threshold(store.threshold_after(changed).await?),
                 Kind::Task => {
                     let task = store.task(changed.item).await?.ok_or(Error::Impossible)?;
                     Touched::Task(Box::new(task), text_before(changed))

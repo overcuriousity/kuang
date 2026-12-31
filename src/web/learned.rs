@@ -12,7 +12,7 @@ use oc_kit::trash::UNDO_MS;
 use oc_kit::ui::{Html, HxAttrs, Icon, Select};
 
 use super::turn::visible;
-use super::{Ctx, Id, memories, owners_only, skills, tasks};
+use super::{Ctx, Id, checks, memories, owners_only, skills, tasks};
 use crate::engine::prompt::shown;
 use crate::service::learned::{Logged, MergeBehind, Touched};
 use crate::state::AppState;
@@ -92,6 +92,7 @@ fn address(area: Area) -> &'static str {
         Area::Memories => "/memories",
         Area::Skills => "/skills",
         Area::Tasks => "/tasks",
+        Area::Checks => "/checks",
     }
 }
 
@@ -147,6 +148,13 @@ fn touched(items: Vec<Touched>, by: Option<i64>) -> Vec<ItemView> {
             place: "/memories".to_owned(),
             name: "How strict saving is".to_owned(),
             text: visible(&strictness.told()),
+            before: None,
+            outside: None,
+        },
+        Touched::Threshold(moved) => ItemView {
+            place: "/checks".to_owned(),
+            name: "What counts as yes".to_owned(),
+            text: visible(&moved.told()),
             before: None,
             outside: None,
         },
@@ -378,6 +386,7 @@ async fn after_undo(
         Area::Memories => memories::refused(st, ctx, status, refused).await,
         Area::Skills => skills::refused(st, ctx, status, refused).await,
         Area::Tasks => tasks::refused(st, ctx, status, refused).await,
+        Area::Checks => checks::refused(st, ctx, status, refused).await,
     }
 }
 

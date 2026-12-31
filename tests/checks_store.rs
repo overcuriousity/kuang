@@ -605,6 +605,7 @@ async fn no_question_about_checks_reads_through_the_table() {
         ("checks", "SELECT id FROM judged_checks"),
         ("check", "WHERE c.id = ? AND user_id"),
         ("marked_checks", "wording = ? AND mark IS NOT NULL"),
+        ("known", "c.model,\n                  c.language_answer"),
         ("checks_in", "FROM steps s CROSS JOIN checks c"),
         ("check_counts", "COUNT(mark)"),
         ("take_verdicts", "c.mark AS \"mark: Verdict\""),

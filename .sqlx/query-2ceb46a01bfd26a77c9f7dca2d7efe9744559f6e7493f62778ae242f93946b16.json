@@ -1,0 +1,61 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH used AS (\n             SELECT r.id, e.relied AND r.verdict = 'met' AS good,\n                    CASE WHEN e.misled AND NOT r.outside THEN 1.0 WHEN e.relied AND r.verdict = 'not_met' THEN 0.5\n                         ELSE 0.0 END AS bad,\n                    r.verdict_source IN ('owner','code') AS is_exact,\n                    (SELECT judge FROM verdicts WHERE run_id = r.id AND source = r.verdict_source) AS judge\n             FROM effects e CROSS JOIN runs r ON r.id = e.run_id\n             WHERE e.kind = 'memory' AND e.item = ?1 AND r.verdict <> 'unknown'\n               AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)\n               AND NOT EXISTS (\n                 SELECT 1 FROM judge_rates j WHERE j.is_poor AND instr(e.judge, j.judge || ' ' || j.wording))\n               AND e.run_id > (\n               SELECT COALESCE(MAX(measured ->> 'last_run'), 0) FROM acts WHERE loop = 'memories' AND item = ?1))\n           SELECT COUNT(*) AS \"uses!: u32\", COALESCE(SUM(good), 0) AS \"good!: f64\", COALESCE(SUM(bad), 0) AS \"bad!: f64\",\n                  COALESCE(MAX(id), 0) AS \"last_run!: i64\", is_exact AS \"is_exact!: bool\", judge AS \"judge?: String\"\n           FROM used WHERE good OR bad > 0 GROUP BY is_exact, judge",
+  "describe": {
+    "columns": [
+      {
+        "name": "uses!: u32",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "good!: f64",
+        "ordinal": 1,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "bad!: f64",
+        "ordinal": 2,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "last_run!: i64",
+        "ordinal": 3,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "is_exact!: bool",
+        "ordinal": 4,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "judge?: String",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "verdicts",
+            "name": "judge"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      true
+    ]
+  },
+  "hash": "2ceb46a01bfd26a77c9f7dca2d7efe9744559f6e7493f62778ae242f93946b16"
+}

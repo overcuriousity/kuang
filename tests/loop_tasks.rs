@@ -678,6 +678,25 @@ async fn a_decision_about_what_has_changed_meanwhile_is_dropped() {
 }
 
 #[tokio::test]
+async fn what_a_judge_says_that_is_wrong_too_often_moves_no_task() {
+    let l = Loop::new(json!({"missed_task": "pause"})).await;
+    support::is_poor(&l.f.store.pool, "m").await;
+    let task = l.add(Some(OLD), false).await;
+    for times in 1..=3 {
+        let run = l.ran(task, Verdict::Unknown, false).await;
+        let store = &l.f.store.store;
+        let judge = Some("m w");
+        store.judge_run(run, VerdictSource::Model, Some(Verdict::NotMet), judge, None, now()).await.unwrap();
+        l.finish().await;
+        assert_eq!(l.task(task).await.status, TaskStatus::Active, "{times}");
+    }
+    assert_eq!((l.acts().await, l.model.requests().len()), (vec![], 0));
+    l.missed(task, 3).await;
+    l.finish().await;
+    assert_eq!(l.task(task).await.status, TaskStatus::Paused);
+}
+
+#[tokio::test]
 async fn no_round_reads_all_runs() {
     let queries = [
         ("the last runs", "r.verdict IN ('not_met','blocked') AS", "SEARCH f USING COVERING INDEX workflows_task"),

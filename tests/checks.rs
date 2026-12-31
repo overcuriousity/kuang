@@ -910,6 +910,7 @@ impl Fixture {
             model: "kev-4b".into(),
             active,
             context_chars: 3_000,
+            thresholds: Default::default(),
         });
         let dir = tempfile::tempdir().unwrap();
         Self { store: store().await, dir, language: ModelServer::start().await, decision, settings }

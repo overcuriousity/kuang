@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT good_accepted, good, bad_caught, bad FROM judge_rates WHERE judge = ? AND question = ? AND wording = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "good_accepted",
+        "ordinal": 0,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "judge_rates",
+            "name": "good_accepted"
+          }
+        }
+      },
+      {
+        "name": "good",
+        "ordinal": 1,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "judge_rates",
+            "name": "good"
+          }
+        }
+      },
+      {
+        "name": "bad_caught",
+        "ordinal": 2,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "judge_rates",
+            "name": "bad_caught"
+          }
+        }
+      },
+      {
+        "name": "bad",
+        "ordinal": 3,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "judge_rates",
+            "name": "bad"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d58d859b669b2b89b49f4fdbc5173985bd24e4f46ac86a0af683a5e3fd03e13c"
+}

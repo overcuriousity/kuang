@@ -802,6 +802,7 @@ async fn decided(yes: Option<f64>) -> (Judged, Arc<ModelServer>) {
             model: "kev-4b".into(),
             active: true,
             context_chars: 3_000,
+            thresholds: Default::default(),
         });
     })
     .await;

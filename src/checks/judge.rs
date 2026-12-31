@@ -62,6 +62,8 @@ struct Decision {
     model: String,
     active: bool,
     evidence_chars: usize,
+    /// Those that the owner has written in the configuration.
+    thresholds: BTreeMap<String, f64>,
 }
 
 /// What came of the questions, ready for `Store::end_check`.
@@ -139,18 +141,28 @@ impl Judges {
                 model: settings.model.clone(),
                 active: settings.active,
                 evidence_chars: settings.context_chars,
+                thresholds: settings.thresholds.clone(),
             }),
         })
     }
 
     /// Nothing without a decision model.
     pub async fn decision_model(&self) -> Result<Option<DecisionModel>, Error> {
-        let Some(Decision { model, active, .. }) = &self.decision else { return Ok(None) };
+        let Some(Decision { model, active, thresholds: configured, .. }) = &self.decision else { return Ok(None) };
         let mut thresholds = Vec::new();
         for question in Question::ALL {
-            thresholds.push((question, self.store.threshold(model, question, self.wordings.hash(question)).await?));
+            let threshold = match configured.get(question.as_str()) {
+                Some(threshold) => Some(*threshold),
+                None => self.store.threshold(model, question, self.wordings.hash(question)).await?,
+            };
+            thresholds.push((question, threshold));
         }
         Ok(Some(DecisionModel { model: model.clone(), active: *active, thresholds }))
+    }
+
+    /// As [`Wordings::hash`].
+    pub(crate) fn wording(&self, question: Question) -> &str {
+        self.wordings.hash(question)
     }
 
     /// The host of the decision model, if there is one.
@@ -256,6 +268,11 @@ impl Judges {
             counted = found.1;
             for question in questions {
                 let Some(probabilities) = found.0.get(question.as_str()) else { continue };
+                // It was asked all the same, because only so it can be measured that it has become better.
+                let wording = self.wordings.hash(*question);
+                if goes_to_the_other(&self.store, &decision.model, language, question.as_str(), wording).await {
+                    continue;
+                }
                 let answer = match self.threshold(decision, *question).await {
                     Some(threshold) => decide(*question, probabilities, threshold),
                     None => likeliest(*question, probabilities),
@@ -305,6 +322,9 @@ impl Judges {
     }
 
     async fn threshold(&self, decision: &Decision, question: Question) -> Option<f64> {
+        if let Some(threshold) = decision.thresholds.get(question.as_str()) {
+            return Some(*threshold);
+        }
         let threshold = self.store.threshold(&decision.model, question, self.wordings.hash(question)).await;
         threshold
             .inspect_err(|error| tracing::error!(%error, "a threshold cannot be read, so the likeliest answer counts"))
@@ -409,6 +429,24 @@ impl Judges {
             failure: None,
         }
     }
+}
+
+/// Whether the decision model is wrong so often about this question that the language model decides it, unless that one is
+/// no better.
+pub(crate) async fn goes_to_the_other(
+    store: &Store,
+    decision_model: &str,
+    language: &Pool,
+    question: &str,
+    wording: &str,
+) -> bool {
+    let is_poor = async |judge: &str| {
+        let is_poor = store.is_poor(judge, question, wording).await;
+        is_poor
+            .inspect_err(|error| tracing::error!(%error, "how good a judge is cannot be read, so it is asked"))
+            .unwrap_or_default()
+    };
+    !language.is_empty() && is_poor(decision_model).await && !is_poor(&language.primary().model).await
 }
 
 /// As much of the evidence as each of the backends has room for, beside the `taken` tokens and its answer.
