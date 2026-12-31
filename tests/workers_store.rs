@@ -1065,12 +1065,33 @@ async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
         ("add_task", "SELECT COUNT(*) AS \"count: u32\" FROM tasks"),
         ("open_worker_of", "WHERE f.thread_id = ? AND f.task_id = ?"),
     ];
+    // What looks at how runs went, and what deletes at night. The tests of these look at their plans.
+    let of_others = [
+        "cases_active",
+        "shown_item",
+        "asked_runs_",
+        "messages_spoken",
+        "observations_newest",
+        "runs_judged",
+        "checks_given",
+        "runs_ended",
+        "runs_full",
+        "runs_emptied",
+        "tasks_deleted",
+        "_old",
+    ];
+    let names_other = |query: &str| {
+        let named = query.split("INDEXED BY ").skip(1).filter_map(|rest| rest.split_whitespace().next());
+        named.into_iter().any(|index| of_others.iter().any(|other| index.contains(other)))
+    };
     let f = fixture().await;
     let (mut naming_one, mut found) = (0, Vec::new());
     for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.sqlx")).unwrap() {
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
         let query = saved["query"].as_str().unwrap();
-        if query.contains("INDEXED BY") {
+        if names_other(query) {
+            continue;
+        } else if query.contains("INDEXED BY") {
             naming_one += 1;
         } else if let Some((name, _)) = of_runs.iter().find(|(_, part)| query.contains(part)) {
             found.push(*name);
@@ -1081,13 +1102,13 @@ async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
         let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&f.t.pool).await.unwrap();
         for (.., step) in plan {
             // A list that the query is given is no table, and `received_new` has only what nothing was done with yet.
-            let light = [" INDEX runs_", " INDEX workflows_open", " INDEX received_new", "json_each"]
+            let light = [" INDEX runs_", " INDEX workflows_open", " INDEX received_new", "json_each", "CONSTANT ROW"]
                 .iter()
                 .any(|part| step.contains(part));
             assert!(!step.starts_with("SCAN") || light, "{step}: {query}");
         }
     }
-    assert_eq!(naming_one, 18);
+    assert_eq!(naming_one, 19);
     found.sort_unstable();
     let mut wanted = of_runs.map(|(name, _)| name);
     wanted.sort_unstable();
