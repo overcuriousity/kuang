@@ -12,7 +12,7 @@ use super::skills::{self, AddedVersion, NewVersion, Versioned, has_read_uncleare
 use super::{Store, Usage};
 use crate::checks::Matter;
 use crate::error::Error;
-use crate::memory::valid::{SkillText, own_words};
+use crate::memory::valid::{SkillText, own_words, sameness};
 use crate::tools::defs::{APPEND_MEMORY, RECALL, SKILL};
 
 /// The tools with which a run only manages Kuang itself. Their calls are no step of the work.
@@ -85,8 +85,19 @@ pub enum Drafted {
 }
 
 impl Store {
+    /// The names of the skills that are suspended, each with the summary of its newest version, the last ones first.
+    pub(crate) async fn suspended_skills(&self) -> Result<Vec<(String, String)>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT s.name AS "name!", (SELECT summary FROM skill_versions WHERE skill_id = s.id
+                                          ORDER BY version DESC LIMIT 1) AS "summary!: String"
+               FROM suspended_skills p CROSS JOIN skills s ON s.id = p.id ORDER BY p.act DESC"#
+        );
+        Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.name, row.summary)).collect())
+    }
+
     /// The confirmed runs of this user that have ended since then, did enough, have not read a skill in use and are in
-    /// no draft, and those of the drafts since then, the newest first. `model` is that of the vectors.
+    /// no draft, and those of the drafts since then, the newest first. One that only a judge has confirmed that is wrong
+    /// too often is none of them. `model` is that of the vectors.
     pub async fn runs_to_draft_from(
         &self,
         username: &str,
@@ -115,6 +126,7 @@ impl Store {
                  SELECT id, FALSE, NULL FROM runs r
                  WHERE verdict = 'met' AND status = 'done' AND julianday(ended_at) >= julianday(?2)
                    AND NOT EXISTS (SELECT 1 FROM draft_runs WHERE run_id = r.id)
+                   AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
                    AND NOT EXISTS (SELECT 1 FROM skill_reads x JOIN skill_versions v ON v.id = x.version_id
                                    JOIN skills s ON s.id = v.skill_id
                                    WHERE x.run_id = r.id AND s.state = 'active'
@@ -207,6 +219,7 @@ impl Store {
         let rows = sqlx::query!(
             r#"SELECT d.run_id, r.aim AS "aim?: String"
                FROM draft_runs d LEFT JOIN confirmed_runs r ON r.id = d.run_id
+                    AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = d.run_id)
                WHERE d.draft_id = ? ORDER BY d.run_id DESC"#,
             draft.id
         )
@@ -322,8 +335,9 @@ impl Store {
     /// Saves what a model has learned from these runs, nothing or a skill, and that they are done with, all at once.
     ///
     /// The skill is in use at once. It is from outside if one of the runs was. A skill of the same name stays as it is,
-    /// because the judge has said that this is another kind of work. Only one that is suspended gets another version. One that the owner has deleted or refused does not
-    /// come back, and neither does its text under another name.
+    /// because the judge has said that this is another kind of work. Only one that is suspended gets another version. One
+    /// that the owner has deleted or refused does not come back, and neither does its text under another name. No text comes
+    /// back either that a suspended skill ever had.
     pub async fn end_draft(
         &self,
         group: &Group,
@@ -385,12 +399,13 @@ async fn save_answers(
     Ok(())
 }
 
-/// Whether all of the runs are confirmed ones of the owner still, and in no other draft.
+/// Whether all of the runs are confirmed ones of the owner still, by somebody whose word counts, and in no other draft.
 async fn stands(db: &mut SqliteConnection, group: &Group) -> Result<bool, Error> {
     let runs = ids(group);
     let free = sqlx::query_scalar!(
         r#"SELECT COUNT(*) AS "count!: i64" FROM confirmed_runs r LEFT JOIN draft_runs d ON d.run_id = r.id
-           WHERE r.id IN (SELECT value FROM json_each(?1)) AND r.username = ?3 COLLATE NOCASE AND d.draft_id IS ?2
+           WHERE r.id IN (SELECT value FROM json_each(?1)) AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
+             AND r.username = ?3 COLLATE NOCASE AND d.draft_id IS ?2
              AND (?2 IS NULL OR EXISTS (SELECT 1 FROM drafts WHERE id = ?2 AND status = 'trying'))"#,
         runs,
         group.draft,
@@ -413,10 +428,10 @@ async fn is_outside(db: &mut SqliteConnection, group: &Group) -> Result<bool, Er
     Ok(is_marked || has_read_uncleared(db, &group.runs.iter().map(|run| run.run).collect::<Vec<_>>()).await?)
 }
 
-/// Whether there is a skill of this name, which a draft neither changes nor brings back unless it is suspended, or whether the owner has deleted
-/// one with this text or has refused the text.
+/// Whether there is a skill of this name, which a draft neither changes nor brings back unless it is suspended, or whether
+/// the owner has deleted one with this text or has refused the text, or a suspended one has had it.
 async fn is_refused(db: &mut SqliteConnection, text: &SkillText) -> Result<bool, Error> {
-    Ok(sqlx::query_scalar!(
+    let is_refused = sqlx::query_scalar!(
         r#"SELECT EXISTS (
              SELECT 1 FROM skills WHERE name = ?1 AND id NOT IN (SELECT id FROM suspended_skills))
              OR EXISTS (SELECT 1 FROM skill_versions v JOIN skills s ON s.id = v.skill_id
@@ -424,8 +439,13 @@ async fn is_refused(db: &mut SqliteConnection, text: &SkillText) -> Result<bool,
         text.name,
         text.documentation
     )
-    .fetch_one(db)
-    .await?)
+    .fetch_one(&mut *db)
+    .await?;
+    let had = sqlx::query_scalar!(
+        "SELECT documentation FROM skill_versions WHERE skill_id IN (SELECT id FROM suspended_skills)"
+    );
+    let had = had.fetch_all(db).await?;
+    Ok(is_refused || had.iter().any(|had| sameness(had) == sameness(&text.documentation)))
 }
 
 /// In the place of what is kept about earlier tries, if there is something. Gives where it is kept.

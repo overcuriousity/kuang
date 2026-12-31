@@ -631,6 +631,8 @@ async fn no_round_of_it_and_no_start_of_a_run_reads_through_all_that_has_ever_ru
             "SCAN json_each",
             "SCAN CONSTANT",
             "SCAN suspended_skills",
+            // Only the judges that are wrong too often.
+            "SCAN judge_rates EXISTS USING INDEX judge_rates_poor",
         ];
         let heavy = |step: &&String| step.starts_with("SCAN") && !light.iter().any(|light| step.starts_with(light));
         assert_eq!(steps.iter().find(heavy), None, "{name}: {steps:#?}");

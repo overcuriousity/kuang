@@ -18,7 +18,7 @@ use kuang::store::drafts::{Confirmed, Drafted, Group};
 use kuang::store::index::Indexed;
 use kuang::store::memories::Source;
 use kuang::store::skills::{AddedVersion, NewVersion, Skill, SkillState, SkillVersion, VersionState, Versioned};
-use kuang::store::{Added, NewTask, Origin, TaskMode, Usage, Verdict};
+use kuang::store::{Added, NewTask, Origin, TaskMode, Usage, Verdict, VerdictSource};
 use kuang::tools::redact::Redactor;
 use serde_json::{Map, Value, json};
 use support::engine::{engine_with, until};
@@ -966,6 +966,78 @@ async fn a_draft_changes_no_skill_that_has_its_name() {
         assert_eq!(b.skill(NAME).await.unwrap().waiting, 0);
         assert_eq!(b.drafts().await[0].0, "nothing");
     }
+}
+
+/// The model writes under the name that it is told, and else under one of its own.
+#[tokio::test]
+async fn a_draft_gives_a_suspended_skill_a_new_version() {
+    let b = bench().await;
+    b.add(version("dump-shop", "1. Copy the folder.")).await;
+    support::suspend(&b.t.pool, "dump-shop").await;
+    b.run(SAVES[0]).await;
+    b.server.follow(|request| {
+        let messages = request["messages"].as_array().unwrap();
+        let text = messages.last().unwrap()["content"].as_str().unwrap();
+        let needs = text.split_once("[EVIDENCE: the skills that need a new version]\n- ").map(|(_, rest)| rest);
+        let name = needs.and_then(|rest| Some(rest.split_once(": Saves a database")?.0)).unwrap_or(NAME);
+        (std::time::Duration::ZERO, skill(name, STEPS))
+    });
+    b.finish().await;
+    assert!(b.skill(NAME).await.is_none());
+    let skill = b.skill("dump-shop").await.unwrap();
+    assert_eq!((skill.current.unwrap().documentation.as_str(), skill.suspended), (STEPS, None));
+    // Judges are not told of it, because none is there for this work.
+    assert!(!asked(&b.judge)[0].contains("dump-shop"));
+}
+
+#[tokio::test]
+async fn a_text_with_which_a_suspended_skill_has_failed_does_not_come_back() {
+    for name in ["dump-shop", NAME] {
+        let b = bench().await;
+        b.add(version("dump-shop", "1. Copy the folder.")).await;
+        b.add(version("dump-shop", "1. Copy the disk.")).await;
+        support::suspend(&b.t.pool, "dump-shop").await;
+        b.run(SAVES[0]).await;
+        let given =
+            json!({"skill": true, "name": name, "summary": "Other words", "documentation": "1.  copy the FOLDER"});
+        b.server.reply(Reply::Text(given.to_string()));
+        b.finish().await;
+        assert!(b.skill("dump-shop").await.unwrap().suspended.is_some(), "{name}");
+        assert!(name == "dump-shop" || b.skill(name).await.is_none(), "{name}");
+        assert_eq!(b.drafts().await[0].0, "nothing", "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_only_a_judge_has_confirmed_that_is_wrong_too_often_gives_no_draft() {
+    let b = bench().await;
+    support::is_poor(&b.t.pool, "bad").await;
+    let run = b.run(SAVES[0]).await;
+    b.sql("UPDATE runs SET verdict = 'unknown' WHERE id = ?", run).await;
+    let judged = async |by: VerdictSource, judge: Option<&str>| {
+        b.t.store.judge_run(run, by, Some(Verdict::Met), judge, None, NOW).await.unwrap();
+    };
+    judged(VerdictSource::Model, Some("bad w")).await;
+    assert_eq!((b.finish().await, b.drafts().await), (0, vec![]));
+    judged(VerdictSource::Owner, None).await;
+    b.server.reply(skill(NAME, STEPS));
+    assert_eq!(b.finish().await, 1);
+    assert!(b.skill(NAME).await.is_some());
+}
+
+/// It is found to be wrong too often between two tries.
+#[tokio::test]
+async fn a_draft_that_was_tried_ends_when_only_a_poor_judge_has_confirmed_its_run() {
+    let b = bench().await;
+    let run = b.run(SAVES[0]).await;
+    b.sql("UPDATE runs SET verdict = 'unknown' WHERE id = ?", run).await;
+    let judge = Some("bad w");
+    b.t.store.judge_run(run, VerdictSource::Model, Some(Verdict::Met), judge, None, NOW).await.unwrap();
+    b.server.reply(Reply::Text("nonsense".into()));
+    b.finish().await;
+    assert_eq!(b.drafts().await, [("trying".to_owned(), vec![run])]);
+    support::is_poor(&b.t.pool, "bad").await;
+    assert_eq!((b.finish_at(NOW + PAUSE).await, b.drafts().await), (0, vec![]));
 }
 
 #[tokio::test]

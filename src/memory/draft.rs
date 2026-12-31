@@ -350,11 +350,14 @@ impl Drafts {
             None => Vec::new(),
         };
         known.truncate(MOST_SKILLS);
+        let mut suspended = self.parts.store.suspended_skills().await?;
+        suspended.truncate(MOST_SKILLS);
+        let suspended = suspended.into_iter().map(|(name, summary)| format!("{name}: {summary}")).collect();
         let mut runs = Vec::with_capacity(group.runs.len());
         for Confirmed { run, aim } in &group.runs {
             runs.push((aim.clone(), self.calls(*run).await?));
         }
-        Ok(experience(known, &runs, END, &self.parts.redactor))
+        Ok(experience(known, suspended, &runs, END, &self.parts.redactor))
     }
 
     /// As much as each of the backends has room for beside the `taken` tokens and its answer, and half of it after each

@@ -153,16 +153,23 @@ pub(crate) fn own_words(message: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// What a model is given that is to learn from one run or several: the lines about what is there already, then of each run what
-/// it was for and its calls, and last what is asked. No judge is given this, so it is no concern of [`FORM`].
+/// What a model is given that is to learn from one run or several: the lines about what is there already and about what needs
+/// another version, then of each run what it was for and its calls, and last what is asked. No judge is given this, so it is no concern of [`FORM`].
 pub(crate) fn experience(
     known: Vec<String>,
+    suspended: Vec<String>,
     runs: &[(String, Vec<Call>)],
     asked: &str,
     redactor: &Redactor,
 ) -> Evidence {
-    let known = known.into_iter().map(|line| Entry { line: format!("- {}", flat(&line)), output: None }).collect();
-    let mut parts = vec![Part { label: "the skills that are there".to_owned(), body: Body::Listed(known, None) }];
+    let listed = |label: &str, lines: Vec<String>| {
+        let entries = lines.into_iter().map(|line| Entry { line: format!("- {}", flat(&line)), output: None });
+        Part { label: label.to_owned(), body: Body::Listed(entries.collect(), None) }
+    };
+    let mut parts = vec![listed("the skills that are there", known)];
+    if !suspended.is_empty() {
+        parts.push(listed("the skills that need a new version", suspended));
+    }
     for (number, (aim, calls)) in (1..).zip(runs) {
         parts.extend([
             Part { label: format!("what run {number} was for"), body: Body::Written(redactor.clean(aim)) },
