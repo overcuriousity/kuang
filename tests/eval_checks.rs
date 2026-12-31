@@ -666,7 +666,7 @@ fn decision(request: &Value) -> (Duration, Reply) {
         let answer = if question["type"] == "noul" {
             json!({"type": "noul", "noul": yes})
         } else if question["criteria"].get("different").is_some() {
-            let of = json!({"first_says_all": 0.1, "second_says_all": 0.1, "both_needed": 0.6, "different": 0.2});
+            let of = json!({"first_says_all": 0.1, "second_says_all": 0.1, "both_needed": 0.6, "contradict": 0.0, "different": 0.2});
             json!({"type": "choice", "probabilities": of})
         } else if question["criteria"].get("continue").is_some() {
             json!({"type": "choice", "probabilities": {"continue": 0.2, "rewrite": 0.5, "pause": 0.3}})
@@ -821,10 +821,10 @@ fn row<'a>(report: &'a Value, question: &str, judge: &str) -> &'a Value {
 async fn both_judges_are_asked_about_every_example_and_counted() {
     let home = Home::new().await;
     let report = home.json(&[]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (412, 412));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (424, 424));
     assert_eq!((home.language.most_at_once(), home.decision.most_at_once()), (1, 1));
     assert_eq!(report["results"].as_array().unwrap().len(), 38);
-    assert_eq!(report["backends"], json!({"local": 412}));
+    assert_eq!(report["backends"], json!({"local": 424}));
     assert_eq!(report["decision_model"], "kev-4b");
 
     let task = row(&report, "claimed_task", "language");
@@ -846,8 +846,8 @@ async fn both_judges_are_asked_about_every_example_and_counted() {
     assert_eq!(counts(row(&report, "lasting", "language")), [12, 0, 6, 6, 0, 0, 0]);
     assert_eq!(counts(row(&report, "lasting", "decision")), [12, 0, 6, 0, 6, 0, 0]);
     // The other one always takes the first for enough, and this one always wants both.
-    assert_eq!(counts(row(&report, "relation", "language")), [12, 0, 2, 6, 0, 4, 0]);
-    assert_eq!(counts(row(&report, "relation", "decision")), [12, 0, 2, 6, 0, 4, 0]);
+    assert_eq!(counts(row(&report, "relation", "language")), [24, 0, 2, 12, 0, 10, 0]);
+    assert_eq!(counts(row(&report, "relation", "decision")), [24, 0, 2, 12, 0, 10, 0]);
     // The one lets every task go on, and the other would give each another text.
     assert_eq!(counts(row(&report, "missed_task", "language")), [12, 0, 6, 0, 6, 0, 0]);
     assert_eq!(counts(row(&report, "missed_task", "decision")), [12, 0, 3, 6, 0, 3, 0]);
@@ -864,10 +864,10 @@ async fn a_question_about_what_kuang_learns_can_be_chosen_and_has_no_threshold()
     let table = String::from_utf8(out.stdout.clone()).unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     let rows: Vec<Vec<&str>> = table.lines().map(|line| line.split_whitespace().collect()).collect();
-    assert_eq!(rows[1][..9], ["relation", "language", "12", "0", "2", "6", "0", "4", "0"]);
+    assert_eq!(rows[1][..9], ["relation", "language", "24", "0", "2", "12", "0", "10", "0"]);
     assert!(table.contains("Of relation, different counts as no and the others as yes."), "{table}");
     assert!(table.ends_with("likeliest. These questions have no thresholds.\n") && !table.contains("claim"), "{table}");
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (12, 12));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (24, 24));
 
     let out = home.eval(&["--question", "relation", "--save"]).await;
     let sentence = "Only the questions of the checks have thresholds to save; leave out --save.\n";

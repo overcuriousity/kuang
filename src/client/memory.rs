@@ -93,6 +93,8 @@ pub(super) struct Change {
     by: String,
     undoes: Option<i64>,
     undone_by: Option<i64>,
+    #[serde(default)]
+    contradiction: bool,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
     items: Vec<Item>,
@@ -254,6 +256,7 @@ impl Change {
         let what = match self.undoes {
             Some(undone) => format!("change {undone} undone"),
             None if self.what == "approved" && self.by == "update" => "put in use".to_owned(),
+            None if self.contradiction => "contradiction resolved".to_owned(),
             None => one_line(&self.what),
         };
         let undone = self.undone_by.map(|by| format!(", undone by {by}")).unwrap_or_default();

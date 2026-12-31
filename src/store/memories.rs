@@ -123,6 +123,8 @@ pub enum Relation {
     SecondSaysAll,
     /// This text says all of both. It is redacted, and has passed [`crate::memory::valid::memory`].
     BothNeeded(String),
+    /// Both cannot be true now.
+    Contradict,
 }
 
 /// What a judge has said about two memories, and which it was told is the first and which the second.
@@ -289,6 +291,10 @@ impl Store {
     /// marks, because its text is still the same. False, with nothing saved, when one is no longer active, or when some
     /// memory, whatever its state is, says the new text already. Those in `compared` then count as that, also once the
     /// change is undone. `judged` is what a judge has said about the two.
+    ///
+    /// Of two that contradict each other, the one stays that the owner has stated, and otherwise the one that was learned
+    /// later. False if that one is from outside, nothing has cleared it, and the other one is not like that: then a page
+    /// could take from the owner what they have said.
     pub async fn merge(
         &self,
         first: i64,
@@ -311,6 +317,14 @@ impl Store {
             _ if first == second => return Ok(false),
             Relation::FirstSaysAll => into(&one, &other)?,
             Relation::SecondSaysAll => into(&other, &one)?,
+            Relation::Contradict => {
+                let is_one = if one.stated == other.stated { one.id > other.id } else { one.stated };
+                let (stays, goes) = if is_one { (&one, &other) } else { (&other, &one) };
+                if is_marked(&mut tx, stays.id).await? && !is_marked(&mut tx, goes.id).await? {
+                    return Ok(false);
+                }
+                into(stays, goes)?
+            }
             Relation::BothNeeded(text) if same_as(&mut tx, text).await?.is_empty() => {
                 let stated = one.stated && other.stated;
                 let new = NewMemory {
@@ -330,7 +344,10 @@ impl Store {
             _ => return Ok(false),
         };
         let change = NewChange { what: What::Merged, by: Source::Merge, run: None, undoes: None, now };
-        record(&mut tx, change, &items).await?;
+        let change = record(&mut tx, change, &items).await?;
+        if *relation == Relation::Contradict {
+            sqlx::query!("UPDATE changes SET contradiction = 1 WHERE id = ?", change).execute(&mut *tx).await?;
+        }
         for memory in compared {
             sqlx::query!("UPDATE memories SET compared = 1 WHERE id = ?", memory).execute(&mut *tx).await?;
         }

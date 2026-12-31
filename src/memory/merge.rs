@@ -1,5 +1,5 @@
 //! Makes one of two memories that say nearly the same: each new one is compared once with the one that is nearest to it by
-//! its meaning, and a judge says how the two relate. Without an answer both stay. What else is near comes at night (`pairs.rs`).
+//! its meaning, and a judge says how the two relate. Of two that contradict each other one goes too. Without an answer both stay. What else is near comes at night (`pairs.rs`).
 //!
 //! Nothing is looked for in the texts to refuse a merge: both originals are kept, and each merge can be undone.
 
@@ -36,6 +36,7 @@ const TOO_LONG: &str = "Two memories do not fit the model. Check context_size of
 const FIRST_SAYS_ALL: &str = "first_says_all";
 const SECOND_SAYS_ALL: &str = "second_says_all";
 const BOTH_NEEDED: &str = "both_needed";
+const CONTRADICT: &str = "contradict";
 
 pub struct MergeParts {
     pub store: Store,
@@ -205,6 +206,7 @@ impl Comparing<'_> {
                     return Ok(Compared::Failed { why: sentence, judged: Some(judged), error: Some(error) });
                 }
             },
+            CONTRADICT => Relation::Contradict,
             _ => Relation::Different,
         };
         Ok(Compared::As(relation, judged))

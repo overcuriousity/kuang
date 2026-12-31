@@ -209,6 +209,26 @@ async fn what_one_memory_says_for_both_can_be_undone_and_is_not_asked_again() {
 }
 
 #[tokio::test]
+async fn at_night_too_the_later_one_of_a_contradiction_stays() {
+    let b = bench(true).await;
+    let (one, other) = (b.add("A", 0.0).await, b.add("B", 1.0).await);
+    b.server.reply(Reply::Text(relation("contradict")));
+    b.night(NOW).await;
+    assert_eq!((b.state(one).await, b.state(other).await), (MemoryState::Replaced, MemoryState::Active));
+    let change = b.t.store.changes(1, None).await.unwrap().remove(0);
+    assert!(change.is_contradiction && matches!(b.t.store.undo(change.id, NOW).await.unwrap(), Undone::Done(_)));
+
+    // One from outside takes no place, and is not asked about again either.
+    let c = b.add("C", 60.0).await;
+    let d = b.add_memory(NewMemory { outside: true, ..noted("D") }, 61.0).await;
+    b.server.reply(Reply::Text(relation("contradict")));
+    b.night(NOW + DAY).await;
+    b.night(NOW + DAY * 2).await;
+    assert_eq!((b.state(c).await, b.state(d).await), (MemoryState::Active, MemoryState::Active));
+    assert_eq!(b.asked(), pairs(&[["A", "B"], ["C", "D"]]));
+}
+
+#[tokio::test]
 async fn without_vectors_the_words_say_what_is_near() {
     let b = bench(false).await;
     for text in [

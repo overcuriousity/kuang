@@ -202,7 +202,7 @@ The harvest (`src/memory/harvest.rs`):
 The merging (`src/memory/merge.rs`):
 
 - Each active memory is compared once, with the nearest one. `memories.compared` stays when a merge is undone, so that the same two are not asked about again. What an undone merge has said can still come back in other words through a third memory.
-- The judge is asked `relation`, and its answer is saved in the transaction of the merge, or in that which notes that both stay. Only for `both_needed` is the language model then asked for one sentence (`merge.txt`). Without an answer or a sentence both stay.
+- The judge is asked `relation`, and its answer is saved in the transaction of the merge, or in that which notes that both stay. Only for `both_needed` is the language model then asked for one sentence (`merge.txt`). Without an answer or a sentence both stay. For `contradict`, `Store::merge` says which one goes: by `stated`, then by the number, and never the one that is clean for one that is marked. It is a change of the kind `merged` with `changes.contradiction` set, so that all that follows a merge holds for it.
 - A new sentence is `stated` only if both were, and `outside` if one was. A memory that stays keeps its own marks, because its text is the same as before.
 - No code compares the texts to refuse a merge. A lost name or number is for the judge to notice and for the owner to undo. Only a sentence that some memory says already, whatever its state is, is not saved, or a merge would bring back what the owner has deleted.
 

@@ -186,7 +186,7 @@ impl Matter {
 
     pub fn answers(self) -> &'static [&'static str] {
         match self {
-            Self::Relation => &["first_says_all", "second_says_all", "both_needed", DIFFERENT],
+            Self::Relation => &["first_says_all", "second_says_all", "both_needed", "contradict", DIFFERENT],
             Self::MissedTask => &[Self::CONTINUE, Self::REWRITE, Self::PAUSE],
             _ => &[YES, NO],
         }

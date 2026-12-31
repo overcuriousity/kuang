@@ -260,6 +260,19 @@ async fn deleting_a_merged_memory_says_how_the_others_come_back() {
 }
 
 #[tokio::test]
+async fn the_changes_say_which_one_has_resolved_a_contradiction() {
+    let s = setup().await;
+    let (one, other) = (s.add(noted("The user lives in Leeds.")).await, s.add(noted("The user lives in York.")).await);
+    assert!(s.store.merge(one, other, &Relation::Contradict, None, &[], OffsetDateTime::now_utc()).await.unwrap());
+    assert!(s.client.says(&["memory", "changes"]).await.contains("contradiction resolved  merge"));
+    let changes = s.json("/changes").await;
+    assert_eq!(
+        (&changes["changes"][0]["contradiction"], &changes["changes"][1]["contradiction"]),
+        (&json!(true), &Value::Null)
+    );
+}
+
+#[tokio::test]
 async fn a_search_finds_memories_and_messages() {
     let s = setup_with(|s| s.timezone = "Asia/Kolkata".into()).await;
     assert_eq!(s.client.says(&["memory", "search", "tomatoes"]).await, "Nothing found. Try other words.\n");

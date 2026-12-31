@@ -318,7 +318,7 @@ struct Row {
     /// Those of the examples that the owner has marked.
     own: usize,
     right: usize,
-    /// Of the objective, `met` counts as yes and the two others as no; of a relation, `different` as no and the three
+    /// Of the objective, `met` counts as yes and the two others as no; of a relation, `different` as no and the four
     /// others as yes; of a missed task, `continue` as no.
     wrong_yes: usize,
     wrong_no: usize,

@@ -499,6 +499,21 @@ async fn deleting_a_merged_memory_offers_to_undo_the_merge_instead() {
 }
 
 #[tokio::test]
+async fn the_log_says_that_two_have_contradicted_each_other() {
+    let g = garden().await;
+    let (one, other) =
+        (add(&g, noted("The user lives in Leeds.")).await, add(&g, noted("The user lives in York.")).await);
+    assert!(g.store.merge(one, other, &Relation::Contradict, None, &[], now()).await.unwrap());
+    let change = g.last_change().await;
+    has(
+        &g.page("/memories").await,
+        &["Contradiction resolved by", "lives in Leeds", &format!("/changes/{change}/undo")],
+    );
+    g.done(&format!("/changes/{change}/undo"), "").await;
+    assert_eq!(state(&g, one).await, MemoryState::Active);
+}
+
+#[tokio::test]
 async fn undoing_the_approval_of_one_that_took_the_place_of_another_offers_to_undo_the_merge() {
     let g = garden().await;
     let other = add(&g, noted("The user lives in Bonn.")).await;

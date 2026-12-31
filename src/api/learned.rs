@@ -302,6 +302,9 @@ struct ChangeView {
     /// The change that this one has undone.
     undoes: Option<i64>,
     undone_by: Option<i64>,
+    /// Only of a merge in which one memory has taken the place of another because both cannot be true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    contradiction: bool,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
     items: Vec<ItemView>,
@@ -409,6 +412,7 @@ impl From<Logged> for ChangeView {
             run: change.run_id,
             undoes: change.undoes,
             undone_by: change.undone_by,
+            contradiction: change.is_contradiction,
             created_at: change.created_at,
             items: items.into_iter().map(ItemView::from).collect(),
             merge: merge.map(|merge| MergeView {

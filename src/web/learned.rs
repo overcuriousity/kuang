@@ -226,6 +226,7 @@ fn verb(what: What) -> &'static str {
 /// As [`verb`], with the words for what only a judge or a loop does.
 fn done_by(change: &Change) -> &'static str {
     match (change.what, change.area()) {
+        (What::Merged, _) if change.is_contradiction => "Contradiction resolved",
         (What::Rejected, Area::Tasks) => "Paused",
         (What::Edited, Area::Tasks) => "Rewritten",
         (What::Rejected, Area::Skills) if change.by == Source::Regulator => "Suspended",

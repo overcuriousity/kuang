@@ -122,8 +122,9 @@ impl Judge {
                 let answer = match (&said, found) {
                     (None, _) => json!({"type": "refusal"}),
                     (Some(said), Some(one)) if one.4 != ["yes", "no"] => {
+                        let rest = 0.1 / (one.4.len() - 1) as f64;
                         let of: Map<_, _> =
-                            one.4.iter().map(|a| (a.clone(), json!(if a == said { 0.9 } else { 0.05 }))).collect();
+                            one.4.iter().map(|a| (a.clone(), json!(if a == said { 0.9 } else { rest }))).collect();
                         json!({"type": "choice", "probabilities": of})
                     }
                     (Some(said), _) => json!({"type": "noul", "noul": match said.as_str() {

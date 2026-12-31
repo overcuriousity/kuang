@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", what AS \"what: What\", by AS \"by: Source\", run_id, undoes,\n                      (SELECT id FROM changes u WHERE u.undoes = c.id) AS \"undone_by?: i64\",\n                      created_at AS \"created_at: OffsetDateTime\"\n               FROM changes c\n               WHERE (?1 IS NULL OR id < ?1)\n                 AND (?3 IS NULL OR EXISTS (SELECT 1 FROM changed WHERE change_id = c.id\n                                              AND kind IN (SELECT value FROM json_each(?3))))\n               ORDER BY id DESC LIMIT ?2",
+  "query": "SELECT id AS \"id!\", what AS \"what: What\", by AS \"by: Source\", run_id, undoes,\n                      (SELECT id FROM changes u WHERE u.undoes = c.id) AS \"undone_by?: i64\",\n                      contradiction AS \"is_contradiction!: bool\",\n                      created_at AS \"created_at: OffsetDateTime\"\n               FROM changes c\n               WHERE (?1 IS NULL OR id < ?1)\n                 AND (?3 IS NULL OR EXISTS (SELECT 1 FROM changed WHERE change_id = c.id\n                                              AND kind IN (SELECT value FROM json_each(?3))))\n               ORDER BY id DESC LIMIT ?2",
   "describe": {
     "columns": [
       {
@@ -70,8 +70,19 @@
         }
       },
       {
-        "name": "created_at: OffsetDateTime",
+        "name": "is_contradiction!: bool",
         "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "contradiction"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 7,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -91,8 +102,9 @@
       true,
       true,
       true,
+      false,
       false
     ]
   },
-  "hash": "50e5ca689cf706f4cff522229b0a2268109ba3078602fdae8c196575a542d098"
+  "hash": "2c3f263a7d51e79d92b6ec851354402a49ea84571cca8156f32f630f1cac3311"
 }

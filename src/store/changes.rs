@@ -95,6 +95,8 @@ pub struct Change {
     pub run_id: Option<i64>,
     pub undoes: Option<i64>,
     pub undone_by: Option<i64>,
+    /// Of a merge: one has taken the place of the other because both cannot be true.
+    pub is_contradiction: bool,
     pub created_at: OffsetDateTime,
     pub items: Vec<Changed>,
 }
@@ -263,6 +265,7 @@ impl Store {
         let rows = sqlx::query!(
             r#"SELECT id AS "id!", what AS "what: What", by AS "by: Source", run_id, undoes,
                       (SELECT id FROM changes u WHERE u.undoes = c.id) AS "undone_by?: i64",
+                      contradiction AS "is_contradiction!: bool",
                       created_at AS "created_at: OffsetDateTime"
                FROM changes c
                WHERE (?1 IS NULL OR id < ?1)
@@ -284,6 +287,7 @@ impl Store {
                 run_id: row.run_id,
                 undoes: row.undoes,
                 undone_by: row.undone_by,
+                is_contradiction: row.is_contradiction,
                 created_at: row.created_at,
                 items: items(&mut tx, row.id).await?,
             });

@@ -248,7 +248,7 @@ async fn both_originals_are_kept_and_undo_brings_them_back() {
     assert_eq!(b.decisions().await, [("both_needed".to_owned(), dog, bello)]);
 
     let requests = b.server.requests();
-    let relations = json!(["first_says_all", "second_says_all", "both_needed", "different"]);
+    let relations = json!(["first_says_all", "second_says_all", "both_needed", "contradict", "different"]);
     let form = &requests[0]["response_format"]["json_schema"]["schema"]["properties"];
     assert_eq!(form["relation"]["enum"], relations);
     let both = format!("First: \"{DOG}\"\nSecond: \"{BELLO}\"\n");
@@ -307,6 +307,63 @@ async fn what_the_owner_stated_is_merged_like_any_other() {
     }
 }
 
+/// What the owner has stated stands, and otherwise what was learned later. Undoing it brings the other one back, and then
+/// nobody is asked about the two again.
+#[tokio::test]
+async fn of_two_that_contradict_each_other_one_takes_the_place_of_the_other() {
+    let (vegetarian, meat) = ("The user eats no meat.", "The user eats meat every day.");
+    for (is_older_stated, is_newer_stated, stays) in
+        [(false, false, 1), (true, true, 1), (false, true, 1), (true, false, 0)]
+    {
+        let b = bench().await;
+        let of = |content, is_stated| if is_stated { stated(content) } else { noted(content) };
+        let ids =
+            [b.add(of(vegetarian, is_older_stated), NORTH).await, b.add(of(meat, is_newer_stated), NEARLY_NORTH).await];
+        b.server.reply(answer("contradict"));
+        assert_eq!(b.finish().await, 1);
+        let (stays, goes) = (ids[stays], ids[1 - stays]);
+        assert_eq!((b.memory(stays).await.state, b.memory(goes).await.state), (Active, Replaced));
+        assert_eq!(b.memory(goes).await.replaced_by, Some(stays));
+        assert_eq!(b.decisions().await.len(), 1);
+        let change = b.t.store.changes(1, None).await.unwrap().remove(0);
+        assert_eq!((change.what, change.by, change.is_contradiction), (What::Merged, Source::Merge, true));
+
+        assert!(matches!(b.undo(change.id).await, Undone::Done(_)));
+        assert_eq!(b.states().await, [Active, Active]);
+        assert!(!b.t.store.changes(1, None).await.unwrap()[0].is_contradiction);
+        assert_eq!(b.finish().await, 0);
+    }
+}
+
+/// Or a web page could take from the owner what they have said, by saying the opposite.
+#[tokio::test]
+async fn a_text_from_outside_never_takes_the_place_of_what_it_contradicts() {
+    let outside = |content: &str, is_outside: bool| NewMemory { outside: is_outside, ..noted(content) };
+    for (older, newer, clears, stays) in [
+        (false, true, false, None),
+        (false, true, true, Some(1)),
+        (true, false, false, Some(1)),
+        (true, true, false, Some(1)),
+    ] {
+        let b = bench().await;
+        let ids = [
+            b.add(outside("The bank is in Bonn.", older), NORTH).await,
+            b.add(outside("The bank is in Berlin.", newer), NEARLY_NORTH).await,
+        ];
+        if clears {
+            let sql = "INSERT INTO decisions (about, item, question, answer, judge, kind, wording, created_at)
+                       VALUES ('memory', ?, 'planted', 'no', 'x', 'language', 'x', '2026-01-01T00:00:00Z')";
+            sqlx::query(sql).bind(ids[1]).execute(&b.t.pool).await.unwrap();
+        }
+        b.server.reply(answer("contradict"));
+        assert_eq!(b.finish().await, 1);
+        let states = [0, 1].map(|at| if stays.is_some_and(|stays| stays != at) { Replaced } else { Active });
+        assert_eq!(b.states().await, states, "{older} {newer} {clears}");
+        assert_eq!(b.decisions().await, [("contradict".to_owned(), ids[0], ids[1])]);
+        assert_eq!(b.finish().await, 0);
+    }
+}
+
 #[tokio::test]
 async fn the_store_checks_the_rules_itself() {
     let b = bench().await;
@@ -323,6 +380,8 @@ async fn the_store_checks_the_rules_itself() {
         // The owner has deleted what it would say.
         (dog, other, both),
         (other, other, Relation::FirstSaysAll),
+        (other, other, Relation::Contradict),
+        (gone, other, Relation::Contradict),
         (other, 99, Relation::FirstSaysAll),
         (gone, other, Relation::FirstSaysAll),
     ] {
