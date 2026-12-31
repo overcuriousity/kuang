@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", run_id AS run, sealed AS \"is_sealed!: bool\", state = 'active' AS \"is_active!: bool\",\n                  id IN (SELECT id FROM cases_in_use) AS \"is_in_use!: bool\"\n           FROM cases WHERE task_id = ? OR request = ? ORDER BY id",
+  "query": "SELECT id AS \"id!\", run_id AS run, sealed AS \"is_sealed!: bool\", state = 'active' AS \"is_active!: bool\",\n                  id IN (SELECT id FROM cases_in_use) AS \"is_in_use!: bool\"\n           FROM cases WHERE run_id = ?1 OR id IN (SELECT case_id FROM case_works WHERE task_id = ?2\n                                                  UNION SELECT case_id FROM case_works WHERE request = ?3)\n           ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -50,7 +50,7 @@
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 3
     },
     "nullable": [
       false,
@@ -60,5 +60,5 @@
       true
     ]
   },
-  "hash": "97d355a232cee8064bd399097c784b00408c9f42c969125f87beb3c49f0d0f42"
+  "hash": "deb9bc4137a0bddd6cbf7da37459ca86fc563857c4073c9d32057c5043257854"
 }

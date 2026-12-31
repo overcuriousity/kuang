@@ -400,6 +400,7 @@ async fn every_reference_names_a_table_that_is_there() {
         ("acts", "change_id", "changes"),
         ("asked_runs", "message_id", "messages"),
         ("asked_runs", "run_id", "runs"),
+        ("case_works", "case_id", "cases"),
         ("cases", "run_id", "runs"),
         ("changed", "change_id", "changes"),
         ("changes", "run_id", "runs"),

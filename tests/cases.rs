@@ -407,6 +407,45 @@ async fn the_same_work_has_one_case_which_the_newer_result_replaces() {
 }
 
 #[tokio::test]
+async fn work_that_was_open_is_never_sealed_whatever_it_was_called_meanwhile() {
+    let w = Work::new().await;
+    let task = w.task().await;
+    w.worker_of(task, "Look at the moss").await;
+    w.finish().await;
+    let open = w.cases().await[0].id;
+    // The same request from a chat, and then another one of the task: the case is of both.
+    w.did("Look at the moss", &[], ANSWER).await;
+    w.finish().await;
+    w.worker_of(task, "Look at the ferns").await;
+    w.finish().await;
+    // So that the next new one would be sealed.
+    for number in 0..2 {
+        w.did(&format!("Bill {number}?"), &[], ANSWER).await;
+        w.finish().await;
+    }
+    for request in ["Look at the moss", "Look at the ferns", "look at the MOSS"] {
+        let run = w.did(request, &[], ANSWER).await;
+        w.finish().await;
+        let cases = w.cases().await;
+        assert_eq!((cases.len(), cases[0].run, cases[0].id, cases[0].sealed), (3, Some(run), open, false), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_is_confirmed_again_keeps_its_case_whatever_its_request_is_read_as() {
+    let w = Work::new().await;
+    let case = w.case_of(&[]).await.unwrap();
+    let run = case.run.unwrap();
+    w.sql("UPDATE messages SET content = 'What is owed?' WHERE role = 'user'").await;
+    for verdict in [Verdict::NotMet, Verdict::Met] {
+        w.store().judge_run(run, VerdictSource::Owner, Some(verdict), None, None, now()).await.unwrap();
+    }
+    w.finish().await;
+    let cases = w.cases().await;
+    assert_eq!((cases.len(), cases[0].id, cases[0].spec.messages.clone()), (1, case.id, vec!["What is owed?".into()]));
+}
+
+#[tokio::test]
 async fn a_case_that_something_goes_on_with_is_not_changed() {
     let w = Work::new().await;
     let run = w.case_of(&[]).await.unwrap().run;
@@ -572,7 +611,8 @@ async fn one_in_four_is_sealed_and_the_oldest_goes_unless_something_goes_on_with
     // One that would go at once is not asked about.
     let asked = w.model.requests().len();
     w.sql("UPDATE asked_runs SET done = 0 WHERE topic = 'case' AND run_id = (SELECT MIN(run_id) FROM cases)").await;
-    w.sql("UPDATE cases SET request = 'other' WHERE run_id = (SELECT MIN(run_id) FROM cases)").await;
+    w.sql("UPDATE case_works SET request = 'other' WHERE case_id = (SELECT id FROM cases ORDER BY run_id LIMIT 1)")
+        .await;
     assert_eq!(w.cases.next(now() + Duration::days(5)).await.unwrap(), Did::Something);
     assert_eq!((w.model.requests().len(), w.cases().await.len()), (asked, 60));
     // As a trial will say it.

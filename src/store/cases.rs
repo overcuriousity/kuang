@@ -166,7 +166,7 @@ impl Store {
         if is_old.fetch_one(&self.pool).await? {
             return Ok(false);
         }
-        let known = same_work(&mut *self.pool.acquire().await?, was.task, &sameness(request)).await?;
+        let known = same_work(&mut *self.pool.acquire().await?, run, was.task, &sameness(request)).await?;
         Ok(makes_way(&known, run))
     }
 
@@ -194,45 +194,50 @@ async fn save(db: &mut SqliteConnection, run: i64, spec: &Spec, now: OffsetDateT
     );
     let Some(task) = confirmed.fetch_optional(&mut *db).await? else { return Ok(()) };
     let request = sameness(&spec.messages.join("\n"));
-    let known = same_work(db, task, &request).await?;
+    let known = same_work(db, run, task, &request).await?;
     if !makes_way(&known, run) {
         return Ok(());
     }
     let (judged, spec, now) = (spec.expect.is_empty(), Json(spec), now.to_offset(UtcOffset::UTC));
     // In the row that there was, also if that was dropped: one that was open may have been seen, so it is never sealed.
-    if let Some(kept) = known.iter().find(|known| !known.is_sealed).or(known.first()) {
+    let case = if let Some(kept) = known.iter().find(|known| !known.is_sealed).or(known.first()) {
         for other in known.iter().filter(|other| other.id != kept.id) {
             sqlx::query!("UPDATE cases SET state = 'dropped', run_id = NULL WHERE id = ?", other.id)
                 .execute(&mut *db)
                 .await?;
+            sqlx::query!("UPDATE case_works SET case_id = ? WHERE case_id = ?", kept.id, other.id)
+                .execute(&mut *db)
+                .await?;
         }
         sqlx::query!(
-            "UPDATE cases SET run_id = ?, spec = ?, judged = ?, state = 'active', created_at = ?, task_id = ?, request = ?
-             WHERE id = ?",
+            "UPDATE cases SET run_id = ?, spec = ?, judged = ?, state = 'active', created_at = ? WHERE id = ?",
             run,
             spec,
             judged,
             now,
-            task,
-            request,
             kept.id
         )
         .execute(&mut *db)
         .await?;
+        kept.id
     } else {
-        sqlx::query!(
-            "INSERT INTO cases (run_id, spec, judged, sealed, state, created_at, task_id, request)
-             VALUES (?, ?, ?, 0, 'active', ?, ?, ?)",
+        let new = sqlx::query!(
+            "INSERT INTO cases (run_id, spec, judged, sealed, state, created_at) VALUES (?, ?, ?, 0, 'active', ?)",
             run,
             spec,
             judged,
-            now,
-            task,
-            request
-        )
+            now
+        );
+        let new = new.execute(&mut *db).await?.last_insert_rowid();
+        sqlx::query!("UPDATE cases SET sealed = id % ? = 0 WHERE id = ?", SEALED_EACH, new).execute(&mut *db).await?;
+        new
+    };
+    // Those that are there already are of this case by now.
+    sqlx::query!("INSERT OR IGNORE INTO case_works (case_id, request) VALUES (?, ?)", case, request)
         .execute(&mut *db)
         .await?;
-        sqlx::query!("UPDATE cases SET sealed = id % ? = 0 WHERE run_id = ?", SEALED_EACH, run)
+    if let Some(task) = task {
+        sqlx::query!("INSERT OR IGNORE INTO case_works (case_id, task_id) VALUES (?, ?)", case, task)
             .execute(&mut *db)
             .await?;
     }
@@ -247,13 +252,17 @@ async fn save(db: &mut SqliteConnection, run: i64, spec: &Spec, now: OffsetDateT
     Ok(())
 }
 
-/// The cases of a task and of a request, also those that were dropped, the first one first.
-async fn same_work(db: &mut SqliteConnection, task: Option<i64>, request: &str) -> Result<Vec<Known>, Error> {
+/// The cases that were ever of this task or this request, or are of the run itself, also those that were dropped, the first
+/// one first.
+async fn same_work(db: &mut SqliteConnection, run: i64, task: Option<i64>, request: &str) -> Result<Vec<Known>, Error> {
     let known = sqlx::query_as!(
         Known,
         r#"SELECT id AS "id!", run_id AS run, sealed AS "is_sealed!: bool", state = 'active' AS "is_active!: bool",
                   id IN (SELECT id FROM cases_in_use) AS "is_in_use!: bool"
-           FROM cases WHERE task_id = ? OR request = ? ORDER BY id"#,
+           FROM cases WHERE run_id = ?1 OR id IN (SELECT case_id FROM case_works WHERE task_id = ?2
+                                                  UNION SELECT case_id FROM case_works WHERE request = ?3)
+           ORDER BY id"#,
+        run,
         task,
         request
     );
