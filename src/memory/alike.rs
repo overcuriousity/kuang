@@ -81,8 +81,8 @@ impl Word {
     }
 }
 
-/// What a run was for, made ready to be compared.
-struct Aim {
+/// What a run was for, or another short text, made ready to be compared.
+pub(super) struct Aim {
     /// All words as the index compares them.
     whole: String,
     /// The words that say what it is about, once each.
@@ -90,7 +90,7 @@ struct Aim {
 }
 
 impl Aim {
-    fn of(text: &str) -> Self {
+    pub(super) fn of(text: &str) -> Self {
         static COMMONS: LazyLock<HashSet<&str>> = LazyLock::new(|| COMMON.split_whitespace().collect());
         let chars: Vec<char> = text.chars().collect();
         let words = words_at(&chars);
@@ -117,15 +117,21 @@ impl Aim {
 
     /// Whether at least half of the words of the longer one are in the other one too, in whatever form.
     fn shares_words_with(&self, other: &Self) -> bool {
+        self.shared_with(other).is_some()
+    }
+
+    /// Which part of the words of the longer one is in the other one too. Nothing if that is less than half.
+    pub(super) fn shared_with(&self, other: &Self) -> Option<f32> {
         let (longer, shorter) = if self.telling.len() >= other.telling.len() { (self, other) } else { (other, self) };
         let (most, fewest) = (longer.telling.len(), shorter.telling.len());
-        if fewest * 2 < most {
-            return false;
+        if fewest * 2 < most || most == 0 {
+            return None;
         }
         let is_shared = |word: &&Word| shorter.telling.iter().any(|other| word.is_like(other));
         // Two forms of one word can both be like the only one of the other aim.
         let shared = longer.telling.iter().filter(is_shared).count().min(fewest);
-        shared >= FEWEST_SHARED.min(most) && shared * 2 >= most
+        #[allow(clippy::cast_precision_loss)]
+        (shared >= FEWEST_SHARED.min(most) && shared * 2 >= most).then_some(shared as f32 / most as f32)
     }
 }
 

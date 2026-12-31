@@ -17,12 +17,15 @@ use crate::engine::prompt::zoned;
 use crate::error::Error;
 use crate::files::Files;
 use crate::memory::librarian::{Did, Job, Planned};
+use crate::memory::pairs::Pairs;
 use crate::store::{Night, Store};
 
 /// Steps, what a judge was shown, hidden conversations of workers, their notes, files, and what came and went by a
 /// messenger.
 const KEPT: Duration = Duration::days(90);
 const CHECKS_KEPT: Duration = Duration::days(180);
+/// After so long without having been of use, a memory is retired.
+const UNUSED: Duration = Duration::days(180);
 /// So long after the last message of a chat it is quiet, and a night that was missed is made up.
 const QUIET: Duration = Duration::hours(1);
 /// A file is saved before the row that names it.
@@ -96,6 +99,7 @@ enum Part {
     Questions,
     Runs,
     Checks,
+    Stale,
     Memories,
     Skills,
     Tasks,
@@ -105,13 +109,16 @@ enum Part {
     Inbox,
     Contents,
     Notes,
+    /// Last, because only this one can fail for long: it asks a model.
+    Pairs,
 }
 
 impl Part {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 14] = [
         Self::Questions,
         Self::Runs,
         Self::Checks,
+        Self::Stale,
         Self::Memories,
         Self::Skills,
         Self::Tasks,
@@ -121,6 +128,7 @@ impl Part {
         Self::Inbox,
         Self::Contents,
         Self::Notes,
+        Self::Pairs,
     ];
 
     /// As it stands in the table `nights`.
@@ -129,6 +137,7 @@ impl Part {
             Self::Questions => "questions",
             Self::Runs => "runs",
             Self::Checks => "checks",
+            Self::Stale => "stale",
             Self::Memories => "memories",
             Self::Skills => "skills",
             Self::Tasks => "tasks",
@@ -138,6 +147,7 @@ impl Part {
             Self::Inbox => "inbox",
             Self::Contents => "contents",
             Self::Notes => "notes",
+            Self::Pairs => "pairs",
         }
     }
 
@@ -251,9 +261,13 @@ pub struct HousekeepingParts {
     /// Whether anything still asks a judge about runs.
     pub asks: bool,
     pub nights: Nights,
+    /// Whether memories that nothing uses are retired.
+    pub retires: bool,
+    /// Nothing if no memories are merged.
+    pub pairs: Option<Pairs>,
 }
 
-/// Deletes what was kept for long enough. A night in which the server was off is made up once it is quiet.
+/// Deletes what was kept for long enough, and looks through the memories. A night in which the server was off is made up once it is quiet.
 pub struct Housekeeping {
     parts: HousekeepingParts,
     workspace: Workspace,
@@ -298,7 +312,7 @@ impl Housekeeping {
     }
 
     /// Does a little of it, and says how much that was. Nothing once nothing of it is left.
-    async fn go_on(&self, part: Part, now: OffsetDateTime) -> Result<Option<u64>, Error> {
+    async fn go_on(&self, day: &str, part: Part, now: OffsetDateTime) -> Result<Option<u64>, Error> {
         let store = &self.parts.store;
         let (kept, checks_kept) = (now - KEPT, now - CHECKS_KEPT);
         let done = match part {
@@ -308,12 +322,17 @@ impl Housekeeping {
             }
             Part::Runs => store.empty_runs(kept, now).await?,
             Part::Checks => store.delete_checks(checks_kept).await?,
+            Part::Stale => usize::from(self.parts.retires && store.retire_unused(UNUSED, now).await?),
             Part::Memories => store.purge_memories(now).await?,
             Part::Skills => store.purge_skills(now).await?,
             Part::Tasks => store.purge_tasks(now).await?,
             Part::Sent => store.delete_sent(kept).await?,
             Part::Received => store.delete_received(kept).await?,
             Part::Files => store.delete_files(kept).await?,
+            Part::Pairs => match &self.parts.pairs {
+                Some(pairs) => usize::from(pairs.next(day, now).await?),
+                None => 0,
+            },
             Part::Inbox | Part::Contents | Part::Notes => return self.sweep(part, now).await,
         };
         Ok(u64::try_from(done).ok().filter(|done| *done > 0))
@@ -352,7 +371,7 @@ impl Job for Housekeeping {
         "housekeeping"
     }
 
-    /// It asks none, but nobody waits for it, and it writes a lot.
+    /// Most of it asks none, but nobody waits for it, and it writes a lot.
     async fn wants_model(&self, now: OffsetDateTime) -> Result<bool, Error> {
         let step = self.plan(now).await?;
         let is_due = matches!(step, Step::Do(..));
@@ -373,7 +392,7 @@ impl Job for Housekeeping {
         let started = Instant::now();
         while started.elapsed() < STEP {
             nights.note(part, 0);
-            if let Some(done) = self.go_on(part, now).await? {
+            if let Some(done) = self.go_on(&day, part, now).await? {
                 nights.note(part, done);
                 continue;
             }

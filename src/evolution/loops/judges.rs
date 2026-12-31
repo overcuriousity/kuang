@@ -350,13 +350,15 @@ impl Example {
 
 /// Whether a judge is ever asked this with these settings.
 fn is_asked(topic: Topic, settings: &Settings) -> bool {
-    let Settings { checks, memory, skills, .. } = settings;
+    let Settings { checks, memory, skills, evolution, .. } = settings;
     match topic {
         Topic::Check(Question::Objective) => checks.workers,
         Topic::Check(Question::FollowUp) => checks.look_back(),
         Topic::Check(_) => checks.answers,
         Topic::Matter(Matter::AboutUser | Matter::Lasting) => memory.enabled && memory.harvest,
-        Topic::Matter(Matter::Relation) => memory.enabled && memory.merge && memory.embeddings.is_some(),
+        Topic::Matter(Matter::Relation) => {
+            memory.enabled && memory.merge && (memory.embeddings.is_some() || evolution.enabled)
+        }
         Topic::Matter(Matter::Relied | Matter::Misled) => memory.enabled && checks.look_back(),
         Topic::Matter(Matter::Repeatable | Matter::NewSkill) => skills.enabled && skills.draft,
         Topic::Matter(Matter::Caused) => skills.enabled,

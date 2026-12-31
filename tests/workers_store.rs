@@ -1076,6 +1076,7 @@ async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
         "checks_given",
         "runs_ended",
         "runs_full",
+        "runs_by_end",
         "runs_emptied",
         "tasks_deleted",
         "_old",

@@ -129,6 +129,7 @@ impl Toolbox {
 
         let room = caller.context_size / PART_OF_CONTEXT;
         let ids: Vec<i64> = memories.iter().map(|memory| memory.id).collect();
+        self.store.note_recalled(&ids, OffsetDateTime::now_utc()).await?;
         let found_in = self.store.found_in(&ids).await?;
         let uncleared = self.store.uncleared_among(&ids).await?;
         let memories = memories.iter().map(|memory| {

@@ -1,0 +1,372 @@
+//! What a night does with memories: it asks a judge about those that are near to each other, and retires those that
+//! nothing has used for long.
+
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use kuang::config::Embeddings;
+use kuang::evolution::night::{Housekeeping, HousekeepingParts, Nights, Window};
+use kuang::files::Files;
+use kuang::llm::{NamedBackend, Pool};
+use kuang::memory::embed::Embedder;
+use kuang::memory::librarian::{Did, Job};
+use kuang::memory::merge::{MergeParts, Merges};
+use kuang::memory::pairs::{PairParts, Pairs};
+use kuang::store::changes::{Source, Undone, What};
+use kuang::store::index::Indexed;
+use kuang::store::memories::{Added, MemoryState, NewMemory};
+use kuang::tools::redact::Redactor;
+use serde_json::{Value, json};
+use support::model_server::{ModelServer, Reply};
+use support::path::KEY;
+use support::{TestStore, settings, store};
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+
+const NOW: OffsetDateTime = datetime!(2026-12-10 02:00 UTC);
+const DAY: Duration = Duration::DAY;
+const MODEL: &str = "embeddinggemma-300m";
+
+struct Bench {
+    t: TestStore,
+    server: ModelServer,
+    by_meaning: bool,
+}
+
+async fn bench(by_meaning: bool) -> Bench {
+    let server = ModelServer::start().await;
+    server.follow(|request| {
+        let form = &request["response_format"]["json_schema"]["schema"]["properties"];
+        let answer = if form["relation"].is_null() { "yes".to_owned() } else { relation("different") };
+        (std::time::Duration::ZERO, Reply::Text(answer))
+    });
+    Bench { t: store().await, server, by_meaning }
+}
+
+fn relation(answer: &str) -> String {
+    json!({"relation": answer}).to_string()
+}
+
+fn noted(content: &str) -> NewMemory {
+    NewMemory {
+        content: content.to_owned(),
+        source: Source::Harvest,
+        stated: false,
+        outside: false,
+        quote: None,
+        asked: None,
+    }
+}
+
+impl Bench {
+    fn embedder(&self) -> Option<Arc<Embedder>> {
+        let embeddings = Embeddings {
+            base_url: "http://127.0.0.1:1/v1".parse().unwrap(),
+            api_key: None,
+            model: MODEL.into(),
+            dimensions: None,
+            batch: 32,
+            max_chars: 2000,
+            min_similarity: 0.3,
+            merge_similarity: 0.8,
+            query_prefix: String::new(),
+            document_prefix: String::new(),
+        };
+        self.by_meaning.then(|| Arc::new(Embedder::new(&embeddings, Redactor::new([KEY.to_owned()])).unwrap()))
+    }
+
+    fn backends(&self) -> Pool {
+        let mut backend = settings().backends.remove(0);
+        backend.base_url = Some(self.server.url());
+        Pool::new(vec![Arc::new(NamedBackend::new(&backend).unwrap())])
+    }
+
+    /// As after a start of the server.
+    fn job(&self) -> Housekeeping {
+        let backends = self.backends();
+        let pairs = PairParts {
+            store: self.t.store.clone(),
+            embedder: self.embedder(),
+            decider: support::decider(&settings(), backends.clone(), Path::new("/nowhere"), &self.t.store),
+            backends,
+            prompt: "Write one sentence.".into(),
+            redactor: Redactor::new([KEY.to_owned()]),
+        };
+        Housekeeping::new(HousekeepingParts {
+            store: self.t.store.clone(),
+            files: Files::new(Path::new("/nowhere")),
+            workspace: "/nowhere".into(),
+            window: Window::default(),
+            timezone: "UTC".into(),
+            asks: true,
+            nights: Nights::default(),
+            retires: true,
+            pairs: Some(Pairs::new(pairs)),
+        })
+    }
+
+    /// Goes through the night of this time, or as much of it as there is still to do.
+    async fn night(&self, now: OffsetDateTime) {
+        let job = self.job();
+        for _ in 0..1000 {
+            if job.next(now).await.unwrap() != Did::Something {
+                return;
+            }
+        }
+        panic!("it never ends");
+    }
+
+    async fn add(&self, content: &str, angle: f32) -> i64 {
+        self.add_memory(noted(content), angle).await
+    }
+
+    async fn add_memory(&self, memory: NewMemory, angle: f32) -> i64 {
+        let Added::New(memory) = self.t.store.add_memory(memory, NOW).await.unwrap() else { panic!() };
+        let vector = [angle.to_radians().cos(), angle.to_radians().sin()];
+        self.t.store.set_vector(Indexed::Memory, memory.id, MODEL, &vector).await.unwrap();
+        memory.id
+    }
+
+    /// The two texts of each question how two relate, in the order in which they were asked about.
+    fn asked(&self) -> Vec<[String; 2]> {
+        let requests = self.server.requests();
+        let of = requests
+            .iter()
+            .filter(|request| !request["response_format"]["json_schema"]["schema"]["properties"]["relation"].is_null());
+        of.map(texts).collect()
+    }
+
+    async fn state(&self, id: i64) -> MemoryState {
+        self.t.store.memory(id).await.unwrap().unwrap().state
+    }
+
+    async fn run(&self, sql: &str) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).execute(&self.t.pool).await.unwrap();
+    }
+
+    /// A run that ended then and whose prompt had this memory.
+    async fn shown(&self, memory: i64, at: OffsetDateTime) {
+        let thread = self.t.store.thread(self.t.user, Some("t"), kuang::store::Origin::Web).await.unwrap().id;
+        let sql =
+            "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (?1, 'chat', 'done', ?2, ?2)";
+        let run = sqlx::query(sql).bind(thread).bind(at).execute(&self.t.pool).await.unwrap().last_insert_rowid();
+        let sql = "INSERT INTO shown (run_id, kind, item, place) VALUES (?, 'memory', ?, 1)";
+        sqlx::query(sql).bind(run).bind(memory).execute(&self.t.pool).await.unwrap();
+    }
+}
+
+fn texts(request: &Value) -> [String; 2] {
+    let asked = request["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    ["First: ", "Second: "].map(|label| {
+        let line = asked.lines().find_map(|line| line.strip_prefix(label)).unwrap();
+        serde_json::from_str(line).unwrap()
+    })
+}
+
+fn pairs(of: &[[&str; 2]]) -> Vec<[String; 2]> {
+    of.iter().map(|pair| pair.map(str::to_owned)).collect()
+}
+
+// Pairs
+
+#[tokio::test]
+async fn all_that_are_near_are_asked_about_once_and_the_nearest_first() {
+    let b = bench(true).await;
+    // The first and the last are too far from each other.
+    for (text, angle) in [("A", 0.0), ("B", 30.0), ("C", 40.0)] {
+        b.add(text, angle).await;
+    }
+    b.night(NOW).await;
+    assert_eq!(b.asked(), pairs(&[["B", "C"], ["A", "B"]]));
+    b.night(NOW + DAY).await;
+    assert_eq!(b.asked().len(), 2);
+
+    b.add("D", 41.0).await;
+    b.night(NOW + DAY * 2).await;
+    assert_eq!(b.asked()[2..], pairs(&[["C", "D"], ["B", "D"]]));
+}
+
+#[tokio::test]
+async fn what_one_memory_says_for_both_can_be_undone_and_is_not_asked_again() {
+    let b = bench(true).await;
+    let (one, other) = (b.add("A", 0.0).await, b.add("B", 1.0).await);
+    b.server.reply(Reply::Text(relation("second_says_all")));
+    b.night(NOW).await;
+    assert_eq!((b.state(one).await, b.state(other).await), (MemoryState::Replaced, MemoryState::Active));
+    let change = &b.t.store.changes(1, None).await.unwrap()[0];
+    assert_eq!(change.what, What::Merged);
+    assert!(matches!(b.t.store.undo(change.id, NOW).await.unwrap(), Undone::Done(_)));
+    b.night(NOW + DAY).await;
+    assert_eq!((b.state(one).await, b.asked().len()), (MemoryState::Active, 1));
+}
+
+#[tokio::test]
+async fn without_vectors_the_words_say_what_is_near() {
+    let b = bench(false).await;
+    for text in [
+        "Likes green tea with honey.",
+        "Lives in Bonn near the river.",
+        "Likes green tea.",
+        "Likes green apples with honey.",
+    ] {
+        b.add(text, 0.0).await;
+    }
+    b.night(NOW).await;
+    // Three of four words before two of four.
+    let [honey, green, apples] = ["Likes green tea with honey.", "Likes green tea.", "Likes green apples with honey."];
+    assert_eq!(b.asked(), pairs(&[[honey, green], [honey, apples], [green, apples]]));
+}
+
+#[tokio::test]
+async fn one_night_asks_about_fifty_pairs_and_the_next_one_goes_on() {
+    let b = bench(true).await;
+    // 66 pairs.
+    for number in 0..12_u8 {
+        b.add(&format!("Fact {number}"), f32::from(number)).await;
+    }
+    b.night(NOW).await;
+    assert_eq!(b.asked().len(), 50);
+    // The same night, after a stop.
+    b.run("UPDATE nights SET ended_at = NULL, job = 'pairs'").await;
+    b.night(NOW).await;
+    assert_eq!(b.asked().len(), 50);
+    b.night(NOW + DAY).await;
+    assert_eq!(b.asked().len(), 66);
+    let mut once = b.asked();
+    once.sort();
+    once.dedup();
+    assert_eq!(once.len(), 66);
+}
+
+#[tokio::test]
+async fn by_day_and_by_night_no_pair_is_asked_about_twice() {
+    let b = bench(true).await;
+    b.add("A", 0.0).await;
+    b.add("B", 5.0).await;
+    let backends = b.backends();
+    let by_day = Merges::new(MergeParts {
+        store: b.t.store.clone(),
+        embedder: b.embedder().unwrap(),
+        decider: support::decider(&settings(), backends.clone(), Path::new("/nowhere"), &b.t.store),
+        backends,
+        prompt: "Write one sentence.".into(),
+        redactor: Redactor::new([KEY.to_owned()]),
+    });
+    while by_day.next(NOW).await.unwrap() == Did::Something {}
+    assert_eq!(b.asked().len(), 1);
+    b.add("C", 20.0).await;
+    b.night(NOW).await;
+    assert_eq!(b.asked().len(), 3);
+    while by_day.next(NOW).await.unwrap() == Did::Something {}
+    assert_eq!(b.asked().len(), 3);
+}
+
+#[tokio::test]
+async fn a_model_that_is_away_costs_no_pair_its_turn_and_bad_answers_cost_three_nights() {
+    let b = bench(true).await;
+    b.add("A", 0.0).await;
+    b.add("B", 1.0).await;
+    b.server.follow(|_| (std::time::Duration::ZERO, Reply::Status(500, "{}".into())));
+    let job = b.job();
+    let mut failed = 0;
+    for _ in 0..4 {
+        failed += i32::from(job.next(NOW).await.is_err());
+    }
+    assert_eq!(failed, 4);
+
+    b.server.follow(|request| {
+        let asks = |request: &Value| !request["response_format"].is_null();
+        (std::time::Duration::ZERO, Reply::Text(if asks(request) { "what?" } else { "yes" }.into()))
+    });
+    let before = b.asked().len();
+    let mut of_nights = Vec::new();
+    for night in 0..4 {
+        let before = b.asked().len();
+        b.night(NOW + DAY * night).await;
+        of_nights.push(b.asked().len() > before);
+    }
+    assert_eq!(of_nights, [true, true, true, false]);
+    assert!(b.asked().len() > before);
+}
+
+// What nothing has used
+
+/// One that others were shown beside, in each month of the last half year.
+async fn old(b: &Bench, now: OffsetDateTime) -> [i64; 2] {
+    let (old, used) = (b.add("Has a canoe.", 0.0).await, b.add("Likes tea.", 90.0).await);
+    let long_ago = now - DAY * 400;
+    for sql in ["UPDATE memories SET created_at = ?, recalled_at = NULL", "UPDATE changes SET created_at = ?"] {
+        sqlx::query(sql).bind(long_ago).execute(&b.t.pool).await.unwrap();
+    }
+    for month in 0..7 {
+        b.shown(used, now - DAY * (30 * month + 1)).await;
+    }
+    [old, used]
+}
+
+#[tokio::test]
+async fn a_memory_that_nothing_has_used_for_180_days_is_retired_and_can_be_brought_back() {
+    let b = bench(true).await;
+    let [unused, used] = old(&b, NOW).await;
+    b.night(NOW).await;
+    assert_eq!((b.state(unused).await, b.state(used).await), (MemoryState::Deleted, MemoryState::Active));
+    assert_eq!(b.t.store.retired_among(&[unused, used]).await.unwrap(), [unused]);
+    assert_eq!(b.t.store.unused_among(&[unused, used]).await.unwrap(), [unused]);
+    let change = b.t.store.changes(1, None).await.unwrap()[0].id;
+    assert!(matches!(b.t.store.undo(change, NOW + DAY * 29).await.unwrap(), Undone::Done(_)));
+    assert_eq!(b.t.store.unused_among(&[unused]).await.unwrap(), Vec::<i64>::new());
+    // It has all of its time again.
+    b.shown(used, NOW + DAY * 25).await;
+    b.night(NOW + DAY * 30).await;
+    assert_eq!(b.state(unused).await, MemoryState::Active);
+}
+
+#[tokio::test]
+async fn what_was_shown_recalled_changed_or_stated_is_not_retired() {
+    let recent = NOW - DAY * 179;
+    for what in ["shown", "recalled", "new", "changed", "stated"] {
+        let b = bench(true).await;
+        let [memory, _] = old(&b, NOW).await;
+        let sql = match what {
+            "shown" => {
+                b.shown(memory, recent).await;
+                "SELECT ?1"
+            }
+            "recalled" => "UPDATE memories SET recalled_at = ?1",
+            "new" => "UPDATE memories SET created_at = ?1",
+            "changed" => "UPDATE changes SET created_at = ?1",
+            _ => "UPDATE memories SET stated = ?1 IS NOT NULL",
+        };
+        sqlx::query(sql).bind(recent).execute(&b.t.pool).await.unwrap();
+        b.night(NOW).await;
+        assert_eq!(b.state(memory).await, MemoryState::Active, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_time_in_which_no_memory_was_used_at_all_does_not_count() {
+    let b = bench(true).await;
+    let [memory, used] = old(&b, NOW).await;
+    // Memory was off, or the owner was away.
+    b.run("DELETE FROM shown WHERE run_id = (SELECT run_id FROM shown ORDER BY run_id LIMIT 1 OFFSET 3)").await;
+    b.night(NOW).await;
+    assert_eq!(b.state(memory).await, MemoryState::Active);
+    b.shown(used, NOW - DAY * 95).await;
+    b.night(NOW + DAY).await;
+    assert_eq!(b.state(memory).await, MemoryState::Deleted);
+}
+
+#[tokio::test]
+async fn no_question_of_the_night_reads_all_runs() {
+    let queries = [
+        ("whether memories were in use", "FROM runs r INDEXED BY runs_by_end", "runs_by_end"),
+        ("the pairs of a night", "COUNT(*) FROM asked_pairs", "asked_pairs_night"),
+        ("the unused memories", "FROM shown s INDEXED BY shown_item CROSS JOIN runs r", "shown_item"),
+    ];
+    // As few as there are memories.
+    support::assert_plans(&queries, &["SCAN m"]).await;
+}

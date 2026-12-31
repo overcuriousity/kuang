@@ -214,6 +214,11 @@ async fn the_page_says_retired_and_offers_the_way_back() {
     let (found, _) = service.memories(&user, &Default::default()).await.unwrap();
     let retired: Vec<(i64, bool)> = found.iter().map(|detail| (detail.memory.id, detail.is_retired)).collect();
     assert_eq!(retired, [(deleted, false), (memory, true)]);
+    assert!(found.iter().all(|detail| !detail.is_unused));
+    sqlx::raw_sql("UPDATE acts SET measured = '{\"unused_days\":180}'").execute(&f.store.pool).await.unwrap();
+    let (found, _) = service.memories(&user, &Default::default()).await.unwrap();
+    let unused: Vec<(i64, bool)> = found.iter().map(|detail| (detail.memory.id, detail.is_unused)).collect();
+    assert_eq!(unused, [(deleted, false), (memory, true)]);
     f.store.store.restore_memory(memory).await.unwrap();
     assert_eq!(f.store.store.retired_among(&[memory, deleted]).await.unwrap(), Vec::<i64>::new());
 }

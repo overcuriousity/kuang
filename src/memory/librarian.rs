@@ -16,6 +16,7 @@ use super::draft::{DraftParts, Drafts};
 use super::embed::{Embedder, sentence};
 use super::harvest::{Harvest, HarvestParts};
 use super::merge::{MergeParts, Merges};
+use super::pairs::{PairParts, Pairs};
 use super::unjudged::{Unjudged, UnjudgedParts};
 use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
@@ -282,6 +283,17 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             timezone: settings.timezone.clone(),
             asks: settings.evolution.enabled,
             nights: parts.nights.clone(),
+            retires: settings.evolution.enabled && settings.memory.enabled,
+            pairs: (settings.evolution.enabled && settings.memory.enabled && settings.memory.merge).then(|| {
+                Pairs::new(PairParts {
+                    store: store.clone(),
+                    embedder: embedder.clone(),
+                    backends: parts.remembering.clone(),
+                    decider: parts.decider.clone(),
+                    prompt: parts.prompts.merge.clone(),
+                    redactor: parts.redactor.clone(),
+                })
+            }),
         })));
     }
     jobs

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT 1 AS \"used!\" FROM runs r INDEXED BY runs_by_end\n                   WHERE julianday(ended_at) >= julianday(?1) AND julianday(ended_at) < julianday(?2)\n                     AND ended_at IS NOT NULL\n                     AND EXISTS (SELECT 1 FROM shown WHERE run_id = r.id AND kind = 'memory') LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "used!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d7bcfa3fdd18f78f27cc750e505bcba139c72fbef5bb09d21cdec8d83a706194"
+}

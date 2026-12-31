@@ -1,5 +1,5 @@
 //! Makes one of two memories that say nearly the same: each new one is compared once with the one that is nearest to it by
-//! its meaning, and a judge says how the two relate. Without an answer both stay.
+//! its meaning, and a judge says how the two relate. Without an answer both stay. What else is near comes at night (`pairs.rs`).
 //!
 //! Nothing is looked for in the texts to refuse a merge: both originals are kept, and each merge can be undone.
 
@@ -13,13 +13,14 @@ use time::OffsetDateTime;
 
 use crate::checks::{Asked, Decider, Matter};
 use crate::error::Error;
-use crate::llm::Pool;
+use crate::llm::{LlmError, Pool};
 use crate::memory::asking::{Answer, Asker, Failure, LONGEST, NO_ANSWER, Question, is_an_example};
 use crate::memory::embed::Embedder;
 use crate::memory::librarian::{Did, Job, Planned};
 use crate::memory::search::similarity;
 use crate::memory::valid;
 use crate::store::Store;
+use crate::store::decisions::Judged;
 use crate::store::index::Indexed;
 use crate::store::memories::{Beside, JudgedPair, Memory, MemoryState, Relation};
 use crate::tools::path::{readable, without_marks};
@@ -56,7 +57,7 @@ pub struct Merges {
 enum Step {
     /// Nothing is near enough to it.
     Alone(i64),
-    /// The owner has undone it when they were merged before.
+    /// The owner has undone it when they were merged before, or a night was faster to ask about the two.
     Settled(Beside),
     Ask(Box<Pair>),
 }
@@ -91,54 +92,34 @@ impl Merges {
         else {
             return Ok(None);
         };
-        if store.were_merged(older.id, newer.id).await? {
+        if store.were_merged(older.id, newer.id).await? || store.were_asked_about(older.id, newer.id).await? {
             return Ok(Some(Step::Settled(beside)));
         }
-        let (first, second) = if newer.stated && !older.stated { (newer, older) } else { (older, newer) };
+        let [first, second] = in_order(older, newer);
         Ok(Some(Step::Ask(Box::new(Pair { first, second, beside, tried }))))
     }
 
     async fn ask(&self, pair: Box<Pair>, now: OffsetDateTime) -> Result<(), Error> {
         let started = Instant::now();
-        let MergeParts { store, backends, decider, redactor, .. } = &self.parts;
+        let MergeParts { store, .. } = &self.parts;
         let Pair { first, second, beside, tried } = *pair;
-        // As JSON, so that no text can end its quotation.
-        let [one, other] = [&first, &second].map(|memory| json!(readable(&redactor.clean_hidden(&memory.content))));
-        // The mark of what is from outside is with the memory, so what looks like one in its text is none.
-        let facts = without_marks(&format!("First: {one}\nSecond: {other}"));
-        let asker = Asker { backends: Cow::Borrowed(backends), redactor, too_long: TOO_LONG };
+        let comparing = self.parts.comparing();
         // Before the texts, because these may end the server, and then nobody could say whose fault it was.
         if tried {
-            asker.is_there().await?;
+            comparing.is_there().await?;
         }
-        let asked = [Asked { matter: Matter::Relation, about: "" }];
-        let Some(decided) = decider.ask(&facts, &asked, LONGEST).await.pop().flatten() else {
-            if !tried {
-                // Before the next request, which this can end in: then it is known that these texts have failed.
-                store.fail_comparison(beside, false, None, now + started.elapsed()).await?;
-                asker.is_there().await?;
-            }
-            return self.give_up(beside, NO_ANSWER, None, now + started.elapsed()).await;
-        };
-        let judged = decider.judged(decided);
         let pair = (first.id, second.id);
-        let relation = match judged.decided.answer.as_str() {
-            FIRST_SAYS_ALL => Relation::FirstSaysAll,
-            SECOND_SAYS_ALL => Relation::SecondSaysAll,
-            BOTH_NEEDED => match self.sentence(&asker, facts, [&first, &second]).await? {
-                Ok(text) => text.map_or(Relation::Different, Relation::BothNeeded),
-                Err(failure) => {
-                    let judged = Some((&judged, pair));
-                    if !tried {
-                        store.fail_comparison(beside, false, judged, now + started.elapsed()).await?;
-                        if !asker.is_about_the_text(&failure.error).await {
-                            return Err(Error::Endpoint(failure.sentence));
-                        }
-                    }
-                    return self.give_up(beside, &failure.sentence, judged, now + started.elapsed()).await;
+        let (relation, judged) = match comparing.compare([&first, &second]).await? {
+            Compared::As(relation, judged) => (relation, judged),
+            Compared::Failed { why, judged, error } => {
+                let judged = judged.as_ref().map(|judged| (judged, pair));
+                if !tried {
+                    // Before the next request, which this can end in: then it is known that these texts have failed.
+                    store.fail_comparison(beside, false, judged, now + started.elapsed()).await?;
+                    comparing.blames_the_text(error.as_ref(), &why).await?;
                 }
-            },
-            _ => Relation::Different,
+                return self.give_up(beside, &why, judged, now + started.elapsed()).await;
+            }
         };
         let is_merged = store.merge(first.id, second.id, &relation, Some(&judged), &beside.compared(), now).await?;
         if !is_merged {
@@ -149,20 +130,95 @@ impl Merges {
         Ok(())
     }
 
-    /// One for both, which only a language model can write. Nothing if it wrote none that is fit to take their place.
-    async fn sentence(
+    /// That counts, because the model answers to something else.
+    async fn give_up(
         &self,
-        asker: &Asker<'_>,
-        facts: String,
-        both: [&Memory; 2],
-    ) -> Result<Result<Option<String>, Failure>, Error> {
-        let MergeParts { backends, prompt, redactor, .. } = &self.parts;
+        beside: Beside,
+        why: &str,
+        judged: Option<JudgedPair<'_>>,
+        now: OffsetDateTime,
+    ) -> Result<(), Error> {
+        tracing::warn!(memory = beside.memory, nearest = beside.nearest, why, "two memories were not compared");
+        self.parts.store.fail_comparison(beside, true, judged, now).await
+    }
+}
+
+impl MergeParts {
+    fn comparing(&self) -> Comparing<'_> {
+        let Self { backends, decider, prompt, redactor, .. } = self;
+        Comparing { backends, decider, prompt, redactor }
+    }
+}
+
+/// Asks how two memories relate.
+pub(super) struct Comparing<'a> {
+    pub(super) backends: &'a Pool,
+    pub(super) decider: &'a Decider,
+    pub(super) prompt: &'a str,
+    pub(super) redactor: &'a Redactor,
+}
+
+pub(super) enum Compared {
+    As(Relation, Judged),
+    /// Nothing that can be used. `error` is that of the request for one sentence, if the judge has said that both are needed.
+    Failed {
+        why: String,
+        judged: Option<Judged>,
+        error: Option<LlmError>,
+    },
+}
+
+impl Comparing<'_> {
+    fn asker(&self) -> Asker<'_> {
+        Asker { backends: Cow::Borrowed(self.backends), redactor: self.redactor, too_long: TOO_LONG }
+    }
+
+    pub(super) async fn is_there(&self) -> Result<(), Error> {
+        self.asker().is_there().await
+    }
+
+    /// An error if the model would not have answered to other texts either.
+    pub(super) async fn blames_the_text(&self, error: Option<&LlmError>, why: &str) -> Result<(), Error> {
+        match error {
+            None => self.is_there().await,
+            Some(error) if self.asker().is_about_the_text(error).await => Ok(()),
+            Some(_) => Err(Error::Endpoint(why.to_owned())),
+        }
+    }
+
+    pub(super) async fn compare(&self, both: [&Memory; 2]) -> Result<Compared, Error> {
+        // As JSON, so that no text can end its quotation.
+        let [one, other] = both.map(|memory| json!(readable(&self.redactor.clean_hidden(&memory.content))));
+        // The mark of what is from outside is with the memory, so what looks like one in its text is none.
+        let facts = without_marks(&format!("First: {one}\nSecond: {other}"));
+        let asked = [Asked { matter: Matter::Relation, about: "" }];
+        let Some(decided) = self.decider.ask(&facts, &asked, LONGEST).await.pop().flatten() else {
+            return Ok(Compared::Failed { why: NO_ANSWER.to_owned(), judged: None, error: None });
+        };
+        let judged = self.decider.judged(decided);
+        let relation = match judged.decided.answer.as_str() {
+            FIRST_SAYS_ALL => Relation::FirstSaysAll,
+            SECOND_SAYS_ALL => Relation::SecondSaysAll,
+            BOTH_NEEDED => match self.sentence(facts, both).await? {
+                Ok(text) => text.map_or(Relation::Different, Relation::BothNeeded),
+                Err(Failure { error, sentence, .. }) => {
+                    return Ok(Compared::Failed { why: sentence, judged: Some(judged), error: Some(error) });
+                }
+            },
+            _ => Relation::Different,
+        };
+        Ok(Compared::As(relation, judged))
+    }
+
+    /// One for both, which only a language model can write. Nothing if it wrote none that is fit to take their place.
+    async fn sentence(&self, facts: String, both: [&Memory; 2]) -> Result<Result<Option<String>, Failure>, Error> {
+        let Self { backends, prompt, redactor, .. } = self;
         let schema = schema();
         let max_tokens = backends.longest_answer(MAX_TOKENS);
         // The caller has made sure that the model is there.
         let asked =
             Question { system: prompt, text: format!("{facts}\n\n{END}"), schema: &schema, max_tokens, tried: false };
-        let Answer { object, backend, usage } = match asker.ask(asked).await? {
+        let Answer { object, backend, usage } = match self.asker().ask(asked).await? {
             Ok(answer) => answer,
             Err(failure) => return Ok(Err(failure)),
         };
@@ -176,18 +232,6 @@ impl Merges {
         });
         let is_fit = |text: &String| text.chars().count() <= longest.max(MOST_CHARS) && !is_an_example(prompt, text);
         Ok(Ok(text.filter(is_fit)))
-    }
-
-    /// That counts, because the model answers to something else.
-    async fn give_up(
-        &self,
-        beside: Beside,
-        why: &str,
-        judged: Option<JudgedPair<'_>>,
-        now: OffsetDateTime,
-    ) -> Result<(), Error> {
-        tracing::warn!(memory = beside.memory, nearest = beside.nearest, why, "two memories were not compared");
-        self.parts.store.fail_comparison(beside, true, judged, now).await
     }
 }
 
@@ -216,6 +260,11 @@ impl Job for Merges {
         }
         Ok(Did::Something)
     }
+}
+
+/// The one that stays when both say the same comes first.
+pub(super) fn in_order(older: Memory, newer: Memory) -> [Memory; 2] {
+    if newer.stated && !older.stated { [newer, older] } else { [older, newer] }
 }
 
 /// The one of the others that is most similar to it, and the older of two that are equally so. Nothing if none is similar

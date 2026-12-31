@@ -170,13 +170,17 @@ struct MessageView {
 impl View {
     /// `is_off`: memory is, so it can only be looked at and taken away.
     fn new(detail: MemoryDetail, timezone: &str, is_off: bool) -> Self {
-        let MemoryDetail { memory, found_in, instead_of, merge, is_retired } = detail;
+        let MemoryDetail { memory, found_in, instead_of, merge, is_retired, is_unused } = detail;
         let Memory { id, content, state, source, stated, outside, replaced_by, run_id, quote, created_at } = memory;
         let is_active = state == MemoryState::Active;
         Self {
             id,
             text: visible(&content),
-            state: (!is_active).then(|| if is_retired { "Retired, because it did harm" } else { state_name(state) }),
+            state: (!is_active).then(|| match (is_unused, is_retired) {
+                (true, _) => "Retired, because nothing has used it for half a year",
+                (_, true) => "Retired, because it did harm",
+                _ => state_name(state),
+            }),
             origin: origin(source),
             created: shown(created_at, timezone, "%Y-%m-%d %H:%M"),
             run: run_id,

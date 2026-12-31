@@ -24,6 +24,7 @@ mod messages;
 mod missed;
 mod nights;
 mod outbox;
+mod pairs;
 mod purged;
 mod reactions;
 mod received;

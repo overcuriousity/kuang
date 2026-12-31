@@ -37,6 +37,8 @@ fn job_with(f: &Fixture, window: &str, timezone: &str) -> Housekeeping {
         timezone: timezone.into(),
         asks: true,
         nights: Nights::default(),
+        retires: true,
+        pairs: None,
     })
 }
 

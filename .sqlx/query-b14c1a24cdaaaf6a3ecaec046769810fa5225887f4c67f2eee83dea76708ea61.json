@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT one, other FROM asked_pairs WHERE done",
+  "describe": {
+    "columns": [
+      {
+        "name": "one",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "asked_pairs",
+            "name": "one"
+          }
+        }
+      },
+      {
+        "name": "other",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "asked_pairs",
+            "name": "other"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "b14c1a24cdaaaf6a3ecaec046769810fa5225887f4c67f2eee83dea76708ea61"
+}

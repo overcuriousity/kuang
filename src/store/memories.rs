@@ -14,6 +14,7 @@ use super::changes::{Changed, Kind, NewChange, What, before_last, record};
 use super::decisions::{self, About, Judged};
 use super::harvests::again_at;
 use super::index::{Indexed, drop_words, set_words};
+use super::pairs::set_asked;
 use super::{Store, purged};
 use crate::error::Error;
 use crate::memory::valid::{purged_sameness, sameness};
@@ -422,6 +423,7 @@ impl Store {
             }
             None => {
                 set_compared(&mut tx, beside).await?;
+                set_asked(&mut tx, memory, nearest).await?;
                 if let Some((judged, pair)) = judged {
                     save_relation(&mut tx, judged, pair, now).await?;
                 }
@@ -553,12 +555,13 @@ impl Memory {
     }
 }
 
-async fn save_relation(
+pub(super) async fn save_relation(
     db: &mut SqliteConnection,
     judged: &Judged,
     (first, second): (i64, i64),
     now: OffsetDateTime,
 ) -> Result<(), Error> {
+    set_asked(db, first, second).await?;
     decisions::save(db, judged, About::Pair(first, second), None, now).await
 }
 

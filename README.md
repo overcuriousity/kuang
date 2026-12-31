@@ -121,12 +121,14 @@ The Checks page, linked from the chat, lists what the judge has said. Mark there
 
 ### Learning from how it went
 
-By these verdicts Kuang changes what it has learned: it takes a memory out of use that harms, revises a skill that fails, and gives a task that misses its aim another text or pauses it. To see whether something helps, it now and then leaves a memory or a skill out of a prompt. Each change is in the log and can be undone.
+By these verdicts Kuang changes what it has learned: it takes a memory out of use that harms or that nothing has used for 180 days, revises a skill that fails, and gives a task that misses its aim another text or pauses it. To see whether something helps, it now and then leaves a memory or a skill out of a prompt. Each change is in the log and can be undone.
 
 ```toml
 [app.evolution]
 enabled = false   # stops all of it; what was changed so far stays
 ```
+
+Each night a judge also looks at the memories that are near to each other, by their meaning or, without `[app.memory.embeddings]`, by their words, and Kuang makes one of two that say the same. It asks about 50 pairs a night, the nearest first, and about each pair once. `merge = false` in `[app.memory]` stops that. Two that contradict each other both stay, because nobody can say which one is right. A memory that you have stated yourself is not retired for being unused, and none is while memory is off or you are away.
 
 ### A decision model
 
@@ -182,7 +184,7 @@ base = ["local"]
 
 ## What is kept, and for how long
 
-Once in each night, from 01:00 to 06:00 by `app.timezone` or as `[app.evolution] night` says, Kuang deletes what is too old. If the server was off, it does so once no chat was used for an hour. It gives way to answers and workers.
+Once in each night, from 01:00 to 06:00 by `app.timezone` or as `[app.evolution] night` says, Kuang deletes what is too old. If the server was off, it does so once no chat was used for an hour. It gives way to answers and workers. `kuang night` does all of it at once and waits until nothing is due any more, for up to 2 hours.
 
 | What | Kept for |
 | --- | --- |
