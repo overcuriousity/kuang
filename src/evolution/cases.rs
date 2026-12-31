@@ -12,10 +12,11 @@ use super::asking::{Asked, Asks, answered, ask_about};
 use crate::checks::{Call, Evidence, calls, finished, fitted};
 use crate::error::Error;
 use crate::eval::tasks::bench::{Place, put_files};
-use crate::eval::tasks::expect::{Expect, File, Seen, Spec};
+use crate::eval::tasks::expect::{Expect, File, Part, Seen, Spec, Texts};
 use crate::llm::{Pool, estimate};
 use crate::memory::asking::{Asker, Question};
 use crate::memory::librarian::{Did, Job, Planned};
+use crate::store::cases::Made;
 use crate::store::{Answer, Asking, Run, Step, StepKind, StepStatus, Store};
 use crate::tools::defs::SEND_FILE;
 use crate::tools::redact::Redactor;
@@ -91,22 +92,45 @@ impl Cases {
             expect: Vec::new(),
             outside: was.outside,
         };
+        if !store.is_case_wanted(run.id, &was, &spec.messages[0]).await? {
+            return Ok(None);
+        }
         Ok(Some(Work { spec, written, answer: redactor.clean(&answer), calls: calls(&steps), run }))
     }
 
-    /// Those of the answer that can be used, which may be none.
-    fn expected(&self, work: &Work, object: &Value) -> Result<Option<Vec<Expect>>, Error> {
-        let Some(given) = object["expect"].as_array() else { return Ok(None) };
+    /// What the answer makes of the work, if it can be used. It may leave nothing to expect.
+    fn made(&self, work: &Work, object: &Value) -> Result<Made, Error> {
+        let given = match (object["depends_on_time"].as_bool(), object["expect"].as_array()) {
+            (Some(true), _) => return Ok(Made::Nothing),
+            (Some(false), Some(given)) => given,
+            _ => return Ok(Made::Unanswered),
+        };
         // Reading the JSON can have uncovered a secret that was written with escapes.
         let given = given.iter().map(|one| cleaned(one, &self.parts.redactor));
         let given = given.filter_map(|one| serde_json::from_value::<Expect>(one).ok());
-        let is_of_a_result = |one: &Expect| matches!(one, Expect::AnswerContains(_) | Expect::FileContains(_));
-        let given: Vec<Expect> = given.filter(is_of_a_result).filter(|one| is_sound(&work.spec, one)).collect();
-        Ok(Some(if given.is_empty() { given } else { work.telling(given)? }))
+        let given: Vec<Expect> =
+            given.filter_map(|one| work.without_given(one)).filter(|one| is_sound(&work.spec, one)).collect();
+        let expect = if given.is_empty() { given } else { work.telling(given)? };
+        Ok(Made::Case(Spec { expect, ..work.spec.clone() }))
     }
 }
 
 impl Work {
+    /// Without the texts that stood in the question or in a file already, which a wrong answer can repeat. Nothing if none is
+    /// left, or if it is not about a result.
+    fn without_given(&self, mut one: Expect) -> Option<Expect> {
+        let texts = match &mut one {
+            Expect::AnswerContains(Texts { any_of, .. }) | Expect::FileContains(Part { any_of, .. }) => any_of,
+            _ => return None,
+        };
+        texts.retain(|text| {
+            let text = Texts { any_of: vec![text.clone()], ignore_case: true, ..Texts::default() };
+            let mut given = self.spec.messages.iter().chain(self.spec.files.iter().map(|file| &file.content));
+            !given.any(|given| text.first_in(given).is_some())
+        });
+        (!texts.is_empty()).then_some(one)
+    }
+
     /// Those that hold for the result that there was and do not for an empty one.
     fn telling(&self, given: Vec<Expect>) -> Result<Vec<Expect>, Error> {
         let place = Place::new(false)?;
@@ -302,13 +326,13 @@ fn schema() -> Value {
     let answer = object(json!({"any_of": texts, "ignore_case": is}));
     let file = object(json!({"path": text, "any_of": texts, "ignore_case": is}));
     let one = json!({"anyOf": [object(json!({"answer_contains": answer})), object(json!({"file_contains": file}))]});
-    object(json!({"expect": {"type": "array", "items": one}}))
+    // The keys come in the order in which they are written, and the first question is whether there is anything to expect.
+    object(json!({"depends_on_time": is, "expect": {"type": "array", "items": one}}))
 }
 
 impl Asks for Cases {
     type Evidence = Work;
-    /// Nothing if there was no answer that can be used.
-    type Said = Option<Spec>;
+    type Said = Made;
 
     fn store(&self) -> &Store {
         &self.parts.store
@@ -322,7 +346,7 @@ impl Asks for Cases {
         self.work(asking.run).await
     }
 
-    async fn ask(&self, _: Asking, work: &Work) -> Result<Asked<Option<Spec>>, Error> {
+    async fn ask(&self, _: Asking, work: &Work) -> Result<Asked<Made>, Error> {
         let CaseParts { backends, prompt, redactor, .. } = &self.parts;
         let schema = schema();
         let max_tokens = backends.longest_answer(MAX_TOKENS);
@@ -334,13 +358,16 @@ impl Asks for Cases {
             Ok(answer) => (answer.object, None),
             Err(failure) => (None, Some(failure.error)),
         };
-        let expect = object.map(|object| self.expected(work, &object)).transpose()?.flatten();
-        let said = expect.map(|expect| Spec { expect, ..work.spec.clone() });
-        Ok(Asked { is_answered: said.is_some(), said, failure })
+        let said = object.map_or(Ok(Made::Unanswered), |object| self.made(work, &object)).unwrap_or_else(|error| {
+            // The answer is lost, so it costs a try, or the model would be asked for as long as the disk is full.
+            tracing::warn!(run = work.run.id, %error, "what a test case expects cannot be tried out");
+            Made::Unanswered
+        });
+        Ok(Asked { is_answered: !matches!(said, Made::Unanswered), said, failure })
     }
 
-    async fn save(&self, asking: Asking, said: &Option<Spec>, now: OffsetDateTime) -> Result<(), Error> {
-        self.parts.store.end_case(asking, said.as_ref(), now).await
+    async fn save(&self, asking: Asking, said: &Made, now: OffsetDateTime) -> Result<(), Error> {
+        self.parts.store.end_case(asking, said, now).await
     }
 }
 

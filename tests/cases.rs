@@ -68,7 +68,11 @@ impl Work {
 
     /// What the model says from now on.
     fn expects(&self, expect: Value) {
-        let text = json!({"expect": expect}).to_string();
+        self.says(json!({"depends_on_time": false, "expect": expect}));
+    }
+
+    fn says(&self, answer: Value) {
+        let text = answer.to_string();
         self.model.follow_with(move |_| (StdDuration::ZERO, Reply::Text(text.clone())));
     }
 
@@ -122,8 +126,71 @@ impl Work {
         self.cases().await.into_iter().find(|case| case.run == Some(run))
     }
 
+    /// The open and the sealed ones, the newest first.
     async fn cases(&self) -> Vec<Case> {
-        self.store().cases().await.unwrap()
+        let (open, sealed) = (self.store().cases().await.unwrap(), self.store().sealed_cases().await.unwrap());
+        assert!(open.iter().all(|case| !case.sealed) && sealed.iter().all(|case| case.sealed));
+        let mut all = [open, sealed].concat();
+        all.sort_by_key(|case| std::cmp::Reverse(case.run));
+        all
+    }
+
+    /// As a run whose prompt had these memories, before anybody has judged it.
+    async fn did_with(&self, asked: &str, memories: i64) -> i64 {
+        let run = self.work_in(self.thread().await, asked, &[], ANSWER).await;
+        for memory in 1..=memories {
+            let sql = "INSERT INTO shown (run_id, kind, item, place) VALUES (?1, 'memory', ?2, ?2)";
+            sqlx::query(sql).bind(run).bind(memory).execute(&self.t.pool).await.unwrap();
+        }
+        self.confirm(run).await;
+        run
+    }
+
+    /// What a judge has said of these memories of a run, so nobody is asked any more.
+    async fn has_used(&self, run: i64, relied: &[bool]) {
+        for (memory, relied) in (1_i64..).zip(relied) {
+            let sql =
+                "INSERT INTO effects (run_id, kind, item, relied, misled, judge) VALUES (?, 'memory', ?, ?, 0, 'j')";
+            sqlx::query(sql).bind(run).bind(memory).bind(relied).execute(&self.t.pool).await.unwrap();
+        }
+        let sql = "UPDATE asked_runs SET done = 1 WHERE topic = 'used' AND run_id = ?";
+        assert_eq!(sqlx::query(sql).bind(run).execute(&self.t.pool).await.unwrap().rows_affected(), 1);
+    }
+
+    /// A worker that a task has started, with this objective.
+    async fn worker_of(&self, task: i64, objective: &str) -> i64 {
+        let thread = self.thread().await;
+        let sql =
+            "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (?1, 'worker', 'done', ?2, ?2)";
+        let run = sqlx::query(sql).bind(thread).bind(now()).execute(&self.t.pool).await.unwrap().last_insert_rowid();
+        for (role, content) in [("user", objective), ("assistant", ANSWER)] {
+            let sql = "INSERT INTO messages (thread_id, run_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)";
+            let sql = sqlx::query(sql).bind(thread).bind(run).bind(role).bind(content).bind(now());
+            sql.execute(&self.t.pool).await.unwrap();
+        }
+        let sql = "INSERT INTO workflows (thread_id, task_id, created_at) VALUES (?, ?, ?)";
+        let sql = sqlx::query(sql).bind(thread).bind(task).bind(now());
+        let workflow = sql.execute(&self.t.pool).await.unwrap().last_insert_rowid();
+        let sql = "INSERT INTO workers (run_id, workflow_id, depth, profile, objective, seconds) VALUES (?, ?, 1, 'w', ?, 60)";
+        let sql = sqlx::query(sql).bind(run).bind(workflow).bind(objective);
+        sql.execute(&self.t.pool).await.unwrap();
+        self.confirm(run).await;
+        run
+    }
+
+    async fn task(&self) -> i64 {
+        let task = kuang::store::NewTask {
+            thread: self.thread().await,
+            content: ASKED.into(),
+            schedule: None,
+            mode: kuang::store::TaskMode::AutonomousSilent,
+            prompt: Some(ASKED.into()),
+            profile: None,
+            outside: false,
+            asked: None,
+        };
+        self.store().add_task(task, now(), "UTC").await.unwrap();
+        sqlx::query_scalar("SELECT MAX(id) FROM tasks").fetch_one(&self.t.pool).await.unwrap()
     }
 
     async fn sql(&self, sql: &'static str) {
@@ -222,9 +289,8 @@ async fn only_work_of_the_owner_that_had_nothing_but_the_request_becomes_one() {
     w.confirm(first).await;
     w.confirm(second).await;
     w.did(&format!("Read {WORKSPACE}/a.txt"), &[], ANSWER).await;
-    let relied = w.did(ASKED, &[], ANSWER).await;
-    let sql = "INSERT INTO effects (run_id, kind, item, relied, misled, judge) VALUES (?, 'memory', 1, 1, 0, 'j')";
-    sqlx::query(sql).bind(relied).execute(&w.t.pool).await.unwrap();
+    let relied = w.did_with("Which shop is it?", 2).await;
+    w.has_used(relied, &[false, true]).await;
     let guest = support::add_user(&w.t.pool, "bob").await;
     let theirs = w.store().thread(guest, None, Origin::Web).await.unwrap().id;
     let theirs = w.work_in(theirs, ASKED, &[], ANSWER).await;
@@ -234,7 +300,7 @@ async fn only_work_of_the_owner_that_had_nothing_but_the_request_becomes_one() {
     assert_eq!(runs, [Some(first)]);
 
     // Until it is known how good the judge is, its word is none.
-    let doubted = w.work_in(w.thread().await, ASKED, &[], ANSWER).await;
+    let doubted = w.work_in(w.thread().await, "What does the baker owe?", &[], ANSWER).await;
     support::is_poor(&w.t.pool, "bad").await;
     let by = VerdictSource::Model;
     w.store().judge_run(doubted, by, Some(Verdict::Met), Some("bad w"), None, now()).await.unwrap();
@@ -253,7 +319,148 @@ async fn a_case_goes_when_its_run_is_no_longer_confirmed() {
     assert!(w.cases().await.is_empty());
 }
 
+#[tokio::test]
+async fn work_waits_until_it_is_known_which_memories_it_relied_on() {
+    let w = Work::new().await;
+    let run = w.did_with(ASKED, 12).await;
+    w.finish().await;
+    assert_eq!((w.cases().await.len(), w.model.requests().len()), (0, 0), "nobody has said it yet");
+    // Of the first ten, because nobody is asked about more.
+    w.has_used(run, &[false; 10]).await;
+    w.finish().await;
+    assert_eq!(w.cases().await[0].run, Some(run));
+
+    for (what, said) in [("no answer at all", vec![]), ("half an answer", vec![false; 2]), ("relied", vec![true; 3])] {
+        let run = w.did_with(&format!("{ASKED} {what}"), 3).await;
+        w.has_used(run, &said).await;
+        w.finish().await;
+        assert_eq!((w.cases().await.len(), w.model.requests().len()), (1, 1), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_task_that_was_told_its_last_result_becomes_none() {
+    let w = Work::new().await;
+    let task = w.task().await;
+    let told = format!("{ASKED}\n\nThis task has run 1 time, last on 2026-12-27 09:00. Last result: 400 EUR.");
+    w.worker_of(task, &told).await;
+    w.finish().await;
+    assert_eq!((w.cases().await.len(), w.model.requests().len()), (0, 0));
+    let first = w.worker_of(task, ASKED).await;
+    w.finish().await;
+    assert_eq!(w.cases().await[0].run, Some(first));
+}
+
+#[tokio::test]
+async fn work_whose_result_depends_on_the_day_becomes_none() {
+    let w = Work::new().await;
+    let expect = json!([{"answer_contains": {"any_of": ["420"]}}]);
+    w.says(json!({"depends_on_time": true, "expect": expect}));
+    assert!(w.case_of(&[]).await.is_none());
+    assert_eq!(w.model.requests().len(), 1);
+    w.finish().await;
+    assert_eq!(w.model.requests().len(), 1, "that is an answer");
+    // A time in a file is the same whenever it is read.
+    w.expects(expect);
+    assert!(w.case_of(&[read("log.txt", "2026-12-27 09:00 paid")]).await.is_some());
+}
+
+#[tokio::test]
+async fn the_same_work_has_one_case_which_the_newer_result_replaces() {
+    let w = Work::new().await;
+    // So that the fourth one is sealed.
+    for number in 0..3 {
+        w.did(&format!("Bill {number}?"), &[], ANSWER).await;
+        w.finish().await;
+    }
+    let first = w.case_of(&[]).await.unwrap();
+    assert!(first.sealed);
+    let again = w.did("  what does the SHOP owe\nin total? ", &[read("bills.txt", "420")], "Still 420 EUR.").await;
+    w.expects(json!([{"answer_contains": {"any_of": ["Still 420"]}}]));
+    w.finish().await;
+    let cases = w.cases().await;
+    assert_eq!((cases.len(), cases[0].run, cases[0].id, cases[0].sealed), (4, Some(again), first.id, true));
+    assert_eq!(paths(&cases[0]), ["bills.txt"]);
+
+    // Also when it was dropped meanwhile: whoever has seen an open one has seen it.
+    w.store().judge_run(again, VerdictSource::Owner, Some(Verdict::NotMet), None, None, now()).await.unwrap();
+    assert_eq!(w.cases().await.len(), 3);
+    let third = w.case_of(&[]).await.unwrap();
+    assert_eq!((third.id, third.sealed), (first.id, true));
+
+    // Of a task, whatever its text is by now.
+    let task = w.task().await;
+    w.worker_of(task, "Look at the moss").await;
+    w.finish().await;
+    let edited = w.worker_of(task, "Look at the moss and the ferns").await;
+    w.finish().await;
+    let cases = w.cases().await;
+    assert_eq!((cases.len(), cases[0].run), (5, Some(edited)));
+
+    // The newest is looked at first, so the older one comes to nothing, and nobody is asked about it.
+    w.did("How is the fern?", &[], ANSWER).await;
+    let newer = w.did("How is the fern?", &[], ANSWER).await;
+    let asked = w.model.requests().len();
+    w.finish().await;
+    let cases = w.cases().await;
+    assert_eq!((cases.len(), cases[0].run, w.model.requests().len()), (6, Some(newer), asked + 1));
+}
+
+#[tokio::test]
+async fn a_case_that_something_goes_on_with_is_not_changed() {
+    let w = Work::new().await;
+    let run = w.case_of(&[]).await.unwrap().run;
+    w.sql("DROP VIEW cases_in_use").await;
+    w.sql("CREATE VIEW cases_in_use AS SELECT id FROM cases").await;
+    assert!(w.case_of(&[]).await.is_none());
+    assert_eq!(w.cases().await[0].run, run);
+}
+
+#[tokio::test]
+async fn a_run_that_is_confirmed_again_has_its_case_again() {
+    let w = Work::new().await;
+    let run = w.case_of(&[]).await.unwrap().run.unwrap();
+    for verdict in [Verdict::NotMet, Verdict::Met] {
+        w.store().judge_run(run, VerdictSource::Owner, Some(verdict), None, None, now()).await.unwrap();
+    }
+    w.finish().await;
+    assert_eq!(w.cases().await.iter().map(|case| case.run).collect::<Vec<_>>(), [Some(run)]);
+}
+
 // What is expected
+
+#[tokio::test]
+async fn a_text_that_was_given_tells_nothing() {
+    let w = Work::new().await;
+    let calls = [read("bills.txt", "420,00 is what the Baker is owed")];
+    // The second one is in the file, and the third in the question.
+    w.expects(json!([{"answer_contains": {"any_of": ["420 EUR", "baker", "The shop"]}}]));
+    let case = w.case_of(&calls).await.unwrap();
+    let Expect::AnswerContains(texts) = &case.spec.expect[0] else { panic!("{case:?}") };
+    assert_eq!(texts.any_of, ["420 EUR"]);
+    w.expects(json!([{"answer_contains": {"any_of": ["the shop"], "ignore_case": true}}]));
+    assert!(w.case_of(&calls).await.unwrap().judged);
+}
+
+/// As when the disk is full.
+#[tokio::test]
+async fn files_that_cannot_be_written_cost_a_try() {
+    let w = Work::new().await;
+    // One is a folder in the path of the other.
+    w.did(ASKED, &[read("a", "1"), read("a/b", "2")], ANSWER).await;
+    let mut at = now();
+    for tries in 1..=3 {
+        assert!(w.cases.next(at).await.is_err());
+        let counted: i64 =
+            sqlx::query_scalar("SELECT tries FROM asked_runs WHERE topic = 'case' AND asked_on IS NOT NULL")
+                .fetch_one(&w.t.pool)
+                .await
+                .unwrap();
+        assert_eq!(counted, tries);
+        at += Duration::HOUR;
+    }
+    assert_eq!(w.cases.next(at).await.unwrap(), Did::Nothing);
+}
 
 #[tokio::test]
 async fn an_expectation_stays_only_if_the_result_meets_it_and_an_empty_one_does_not() {
@@ -346,8 +553,8 @@ async fn one_in_four_is_sealed_and_the_oldest_goes_unless_something_goes_on_with
     let mut runs = Vec::new();
     // On several days, because only some are asked about on one.
     for day in 0..4 {
-        for _ in 0..15 {
-            runs.push(w.did(ASKED, &[], ANSWER).await);
+        for number in 0..15 {
+            runs.push(w.did(&format!("Bill {day} {number}?"), &[], ANSWER).await);
         }
         while w.cases.next(now() + Duration::days(day)).await.unwrap() == Did::Something {}
     }
@@ -357,11 +564,17 @@ async fn one_in_four_is_sealed_and_the_oldest_goes_unless_something_goes_on_with
     assert_eq!(cases.iter().filter(|case| case.sealed).count(), 15);
 
     let later = async |days: i64| {
-        w.did(ASKED, &[], ANSWER).await;
+        w.did(&format!("Bill of day {days}?"), &[], ANSWER).await;
         while w.cases.next(now() + Duration::days(days)).await.unwrap() == Did::Something {}
         w.cases().await.iter().map(|case| case.run.unwrap()).min().unwrap()
     };
     assert_eq!((later(5).await, w.cases().await.len()), (runs[1], 60));
+    // One that would go at once is not asked about.
+    let asked = w.model.requests().len();
+    w.sql("UPDATE asked_runs SET done = 0 WHERE topic = 'case' AND run_id = (SELECT MIN(run_id) FROM cases)").await;
+    w.sql("UPDATE cases SET request = 'other' WHERE run_id = (SELECT MIN(run_id) FROM cases)").await;
+    assert_eq!(w.cases.next(now() + Duration::days(5)).await.unwrap(), Did::Something);
+    assert_eq!((w.model.requests().len(), w.cases().await.len()), (asked, 60));
     // As a trial will say it.
     w.sql("DROP VIEW cases_in_use").await;
     w.sql("CREATE VIEW cases_in_use AS SELECT MIN(id) AS id FROM (SELECT id FROM cases WHERE state = 'active' ORDER BY run_id LIMIT 1)")

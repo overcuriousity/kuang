@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", run_id, spec AS \"spec: Json<Spec>\", judged AS \"judged: bool\", sealed AS \"sealed: bool\"\n               FROM cases WHERE state = 'active' ORDER BY run_id DESC, id DESC",
+  "query": "SELECT id AS \"id!\", run_id, spec AS \"spec: Json<Spec>\", judged AS \"judged: bool\", sealed AS \"sealed: bool\"\n               FROM cases WHERE state = 'active' AND sealed = ? ORDER BY run_id DESC, id DESC",
   "describe": {
     "columns": [
       {
@@ -60,7 +60,7 @@
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 1
     },
     "nullable": [
       false,
@@ -70,5 +70,5 @@
       false
     ]
   },
-  "hash": "a8ee1a4bf3aabc2338ebd42461472e5eef98e02fbdd30980e2380ba2584135fd"
+  "hash": "7f222136bef63365d5808127586dfa0b4eb4160be5ab7d493b0a7465ac00fa1d"
 }

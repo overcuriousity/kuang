@@ -426,7 +426,7 @@ impl Texts {
         is_wrong.then(|| "looks for an empty text".into())
     }
 
-    fn first_in(&self, text: &str) -> Option<&str> {
+    pub(crate) fn first_in(&self, text: &str) -> Option<&str> {
         let comparable = |text: &str| if self.ignore_case { plain(text).to_lowercase() } else { plain(text) };
         let text = comparable(text);
         let numbers = numbers(&text);

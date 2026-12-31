@@ -1,0 +1,40 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.aim AS \"aim!: String\", c.task_id AS \"task: i64\",\n                      (SELECT outside FROM messages WHERE run_id = r.id AND role = 'user' ORDER BY id LIMIT 1)\n                        AS \"outside!: bool\"\n               FROM confirmed_runs c JOIN runs r ON r.id = c.id\n               WHERE c.id = ?1 AND c.username = ?2 COLLATE NOCASE\n                 AND (SELECT COUNT(*) FROM messages WHERE run_id = r.id AND role = 'user' AND NOT correction) = 1\n                 AND NOT EXISTS (SELECT 1 FROM messages m JOIN files f ON f.message_id = m.id WHERE m.run_id = r.id)\n                 AND NOT EXISTS (SELECT 1 FROM workers w WHERE w.run_id = r.id AND (\n                       w.context IS NOT NULL\n                       OR w.objective LIKE '%' || char(10, 10) || 'This task has run % Last result: %' OR EXISTS (SELECT 1 FROM worker_needs WHERE run_id = r.id)))\n                 -- The greeting of a new conversation says nothing that an answer could be about.\n                 AND NOT EXISTS (\n                   SELECT 1 FROM runs o CROSS JOIN messages m ON m.run_id = o.id\n                   WHERE o.thread_id = r.thread_id AND o.id < r.id\n                     AND (m.archived_at IS NULL OR julianday(m.archived_at) >= julianday(r.created_at))\n                     AND NOT (o.kind = 'chat' AND o.hops = 0\n                              AND (SELECT hidden FROM messages WHERE run_id = o.id ORDER BY id LIMIT 1)))\n                 AND NOT EXISTS (SELECT 1 FROM summaries s WHERE s.thread_id = r.thread_id\n                                   AND julianday(s.created_at) <= julianday(r.ended_at))\n                 AND NOT EXISTS (SELECT 1 FROM effects WHERE run_id = r.id AND kind = 'memory' AND relied)\n                 AND (SELECT COUNT(*) FROM effects WHERE run_id = r.id AND kind = 'memory') >= MIN(?3, (\n                       SELECT COUNT(*) FROM shown WHERE run_id = r.id AND kind = 'memory' AND NOT withheld))",
+  "describe": {
+    "columns": [
+      {
+        "name": "aim!: String",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "task: i64",
+        "ordinal": 1,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "outside!: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "outside"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "95dc6fd30359a6406a86992f56fc995a4a008f791bdd620c6ae78567ae305847"
+}

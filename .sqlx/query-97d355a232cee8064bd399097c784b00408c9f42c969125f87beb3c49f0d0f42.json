@@ -1,0 +1,64 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", run_id AS run, sealed AS \"is_sealed!: bool\", state = 'active' AS \"is_active!: bool\",\n                  id IN (SELECT id FROM cases_in_use) AS \"is_in_use!: bool\"\n           FROM cases WHERE task_id = ? OR request = ? ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "cases",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "run",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "cases",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "is_sealed!: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "cases",
+            "name": "sealed"
+          }
+        }
+      },
+      {
+        "name": "is_active!: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "is_in_use!: bool",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "97d355a232cee8064bd399097c784b00408c9f42c969125f87beb3c49f0d0f42"
+}

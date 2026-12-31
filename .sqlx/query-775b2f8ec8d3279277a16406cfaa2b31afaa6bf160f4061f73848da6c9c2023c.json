@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE cases SET state = 'dropped', run_id = NULL WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "775b2f8ec8d3279277a16406cfaa2b31afaa6bf160f4061f73848da6c9c2023c"
+}

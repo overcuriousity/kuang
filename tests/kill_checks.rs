@@ -409,7 +409,7 @@ async fn made_a_case(kill: Option<Duration>) -> (Duration, bool) {
     let model = ModelServer::start().await;
     model.follow(|request| {
         if !request["response_format"].is_null() {
-            let expect = json!({"expect": [{"answer_contains": {"any_of": ["ten"], "ignore_case": true}}]});
+            let expect = json!({"depends_on_time": false, "expect": [{"answer_contains": {"any_of": ["ten"], "ignore_case": true}}]});
             return (Duration::from_millis(100), Reply::Text(expect.to_string()));
         }
         (Duration::from_millis(20), Reply::Text("At ten.".into()))

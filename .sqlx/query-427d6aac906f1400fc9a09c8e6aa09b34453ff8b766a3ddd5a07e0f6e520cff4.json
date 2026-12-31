@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE cases SET run_id = ?, spec = ?, judged = ?, state = 'active', created_at = ?, task_id = ?, request = ?\n             WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "427d6aac906f1400fc9a09c8e6aa09b34453ff8b766a3ddd5a07e0f6e520cff4"
+}

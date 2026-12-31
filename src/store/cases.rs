@@ -1,5 +1,6 @@
 //! Test cases that were made of confirmed work, and what of a run says whether it can be one.
 
+use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -7,11 +8,14 @@ use super::asked::count_try;
 use super::{Asking, Store, Topic};
 use crate::error::Error;
 use crate::eval::tasks::expect::Spec;
+use crate::memory::valid::sameness;
 
 /// How many cases there are at most, besides those that something still goes on with.
 const MOST_KEPT: i64 = 60;
 /// Of the runs that wait, the newest ones that are looked at. The verdict of each can be of a judge that nobody has measured.
 const MOST_WAITING: i64 = 200;
+/// Of the memories of a run, those that a judge is asked about at most.
+const MOST_MEMORIES: i64 = 10;
 /// One in so many is sealed.
 const SEALED_EACH: i64 = 4;
 
@@ -35,14 +39,46 @@ pub(crate) struct Repeatable {
     pub(crate) aim: String,
     /// The request may have something from outside in it.
     pub(crate) outside: bool,
+    /// The task that has started it.
+    task: Option<i64>,
+}
+
+/// What came of looking at a run that could become a case.
+#[derive(Debug)]
+pub(crate) enum Made {
+    Case(Spec),
+    /// It is known that it can be none.
+    Nothing,
+    /// There was no answer that can be used.
+    Unanswered,
+}
+
+/// A case of the same work.
+struct Known {
+    id: i64,
+    run: Option<i64>,
+    is_sealed: bool,
+    is_active: bool,
+    is_in_use: bool,
 }
 
 impl Store {
-    /// Those that count, the newest first.
+    /// Those that whoever proposes changes may see, the newest first.
     pub async fn cases(&self) -> Result<Vec<Case>, Error> {
+        self.cases_that(false).await
+    }
+
+    /// Only for measuring what was proposed. Neither these nor the runs that they were made of are shown to whoever
+    /// proposes changes.
+    pub async fn sealed_cases(&self) -> Result<Vec<Case>, Error> {
+        self.cases_that(true).await
+    }
+
+    async fn cases_that(&self, are_sealed: bool) -> Result<Vec<Case>, Error> {
         let rows = sqlx::query!(
             r#"SELECT id AS "id!", run_id, spec AS "spec: Json<Spec>", judged AS "judged: bool", sealed AS "sealed: bool"
-               FROM cases WHERE state = 'active' ORDER BY run_id DESC, id DESC"#
+               FROM cases WHERE state = 'active' AND sealed = ? ORDER BY run_id DESC, id DESC"#,
+            are_sealed
         );
         let rows = rows.fetch_all(&self.pool).await?.into_iter();
         let case = rows.map(|row| Case {
@@ -62,7 +98,7 @@ impl Store {
     }
 
     /// The newest confirmed run of which nobody has tried to make a case. One waits for as long as nobody knows how good
-    /// the judge is who has confirmed it.
+    /// the judge is who has confirmed it, or on which memories it relied.
     pub(crate) async fn next_case(&self, most: u32, now: OffsetDateTime) -> Result<Option<Asking>, Error> {
         if self.asked_on(Topic::Case, now).await? >= most {
             return Ok(None);
@@ -72,7 +108,9 @@ impl Store {
                  SELECT run_id, tries > 0 OR failed AS tried FROM asked_runs INDEXED BY asked_runs_open
                  WHERE topic = 'case' AND NOT done AND (again_at IS NULL OR julianday(again_at) <= julianday(?))
                  ORDER BY run_id DESC LIMIT ?) w
-               WHERE NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = w.run_id) ORDER BY run_id DESC LIMIT 1"#,
+               WHERE NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = w.run_id)
+                 AND NOT EXISTS (SELECT 1 FROM asked_runs WHERE topic = 'used' AND run_id = w.run_id AND NOT done)
+               ORDER BY run_id DESC LIMIT 1"#,
             now,
             MOST_WAITING
         );
@@ -81,10 +119,11 @@ impl Store {
     }
 
     /// What the run was for, if it is a confirmed one of this user and had nothing but that: no earlier message, no file or
-    /// result of others that came with it, and no memory that it relied on.
+    /// result of others that came with it, no result of the last time, and no memory of which a judge has said that it relied
+    /// on it, or nothing.
     pub(crate) async fn repeatable(&self, run: i64, username: &str) -> Result<Option<Repeatable>, Error> {
         let found = sqlx::query!(
-            r#"SELECT c.aim AS "aim!: String",
+            r#"SELECT c.aim AS "aim!: String", c.task_id AS "task: i64",
                       (SELECT outside FROM messages WHERE run_id = r.id AND role = 'user' ORDER BY id LIMIT 1)
                         AS "outside!: bool"
                FROM confirmed_runs c JOIN runs r ON r.id = c.id
@@ -92,7 +131,8 @@ impl Store {
                  AND (SELECT COUNT(*) FROM messages WHERE run_id = r.id AND role = 'user' AND NOT correction) = 1
                  AND NOT EXISTS (SELECT 1 FROM messages m JOIN files f ON f.message_id = m.id WHERE m.run_id = r.id)
                  AND NOT EXISTS (SELECT 1 FROM workers w WHERE w.run_id = r.id AND (
-                       w.context IS NOT NULL OR EXISTS (SELECT 1 FROM worker_needs WHERE run_id = r.id)))
+                       w.context IS NOT NULL
+                       OR w.objective LIKE '%' || char(10, 10) || 'This task has run % Last result: %' OR EXISTS (SELECT 1 FROM worker_needs WHERE run_id = r.id)))
                  -- The greeting of a new conversation says nothing that an answer could be about.
                  AND NOT EXISTS (
                    SELECT 1 FROM runs o CROSS JOIN messages m ON m.run_id = o.id
@@ -102,49 +142,125 @@ impl Store {
                               AND (SELECT hidden FROM messages WHERE run_id = o.id ORDER BY id LIMIT 1)))
                  AND NOT EXISTS (SELECT 1 FROM summaries s WHERE s.thread_id = r.thread_id
                                    AND julianday(s.created_at) <= julianday(r.ended_at))
-                 AND NOT EXISTS (SELECT 1 FROM effects WHERE run_id = r.id AND kind = 'memory' AND relied)"#,
+                 AND NOT EXISTS (SELECT 1 FROM effects WHERE run_id = r.id AND kind = 'memory' AND relied)
+                 AND (SELECT COUNT(*) FROM effects WHERE run_id = r.id AND kind = 'memory') >= MIN(?3, (
+                       SELECT COUNT(*) FROM shown WHERE run_id = r.id AND kind = 'memory' AND NOT withheld))"#,
             run,
-            username
+            username,
+            MOST_MEMORIES
         );
         let found = found.fetch_optional(&self.pool).await?;
-        Ok(found.map(|found| Repeatable { aim: found.aim, outside: found.outside }))
+        Ok(found.map(|found| Repeatable { aim: found.aim, outside: found.outside, task: found.task }))
     }
 
-    /// Saves the case of a run, and that nobody has to be asked about it any more. The oldest ones go for it. Without a case
-    /// there was no answer that can be used, and it is asked again as [`Store::end_asking`] says. Nothing is saved for a run
-    /// that is no longer confirmed.
-    pub(crate) async fn end_case(&self, asking: Asking, spec: Option<&Spec>, now: OffsetDateTime) -> Result<(), Error> {
+    /// Whether a case of this run would stay: it is newer than the oldest one of as many as there may be, and than one of
+    /// the same work, with which nothing goes on. `request` is what the case would have.
+    pub(crate) async fn is_case_wanted(&self, run: i64, was: &Repeatable, request: &str) -> Result<bool, Error> {
+        let is_old = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM (
+                 SELECT run_id FROM cases INDEXED BY cases_active WHERE state = 'active'
+                 ORDER BY run_id DESC LIMIT 1 OFFSET ?) WHERE run_id > ?) AS "is_old!: bool""#,
+            MOST_KEPT - 1,
+            run
+        );
+        if is_old.fetch_one(&self.pool).await? {
+            return Ok(false);
+        }
+        let known = same_work(&mut *self.pool.acquire().await?, was.task, &sameness(request)).await?;
+        Ok(makes_way(&known, run))
+    }
+
+    /// Saves the case of a run, and that nobody has to be asked about it any more. It takes the place of the one of the same
+    /// work, and the oldest ones go for it. Without an answer that can be used it is asked again as [`Store::end_asking`]
+    /// says. Nothing is saved for a run that is no longer confirmed.
+    pub(crate) async fn end_case(&self, asking: Asking, made: &Made, now: OffsetDateTime) -> Result<(), Error> {
         let mut tx = self.write().await?;
-        if !count_try(&mut tx, asking, spec.is_some(), now).await? {
+        if !count_try(&mut tx, asking, !matches!(made, Made::Unanswered), now).await? {
             return Ok(());
         }
-        if let Some(spec) = spec {
-            let (judged, spec) = (spec.expect.is_empty(), Json(spec));
-            let now = now.to_offset(UtcOffset::UTC);
-            sqlx::query!(
-                "INSERT INTO cases (run_id, spec, judged, sealed, state, created_at)
-                 SELECT id, ?2, ?3, 0, 'active', ?4 FROM confirmed_runs
-                 WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = ?1)",
-                asking.run,
-                spec,
-                judged,
-                now
-            )
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query!("UPDATE cases SET sealed = id % ? = 0 WHERE run_id = ?", SEALED_EACH, asking.run)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query!(
-                "UPDATE cases SET state = 'dropped' WHERE state = 'active' AND id NOT IN (SELECT id FROM cases_in_use)
-                   AND run_id < (SELECT run_id FROM cases INDEXED BY cases_active WHERE state = 'active'
-                                 ORDER BY run_id DESC LIMIT 1 OFFSET ?)",
-                MOST_KEPT - 1
-            )
-            .execute(&mut *tx)
-            .await?;
+        if let Made::Case(spec) = made {
+            save(&mut tx, asking.run, spec, now).await?;
         }
         tx.commit().await?;
         Ok(())
     }
+}
+
+async fn save(db: &mut SqliteConnection, run: i64, spec: &Spec, now: OffsetDateTime) -> Result<(), Error> {
+    let confirmed = sqlx::query_scalar!(
+        r#"SELECT task_id AS "task: i64" FROM confirmed_runs
+           WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = ?1)"#,
+        run
+    );
+    let Some(task) = confirmed.fetch_optional(&mut *db).await? else { return Ok(()) };
+    let request = sameness(&spec.messages.join("\n"));
+    let known = same_work(db, task, &request).await?;
+    if !makes_way(&known, run) {
+        return Ok(());
+    }
+    let (judged, spec, now) = (spec.expect.is_empty(), Json(spec), now.to_offset(UtcOffset::UTC));
+    // In the row that there was, also if that was dropped: one that was open may have been seen, so it is never sealed.
+    if let Some(kept) = known.iter().find(|known| !known.is_sealed).or(known.first()) {
+        for other in known.iter().filter(|other| other.id != kept.id) {
+            sqlx::query!("UPDATE cases SET state = 'dropped', run_id = NULL WHERE id = ?", other.id)
+                .execute(&mut *db)
+                .await?;
+        }
+        sqlx::query!(
+            "UPDATE cases SET run_id = ?, spec = ?, judged = ?, state = 'active', created_at = ?, task_id = ?, request = ?
+             WHERE id = ?",
+            run,
+            spec,
+            judged,
+            now,
+            task,
+            request,
+            kept.id
+        )
+        .execute(&mut *db)
+        .await?;
+    } else {
+        sqlx::query!(
+            "INSERT INTO cases (run_id, spec, judged, sealed, state, created_at, task_id, request)
+             VALUES (?, ?, ?, 0, 'active', ?, ?, ?)",
+            run,
+            spec,
+            judged,
+            now,
+            task,
+            request
+        )
+        .execute(&mut *db)
+        .await?;
+        sqlx::query!("UPDATE cases SET sealed = id % ? = 0 WHERE run_id = ?", SEALED_EACH, run)
+            .execute(&mut *db)
+            .await?;
+    }
+    sqlx::query!(
+        "UPDATE cases SET state = 'dropped' WHERE state = 'active' AND id NOT IN (SELECT id FROM cases_in_use)
+           AND run_id < (SELECT run_id FROM cases INDEXED BY cases_active WHERE state = 'active'
+                         ORDER BY run_id DESC LIMIT 1 OFFSET ?)",
+        MOST_KEPT - 1
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The cases of a task and of a request, also those that were dropped, the first one first.
+async fn same_work(db: &mut SqliteConnection, task: Option<i64>, request: &str) -> Result<Vec<Known>, Error> {
+    let known = sqlx::query_as!(
+        Known,
+        r#"SELECT id AS "id!", run_id AS run, sealed AS "is_sealed!: bool", state = 'active' AS "is_active!: bool",
+                  id IN (SELECT id FROM cases_in_use) AS "is_in_use!: bool"
+           FROM cases WHERE task_id = ? OR request = ? ORDER BY id"#,
+        task,
+        request
+    );
+    Ok(known.fetch_all(db).await?)
+}
+
+/// Whether a run takes the place of these. What something goes on with has to stay what it is.
+fn makes_way(known: &[Known], run: i64) -> bool {
+    !known.iter().any(|known| known.is_in_use || known.is_active && known.run.is_some_and(|other| other > run))
 }
