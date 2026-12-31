@@ -28,6 +28,9 @@ const CHECKS_KEPT: Duration = Duration::days(180);
 const UNUSED: Duration = Duration::days(180);
 /// So long after the last message of a chat it is quiet, and a night that was missed is made up.
 const QUIET: Duration = Duration::hours(1);
+/// After so long without any run or night the clock may be wrong. Also how long a deleted thing can be brought back, the
+/// shortest time after which anything goes.
+const GAP: Duration = Duration::days(30);
 /// A file is saved before the row that names it.
 const NEW_FILE: Duration = Duration::days(1);
 /// How long one step goes on.
@@ -244,12 +247,21 @@ impl Nights {
     }
 
     fn end(&self) {
+        self.end_with(Vec::new());
+    }
+
+    /// The same for one in which nothing is done.
+    fn leave(&self) {
+        self.end_with(Part::ALL.into_iter().map(Part::name).collect());
+    }
+
+    fn end_with(&self, left: Vec<&'static str>) {
         self.0.send_modify(|asked| {
             // It was planned before anybody asked, so what they asked for is still to come.
             if !asked.begun && asked.until.is_some_and(|until| until > Instant::now()) {
                 return;
             }
-            asked.last = NightReport { done: std::mem::take(&mut asked.done), left: Vec::new() };
+            asked.last = NightReport { done: std::mem::take(&mut asked.done), left };
             (asked.until, asked.at) = (None, None);
             asked.ended += 1;
         });
@@ -273,7 +285,8 @@ pub struct HousekeepingParts {
     pub pairs: Option<Pairs>,
 }
 
-/// Deletes what was kept for long enough, and looks through the memories. A night in which the server was off is made up once it is quiet.
+/// Deletes what was kept for long enough, and looks through the memories. A night in which the server was off is made up
+/// once it is quiet, but never the first one of all.
 pub struct Housekeeping {
     parts: HousekeepingParts,
     workspace: Workspace,
@@ -284,6 +297,8 @@ pub struct Housekeeping {
 
 enum Step {
     Do(String, Part),
+    /// Nothing may go in this night.
+    Leave(String),
     /// Nothing is due before.
     Wait(OffsetDateTime),
 }
@@ -298,23 +313,34 @@ impl Housekeeping {
         let HousekeepingParts { store, window, timezone, nights, .. } = &self.parts;
         let (night, next) = window.last(now, timezone).ok_or(Error::Impossible)?;
         let wanted = nights.wanted();
+        let is_asked = wanted == Some(false);
+        let part = match store.night(&night.day).await? {
+            _ if is_asked => None,
+            Night::Done => return Ok(Step::Wait(next)),
+            Night::NotBegun => None,
+            Night::At(name) => Some(Part::named(&name)),
+        };
+        if wanted.is_none() && now >= night.to {
+            // What the first one deletes was kept for good until then, and the owner is to have until the night to save it.
+            if part.is_none() && !store.had_night().await? {
+                return Ok(Step::Wait(next));
+            }
+            if let Some(last) = store.last_chatted(now - QUIET).await? {
+                return Ok(Step::Wait(next.min(last + QUIET)));
+            }
+        }
+        if part.is_none() && store.has_gap(&night.day, now - GAP, now).await? {
+            return Ok(Step::Leave(night.day));
+        }
         // It has its day from the clock all the same, so that a stop loses nothing of it.
-        if wanted == Some(false) {
+        if is_asked {
             store.reopen_night(&night.day, Part::Questions.name()).await?;
             nights.begin();
+            if let Night::At(name) = store.night(&night.day).await? {
+                return Ok(Step::Do(night.day, Part::named(&name)));
+            }
         }
-        let part = match store.night(&night.day).await? {
-            Night::Done => return Ok(Step::Wait(next)),
-            Night::NotBegun => Part::Questions,
-            Night::At(name) => Part::named(&name),
-        };
-        if wanted.is_none()
-            && now >= night.to
-            && let Some(last) = store.last_chatted(now - QUIET).await?
-        {
-            return Ok(Step::Wait(next.min(last + QUIET)));
-        }
-        Ok(Step::Do(night.day, part))
+        Ok(Step::Do(night.day, part.unwrap_or(Part::Questions)))
     }
 
     /// Does a little of it, and says how much that was. Nothing once nothing of it is left.
@@ -380,7 +406,7 @@ impl Job for Housekeeping {
     /// Most of it asks none, but nobody waits for it, and it writes a lot.
     async fn wants_model(&self, now: OffsetDateTime) -> Result<bool, Error> {
         let step = self.plan(now).await?;
-        let is_due = matches!(step, Step::Do(..));
+        let is_due = !matches!(step, Step::Wait(_));
         self.planned.keep(now, Some(step));
         Ok(is_due)
     }
@@ -392,9 +418,26 @@ impl Job for Housekeeping {
         };
         let (day, mut part) = match step {
             Step::Do(day, part) => (day, part),
+            Step::Leave(day) => {
+                let HousekeepingParts { store, nights, .. } = &self.parts;
+                // The next one finds it, and goes on.
+                store.night_at(&day, Part::Questions.name()).await?;
+                store.end_night(&day, now).await?;
+                nights.begin();
+                nights.leave();
+                tracing::warn!(
+                    day,
+                    "nothing is known of the last 30 days, so the clock may be wrong: nothing is deleted until the next night"
+                );
+                return Ok(Did::Something);
+            }
             Step::Wait(until) => return Ok(Did::NotBefore(until)),
         };
         let HousekeepingParts { store, nights, .. } = &self.parts;
+        if part == Part::Questions {
+            // From now on it is made up if it is not done in time.
+            store.night_at(&day, part.name()).await?;
+        }
         let started = Instant::now();
         while started.elapsed() < STEP {
             nights.note(part, 0);

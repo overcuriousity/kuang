@@ -112,6 +112,9 @@ impl Bench {
 
     /// Goes through the night of this time, or as much of it as there is still to do.
     async fn night(&self, now: OffsetDateTime) {
+        // The first one of all is never made up.
+        let sql = "INSERT OR IGNORE INTO nights (day, job, ended_at) VALUES ('before', 'pairs', ?)";
+        sqlx::query(sql).bind(now - Duration::days(1)).execute(&self.t.pool).await.unwrap();
         let job = self.job();
         for _ in 0..1000 {
             if job.next(now).await.unwrap() != Did::Something {
@@ -232,7 +235,7 @@ async fn one_night_asks_about_fifty_pairs_and_the_next_one_goes_on() {
     b.night(NOW).await;
     assert_eq!(b.asked().len(), 50);
     // The same night, after a stop.
-    b.run("UPDATE nights SET ended_at = NULL, job = 'pairs'").await;
+    b.run("UPDATE nights SET ended_at = NULL, job = 'pairs' WHERE day <> 'before'").await;
     b.night(NOW).await;
     assert_eq!(b.asked().len(), 50);
     b.night(NOW + DAY).await;

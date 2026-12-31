@@ -108,6 +108,12 @@ async fn fill(server: &Server) {
         std::fs::write(&path, "a").unwrap();
         std::fs::File::options().write(true).open(path).unwrap().set_modified(old.into()).unwrap();
     }
+    // The first one of all is never made up.
+    sqlx::query("INSERT INTO nights (day, job, ended_at) VALUES ('before', 'pairs', ?)")
+        .bind(now - time::Duration::days(1))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     let long_ago = now - time::Duration::days(400);
     let mut remember = Vec::new();
     for number in 0..40 {
@@ -177,7 +183,7 @@ async fn killed_in(part: &'static str) -> String {
     running.wait().unwrap();
 
     let pool = server.left_behind(true).await;
-    let reached = texts(&pool, "SELECT job FROM nights").await.remove(0);
+    let reached = texts(&pool, "SELECT job FROM nights WHERE day <> 'before'").await.remove(0);
     let about = format!("killed in {reached}");
     assert_whole(&server, &pool, &about).await;
     pool.close().await;

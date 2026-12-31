@@ -1,6 +1,6 @@
 //! Which nights the housekeeping has done.
 
-use time::{OffsetDateTime, UtcOffset};
+use time::{Duration, OffsetDateTime, UtcOffset};
 
 use super::Store;
 use crate::error::Error;
@@ -48,6 +48,34 @@ impl Store {
         let now = now.to_offset(UtcOffset::UTC);
         sqlx::query!("UPDATE nights SET ended_at = ? WHERE day = ?", now, day).execute(&self.pool).await?;
         Ok(())
+    }
+
+    /// Whether there was ever a night in which the housekeeping has begun.
+    pub(crate) async fn had_night(&self) -> Result<bool, Error> {
+        let had = sqlx::query_scalar!(r#"SELECT EXISTS (SELECT 1 FROM nights) AS "had!: bool""#);
+        Ok(had.fetch_one(&self.pool).await?)
+    }
+
+    /// Whether nothing is known of the time from `since` until now although there is something from before: no run that has
+    /// ended, and no other night than this one. Then the clock may be wrong. What ended in the last day does not count,
+    /// because it went by the same clock.
+    pub(crate) async fn has_gap(&self, day: &str, since: OffsetDateTime, now: OffsetDateTime) -> Result<bool, Error> {
+        let last_day = now - Duration::days(1);
+        let has_gap = sqlx::query_scalar!(
+            r#"SELECT (EXISTS (SELECT 1 FROM runs INDEXED BY runs_by_end
+                               WHERE ended_at IS NOT NULL AND julianday(ended_at) <= julianday(?2))
+                       OR EXISTS (SELECT 1 FROM nights WHERE day <> ?1 AND julianday(ended_at) <= julianday(?2)))
+                  AND NOT EXISTS (SELECT 1 FROM runs INDEXED BY runs_by_end
+                                  WHERE ended_at IS NOT NULL AND julianday(ended_at) > julianday(?2)
+                                    AND julianday(ended_at) <= julianday(?3))
+                  AND NOT EXISTS (SELECT 1 FROM nights WHERE day <> ?1 AND julianday(ended_at) > julianday(?2)
+                                    AND julianday(ended_at) <= julianday(?4)) AS "has_gap!: bool""#,
+            day,
+            since,
+            last_day,
+            now
+        );
+        Ok(has_gap.fetch_one(&self.pool).await?)
     }
 
     /// When somebody has last written in a chat, or got the end of an answer, if that was after `since`.

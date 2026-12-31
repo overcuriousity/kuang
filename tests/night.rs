@@ -50,7 +50,7 @@ fn files(f: &Fixture) -> Files {
 
 /// Does all that is due at this time, whether it is night or not.
 async fn clean(f: &Fixture, now: OffsetDateTime) {
-    run(f, "DELETE FROM nights").await;
+    night_before(&f.store.pool, now).await;
     let job = job_with(f, "01:00-06:00", "UTC");
     for _ in 0..1000 {
         if job.next(now).await.unwrap() != Did::Something {
@@ -58,6 +58,13 @@ async fn clean(f: &Fixture, now: OffsetDateTime) {
         }
     }
     panic!("it never ends");
+}
+
+/// As if only the night before had been done, so that this one is neither the first nor after a gap.
+async fn night_before(pool: &sqlx::SqlitePool, now: OffsetDateTime) {
+    sqlx::query("DELETE FROM nights").execute(pool).await.unwrap();
+    let sql = "INSERT INTO nights (day, job, ended_at) VALUES ('before', 'pairs', ?)";
+    sqlx::query(sql).bind(now - Duration::days(1)).execute(pool).await.unwrap();
 }
 
 async fn run(f: &Fixture, sql: &str) {
@@ -428,6 +435,7 @@ async fn a_run_loses_all_or_nothing_at_once() {
     let of = chat(&f, now - Duration::days(91)).await;
     newest(&f, now).await;
     run(&f, "CREATE TRIGGER no BEFORE UPDATE OF emptied_at ON runs BEGIN SELECT RAISE(ABORT, 'no'); END").await;
+    night_before(&f.store.pool, now).await;
     job_with(&f, "01:00-06:00", "UTC").next(now).await.unwrap_err();
     let steps = format!("steps WHERE run_id = {of} AND output IS NOT NULL");
     assert_eq!((count(&f, &steps).await, count(&f, "evidence WHERE text = ''").await), (2, 0));
@@ -839,7 +847,8 @@ async fn a_night_is_done_once() {
     let f = engine().await;
     let job = job_with(&f, "01:00-06:00", "Europe/Berlin");
     let night = datetime!(2026-12-31 00:00 UTC);
-    // Nobody has been here yet, so the night before is made up at once.
+    night_before(&f.store.pool, night - Duration::days(1)).await;
+    // That is not the last one, which is made up at once, as nobody has been here yet.
     assert_eq!(job.next(night - MINUTE).await.unwrap(), Did::Something);
     assert_eq!(job.next(night - MINUTE).await.unwrap(), Did::NotBefore(night));
     assert!(!job.wants_model(night - MINUTE).await.unwrap());
@@ -850,10 +859,65 @@ async fn a_night_is_done_once() {
 }
 
 #[tokio::test]
+async fn the_first_night_of_all_is_never_made_up() {
+    let f = engine().await;
+    let job = job_with(&f, "01:00-06:00", "UTC");
+    let night = datetime!(2026-12-31 01:00 UTC);
+    let old = chat(&f, night - Duration::days(100)).await;
+    chat(&f, night - Duration::days(2)).await;
+    let kept = format!("runs WHERE id = {old} AND emptied_at IS NULL");
+    for now in [night - Duration::hours(15), night - MINUTE] {
+        assert!(!job.wants_model(now).await.unwrap());
+        assert_eq!(job.next(now).await.unwrap(), Did::NotBefore(night));
+    }
+    // Also after a start at noon of the day after, when it was off in the night.
+    let noon = night + Duration::hours(11);
+    assert_eq!(job_with(&f, "01:00-06:00", "UTC").next(noon).await.unwrap(), Did::NotBefore(night + Duration::days(1)));
+    assert_eq!((count(&f, &kept).await, count(&f, "nights").await), (1, 0));
+
+    let night = night + Duration::days(1);
+    assert!(job.wants_model(night).await.unwrap());
+    assert_eq!(job.next(night).await.unwrap(), Did::Something);
+    assert_eq!(count(&f, &kept).await, 0);
+    // From then on they are.
+    assert_eq!(job.next(noon + Duration::days(2)).await.unwrap(), Did::Something);
+}
+
+/// The clock of a machine without a battery, or of one that was off for a long time, which looks the same.
+#[tokio::test]
+async fn nothing_goes_in_the_first_night_after_a_gap_of_30_days() {
+    let (window, night) = ("01:00-06:00", datetime!(2026-12-31 01:00 UTC));
+    for (gap, is_ahead) in [(Duration::days(30) - MINUTE, false), (Duration::days(30) + MINUTE, true)] {
+        for last_was_night in [false, true] {
+            let f = engine().await;
+            let old = chat(&f, night - Duration::days(91)).await;
+            if last_was_night {
+                let sql = "INSERT INTO nights (day, job, ended_at) VALUES ('before', 'pairs', ?)";
+                insert(&f, sql, &[night - gap]).await;
+            } else {
+                chat(&f, night - gap).await;
+            }
+            // Somebody has written since, by the same clock.
+            chat(&f, night - Duration::hours(2)).await;
+            let gone = format!("runs WHERE id = {old} AND emptied_at IS NOT NULL");
+            let job = job_with(&f, window, "UTC");
+            assert!(job.wants_model(night).await.unwrap());
+            assert_eq!(job.next(night).await.unwrap(), Did::Something);
+            assert_eq!(count(&f, &gone).await == 0, is_ahead, "{gap} {last_was_night}");
+            assert_eq!(job.next(night + MINUTE).await.unwrap(), Did::NotBefore(night + Duration::days(1)));
+
+            assert_eq!(job.next(night + Duration::days(1)).await.unwrap(), Did::Something);
+            assert_eq!(count(&f, &gone).await, 1, "{gap} {last_was_night}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_night_that_was_missed_is_made_up_once_it_is_quiet() {
     let f = engine().await;
     let job = job_with(&f, "01:00-06:00", "UTC");
     let end = datetime!(2026-12-31 06:00 UTC);
+    night_before(&f.store.pool, end).await;
     chat(&f, end - MINUTE).await;
     // In the night it does not matter that somebody has just written.
     assert!(job.wants_model(end - MINUTE).await.unwrap());
@@ -884,6 +948,7 @@ async fn a_night_that_the_clocks_skip_or_repeat_is_done_once() {
     ] {
         let f = engine().await;
         let job = job_with(&f, "02:30-06:00", "Europe/Berlin");
+        night_before(&f.store.pool, now - Duration::days(1)).await;
         job.next(now - MINUTE).await.unwrap();
         assert_eq!(job.next(now - MINUTE).await.unwrap(), Did::NotBefore(now));
         assert_eq!(job.next(now).await.unwrap(), Did::Something);
@@ -896,6 +961,7 @@ async fn a_night_that_the_clocks_skip_or_repeat_is_done_once() {
 /// The server with all that runs in the background, long after its last night.
 async fn by_hand() -> App {
     let a = app_with(OcConfig::default(), |s| s.evolution.housekeeping = true).await;
+    night_before(&a.st.pool, now()).await;
     a.st.service.resume().await.unwrap();
     a
 }
@@ -930,6 +996,20 @@ async fn a_night_by_hand_does_all_that_is_due_whatever_the_clock_says() {
     a.st.service.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_night_by_hand_after_a_gap_leaves_all() {
+    let a = app_with(OcConfig::default(), |s| s.evolution.housekeeping = true).await;
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
+    let sql = "INSERT INTO nights (day, job, ended_at) VALUES ('before', 'pairs', ?)";
+    sqlx::query(sql).bind(now() - Duration::days(31)).execute(&a.st.pool).await.unwrap();
+    old_file(&a).await;
+    a.st.service.resume().await.unwrap();
+    let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
+    assert!(done.is_empty() && left.len() == 14, "{done:?} {left:?}");
+    assert_eq!(files_left(&a).await, 2);
+    a.st.service.shutdown().await;
+}
+
 /// With the checks of answers off, nobody asks.
 #[tokio::test]
 async fn an_open_question_that_nobody_asks_keeps_no_run() {
@@ -939,6 +1019,7 @@ async fn an_open_question_that_nobody_asks_keeps_no_run() {
         (s.checks.answers, s.checks.afterwards) = (false, true);
     })
     .await;
+    night_before(&a.st.pool, now()).await;
     a.st.service.resume().await.unwrap();
     let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
     old_file(&a).await;
@@ -1029,6 +1110,7 @@ async fn no_step_reads_a_whole_table() {
         ("the content of a file", "instr(heard, ?1)", "files_content"),
         ("the copy of a file", "WHERE workspace_path = ?", "files_in_workspace"),
         ("the last message", "ORDER BY julianday(ended_at) DESC LIMIT 1", "runs_full"),
+        ("the last month", "AS \"has_gap!: bool\"", "runs_by_end"),
     ];
     // The last row of each table.
     support::assert_plans(
@@ -1040,6 +1122,7 @@ async fn no_step_reads_a_whole_table() {
             "SCAN checks",
             "SCAN received USING INDEX received_new",
             "SCAN CONSTANT ROW",
+            "SCAN nights",
         ],
     )
     .await;

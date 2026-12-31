@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM nights) AS \"had!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "had!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "50949e87405e0353e8fdf31b36db115c7d2d06a1844e9b8ff12166e64fc47c3c"
+}
