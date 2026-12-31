@@ -18,7 +18,7 @@ pub(super) trait Asks: Sync {
     fn store(&self) -> &Store;
 
     /// The language model that may have to answer.
-    fn asker(&self) -> Asker<'_>;
+    fn asker(&self) -> impl Future<Output = Asker<'_>> + Send;
 
     /// Nothing if there is nothing to ask about it.
     fn evidence(&self, asking: Asking) -> impl Future<Output = Result<Option<Self::Evidence>, Error>> + Send;
@@ -54,7 +54,7 @@ pub(super) async fn ask_about(job: &impl Asks, asking: Asking, now: OffsetDateTi
         store.leave_unasked(asking).await?;
         return Ok(Did::Something);
     };
-    let asker = job.asker();
+    let asker = job.asker().await;
     // Before the request, because that may end the judge, and then nobody could say whose fault it was.
     if asking.tried {
         asker.is_there().await?;

@@ -69,7 +69,9 @@ async fn bench() -> Bench {
 
 /// Its answer to each question, by the name of that. Nothing is an answer that nobody can use.
 fn judged(request: &Value, answer: impl Fn(&str) -> Option<&'static str>) -> (std::time::Duration, Reply) {
-    let answers = request["response_format"]["json_schema"]["schema"]["properties"].as_object().unwrap();
+    let answers = request["response_format"]["json_schema"]["schema"]["properties"].as_object();
+    // Only whether it is there.
+    let Some(answers) = answers else { return (std::time::Duration::ZERO, Reply::Text("yes".into())) };
     let answers: Map<String, Value> = answers.keys().map(|name| (name.clone(), answer(name).into())).collect();
     (std::time::Duration::ZERO, Reply::Text(Value::from(answers).to_string()))
 }
@@ -454,13 +456,13 @@ async fn without_an_answer_no_skill_is_drafted_and_that_run_is_not_asked_about_a
         let mut b = bench().await;
         b.judge.follow_with(move |request| judged(request, |name| answer.filter(|_| name == "repeatable")));
         let run = b.run(SAVES[0]).await;
-        b.server.reply(Reply::Text("yes".into()));
-        assert_eq!(b.finish().await, 1, "only whether the model is there");
+        assert_eq!(b.finish().await, 0);
+        assert_eq!(b.judge.requests().len(), 2, "the questions, and whether it is there");
         assert_eq!(b.drafts().await, [("failed".to_owned(), vec![run])]);
         let expected: Vec<_> = answer.iter().map(|yes| decision("repeatable", "run", Some(run), yes)).collect();
         assert_eq!(b.decisions().await, expected);
         b.t.reopen().await;
-        assert_eq!((b.finish_at(NOW + PAUSE).await, b.judge.requests().len()), (0, 1));
+        assert_eq!((b.finish_at(NOW + PAUSE).await, b.judge.requests().len()), (0, 2));
 
         // That says nothing about others.
         b.judge.follow(|request| judged(request, |_| Some("yes")));
@@ -482,13 +484,13 @@ async fn a_judge_that_is_away_is_asked_later() {
         assert_eq!(b.drafts().await, [("trying".to_owned(), vec![run])]);
     }
     assert!(b.decisions().await.is_empty());
-    // Once for the judge and once for the steps, which were tried before.
-    b.server.reply(Reply::Text("yes".into()));
+    // For the steps, which were tried before.
     b.server.reply(Reply::Text("yes".into()));
     b.server.reply(skill(NAME, STEPS));
-    assert_eq!(b.finish_at(NOW + PAUSE * 2).await, 3);
+    assert_eq!(b.finish_at(NOW + PAUSE * 2).await, 2);
     assert_eq!(b.drafts().await, [("done".to_owned(), vec![run])]);
     assert_eq!(b.decisions().await.len(), 2);
+    assert_eq!(b.judge.requests().len(), 2, "whether it is there, and the questions");
 }
 
 #[tokio::test]
@@ -501,7 +503,6 @@ async fn runs_that_were_tried_before_an_update_are_judged_and_only_the_newest_is
         b.sql("INSERT INTO draft_runs (run_id, draft_id) VALUES (?, 1)", *run).await;
     }
     b.judge.follow(|request| judged(request, |_| None));
-    b.server.reply(Reply::Text("yes".into()));
     assert_eq!(b.job().next(NOW).await.unwrap(), Did::Something);
     assert_eq!(b.drafts().await, [("failed".to_owned(), vec![runs[2]])]);
 

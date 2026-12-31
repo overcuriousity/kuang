@@ -4,6 +4,7 @@
 //! Nothing from outside is in what the model reads: no attachment, and no answer with the outside mark. A judge then says
 //! of each fact whether it is about the owner and will last. Without an answer it is kept.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
@@ -107,7 +108,7 @@ impl Harvest {
             store.end_harvest(&stretch, Vec::new(), Harvested::default(), now).await?;
             return Ok(());
         }
-        let asker = Asker { backends, redactor, too_long: TOO_LONG };
+        let asker = Asker { backends: Cow::Borrowed(backends), redactor, too_long: TOO_LONG };
         let text = format!("{transcript}{END}");
         let tried = stretch.tried;
         let asked = Question { system: prompt, text, schema: &schema, max_tokens, tried };

@@ -47,7 +47,7 @@ impl Asks for Verdicts {
         &self.parts.store
     }
 
-    fn asker(&self) -> Asker<'_> {
+    async fn asker(&self) -> Asker<'_> {
         self.parts.engine.judging()
     }
 

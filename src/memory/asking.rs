@@ -1,6 +1,7 @@
 //! One question to the model of the role `memory` that is answered with a JSON object, and whether it was the fault of
 //! the text when it is not.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -18,7 +19,7 @@ pub(crate) const NO_ANSWER: &str = "The model gave no answer that can be used.";
 pub(crate) const LONGEST: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) struct Asker<'a> {
-    pub(crate) backends: &'a Pool,
+    pub(crate) backends: Cow<'a, Pool>,
     pub(crate) redactor: &'a Redactor,
     /// In place of the sentence of the error itself, which is about a chat.
     pub(crate) too_long: &'static str,

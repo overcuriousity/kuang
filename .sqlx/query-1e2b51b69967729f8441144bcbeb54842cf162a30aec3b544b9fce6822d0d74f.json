@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR IGNORE INTO to_weigh (loop, item)\n             SELECT CASE kind WHEN 'memory' THEN 'memories' ELSE 'skills' END,\n                    CASE kind WHEN 'memory' THEN item ELSE (SELECT skill_id FROM skill_versions WHERE id = item) END\n             FROM effects WHERE judge_1 = ?1 OR judge_2 = ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "1e2b51b69967729f8441144bcbeb54842cf162a30aec3b544b9fce6822d0d74f"
+}

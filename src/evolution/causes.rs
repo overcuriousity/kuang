@@ -63,8 +63,8 @@ impl Asks for Causes {
         &self.parts.store
     }
 
-    fn asker(&self) -> Asker<'_> {
-        self.parts.decider.asker()
+    async fn asker(&self) -> Asker<'_> {
+        self.parts.decider.asker(&[Matter::Caused]).await
     }
 
     async fn evidence(&self, asking: Asking) -> Result<Option<Followed>, Error> {

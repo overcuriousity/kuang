@@ -5,8 +5,9 @@
 //!
 //! The answers to real runs are those that were given then, so nothing of the owner is sent anywhere for this.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use time::{Duration, OffsetDateTime};
 
@@ -50,8 +51,9 @@ pub struct Judges {
     /// Nobody is asked before.
     starts: OffsetDateTime,
     planned: Planned<Vec<Step>>,
-    /// The last request that has failed. Only in memory, because after a restart it may fail once more.
-    failed: Mutex<Option<Step>>,
+    /// The last request to each judge if it has failed, the newest last. Only in memory, because after a restart it may fail
+    /// once more.
+    failed: Mutex<Vec<Step>>,
 }
 
 struct Example {
@@ -82,6 +84,12 @@ struct Step {
     model: String,
     /// The place in [`Judges::examples`].
     example: usize,
+}
+
+impl Step {
+    fn is_for(&self, voice: Voice, model: &str) -> bool {
+        self.voice == voice && self.model == model
+    }
 }
 
 impl Judges {
@@ -127,21 +135,24 @@ impl Judges {
     }
 
     /// The one that is asked first comes first.
-    fn models(&self, voice: Voice) -> Vec<&str> {
+    fn models(&self, voice: Voice) -> Vec<String> {
         if voice == Voice::Decision {
-            return self.measuring.decision_model.as_deref().into_iter().collect();
+            return self.measuring.decision_model.clone().into_iter().collect();
         }
-        let mut models: Vec<&str> = Vec::new();
+        let mut models: Vec<String> = Vec::new();
         for config in self.backends(voice).configs() {
-            if !models.contains(&config.model.as_str()) {
-                models.push(&config.model);
+            if !models.contains(&config.model) {
+                models.push(config.model.clone());
             }
         }
         models
     }
 
-    fn backends(&self, voice: Voice) -> &Pool {
-        if voice == Voice::Remembering { &self.parts.remembering } else { self.parts.engine.judging().backends }
+    fn backends(&self, voice: Voice) -> Cow<'_, Pool> {
+        match voice {
+            Voice::Remembering => Cow::Borrowed(&self.parts.remembering),
+            Voice::Decision | Voice::Checking => self.parts.engine.judging().backends,
+        }
     }
 
     /// Whether the language model decides this question: always without an active decision model, and otherwise only if
@@ -155,14 +166,20 @@ impl Judges {
 
     /// The next examples for one judge, the decision model first. None that was asked already.
     async fn batch(&self) -> Result<Vec<Step>, Error> {
-        let mut judges: Vec<(Voice, &str)> = Vec::new();
+        let mut judges: Vec<(Voice, String)> = Vec::new();
         for voice in [Voice::Decision, Voice::Checking, Voice::Remembering] {
             for model in self.models(voice) {
                 judges.push((voice, model));
             }
         }
-        for (voice, model) in judges {
-            let is_first = self.models(voice).first() == Some(&model);
+        // One that is away comes after all others, so that it does not hold them up, and the one that failed last is the last.
+        judges.sort_by_key(|(voice, model)| {
+            let failed = self.failed();
+            failed.iter().position(|step| step.is_for(*voice, model)).map_or(0, |place| place + 1)
+        });
+        for (voice, model) in &judges {
+            let voice = *voice;
+            let is_first = self.models(voice).first() == Some(model);
             let asked = self.parts.store.asked_examples(model).await?;
             let mut needed: BTreeMap<Topic, bool> = BTreeMap::new();
             let mut steps = Vec::new();
@@ -172,7 +189,7 @@ impl Judges {
                     (Voice::Decision, _) | (Voice::Checking, Topic::Check(_)) => true,
                     // Both decide it, one in chats and one in the background.
                     (Voice::Checking, Topic::Matter(matter)) => {
-                        is_asked_in_chats(matter) && !self.models(Voice::Remembering).contains(&model)
+                        is_asked_in_chats(matter) && !self.models(Voice::Remembering).contains(model)
                     }
                     (Voice::Remembering, Topic::Matter(_)) => true,
                     (Voice::Remembering, Topic::Check(_)) => false,
@@ -193,7 +210,7 @@ impl Judges {
                         continue;
                     }
                 }
-                steps.push(Step { voice, model: model.to_owned(), example: place });
+                steps.push(Step { voice, model: model.clone(), example: place });
                 if steps.len() == BATCH {
                     break;
                 }
@@ -207,16 +224,15 @@ impl Judges {
 
     /// The answer, or nothing if there is none that can be used. An error if the judge is away.
     async fn ask(&self, step: &Step) -> Result<Observation, Error> {
-        let failed = || self.failed.lock().unwrap_or_else(PoisonError::into_inner);
         let example = &self.examples[step.example];
-        let tried = failed().as_ref() == Some(step);
+        let tried = self.failed().contains(step);
         // Before the example, because that may end the judge, and then nobody could say whose fault it was.
         if tried && let Err(error) = self.probe(step).await {
-            return Err(self.away(&error));
+            return Err(self.away(step, &error));
         }
         match self.request(step, example).await {
             Ok(said) => {
-                *failed() = None;
+                self.is_back(step);
                 Ok(said)
             }
             Err(error) => {
@@ -227,16 +243,25 @@ impl Judges {
                     _ => tried || self.probe(step).await.is_ok(),
                 };
                 if !is_about_the_text {
-                    *failed() = Some(step.clone());
-                    return Err(self.away(&error));
+                    return Err(self.away(step, &error));
                 }
-                *failed() = None;
+                self.is_back(step);
                 Ok(Observation { said: None, probability: None, truth: example.is_yes() })
             }
         }
     }
 
-    fn away(&self, error: &LlmError) -> Error {
+    fn failed(&self) -> MutexGuard<'_, Vec<Step>> {
+        self.failed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_back(&self, Step { voice, model, .. }: &Step) {
+        self.failed().retain(|other| !other.is_for(*voice, model));
+    }
+
+    fn away(&self, step: &Step, error: &LlmError) -> Error {
+        self.is_back(step);
+        self.failed().push(step.clone());
         Error::Endpoint(self.parts.engine.redactor().clean(&error.to_string()))
     }
 
@@ -246,7 +271,7 @@ impl Judges {
             let evidence = Evidence::read("Nothing was said.");
             return self.parts.engine.judges().ask_decision_alone(&evidence, Question::EmptyPromise).await.map(|_| ());
         }
-        let backends = &self.backends(*voice).only(model);
+        let backends = Cow::Owned(self.backends(*voice).only(model));
         let asker = Asker { backends, redactor: self.parts.engine.redactor(), too_long: "" };
         // The reason stands in the log of the pool.
         asker.is_there().await.map_err(|_| LlmError::Unreachable)

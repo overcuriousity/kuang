@@ -2,6 +2,7 @@
 //!
 //! A model says what that is, and code keeps only what holds for the result that there was and not for an empty one.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -338,8 +339,8 @@ impl Asks for Cases {
         &self.parts.store
     }
 
-    fn asker(&self) -> Asker<'_> {
-        Asker { backends: &self.parts.backends, redactor: &self.parts.redactor, too_long: TOO_LONG }
+    async fn asker(&self) -> Asker<'_> {
+        Asker { backends: Cow::Borrowed(&self.parts.backends), redactor: &self.parts.redactor, too_long: TOO_LONG }
     }
 
     async fn evidence(&self, asking: Asking) -> Result<Option<Work>, Error> {
@@ -354,7 +355,7 @@ impl Asks for Cases {
         let text = fitted(&work.evidence(redactor), backends, taken, max_tokens);
         // Whether the model is there was found out already if this has failed before.
         let question = Question { system: prompt, text, schema: &schema, max_tokens, tried: false };
-        let (object, failure) = match self.asker().ask(question).await? {
+        let (object, failure) = match self.asker().await.ask(question).await? {
             Ok(answer) => (answer.object, None),
             Err(failure) => (None, Some(failure.error)),
         };

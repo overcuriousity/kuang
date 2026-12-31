@@ -3,6 +3,7 @@
 //!
 //! Nothing is looked for in the texts to refuse a merge: both originals are kept, and each merge can be undone.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -105,7 +106,7 @@ impl Merges {
         let [one, other] = [&first, &second].map(|memory| json!(readable(&redactor.clean_hidden(&memory.content))));
         // The mark of what is from outside is with the memory, so what looks like one in its text is none.
         let facts = without_marks(&format!("First: {one}\nSecond: {other}"));
-        let asker = Asker { backends, redactor, too_long: TOO_LONG };
+        let asker = Asker { backends: Cow::Borrowed(backends), redactor, too_long: TOO_LONG };
         // Before the texts, because these may end the server, and then nobody could say whose fault it was.
         if tried {
             asker.is_there().await?;

@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
 use kuang::checks::{Asked, Matter};
-use kuang::config::{DecisionFormat, DecisionSettings, Settings};
+use kuang::config::{DecisionFormat, DecisionSettings, LeaveOut, Settings};
 use kuang::eval::checks::{matters, starters};
+use kuang::evolution::effects::{EffectParts, Effects};
 use kuang::evolution::loops::judges::{Judges, JudgesParts};
 use kuang::evolution::loops::memories::Memories;
 use kuang::evolution::odds::Rates;
@@ -19,7 +20,8 @@ use kuang::memory::librarian::{Did, Job};
 use kuang::service::learned::Touched;
 use kuang::store::changes::{Area, Source, Undone, What};
 use kuang::store::memories::{Added, MemoryState, NewMemory};
-use kuang::store::{CheckAnswer, Question, Verdict, VerdictSource};
+use kuang::store::{CheckAnswer, Question, Role, RunStatus, Verdict, VerdictSource};
+use kuang::tools::redact::Redactor;
 use serde_json::{Map, Value, json};
 use support::engine::{Fixture, engine_with};
 use support::model_server::{ModelServer, Reply};
@@ -110,8 +112,13 @@ impl Judge {
             }
             let answer = |yes: bool, one: &Known| if yes { one.4[0].clone() } else { one.3.clone() };
             let said = found.map(|one| answer(way == Way::Yes, one)).filter(|_| way != Way::Nothing);
+            // What it says of a real run.
+            let is_real = found.is_none() && (name.starts_with("relied") || name.starts_with("misled"));
             let said = said.or_else(|| (way == Way::Yes).then(|| "yes".to_owned()));
-            let reply = if is_decision {
+            let reply = if is_real && !is_decision && way == Way::Right {
+                let all = of.as_object().unwrap().keys().map(|name| (name.clone(), json!("yes")));
+                Reply::Text(Value::Object(all.collect()).to_string())
+            } else if is_decision {
                 let answer = match (&said, found) {
                     (None, _) => json!({"type": "refusal"}),
                     (Some(said), Some(one)) if one.4 != ["yes", "no"] => {
@@ -207,6 +214,13 @@ async fn measure(f: &Fixture) -> usize {
 async fn wording(f: &Fixture, question: &str) -> String {
     let sql = "SELECT wording FROM observations WHERE question = ? ORDER BY id DESC LIMIT 1";
     sqlx::query_scalar(sql).bind(question).fetch_one(&f.store.pool).await.unwrap()
+}
+
+/// As it is before anybody was asked.
+async fn wording_now(f: &Fixture, matter: Matter) -> String {
+    let backends = Pool::new(vec![Arc::new(NamedBackend::new(&f.settings.backends[0]).unwrap())]);
+    let decider = support::decider(&f.settings, backends, f.place.workspace.parent().unwrap(), &f.store.store);
+    decider.wording(matter).to_owned()
 }
 
 async fn rates(f: &Fixture, judge: &str, question: &str) -> (f64, f64) {
@@ -407,9 +421,10 @@ async fn a_judge_that_is_away_is_waited_for_and_an_answer_of_no_use_is_not_asked
     decision.is(Way::Nothing);
     measure(&f).await;
     let asked = decision.server.requests().len();
-    assert_eq!(count(&f, "SELECT COUNT(*) FROM observations WHERE said IS NOT NULL").await, 0);
-    // Nothing is known of it, so what is assumed counts.
-    assert_eq!(rates(&f, DECISION, "answered").await, (Rates::ASSUMED.accepts_good, Rates::ASSUMED.catches_bad));
+    let usable = "SELECT COUNT(*) FROM observations WHERE judge = 'kev-4b' AND said IS NOT NULL";
+    assert_eq!(count(&f, usable).await, 0);
+    // One that has nothing to say is of no use either, and nothing waits for it.
+    assert!(is_poor(&f, "answered").await && is_poor(&f, "planted").await);
     decision.is(Way::Right);
     assert_eq!(measure(&f).await, 0);
     assert_eq!(decision.server.requests().len(), asked);
@@ -877,6 +892,131 @@ async fn what_a_judge_that_is_not_measured_yet_says_of_a_memory_moves_no_loop() 
     assert_eq!(state(&f, memory).await, MemoryState::Deleted);
 }
 
+/// With a second language model behind the first one.
+fn second(settings: &mut Settings, url: Option<url::Url>) {
+    settings.decision = None;
+    settings.checks.afterwards = true;
+    let mut other = settings.backends[0].clone();
+    (other.name, other.model) = ("other".into(), "m2".into());
+    other.base_url = url.or(other.base_url);
+    settings.backends.push(other);
+    settings.roles.base.push("other".into());
+}
+
+/// Asks what this memory did in runs that have ended.
+fn effects(f: &Fixture) -> Effects {
+    let backends = Pool::new(f.settings.backends.iter().map(|one| Arc::new(NamedBackend::new(one).unwrap())).collect());
+    let decider = support::decider(&f.settings, backends, f.place.workspace.parent().unwrap(), &f.store.store);
+    let (store, redactor) = (f.store.store.clone(), Redactor::new(Vec::<String>::new()));
+    Effects::new(EffectParts { store, decider, redactor, owner: f.settings.owner.clone() })
+}
+
+/// A run that was given the memory and has missed its aim.
+async fn misled(f: &Fixture, memory: i64) -> i64 {
+    let (store, pool) = (&f.store.store, &f.store.pool);
+    let run = store.enqueue(f.thread, support::message(Role::User, "Where do I live?")).await.unwrap().id;
+    store.set_status(run, RunStatus::Running).await.unwrap();
+    store.look_up(run, &[memory], &[], LeaveOut::NOTHING).await.unwrap();
+    let sql = "INSERT INTO messages (thread_id, run_id, role, content, created_at) VALUES (?, ?, 'assistant', 'On a boat.', ?)";
+    sqlx::query(sql).bind(f.thread).bind(run).bind(now()).execute(pool).await.unwrap();
+    assert!(store.end_run(run, RunStatus::Done, None).await.unwrap());
+    rate(f, run, VerdictSource::Owner, Verdict::NotMet).await;
+    run
+}
+
+async fn is_poor_at_memories(f: &Fixture) {
+    let sql = "UPDATE judge_rates SET is_poor = 1 WHERE judge = 'm' AND question IN ('relied','misled')";
+    assert_eq!(sqlx::query(sql).execute(&f.store.pool).await.unwrap().rows_affected(), 2);
+}
+
+/// From its first answer over the examples to what the loop does.
+#[tokio::test]
+async fn a_second_language_model_that_has_answered_about_memories_is_measured_and_its_answers_count_then() {
+    let (f, ..) = judged(Way::Right, Way::Right, |settings| second(settings, None)).await;
+    measuring_is_on(&f).await;
+    measure(&f).await;
+    is_poor_at_memories(&f).await;
+    let memory = boat(&f).await;
+    for _ in 0..6 {
+        misled(&f, memory).await;
+    }
+    let job = effects(&f);
+    while job.next(now()).await.unwrap() == Did::Something {}
+    assert_eq!(count(&f, "SELECT COUNT(*) FROM effects WHERE judge LIKE 'm2 %, m2 %' AND misled").await, 6);
+    // And of a skill, whose judge gives one answer.
+    let caused = wording_now(&f, Matter::Caused).await;
+    for sql in [
+        "INSERT INTO skills (id, name, state, created_at) VALUES (7, 's', 'active', '')",
+        "INSERT INTO skill_versions (id, skill_id, version, summary, documentation, state, source, created_at)
+         VALUES (70, 7, 1, '', '', 'approved', 'chat', '')",
+    ] {
+        sqlx::query(sql).execute(&f.store.pool).await.unwrap();
+    }
+    let sql = "INSERT INTO effects (run_id, kind, item, relied, misled, judge)
+               SELECT MAX(id), 'skill', 70, 1, 1, 'm2 ' || ? FROM runs";
+    sqlx::query(sql).bind(caused).execute(&f.store.pool).await.unwrap();
+    weigh(&f).await;
+    assert_eq!(state(&f, memory).await, MemoryState::Active);
+
+    measure(&f).await;
+    for question in ["relied", "misled", "caused"] {
+        assert_eq!(rates(&f, "m2", question).await, (1.0, 1.0), "{question}");
+    }
+    assert_eq!(count(&f, "SELECT COUNT(DISTINCT question) FROM observations WHERE judge = 'm2'").await, 3);
+    // Without another run.
+    weigh(&f).await;
+    assert_eq!(state(&f, memory).await, MemoryState::Deleted);
+    assert_eq!(count(&f, "SELECT COUNT(*) FROM to_weigh WHERE loop = 'skills' AND item = 7").await, 1);
+}
+
+/// The first one is there, but the question does not go to it.
+#[tokio::test]
+async fn a_judge_that_is_away_costs_no_try_if_only_a_poor_one_is_there() {
+    let away = Judge::start(Way::Right).await;
+    let url = away.server.url();
+    let (f, ..) = judged(Way::Right, Way::Right, |settings| second(settings, Some(url))).await;
+    measure(&f).await;
+    is_poor_at_memories(&f).await;
+    let memory = boat(&f).await;
+    misled(&f, memory).await;
+    away.is(Way::Broken);
+    let job = effects(&f);
+    let tries = "SELECT SUM(tries) FROM asked_runs WHERE topic = 'used'";
+    for _ in 0..4 {
+        assert!(job.next(now()).await.is_err());
+        assert_eq!(count(&f, tries).await, 0);
+    }
+    away.is(Way::Right);
+    assert_eq!(job.next(now()).await.unwrap(), Did::Something);
+    assert_eq!(count(&f, "SELECT COUNT(*) FROM effects").await, 1);
+}
+
+#[tokio::test]
+async fn while_one_judge_is_away_the_others_are_measured_and_then_it_is_its_turn() {
+    let (away, there) = (Judge::start(Way::Broken).await, Judge::start(Way::Right).await);
+    let (away_url, url) = (away.server.url(), there.server.url());
+    let (f, ..) = judged(Way::Right, Way::Right, |settings| {
+        second(settings, Some(url));
+        settings.backends[0].base_url = Some(away_url);
+    })
+    .await;
+    let sql = "INSERT INTO decisions (question, wording, about, item, judge, kind, answer, created_at)
+               VALUES ('planted', ?, 'memory', 1, 'm2', 'language', 'no', ?)";
+    let wording = wording_now(&f, Matter::Planted).await;
+    sqlx::query(sql).bind(wording).bind(now()).execute(&f.store.pool).await.unwrap();
+    let job = job(&f);
+    let mut failures = 0;
+    for _ in 0..8 {
+        failures += usize::from(job.next(now()).await.is_err());
+    }
+    assert_eq!(rates(&f, "m2", "planted").await, (1.0, 1.0));
+    // It is tried again whenever nothing else is left.
+    assert!(failures > 3 && failures < 8, "{failures}");
+    away.is(Way::Right);
+    while job.next(now()).await.unwrap() == Did::Something {}
+    assert_eq!(rates(&f, "m", "planted").await, (1.0, 1.0));
+}
+
 #[tokio::test]
 async fn if_the_first_language_model_is_poor_the_second_one_is_asked() {
     let (f, _, language) = judged(Way::Right, Way::Right, |settings| {
@@ -1111,6 +1251,24 @@ async fn how_often_an_answer_was_given_is_counted_in_the_newest_checks_of_the_ow
     assert!((catches - expected).abs() < 1e-9, "{catches}");
 }
 
+/// The checks are those of somebody else then, so nobody knows how often each answer was given.
+#[tokio::test]
+async fn after_another_owner_is_set_the_marks_count_nothing_and_the_measuring_goes_on() {
+    let (mut f, ..) = judged(Way::Right, Way::Right, |_| {}).await;
+    measure(&f).await;
+    let (yes, no) = (checked(&f, true, 5).await, checked(&f, false, 5).await);
+    mark(&f, &yes, CheckAnswer::No).await;
+    mark(&f, &no, CheckAnswer::No).await;
+    measure(&f).await;
+    f.user_named("bob").await;
+    f.restart(|settings| {
+        settings.owner = "bob".into();
+        settings.decision.as_mut().unwrap().thresholds.insert("claimed_task".into(), 0.4);
+    });
+    measure(&f).await;
+    assert_eq!(rates(&f, DECISION, "claimed_task").await, (1.0, 1.0));
+}
+
 #[tokio::test]
 async fn no_round_reads_all_runs() {
     let queries = [
@@ -1118,7 +1276,12 @@ async fn no_round_reads_all_runs() {
         ("of a run", "DELETE FROM observations WHERE run_id", "SEARCH observations USING"),
         ("its checks", "c.language_answer AS \"language_answer: CheckAnswer\", c.decision_model", "SEARCH s USING"),
         ("how often each answer was given", "INDEXED BY checks_given", "INDEX checks_given (question=? AND wording=?"),
-        ("whether it has answered", "SELECT EXISTS (SELECT 1 FROM decisions WHERE judge = ?1", "INDEX decisions_judge"),
+        (
+            "whether it has answered",
+            "SELECT EXISTS (SELECT 1 FROM decisions WHERE judge = ?1",
+            "INDEX effects_judge_2 (judge_2=?)",
+        ),
+        ("what it has said of memories", "FROM effects WHERE judge_1 = ?1", "INDEX effects_judge_1 (judge_1=?)"),
         ("what it has read", "source = 'follow_up' AND judge = ?", "INDEX verdicts_followed (judge=?)"),
         ("its decisions", "question IN ('answered','follow_up')", "decisions"),
     ];

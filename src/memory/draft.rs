@@ -4,6 +4,7 @@
 //! The steps can have anything in them, also from outside, and what is written is in use at once. So it is judged too if
 //! one of the runs had a text from outside in view.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -219,7 +220,7 @@ impl Drafts {
     }
 
     fn asker(&self) -> Asker<'_> {
-        Asker { backends: &self.parts.backends, redactor: &self.parts.redactor, too_long: TOO_LONG }
+        Asker { backends: Cow::Borrowed(&self.parts.backends), redactor: &self.parts.redactor, too_long: TOO_LONG }
     }
 
     /// Whether judges say that a skill is to be drafted from the newest run. Otherwise it is noted that none is, also
@@ -229,13 +230,14 @@ impl Drafts {
         let DraftParts { store, decider, redactor, .. } = &self.parts;
         let Some(newest) = group.newest().cloned() else { return Ok(false) };
         let tried = group.draft.is_some();
+        let asked_first = [Matter::Repeatable, Matter::NewSkill];
         // Before the steps, because these may end the server, and then nobody could say whose fault it was.
         if tried {
-            self.asker().is_there().await?;
+            decider.asker(&asked_first).await.is_there().await?;
         }
         let (known, earlier) = (self.skills_near(&newest).await?, self.earlier(&newest, now).await?);
         let evidence = work(&known, &newest.aim, &earlier, &self.calls(newest.run).await?, redactor);
-        let asked = [Matter::Repeatable, Matter::NewSkill].map(|matter| Asked { matter, about: "" });
+        let asked = asked_first.map(|matter| Asked { matter, about: "" });
         let answers = decider.ask(&evidence, &asked, LONGEST).await;
         let judged: Vec<Judged> = answers.into_iter().flatten().map(|decided| decider.judged(decided)).collect();
         let is_no = judged.iter().any(|judged| !judged.decided.is_yes());
@@ -250,7 +252,7 @@ impl Drafts {
                 return Ok(false);
             }
             // A model that is away has not been asked.
-            self.asker().is_there().await?;
+            decider.asker(&asked_first).await.is_there().await?;
         }
         group.judged = judged;
         store.skip_draft(group, now + started.elapsed()).await?;

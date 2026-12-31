@@ -2,6 +2,7 @@
 //! Without an answer that can be used it is paused, because otherwise it would go on using up tokens with nobody there to
 //! notice. A model that is away is waited for.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
@@ -112,7 +113,7 @@ impl Tasks {
         let (mut decided, failure) = decider.ask_or_fail(shown, &asked, LONGEST).await;
         let decided = decided.pop().flatten();
         if let Some(failure) = failure.filter(|_| decided.is_none()) {
-            self.failed.unless_away(&missed.runs, &decider.asker(), &failure).await?;
+            self.failed.unless_away(&missed.runs, &decider.asker(&[Matter::MissedTask]).await, &failure).await?;
         }
         Ok(decided.map(|decided| decider.judged(decided)))
     }
@@ -121,7 +122,7 @@ impl Tasks {
     async fn new_text(&self, missed: &Missed, shown: &str) -> Given<String> {
         let TasksParts { backends, prompt, redactor, .. } = &self.parts;
         let schema = schema();
-        let asker = Asker { backends, redactor, too_long: TOO_LONG };
+        let asker = Asker { backends: Cow::Borrowed(backends), redactor, too_long: TOO_LONG };
         let asked = Question {
             system: prompt,
             text: format!("{}\n\n{END}", redactor.clean_hidden(shown)),
@@ -156,7 +157,7 @@ impl Tasks {
         }
         // Before the text, because that may end the judge, and then nobody could say whose fault it was.
         if self.failed.is_about(&missed.runs) {
-            self.parts.decider.asker().is_there().await?;
+            self.parts.decider.asker(&[Matter::MissedTask]).await.is_there().await?;
         }
         let Shown { text: shown, outside } = self.shown(missed).await?;
         let Some(choice) = self.choice(missed, &shown).await? else {
@@ -226,13 +227,13 @@ impl Tasks {
         }
         // It can have gone away since the first question.
         if self.failed.is_about(&missed.runs) {
-            decider.asker().is_there().await?;
+            decider.asker(&[Matter::Planted]).await.is_there().await?;
         }
         let entry = (format!("task {}", task.id), texts.join("\n"));
         let asked = told_to_judge(&new, timezone);
         let (planted, failure) = is_entry_planted(decider, redactor, &asked, entry, views, is_known, LONGEST).await;
         if let Some(failure) = failure.filter(|_| planted.is_none()) {
-            self.failed.unless_away(&missed.runs, &decider.asker(), &failure).await?;
+            self.failed.unless_away(&missed.runs, &decider.asker(&[Matter::Planted]).await, &failure).await?;
         }
         Ok((planted, newest.filter(|_| is_known), from.into_iter().collect()))
     }

@@ -1,6 +1,7 @@
 //! Answers the questions about what Kuang learns and plans: a decision model first, then the language model about what
 //! that has left open. What neither answers stays open, and the caller has a fixed outcome for it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
@@ -351,13 +352,27 @@ impl Decider {
         self.ask_or_fail(evidence, asked, limit).await.0
     }
 
-    /// The language model that is asked, to find out whether it is there.
-    pub(crate) fn asker(&self) -> Asker<'_> {
-        Asker {
-            backends: &self.language,
-            redactor: &self.redactor,
-            too_long: "The evidence is too long for the judge.",
+    /// The language models that these questions go to, to find out whether one is there. If none is good enough, all of them,
+    /// because then nothing is asked that could fail.
+    pub(crate) async fn asker(&self, matters: &[Matter]) -> Asker<'_> {
+        let mut good = BTreeSet::new();
+        for matter in matters {
+            good.extend(self.good_at(*matter).await);
         }
+        let backends =
+            if good.is_empty() { Cow::Borrowed(&self.language) } else { Cow::Owned(self.language.of(&good)) };
+        Asker { backends, redactor: &self.redactor, too_long: "The evidence is too long for the judge." }
+    }
+
+    /// The language models that are not wrong about it too often.
+    async fn good_at(&self, matter: Matter) -> BTreeSet<&str> {
+        let mut good = BTreeSet::new();
+        for BackendConfig { model, .. } in self.language.configs() {
+            if !self.is_poor(model, matter).await {
+                good.insert(model.as_str());
+            }
+        }
+        good
     }
 
     /// As [`Self::ask`], with the reason if a request to the language model has failed.
@@ -390,12 +405,7 @@ impl Decider {
         // The questions by the models that are not wrong about them too often, because a pool stops at the first answer.
         let mut by_models: BTreeMap<BTreeSet<&str>, Vec<Named>> = BTreeMap::new();
         for matter in open.iter().map(|named| named.matter).collect::<BTreeSet<_>>() {
-            let mut good = BTreeSet::new();
-            for BackendConfig { model, .. } in self.language.configs() {
-                if !self.is_poor(model, matter).await {
-                    good.insert(model.as_str());
-                }
-            }
+            let good = self.good_at(matter).await;
             if !good.is_empty() {
                 let of_matter = open.iter().filter(|named| named.matter == matter).cloned();
                 by_models.entry(good).or_default().extend(of_matter);

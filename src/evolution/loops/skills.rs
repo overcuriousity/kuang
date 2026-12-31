@@ -1,6 +1,7 @@
 //! Acts when the version of a skill that is in use fails too often: an earlier one that did better is used again, or a
 //! model revises it, and after two revisions that did not help the skill is suspended until it gets another version.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::Failed;
-use crate::checks::{Decider, Worked, calls, fitted, own_words, revising};
+use crate::checks::{Decider, Matter, Worked, calls, fitted, own_words, revising};
 use crate::error::Error;
 use crate::evolution::asking::answered;
 use crate::evolution::causes::{asked_of, whole};
@@ -92,7 +93,7 @@ impl Skills {
         let max_tokens = backends.longest_answer(MAX_TOKENS);
         let taken = estimate(prompt) + estimate(&schema.to_string()) + FRAME;
         let text = fitted(&evidence, backends, taken, max_tokens);
-        let asker = Asker { backends, redactor, too_long: TOO_LONG };
+        let asker = Asker { backends: Cow::Borrowed(backends), redactor, too_long: TOO_LONG };
         let asked = Question { system: prompt, text, schema: &schema, max_tokens, tried: self.failed.is_about(key) };
         let object = match asker.ask(asked).await? {
             Ok(answer) => answer.object,
@@ -162,13 +163,13 @@ impl Skills {
         }
         // It can have gone away since the revision was asked for.
         if self.failed.is_about(key) {
-            decider.asker().is_there().await?;
+            decider.asker(&[Matter::Planted]).await.is_there().await?;
         }
         let entry = (format!("skill {}", skill.name), whole(&skill.name, version));
         let judged = is_entry_planted(decider, redactor, &text.whole(), entry, views, is_known, LONGEST).await;
         let (planted, failure) = judged;
         if let Some(failure) = failure.filter(|_| planted.is_none()) {
-            self.failed.unless_away(key, &decider.asker(), &failure).await?;
+            self.failed.unless_away(key, &decider.asker(&[Matter::Planted]).await, &failure).await?;
         }
         Ok(planted)
     }

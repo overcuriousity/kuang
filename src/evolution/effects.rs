@@ -54,8 +54,8 @@ impl Asks for Effects {
         &self.parts.store
     }
 
-    fn asker(&self) -> Asker<'_> {
-        self.parts.decider.asker()
+    async fn asker(&self) -> Asker<'_> {
+        self.parts.decider.asker(&[Matter::Relied, Matter::Misled]).await
     }
 
     async fn evidence(&self, asking: Asking) -> Result<Option<Used>, Error> {

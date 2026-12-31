@@ -1,6 +1,7 @@
 //! What happens to an answer before its run ends: whether it claims what did not happen, whether it was given before,
 //! whether that of a worker reaches the objective, and the one correction that can follow.
 
+use std::borrow::Cow;
 use std::time::Instant;
 
 use serde_json::json;
@@ -157,7 +158,7 @@ impl Engine {
 
     /// Asks one question about a run that has ended.
     pub(crate) async fn judge(&self, evidence: &Evidence, question: Question) -> Judgement {
-        self.parts.judges.judge(evidence, &[question], self.judging().backends).await
+        self.parts.judges.judge(evidence, &[question], &self.judging().backends).await
     }
 
     pub(crate) fn judges(&self) -> &Judges {
@@ -168,7 +169,11 @@ impl Engine {
     pub(crate) fn judging(&self) -> asking::Asker<'_> {
         let EngineParts { judging, base, redactor, .. } = &self.parts;
         let backends = if judging.is_empty() { base } else { judging };
-        asking::Asker { backends, redactor, too_long: "The evidence is too long for the judge." }
+        asking::Asker {
+            backends: Cow::Borrowed(backends),
+            redactor,
+            too_long: "The evidence is too long for the judge.",
+        }
     }
 
     async fn facts(&self, run: &Run, scope: &Scope, conversation: &Conversation) -> Result<Option<Facts>, Error> {

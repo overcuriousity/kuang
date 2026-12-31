@@ -85,7 +85,16 @@ fn with_bundled(bundled: Option<&[Observation]>, real: &[Weighed], share: impl F
         let real: Vec<Weighed> = real.iter().copied().filter(|(one, _)| is_of(one)).collect();
         let share = share(u32::try_from(real.len()).unwrap_or(u32::MAX));
         if share > 0 {
-            let bundled: Vec<Observation> = bundled?.iter().copied().filter(is_of).collect();
+            let mut bundled: Vec<Observation> = bundled?.iter().copied().filter(|one| one.truth == truth).collect();
+            if bundled.iter().any(is_of) {
+                bundled.retain(is_of);
+            } else {
+                // A judge without any answer of use is as good as one that is always wrong. If it were left open, whatever
+                // waits until it is measured would wait for ever.
+                for one in &mut bundled {
+                    one.said = Some(!truth);
+                }
+            }
             if bundled.is_empty() {
                 return None;
             }
@@ -163,9 +172,28 @@ mod tests {
     fn nothing_is_known_before_all_examples_were_asked_unless_there_are_enough_real_ones_each_way() {
         assert_eq!(rates(None, &many(0.9, true, 200)), None);
         assert_eq!(rates(None, &[many(0.9, true, 30), many(0.9, false, 30)].concat()), Some((1.0, 0.0)));
-        // It gave no answer of use to any.
-        let unusable = Observation { said: None, probability: None, truth: true };
-        assert_eq!(rates(Some(&[unusable, one(0.1, false)]), &[]), None);
+        assert_eq!(rates(Some(&[one(0.1, false)]), &[]), None, "there are none of the other kind");
+    }
+
+    /// Or whatever waits until it is measured would wait for ever.
+    #[test]
+    fn a_judge_without_any_answer_of_use_to_one_kind_is_poor_until_it_has_some() {
+        let unusable = |truth, count| vec![Observation { said: None, probability: None, truth }; count];
+        let tally = |bundled: &[Observation], real: &[Observation]| {
+            Tally::of(&weighed(Some(bundled), &alike(real)).unwrap(), None)
+        };
+        let none_of_good = [unusable(true, 5), many(0.1, false, 5)].concat();
+        for bundled in [
+            &none_of_good,
+            &[many(0.9, true, 5), unusable(false, 5)].concat(),
+            &[unusable(true, 5), unusable(false, 5)].concat(),
+        ] {
+            assert!(tally(bundled, &[]).is_poor(false));
+        }
+        assert!(!tally(&none_of_good, &many(0.9, true, 25)).is_poor(true));
+        // One is enough to go by the others.
+        let some = [unusable(true, 4), many(0.9, true, 1), many(0.1, false, 5)].concat();
+        assert_eq!(rates(Some(&some), &[]), Some((1.0, 1.0)));
     }
 
     #[test]

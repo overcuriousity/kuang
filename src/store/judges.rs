@@ -121,13 +121,17 @@ impl Store {
 
     /// Whether this model has ever given an answer to it that could count.
     pub(crate) async fn has_answered(&self, judge: &str, question: &str, wording: &str) -> Result<bool, Error> {
+        let name = format!("{judge} {wording}");
         Ok(sqlx::query_scalar!(
             r#"SELECT EXISTS (SELECT 1 FROM decisions WHERE judge = ?1 AND question = ?2 AND wording = ?3)
                    OR EXISTS (SELECT 1 FROM checks WHERE model = ?1 AND question = ?2 AND wording = ?3)
+                   OR EXISTS (SELECT 1 FROM effects WHERE judge_1 = ?4)
+                   OR EXISTS (SELECT 1 FROM effects WHERE judge_2 = ?4)
                  AS "has!: bool""#,
             judge,
             question,
-            wording
+            wording,
+            name
         )
         .fetch_one(&self.pool)
         .await?)
@@ -486,6 +490,10 @@ async fn weights_of_marks(
     );
     let given = given.fetch_one(db).await?;
     let given = [given.no, given.yes].map(|given| given as usize);
+    // The marks were on the checks of somebody who was the owner then.
+    if given == [0, 0] {
+        return Ok(None);
+    }
     if given.iter().zip(marked).any(|(given, marked)| marked < (*given).min(JUDGE_MARKED_EACH as usize)) {
         return Ok(None);
     }
@@ -583,8 +591,19 @@ async fn count(db: &mut SqliteConnection, of: &Asked, measuring: &Measuring, now
     )
     .execute(&mut *db)
     .await?;
+    let name = format!("{judge} {wording}");
+    if was_poor != Some(is_poor) {
+        sqlx::query!(
+            "INSERT OR IGNORE INTO to_weigh (loop, item)
+             SELECT CASE kind WHEN 'memory' THEN 'memories' ELSE 'skills' END,
+                    CASE kind WHEN 'memory' THEN item ELSE (SELECT skill_id FROM skill_versions WHERE id = item) END
+             FROM effects WHERE judge_1 = ?1 OR judge_2 = ?1",
+            name
+        )
+        .execute(&mut *db)
+        .await?;
+    }
     if question == Question::FollowUp.as_str() && was_poor != Some(is_poor) {
-        let name = format!("{judge} {wording}");
         sqlx::query!(
             "INSERT OR IGNORE INTO to_weigh (loop, item)
              SELECT 'judges', run_id FROM verdicts WHERE source = 'follow_up' AND judge = ?",
