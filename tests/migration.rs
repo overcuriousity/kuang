@@ -444,6 +444,7 @@ async fn every_reference_names_a_table_that_is_there() {
         ("skills", "version_id", "skill_versions"),
         ("steps", "run_id", "runs"),
         ("summaries", "thread_id", "threads"),
+        ("task_texts", "task_id", "tasks"),
         ("tasks", "asked_run", "runs"),
         ("tasks", "content_run", "runs"),
         ("tasks", "prompt_run", "runs"),
