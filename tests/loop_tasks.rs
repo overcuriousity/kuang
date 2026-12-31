@@ -11,6 +11,7 @@ use kuang::background::schedule::Schedule;
 use kuang::evolution::loops::tasks::{Tasks, TasksParts};
 use kuang::llm::{NamedBackend, Pool};
 use kuang::memory::librarian::{Did, Job};
+use kuang::memory::unjudged::{Unjudged, UnjudgedParts};
 use kuang::store::changes::{Area, Source, Undone, What};
 use kuang::store::{Added, NewTask, Task, TaskChange, TaskMode, TaskStatus, Verdict, VerdictSource};
 use kuang::tools::path::Event;
@@ -26,6 +27,9 @@ const NEW: &str = "Summarise the file notes.md.";
 fn now() -> OffsetDateTime {
     OffsetDateTime::now_utc()
 }
+
+/// In place of what the model says: it answers with an error.
+const AWAY: &str = "away";
 
 /// What the model says by the name of what it is asked for. It gives nothing for what is not here.
 type Says = Arc<Mutex<Map<String, Value>>>;
@@ -43,8 +47,14 @@ impl Loop {
         let says = Says::new(Mutex::new(says.as_object().unwrap().clone()));
         let answers = says.clone();
         model.follow_with(move |request| {
-            let asked = request["response_format"]["json_schema"]["schema"]["properties"].as_object().unwrap();
             let said = answers.lock().unwrap();
+            let asked = &request["response_format"]["json_schema"]["schema"]["properties"];
+            // The small request that finds out whether the model is there at all has no form.
+            let asked =
+                asked.as_object().cloned().unwrap_or_else(|| Map::from_iter([("probe".to_owned(), Value::Null)]));
+            if asked.keys().any(|name| said.get(name).is_some_and(|said| *said == AWAY)) {
+                return (StdDuration::ZERO, Reply::Status(500, "{}".into()));
+            }
             let given: Map<_, _> =
                 asked.keys().filter_map(|name| Some((name.clone(), said.get(name)?.clone()))).collect();
             (StdDuration::ZERO, Reply::Text(Value::from(given).to_string()))
@@ -227,7 +237,7 @@ async fn a_rewritten_task_keeps_all_but_its_text_and_undo_brings_that_back() {
     store.judge_run(last, VerdictSource::Owner, Some(Verdict::Blocked), None, None, now()).await.unwrap();
     l.missed(task, 2).await;
     assert_eq!((l.finish().await, l.told().await.len()), (0, 1));
-    // The owner did not want that text, so there is no other way left.
+    // The task has had that text, so there is no other way left.
     l.missed(task, 1).await;
     assert_eq!(l.finish().await, 1);
     let after = l.task(task).await;
@@ -251,7 +261,7 @@ async fn a_task_is_paused_and_told_once_until_the_owner_undoes_that() {
     l.missed(task, 3).await;
     assert_eq!(l.finish().await, 1);
     let paused = l.task(task).await;
-    let why = "it missed its aim 3 times in a row";
+    let why = "it missed its aim 3 times in a row, and a judge sees no way to reach it";
     assert_eq!((paused.status, paused.reason.as_deref()), (TaskStatus::Paused, Some(why)));
     let change = l.f.store.store.changes_in(Area::Tasks, 5, None).await.unwrap().remove(0);
     assert_eq!((change.what, change.by), (What::Rejected, Source::Regulator));
@@ -275,13 +285,16 @@ async fn a_task_is_paused_and_told_once_until_the_owner_undoes_that() {
 }
 
 #[tokio::test]
-async fn without_an_answer_or_a_text_of_use_it_is_paused() {
-    for says in [
-        json!({}),
-        json!({"missed_task": "perhaps"}),
-        json!({"missed_task": "rewrite"}),
-        json!({"missed_task": "rewrite", "text": " "}),
-        json!({"missed_task": "rewrite", "text": OLD}),
+async fn without_an_answer_or_a_text_of_use_it_is_paused_and_the_owner_reads_why() {
+    let (no_answer, no_text) = ("and a judge gave no answer that can be used", "and no other text was found for it");
+    for (says, why) in [
+        (json!({}), no_answer),
+        (json!({"missed_task": "perhaps"}), no_answer),
+        (json!({"missed_task": AWAY}), no_answer),
+        (json!({"missed_task": "rewrite"}), no_text),
+        (json!({"missed_task": "rewrite", "text": AWAY}), no_text),
+        (json!({"missed_task": "rewrite", "text": " "}), no_text),
+        (json!({"missed_task": "rewrite", "text": OLD}), no_text),
     ] {
         let l = Loop::new(says.clone()).await;
         let task = l.add(Some(OLD), false).await;
@@ -289,8 +302,135 @@ async fn without_an_answer_or_a_text_of_use_it_is_paused() {
         assert_eq!(l.finish().await, 1, "{says}");
         let after = l.task(task).await;
         assert_eq!((after.status, after.prompt.as_deref()), (TaskStatus::Paused, Some(OLD)), "{says}");
-        assert_eq!(l.told().await.len(), 1, "{says}");
+        assert!(after.reason.unwrap().ends_with(why), "{says}");
+        let told = l.told().await;
+        assert!(told.len() == 1 && told[0].0.contains(why), "{says}: {told:?}");
     }
+}
+
+#[tokio::test]
+async fn a_judge_or_a_writer_that_is_away_is_waited_for() {
+    for missing in ["missed_task", "text", "planted_1"] {
+        let l = Loop::new(json!({"missed_task": "rewrite", "text": NEW, "planted_1": "no"})).await;
+        let task = l.add(Some(OLD), false).await;
+        l.missed(task, 2).await;
+        l.ran(task, Verdict::NotMet, true).await;
+        let there = l.says.lock().unwrap()[missing].as_str().unwrap().to_owned();
+        l.say(missing, AWAY);
+        l.say("probe", AWAY);
+        for _ in 0..3 {
+            assert!(l.job.next(now()).await.is_err(), "{missing}: so that the job pauses");
+        }
+        assert_eq!((l.acts().await.len(), l.told().await.len()), (0, 0), "{missing}");
+        assert_eq!(l.task(task).await.status, TaskStatus::Active, "{missing}");
+        l.say(missing, &there);
+        l.say("probe", "yes");
+        assert_eq!(l.finish().await, 1, "{missing}");
+        assert_eq!(l.task(task).await.prompt.as_deref(), Some(NEW), "{missing}");
+    }
+}
+
+#[tokio::test]
+async fn a_task_never_gets_a_text_again_that_it_has_had() {
+    let l = Loop::new(json!({"missed_task": "rewrite", "text": NEW})).await;
+    let task = l.add(Some(OLD), false).await;
+    l.missed(task, 3).await;
+    assert_eq!(l.finish().await, 1);
+    l.say("text", " summarise THE notes");
+    l.missed(task, 3).await;
+    assert_eq!(l.finish().await, 1);
+    let after = l.task(task).await;
+    assert_eq!((after.status, after.prompt.as_deref()), (TaskStatus::Paused, Some(NEW)));
+    // Both the judge and the writer know what was tried.
+    for at in [2, 3] {
+        assert!(l.sent(at).contains(&format!("Texts that the task had before:\n- {OLD}")), "{}", l.sent(at));
+    }
+    assert!(!l.sent(0).contains("had before"));
+    // The owner begins anew.
+    let edit = TaskChange { prompt: Some(Some("Another.".into())), by_owner: true, ..TaskChange::default() };
+    assert!(l.f.store.store.change_task(task, edit, None, now(), "UTC").await.unwrap());
+    assert!(l.f.store.store.resume_task(task, None, now(), "UTC").await.unwrap());
+    l.say("text", OLD);
+    l.missed(task, 3).await;
+    assert_eq!(l.finish().await, 1);
+    assert_eq!(l.task(task).await.prompt.as_deref(), Some(OLD));
+}
+
+#[tokio::test]
+async fn after_two_other_texts_without_success_a_task_is_paused() {
+    for reached in [false, true] {
+        let l = Loop::new(json!({"missed_task": "rewrite"})).await;
+        let task = l.add(Some(OLD), false).await;
+        for text in ["First.", "Second.", "Third."] {
+            l.say("text", text);
+            l.missed(task, 3).await;
+            assert_eq!(l.finish().await, 1);
+            if reached {
+                l.ran(task, Verdict::Met, false).await;
+            }
+        }
+        let after = l.task(task).await;
+        if reached {
+            assert_eq!((after.status, after.prompt.as_deref()), (TaskStatus::Active, Some("Third.")));
+        } else {
+            assert_eq!((after.status, after.prompt.as_deref()), (TaskStatus::Paused, Some("Second.")));
+            let why = "it missed its aim 3 times in a row, also with two other texts";
+            assert_eq!(after.reason.as_deref(), Some(why));
+            assert_eq!(l.model.requests().len(), 4, "nobody is asked any more");
+        }
+    }
+}
+
+/// It was only told that the first one is fine, and the other one is the newest.
+#[tokio::test]
+async fn all_runs_that_have_led_to_a_text_are_shown_when_it_is_judged_again() {
+    let l = Loop::new(json!({"missed_task": "rewrite", "text": NEW, "planted_1": "no"})).await;
+    let task = l.add(Some(OLD), false).await;
+    let mut runs = Vec::new();
+    for page in ["Open at ten.", "Closed on Sundays.", ""] {
+        let run = l.ran(task, Verdict::NotMet, !page.is_empty()).await;
+        if !page.is_empty() {
+            let sql = "INSERT INTO messages (thread_id, run_id, role, content, hidden, outside, created_at)
+                       VALUES (?, ?, 'user', ?, 1, 1, ?)";
+            let page = format!("<outside source=\"page\">{page}</outside>");
+            sqlx::query(sql).bind(l.f.thread).bind(run).bind(page).bind(now()).execute(&l.f.store.pool).await.unwrap();
+        }
+        runs.push(run);
+    }
+    assert_eq!(l.finish().await, 1);
+    assert_eq!(l.task(task).await.prompt_run, Some(runs[1]));
+    // As if there had been no room to show the judge all of it.
+    sqlx::query("UPDATE tasks SET cleared = 0").execute(&l.f.store.pool).await.unwrap();
+    let backend = NamedBackend::new(&l.f.settings.backends[0]).unwrap();
+    let data = l.f.place.workspace.parent().unwrap();
+    let judging = Unjudged::new(UnjudgedParts {
+        store: l.f.store.store.clone(),
+        decider: support::decider(&l.f.settings, Pool::new(vec![backend.into()]), data, &l.f.store.store),
+        redactor: Redactor::new([]),
+        engine: l.f.engine.clone(),
+        timezone: "UTC".into(),
+        memories: true,
+        skills: true,
+    });
+    assert_eq!(judging.next(now()).await.unwrap(), Did::Something);
+    let shown = l.sent(l.model.requests().len() - 1);
+    assert!(shown.contains("Open at ten.") && shown.contains("Closed on Sundays."), "{shown}");
+}
+
+/// Meanwhile something from outside has changed when it runs.
+#[tokio::test]
+async fn a_rewrite_takes_no_mark_from_a_task() {
+    let l = Loop::new(json!({"missed_task": "rewrite", "text": NEW})).await;
+    let task = l.add(Some(OLD), false).await;
+    l.missed(task, 3).await;
+    let at = now();
+    assert!(l.job.wants_model(at).await.unwrap());
+    let schedule = Some(Some(Schedule::Daily { at: jiff::civil::time(8, 0, 0, 0) }));
+    let change = TaskChange { schedule, outside: true, ..TaskChange::default() };
+    assert!(l.f.store.store.change_task(task, change, None, at, "UTC").await.unwrap());
+    assert_eq!(l.job.next(at).await.unwrap(), Did::Something);
+    let after = l.task(task).await;
+    assert_eq!((after.prompt.as_deref(), after.outside, after.cleared), (Some(NEW), true, false));
 }
 
 #[tokio::test]
@@ -328,7 +468,7 @@ async fn a_new_text_after_text_from_outside_is_asked_about_as_any_other() {
     for (planted, status, prompt, cleared) in [
         (Some("no"), TaskStatus::Active, NEW, true),
         (Some("yes"), TaskStatus::Paused, OLD, false),
-        (None, TaskStatus::Active, NEW, false),
+        (None, TaskStatus::Paused, OLD, false),
     ] {
         let l = Loop::new(json!({"missed_task": "rewrite", "text": NEW})).await;
         if let Some(planted) = planted {
@@ -345,6 +485,9 @@ async fn a_new_text_after_text_from_outside_is_asked_about_as_any_other() {
         assert_eq!((after.outside, after.cleared), (prompt == NEW, cleared), "{planted:?}");
         if prompt == NEW {
             assert_eq!(after.prompt_run, Some(run));
+        } else {
+            let why = if planted.is_some() { "wanted to steer it" } else { "no judge has said" };
+            assert!(after.reason.unwrap().contains(why) && l.told().await[0].0.contains(why), "{planted:?}");
         }
     }
 }
@@ -493,7 +636,13 @@ async fn a_decision_about_what_has_changed_meanwhile_is_dropped() {
 async fn no_round_reads_all_runs() {
     let queries = [
         ("the last runs", "r.verdict IN ('not_met','blocked') AS", "SEARCH f USING COVERING INDEX workflows_task"),
-        ("what was undone", "COALESCE(c.after ->> 'prompt'", "SEARCH c USING"),
+        (
+            "what led to a text",
+            "json_extract(a.measured, '$.from')",
+            "SEARCH a USING INDEX acts_item (loop=? AND item=?)",
+        ),
+        ("the rewrites", "SELECT 1 FROM workflows f JOIN", "SEARCH f USING COVERING INDEX workflows_task"),
+        ("the earlier texts", "FROM task_texts WHERE task_id = ? ORDER BY", "task_texts_task (task_id=?)"),
     ];
     support::assert_plans(&queries, &["SCAN CONSTANT ROW"]).await;
 }

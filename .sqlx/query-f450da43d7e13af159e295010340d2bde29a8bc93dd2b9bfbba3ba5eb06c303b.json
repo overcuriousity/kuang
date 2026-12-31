@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT text, outside AS \"outside: bool\", runs AS \"runs: Json<Vec<i64>>\", is_known AS \"is_known: bool\"\n           FROM task_texts WHERE task_id = ? ORDER BY id DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "text",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "task_texts",
+            "name": "text"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "task_texts",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "runs: Json<Vec<i64>>",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "task_texts",
+            "name": "runs"
+          }
+        }
+      },
+      {
+        "name": "is_known: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "task_texts",
+            "name": "is_known"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f450da43d7e13af159e295010340d2bde29a8bc93dd2b9bfbba3ba5eb06c303b"
+}

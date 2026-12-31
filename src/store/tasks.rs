@@ -9,7 +9,7 @@ use utoipa::ToSchema;
 
 use super::changes::{Changed, Kind};
 use super::decisions::{self, About, Judged};
-use super::{FIRED, Finding, Run, Store, Verdict};
+use super::{FIRED, Finding, Run, Store, Verdict, texts};
 use crate::background::schedule::Schedule;
 use crate::error::Error;
 
@@ -269,6 +269,11 @@ impl Store {
         let prompt_run = by_run(change.prompt.as_ref().is_none_or(|new| *new == task.prompt), task.prompt_run);
         let is_other = !is_same || change.mode.is_some_and(|mode| mode != task.mode);
         let counts_anew = is_other || change.by_owner;
+        if change.by_owner {
+            texts::forget(&mut tx, id).await?;
+        } else if let Some(before) = find(&mut tx, id).await?.filter(|_| !is_same) {
+            texts::keep(&mut tx, &before).await?;
+        }
         let content = change.content.unwrap_or(task.content);
         let mode = change.mode.unwrap_or(task.mode);
         let prompt = change.prompt.unwrap_or(task.prompt);
@@ -798,6 +803,11 @@ impl TaskStanding {
 }
 
 impl TaskRow {
+    /// What a worker is to do. Without a prompt, that is the content.
+    pub(super) fn work(&self) -> &str {
+        self.prompt.as_deref().filter(|prompt| !prompt.trim().is_empty()).unwrap_or(&self.content)
+    }
+
     pub(super) fn standing(&self) -> TaskStanding {
         TaskStanding {
             status: self.status,
@@ -840,6 +850,9 @@ pub(super) async fn set_standing(db: &mut SqliteConnection, id: i64, standing: &
         read_standing(standing)?;
     let before = find(db, id).await?.ok_or(Error::Impossible)?;
     let has_other_text = (&before.content, &before.prompt) != (&content, &prompt);
+    if has_other_text {
+        texts::keep(db, &before).await?;
+    }
     sqlx::query!(
         "UPDATE tasks SET failures = CASE WHEN status <> 'active' AND ?1 = 'active' THEN 0 ELSE failures END,
                           status = ?1, reason = ?2, content = ?3, prompt = ?4, outside = ?5, cleared = ?6,

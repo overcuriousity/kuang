@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE task_texts SET by_loop = 1 WHERE id = (SELECT MAX(id) FROM task_texts WHERE task_id = ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "fb6ad10cb3d5f6670269d8612524e68126c0b03e33c0652caafda986a3cc1b78"
+}

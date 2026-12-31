@@ -109,6 +109,9 @@ pub const TASK_FAILED_IN_A_ROW: u32 = 5;
 /// A judge is asked what becomes of a task after so many runs in a row that missed its aim, and after as many again.
 pub const TASK_MISSED_IN_A_ROW: u32 = 3;
 
+/// So often such a task gets another text. If no run has reached the aim after that either, it is paused.
+pub const TASK_REWRITES: u32 = 2;
+
 /// The bundled examples count as so many observations each way for the error rates of a judge...
 pub const JUDGE_BUNDLED: u32 = 10;
 
