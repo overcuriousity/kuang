@@ -1180,7 +1180,7 @@ const MISSED: [(&str, &str); 4] = [
 ];
 
 /// What there must never be of what the loops do by themselves, whenever the server is killed.
-const HALF_ACTED: [(&str, &str); 7] = [
+const HALF_ACTED: [(&str, &str); 9] = [
     (
         "an act without its change, or the reverse",
         "SELECT 'act ' || id FROM acts WHERE (act = 'continue') <> (change_id IS NULL)
@@ -1229,10 +1229,51 @@ const HALF_ACTED: [(&str, &str); 7] = [
          WHERE (SELECT COUNT(*) FROM to_weigh WHERE loop = l.loop AND item = l.item)
              + (SELECT COUNT(*) FROM acts WHERE loop = l.loop AND item = l.item) <> 1",
     ),
+    (
+        "a version of a loop without its act, or the reverse, or one that is not in use",
+        "SELECT 'version ' || v.id FROM skill_versions v JOIN skills s ON s.id = v.skill_id
+         WHERE (v.revised OR v.documentation LIKE '% now') AND (
+           NOT v.revised OR v.documentation NOT LIKE '% now' OR s.version_id <> v.id OR (
+             SELECT COUNT(*) FROM acts WHERE loop = 'skills' AND item = s.id AND act = 'rewrite'
+                                         AND measured ->> 'to' = v.id) <> 1)
+         UNION ALL
+         SELECT 'act ' || id FROM acts a WHERE loop = 'skills'
+           AND measured ->> 'to' IS NOT (SELECT version_id FROM skills WHERE id = a.item)",
+    ),
+    (
+        "a failure that a judge was asked about without an answer, or the reverse",
+        "SELECT 'run ' || run_id FROM asked_runs a WHERE topic = 'caused' AND done <> (
+           SELECT COUNT(*) FROM effects WHERE kind = 'skill' AND run_id = a.run_id)",
+    ),
 ];
 
 /// Each with the job that it ends, at another place in what that saves.
-const NO_ACT_OF: [(&str, &str); 9] = [
+const NO_ACT_OF: [(&str, &str); 14] = [
+    (
+        "CREATE TRIGGER refuse BEFORE INSERT ON effects WHEN NEW.kind = 'skill'
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "causes",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE UPDATE OF revised ON skill_versions BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of skills",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE INSERT ON acts WHEN NEW.loop = 'skills' AND NEW.act = 'rewrite'
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of skills",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE INSERT ON acts WHEN NEW.loop = 'skills' AND NEW.act = 'replace'
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of skills",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE DELETE ON to_weigh
+         WHEN OLD.loop = 'skills' AND EXISTS (SELECT 1 FROM acts WHERE loop = 'skills')
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of skills",
+    ),
     (
         "CREATE TRIGGER refuse BEFORE UPDATE OF state ON memories WHEN NEW.state = 'deleted'
          BEGIN SELECT RAISE(ABORT, 'not yet'); END",
@@ -1279,7 +1320,8 @@ const NO_ACT_OF: [(&str, &str); 9] = [
     ),
 ];
 
-/// Two memories that misled every time, and tasks whose last runs have all missed their aim.
+/// Two memories that misled every time, tasks whose last runs have all missed their aim, a skill that failed each time, and
+/// one that has done so only since its last version.
 async fn gone_wrong(server: &Server) {
     let pool = database(&server.file(), false).await;
     let store = Store::new(pool.clone());
@@ -1338,6 +1380,40 @@ async fn gone_wrong(server: &Server) {
             missed(run).await;
         }
     }
+    let version = async |name: &str, documentation: &str| {
+        let new = NewVersion {
+            name: name.into(),
+            summary: None,
+            documentation: documentation.into(),
+            source: Source::Owner,
+            outside: false,
+            asked: None,
+        };
+        store.add_version(new, now).await.unwrap();
+    };
+    let read = async |name: &str| {
+        let run = run("chat", false).await;
+        let sql = "INSERT INTO messages (thread_id, run_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)";
+        for (role, content) in [("user", "Do it."), ("assistant", "Done.")] {
+            sqlx::query(sql).bind(thread).bind(run).bind(role).bind(content).bind(now).execute(&pool).await.unwrap();
+        }
+        store.read_skill(run, name).await.unwrap().unwrap();
+        run
+    };
+    version("deploy", "Run make online.").await;
+    version("backup", "Run dumpall.").await;
+    for _ in 0..5 {
+        let run = read("backup").await;
+        let sql =
+            "UPDATE runs SET status = 'done', ended_at = ?, verdict = 'met', verdict_source = 'owner' WHERE id = ?";
+        sqlx::query(sql).bind(now).bind(run).execute(&pool).await.unwrap();
+    }
+    version("backup", "Copy the folder.").await;
+    for name in ["deploy", "backup"] {
+        for _ in 0..5 {
+            missed(read(name).await).await;
+        }
+    }
     pool.close().await;
 }
 
@@ -1348,6 +1424,13 @@ async fn killed_while_acting(refused: Option<(&'static str, &'static str)>, afte
         let messages = request["messages"].as_array().unwrap();
         let asked = messages.last().unwrap()["content"].as_str().unwrap();
         let form = &request["response_format"]["json_schema"]["schema"]["properties"];
+        if !form["caused_1"].is_null() {
+            return (Duration::from_millis(10), Reply::Text(json!({"caused_1": "yes"}).to_string()));
+        }
+        if !form["documentation"].is_null() {
+            let revised = json!({"summary": "Puts it online", "documentation": "Run make online now"});
+            return (Duration::from_millis(40), Reply::Text(revised.to_string()));
+        }
         let (text, next) = MISSED.iter().find(|(text, _)| asked.contains(text)).unwrap();
         let answer = if !form["missed_task"].is_null() {
             json!({"missed_task": next})
@@ -1381,7 +1464,7 @@ async fn killed_while_acting(refused: Option<(&'static str, &'static str)>, afte
     server.change("DROP TRIGGER IF EXISTS refuse").await;
 
     let mut last = server.start().await;
-    server.until("SELECT COUNT(*) >= 6 FROM acts").await;
+    server.until("SELECT COUNT(*) >= 8 FROM acts").await;
     // Time for something to be done a second time.
     tokio::time::sleep(Duration::from_millis(200)).await;
     last.kill().unwrap();
@@ -1396,6 +1479,8 @@ async fn killed_while_acting(refused: Option<(&'static str, &'static str)>, afte
             vec![
                 "memories 1 retire",
                 "memories 2 retire",
+                "skills 1 rewrite",
+                "skills 2 replace",
                 "tasks 1 continue",
                 "tasks 2 rewrite",
                 "tasks 3 rewrite",

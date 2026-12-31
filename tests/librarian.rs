@@ -623,7 +623,15 @@ async fn no_round_of_it_and_no_start_of_a_run_reads_through_all_that_has_ever_ru
         let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&t.pool).await.unwrap();
         let steps: Vec<String> = plan.into_iter().map(|(.., step)| step).collect();
         assert!(steps.iter().any(|step| step.contains(index)), "{name}: {steps:#?}");
-        let light = ["SCAN q", "SCAN d", "SCAN words_runs", "SCAN (subquery", "SCAN json_each", "SCAN CONSTANT"];
+        let light = [
+            "SCAN q",
+            "SCAN d",
+            "SCAN words_runs",
+            "SCAN (subquery",
+            "SCAN json_each",
+            "SCAN CONSTANT",
+            "SCAN suspended_skills",
+        ];
         let heavy = |step: &&String| step.starts_with("SCAN") && !light.iter().any(|light| step.starts_with(light));
         assert_eq!(steps.iter().find(heavy), None, "{name}: {steps:#?}");
     }
