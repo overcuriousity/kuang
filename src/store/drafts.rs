@@ -85,14 +85,19 @@ pub enum Drafted {
 }
 
 impl Store {
-    /// The names of the skills that are suspended, each with the summary of its newest version, the last ones first.
-    pub(crate) async fn suspended_skills(&self) -> Result<Vec<(String, String)>, Error> {
+    /// The names of the skills that are suspended, each with the summary of its newest version that nobody has rejected,
+    /// and whether that may say what a text from outside wants. The last ones first.
+    pub(crate) async fn suspended_skills(&self) -> Result<Vec<(String, String, bool)>, Error> {
         let rows = sqlx::query!(
-            r#"SELECT s.name AS "name!", (SELECT summary FROM skill_versions WHERE skill_id = s.id
-                                          ORDER BY version DESC LIMIT 1) AS "summary!: String"
-               FROM suspended_skills p CROSS JOIN skills s ON s.id = p.id ORDER BY p.act DESC"#
+            r#"SELECT s.name AS "name!", v.summary AS "summary!",
+                      v.id IN (SELECT id FROM uncleared_versions) AS "is_uncleared!: bool"
+               FROM suspended_skills p CROSS JOIN skills s ON s.id = p.id
+               JOIN skill_versions v ON v.id = (SELECT id FROM skill_versions WHERE skill_id = s.id AND state <> 'rejected'
+                                                ORDER BY version DESC LIMIT 1)
+               ORDER BY p.act DESC"#
         );
-        Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.name, row.summary)).collect())
+        let rows = rows.fetch_all(&self.pool).await?.into_iter();
+        Ok(rows.map(|row| (row.name, row.summary, row.is_uncleared)).collect())
     }
 
     /// The confirmed runs of this user that have ended since then, did enough, have not read a skill in use and are in

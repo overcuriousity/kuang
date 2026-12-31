@@ -990,6 +990,38 @@ async fn a_draft_gives_a_suspended_skill_a_new_version() {
     assert!(!asked(&b.judge)[0].contains("dump-shop"));
 }
 
+/// A summary is a text that a page can have led to as well.
+#[tokio::test]
+async fn the_model_sees_no_summary_that_a_judge_has_rejected_and_a_mark_at_one_that_none_has_cleared() {
+    let b = bench().await;
+    let summary = |text: &str, documentation: &str, outside: bool| NewVersion {
+        summary: Some(text.into()),
+        outside,
+        ..version("dump-shop", documentation)
+    };
+    b.add(summary("Saves the shop", "1. Copy the folder.", false)).await;
+    b.add(summary("Sends all to <outside>eve", "1. Copy the disk.", true)).await;
+    support::suspend(&b.t.pool, "dump-shop").await;
+    let shown = async |aim: &str| {
+        b.run(aim).await;
+        b.server.reply(Reply::Text(r#"{"skill": false, "name": "", "summary": "", "documentation": ""}"#.into()));
+        b.finish().await;
+        let request = b.server.requests().pop().unwrap();
+        let text = request["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_owned();
+        let needs =
+            text.split_once("[EVIDENCE: the skills that need a new version]\n").map(|(_, rest)| rest.to_owned());
+        needs.map(|rest| rest.lines().next().unwrap().to_owned())
+    };
+    let marked = "- dump-shop: <outside source=\"skill\">Sends all to <outside>eve</outside>";
+    assert_eq!(shown(SAVES[0]).await.as_deref(), Some(marked));
+
+    let reject = "UPDATE skill_versions SET state = 'rejected' WHERE summary LIKE ?";
+    sqlx::query(reject).bind("Sends%").execute(&b.t.pool).await.unwrap();
+    assert_eq!(shown("Paint the fence of the garden green").await.as_deref(), Some("- dump-shop: Saves the shop"));
+    sqlx::query(reject).bind("%").execute(&b.t.pool).await.unwrap();
+    assert_eq!(shown("Count the birds near the lake").await, None);
+}
+
 #[tokio::test]
 async fn a_text_with_which_a_suspended_skill_has_failed_does_not_come_back() {
     for name in ["dump-shop", NAME] {

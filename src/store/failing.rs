@@ -414,7 +414,8 @@ async fn tries(db: &mut SqliteConnection, skill: i64, versions: &[SkillVersion])
 
 /// The runs of this owner that have read a version of the skill, as [`skills::Rate`] counts them, the last ones of
 /// each. One that had to be corrected has failed. A failure counts once a judge was asked whether the skill was the
-/// reason and has not said no. Those from before that was asked are left out, also the good ones.
+/// reason and has not said no. What the owner has named counts all the same if a text from outside was in view, because that
+/// can have led the judge to say no. Those from before that was asked are left out, also the good ones.
 async fn reads(db: &mut SqliteConnection, skill: i64, owner: &str) -> Result<Vec<Read>, Error> {
     let owner = owner.trim();
     Ok(sqlx::query_as!(
@@ -427,7 +428,7 @@ async fn reads(db: &mut SqliteConnection, skill: i64, owner: &str) -> Result<Vec
            FROM (
              SELECT v.id AS version, r.id AS run, r.outside, r.created_at, r.verdict,
                     r.verdict_source IN ('owner','code') AS is_exact,
-                    r.verdict_source IN ('owner','code','follow_up') AS by_somebody,
+                    r.verdict_source IN ('owner','code','follow_up') AS by_somebody, r.verdict_source = 'owner' AS by_owner,
                     (SELECT judge FROM verdicts WHERE run_id = r.id AND source = r.verdict_source) AS judge,
                     r.verdict = 'met' AND NOT EXISTS (SELECT 1 FROM steps WHERE run_id = r.id AND corrected) AS good
              FROM skill_versions v CROSS JOIN skill_reads x ON x.version_id = v.id AND x.run_id > MAX(
@@ -442,9 +443,10 @@ async fn reads(db: &mut SqliteConnection, skill: i64, owner: &str) -> Result<Vec
                                                                 AND n.id > v.id))
            WHERE good OR (
              EXISTS (SELECT 1 FROM asked_runs WHERE topic = 'caused' AND run_id = run AND done AND tries > 0)
-             AND NOT EXISTS (SELECT 1 FROM effects e WHERE e.kind = 'skill' AND e.item = version AND e.run_id = run
+             AND (outside AND by_owner AND verdict = 'not_met'
+                  OR NOT EXISTS (SELECT 1 FROM effects e WHERE e.kind = 'skill' AND e.item = version AND e.run_id = run
                                                        AND NOT e.misled AND NOT EXISTS (
-                               SELECT 1 FROM judge_rates WHERE is_poor AND judge || ' ' || wording = e.judge)))"#,
+                               SELECT 1 FROM judge_rates WHERE is_poor AND judge || ' ' || wording = e.judge))))"#,
         skill,
         owner,
         MOST_READS

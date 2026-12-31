@@ -528,6 +528,28 @@ async fn after_text_from_outside_a_revision_needs_a_judge_who_says_no() {
     }
 }
 
+/// The text from outside can have led the judge to say so.
+#[tokio::test]
+async fn a_judge_does_not_take_out_a_failure_that_the_owner_has_named_after_text_from_outside() {
+    for (outside, by, acts) in [
+        (true, VerdictSource::Owner, vec!["rewrite".to_owned()]),
+        (false, VerdictSource::Owner, vec![]),
+        (true, VerdictSource::Code, vec![]),
+    ] {
+        let l = Loop::new(revising()).await;
+        l.say("caused_1", "no");
+        l.say("planted_1", "no");
+        l.write(FIRST, Source::Chat, false).await;
+        for _ in 0..5 {
+            let run = l.reads_in(l.thread, NAME, outside).await;
+            l.store().end_run(run, RunStatus::Done, None).await.unwrap();
+            l.store().judge_run(run, by, Some(Verdict::NotMet), None, None, now()).await.unwrap();
+        }
+        l.go_on().await;
+        assert_eq!((l.asked("caused_1").len(), l.did().await), (5, acts), "{outside} {by:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_version_that_is_not_cleared_needs_that_too() {
     let l = Loop::new(revising()).await;

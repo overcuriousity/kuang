@@ -28,6 +28,7 @@ use crate::store::drafts::{Comparable, Confirmed, Drafted, Group, NO_STEPS, Trie
 use crate::store::index::Indexed;
 use crate::store::skills::{Skill, SkillFilter};
 use crate::store::{Store, Usage};
+use crate::tools::path::{marked, without_marks};
 use crate::tools::planted::{View, is_planted};
 use crate::tools::redact::Redactor;
 
@@ -352,7 +353,11 @@ impl Drafts {
         known.truncate(MOST_SKILLS);
         let mut suspended = self.parts.store.suspended_skills().await?;
         suspended.truncate(MOST_SKILLS);
-        let suspended = suspended.into_iter().map(|(name, summary)| format!("{name}: {summary}")).collect();
+        let line = |(name, summary, is_uncleared): (String, String, bool)| {
+            let summary = if is_uncleared { marked("skill", &summary) } else { without_marks(&summary) };
+            format!("{name}: {summary}")
+        };
+        let suspended = suspended.into_iter().map(line).collect();
         let mut runs = Vec::with_capacity(group.runs.len());
         for Confirmed { run, aim } in &group.runs {
             runs.push((aim.clone(), self.calls(*run).await?));
