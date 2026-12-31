@@ -285,3 +285,25 @@ async fn the_forms_refuse_another_origin() {
     }
     assert_eq!(in_use(&g).await.as_deref(), Some("Send it."));
 }
+
+#[tokio::test]
+async fn a_suspended_skill_says_why_and_its_owner_ends_that() {
+    let g = garden().await;
+    let first = add(&g, noted("Run dumpall.")).await;
+    support::suspend(&g.a.st.pool, NAME).await;
+    let why = "Suspended, because it failed in 5 of 6 runs and other texts did not help.";
+    has(item(&g.page("/skills").await, "skill-backup"), &[why]);
+    let page = g.page("/skills/backup").await;
+    has(&page, &[why, "/skills/backup/versions/1/use"]);
+    assert!(!page.contains("No version is in use."), "{page}");
+
+    sqlx::query("UPDATE skill_versions SET revised = 1 WHERE id = ?")
+        .bind(first.id)
+        .execute(&g.a.st.pool)
+        .await
+        .unwrap();
+    g.done("/skills/backup/versions/1/use", "").await;
+    let page = g.page("/skills/backup").await;
+    has(&page, &["Rewritten by Kuang after failures", "In use"]);
+    assert!(!page.contains("Suspended, because"), "{page}");
+}

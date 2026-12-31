@@ -327,6 +327,17 @@ async fn skills_are_listed_and_shown_and_an_earlier_version_is_put_in_use() {
 }
 
 #[tokio::test]
+async fn a_suspended_skill_says_why() {
+    let s = setup().await;
+    s.add_version(version("Run dumpall.", false)).await;
+    support::suspend(&s.app.st.pool, "backup").await;
+    let shown = s.client.says(&["skills", "show", "backup"]).await;
+    let why =
+        "No version of backup is in use. Suspended, because it failed in 5 of 6 runs and other texts did not help.";
+    assert!(shown.starts_with(why), "{shown}");
+}
+
+#[tokio::test]
 async fn an_unknown_number_or_name_is_said_to_be_none() {
     let s = setup().await;
     s.add_version(version("Run dumpall.", false)).await;

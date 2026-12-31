@@ -381,3 +381,11 @@ pub async fn rewritten_task(store: &Store, pool: &sqlx::SqlitePool, thread: i64)
         .unwrap();
     task
 }
+
+/// As the loop of skills leaves one that it has given up.
+pub async fn suspend(pool: &sqlx::SqlitePool, name: &str) {
+    let sql = "INSERT INTO acts (loop, item, act, measured, created_at)
+               SELECT 'skills', id, 'suspend', '{\"uses\": 6, \"bad\": 5}', ? FROM skills WHERE name = ?";
+    sqlx::query(sql).bind(time::OffsetDateTime::now_utc()).bind(name).execute(pool).await.unwrap();
+    sqlx::query("UPDATE skills SET version_id = NULL WHERE name = ?").bind(name).execute(pool).await.unwrap();
+}

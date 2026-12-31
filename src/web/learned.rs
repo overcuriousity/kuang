@@ -198,6 +198,8 @@ fn done_by(change: &Change) -> &'static str {
     match (change.what, change.area()) {
         (What::Rejected, Area::Tasks) => "Paused",
         (What::Edited, Area::Tasks) => "Rewritten",
+        (What::Rejected, Area::Skills) if change.by == Source::Regulator => "Suspended",
+        (What::Added | What::Edited, Area::Skills) if change.by == Source::Regulator => "Rewritten",
         (What::Deleted, _) if change.by == Source::Regulator => "Retired",
         (what, _) => verb(what),
     }

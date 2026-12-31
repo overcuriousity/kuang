@@ -16,7 +16,7 @@ use crate::service::learned::{Logged, MemoryAction, MemoryDetail, MemoryQuery, S
 use crate::state::AppState;
 use crate::store::changes::{Area, Kind, Source, Undone, What};
 use crate::store::memories::{Memory, MemoryState};
-use crate::store::skills::{Skill, SkillState, SkillVersion, VersionState};
+use crate::store::skills::{Skill, SkillState, SkillVersion, Suspended, VersionState};
 use crate::tools::memory::{FoundMessage, Speaker};
 
 pub(super) fn routes() -> OpenApiRouter<AppState> {
@@ -460,6 +460,8 @@ struct SkillView {
     /// How many runs that have read it reached what they were for.
     met: u32,
     not_met: u32,
+    /// Why Kuang has taken it out of use, if it has.
+    suspended: Option<String>,
 }
 
 impl From<&Skill> for SkillView {
@@ -474,6 +476,7 @@ impl From<&Skill> for SkillView {
             outside: current.is_some_and(|version| version.outside),
             met: skill.rate.met,
             not_met: skill.rate.not_met,
+            suspended: skill.suspended.map(Suspended::told),
         }
     }
 }

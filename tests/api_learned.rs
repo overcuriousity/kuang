@@ -288,7 +288,7 @@ async fn a_skill_is_listed_and_shown_and_any_version_is_put_in_use_again() {
 
     let line = json!({
         "name": "backup", "state": "active", "version": 2, "summary": "Saves the shop", "source": "chat",
-        "outside": true, "met": 0, "not_met": 0,
+        "outside": true, "met": 0, "not_met": 0, "suspended": null,
     });
     assert_eq!(at(&a, &token, "/skills").await, json!([line]));
     let mut skill = at(&a, &token, "/skills/BACKUP").await;
@@ -454,4 +454,15 @@ async fn the_status_has_the_line_about_memory() {
     assert!(said.ends_with("\nMemory: 1 memory, 0 skills"), "{said}");
     let eve = support::api::token(&a, "eve").await;
     assert_eq!(at(&a, &eve, "/status").await["memory"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_suspended_skill_says_why() {
+    let (a, _server, token) = api_app().await;
+    add_version(&a, version("Run dumpall.", false)).await;
+    support::suspend(&a.st.pool, "backup").await;
+    let skill = &at(&a, &token, "/skills").await[0];
+    assert!(skill["version"].is_null() && skill["suspended"].as_str().unwrap().contains("in 5 of 6 runs"), "{skill}");
+    done(&a, &token, "POST", "/skills/backup/versions/1/use", None).await;
+    assert!(at(&a, &token, "/skills").await[0]["suspended"].is_null());
 }

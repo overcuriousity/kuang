@@ -31,6 +31,9 @@ struct Skill {
     outside: bool,
     met: u32,
     not_met: u32,
+    /// Not said by an older server.
+    #[serde(default)]
+    suspended: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -130,7 +133,10 @@ impl Detail {
                     version.texts()
                 )
             }
-            None => format!("No version of {name} is in use.\n"),
+            None => {
+                let why = skill.suspended.as_deref().map(|why| format!(" {}", one_line(why))).unwrap_or_default();
+                format!("No version of {name} is in use.{why}\n")
+            }
         });
         if versions.len() > 1 {
             let mut rows = vec![["VERSION", "STATE", "FROM", "SUMMARY"].map(str::to_owned)];
