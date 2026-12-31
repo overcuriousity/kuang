@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT x.runs AS \"runs: Json<Value>\" FROM task_texts x JOIN tasks t ON t.id = x.task_id\n           WHERE t.status IN ('active','paused')",
+  "query": "SELECT x.runs AS \"runs: Json<Value>\" FROM task_texts x JOIN tasks t ON t.id = x.task_id\n           WHERE t.purged_at IS NULL AND (t.status <> 'completed' OR julianday(t.ended_at) > julianday(?))",
   "describe": {
     "columns": [
       {
@@ -16,11 +16,11 @@
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 1
     },
     "nullable": [
       false
     ]
   },
-  "hash": "4907727e844bb5f9030b7173ad02320ee3a69250e5480e5f93fc1e0d456e0158"
+  "hash": "417f864c5be2fcd142d43cd0d19f72c2d8d77315e96910033dc8a95b3673587e"
 }

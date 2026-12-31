@@ -45,6 +45,7 @@ impl Store {
             )
             .execute(&mut *tx)
             .await?;
+            forget_vector(&mut tx, "memory", row.id).await?;
         }
         tx.commit().await?;
         Ok(old.len())
@@ -69,6 +70,7 @@ impl Store {
             sqlx::query!("UPDATE skill_versions SET summary = '', documentation = '' WHERE skill_id = ?", id)
                 .execute(&mut *tx)
                 .await?;
+            forget_vector(&mut tx, "skill", *id).await?;
             // No name can have brackets.
             sqlx::query!("UPDATE skills SET name = '(deleted ' || id || ')', purged_at = ? WHERE id = ?", now, id)
                 .execute(&mut *tx)
@@ -106,6 +108,12 @@ impl Store {
         tx.commit().await?;
         Ok(old.len())
     }
+}
+
+/// By it one could still tell what a text was about.
+async fn forget_vector(db: &mut SqliteConnection, kind: &str, item: i64) -> Result<(), Error> {
+    sqlx::query!("DELETE FROM vectors WHERE kind = ? AND item = ?", kind, item).execute(db).await?;
+    Ok(())
 }
 
 /// The log has what a task said before and after a change.

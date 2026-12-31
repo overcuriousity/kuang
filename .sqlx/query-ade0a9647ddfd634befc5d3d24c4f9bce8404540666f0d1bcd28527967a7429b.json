@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM vectors WHERE kind = ? AND item = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "ade0a9647ddfd634befc5d3d24c4f9bce8404540666f0d1bcd28527967a7429b"
+}

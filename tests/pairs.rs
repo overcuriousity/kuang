@@ -103,6 +103,7 @@ impl Bench {
             window: Window::default(),
             timezone: "UTC".into(),
             asks: true,
+            asks_causes: true,
             nights: Nights::default(),
             retires: true,
             pairs: Some(Pairs::new(pairs)),

@@ -245,6 +245,10 @@ impl Nights {
 
     fn end(&self) {
         self.0.send_modify(|asked| {
+            // It was planned before anybody asked, so what they asked for is still to come.
+            if !asked.begun && asked.until.is_some_and(|until| until > Instant::now()) {
+                return;
+            }
             asked.last = NightReport { done: std::mem::take(&mut asked.done), left: Vec::new() };
             (asked.until, asked.at) = (None, None);
             asked.ended += 1;
@@ -258,8 +262,10 @@ pub struct HousekeepingParts {
     pub workspace: PathBuf,
     pub window: Window,
     pub timezone: String,
-    /// Whether anything still asks a judge about runs.
+    /// Whether anything still asks a judge how runs went.
     pub asks: bool,
+    /// Whether one is asked if a skill has caused a failure. That needs no checks of answers.
+    pub asks_causes: bool,
     pub nights: Nights,
     /// Whether memories that nothing uses are retired.
     pub retires: bool,
@@ -317,11 +323,11 @@ impl Housekeeping {
         let (kept, checks_kept) = (now - KEPT, now - CHECKS_KEPT);
         let done = match part {
             Part::Questions => {
-                let waits = if self.parts.asks { checks_kept } else { kept };
-                store.end_old_questions(waits).await?
+                let waits = |asks| if asks { checks_kept } else { kept };
+                store.end_old_questions(waits(self.parts.asks), waits(self.parts.asks_causes)).await?
             }
             Part::Runs => store.empty_runs(kept, now).await?,
-            Part::Checks => store.delete_checks(checks_kept).await?,
+            Part::Checks => store.delete_checks(checks_kept, now).await?,
             Part::Stale => usize::from(self.parts.retires && store.retire_unused(UNUSED, now).await?),
             Part::Memories => store.purge_memories(now).await?,
             Part::Skills => store.purge_skills(now).await?,

@@ -3,6 +3,7 @@
 //! No row goes that has the highest number of its table: SQLite would give that number again, and whatever notes how far it
 //! has come would pass over the new row.
 
+use oc_kit::trash::TRASH_RETENTION;
 use serde_json::Value;
 use sqlx::SqliteConnection;
 use sqlx::types::Json;
@@ -31,7 +32,7 @@ struct Old {
 ///
 /// These are the runs that a skill in use or a case is made of, those that have read the version in use and that a revision
 /// can be written from, the last ones of a task, and those that a judge will be shown who is still to say whether a text
-/// from outside has ordered a memory, a version or a task.
+/// from outside has ordered a memory, a version or a task. What can still be brought back needs them as what is in use does.
 struct Needed(Json<Vec<i64>>);
 
 impl Store {
@@ -39,14 +40,17 @@ impl Store {
     /// once its workflow has ended before. Gives how many runs. Answers of a worker that have a check stay with that.
     pub(crate) async fn empty_runs(&self, before: OffsetDateTime, now: OffsetDateTime) -> Result<usize, Error> {
         let mut tx = self.write().await?;
-        let Needed(needed) = needed(&mut tx).await?;
+        let Needed(needed) = needed(&mut tx, now).await?;
         let old = sqlx::query_as!(
             Old,
             r#"SELECT r.id AS "id!", r.thread_id AS "thread!", w.run_id IS NOT NULL AS "is_worker!: bool"
                FROM runs r INDEXED BY runs_full
                LEFT JOIN workers w ON w.run_id = r.id LEFT JOIN workflows f ON f.id = w.workflow_id
+               LEFT JOIN runs p ON p.id = w.parent_run
                WHERE r.ended_at IS NOT NULL AND r.emptied_at IS NULL AND julianday(r.ended_at) <= julianday(?1)
                  AND (w.run_id IS NULL OR f.status = 'ended' AND julianday(f.ended_at) <= julianday(?1))
+                 -- It has yet to take the report.
+                 AND (p.id IS NULL OR p.ended_at IS NOT NULL)
                  AND r.id NOT IN (SELECT value FROM json_each(?2))
                  AND NOT EXISTS (SELECT 1 FROM asked_runs WHERE run_id = r.id AND NOT done
                                    AND topic IN ('follow_up','answered','used','caused','case'))
@@ -104,9 +108,9 @@ impl Store {
     }
 
     /// Takes the checks of runs that ended before this and have no steps any more. Gives how many runs.
-    pub(crate) async fn delete_checks(&self, before: OffsetDateTime) -> Result<usize, Error> {
+    pub(crate) async fn delete_checks(&self, before: OffsetDateTime, now: OffsetDateTime) -> Result<usize, Error> {
         let mut tx = self.write().await?;
-        let Needed(needed) = needed(&mut tx).await?;
+        let Needed(needed) = needed(&mut tx, now).await?;
         let old = sqlx::query_as!(
             Old,
             r#"SELECT r.id AS "id!", r.thread_id AS "thread!",
@@ -154,13 +158,19 @@ impl Store {
         Ok(old.len())
     }
 
-    /// Nobody is asked any more about runs that ended before this. A judge that never answers would keep them for good.
-    pub(crate) async fn end_old_questions(&self, before: OffsetDateTime) -> Result<usize, Error> {
+    /// Nobody is asked any more about runs that ended before this, nor whose failure a skill has caused if they ended before
+    /// the other. A judge that never answers would keep them for good.
+    pub(crate) async fn end_old_questions(
+        &self,
+        before: OffsetDateTime,
+        caused_before: OffsetDateTime,
+    ) -> Result<usize, Error> {
         let done = sqlx::query!(
             "UPDATE asked_runs SET done = 1, again_at = NULL WHERE (topic, run_id) IN (
                SELECT a.topic, a.run_id FROM asked_runs a INDEXED BY asked_runs_open CROSS JOIN runs r ON r.id = a.run_id
                WHERE a.topic IN ('follow_up','answered','used','caused','case') AND NOT a.done
-                 AND julianday(r.ended_at) <= julianday(?) LIMIT ?)",
+                 AND julianday(r.ended_at) <= julianday(IIF(a.topic = 'caused', ?, ?)) LIMIT ?)",
+            caused_before,
             before,
             ROWS
         );
@@ -224,6 +234,9 @@ impl Store {
                                    AND o.state IN ('waiting','sending','failed'))
                  AND NOT EXISTS (SELECT 1 FROM runs INDEXED BY runs_open
                                  WHERE thread_id = f.thread_id AND status IN ('queued','running','waiting'))
+                 -- Its workers have conversations of their own.
+                 AND NOT EXISTS (SELECT 1 FROM workflows INDEXED BY workflows_open
+                                 WHERE thread_id = f.thread_id AND status = 'open')
                  AND f.id < (SELECT MAX(id) FROM files)
                LIMIT ?2)",
             before,
@@ -262,44 +275,59 @@ impl Store {
     }
 }
 
-async fn needed(db: &mut SqliteConnection) -> Result<Needed, Error> {
+async fn needed(db: &mut SqliteConnection, now: OffsetDateTime) -> Result<Needed, Error> {
     let last = TASK_MISSED_IN_A_ROW - 1;
+    let recent = now - TRASH_RETENTION;
     let mut runs = sqlx::query_scalar!(
-        r#"SELECT x.run_id AS "run!: i64" FROM drafts d JOIN draft_runs x ON x.draft_id = d.id
+        r#"WITH at_hand AS MATERIALIZED (
+             SELECT id AS skill, version_id AS version FROM skills WHERE purged_at IS NULL AND version_id IS NOT NULL
+             -- Those that undoing a change puts in use again. One that is suspended waits for that.
+             UNION SELECT s.id, CAST(c.before ->> 'version_id' AS INTEGER) FROM skills s
+               CROSS JOIN changed c INDEXED BY changed_item ON c.kind = 'skill' AND c.item = s.id
+               JOIN changes h ON h.id = c.change_id
+               WHERE s.purged_at IS NULL AND c.before ->> 'version_id' IS NOT NULL
+                 AND (s.version_id IS NULL OR julianday(h.created_at) > julianday(?3))),
+           tasks_at_hand AS MATERIALIZED (
+             SELECT id, outside AND NOT cleared AS uncleared, content_run, prompt_run FROM tasks
+             WHERE purged_at IS NULL AND (status <> 'completed' OR julianday(ended_at) > julianday(?3)))
+           SELECT x.run_id AS "run!: i64" FROM drafts d JOIN draft_runs x ON x.draft_id = d.id
            LEFT JOIN skill_versions v ON v.id = d.version_id LEFT JOIN skills s ON s.id = v.skill_id
-           WHERE d.status = 'trying' OR s.state = 'active' AND v.state <> 'rejected'
+           WHERE d.status = 'trying' OR s.id IS NOT NULL AND s.purged_at IS NULL AND v.state <> 'rejected'
            UNION SELECT run_id FROM cases INDEXED BY cases_active WHERE state = 'active' AND run_id IS NOT NULL
-           UNION SELECT x.run_id FROM skills s CROSS JOIN skill_reads x ON x.version_id = s.version_id
-             WHERE s.state = 'active' AND x.run_id > MAX(
+           UNION SELECT x.run_id FROM at_hand s CROSS JOIN skill_reads x ON x.version_id = s.version
+             WHERE x.run_id > MAX(
                (SELECT run FROM skill_runs_after),
-               COALESCE((SELECT run_id FROM skill_reads WHERE version_id = s.version_id
+               COALESCE((SELECT run_id FROM skill_reads WHERE version_id = s.version
                          ORDER BY run_id DESC LIMIT 1 OFFSET ?1), 0))
-           UNION SELECT v.run_id FROM skills s JOIN skill_versions v ON v.id = s.version_id
-             WHERE s.state = 'active' AND v.run_id IS NOT NULL AND v.id IN (SELECT id FROM uncleared_versions)
-           UNION SELECT CAST(j.value AS INTEGER) FROM skills s JOIN acts a ON a.loop = 'skills' AND a.item = s.id
-               AND a.act = 'rewrite' AND a.measured ->> 'to' = s.version_id, json_tree(a.measured) j
-             WHERE s.state = 'active' AND s.version_id IN (SELECT id FROM uncleared_versions)
+           UNION SELECT v.run_id FROM at_hand s CROSS JOIN skill_versions v ON v.id = s.version
+             WHERE v.run_id IS NOT NULL AND v.id IN (SELECT id FROM uncleared_versions)
+           UNION SELECT CAST(j.value AS INTEGER) FROM at_hand s CROSS JOIN acts a ON a.loop = 'skills' AND a.item = s.skill
+               AND a.act = 'rewrite' AND a.measured ->> 'to' = s.version, json_tree(a.measured) j
+             WHERE s.version IN (SELECT id FROM uncleared_versions)
                AND (j.path = '$.failed' OR j.fullkey = '$.succeeded' AND j.value IS NOT NULL)
            UNION SELECT run_id FROM memories m
-             WHERE state = 'active' AND outside AND run_id IS NOT NULL
+             WHERE purged_at IS NULL AND outside AND run_id IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = m.id)
-           UNION SELECT content_run FROM tasks
-             WHERE status IN ('active','paused') AND outside AND NOT cleared AND content_run IS NOT NULL
-           UNION SELECT prompt_run FROM tasks
-             WHERE status IN ('active','paused') AND outside AND NOT cleared AND prompt_run IS NOT NULL
+           UNION SELECT content_run FROM tasks_at_hand WHERE uncleared AND content_run IS NOT NULL
+           UNION SELECT prompt_run FROM tasks_at_hand WHERE uncleared AND prompt_run IS NOT NULL
+           UNION SELECT CAST(j.value AS INTEGER) FROM tasks_at_hand t CROSS JOIN acts a ON a.loop = 'tasks' AND a.item = t.id
+               AND a.act = 'rewrite', json_each(a.measured, '$.from') j
+             WHERE t.uncleared AND j.value IS NOT NULL
            -- One that is done once a month is judged by runs that are older than any other.
-           UNION SELECT w.run_id FROM tasks t CROSS JOIN workflows f INDEXED BY workflows_task ON f.task_id = t.id
+           UNION SELECT w.run_id FROM tasks_at_hand t CROSS JOIN workflows f INDEXED BY workflows_task ON f.task_id = t.id
                CROSS JOIN workers w ON w.workflow_id = f.id
-             WHERE t.status IN ('active','paused') AND w.parent_run IS NULL AND f.id >= COALESCE(
+             WHERE w.parent_run IS NULL AND f.id >= COALESCE(
                (SELECT id FROM workflows WHERE task_id = t.id ORDER BY id DESC LIMIT 1 OFFSET ?2), 0)"#,
         MOST_READS,
-        last
+        last,
+        recent
     )
     .fetch_all(&mut *db)
     .await?;
     let led = sqlx::query_scalar!(
         r#"SELECT x.runs AS "runs: Json<Value>" FROM task_texts x JOIN tasks t ON t.id = x.task_id
-           WHERE t.status IN ('active','paused')"#
+           WHERE t.purged_at IS NULL AND (t.status <> 'completed' OR julianday(t.ended_at) > julianday(?))"#,
+        recent
     );
     for led in led.fetch_all(&mut *db).await? {
         runs.extend(led.0.as_array().into_iter().flatten().filter_map(Value::as_i64));

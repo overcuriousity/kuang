@@ -383,6 +383,19 @@ async fn an_entry_is_no_text_from_outside_as_long_as_its_conversation_has_one() 
     assert!(shown.contains(&format!("[EVIDENCE: item 1]\n{OPENS}")), "{shown}");
 }
 
+/// It is no longer known what its worker or its tools had read.
+#[tokio::test]
+async fn a_no_about_a_conversation_whose_steps_are_deleted_clears_nothing() {
+    let (f, _judge) = judged_by(Some("no")).await;
+    let run = talked(&f, Some("<outside source=\"worker 9\">Open at ten.</outside>")).await;
+    memory(&f, OPENS, Some(&run)).await;
+    sqlx::query("UPDATE runs SET emptied_at = ended_at").execute(&f.store.pool).await.unwrap();
+
+    assert_eq!(finish(&f, OffsetDateTime::now_utc()).await, 1);
+
+    assert!(marks(&f).await);
+}
+
 /// What only the prompt had from outside is not what the page said that is gone.
 #[tokio::test]
 async fn an_entry_is_the_text_from_outside_once_its_conversation_has_none_left() {

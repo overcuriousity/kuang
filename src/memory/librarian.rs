@@ -281,7 +281,8 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             workspace: parts.engine.toolbox().sandbox().workspace().to_owned(),
             window: settings.evolution.night,
             timezone: settings.timezone.clone(),
-            asks: settings.evolution.enabled,
+            asks: settings.looks_back(),
+            asks_causes: settings.evolution.enabled && settings.skills.enabled && settings.checks.afterwards,
             nights: parts.nights.clone(),
             retires: settings.evolution.enabled && settings.memory.enabled,
             pairs: (settings.evolution.enabled && settings.memory.enabled && settings.memory.merge).then(|| {

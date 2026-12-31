@@ -52,13 +52,15 @@ pub(crate) struct View {
     is_worker: bool,
     /// The run has had something from outside in view.
     is_marked: bool,
+    /// Its steps are deleted, so nobody knows any more what they had from outside.
+    is_emptied: bool,
 }
 
 /// What a judge sees of a view.
 struct Shown {
     text: String,
     has_outside: bool,
-    /// There was no room for a text from outside, not even for a part of it.
+    /// A text from outside is missing: there was no room even for a part of it, or it is deleted.
     left_out: bool,
 }
 
@@ -173,7 +175,7 @@ fn evidence(redactor: &Redactor, text: &str, views: &[View], room: Room) -> Opti
     if !shown.iter().any(|shown| shown.has_outside) {
         return None;
     }
-    let left_out = shown.iter().any(|shown| shown.left_out);
+    let left_out = shown.iter().any(|shown| shown.left_out) || views.iter().any(|view| view.is_emptied);
     let text = shown.into_iter().map(|shown| shown.text).collect::<Vec<_>>().join("\n");
     Some(Shown { text, has_outside: true, left_out })
 }
@@ -199,7 +201,15 @@ impl View {
         };
         let skills = store.uncleared_versions_of(&runs).await?.into_iter();
         in_prompt.extend(skills.map(|(name, text)| (format!("skill {name}"), text)));
-        Ok(Self { run: run.id, messages, summary: conversation.summary, in_prompt, is_worker, is_marked: run.outside })
+        Ok(Self {
+            run: run.id,
+            messages,
+            summary: conversation.summary,
+            in_prompt,
+            is_worker,
+            is_marked: run.outside,
+            is_emptied: store.is_emptied(run.id).await?,
+        })
     }
 
     /// Whether the conversation has a text from outside, also if it is only in its summary.

@@ -14,6 +14,7 @@ use kuang::files::Files;
 use kuang::memory::librarian::{Did, Job};
 use kuang::service::learned::Touched;
 use kuang::store::changes::{Source, Undone};
+use kuang::store::index::Indexed;
 use kuang::store::memories::{Added, MemoryState, NewMemory};
 use kuang::store::{NewTask, Origin, TaskMode, TaskStatus};
 use oc_kit::config::OcConfig;
@@ -36,6 +37,7 @@ fn job_with(f: &Fixture, window: &str, timezone: &str) -> Housekeeping {
         window: serde_json::from_value::<Window>(window.into()).unwrap(),
         timezone: timezone.into(),
         asks: true,
+        asks_causes: true,
         nights: Nights::default(),
         retires: true,
         pairs: None,
@@ -270,6 +272,127 @@ async fn a_run_that_something_needs_keeps_its_steps() {
     assert_eq!(count(&f, &format!("steps WHERE run_id = {free} AND output IS NOT NULL")).await, 0);
 }
 
+/// What an owner can still bring back needs its runs as what is in use does: a judge is asked about them, or a skill is
+/// revised by them.
+#[tokio::test]
+async fn a_run_of_what_can_come_back_keeps_its_steps() {
+    let f = engine().await;
+    let (now, old) = (now(), now() - Duration::days(91));
+    let recent = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 days')";
+    let changed = |kind: &str, item: i64, before: &str| {
+        format!(
+            "INSERT INTO changes (what, by, created_at) VALUES ('deleted', 'owner', {recent});
+             INSERT INTO changed (change_id, kind, item, before, after)
+             VALUES ((SELECT MAX(id) FROM changes), '{kind}', {item}, '{before}', '{{}}');"
+        )
+    };
+    let mut skills = String::new();
+    // Deleted, suspended, and with another version in use since three days ago.
+    for (skill, state, version) in [(1, "deleted", "1"), (2, "active", "NULL"), (3, "active", "4")] {
+        skills.push_str(&format!(
+            "INSERT INTO skills (id, name, state, created_at) VALUES ({skill}, 's{skill}', '{state}', {recent});
+             INSERT INTO skill_versions (id, skill_id, version, summary, documentation, state, source, outside, created_at)
+             VALUES ({skill}, {skill}, 1, 'a', 'b', 'approved', 'draft', 1, {recent});"
+        ));
+        if skill == 3 {
+            skills.push_str(&format!(
+                "INSERT INTO skill_versions (id, skill_id, version, summary, documentation, state, source, created_at)
+                 VALUES (4, 3, 2, 'a', 'c', 'approved', 'draft', {recent});"
+            ));
+        }
+        skills.push_str(&format!(
+            "UPDATE skills SET version_id = {version} WHERE id = {skill};
+             INSERT INTO drafts (id, status, version_id, created_at) VALUES ({skill}, 'done', {skill}, {recent});"
+        ));
+        skills.push_str(&changed("skill", skill, &format!("{{\"state\":\"active\",\"version_id\":{skill}}}")));
+    }
+    run(&f, &skills).await;
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        tasks.push(add_task(&f, task(&f, "each month"), now).await);
+    }
+    let [rewritten, deleted] = tasks[..] else { panic!() };
+    let memory = |number: i64, state: &str, by: &str| {
+        format!(
+            "INSERT INTO memories (id, content, sameness, state, source, outside, run_id, replaced_by, created_at)
+             VALUES ({number}, 'm{number}', 'm{number}', '{state}', 'chat', 1, RUN, {by}, {recent})"
+        )
+    };
+    let mut kept = Vec::new();
+    for what in [
+        memory(1, "deleted", "NULL"),
+        memory(2, "active", "NULL"),
+        memory(3, "replaced", "2"),
+        "INSERT INTO skill_reads (run_id, version_id) VALUES (RUN, 1)".into(),
+        "INSERT INTO skill_reads (run_id, version_id) VALUES (RUN, 2)".into(),
+        "INSERT INTO skill_reads (run_id, version_id) VALUES (RUN, 3)".into(),
+        "INSERT INTO draft_runs (run_id, draft_id) VALUES (RUN, 1)".into(),
+        "INSERT INTO draft_runs (run_id, draft_id) VALUES (RUN, 2)".into(),
+        "INSERT INTO draft_runs (run_id, draft_id) VALUES (RUN, 3)".into(),
+        "UPDATE skill_versions SET run_id = RUN WHERE id = 1".into(),
+        "UPDATE skill_versions SET run_id = RUN WHERE id = 2".into(),
+        "UPDATE skill_versions SET run_id = RUN WHERE id = 3".into(),
+        format!(
+            "UPDATE tasks SET outside = 1, content_run = RUN, status = 'deleted', deleted_at = {recent} WHERE id = {deleted}"
+        ),
+        format!(
+            "UPDATE tasks SET outside = 1 WHERE id = {rewritten};
+             INSERT INTO acts (loop, item, act, measured, created_at)
+             VALUES ('tasks', {rewritten}, 'rewrite', '{{\"from\":[RUN]}}', {recent})"
+        ),
+    ] {
+        let id = chat(&f, old).await;
+        kept.push((id, what.replace("RUN", &id.to_string())));
+    }
+    for (_, what) in &kept {
+        run(&f, what).await;
+    }
+    newest(&f, now).await;
+    run(&f, "UPDATE asked_runs SET done = 1").await;
+    clean(&f, now).await;
+    let mut gone = Vec::new();
+    for (id, what) in &kept {
+        if count(&f, &format!("runs WHERE id = {id} AND emptied_at IS NULL")).await == 0 {
+            gone.push(what);
+        }
+    }
+    assert!(gone.is_empty(), "{gone:#?}");
+
+    // Once the deleted ones are gone for good, nothing needs their runs.
+    clean(&f, now + Duration::days(31)).await;
+    clean(&f, now + Duration::days(32)).await;
+    for (id, what) in &kept {
+        if what.contains("'deleted'") || what.ends_with("(RUN, 1)".replace("RUN", &id.to_string()).as_str()) {
+            assert_eq!(count(&f, &format!("runs WHERE id = {id} AND emptied_at IS NOT NULL")).await, 1, "{what}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_worker_keeps_its_steps_until_the_one_that_waits_for_it_has_ended() {
+    let f = engine().await;
+    let (now, old) = (now(), now() - Duration::days(91));
+    let (parent, nested) = (worker(&f, old).await, worker(&f, old).await);
+    newest(&f, now).await;
+    run(
+        &f,
+        &format!(
+            "UPDATE workers SET parent_run = {parent}, depth = 2 WHERE run_id = {nested};
+             UPDATE runs SET status = 'waiting', ended_at = NULL WHERE id = {parent};
+             UPDATE workflows SET status = 'open', ended_at = NULL
+             WHERE id = (SELECT workflow_id FROM workers WHERE run_id = {parent});
+             UPDATE asked_runs SET done = 1"
+        ),
+    )
+    .await;
+    let emptied = format!("runs WHERE id = {nested} AND emptied_at IS NOT NULL");
+    clean(&f, now).await;
+    assert_eq!(count(&f, &emptied).await, 0);
+    run(&f, &format!("UPDATE runs SET status = 'done', ended_at = created_at WHERE id = {parent}")).await;
+    clean(&f, now).await;
+    assert_eq!(count(&f, &emptied).await, 1);
+}
+
 #[tokio::test]
 async fn a_case_that_is_dropped_lets_its_run_go() {
     let f = engine().await;
@@ -362,6 +485,9 @@ async fn a_deleted_memory_goes_for_good_after_30_days() {
     let Added::New(stays) = store.add_memory(memory("Likes rain.", Source::Owner), now).await.unwrap() else {
         panic!()
     };
+    for memory in [of.id, stays.id] {
+        store.set_vector(Indexed::Memory, memory, "m", &[1.0, 0.0]).await.unwrap();
+    }
     assert!(store.delete_memory(of.id).await.unwrap());
     let deleted = last_change(&f).await;
     made_at(&f, now).await;
@@ -371,6 +497,9 @@ async fn a_deleted_memory_goes_for_good_after_30_days() {
     clean(&f, now + Duration::days(30) + MINUTE).await;
     assert_eq!(store.memory(of.id).await.unwrap(), None);
     assert_eq!(count(&f, "memories WHERE content LIKE '%tea%' OR sameness LIKE '%tea%'").await, 0);
+    // By which it could be told what it had said.
+    assert_eq!(count(&f, &format!("vectors WHERE item = {}", of.id)).await, 0);
+    assert_eq!(count(&f, "vectors").await, 1);
     assert_eq!(store.memory(stays.id).await.unwrap().unwrap().state, MemoryState::Active);
 
     let logged = service.change(&user, deleted).await.unwrap();
@@ -535,6 +664,23 @@ async fn a_file_goes_90_days_after_its_message_with_all_its_copies() {
     assert_eq!(there(&again), [true; 3]);
     assert_eq!(count(&f, "files").await, 1);
     assert_eq!(count(&f, "pragma_foreign_key_check").await, 0);
+}
+
+/// Its worker may be reading it, in a conversation of its own.
+#[tokio::test]
+async fn a_file_stays_while_a_worker_of_its_chat_is_at_work() {
+    let f = engine().await;
+    // A file that has only just been saved is not looked for yet.
+    let now = now() + Duration::days(2);
+    let paths = file(&f, "a.png", b"one", now - Duration::days(91)).await;
+    file(&f, "b.png", b"two", now - Duration::days(1)).await;
+    worker(&f, now - Duration::days(1)).await;
+    run(&f, "UPDATE workflows SET status = 'open', ended_at = NULL").await;
+    clean(&f, now).await;
+    assert_eq!(there(&paths), [true; 3]);
+    run(&f, "UPDATE workflows SET status = 'ended', ended_at = created_at").await;
+    clean(&f, now).await;
+    assert_eq!(there(&paths), [false; 3]);
 }
 
 #[tokio::test]
@@ -784,6 +930,37 @@ async fn a_night_by_hand_does_all_that_is_due_whatever_the_clock_says() {
     a.st.service.shutdown().await;
 }
 
+/// With the checks of answers off, nobody asks.
+#[tokio::test]
+async fn an_open_question_that_nobody_asks_keeps_no_run() {
+    let a = app_with(OcConfig::default(), |s| {
+        s.evolution.housekeeping = true;
+        // A skill is still judged by its runs then.
+        (s.checks.answers, s.checks.afterwards) = (false, true);
+    })
+    .await;
+    a.st.service.resume().await.unwrap();
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
+    old_file(&a).await;
+    let run = "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (1, 'chat', 'done', ?1, ?1)";
+    // At once, because a night of its own may be going on.
+    let mut tx = a.st.pool.begin().await.unwrap();
+    let mut runs = Vec::new();
+    for days in [91, 91, 0] {
+        let at = now() - Duration::days(days);
+        runs.push(sqlx::query(run).bind(at).execute(&mut *tx).await.unwrap().last_insert_rowid());
+    }
+    let sql = "INSERT INTO asked_runs (run_id, topic, again_at) VALUES (?, 'used', '2999-01-01T00:00:00Z'),
+                                                                     (?, 'caused', '2999-01-01T00:00:00Z')";
+    sqlx::query(sql).bind(runs[0]).bind(runs[1]).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    a.st.service.night(&user).await.unwrap();
+    let emptied: Vec<bool> =
+        sqlx::query_scalar("SELECT emptied_at IS NOT NULL FROM runs ORDER BY id").fetch_all(&a.st.pool).await.unwrap();
+    assert_eq!(emptied, [true, false, false]);
+    a.st.service.shutdown().await;
+}
+
 async fn files_left(a: &App) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM files").fetch_one(&a.st.pool).await.unwrap()
 }
@@ -868,7 +1045,18 @@ async fn no_step_reads_a_whole_table() {
     .await;
     // Only what is as few as skills, versions, drafts and tasks: `x` is what drafts are made of.
     let needed = [("what is still needed", "SELECT x.run_id AS \"run!: i64\" FROM drafts d", "cases_active")];
-    let few =
-        ["SCAN x", "SCAN s", "SCAN v", "SCAN t", "SCAN j", "SCAN skill_runs_after", "USE TEMP B-TREE FOR ORDER BY"];
+    let few = [
+        "SCAN x",
+        "SCAN skills",
+        "SCAN tasks",
+        "SCAN s",
+        "SCAN v",
+        "SCAN t",
+        "SCAN j",
+        "SCAN skill_runs_after",
+        "SCAN tasks_at_hand",
+        "USE TEMP B-TREE FOR ORDER BY",
+        "USE TEMP B-TREE FOR LAST TERM OF ORDER BY",
+    ];
     support::assert_plans(&needed, &few).await;
 }
