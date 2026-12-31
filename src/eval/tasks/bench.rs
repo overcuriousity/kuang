@@ -1,7 +1,8 @@
 //! Lets the model do one task in a server of its own: a fresh data directory, no port, and nobody but this to talk to.
 
 use std::fs::{self, DirBuilder, Permissions};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -18,26 +19,37 @@ use uuid::Uuid;
 
 use super::Switch;
 use super::expect::{File, Procedure, Remembered, Seen, Spec, escaped};
+use crate::checks::{Judges, calls, of_case};
 use crate::config::{APP, LeaveOut, Permission, Settings, secrets};
 use crate::error::Error;
 use crate::llm::{LlmError, NamedBackend, Pool, PoolError};
 use crate::memory::embed::{Embedder, sentence};
 use crate::sandbox::{Sandbox, policy};
-use crate::service::{Sent, Service};
+use crate::service::{RunDetail, Sent, Service};
 use crate::store::cases::Case;
 use crate::store::index::Indexed;
 use crate::store::memories::{Added, MemoryFilter, NewMemory, Source};
 use crate::store::skills::{AddedVersion, NewVersion};
-use crate::store::{Cost, Origin, RunKind, RunStatus, StepStatus, Store, TaskFilter, Verdict};
+use crate::store::{Cost, NewCheck, Origin, Question, RunKind, RunStatus, StepStatus, Store, TaskFilter, Verdict};
 use crate::tools::redact::Redactor;
 use crate::tools::sha256;
 use crate::{app, db};
 
 /// Not `/tmp`, where commands may do as they like, so that no data can be there.
 const PLACE: &str = "/var/tmp";
+const PREFIX: &str = "kuang-eval-";
 const WEB_TOOLS: [&str; 2] = ["search_web", "fetch_url"];
 /// How often is looked whether a task is over.
 const LOOK: Duration = Duration::from_millis(50);
+/// Files that a case has written which its judge is shown, and those of which it is told the names.
+const MOST_WRITTEN: usize = 5;
+const MOST_NAMED: usize = 20;
+/// Of each, before it is shortened to what the judge has room for.
+const MOST_CHARS: usize = 64 * 1024;
+/// Files and folders of a workspace that are looked at for that.
+const MOST_LOOKED_AT: usize = 2_000;
+/// In each directory of a run. Whoever uses it holds a lock on this file, and one that nobody holds was left by a kill.
+const IN_USE: &str = "in-use";
 /// How long is waited for what was cancelled.
 const LET_GO: Duration = Duration::from_secs(5);
 
@@ -45,6 +57,8 @@ const LET_GO: Duration = Duration::from_secs(5);
 pub struct Bench {
     cfg: OcConfig,
     settings: Settings,
+    /// Whose judge says how a case was done, also once a bench has other settings: a setup must not judge itself.
+    judging: Settings,
     /// Commands must reach none of these, besides the fresh data directory.
     protected: Vec<PathBuf>,
     exe: PathBuf,
@@ -100,7 +114,7 @@ impl Bench {
     pub fn with_settings(&self, settings: Settings) -> Result<Self, Error> {
         let keys = [self.keys.clone(), secrets(&self.cfg, &settings)].concat();
         let bench = Self::confined(self.cfg.clone(), settings, self.protected.clone(), self.exe.clone(), keys)?;
-        Ok(Self { limit: self.limit, keep: self.keep, ..bench })
+        Ok(Self { limit: self.limit, keep: self.keep, judging: self.judging.clone(), ..bench })
     }
 
     /// With nothing of these settings that could reach out of a run or into one, besides the models.
@@ -143,6 +157,7 @@ impl Bench {
         let limit = Duration::from_secs(super::SECONDS.into());
         Ok(Self {
             cfg,
+            judging: settings.clone(),
             settings,
             protected,
             exe,
@@ -230,7 +245,15 @@ impl Bench {
         let db = db::open(&place.path).await?;
         let owner = settings.owner.trim();
         let user = users::create(&db, owner, owner, true, None, OffsetDateTime::now_utc()).await?;
-        let sandbox = Sandbox::new(self.exe.clone(), self.policy(&place.path)?, workspace.clone());
+        let mut policy = self.policy(&place.path)?;
+        if case.is_some() {
+            let temporary = place.path.join("tmp");
+            fs::create_dir(&temporary).map_err(|error| {
+                Error::Config(format!("The directory {} cannot be created: {error}.", temporary.display()))
+            })?;
+            policy = policy.with_temporary(policy::resolve(&temporary)?);
+        }
+        let sandbox = Sandbox::new(self.exe.clone(), policy, workspace.clone());
         let timezone = settings.timezone.clone();
         let store = Store::new(db.clone());
         if case.is_some() {
@@ -258,9 +281,13 @@ impl Bench {
         }
         let with_memory = settings.memory.enabled;
         let service = app::service(&self.cfg, Arc::new(settings), &place.path, db.clone(), sandbox)?;
-        service.resume().await?;
-        let left = Some(Left { db, _place: place });
+        let left = Some(Left { db, place });
         let mut server = Server { service, store, user, thread: 0, declined: 0, left };
+        if let Err(error) = server.service.resume().await {
+            // A part of it can run already.
+            server.end().await;
+            return Err(error);
+        }
         let mut done = self.work(&mut server, spec, case, workspace, timezone, stopping).await;
         if let Ok(Outcome::Measured(measured) | Outcome::Judged(measured, _)) = &mut done
             && with_memory
@@ -292,6 +319,19 @@ impl Bench {
             }
         }
         Ok(())
+    }
+
+    /// Whether what a case has led to does what was asked for.
+    async fn judge(&self, server: &Server, spec: &Spec, run: &RunDetail, workspace: &Path) -> Result<Verdict, Error> {
+        let Some(Left { place, .. }) = &server.left else { return Ok(Verdict::Unknown) };
+        let judges = Judges::new(&place.path, &self.judging, server.store.clone(), self.redactor.clone())?;
+        let backends = pool(&self.judging, self.judging.roles.for_checks())?;
+        let (files, others) = written(workspace, &spec.files);
+        let answer = run.reply.as_ref().map(|reply| reply.text.as_str()).unwrap_or_default();
+        let request = spec.messages.join("\n\n");
+        let evidence = of_case(&request, &calls(&run.steps), (&files, &others), answer, &self.redactor);
+        let judged = judges.judge(&evidence, &[Question::Objective], &backends).await;
+        Ok(judged.checks.first().and_then(NewCheck::verdict).unwrap_or(Verdict::Unknown))
     }
 
     async fn work(
@@ -345,7 +385,7 @@ impl Bench {
         }
         let mut failures = Vec::new();
         if in_time {
-            let (seen, failed) = server.seen(last, workspace, timezone, began, ended).await?;
+            let (seen, failed) = server.seen(last, workspace.clone(), timezone, began, ended).await?;
             failures.extend(failed);
             failures.extend(spec.expect.iter().filter_map(|expect| expect.failure(&seen)));
         } else {
@@ -354,12 +394,11 @@ impl Bench {
         let verdict = match case {
             Some(case) if case.judged && failures.is_empty() => {
                 let run = server.service.run(&server.user, last).await?;
-                let request = spec.messages.join("\n\n");
-                let judged = server.service.judge_case(&request, &run);
+                let judged = self.judge(server, spec, &run, &workspace);
                 tokio::select! {
                     biased;
                     () = stopping.cancelled() => return Ok(Outcome::Stopped),
-                    verdict = judged => Some(verdict),
+                    verdict = judged => Some(verdict?),
                 }
             }
             _ => None,
@@ -373,6 +412,64 @@ impl Bench {
             None => Outcome::Measured(measured),
         })
     }
+}
+
+/// What the work of a case has left in the workspace, besides hidden files and those that are no text: the first ones with
+/// their content, and the paths of some others.
+fn written(workspace: &Path, given: &[File]) -> (Vec<File>, Vec<String>) {
+    let (mut files, mut others, mut looked_at) = (Vec::new(), Vec::new(), 0);
+    let mut folders = vec![workspace.to_owned()];
+    while let Some(folder) = folders.pop() {
+        let mut entries: Vec<_> = fs::read_dir(&folder).into_iter().flatten().flatten().collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            looked_at += 1;
+            if looked_at > MOST_LOOKED_AT || others.len() == MOST_NAMED {
+                return (files, others);
+            }
+            // That of the entry itself, so no link is followed out of the workspace.
+            let (path, Ok(kind)) = (entry.path(), entry.file_type()) else { continue };
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if kind.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let name = path.strip_prefix(workspace).ok().and_then(Path::to_str);
+            let (true, Some(name)) = (kind.is_file(), name) else { continue };
+            let Some(content) = start_of(&path) else { continue };
+            if given.iter().any(|file| file.path == name && start(&file.content) == content) {
+                continue;
+            }
+            if files.len() < MOST_WRITTEN {
+                files.push(File { path: name.to_owned(), content, outside: true });
+            } else {
+                others.push(name.to_owned());
+            }
+        }
+    }
+    (files, others)
+}
+
+/// As much of a file as a judge could be shown. Nothing if it is no text.
+fn start_of(path: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path).ok()?.take(4 * MOST_CHARS as u64).read_to_end(&mut bytes).ok()?;
+    let is_cut = bytes.len() == 4 * MOST_CHARS;
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        // The last character can have been cut.
+        Err(error) if is_cut && error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    (!text.contains('\0')).then(|| start(text))
+}
+
+fn start(text: &str) -> String {
+    text.chars().take(MOST_CHARS).collect()
 }
 
 struct Server {
@@ -389,7 +486,7 @@ struct Server {
 /// What a server needs until it has ended. The directory goes last.
 struct Left {
     db: SqlitePool,
-    _place: Place,
+    place: Place,
 }
 
 /// A run that is given up in the middle would otherwise go on.
@@ -503,7 +600,8 @@ impl Server {
 /// A new data directory, which is removed when this is dropped.
 pub(crate) struct Place {
     path: PathBuf,
-    keep: bool,
+    /// Nothing if it is to be kept, so that [`remove_stale`] leaves it too.
+    _in_use: Option<fs::File>,
 }
 
 impl Place {
@@ -512,30 +610,74 @@ impl Place {
     }
 
     pub(crate) fn new(keep: bool) -> Result<Self, Error> {
-        let path = Path::new(PLACE).join(format!("{APP}-eval-{}", Uuid::new_v4().simple()));
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .map_err(|error| Error::Config(format!("The directory {} cannot be created: {error}.", path.display())))?;
-        if keep {
+        let path = Path::new(PLACE).join(format!("{PREFIX}{}", Uuid::new_v4().simple()));
+        let failed = |error: std::io::Error| {
+            Error::Config(format!("The directory {} cannot be created: {error}.", path.display()))
+        };
+        DirBuilder::new().mode(0o700).create(&path).map_err(failed)?;
+        let in_use = if keep {
             eprintln!("The next run is in {}.", path.display());
-        }
-        Ok(Self { path, keep })
+            None
+        } else {
+            Some(hold(&path).inspect_err(|_| remove(&path)).map_err(failed)?)
+        };
+        Ok(Self { path, _in_use: in_use })
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        if self.keep {
-            return;
+        if self._in_use.is_some() {
+            remove(&self.path);
         }
-        // Commands can have locked their own folders.
-        let removed = fs::remove_dir_all(&self.path).or_else(|_| {
-            unlock(&self.path);
-            fs::remove_dir_all(&self.path)
-        });
-        if let Err(error) = removed {
-            eprintln!("The directory {} cannot be removed: {error}. Remove it yourself.", self.path.display());
+    }
+}
+
+/// Under its name only once it is locked, so that nobody takes a new directory for one that was left.
+fn hold(place: &Path) -> std::io::Result<fs::File> {
+    let new = place.join("new");
+    let file = fs::File::create(&new)?;
+    file.try_lock()?;
+    fs::rename(new, place.join(IN_USE))?;
+    Ok(file)
+}
+
+fn remove(place: &Path) {
+    // Commands can have locked their own folders.
+    let removed = remove_all(place).or_else(|_| {
+        unlock(place);
+        remove_all(place)
+    });
+    if let Err(error) = removed {
+        eprintln!("The directory {} cannot be removed: {error}. Remove it yourself.", place.display());
+    }
+}
+
+/// The file that says whose it is goes last, so that a kill in the middle leaves one that is found again.
+fn remove_all(place: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(place)? {
+        let entry = entry?;
+        if entry.file_name() == IN_USE {
+            continue;
+        }
+        if entry.file_type()?.is_dir() { fs::remove_dir_all(entry.path())? } else { fs::remove_file(entry.path())? }
+    }
+    fs::remove_dir_all(place)
+}
+
+/// Removes the directories of runs whose process was killed. What was in a case is the owner's.
+pub fn remove_stale() {
+    let us = rustix::process::geteuid().as_raw();
+    for entry in fs::read_dir(PLACE).into_iter().flatten().flatten() {
+        let is_named = entry.file_name().to_str().is_some_and(|name| name.starts_with(PREFIX));
+        // That of the entry itself, because anybody can put a link there.
+        let is_ours = is_named && entry.metadata().is_ok_and(|entry| entry.is_dir() && entry.uid() == us);
+        if !is_ours {
+            continue;
+        }
+        let Ok(file) = fs::File::open(entry.path().join(IN_USE)) else { continue };
+        if file.try_lock().is_ok() {
+            remove(&entry.path());
         }
     }
 }

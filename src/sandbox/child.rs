@@ -250,13 +250,13 @@ pub fn confined() -> ExitCode {
     let Ok(mut control) = control() else { return ExitCode::FAILURE };
     let sentence = match prepare(&mut control) {
         // On standard error, this would look like the output of a command that ran.
-        Ok((Op::Shell { command }, workspace, _)) => shell(&command, &workspace),
-        Ok((Op::Read { path, max_bytes }, workspace, _)) => return ended(read(&workspace.join(path), max_bytes)),
-        Ok((Op::Write { path }, workspace, content)) => return ended(write(&workspace.join(path), &content)),
-        Ok((Op::Add { folder, name }, workspace, content)) => {
+        Ok((Op::Shell { command }, workspace, _, temporary)) => shell(&command, &workspace, &temporary),
+        Ok((Op::Read { path, max_bytes }, workspace, _, _)) => return ended(read(&workspace.join(path), max_bytes)),
+        Ok((Op::Write { path }, workspace, content, _)) => return ended(write(&workspace.join(path), &content)),
+        Ok((Op::Add { folder, name }, workspace, content, _)) => {
             return ended(add(&workspace, &folder, &name, &content).map(|name| println!("{name}")));
         }
-        Ok((Op::Filter { program, args, .. }, _, input)) => match filter(&program, &args, &input) {
+        Ok((Op::Filter { program, args, .. }, _, input, _)) => match filter(&program, &args, &input) {
             Err(e) if e.kind() == ErrorKind::NotFound => return ExitCode::from(NOT_FOUND),
             Err(e) => format!("The program {program} could not be started: {e}."),
             Ok(never) => match never {},
@@ -273,7 +273,7 @@ fn ended(done: Result<(), String>) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn prepare(control: &mut UnixStream) -> Result<(Op, PathBuf, Vec<u8>), String> {
+fn prepare(control: &mut UnixStream) -> Result<(Op, PathBuf, Vec<u8>, PathBuf), String> {
     let garbled = || "This command is for Kuang's own use.".to_owned();
     let mut message = Vec::new();
     control.read_to_end(&mut message).map_err(|_| garbled())?;
@@ -288,7 +288,7 @@ fn prepare(control: &mut UnixStream) -> Result<(Op, PathBuf, Vec<u8>), String> {
     }
     confine_files(&policy)?;
     filter_calls(policy.network).map_err(|e| format!("The sandbox could not be applied: {e}."))?;
-    Ok((op, workspace, content))
+    Ok((op, workspace, content, policy.temporary))
 }
 
 fn confine_files(policy: &Policy) -> Result<(), String> {
@@ -389,7 +389,7 @@ fn filter_calls(network: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Returns only if the shell could not be started.
-fn shell(command: &str, workspace: &Path) -> String {
+fn shell(command: &str, workspace: &Path, temporary: &Path) -> String {
     let error = Command::new("/bin/sh")
         .arg("-c")
         .arg(command)
@@ -398,7 +398,7 @@ fn shell(command: &str, workspace: &Path) -> String {
         .env("HOME", workspace)
         .env("LANG", "C.UTF-8")
         .env("TERM", "dumb")
-        .env("TMPDIR", "/tmp")
+        .env("TMPDIR", temporary)
         .current_dir(workspace)
         .stdin(Stdio::null())
         .exec();

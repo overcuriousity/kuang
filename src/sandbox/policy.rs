@@ -49,7 +49,9 @@ const PROGRAMS: [&str; 9] = [
     "/etc/alternatives",
 ];
 const READ_RUN: &str = "/run/systemd/resolve";
-const WRITE: [&str; 7] = ["/tmp", "/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty"];
+/// Where commands put what is temporary, unless [`Policy::with_temporary`] says otherwise.
+const TEMPORARY: &str = "/tmp";
+const WRITE: [&str; 7] = [TEMPORARY, "/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty"];
 
 /// Every path is absolute and free of symlinks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,13 +60,31 @@ pub struct Policy {
     pub write: Vec<PathBuf>,
     pub network: bool,
     pub allow_weaker: bool,
+    /// What commands find as TMPDIR.
+    pub temporary: PathBuf,
 }
 
 impl Policy {
+    /// With this folder in the place of `/tmp`, so that a command finds nothing there of others and leaves them nothing. It
+    /// has to be there, and is absolute and free of symlinks.
+    pub(crate) fn with_temporary(mut self, folder: PathBuf) -> Self {
+        let common = present(&[TEMPORARY]);
+        self.write.retain(|path| !common.contains(path));
+        self.write.push(folder.clone());
+        self.temporary = folder;
+        self
+    }
+
     /// For a program that only turns its input into its output.
     pub(super) fn of_a_filter(&self) -> Self {
         let write = present(&["/dev/null"]);
-        Self { read: present(&PROGRAMS), write, network: false, allow_weaker: self.allow_weaker }
+        Self {
+            read: present(&PROGRAMS),
+            write,
+            network: false,
+            allow_weaker: self.allow_weaker,
+            temporary: TEMPORARY.into(),
+        }
     }
 }
 
@@ -192,7 +212,8 @@ pub fn build(settings: &SandboxSettings, workspace: &Path, protected: &[PathBuf]
             list.push(resolved);
         }
     }
-    Ok(Policy { read, write, network: settings.network, allow_weaker: settings.allow_weaker })
+    let (network, allow_weaker) = (settings.network, settings.allow_weaker);
+    Ok(Policy { read, write, network, allow_weaker, temporary: TEMPORARY.into() })
 }
 
 /// Follows symlinks as far as the path exists and keeps the rest as written.

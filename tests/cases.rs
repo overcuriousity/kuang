@@ -717,6 +717,119 @@ async fn every_run_for_a_case_carries_the_mark() {
     assert_eq!((marks, asked), (vec![true], Vec::new()));
 }
 
+/// The setup under test is not to say of itself how it did.
+#[tokio::test]
+async fn another_setup_is_judged_by_the_same_judge() {
+    let (h, other) = (Home::new().await, ModelServer::start().await);
+    works(&h.model, "not_met");
+    works(&other, "met");
+    let mut settings = h.settings();
+    settings.backends[0].base_url = Some(other.url());
+    let bench = h.bench().with_settings(settings).unwrap();
+    // Also of one that comes of another one.
+    let bench = bench.with_settings(bench.settings().clone()).unwrap();
+    match bench.run_case(&case(true, json!([]))).await.unwrap() {
+        Outcome::Judged(_, verdict) => assert_eq!(verdict, Verdict::NotMet),
+        done => panic!("{done:?}"),
+    }
+    assert!(h.model.requests().iter().all(is_judge));
+    assert!(!other.requests().is_empty());
+}
+
+#[tokio::test]
+async fn the_judge_sees_the_files_that_were_written() {
+    let h = Home::new().await;
+    h.model.follow_with(|request| {
+        let reply = if is_judge(request) {
+            Reply::Text(json!({"objective": {"reason": "It is there.", "verdict": "met"}}).to_string())
+        } else if request["messages"].as_array().unwrap().last().unwrap()["role"] == "tool" {
+            Reply::Text("It is written.".into())
+        } else {
+            let content = format!("The sum is 420. {}", "More of it. ".repeat(9000));
+            let write = |path: &str, content: &str| {
+                ("write_file".to_owned(), json!({"path": path, "content": content}).to_string())
+            };
+            let shell = json!({"command": "printf 'by a command' > more.txt; ln -s /etc/passwd link.txt"}).to_string();
+            Reply::Calls(
+                None,
+                vec![
+                    write("out/sum.txt", &content),
+                    write("own.txt", "300\n120\n"),
+                    ("execute_shell".to_owned(), shell),
+                ],
+            )
+        };
+        (StdDuration::ZERO, reply)
+    });
+    h.bench().run_case(&case(true, json!([]))).await.unwrap();
+    let asked = h.model.requests().into_iter().find(is_judge).unwrap();
+    let shown = asked["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_owned();
+    for part in ["out/sum.txt", "<outside source=\"file\">The sum is 420.", "more.txt", "by a command"] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    assert!(shown.chars().count() < 30_000 && !shown.contains("root:"), "{}", shown.len());
+    // Those that it was given and that are as they were are none that it has written.
+    let paths: Vec<&str> = shown.lines().filter(|line| ["own.txt", "bills.txt"].contains(line)).collect();
+    assert!(paths.is_empty(), "{paths:?}");
+}
+
+#[tokio::test]
+async fn commands_of_a_case_have_a_folder_of_their_own_for_what_is_temporary() {
+    let h = Home::new().await;
+    let left = tempfile::Builder::new().prefix("kuang-of-another").tempfile_in("/tmp").unwrap();
+    std::fs::write(left.path(), "from another case").unwrap();
+    let name = left.path().to_str().unwrap().to_owned();
+    h.model.follow_with(move |request| {
+        let reply = if request["messages"].as_array().unwrap().last().unwrap()["role"] == "tool" {
+            Reply::Text("Done.".into())
+        } else {
+            let command =
+                format!("echo 7 > $TMPDIR/a && cat $TMPDIR/a && echo in $TMPDIR; cat {name}; echo 1 > {name}");
+            Reply::Calls(None, vec![("execute_shell".to_owned(), json!({"command": command}).to_string())])
+        };
+        (StdDuration::ZERO, reply)
+    });
+    h.bench().run_case(&case(false, json!([{"answer_contains": {"any_of": ["Done"]}}]))).await.unwrap();
+    let last = h.model.requests().pop().unwrap()["messages"].as_array().unwrap().last().unwrap().to_string();
+    assert!(last.contains("in /var/tmp/kuang-eval-") && !last.contains("from another case"), "{last}");
+    assert_eq!(std::fs::read_to_string(left.path()).unwrap(), "from another case");
+}
+
+/// Like one that a killed server leaves, whose files may be the owner's.
+fn left_behind() -> PathBuf {
+    let place = PathBuf::from(format!("/var/tmp/kuang-eval-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(place.join("workspace/locked")).unwrap();
+    std::fs::write(place.join("workspace/bills.txt"), "300").unwrap();
+    std::fs::write(place.join("in-use"), "").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(place.join("workspace/locked"), std::fs::Permissions::from_mode(0o0)).unwrap();
+    place
+}
+
+#[tokio::test]
+async fn what_a_killed_server_has_left_goes_at_the_next_start() {
+    let model = ModelServer::start().await;
+    let (stale, used, kept) = (left_behind(), left_behind(), left_behind());
+    let held = std::fs::File::open(used.join("in-use")).unwrap();
+    held.lock().unwrap();
+    // As with --keep.
+    std::fs::remove_file(kept.join("in-use")).unwrap();
+    let server = support::server::Server::new(&model).await;
+    let _running = server.start().await;
+    let there = [&stale, &used, &kept].map(|place| place.join("workspace/bills.txt").exists());
+    drop(held);
+    // By the command, also when there is nothing that it could do.
+    let config = server.dir.path().join("etc/config.toml");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_kuang"));
+    command.arg("--config").arg(&config).args(["eval", "tasks", "--task", "write", "--repeat", "1"]);
+    command.env("KUANG__DATA_DIR", server.dir.path().join("data"));
+    command.output().unwrap();
+    let used_after = used.exists();
+    std::fs::remove_dir(kept.join("workspace/locked")).unwrap();
+    std::fs::remove_dir_all(&kept).unwrap();
+    assert_eq!((there, used_after), ([false, true, true], false));
+}
+
 /// The librarian drops a job when a run wants the model.
 #[tokio::test]
 async fn a_case_that_is_given_up_goes_on_with_nothing() {

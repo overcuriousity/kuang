@@ -249,41 +249,63 @@ pub(crate) fn finished(
     (answer, source): (&str, Option<&str>),
     redactor: &Redactor,
 ) -> Evidence {
-    let text = |text: &str, source: Option<&str>| {
-        let text = redactor.clean(text);
-        match source {
-            Some(source) => Body::Marked(marked(source, &text)),
-            None => Body::Written(text),
-        }
-    };
+    let text = |text: &str, source: Option<&str>| written_or_marked(text, source, redactor);
     let part = |label: String, body: Body| Part { label, body };
-    // A path is in the text and not in the label, because the model has chosen it.
-    let file = |number: usize, what: &str, file: &File, source: Option<&str>| {
-        let path = without_marks(&flat(&redactor.clean(&file.path)));
-        [
-            part(format!("the path of the {what} file {number}"), Body::Written(path)),
-            part(format!("the content of the {what} file {number}"), text(&file.content, source)),
-        ]
-    };
     let (own, brought) = own_words(&spec.messages[0]);
     let mut parts = vec![part("what was asked for".to_owned(), text(own, None))];
     parts.extend(brought.map(|text| part("what came with that".to_owned(), Body::Marked(redactor.clean(text)))));
     let read = (1..).zip(&spec.files);
-    parts.extend(read.flat_map(|(number, one)| file(number, "read", one, one.outside.then_some("file"))));
+    parts.extend(read.flat_map(|(number, one)| of_file(number, "read", one, one.outside.then_some("file"), redactor)));
     parts.push(part("the tool calls".to_owned(), with_arguments(calls, redactor)));
-    parts.extend((1..).zip(written).flat_map(|(number, one)| file(number, "written", one, source)));
+    parts.extend((1..).zip(written).flat_map(|(number, one)| of_file(number, "written", one, source, redactor)));
     parts.push(part("the answer".to_owned(), text(answer, source)));
     Evidence(parts)
 }
 
+fn written_or_marked(text: &str, source: Option<&str>, redactor: &Redactor) -> Body {
+    let text = redactor.clean(text);
+    match source {
+        Some(source) => Body::Marked(marked(source, &text)),
+        None => Body::Written(text),
+    }
+}
+
+/// A path is in the text and not in the label, because the model has chosen it.
+fn of_file(number: usize, what: &str, file: &File, source: Option<&str>, redactor: &Redactor) -> [Part; 2] {
+    let path = without_marks(&flat(&redactor.clean(&file.path)));
+    [
+        Part { label: format!("the path of the {what} file {number}"), body: Body::Written(path) },
+        Part {
+            label: format!("the content of the {what} file {number}"),
+            body: written_or_marked(&file.content, source, redactor),
+        },
+    ]
+}
+
 /// What a judge is given that says whether the work of a case was done: as of a worker, whose objective is the request.
-pub(crate) fn of_case(request: &str, calls: &[Call], answer: &str, redactor: &Redactor) -> Evidence {
+/// `written` are files that the work has left, and `others` the paths of those that there is no room for.
+pub(crate) fn of_case(
+    request: &str,
+    calls: &[Call],
+    (written, others): (&[File], &[String]),
+    answer: &str,
+    redactor: &Redactor,
+) -> Evidence {
     let entries = calls.iter().map(|call| entry(call, true, redactor)).collect();
     let (own, brought) = own_words(request);
-    let mut parts = vec![(OBJECTIVE, Body::Written(redactor.clean(own)))];
-    parts.extend(brought.map(|text| ("what the worker was given with it", Body::Marked(redactor.clean(text)))));
-    parts.extend([(WORKER_CALLS, Body::Listed(entries, None)), (RESULT, Body::Written(redactor.clean(answer)))]);
-    Evidence(parts.into_iter().map(|(label, body)| Part { label: label.to_owned(), body }).collect())
+    let part = |label: &str, body: Body| Part { label: label.to_owned(), body };
+    let mut parts = vec![part(OBJECTIVE, Body::Written(redactor.clean(own)))];
+    parts.extend(brought.map(|text| part("what the worker was given with it", Body::Marked(redactor.clean(text)))));
+    parts.push(part(WORKER_CALLS, Body::Listed(entries, None)));
+    // Always marked, because a file can say to a judge what it likes.
+    parts.extend((1..).zip(written).flat_map(|(number, one)| of_file(number, "written", one, Some("file"), redactor)));
+    if !others.is_empty() {
+        let line =
+            |path: &String| Entry { line: format!("- {}", without_marks(&flat(&redactor.clean(path)))), output: None };
+        parts.push(part("other files that were written", Body::Listed(others.iter().map(line).collect(), None)));
+    }
+    parts.push(part(RESULT, Body::Written(redactor.clean(answer))));
+    Evidence(parts)
 }
 
 /// What [`used`] gives, with why the work was not good enough as far as that is known.
