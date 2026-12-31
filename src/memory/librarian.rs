@@ -85,6 +85,11 @@ pub trait Job: Send + Sync {
 
     /// Forgets what is only in memory, because the index is rebuilt.
     fn start_over(&self) {}
+
+    /// Whether somebody has asked for the job since this was last called. That ends its pause.
+    fn is_asked_for(&self) -> bool {
+        false
+    }
 }
 
 /// The step that [`Job::wants_model`] has found, for the call of [`Job::next`] with the same time, so that it is looked
@@ -118,6 +123,7 @@ pub trait AnyJob: Send + Sync {
     fn next(&self, now: OffsetDateTime) -> BoxFuture<'_, Result<Did, Error>>;
     fn wants_model(&self, now: OffsetDateTime) -> BoxFuture<'_, Result<bool, Error>>;
     fn start_over(&self);
+    fn is_asked_for(&self) -> bool;
 }
 
 impl<J: Job> AnyJob for J {
@@ -135,6 +141,10 @@ impl<J: Job> AnyJob for J {
 
     fn start_over(&self) {
         Job::start_over(self);
+    }
+
+    fn is_asked_for(&self) -> bool {
+        Job::is_asked_for(self)
     }
 }
 
@@ -428,6 +438,9 @@ impl Turn {
     }
 
     async fn take(&mut self, store: &Store, longest_wait: Duration) -> Duration {
+        if self.job.is_asked_for() {
+            (self.failures, self.not_before) = (0, None);
+        }
         if let Some(left) = self.not_before.map(|time| time.saturating_duration_since(Instant::now()))
             && !left.is_zero()
         {

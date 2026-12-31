@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO asked_pairs (one, other, night) VALUES (?, ?, ?)\n               ON CONFLICT (one, other) DO UPDATE SET night = excluded.night RETURNING failed AS \"failed!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "failed!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "asked_pairs",
+            "name": "failed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "36a620be709ee6d0341d3cfac373aecfaa2aa2f119055cecae64dc92da781c5e"
+}

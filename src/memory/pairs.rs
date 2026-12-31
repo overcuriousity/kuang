@@ -12,7 +12,7 @@ use super::alike::Aim;
 use super::embed::Embedder;
 use super::merge::{Compared, Comparing, in_order};
 use super::search::similarity;
-use crate::checks::Decider;
+use crate::checks::{Decider, Matter};
 use crate::error::Error;
 use crate::llm::Pool;
 use crate::store::Store;
@@ -43,22 +43,30 @@ pub struct Pairs {
     found: Mutex<Option<(String, VecDeque<Pair>)>>,
 }
 
+/// What became of the next pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Went {
+    Asked,
+    /// There is none.
+    Over,
+    /// There is one, but not for this night: enough were asked about, or no judge is there who can say it.
+    Waits,
+}
+
 impl Pairs {
     pub fn new(parts: PairParts) -> Self {
         Self { parts, found: Mutex::default() }
     }
 
-    /// Asks about the next pair of this night. False if there is none, or if enough were asked about.
-    pub(crate) async fn next(&self, night: &str, now: OffsetDateTime) -> Result<bool, Error> {
+    /// Asks about the next pair of this night.
+    pub(crate) async fn next(&self, night: &str, now: OffsetDateTime) -> Result<Went, Error> {
         let PairParts { store, backends, decider, prompt, redactor, .. } = &self.parts;
         let mut found = self.found.lock().await;
-        let room = MOST_PAIRS.saturating_sub(store.asked_in_night(night).await?);
         if !matches!(&*found, Some((of, _)) if of == night) {
-            let pairs = if room == 0 { VecDeque::new() } else { self.near().await? };
-            *found = Some((night.to_owned(), pairs));
+            *found = Some((night.to_owned(), self.near(night).await?));
         }
-        let Some((_, left)) = &mut *found else { return Ok(false) };
-        while let Some(pair) = left.front().copied().filter(|_| room > 0) {
+        let Some((_, left)) = &mut *found else { return Ok(Went::Over) };
+        while let Some(pair) = left.front().copied() {
             let active =
                 async |id| Ok::<_, Error>(store.memory(id).await?.filter(|memory| memory.state == MemoryState::Active));
             let (Some(older), Some(newer)) = (active(pair.0).await?, active(pair.1).await?) else {
@@ -70,9 +78,16 @@ impl Pairs {
                 left.pop_front();
                 continue;
             }
-            store.ask_about(pair, night).await?;
-            let [first, second] = in_order(older, newer);
+            if store.asked_in_night(night).await? >= MOST_PAIRS || !decider.can_say(Matter::Relation).await {
+                *found = None;
+                return Ok(Went::Waits);
+            }
             let comparing = Comparing { backends, decider, prompt, redactor };
+            let has_failed = store.ask_about(pair, night).await?;
+            if has_failed {
+                comparing.is_there().await?;
+            }
+            let [first, second] = in_order(older, newer);
             match comparing.compare([&first, &second]).await? {
                 Compared::As(relation, judged) => {
                     let is_merged = store.merge(first.id, second.id, &relation, Some(&judged), &[], now).await?;
@@ -88,28 +103,36 @@ impl Pairs {
                         "two memories were compared"
                     );
                 }
-                Compared::Failed { why, error, .. } => {
-                    // These two may be what ends the server of the model, so the others come before them.
-                    left.rotate_left(1);
-                    comparing.blames_the_text(error.as_ref(), &why).await?;
-                    left.pop_back();
-                    store.fail_pair(pair).await?;
+                Compared::Failed { why, judged, error } => {
+                    store.suspect_pair(pair).await?;
+                    // Only the decision model is good enough then, and it may be away. No other can be asked for it.
+                    if judged.is_none() && !decider.has_language_for(Matter::Relation).await {
+                        *found = None;
+                        return Ok(Went::Waits);
+                    }
+                    if !has_failed {
+                        // These two may be what ends the server of the model, so the others come before them.
+                        left.rotate_left(1);
+                        comparing.blames_the_text(error.as_ref(), &why).await?;
+                        left.rotate_right(1);
+                    }
+                    store.fail_pair(pair, night).await?;
                     tracing::warn!(first = first.id, second = second.id, why, "two memories were not compared");
-                    return Ok(true);
                 }
             }
             left.pop_front();
-            return Ok(true);
+            return Ok(Went::Asked);
         }
         // Whoever asks for another night gets what is new by then.
         *found = None;
-        Ok(false)
+        Ok(Went::Over)
     }
 
-    /// Those that are near and were not asked about, the nearest first.
-    async fn near(&self) -> Result<VecDeque<Pair>, Error> {
+    /// Those that are near and were not asked about, the nearest first, and at the end those with which a model has failed.
+    async fn near(&self, night: &str) -> Result<VecDeque<Pair>, Error> {
         let PairParts { store, embedder, .. } = &self.parts;
-        let asked = store.asked_pairs().await?;
+        let asked = store.settled_pairs(night).await?;
+        let failed = store.failed_pairs().await?;
         let work: Box<dyn FnOnce() -> VecDeque<Pair> + Send> = match embedder {
             Some(embedder) => {
                 let (vectors, least) =
@@ -130,7 +153,9 @@ impl Pairs {
         };
         // A chat must not wait for it.
         let found = tokio::task::spawn_blocking(work).await;
-        Ok(found.map_err(|error| OcError::internal(format!("comparing memories has failed: {error}")))?)
+        let found = found.map_err(|error| OcError::internal(format!("comparing memories has failed: {error}")))?;
+        let (last, first): (Vec<Pair>, Vec<Pair>) = found.into_iter().partition(|pair| failed.contains(pair));
+        Ok(first.into_iter().chain(last).collect())
     }
 }
 

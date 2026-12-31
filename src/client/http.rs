@@ -404,22 +404,26 @@ impl Server {
     /// What stands between here and the server may not wait for hours. The night goes on then, and asking again waits for
     /// the same one.
     pub(super) async fn night(&self) -> Result<Value, Error> {
-        let until = Instant::now() + NIGHT;
-        loop {
-            let answered = match self.call(Method::POST, "/night", &[], None, Some(NIGHT)).await {
-                Ok(response) => self.json(response).await,
-                Err(error) => Err(error),
-            };
-            match answered {
-                Err(Error::Refused { status: 404, .. }) => {
-                    return Err(Error::Failed(format!("{} runs an older version of Kuang.", self.name())));
+        // With it, a night that has ended in the meantime is not done once more.
+        let key = uuid::Uuid::new_v4().to_string();
+        let asking = async {
+            loop {
+                let answered = match self.call(Method::POST, "/night", &[("key", &key)], None, None).await {
+                    Ok(response) => self.json(response).await,
+                    Err(error) => Err(error),
+                };
+                match answered {
+                    Err(Error::Refused { status: 404, .. }) => {
+                        return Err(Error::Failed(format!("{} runs an older version of Kuang.", self.name())));
+                    }
+                    Err(Error::Broken(_) | Error::Refused { status: 502 | 504, .. }) => {
+                        tokio::time::sleep(CUT_OFF).await;
+                    }
+                    answer => return answer,
                 }
-                Err(Error::Broken(_) | Error::Refused { status: 502 | 504, .. }) if Instant::now() < until => {
-                    tokio::time::sleep(CUT_OFF).await;
-                }
-                answer => return answer,
             }
-        }
+        };
+        tokio::time::timeout(NIGHT, asking).await.unwrap_or_else(|_| Err(self.broken()))
     }
 
     /// `waits` says how often to wait when the server asks for it.

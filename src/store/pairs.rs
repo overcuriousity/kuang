@@ -29,10 +29,16 @@ impl Store {
         Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.id, row.content)).collect())
     }
 
-    /// Those that need no answer any more, each with the lower number first.
-    pub(crate) async fn asked_pairs(&self) -> Result<HashSet<(i64, i64)>, Error> {
-        let rows = sqlx::query!("SELECT one, other FROM asked_pairs WHERE done").fetch_all(&self.pool).await?;
-        Ok(rows.into_iter().map(|row| (row.one, row.other)).collect())
+    /// Those that need no answer any more, or none in this night, each with the lower number first.
+    pub(crate) async fn settled_pairs(&self, night: &str) -> Result<HashSet<(i64, i64)>, Error> {
+        let rows = sqlx::query!("SELECT one, other FROM asked_pairs WHERE done OR failed_in = ?", night);
+        Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.one, row.other)).collect())
+    }
+
+    /// Those with which a model has failed, and about which it is to be asked again.
+    pub(crate) async fn failed_pairs(&self) -> Result<HashSet<(i64, i64)>, Error> {
+        let rows = sqlx::query!("SELECT one, other FROM asked_pairs WHERE failed AND NOT done").fetch_all(&self.pool);
+        Ok(rows.await?.into_iter().map(|row| (row.one, row.other)).collect())
     }
 
     pub(crate) async fn were_asked_about(&self, one: i64, other: i64) -> Result<bool, Error> {
@@ -41,30 +47,42 @@ impl Store {
         Ok(done.fetch_optional(&self.pool).await?.is_some())
     }
 
-    /// How many pairs a judge was asked about in this night.
+    /// How many pairs are dealt with in this night. One whose question was interrupted is not.
     pub(crate) async fn asked_in_night(&self, night: &str) -> Result<usize, Error> {
-        let count = sqlx::query_scalar!("SELECT COUNT(*) FROM asked_pairs WHERE night = ?", night);
+        let count = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM asked_pairs WHERE night = ?1 AND (done OR failed_in = ?1)",
+            night
+        );
         Ok(usize::try_from(count.fetch_one(&self.pool).await?).unwrap_or_default())
     }
 
-    /// Before the question, so that it counts for the night whatever becomes of it.
-    pub(crate) async fn ask_about(&self, (one, other): (i64, i64), night: &str) -> Result<(), Error> {
-        sqlx::query!(
-            "INSERT INTO asked_pairs (one, other, night) VALUES (?, ?, ?)
-             ON CONFLICT (one, other) DO UPDATE SET night = excluded.night",
+    /// Before the question. Gives whether a model has failed with the two before.
+    pub(crate) async fn ask_about(&self, (one, other): (i64, i64), night: &str) -> Result<bool, Error> {
+        let failed = sqlx::query_scalar!(
+            r#"INSERT INTO asked_pairs (one, other, night) VALUES (?, ?, ?)
+               ON CONFLICT (one, other) DO UPDATE SET night = excluded.night RETURNING failed AS "failed!: bool""#,
             one,
             other,
             night
-        )
-        .execute(&self.pool)
-        .await?;
+        );
+        Ok(failed.fetch_one(&self.pool).await?)
+    }
+
+    /// Notes that a model gave nothing that can be used about the two, which may be because it is away. To be called
+    /// before anybody finds out, because Kuang can end in that.
+    pub(crate) async fn suspect_pair(&self, (one, other): (i64, i64)) -> Result<(), Error> {
+        sqlx::query!("UPDATE asked_pairs SET failed = 1 WHERE one = ? AND other = ?", one, other)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
-    /// Notes that a model gave nothing that can be used about the two.
-    pub(crate) async fn fail_pair(&self, (one, other): (i64, i64)) -> Result<(), Error> {
+    /// Notes that this was because of the two. That counts once a night.
+    pub(crate) async fn fail_pair(&self, (one, other): (i64, i64), night: &str) -> Result<(), Error> {
         sqlx::query!(
-            "UPDATE asked_pairs SET tries = tries + 1, done = tries + 1 >= ? WHERE one = ? AND other = ?",
+            "UPDATE asked_pairs SET failed = 1, failed_in = ?1, tries = tries + 1, done = tries + 1 >= ?2
+             WHERE one = ?3 AND other = ?4 AND failed_in IS NOT ?1",
+            night,
             MOST_TRIES,
             one,
             other

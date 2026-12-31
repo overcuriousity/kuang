@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT one, other FROM asked_pairs WHERE done",
+  "query": "SELECT one, other FROM asked_pairs WHERE failed AND NOT done",
   "describe": {
     "columns": [
       {
@@ -34,5 +34,5 @@
       false
     ]
   },
-  "hash": "b14c1a24cdaaaf6a3ecaec046769810fa5225887f4c67f2eee83dea76708ea61"
+  "hash": "88078aa89e80df34b18142764ce8bfcf6c478aef8c5035b24a424f13b24e4e1d"
 }

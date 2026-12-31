@@ -36,11 +36,9 @@ impl Store {
         Ok(())
     }
 
-    /// Has the night done again from this part on, if it is done. One that is under way goes on where it is.
+    /// Has the night done again from this part on, if it has begun.
     pub(crate) async fn reopen_night(&self, day: &str, job: &str) -> Result<(), Error> {
-        sqlx::query!("UPDATE nights SET job = ?, ended_at = NULL WHERE day = ? AND ended_at IS NOT NULL", job, day)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query!("UPDATE nights SET job = ?, ended_at = NULL WHERE day = ?", job, day).execute(&self.pool).await?;
         Ok(())
     }
 
@@ -50,10 +48,14 @@ impl Store {
         Ok(())
     }
 
-    /// Whether there was ever a night in which the housekeeping has begun.
-    pub(crate) async fn had_night(&self) -> Result<bool, Error> {
-        let had = sqlx::query_scalar!(r#"SELECT EXISTS (SELECT 1 FROM nights) AS "had!: bool""#);
-        Ok(had.fetch_one(&self.pool).await?)
+    /// Whether the housekeeping has never begun with a night, and Kuang deletes what is too old only since then.
+    pub(crate) async fn is_new_to_nights(&self, since: OffsetDateTime) -> Result<bool, Error> {
+        let is_new = sqlx::query_scalar!(
+            r#"SELECT NOT EXISTS (SELECT 1 FROM nights)
+                  AND EXISTS (SELECT 1 FROM cleaning WHERE julianday(since) > julianday(?)) AS "is_new!: bool""#,
+            since
+        );
+        Ok(is_new.fetch_one(&self.pool).await?)
     }
 
     /// Whether nothing is known of the time from `since` until now although there is something from before: no run that has

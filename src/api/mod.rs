@@ -39,9 +39,9 @@ use crate::tools::path::Envelope;
 use crate::web::files::respond;
 use types::{
     After, AfterRun, CheckView, ChecksQuery, CommandReply, Decision, ErrorBody, EventData, EventKind, Latest,
-    MarkCheck, Me, MessageView, NightView, OpenThread, Queued, RunLine, RunView, SendMessage, SettingChanges,
-    SettingView, StatusOfTasks, StatusQuery, StatusView, TaskArguments, TaskQuery, TaskView, ThreadView, WorkerView,
-    WorkflowView,
+    MarkCheck, Me, MessageView, NightQuery, NightView, OpenThread, Queued, RunLine, RunView, SendMessage,
+    SettingChanges, SettingView, StatusOfTasks, StatusQuery, StatusView, TaskArguments, TaskQuery, TaskView,
+    ThreadView, WorkerView, WorkflowView,
 };
 
 /// Requests a minute from one address, and how many of them may come at once.
@@ -278,10 +278,14 @@ async fn me(ApiUser(user): ApiUser, State(st): State<AppState>) -> Json<Me> {
 /// Do at once what is otherwise done at night: delete what is too old, and look through the memories. For the owner only.
 /// The answer comes once nothing is due any more, or after 2 hours with what is left. A second request while one goes on
 /// waits for the same night, which also goes on when nobody waits for it.
-#[utoipa::path(post, path = "/night", responses((status = 200, body = NightView), (status = 403, body = ErrorBody),
+#[utoipa::path(post, path = "/night", params(NightQuery), responses((status = 200, body = NightView), (status = 403, body = ErrorBody),
     (status = 409, body = ErrorBody)))]
-async fn night(ApiUser(user): ApiUser, State(st): State<AppState>) -> Answer<NightView> {
-    Ok(Json(st.service.night(&user).await?.into()))
+async fn night(
+    ApiUser(user): ApiUser,
+    State(st): State<AppState>,
+    Query(NightQuery { key }): Query<NightQuery>,
+) -> Answer<NightView> {
+    Ok(Json(st.service.night_for(&user, key).await?.into()))
 }
 
 /// Your threads, the one used last first.

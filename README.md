@@ -184,7 +184,7 @@ base = ["local"]
 
 ## What is kept, and for how long
 
-Once in each night, from 01:00 to 06:00 by `app.timezone` or as `[app.evolution] night` says, Kuang deletes what is too old. If the server was off, it does so once no chat was used for an hour, but the first time of all it waits for a real night. After 30 days without any run or night it leaves one night out, because the clock may be wrong. It gives way to answers and workers. `kuang night` does all of it at once and waits until nothing is due any more, for up to 2 hours.
+Once in each night, from 01:00 to 06:00 by `app.timezone` or as `[app.evolution] night` says, Kuang deletes what is too old. If the server was off, it does so once no chat was used for an hour, but the first time of all it waits for a real night, for up to three days. After 30 days without any run or night it leaves one night out, because the clock may be wrong. It gives way to answers and workers. `kuang night` does all of it at once and waits until nothing is due any more, for up to 2 hours.
 
 | What | Kept for |
 | --- | --- |

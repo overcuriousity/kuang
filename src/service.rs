@@ -808,17 +808,24 @@ impl Service {
         Ok(())
     }
 
+    /// As [`Self::night_for`], without a key.
+    pub async fn night(&self, user: &User) -> Result<NightReport, Error> {
+        self.night_for(user, None).await
+    }
+
     /// Has all done at once that is otherwise done in the night, and waits until nothing of it is due any more, but no
     /// longer than 2 hours. Who calls it while one goes on waits for the same night. It goes on without the caller, and
     /// gives way to runs as every night does.
-    pub async fn night(&self, user: &User) -> Result<NightReport, Error> {
+    ///
+    /// `key` is made up by the caller, who can ask with it again if the answer was lost.
+    pub async fn night_for(&self, user: &User, key: Option<String>) -> Result<NightReport, Error> {
         self.check_owner(user)?;
         let ServiceParts { store, settings, nights, .. } = &*self.parts;
         if !settings.evolution.housekeeping || self.librarian.get().is_none() {
             return Err(OcError::Conflict(NO_NIGHTS.into()).into());
         }
         tokio::select! {
-            report = nights.done(night::LONGEST, || store.nudge_librarian()) => Ok(report),
+            report = nights.done(night::LONGEST, key, || store.nudge_librarian()) => Ok(report),
             () = self.closing.cancelled() => Ok(nights.so_far()),
         }
     }

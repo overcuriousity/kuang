@@ -93,6 +93,14 @@ pub(super) struct OpenThread {
 
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
+pub(super) struct NightQuery {
+    /// Anything that you make up. If the answer is lost, ask again with the same one: then you get what that night has
+    /// done, also if it has ended in the meantime.
+    pub(super) key: Option<String>,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub(super) struct Latest {
     pub(super) origin: ClientOrigin,
 }

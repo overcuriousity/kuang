@@ -22,6 +22,7 @@ use oc_kit::identity::users;
 use serde_json::json;
 use support::api::{call, json, refusal, token};
 use support::engine::{Fixture, engine};
+use support::model_server::{ModelServer, Reply};
 use support::pages::{garden, has};
 use support::{App, app, app_with};
 use time::macros::datetime;
@@ -858,11 +859,36 @@ async fn a_night_is_done_once() {
     assert_eq!(job.next(night + MINUTE).await.unwrap(), Did::NotBefore(night + Duration::days(1)));
 }
 
+async fn updated(f: &Fixture, at: OffsetDateTime) {
+    sqlx::query("UPDATE cleaning SET since = ?").bind(at).execute(&f.store.pool).await.unwrap();
+}
+
+/// Or a server that is off in every night would never delete anything.
 #[tokio::test]
-async fn the_first_night_of_all_is_never_made_up() {
+async fn from_the_third_day_after_the_update_on_the_first_night_is_made_up_too() {
+    let f = engine().await;
+    let update = datetime!(2026-12-28 14:00 UTC);
+    updated(&f, update).await;
+    let old = chat(&f, update - Duration::days(100)).await;
+    chat(&f, update - Duration::hours(2)).await;
+    for day in 0..3 {
+        let noon = update + Duration::days(day) + Duration::hours(1);
+        assert!(matches!(job_with(&f, "01:00-06:00", "UTC").next(noon).await.unwrap(), Did::NotBefore(_)), "{day}");
+    }
+    let third = update + Duration::days(3);
+    chat(&f, third - MINUTE).await;
+    let job = job_with(&f, "01:00-06:00", "UTC");
+    assert_eq!(job.next(third).await.unwrap(), Did::NotBefore(third - MINUTE + Duration::hours(1)));
+    assert_eq!(job.next(third + Duration::hours(1)).await.unwrap(), Did::Something);
+    assert_eq!(count(&f, &format!("runs WHERE id = {old} AND emptied_at IS NOT NULL")).await, 1);
+}
+
+#[tokio::test]
+async fn the_first_night_of_all_is_not_made_up_at_once() {
     let f = engine().await;
     let job = job_with(&f, "01:00-06:00", "UTC");
     let night = datetime!(2026-12-31 01:00 UTC);
+    updated(&f, night - Duration::hours(16)).await;
     let old = chat(&f, night - Duration::days(100)).await;
     chat(&f, night - Duration::days(2)).await;
     let kept = format!("runs WHERE id = {old} AND emptied_at IS NULL");
@@ -1076,6 +1102,66 @@ async fn a_night_that_lasts_too_long_says_what_is_left() {
     let NightReport { left, .. } = night.await.unwrap();
     assert_eq!(left[0], "files");
     assert!(left.contains(&"notes") && !left.contains(&"runs"), "{left:?}");
+}
+
+/// One of its own can have come to its last part when somebody asks.
+#[tokio::test]
+async fn a_night_by_hand_begins_with_the_first_part_also_in_an_open_night() {
+    let a = by_hand().await;
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
+    a.st.service.night(&user).await.unwrap();
+    old_file(&a).await;
+    sqlx::query("UPDATE nights SET ended_at = NULL, job = 'pairs' WHERE day <> 'before'")
+        .execute(&a.st.pool)
+        .await
+        .unwrap();
+    let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
+    assert!(done.contains_key("files") && left.is_empty(), "{done:?} {left:?}");
+    a.st.service.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_night_by_hand_does_not_wait_for_the_end_of_a_pause() {
+    let a = by_hand().await;
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
+    a.st.service.night(&user).await.unwrap();
+    old_file(&a).await;
+    let sql = "CREATE TRIGGER no BEFORE DELETE ON files BEGIN SELECT RAISE(ABORT, 'no'); END";
+    sqlx::raw_sql(sql).execute(&a.st.pool).await.unwrap();
+    // It fails, and pauses for a minute.
+    let soon = std::time::Duration::from_secs(3);
+    assert!(tokio::time::timeout(soon, a.st.service.night(&user)).await.is_err());
+    sqlx::raw_sql("DROP TRIGGER no").execute(&a.st.pool).await.unwrap();
+    let night = tokio::time::timeout(std::time::Duration::from_secs(20), a.st.service.night(&user)).await;
+    assert!(night.expect("it waits for the pause").unwrap().done.contains_key("files"));
+    a.st.service.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_night_by_hand_says_that_there_are_more_pairs_than_one_night_asks_about() {
+    let model = ModelServer::start().await;
+    model.follow(|_| (std::time::Duration::ZERO, Reply::Text(json!({"relation": "different"}).to_string())));
+    let url = model.url();
+    let a = app_with(OcConfig::default(), |s| {
+        s.evolution.housekeeping = true;
+        (s.memory.enabled, s.memory.merge) = (true, true);
+        s.backends[0].base_url = Some(url);
+    })
+    .await;
+    // As few words of 12 as each two have in common, there are 66 pairs.
+    for number in 0..12 {
+        let sql = "INSERT INTO memories (content, sameness, state, source, stated, outside, created_at)
+                   VALUES (?1, ?1, 'active', 'chat', 1, 0, ?2)";
+        let content = format!("likes green tea number{number}");
+        sqlx::query(sql).bind(content).bind(now()).execute(&a.st.pool).await.unwrap();
+    }
+    a.st.service.resume().await.unwrap();
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
+    for pairs in [Some(&50), None] {
+        let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
+        assert_eq!((done.get("pairs"), left), (pairs, vec!["pairs"]));
+    }
+    a.st.service.shutdown().await;
 }
 
 #[tokio::test]

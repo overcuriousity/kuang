@@ -1,8 +1,9 @@
 //! The night: once in each one Kuang cleans up, in small steps that give way to runs.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration as StdDuration;
 
 use jiff::civil::Time;
@@ -17,7 +18,7 @@ use crate::engine::prompt::zoned;
 use crate::error::Error;
 use crate::files::Files;
 use crate::memory::librarian::{Did, Job, Planned};
-use crate::memory::pairs::Pairs;
+use crate::memory::pairs::{Pairs, Went};
 use crate::store::{Night, Store};
 
 /// Steps, what a judge was shown, hidden conversations of workers, their notes, files, and what came and went by a
@@ -31,6 +32,8 @@ const QUIET: Duration = Duration::hours(1);
 /// After so long without any run or night the clock may be wrong. Also how long a deleted thing can be brought back, the
 /// shortest time after which anything goes.
 const GAP: Duration = Duration::days(30);
+/// So long after the update the first night of all is not made up.
+const FIRST_WAITS: Duration = Duration::days(3);
 /// A file is saved before the row that names it.
 const NEW_FILE: Duration = Duration::days(1);
 /// How long one step goes on.
@@ -189,6 +192,11 @@ struct Asked {
     /// How many have ended, and what the last one of them has done.
     ended: u64,
     last: NightReport,
+    /// Those of the ones that have asked for this one, and for the last one that had any, with what that has done.
+    keys: HashSet<String>,
+    answered: (HashSet<String>, NightReport),
+    /// Somebody has asked, and the housekeeping has not seen it yet.
+    woken: bool,
 }
 
 impl Default for Nights {
@@ -200,14 +208,25 @@ impl Default for Nights {
 impl Nights {
     /// Asks for a night, or joins one that is asked for already, and waits until nothing is due any more, but no longer
     /// than that night is wanted. It goes on when the caller is gone. `nudge` wakes the housekeeping.
-    pub(crate) async fn done(&self, longest: StdDuration, nudge: impl FnOnce()) -> NightReport {
+    ///
+    /// Who has lost the answer and asks again with the same key gets what that night has done, also if it has ended.
+    pub(crate) async fn done(&self, longest: StdDuration, key: Option<String>, nudge: impl FnOnce()) -> NightReport {
+        if let Some(key) = &key {
+            let asked = self.0.borrow();
+            if asked.answered.0.contains(key) {
+                return asked.answered.1.clone();
+            }
+        }
         let (mut until, mut before) = (Instant::now(), 0);
         self.0.send_modify(|asked| {
             until = asked.until.filter(|until| *until > Instant::now()).unwrap_or_else(|| {
                 asked.begun = false;
+                asked.keys.clear();
                 Instant::now() + longest
             });
             asked.until = Some(until);
+            asked.keys.extend(key);
+            asked.woken = true;
             before = asked.ended;
         });
         nudge();
@@ -246,22 +265,21 @@ impl Nights {
         });
     }
 
-    fn end(&self) {
-        self.end_with(Vec::new());
+    /// Whether somebody has asked since this was last called.
+    fn is_woken(&self) -> bool {
+        self.0.send_if_modified(|asked| std::mem::take(&mut asked.woken))
     }
 
-    /// The same for one in which nothing is done.
-    fn leave(&self) {
-        self.end_with(Part::ALL.into_iter().map(Part::name).collect());
-    }
-
-    fn end_with(&self, left: Vec<&'static str>) {
+    fn end(&self, left: Vec<&'static str>) {
         self.0.send_modify(|asked| {
             // It was planned before anybody asked, so what they asked for is still to come.
             if !asked.begun && asked.until.is_some_and(|until| until > Instant::now()) {
                 return;
             }
             asked.last = NightReport { done: std::mem::take(&mut asked.done), left };
+            if !asked.keys.is_empty() {
+                asked.answered = (std::mem::take(&mut asked.keys), asked.last.clone());
+            }
             (asked.until, asked.at) = (None, None);
             asked.ended += 1;
         });
@@ -286,13 +304,15 @@ pub struct HousekeepingParts {
 }
 
 /// Deletes what was kept for long enough, and looks through the memories. A night in which the server was off is made up
-/// once it is quiet, but never the first one of all.
+/// once it is quiet, but the first one of all only after some days.
 pub struct Housekeeping {
     parts: HousekeepingParts,
     workspace: Workspace,
     planned: Planned<Step>,
     /// What is still to be looked at in the folder of this part.
     names: Mutex<Option<(Part, VecDeque<String>)>>,
+    /// Whether some are left for another night.
+    pairs_wait: AtomicBool,
 }
 
 enum Step {
@@ -306,7 +326,13 @@ enum Step {
 impl Housekeeping {
     pub fn new(parts: HousekeepingParts) -> Self {
         let workspace = Workspace::new(parts.workspace.clone());
-        Self { parts, workspace, planned: Planned::default(), names: Mutex::default() }
+        Self {
+            parts,
+            workspace,
+            planned: Planned::default(),
+            names: Mutex::default(),
+            pairs_wait: AtomicBool::default(),
+        }
     }
 
     async fn plan(&self, now: OffsetDateTime) -> Result<Step, Error> {
@@ -321,8 +347,9 @@ impl Housekeeping {
             Night::At(name) => Some(Part::named(&name)),
         };
         if wanted.is_none() && now >= night.to {
-            // What the first one deletes was kept for good until then, and the owner is to have until the night to save it.
-            if part.is_none() && !store.had_night().await? {
+            // What the first one deletes was kept for good until then, and the owner is to have some time to save it. But a
+            // server can be off in every night.
+            if part.is_none() && store.is_new_to_nights(now - FIRST_WAITS).await? {
                 return Ok(Step::Wait(next));
             }
             if let Some(last) = store.last_chatted(now - QUIET).await? {
@@ -336,9 +363,6 @@ impl Housekeeping {
         if is_asked {
             store.reopen_night(&night.day, Part::Questions.name()).await?;
             nights.begin();
-            if let Night::At(name) = store.night(&night.day).await? {
-                return Ok(Step::Do(night.day, Part::named(&name)));
-            }
         }
         Ok(Step::Do(night.day, part.unwrap_or(Part::Questions)))
     }
@@ -361,10 +385,14 @@ impl Housekeeping {
             Part::Sent => store.delete_sent(kept).await?,
             Part::Received => store.delete_received(kept).await?,
             Part::Files => store.delete_files(kept).await?,
-            Part::Pairs => match &self.parts.pairs {
-                Some(pairs) => usize::from(pairs.next(day, now).await?),
-                None => 0,
-            },
+            Part::Pairs => {
+                let went = match &self.parts.pairs {
+                    Some(pairs) => pairs.next(day, now).await?,
+                    None => Went::Over,
+                };
+                self.pairs_wait.store(went == Went::Waits, Ordering::Relaxed);
+                usize::from(went == Went::Asked)
+            }
             Part::Inbox | Part::Contents | Part::Notes => return self.sweep(part, now).await,
         };
         Ok(u64::try_from(done).ok().filter(|done| *done > 0))
@@ -403,6 +431,10 @@ impl Job for Housekeeping {
         "housekeeping"
     }
 
+    fn is_asked_for(&self) -> bool {
+        self.parts.nights.is_woken()
+    }
+
     /// Most of it asks none, but nobody waits for it, and it writes a lot.
     async fn wants_model(&self, now: OffsetDateTime) -> Result<bool, Error> {
         let step = self.plan(now).await?;
@@ -424,7 +456,7 @@ impl Job for Housekeeping {
                 store.night_at(&day, Part::Questions.name()).await?;
                 store.end_night(&day, now).await?;
                 nights.begin();
-                nights.leave();
+                nights.end(Part::ALL.into_iter().map(Part::name).collect());
                 tracing::warn!(
                     day,
                     "nothing is known of the last 30 days, so the clock may be wrong: nothing is deleted until the next night"
@@ -452,7 +484,8 @@ impl Job for Housekeeping {
                 }
                 None => {
                     store.end_night(&day, now).await?;
-                    nights.end();
+                    let left = self.pairs_wait.load(Ordering::Relaxed).then_some(Part::Pairs.name());
+                    nights.end(left.into_iter().collect());
                     tracing::info!(day, "the housekeeping of this night is done");
                     return Ok(Did::Something);
                 }

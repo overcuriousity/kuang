@@ -364,6 +364,19 @@ impl Decider {
         Asker { backends, redactor: &self.redactor, too_long: "The evidence is too long for the judge." }
     }
 
+    /// Whether anybody can be asked about it who is not wrong about it too often.
+    pub(crate) async fn can_say(&self, matter: Matter) -> bool {
+        let decides = match &self.decision {
+            Some(decision) => decision.active && !decision.is_pausing() && !self.is_poor(&decision.model, matter).await,
+            None => false,
+        };
+        decides || self.has_language_for(matter).await
+    }
+
+    pub(crate) async fn has_language_for(&self, matter: Matter) -> bool {
+        !self.good_at(matter).await.is_empty()
+    }
+
     /// The language models that are not wrong about it too often.
     async fn good_at(&self, matter: Matter) -> BTreeSet<&str> {
         let mut good = BTreeSet::new();

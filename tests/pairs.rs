@@ -7,7 +7,9 @@ mod support;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use kuang::checks::Matter;
 use kuang::config::Embeddings;
 use kuang::evolution::night::{Housekeeping, HousekeepingParts, Nights, Window};
 use kuang::files::Files;
@@ -327,6 +329,101 @@ async fn a_model_that_is_away_costs_no_pair_its_turn_and_bad_answers_cost_three_
     }
     assert_eq!(of_nights, [true, true, true, false]);
     assert!(b.asked().len() > before);
+}
+
+/// Every request fails from that one on that has this text, until somebody starts the server of the model again.
+#[tokio::test]
+async fn a_pair_that_ends_the_server_of_the_model_is_asked_about_once_a_night_and_three_times_in_all() {
+    let b = bench(true).await;
+    for (text, angle) in [("A", 0.0), ("B", 1.0), ("C", 90.0), ("D", 92.0)] {
+        b.add(text, angle).await;
+    }
+    let is_down = Arc::new(AtomicBool::new(false));
+    let down = is_down.clone();
+    b.server.follow_with(move |request| {
+        let asks = !request["response_format"]["json_schema"]["schema"]["properties"]["relation"].is_null();
+        if asks && texts(request) == ["A", "B"] {
+            down.store(true, Ordering::SeqCst);
+        }
+        let reply = if down.load(Ordering::SeqCst) {
+            Reply::Status(500, "{}".into())
+        } else {
+            Reply::Text(if asks { relation("different") } else { "yes".to_owned() })
+        };
+        (std::time::Duration::ZERO, reply)
+    });
+    b.run("INSERT INTO nights (day, job, ended_at) VALUES ('before', 'pairs', '2026-12-09T02:00:00Z')").await;
+    let mut of_nights = Vec::new();
+    for night in 0..5 {
+        let before = b.asked().len();
+        for turn in 0.. {
+            assert!(turn < 20, "it has no end");
+            // After an error the job pauses, and Kuang may be started again too.
+            match b.job().next(NOW + DAY * night).await {
+                Ok(Did::Something) => {}
+                Ok(_) => break,
+                Err(_) => is_down.store(false, Ordering::SeqCst),
+            }
+        }
+        is_down.store(false, Ordering::SeqCst);
+        of_nights.push(b.asked().len() - before);
+    }
+    // In the first one, once more to find out that it was not the server, and the other pair.
+    assert_eq!(of_nights, [3, 1, 1, 0, 0]);
+}
+
+#[tokio::test]
+async fn without_a_judge_that_is_good_enough_the_pairs_wait() {
+    let b = bench(true).await;
+    b.add("A", 0.0).await;
+    b.add("B", 1.0).await;
+    let decider = support::decider(&settings(), b.backends(), Path::new("/nowhere"), &b.t.store);
+    let sql =
+        "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at, is_poor)
+               VALUES (?, 'relation', ?, 1, 1, 1, 1, '2026-01-01T00:00:00Z', 1)";
+    let rates = sqlx::query(sql).bind(&settings().backends[0].model).bind(decider.wording(Matter::Relation));
+    rates.execute(&b.t.pool).await.unwrap();
+    for night in 0..4 {
+        b.night(NOW + DAY * night).await;
+    }
+    assert_eq!(b.server.requests().len(), 0);
+    b.run("UPDATE judge_rates SET is_poor = 0").await;
+    b.night(NOW + DAY * 4).await;
+    assert_eq!(b.asked().len(), 1);
+}
+
+#[tokio::test]
+async fn a_pair_that_was_interrupted_is_asked_about_in_the_same_night_also_as_the_last_one() {
+    let b = bench(true).await;
+    for number in 0..12_u8 {
+        b.add(&format!("Fact {number}"), f32::from(number)).await;
+    }
+    b.night(NOW).await;
+    assert_eq!(b.asked().len(), 50);
+    b.run("UPDATE asked_pairs SET done = 0 WHERE (one, other) = (SELECT one, other FROM asked_pairs LIMIT 1)").await;
+    b.run("UPDATE nights SET ended_at = NULL, job = 'pairs' WHERE day <> 'before'").await;
+    b.night(NOW).await;
+    assert_eq!(b.asked().len(), 51);
+}
+
+#[tokio::test]
+async fn a_pair_that_fails_counts_once_a_night_however_often_that_is_done() {
+    let b = bench(true).await;
+    b.add("A", 0.0).await;
+    b.add("B", 1.0).await;
+    b.server.follow(|request| {
+        let asks = !request["response_format"].is_null();
+        (std::time::Duration::ZERO, Reply::Text(if asks { "what?" } else { "yes" }.into()))
+    });
+    let mut asked = Vec::new();
+    for _ in 0..4 {
+        b.run("UPDATE nights SET ended_at = NULL, job = 'pairs' WHERE day <> 'before'").await;
+        b.night(NOW).await;
+        asked.push(b.asked().len());
+    }
+    assert!(asked[0] > 0 && asked.iter().all(|count| *count == asked[0]), "{asked:?}");
+    let tries: i64 = sqlx::query_scalar("SELECT tries FROM asked_pairs").fetch_one(&b.t.pool).await.unwrap();
+    assert_eq!(tries, 1);
 }
 
 // What nothing has used
