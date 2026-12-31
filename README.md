@@ -138,7 +138,11 @@ Instead of the likeliest answer, a measured threshold can count: the probability
 kuang --config config.toml eval checks --judge decision --save
 ```
 
-They count at once. When the wording of a question changes, through a new version or a file of your own in `prompts/checks/` of the data directory, its threshold and your marks for it no longer count: the likeliest answer counts again until you have marked and measured anew.
+They count at once. Kuang also measures the judges by itself. It asks a new model, and the present one after a change of a wording, about the examples that come with it, 412 requests at most for each judge, from five minutes after the start on and while no answer is under way. After that, your ratings, your marks, your next messages and what code can tell show how often a judge is right; what a judge says itself does not. Once a week it sets the thresholds anew from the last 200 of these cases, if there are at least 30. The Checks page lists each step and lets you undo it. A threshold that you write under `thresholds` in `[app.decision]`, such as `thresholds = { answered = 0.7 }`, always wins.
+
+A judge that is right in less than 60% of the cases loses the question to the other one, and gets it back when it is measured well again. If both are that poor, Kuang changes memories, skills and tasks only by your word, by what code can tell and by your next messages. `[app.checks] answers = false` turns the measuring off.
+
+When the wording of a question changes, through a new version or a file of your own in `prompts/checks/` of the data directory, its threshold and your marks for it no longer count: the likeliest answer counts again until you have marked and measured anew.
 
 ### Measuring your models
 
