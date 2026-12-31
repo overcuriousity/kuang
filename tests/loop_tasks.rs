@@ -330,6 +330,51 @@ async fn a_judge_or_a_writer_that_is_away_is_waited_for() {
     }
 }
 
+/// It comes back after the first failure, and goes away again once the new text is there.
+#[tokio::test]
+async fn a_judge_that_goes_away_before_the_last_question_is_waited_for_too() {
+    let l = Loop::new(json!({"missed_task": "rewrite", "text": NEW, "planted_1": AWAY, "probe": AWAY})).await;
+    let task = l.add(Some(OLD), false).await;
+    l.missed(task, 2).await;
+    l.ran(task, Verdict::NotMet, true).await;
+    assert!(l.job.next(now()).await.is_err());
+
+    let has_written = Mutex::new(false);
+    l.model.follow_with(move |request| {
+        let asked = &request["response_format"]["json_schema"]["schema"]["properties"];
+        let has = |name: &str| asked.get(name).is_some();
+        let mut has_written = has_written.lock().unwrap();
+        let reply = if has("text") {
+            *has_written = true;
+            Reply::Text(json!({ "text": NEW }).to_string())
+        } else if *has_written {
+            Reply::Status(500, "{}".into())
+        } else {
+            Reply::Text(json!({"missed_task": "rewrite"}).to_string())
+        };
+        (StdDuration::ZERO, reply)
+    });
+    assert!(l.job.next(now()).await.is_err(), "so that the job pauses");
+    assert_eq!((l.task(task).await.status, l.acts().await.len()), (TaskStatus::Active, 0));
+}
+
+/// What a worker does is still the same.
+#[tokio::test]
+async fn another_name_of_a_task_is_no_text_that_it_has_had() {
+    let l = Loop::new(json!({"missed_task": "continue"})).await;
+    let task = l.add(Some(OLD), false).await;
+    let kept = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT text FROM task_texts ORDER BY id").fetch_all(&l.f.store.pool).await.unwrap()
+    };
+    let change = async |change: TaskChange| {
+        assert!(l.f.store.store.change_task(task, change, None, now(), "UTC").await.unwrap());
+    };
+    change(TaskChange { content: Some("My notes".into()), ..TaskChange::default() }).await;
+    assert!(kept().await.is_empty());
+    change(TaskChange { prompt: Some(Some(NEW.into())), ..TaskChange::default() }).await;
+    assert_eq!(kept().await, [OLD]);
+}
+
 #[tokio::test]
 async fn a_task_never_gets_a_text_again_that_it_has_had() {
     let l = Loop::new(json!({"missed_task": "rewrite", "text": NEW})).await;

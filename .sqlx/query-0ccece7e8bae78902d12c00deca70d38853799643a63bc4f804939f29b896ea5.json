@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT h.id AS \"id!\", h.undoes, c.before AS \"before: Json<Value>\", c.after AS \"after: Json<Value>\"\n           FROM changed c JOIN changes h ON h.id = c.change_id\n           WHERE c.kind = 'task' AND c.item = ? AND c.change_id > ? ORDER BY c.change_id DESC",
+  "query": "SELECT h.id AS \"id!\", h.undoes, c.before AS \"before: Json<Value>\", c.after AS \"after: Json<Value>\"\n           FROM changed c JOIN changes h ON h.id = c.change_id\n           WHERE c.kind = ? AND c.item = ? AND c.change_id > ? ORDER BY c.change_id DESC",
   "describe": {
     "columns": [
       {
@@ -49,7 +49,7 @@
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 3
     },
     "nullable": [
       false,
@@ -58,5 +58,5 @@
       false
     ]
   },
-  "hash": "6b4a1a1db8b595d2b2f78a918aa6893f92696e1e89454047f0065828b91944f8"
+  "hash": "0ccece7e8bae78902d12c00deca70d38853799643a63bc4f804939f29b896ea5"
 }

@@ -77,6 +77,13 @@ pub enum Kind {
     Source,
 }
 
+impl Kind {
+    /// Changes of these can leave the same state twice, so the state does not tell whether there was a later one.
+    fn has_steps(self) -> bool {
+        matches!(self, Self::Task | Self::Source)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Change {
     pub id: i64,
@@ -341,9 +348,11 @@ impl Store {
         let mut later = HashMap::new();
         for row in rows {
             let before = row.before.map(|before| before.0);
-            if row.kind == Kind::Task {
+            if row.kind.has_steps() {
                 let mut db = self.pool.acquire().await?;
-                if let Some(last) = later_of_task(&mut db, row.change, row.item, before.as_ref(), &row.after.0).await? {
+                if let Some(last) =
+                    later_step(&mut db, row.change, row.kind, row.item, before.as_ref(), &row.after.0).await?
+                {
                     later.insert(row.change, last);
                 }
                 continue;
@@ -415,8 +424,8 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime, timez
             Kind::Task => tasks::standing(db, item).await?,
             Kind::Source => sources::standing(db, item).await?,
         };
-        if kind == Kind::Task
-            && let Some(last) = later_of_task(db, change, item, before.as_ref(), &after).await?
+        if kind.has_steps()
+            && let Some(last) = later_step(db, change, kind, item, before.as_ref(), &after).await?
         {
             return Ok(Undone::Later(last));
         }
@@ -479,20 +488,22 @@ fn is_in_place(kind: Kind, before: Option<&Value>, after: &Value, present: &Valu
     Ok(present == after || was_rejected)
 }
 
-/// The last later change that still counts and has changed the same of a task as this one. The state alone does not tell:
-/// two pauses for the same reason leave the same.
-async fn later_of_task(
+/// The last later change that still counts and has changed the same of a row as this one. The state alone does not tell:
+/// two pauses of a task for the same reason leave the same, and so do a step up and one down again.
+async fn later_step(
     db: &mut SqliteConnection,
     change: i64,
-    task: i64,
+    kind: Kind,
+    item: i64,
     before: Option<&Value>,
     after: &Value,
 ) -> Result<Option<i64>, Error> {
     let rows = sqlx::query!(
         r#"SELECT h.id AS "id!", h.undoes, c.before AS "before: Json<Value>", c.after AS "after: Json<Value>"
            FROM changed c JOIN changes h ON h.id = c.change_id
-           WHERE c.kind = 'task' AND c.item = ? AND c.change_id > ? ORDER BY c.change_id DESC"#,
-        task,
+           WHERE c.kind = ? AND c.item = ? AND c.change_id > ? ORDER BY c.change_id DESC"#,
+        kind,
+        item,
         change
     );
     let rows = rows.fetch_all(db).await?;
@@ -506,7 +517,7 @@ async fn later_of_task(
     };
     let last = rows.iter().find(|row| {
         let of = row.before.as_ref().map(|before| &before.0);
-        counts(row.id) && tasks::change_the_same((before, after), (of, &row.after.0))
+        counts(row.id) && (kind != Kind::Task || tasks::change_the_same((before, after), (of, &row.after.0)))
     });
     Ok(last.map(|row| row.id))
 }

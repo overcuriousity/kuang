@@ -356,6 +356,32 @@ async fn a_step_of_a_source_is_in_the_log_and_is_undone_there() {
     }
 }
 
+/// The source is as strict after the third step as after the first one.
+#[tokio::test]
+async fn a_step_is_undone_only_after_all_later_ones() {
+    let f = engine_with(|_| {}).await;
+    let store = &f.store.store;
+    let mut changes = Vec::new();
+    for (content, harms) in [("A boat.", true), ("A dog.", false), ("A cat.", true)] {
+        saved_long_ago(&f).await;
+        a_week_later(&f).await;
+        let memory = put(&f, content, Source::Harvest).await;
+        let (with, without) = if harms { ((0, 8), (8, 0)) } else { ((8, 0), (0, 8)) };
+        compared(&f, memory, false, with.0, with.1).await;
+        compared(&f, memory, true, without.0, without.1).await;
+        Sources::new(store.clone()).next(now()).await.unwrap();
+        changes.push(store.changes_in(Area::Memories, 1, None).await.unwrap()[0].id);
+    }
+    let [first, second, third] = changes[..] else { panic!("{changes:?}") };
+    assert_eq!(strictness(&f).await, [("harvest".to_owned(), 1)]);
+    assert_eq!(store.undo(first, now()).await.unwrap(), Undone::Later(third));
+    assert_eq!(store.later_changes(&changes).await.unwrap(), [(first, third), (second, third)].into());
+    for (change, steps) in [(third, 0), (second, 1), (first, 0)] {
+        assert!(matches!(store.undo(change, now()).await.unwrap(), Undone::Done(_)), "{change}");
+        assert_eq!(strictness(&f).await, [("harvest".to_owned(), steps)]);
+    }
+}
+
 #[tokio::test]
 async fn a_source_gets_three_steps_at_most() {
     let f = engine_with(|_| {}).await;

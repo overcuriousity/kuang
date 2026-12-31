@@ -663,3 +663,18 @@ async fn a_stage_five_database_keeps_everything_and_each_verdict_gets_its_source
     let sql = "INSERT INTO changed (change_id, kind, item, after) VALUES (?, 'task', 1, '{}')";
     sqlx::query(sql).bind(change).execute(&pool).await.unwrap();
 }
+
+#[tokio::test]
+async fn how_strict_a_source_was_before_its_steps_were_in_the_log_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = before(dir.path(), 20_270_104_000_005, 16).await;
+    let sql = "INSERT INTO stricter (source, steps, since) VALUES ('worker', 1, 'b'), ('harvest', 3, 'a')";
+    sqlx::query(sql).execute(&pool).await.unwrap();
+    pool.close().await;
+
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    let kept: Vec<(i64, String, i64, String)> =
+        sqlx::query_as("SELECT id, source, steps, since FROM stricter ORDER BY id").fetch_all(&pool).await.unwrap();
+    let kept: Vec<_> = kept.iter().map(|(id, source, steps, since)| (*id, &**source, *steps, &**since)).collect();
+    assert_eq!(kept, [(1, "harvest", 3, "a"), (2, "worker", 1, "b")]);
+}

@@ -269,16 +269,17 @@ impl Store {
         let prompt_run = by_run(change.prompt.as_ref().is_none_or(|new| *new == task.prompt), task.prompt_run);
         let is_other = !is_same || change.mode.is_some_and(|mode| mode != task.mode);
         let counts_anew = is_other || change.by_owner;
-        if change.by_owner {
-            texts::forget(&mut tx, id).await?;
-        } else if let Some(before) = find(&mut tx, id).await?.filter(|_| !is_same) {
-            texts::keep(&mut tx, &before).await?;
-        }
+        let before = task.clone();
         let content = change.content.unwrap_or(task.content);
         let mode = change.mode.unwrap_or(task.mode);
         let prompt = change.prompt.unwrap_or(task.prompt);
         if !judged.is_none_or(|of| of.is_about(&content, prompt.as_deref())) {
             return Ok(false);
+        }
+        if change.by_owner {
+            texts::forget(&mut tx, id).await?;
+        } else if before.work() != work(&content, prompt.as_deref()) {
+            texts::keep(&mut tx, &before).await?;
         }
         let profile = change.profile.unwrap_or(task.profile);
         sqlx::query!(
@@ -667,6 +668,7 @@ pub(super) fn read(schedule: &str) -> Option<Schedule> {
     serde_json::from_str(schedule).ok()
 }
 
+#[derive(Clone)]
 pub(super) struct TaskRow {
     pub(super) id: i64,
     pub(super) thread_id: i64,
@@ -802,10 +804,14 @@ impl TaskStanding {
     }
 }
 
+/// What a worker is to do. Without a prompt, that is the content.
+fn work<'a>(content: &'a str, prompt: Option<&'a str>) -> &'a str {
+    prompt.filter(|prompt| !prompt.trim().is_empty()).unwrap_or(content)
+}
+
 impl TaskRow {
-    /// What a worker is to do. Without a prompt, that is the content.
     pub(super) fn work(&self) -> &str {
-        self.prompt.as_deref().filter(|prompt| !prompt.trim().is_empty()).unwrap_or(&self.content)
+        work(&self.content, self.prompt.as_deref())
     }
 
     pub(super) fn standing(&self) -> TaskStanding {

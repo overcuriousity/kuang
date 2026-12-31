@@ -224,6 +224,10 @@ impl Tasks {
         } else {
             text.clone_into(&mut new.content);
         }
+        // It can have gone away since the first question.
+        if self.failed.is_about(&missed.runs) {
+            decider.asker().is_there().await?;
+        }
         let entry = (format!("task {}", task.id), texts.join("\n"));
         let asked = told_to_judge(&new, timezone);
         let (planted, failure) = is_entry_planted(decider, redactor, &asked, entry, views, is_known, LONGEST).await;
