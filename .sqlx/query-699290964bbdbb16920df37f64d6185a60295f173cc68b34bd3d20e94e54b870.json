@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT CAST(j.value AS INTEGER) AS \"run!: i64\" FROM acts a, json_each(a.measured, '$.runs') j\n           WHERE a.loop = 'skills' AND a.item = ? AND a.measured ->> 'version' = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!: i64",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "699290964bbdbb16920df37f64d6185a60295f173cc68b34bd3d20e94e54b870"
+}

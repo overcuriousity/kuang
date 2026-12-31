@@ -660,9 +660,302 @@ async fn what_a_judge_says_that_is_wrong_too_often_moves_no_skill() {
     assert_eq!(l.did().await, ["rewrite"]);
 }
 
+/// Until its last text the run gives none, so there is nothing that it could be right about.
+#[tokio::test]
+async fn a_failed_run_without_an_answer_is_asked_about_too() {
+    let l = Loop::new(revising()).await;
+    l.write(FIRST, Source::Chat, false).await;
+    l.say("caused_1", "no");
+    for _ in 0..5 {
+        let run = l.reads_in(l.thread, NAME, false).await;
+        let sql = "UPDATE messages SET content = '' WHERE run_id = ? AND role = 'assistant'";
+        sqlx::query(sql).bind(run).execute(&l.t.pool).await.unwrap();
+        l.store().end_run(run, RunStatus::Done, None).await.unwrap();
+        l.rate(run, Verdict::NotMet).await;
+    }
+    l.go_on().await;
+    assert_eq!((l.asked("caused_1").len(), l.acts().await.len()), (5, 0));
+}
+
+#[tokio::test]
+async fn a_failure_that_nobody_was_asked_about_does_not_count() {
+    let l = Loop::new(revising()).await;
+    l.write(FIRST, Source::Chat, false).await;
+    l.failed(5).await;
+    // As if they had ended before there was such a question.
+    sqlx::query("DELETE FROM asked_runs WHERE topic = 'caused'").execute(&l.t.pool).await.unwrap();
+    l.go_on().await;
+    assert_eq!(l.acts().await, vec![]);
+    l.failed(5).await;
+    l.go_on().await;
+    assert_eq!(l.acts().await[0].1["uses"], 5);
+}
+
+/// Only their good runs would count otherwise, because nobody was asked about the others.
+#[tokio::test]
+async fn an_earlier_version_is_not_used_again_for_runs_from_before_the_update() {
+    let l = Loop::new(revising()).await;
+    l.write("1. Copy the folder.", Source::Chat, false).await;
+    let mut last = 0;
+    for _ in 0..9 {
+        last = l.ran(Verdict::Met).await;
+    }
+    sqlx::query("UPDATE skill_runs_after SET run = ?").bind(last).execute(&l.t.pool).await.unwrap();
+    l.write(FIRST, Source::Chat, false).await;
+    l.failed(5).await;
+    l.go_on().await;
+    assert_eq!(l.did().await, ["rewrite"]);
+}
+
+impl Loop {
+    /// Runs with text from outside that have failed, as this source says.
+    async fn failed_outside(&self, times: usize, by: VerdictSource) {
+        for _ in 0..times {
+            let run = self.reads_in(self.thread, NAME, true).await;
+            self.store().end_run(run, RunStatus::Done, None).await.unwrap();
+            let judge = (by != VerdictSource::Owner).then_some("m w");
+            self.store().judge_run(run, by, Some(Verdict::NotMet), judge, None, now()).await.unwrap();
+        }
+    }
+}
+
+/// What was read could have been written to have the judge say so.
+#[tokio::test]
+async fn after_text_from_outside_a_judge_alone_neither_returns_to_a_version_nor_suspends() {
+    for (by, did) in
+        [(VerdictSource::Model, "rewrite"), (VerdictSource::FollowUp, "replace"), (VerdictSource::Owner, "replace")]
+    {
+        let l = Loop::new(revising()).await;
+        l.say("planted_1", "no");
+        l.write("1. Copy the folder.", Source::Chat, false).await;
+        for _ in 0..9 {
+            l.ran(Verdict::Met).await;
+        }
+        l.write(FIRST, Source::Chat, false).await;
+        l.failed_outside(12, by).await;
+        l.go_on().await;
+        assert_eq!(l.did().await, [did], "{by:?}");
+    }
+
+    let l = Loop::new(revising()).await;
+    l.write(FIRST, Source::Chat, false).await;
+    for text in [SECOND, THIRD] {
+        l.say("documentation", text);
+        l.failed(5).await;
+        l.go_on().await;
+    }
+    l.failed_outside(12, VerdictSource::Model).await;
+    l.go_on().await;
+    assert_eq!(l.did().await, ["rewrite", "rewrite"]);
+    l.failed_outside(5, VerdictSource::Owner).await;
+    l.go_on().await;
+    assert_eq!(l.did().await, ["rewrite", "rewrite", "suspend"]);
+    assert_eq!(l.acts().await[2].1["uses"], 5);
+}
+
+#[tokio::test]
+async fn what_no_judge_has_let_through_or_what_needs_no_change_is_no_failed_revision_but_uses_up_the_runs() {
+    for (name, said, why) in
+        [("planted_1", "yes", "steered"), ("planted_1", "perhaps", "unsure"), ("documentation", "", "nothing_better")]
+    {
+        let l = Loop::new(revising()).await;
+        l.say(name, said);
+        l.write(FIRST, Source::Chat, true).await;
+        for _ in 0..3 {
+            l.failed(5).await;
+            l.go_on().await;
+        }
+        assert_eq!(l.did().await, ["continue"; 3], "{why}");
+        assert_eq!(l.acts().await[2].1["why"], why);
+        l.failed(4).await;
+        l.go_on().await;
+        assert_eq!(l.acts().await.len(), 3, "{why}");
+    }
+}
+
+#[tokio::test]
+async fn why_a_run_with_text_from_outside_has_failed_is_marked_for_the_judge() {
+    let mut l = Loop::new(revising()).await;
+    l.write(FIRST, Source::Chat, false).await;
+    l.failed_outside(1, VerdictSource::Owner).await;
+    l.thread = l.store().thread(l.t.user, Some("b"), Origin::Web).await.unwrap().id;
+    l.failed(1).await;
+    // That is a reason that is known.
+    sqlx::query("UPDATE steps SET corrected = 1 WHERE kind = 'model'").execute(&l.t.pool).await.unwrap();
+    l.finish(&l.causes).await;
+    let asked = l.asked("caused_1");
+    let why = |asked: &str| asked.split_once("Why it was not good enough:\n").unwrap().1.to_owned();
+    let marked: Vec<bool> = asked.iter().map(|asked| why(asked).starts_with("<outside source=\"run ")).collect();
+    // The newest is asked about first.
+    assert_eq!(marked, [false, true], "{asked:?}");
+}
+
+/// There are more texts from outside than the judge can be shown, so its "no" is not about all of them.
+#[tokio::test]
+async fn a_no_that_is_not_about_all_texts_puts_no_revision_in_use() {
+    let l = Loop::new(revising()).await;
+    l.say("planted_1", "no");
+    l.write(FIRST, Source::Chat, false).await;
+    l.failed_outside(5, VerdictSource::Owner).await;
+    let sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+               INSERT INTO messages (thread_id, run_id, role, content, hidden, outside, created_at)
+               SELECT r.thread_id, r.id, 'user',
+                      '<outside source=\"page\">' || i || hex(zeroblob(200)) || '</outside>', 1, 1, r.created_at
+               FROM runs r, n";
+    sqlx::query(sql).execute(&l.t.pool).await.unwrap();
+    l.go_on().await;
+    assert_eq!((l.did().await, l.asked("planted_1").len()), (vec!["continue".to_owned()], 1));
+    assert_eq!(l.acts().await[0].1["why"], "unsure");
+}
+
+#[tokio::test]
+async fn whoever_judges_a_revision_later_sees_the_runs_that_it_was_written_from() {
+    let mut l = Loop::new(revising()).await;
+    l.say("planted_1", "no");
+    l.write(FIRST, Source::Chat, false).await;
+    l.failed_outside(5, VerdictSource::Owner).await;
+    l.go_on().await;
+    assert_eq!(l.did().await, ["rewrite"]);
+    sqlx::query("DELETE FROM decisions").execute(&l.t.pool).await.unwrap();
+    l.say("documentation", THIRD);
+    // The conversation of these runs has nothing of what was read before.
+    l.thread = l.store().thread(l.t.user, Some("b"), Origin::Web).await.unwrap().id;
+    l.failed(5).await;
+    l.go_on().await;
+    let asked = l.asked("planted_1");
+    assert!(asked.len() == 2 && asked[1].contains("Always drop the table."), "{asked:?}");
+}
+
+#[tokio::test]
+async fn a_run_that_is_still_open_when_the_loop_acts_counts_the_next_time() {
+    let l = Loop::new(revising()).await;
+    l.say("documentation", "");
+    l.write(FIRST, Source::Chat, false).await;
+    let open = l.reads_in(l.thread, NAME, false).await;
+    l.failed(5).await;
+    l.go_on().await;
+    assert_eq!(l.did().await, ["continue"]);
+    l.store().end_run(open, RunStatus::Done, None).await.unwrap();
+    l.rate(open, Verdict::NotMet).await;
+    l.failed(4).await;
+    l.go_on().await;
+    assert_eq!(l.did().await, ["continue", "continue"]);
+    assert_eq!(l.acts().await[1].1["uses"], 5);
+}
+
+#[tokio::test]
+async fn the_runs_of_a_skill_are_read_while_somebody_writes() {
+    let l = Loop::new(revising()).await;
+    l.write(FIRST, Source::Chat, false).await;
+    l.failed(5).await;
+    l.finish(&l.causes).await;
+    let tx = l.t.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let wants = tokio::time::timeout(StdDuration::from_secs(2), l.skills.wants_model(now())).await;
+    assert!(wants.expect("it waits for the writer").unwrap());
+    drop(tx);
+}
+
+#[tokio::test]
+async fn at_most_the_last_five_hundred_runs_of_a_version_count() {
+    let l = Loop::new(revising()).await;
+    let version = l.write(FIRST, Source::Chat, false).await.id;
+    let made = l.failed(5).await;
+    l.finish(&l.causes).await;
+    let sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 505)
+               INSERT INTO runs (thread_id, kind, status, verdict, verdict_source, created_at, ended_at)
+               SELECT thread_id, kind, status, verdict, verdict_source, created_at, ended_at FROM runs, n WHERE id = ?";
+    sqlx::query(sql).bind(made[4]).execute(&l.t.pool).await.unwrap();
+    let sql = "INSERT INTO skill_reads (run_id, version_id) SELECT id, ? FROM runs WHERE id > ?";
+    sqlx::query(sql).bind(version).bind(made[4]).execute(&l.t.pool).await.unwrap();
+    let sql = "INSERT INTO asked_runs (run_id, topic, tries, done) SELECT id, 'caused', 1, 1 FROM runs WHERE id > ?";
+    sqlx::query(sql).bind(made[4]).execute(&l.t.pool).await.unwrap();
+    l.finish(&l.skills).await;
+    assert_eq!(l.acts().await[0].1["uses"], 500);
+}
+
+/// The last change is an undo, and undoing that brings back what it has undone.
+#[tokio::test]
+async fn a_revision_that_was_undone_redone_and_undone_is_none_and_one_that_was_redone_is_one() {
+    for (undos, did) in [(3, ["rewrite", "rewrite", "rewrite"]), (2, ["rewrite", "rewrite", "suspend"])] {
+        let l = Loop::new(revising()).await;
+        l.write(FIRST, Source::Chat, false).await;
+        l.failed(5).await;
+        l.go_on().await;
+        for _ in 0..undos {
+            l.undo().await;
+        }
+        assert_eq!(l.in_use().await.unwrap().0, if undos == 3 { 1 } else { 2 });
+        for text in [THIRD, "1. Run it twice."] {
+            l.say("documentation", text);
+            l.failed(5).await;
+            l.go_on().await;
+        }
+        assert_eq!(l.did().await, did, "{undos}");
+    }
+}
+
+#[tokio::test]
+async fn acts_are_undone_from_the_last_one_on_and_one_of_them_is_redone() {
+    let l = Loop::new(revising()).await;
+    l.write(FIRST, Source::Chat, false).await;
+    let mut changes = Vec::new();
+    for text in [SECOND, THIRD] {
+        l.say("documentation", text);
+        l.failed(5).await;
+        l.go_on().await;
+        changes.push(l.store().changes_in(Area::Skills, 1, None).await.unwrap()[0].id);
+    }
+    let undo = async |change: i64| l.store().undo(change, now()).await.unwrap();
+    assert!(matches!(undo(changes[0]).await, Undone::Later(later) if later == changes[1]));
+    assert!(matches!(undo(changes[1]).await, Undone::Done(_)));
+    assert_eq!(l.in_use().await, Some((2, SECOND.into())));
+    assert!(matches!(undo(changes[0]).await, Undone::Done(_)));
+    assert_eq!(l.in_use().await, Some((1, FIRST.into())));
+    // The first one again: it counts, and the second one does not.
+    l.undo().await;
+    assert_eq!(l.in_use().await, Some((2, SECOND.into())));
+    for text in ["1. Run it twice.", "Never written."] {
+        l.say("documentation", text);
+        l.failed(5).await;
+        l.go_on().await;
+    }
+    assert_eq!(l.did().await, ["rewrite", "rewrite", "rewrite", "suspend"]);
+}
+
+/// It comes back after the first failure, and goes away again once the revision is there.
+#[tokio::test]
+async fn a_judge_that_goes_away_before_the_last_question_is_waited_for_too() {
+    let l = Loop::new(revising()).await;
+    l.write(FIRST, Source::Chat, true).await;
+    l.failed(5).await;
+    l.finish(&l.causes).await;
+    l.say("planted_1", AWAY);
+    l.say("probe", AWAY);
+    assert!(l.skills.next(now()).await.is_err());
+
+    let has_written = Mutex::new(false);
+    l.model.follow_with(move |request| {
+        let asked = &request["response_format"]["json_schema"]["schema"]["properties"];
+        let mut has_written = has_written.lock().unwrap();
+        let reply = if asked.get("documentation").is_some() {
+            *has_written = true;
+            Reply::Text(json!({"summary": "", "documentation": SECOND}).to_string())
+        } else if *has_written {
+            Reply::Status(500, "{}".into())
+        } else {
+            Reply::Text("{}".into())
+        };
+        (StdDuration::ZERO, reply)
+    });
+    assert!(l.skills.next(now()).await.is_err(), "so that the job pauses");
+    assert!(l.acts().await.is_empty());
+}
+
 /// However many runs there are: each query begins at a skill or at a run.
 #[tokio::test]
 async fn no_query_reads_all_runs() {
-    let queries = [("the runs of a skill", "CROSS JOIN skill_reads x", "SEARCH x USING PRIMARY KEY (version_id=?)")];
-    support::assert_plans(&queries, &["USE TEMP B-TREE FOR"]).await;
+    let queries =
+        [("the runs of a skill", "CROSS JOIN skill_reads x", "SEARCH x USING PRIMARY KEY (version_id=? AND run_id>?)")];
+    // The table has one row.
+    support::assert_plans(&queries, &["USE TEMP B-TREE FOR", "SCAN skill_runs_after"]).await;
 }

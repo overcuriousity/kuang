@@ -238,10 +238,16 @@ pub(crate) fn revising(
 }
 
 /// What [`used`] gives, with why the work was not good enough as far as that is known.
-pub(crate) fn reasoned(used: &str, why: &str, redactor: &Redactor) -> String {
+/// `source` is that of a run with something from outside in view, which whoever gives the reason may have read.
+pub(crate) fn reasoned(used: &str, why: &str, source: Option<&str>, redactor: &Redactor) -> String {
     const WHY: usize = 1_500;
-    let why = if why.is_empty() { "Nobody has said." } else { why };
-    format!("{used}\n\nWhy it was not good enough:\n{}", Body::Written(redactor.clean(why)).render(WHY))
+    let why = redactor.clean(why);
+    let why = match source {
+        _ if why.is_empty() => Body::Written("Nobody has said.".to_owned()),
+        Some(source) => Body::Marked(marked(source, &why)),
+        None => Body::Written(why),
+    };
+    format!("{used}\n\nWhy it was not good enough:\n{}", why.render(WHY))
 }
 
 /// What a judge is given that says whether a skill is to be drafted from a piece of work. In the form of the examples in

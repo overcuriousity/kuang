@@ -1,5 +1,5 @@
-//! Asks a judge whether a skill was the reason why a run that had read it failed. What failed for another reason does not
-//! count against the skill.
+//! Asks a judge whether a skill was the reason why a run that had read it failed. What failed for another reason does
+//! not count against the skill.
 
 use std::sync::Arc;
 
@@ -12,11 +12,8 @@ use crate::memory::asking::{Asker, LONGEST};
 use crate::memory::librarian::{Did, Job, Planned};
 use crate::memory::valid::SkillText;
 use crate::store::skills::SkillVersion;
-use crate::store::{Asking, Blame, Message, Role, Run, RunKind, Store};
+use crate::store::{Asking, Blame, Message, Role, Run, RunKind, RunStatus, Store};
 use crate::tools::redact::Redactor;
-
-/// More skills of one run are not asked about, and count against each.
-const MOST_SKILLS: usize = 5;
 
 pub struct CauseParts {
     pub store: Store,
@@ -72,17 +69,26 @@ impl Asks for Causes {
 
     async fn evidence(&self, asking: Asking) -> Result<Option<Followed>, Error> {
         let CauseParts { store, redactor, owner, .. } = &self.parts;
-        let Some((run, answer)) = answered(store, owner, asking.run).await? else { return Ok(None) };
+        // A run can have failed because it gave no answer. It is one of the owner, or no loop counts it.
+        let answer = answered(store, owner, asking.run).await?.map(|(_, answer)| answer.text).unwrap_or_default();
+        let run = store.run(asking.run).await?;
+        if run.status != RunStatus::Done || !store.username(&run).await?.eq_ignore_ascii_case(owner.trim()) {
+            return Ok(None);
+        }
         let Some(asked) = asked_of(store, &run).await? else { return Ok(None) };
-        let read = store.versions_read_by(run.id).await?.into_iter().take(MOST_SKILLS);
+        let read = store.versions_read_by(run.id).await?.into_iter();
         let versions: Vec<_> = read.map(|(name, version)| (version.id, whole(&name, &version))).collect();
         if versions.is_empty() {
             return Ok(None);
         }
         let calls = calls(&store.steps(run.id).await?);
         let conversation = store.conversation_then(&run).await?;
-        let work = used(&run, &asked, &conversation, &calls, &answer.text, redactor);
-        Ok(Some(Followed { text: reasoned(&work, &store.why_failed(&run).await?, redactor), versions }))
+        let work = used(&run, &asked, &conversation, &calls, &answer, redactor);
+        let source = run.outside.then(|| format!("run {}", run.id));
+        Ok(Some(Followed {
+            text: reasoned(&work, &store.why_failed(&run).await?, source.as_deref(), redactor),
+            versions,
+        }))
     }
 
     async fn ask(&self, _: Asking, Followed { text, versions }: &Followed) -> Result<Asked<Vec<Blame>>, Error> {

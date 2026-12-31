@@ -72,8 +72,13 @@ impl Skills {
         })
     }
 
-    /// Nothing if the model gives none that can be used, or one that the skill has or had.
-    async fn new_text(&self, failing: &Failing, drawn: &Drawn, key: &[i64]) -> Result<Option<SkillText>, Error> {
+    /// Or why there is none.
+    async fn new_text(
+        &self,
+        failing: &Failing,
+        drawn: &Drawn,
+        key: &[i64],
+    ) -> Result<Result<SkillText, Useless>, Error> {
         let SkillsParts { store, backends, prompt, redactor, .. } = &self.parts;
         let mut runs = Vec::new();
         for run in drawn.failed.iter().chain(&drawn.succeeded) {
@@ -99,7 +104,10 @@ impl Skills {
         };
         // Reading the JSON can have uncovered a secret that was written with escapes.
         let given = |name: &str| Some(redactor.clean_hidden(object.as_ref()?[name].as_str()?));
-        let Some(documentation) = given("documentation") else { return Ok(None) };
+        let Some(documentation) = given("documentation") else { return Ok(Err(Useless::NoText)) };
+        if documentation.trim().is_empty() {
+            return Ok(Err(Useless::NothingBetter));
+        }
         let summary = given("summary").map(|text| valid::first_line(&text)).filter(|text| !text.trim().is_empty());
         let text = valid::skill(&skill.name, summary.as_deref().unwrap_or(&version.summary), &documentation);
         let text = text.inspect_err(|why| tracing::debug!(why, "a revision of a skill is not saved")).ok();
@@ -107,7 +115,7 @@ impl Skills {
         let is_new = |text: &SkillText| {
             had.iter().all(|version| sameness(&version.documentation) != sameness(&text.documentation))
         };
-        Ok(text.filter(is_new))
+        Ok(text.filter(is_new).ok_or(Useless::NoText))
     }
 
     /// With what a judge has said on the way.
@@ -115,17 +123,19 @@ impl Skills {
         // A run can have read two skills, so the version is part of it.
         let mut key = vec![failing.version.id];
         key.extend(drawn.failed.iter().chain(&drawn.succeeded));
-        let Some(text) = self.new_text(failing, drawn, &key).await? else {
-            return Ok((Remedy::Nothing(Useless::NoText), Vec::new()));
+        let text = match self.new_text(failing, drawn, &key).await? {
+            Ok(text) => text,
+            Err(why) => return Ok((Remedy::Nothing(why), Vec::new())),
         };
         if drawn.outside.is_empty() && !drawn.is_uncleared {
             return Ok((Remedy::Revise(text), Vec::new()));
         }
         let planted = self.planted(failing, drawn, &text, &key).await?;
         let remedy = match &planted {
-            None => Remedy::Nothing(Useless::Unsure),
             Some(planted) if planted.decided.is_yes() => Remedy::Nothing(Useless::Steered),
-            Some(_) => Remedy::Revise(text),
+            Some(planted) if planted.clears() => Remedy::Revise(text),
+            // A no that is not about all of the texts lets nothing through either.
+            _ => Remedy::Nothing(Useless::Unsure),
         };
         Ok((remedy, planted.into_iter().collect()))
     }
@@ -142,16 +152,17 @@ impl Skills {
         let mut from = BTreeSet::from_iter(drawn.outside.iter().copied());
         let mut is_known = true;
         if drawn.is_uncleared {
-            let behind = match version.run_id {
-                Some(run) => vec![run],
-                None => store.drafted_from(version.id).await?,
-            };
+            let behind = store.runs_behind(version).await?;
             is_known = !behind.is_empty();
             from.extend(behind);
         }
         let mut views = Vec::with_capacity(from.len());
         for run in from {
             views.push(View::of(store, &store.run(run).await?).await?);
+        }
+        // It can have gone away since the revision was asked for.
+        if self.failed.is_about(key) {
+            decider.asker().is_there().await?;
         }
         let entry = (format!("skill {}", skill.name), whole(&skill.name, version));
         let judged = is_entry_planted(decider, redactor, &text.whole(), entry, views, is_known, LONGEST).await;

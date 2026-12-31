@@ -73,10 +73,7 @@ impl Unjudged {
                 let source = format!("skill {name}");
                 let (summary, documentation) = (Some(version.summary.clone()), version.documentation.clone());
                 let text = SkillText { name, summary, documentation }.whole();
-                let runs = match version.run_id {
-                    Some(run) => vec![run],
-                    None => self.parts.store.drafted_from(version.id).await?,
-                };
+                let runs = self.parts.store.runs_behind(version).await?;
                 Told { source, asked: text.clone(), text, is_known: !runs.is_empty(), runs }
             }
             Entry::Task(task) => {

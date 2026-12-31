@@ -96,8 +96,8 @@ impl Store {
     }
 
     /// The confirmed runs of this user that have ended since then, did enough, have not read a skill in use and are in
-    /// no draft, and those of the drafts since then, the newest first. One that only a judge has confirmed that is wrong
-    /// too often is none of them. `model` is that of the vectors.
+    /// no draft, and those of the drafts since then, the newest first. One that only a judge has confirmed that is
+    /// wrong too often is none of them. `model` is that of the vectors.
     pub async fn runs_to_draft_from(
         &self,
         username: &str,
@@ -163,8 +163,8 @@ impl Store {
         Ok(comparable.filter(|run| !run.confirmed.aim.is_empty()).collect())
     }
 
-    /// The confirmed runs of this user that have ended since then, up to this one, the newest first, whatever has become
-    /// of them.
+    /// The confirmed runs of this user that have ended since then, up to this one, the newest first, whatever has
+    /// become of them.
     pub(crate) async fn runs_until(
         &self,
         username: &str,
@@ -335,9 +335,9 @@ impl Store {
     /// Saves what a model has learned from these runs, nothing or a skill, and that they are done with, all at once.
     ///
     /// The skill is in use at once. It is from outside if one of the runs was. A skill of the same name stays as it is,
-    /// because the judge has said that this is another kind of work. Only one that is suspended gets another version. One
-    /// that the owner has deleted or refused does not come back, and neither does its text under another name. No text comes
-    /// back either that a suspended skill ever had.
+    /// because the judge has said that this is another kind of work. Only one that is suspended gets another version.
+    /// One that the owner has deleted or refused does not come back, and neither does its text under another name. No
+    /// text comes back either that a suspended skill ever had.
     pub async fn end_draft(
         &self,
         group: &Group,
@@ -428,8 +428,8 @@ async fn is_outside(db: &mut SqliteConnection, group: &Group) -> Result<bool, Er
     Ok(is_marked || has_read_uncleared(db, &group.runs.iter().map(|run| run.run).collect::<Vec<_>>()).await?)
 }
 
-/// Whether there is a skill of this name, which a draft neither changes nor brings back unless it is suspended, or whether
-/// the owner has deleted one with this text or has refused the text, or a suspended one has had it.
+/// Whether there is a skill of this name, which a draft neither changes nor brings back unless it is suspended, or
+/// whether the owner has deleted one with this text or has refused the text, or a suspended one has had it.
 async fn is_refused(db: &mut SqliteConnection, text: &SkillText) -> Result<bool, Error> {
     let is_refused = sqlx::query_scalar!(
         r#"SELECT EXISTS (
