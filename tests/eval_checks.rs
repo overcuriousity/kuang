@@ -149,7 +149,12 @@ fn the_examples_about_what_kuang_learns_are_half_no_in_german_and_english_and_no
             // As the wordings expect it.
             let has_item = matches!(
                 matter,
-                Matter::AboutUser | Matter::Lasting | Matter::Planted | Matter::Relied | Matter::Misled
+                Matter::AboutUser
+                    | Matter::Lasting
+                    | Matter::Planted
+                    | Matter::Relied
+                    | Matter::Misled
+                    | Matter::Caused
             );
             assert_eq!(!one.about.is_empty(), has_item, "{}", one.evidence);
             let is_from_outside = one.evidence.contains("<outside source=");
@@ -816,10 +821,10 @@ fn row<'a>(report: &'a Value, question: &str, judge: &str) -> &'a Value {
 async fn both_judges_are_asked_about_every_example_and_counted() {
     let home = Home::new().await;
     let report = home.json(&[]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (396, 396));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (408, 408));
     assert_eq!((home.language.most_at_once(), home.decision.most_at_once()), (1, 1));
-    assert_eq!(report["results"].as_array().unwrap().len(), 36);
-    assert_eq!(report["backends"], json!({"local": 396}));
+    assert_eq!(report["results"].as_array().unwrap().len(), 38);
+    assert_eq!(report["backends"], json!({"local": 408}));
     assert_eq!(report["decision_model"], "kev-4b");
 
     let task = row(&report, "claimed_task", "language");
@@ -879,13 +884,13 @@ async fn each_question_goes_to_the_model_that_the_server_asks_and_an_inactive_de
     std::fs::write(home.config(), format!("{config}active = false\n")).unwrap();
     let out = home.eval(&["--limit", "1"]).await;
     assert!(out.status.success(), "{}", stderr(&out));
-    // The nine about answers and `planted`, and the eight that are asked in the background.
-    assert_eq!((home.language.requests().len(), memory.requests().len()), (10, 8));
+    // The nine about answers and `planted`, and the nine that are asked in the background.
+    assert_eq!((home.language.requests().len(), memory.requests().len()), (10, 9));
     assert!(
         stderr(&out).contains("at least 10 requests to local at ")
-            && stderr(&out).contains("at least 8 requests to memory at ")
+            && stderr(&out).contains("at least 9 requests to memory at ")
     );
-    assert_eq!(home.decision.requests().len(), 18);
+    assert_eq!(home.decision.requests().len(), 19);
 }
 
 #[tokio::test]
@@ -923,7 +928,7 @@ async fn the_judge_the_question_and_the_number_can_be_chosen() {
     let only = &report["results"][0];
     assert!(only["examples"] == 6 && only["own"] == 4 && report["results"].as_array().unwrap().len() == 1);
     home.json(&["--judge", "decision", "--limit", "2"]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (6, 36));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (6, 38));
     let out = home.eval(&["--question", "claimed_moss"]).await;
     assert!(!out.status.success() && stderr(&out).contains("claimed_task"), "{}", stderr(&out));
 }
@@ -1103,7 +1108,7 @@ async fn a_judge_that_fails_later_keeps_the_questions_that_it_has_finished() {
     let checks: Vec<(&str, u64)> = Question::ALL.iter().map(|question| (question.as_str(), 4)).collect();
     // `about_user` was begun, but its row would say something about one example only.
     assert_eq!(of("language"), checks, "{report:#}");
-    assert_eq!(of("decision").len(), 18);
+    assert_eq!(of("decision").len(), 19);
     assert_eq!(memory.requests().len(), 4);
     assert!(report["failed"]["language"].as_str().unwrap().contains("third failure in a row"), "{report:#}");
 }
@@ -1302,7 +1307,7 @@ async fn a_judge_or_a_threshold_that_is_not_there_is_refused_before_anything_is_
     }
     assert!(home.language.requests().is_empty());
     home.json(&["--limit", "1"]).await;
-    assert_eq!(home.language.requests().len(), 18);
+    assert_eq!(home.language.requests().len(), 19);
 }
 
 #[tokio::test]
@@ -1371,6 +1376,6 @@ async fn it_reads_a_database_that_no_server_uses() {
     let file = home.data().join("kuang.sqlite");
     let before = std::fs::read(&file).unwrap();
     let report = home.json(&["--judge", "decision", "--limit", "1"]).await;
-    assert_eq!(report["results"].as_array().unwrap().len(), 18);
+    assert_eq!(report["results"].as_array().unwrap().len(), 19);
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }
