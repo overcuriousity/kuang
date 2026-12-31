@@ -7,6 +7,7 @@ mod file;
 mod follow;
 mod http;
 mod memory;
+mod night;
 mod skills;
 mod status;
 mod tasks;
@@ -84,6 +85,12 @@ pub enum Command {
         action: Option<skills::Action>,
         /// Print the answer of the server as JSON.
         #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Do now what is otherwise done at night, and wait for it for up to 2 hours. For the owner only.
+    Night {
+        /// Print the answer of the server as JSON.
+        #[arg(long)]
         json: bool,
     },
     /// Show the version, the model servers and the context of the last terminal thread.
@@ -173,6 +180,7 @@ async fn carry_out(command: Command) -> Result<Outcome, Error> {
         Command::Connections { json } => interrupts.guard(connections::connections(json)).await?,
         Command::Memory { action, json } => interrupts.guard(memory::memory(action, json)).await?,
         Command::Skills { action, json } => interrupts.guard(skills::skills(action, json)).await?,
+        Command::Night { json } => interrupts.guard(night::night(json)).await?,
         Command::Status { json } => interrupts.guard(status::status(json)).await?,
     }
     Ok(Outcome::Done)

@@ -656,6 +656,19 @@ async fn status_is_for_people_and_for_scripts() {
 }
 
 #[tokio::test]
+async fn a_night_is_asked_for_from_the_command_line() {
+    let s = setup_with(|s| s.evolution.housekeeping = true).await;
+    let out = s.run(&["night"], None).await;
+    assert_eq!((code(&out), stderr(&out)), (1, "Kuang does not clean up here.\n"));
+    s.app.st.service.resume().await.unwrap();
+    let out = s.run(&["night"], None).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "Nothing is due any more.\n"), "{}", stderr(&out));
+    let out = s.run(&["night", "--json"], None).await;
+    assert_eq!(serde_json::from_str::<Value>(stdout(&out)).unwrap(), json!({"done": {}, "left": []}));
+    s.app.st.service.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_answer_that_is_written_again_is_said_to_start_again() {
     let s = setup_with(|s| {
         let mut other = s.backends[0].clone();

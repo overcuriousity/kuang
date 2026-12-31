@@ -61,16 +61,16 @@ impl Workspace {
         files: &Files,
         name: &str,
         before: OffsetDateTime,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let path = format!("{INBOX}/{name}");
         if store.has_copy(&path).await? {
-            return Ok(());
+            return Ok(false);
         }
         let (workspace, of) = (self.clone(), name.to_owned());
         let hash = tokio::task::spawn_blocking(move || workspace.hash(&of, before)).await.map_err(OcError::internal)?;
-        let Some(hash) = hash else { return Ok(()) };
+        let Some(hash) = hash else { return Ok(false) };
         if !files.has(&hash) || store.has_content(&hash).await? {
-            return Ok(());
+            return Ok(false);
         }
         self.remove(store, INBOX, name, before).await
     }
@@ -90,10 +90,10 @@ impl Workspace {
     }
 
     /// Deletes the notes of a worker whose conversation is deleted, unless somebody has written in them since.
-    pub(super) async fn sweep_notes(&self, store: &Store, name: &str, before: OffsetDateTime) -> Result<(), Error> {
+    pub(super) async fn sweep_notes(&self, store: &Store, name: &str, before: OffsetDateTime) -> Result<bool, Error> {
         match worker_of(name) {
             Some(worker) if store.is_emptied(worker).await? => self.remove(store, NOTES, name, before).await,
-            _ => Ok(()),
+            _ => Ok(false),
         }
     }
 
@@ -103,26 +103,30 @@ impl Workspace {
         folder: &'static str,
         name: &str,
         before: OffsetDateTime,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let (workspace, of) = (self.clone(), name.to_owned());
         let removed = tokio::task::spawn_blocking(move || {
             let folder = workspace.open(folder)?;
             let stat = rustix::fs::statat(&folder, &of, AtFlags::SYMLINK_NOFOLLOW)?;
-            if is_old(&stat, before) {
+            let is_old = is_old(&stat, before);
+            if is_old {
                 rustix::fs::unlinkat(&folder, &of, AtFlags::empty())?;
             }
-            Ok::<_, rustix::io::Errno>(())
+            Ok::<_, rustix::io::Errno>(is_old)
         });
-        if let Err(error) = removed.await.map_err(OcError::internal)? {
-            // One that cannot be deleted must not keep the others.
-            tracing::warn!(folder, name, %error, "an old file in the workspace could not be deleted");
-            return Ok(());
-        }
+        let is_gone = match removed.await.map_err(OcError::internal)? {
+            Ok(is_gone) => is_gone,
+            Err(error) => {
+                // One that cannot be deleted must not keep the others.
+                tracing::warn!(folder, name, %error, "an old file in the workspace could not be deleted");
+                return Ok(false);
+            }
+        };
         let root = std::fs::canonicalize(&self.0).unwrap_or_else(|_| self.0.clone());
-        match root.join(folder).join(name).to_str() {
-            Some(path) => store.unmark_clean(path).await,
-            None => Ok(()),
+        if let Some(path) = root.join(folder).join(name).to_str() {
+            store.unmark_clean(path).await?;
         }
+        Ok(is_gone)
     }
 }
 

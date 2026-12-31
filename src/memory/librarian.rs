@@ -281,6 +281,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             window: settings.evolution.night,
             timezone: settings.timezone.clone(),
             asks: settings.evolution.enabled,
+            nights: parts.nights.clone(),
         })));
     }
     jobs

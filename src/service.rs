@@ -24,6 +24,7 @@ use crate::config::{Checks, Settings};
 use crate::engine::prompt::{Prompts, WorkerTexts};
 use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
+use crate::evolution::night::{self, NightReport, Nights};
 use crate::files::Files;
 use crate::llm::transcribe::Transcriber;
 use crate::llm::{NamedBackend, Pool};
@@ -58,6 +59,7 @@ const RESTARTS: &str = "Kuang restarts now and is back in a moment.";
 const NO_SYSTEMD: &str = "Kuang does not run under systemd here, so restart it yourself.";
 /// Kept as the reason of a task that a person has completed.
 const COMPLETED: &str = "The user has completed it.";
+const NO_NIGHTS: &str = "Kuang does not clean up here.";
 const STILL_STOPPING: &str = "The last answer is still being stopped; send /new again in a moment.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +137,7 @@ pub struct ServiceParts {
     pub decider: Arc<Decider>,
     pub redactor: Redactor,
     pub shell: Result<(), String>,
+    pub nights: Nights,
     /// Something starts the server again when it ends with a failure.
     pub supervised: bool,
 }
@@ -803,6 +806,21 @@ impl Service {
         let settings = settings.clone();
         self.keeper.get_or_init(|| Keeper::start(KeeperParts { store, engine, settings, runner, open_threads }));
         Ok(())
+    }
+
+    /// Has all done at once that is otherwise done in the night, and waits until nothing of it is due any more, but no
+    /// longer than 2 hours. Who calls it while one goes on waits for the same night. It goes on without the caller, and
+    /// gives way to runs as every night does.
+    pub async fn night(&self, user: &User) -> Result<NightReport, Error> {
+        self.check_owner(user)?;
+        let ServiceParts { store, settings, nights, .. } = &*self.parts;
+        if !settings.evolution.housekeeping || self.librarian.get().is_none() {
+            return Err(OcError::Conflict(NO_NIGHTS.into()).into());
+        }
+        tokio::select! {
+            report = nights.done(night::LONGEST, || store.nudge_librarian()) => Ok(report),
+            () = self.closing.cancelled() => Ok(nights.so_far()),
+        }
     }
 
     /// To be called before the process ends.

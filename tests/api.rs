@@ -192,6 +192,7 @@ async fn every_route_is_in_the_openapi_document() {
             "POST /api/v1/connections/verification/{id}",
             "POST /api/v1/memories",
             "POST /api/v1/memories/{id}/restore",
+            "POST /api/v1/night",
             "POST /api/v1/runs/{id}/cancel",
             "POST /api/v1/skills",
             "POST /api/v1/skills/{name}/restore",

@@ -36,6 +36,14 @@ impl Store {
         Ok(())
     }
 
+    /// Has the night done again from this part on, if it is done. One that is under way goes on where it is.
+    pub(crate) async fn reopen_night(&self, day: &str, job: &str) -> Result<(), Error> {
+        sqlx::query!("UPDATE nights SET job = ?, ended_at = NULL WHERE day = ? AND ended_at IS NOT NULL", job, day)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn end_night(&self, day: &str, now: OffsetDateTime) -> Result<(), Error> {
         let now = now.to_offset(UtcOffset::UTC);
         sqlx::query!("UPDATE nights SET ended_at = ? WHERE day = ?", now, day).execute(&self.pool).await?;

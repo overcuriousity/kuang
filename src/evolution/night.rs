@@ -1,13 +1,15 @@
 //! The night: once in each one Kuang cleans up, in small steps that give way to runs.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::time::{Duration as StdDuration, Instant};
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 use jiff::civil::Time;
 use serde::{Deserialize, Deserializer};
 use time::{Duration, OffsetDateTime};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+use tokio::time::Instant;
 
 use super::sweep::Workspace;
 use crate::background::when::{clock, local_time};
@@ -27,6 +29,8 @@ const QUIET: Duration = Duration::hours(1);
 const NEW_FILE: Duration = Duration::days(1);
 /// How long one step goes on.
 const STEP: StdDuration = StdDuration::from_secs(1);
+/// How long a night that somebody has asked for goes on whatever the clock says, and how long they wait for it.
+pub(crate) const LONGEST: StdDuration = StdDuration::from_secs(2 * 60 * 60);
 
 /// From when to when it is night, by the local time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +151,97 @@ impl Part {
     }
 }
 
+/// What a night has done, by the names of its parts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NightReport {
+    /// How much of what. A part that had nothing to do is missing.
+    pub done: BTreeMap<&'static str, u64>,
+    /// Those that are not done, in their order. None once nothing is due any more.
+    pub left: Vec<&'static str>,
+}
+
+/// The nights that somebody asks for, for the housekeeping, which does them, and for those who wait. The clones are all
+/// the same.
+#[derive(Clone)]
+pub struct Nights(Arc<watch::Sender<Asked>>);
+
+#[derive(Default)]
+struct Asked {
+    /// Until when a night is wanted at once.
+    until: Option<Instant>,
+    /// The housekeeping has begun with that one, or was at it already.
+    begun: bool,
+    at: Option<Part>,
+    done: BTreeMap<&'static str, u64>,
+    /// How many have ended, and what the last one of them has done.
+    ended: u64,
+    last: NightReport,
+}
+
+impl Default for Nights {
+    fn default() -> Self {
+        Self(Arc::new(watch::channel(Asked::default()).0))
+    }
+}
+
+impl Nights {
+    /// Asks for a night, or joins one that is asked for already, and waits until nothing is due any more, but no longer
+    /// than that night is wanted. It goes on when the caller is gone. `nudge` wakes the housekeeping.
+    pub(crate) async fn done(&self, longest: StdDuration, nudge: impl FnOnce()) -> NightReport {
+        let (mut until, mut before) = (Instant::now(), 0);
+        self.0.send_modify(|asked| {
+            until = asked.until.filter(|until| *until > Instant::now()).unwrap_or_else(|| {
+                asked.begun = false;
+                Instant::now() + longest
+            });
+            asked.until = Some(until);
+            before = asked.ended;
+        });
+        nudge();
+        let mut changes = self.0.subscribe();
+        let ended = tokio::time::timeout_at(until, changes.wait_for(|asked| asked.ended > before));
+        if let Ok(Ok(asked)) = ended.await {
+            return asked.last.clone();
+        }
+        self.so_far()
+    }
+
+    /// As the report of a night that ends now.
+    pub(crate) fn so_far(&self) -> NightReport {
+        let asked = self.0.borrow();
+        let at = asked.at.unwrap_or(Part::Questions);
+        let left = Part::ALL.into_iter().skip_while(|part| *part != at).map(Part::name).collect();
+        NightReport { done: asked.done.clone(), left }
+    }
+
+    /// Whether one is wanted now, and whether it has begun.
+    fn wanted(&self) -> Option<bool> {
+        let asked = self.0.borrow();
+        asked.until.filter(|until| *until > Instant::now()).map(|_| asked.begun)
+    }
+
+    fn begin(&self) {
+        self.0.send_modify(|asked| asked.begun = true);
+    }
+
+    fn note(&self, part: Part, done: u64) {
+        self.0.send_modify(|asked| {
+            asked.at = Some(part);
+            if done > 0 {
+                *asked.done.entry(part.name()).or_default() += done;
+            }
+        });
+    }
+
+    fn end(&self) {
+        self.0.send_modify(|asked| {
+            asked.last = NightReport { done: std::mem::take(&mut asked.done), left: Vec::new() };
+            (asked.until, asked.at) = (None, None);
+            asked.ended += 1;
+        });
+    }
+}
+
 pub struct HousekeepingParts {
     pub store: Store,
     pub files: Files,
@@ -155,6 +250,7 @@ pub struct HousekeepingParts {
     pub timezone: String,
     /// Whether anything still asks a judge about runs.
     pub asks: bool,
+    pub nights: Nights,
 }
 
 /// Deletes what was kept for long enough. A night in which the server was off is made up once it is quiet.
@@ -179,14 +275,21 @@ impl Housekeeping {
     }
 
     async fn plan(&self, now: OffsetDateTime) -> Result<Step, Error> {
-        let HousekeepingParts { store, window, timezone, .. } = &self.parts;
+        let HousekeepingParts { store, window, timezone, nights, .. } = &self.parts;
         let (night, next) = window.last(now, timezone).ok_or(Error::Impossible)?;
+        let wanted = nights.wanted();
+        // It has its day from the clock all the same, so that a stop loses nothing of it.
+        if wanted == Some(false) {
+            store.reopen_night(&night.day, Part::Questions.name()).await?;
+            nights.begin();
+        }
         let part = match store.night(&night.day).await? {
             Night::Done => return Ok(Step::Wait(next)),
             Night::NotBegun => Part::Questions,
             Night::At(name) => Part::named(&name),
         };
-        if now >= night.to
+        if wanted.is_none()
+            && now >= night.to
             && let Some(last) = store.last_chatted(now - QUIET).await?
         {
             return Ok(Step::Wait(next.min(last + QUIET)));
@@ -194,8 +297,8 @@ impl Housekeeping {
         Ok(Step::Do(night.day, part))
     }
 
-    /// Does a little of it. False once nothing of it is left.
-    async fn go_on(&self, part: Part, now: OffsetDateTime) -> Result<bool, Error> {
+    /// Does a little of it, and says how much that was. Nothing once nothing of it is left.
+    async fn go_on(&self, part: Part, now: OffsetDateTime) -> Result<Option<u64>, Error> {
         let store = &self.parts.store;
         let (kept, checks_kept) = (now - KEPT, now - CHECKS_KEPT);
         let done = match part {
@@ -213,11 +316,11 @@ impl Housekeeping {
             Part::Files => store.delete_files(kept).await?,
             Part::Inbox | Part::Contents | Part::Notes => return self.sweep(part, now).await,
         };
-        Ok(done > 0)
+        Ok(u64::try_from(done).ok().filter(|done| *done > 0))
     }
 
     /// Looks at one name of the folder.
-    async fn sweep(&self, part: Part, now: OffsetDateTime) -> Result<bool, Error> {
+    async fn sweep(&self, part: Part, now: OffsetDateTime) -> Result<Option<u64>, Error> {
         let HousekeepingParts { store, files, .. } = &self.parts;
         let mut names = self.names.lock().await;
         if !matches!(&*names, Some((of, _)) if *of == part) {
@@ -228,19 +331,19 @@ impl Housekeeping {
             };
             *names = Some((part, found.into()));
         }
-        let Some((_, left)) = &mut *names else { return Ok(false) };
+        let Some((_, left)) = &mut *names else { return Ok(None) };
         let Some(name) = left.front() else {
             *names = None;
-            return Ok(false);
+            return Ok(None);
         };
         let new = now - NEW_FILE;
-        match part {
+        let is_gone = match part {
             Part::Inbox => self.workspace.sweep_inbox(store, files, name, new).await?,
             Part::Notes => self.workspace.sweep_notes(store, name, now - KEPT).await?,
             _ => files.sweep(store, name, new).await?,
-        }
+        };
         left.pop_front();
-        Ok(true)
+        Ok(Some(u64::from(is_gone)))
     }
 }
 
@@ -266,10 +369,12 @@ impl Job for Housekeeping {
             Step::Do(day, part) => (day, part),
             Step::Wait(until) => return Ok(Did::NotBefore(until)),
         };
-        let store = &self.parts.store;
+        let HousekeepingParts { store, nights, .. } = &self.parts;
         let started = Instant::now();
         while started.elapsed() < STEP {
-            if self.go_on(part, now).await? {
+            nights.note(part, 0);
+            if let Some(done) = self.go_on(part, now).await? {
+                nights.note(part, done);
                 continue;
             }
             match part.next() {
@@ -279,6 +384,7 @@ impl Job for Housekeeping {
                 }
                 None => {
                     store.end_night(&day, now).await?;
+                    nights.end();
                     tracing::info!(day, "the housekeeping of this night is done");
                     return Ok(Did::Something);
                 }

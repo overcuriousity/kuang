@@ -9,16 +9,20 @@ use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
 use axum::http::StatusCode;
-use kuang::evolution::night::{Housekeeping, HousekeepingParts, Window};
+use kuang::evolution::night::{Housekeeping, HousekeepingParts, NightReport, Nights, Window};
 use kuang::files::Files;
 use kuang::memory::librarian::{Did, Job};
 use kuang::service::learned::Touched;
 use kuang::store::changes::{Source, Undone};
 use kuang::store::memories::{Added, MemoryState, NewMemory};
-use kuang::store::{NewTask, TaskMode, TaskStatus};
-use support::api::{refusal, token};
+use kuang::store::{NewTask, Origin, TaskMode, TaskStatus};
+use oc_kit::config::OcConfig;
+use oc_kit::identity::users;
+use serde_json::json;
+use support::api::{call, json, refusal, token};
 use support::engine::{Fixture, engine};
 use support::pages::{garden, has};
+use support::{App, app, app_with};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -32,6 +36,7 @@ fn job_with(f: &Fixture, window: &str, timezone: &str) -> Housekeeping {
         window: serde_json::from_value::<Window>(window.into()).unwrap(),
         timezone: timezone.into(),
         asks: true,
+        nights: Nights::default(),
     })
 }
 
@@ -736,6 +741,101 @@ async fn a_night_that_the_clocks_skip_or_repeat_is_done_once() {
         assert_eq!(job.next(now).await.unwrap(), Did::Something);
         assert_eq!(job.next(now + Duration::hours(1)).await.unwrap(), Did::NotBefore(next));
     }
+}
+
+// The night that somebody asks for
+
+/// The server with all that runs in the background, long after its last night.
+async fn by_hand() -> App {
+    let a = app_with(OcConfig::default(), |s| s.evolution.housekeeping = true).await;
+    a.st.service.resume().await.unwrap();
+    a
+}
+
+async fn old_file(a: &App) {
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
+    let thread = a.st.service.open_thread(&user, Some("files"), Origin::Web).await.unwrap().id;
+    let sql =
+        "INSERT INTO files (thread_id, name, mime, bytes, sha256, created_at) VALUES (?, 'a', 'text/plain', 1, 'x', ?)";
+    for _ in 0..2 {
+        // The last row of a table always stays.
+        sqlx::query(sql).bind(thread).bind(now() - Duration::days(91)).execute(&a.st.pool).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_night_by_hand_does_all_that_is_due_whatever_the_clock_says() {
+    let a = by_hand().await;
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
+    for _ in 0..2 {
+        // Also when the last night was done already.
+        old_file(&a).await;
+        let before = files_left(&a).await;
+        let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
+        assert_eq!(left, Vec::<&str>::new());
+        let gone = u64::try_from(before - files_left(&a).await).unwrap();
+        assert!(gone > 0);
+        assert_eq!(done.get("files"), Some(&gone), "{done:?}");
+    }
+    let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
+    assert!(done.is_empty() && left.is_empty(), "{done:?} {left:?}");
+    a.st.service.shutdown().await;
+}
+
+async fn files_left(a: &App) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM files").fetch_one(&a.st.pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn who_asks_while_a_night_goes_on_waits_for_the_same_one() {
+    let a = by_hand().await;
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
+    old_file(&a).await;
+    let (one, other) = tokio::join!(a.st.service.night(&user), a.st.service.night(&user));
+    let one = one.unwrap();
+    assert_eq!(one, other.unwrap());
+    assert!(one.done.contains_key("files"), "{one:?}");
+    a.st.service.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_night_that_lasts_too_long_says_what_is_left() {
+    let a = by_hand().await;
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
+    a.st.service.night(&user).await.unwrap();
+    old_file(&a).await;
+    // Nothing goes on while something refuses to be written.
+    let sql = "CREATE TRIGGER no BEFORE DELETE ON files BEGIN SELECT RAISE(ABORT, 'no'); END";
+    sqlx::raw_sql(sql).execute(&a.st.pool).await.unwrap();
+    let night = a.st.service.night(&user);
+    tokio::pin!(night);
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(3), &mut night).await.is_err());
+    // The time cannot be moved on before, because the database works on threads of its own.
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(2 * 60 * 60)).await;
+    let NightReport { left, .. } = night.await.unwrap();
+    assert_eq!(left[0], "files");
+    assert!(left.contains(&"notes") && !left.contains(&"runs"), "{left:?}");
+}
+
+#[tokio::test]
+async fn a_night_by_hand_is_for_the_owner_only() {
+    let a = by_hand().await;
+    let (owner, guest) = (token(&a, "alice").await, token(&a, "bob").await);
+    let night = async |token: &str| call(&a, "POST", "/api/v1/night", token, None).await;
+    assert_eq!(refusal(night(&guest).await).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(night("").await.status(), StatusCode::UNAUTHORIZED);
+    old_file(&a).await;
+    let answer = json(night(&owner).await).await;
+    assert!(answer["done"]["files"].as_i64().unwrap() > 0, "{answer}");
+    assert_eq!(answer["left"], json!([]));
+    a.st.service.shutdown().await;
+    // Nobody is there who could do it.
+    let a = app().await;
+    assert_eq!(
+        refusal(call(&a, "POST", "/api/v1/night", &token(&a, "alice").await, None).await).await.0,
+        StatusCode::CONFLICT
+    );
 }
 
 #[tokio::test]

@@ -11,6 +11,7 @@ use utoipa::{IntoParams, PartialSchema, ToSchema};
 use super::connections::StateView;
 use crate::channels::ChannelName;
 use crate::config::Checks;
+use crate::evolution::night::NightReport;
 use crate::service::{self, RunDetail, Service, WorkerDetail};
 use crate::store::index::IndexStatus;
 use crate::store::{
@@ -32,6 +33,20 @@ pub(super) struct Me {
     pub(super) username: String,
     /// Only the owner's threads can use commands and files, and only the owner decides about calls.
     pub(super) owner: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct NightView {
+    /// How much was done of what since the night began. What had nothing to do is missing.
+    done: BTreeMap<&'static str, u64>,
+    /// What is not done yet. Empty once nothing is due any more.
+    left: Vec<&'static str>,
+}
+
+impl From<NightReport> for NightView {
+    fn from(NightReport { done, left }: NightReport) -> Self {
+        Self { done, left }
+    }
 }
 
 #[derive(Serialize, ToSchema)]

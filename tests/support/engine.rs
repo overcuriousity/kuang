@@ -165,6 +165,7 @@ impl Fixture {
             decider: super::decider(&self.settings, remembering.clone(), data, &self.store.store),
             remembering,
             redactor: Redactor::new([KEY.to_owned()]),
+            nights: kuang::evolution::night::Nights::default(),
             shell: self.place.sandbox.shell_available().map_err(|reason| reason.to_string()),
             supervised: self.supervised,
         })

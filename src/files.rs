@@ -267,26 +267,27 @@ impl Files {
 
     /// Deletes this file if nothing names its content and it was written before this. Whoever saves the same content
     /// again writes it anew, so a row that is still to come finds it.
-    pub(crate) async fn sweep(&self, store: &Store, name: &str, before: OffsetDateTime) -> Result<(), Error> {
-        let Some(sha256) = content_of(name) else { return Ok(()) };
+    pub(crate) async fn sweep(&self, store: &Store, name: &str, before: OffsetDateTime) -> Result<bool, Error> {
+        let Some(sha256) = content_of(name) else { return Ok(false) };
         if store.has_content(sha256).await? {
-            return Ok(());
+            return Ok(false);
         }
         let (files, path, sha256) = (self.clone(), self.folder.join(name), sha256.to_owned());
         let work = tokio::task::spawn_blocking(move || {
             let _writing = files.writing.lock().unwrap_or_else(PoisonError::into_inner);
             let written = std::fs::symlink_metadata(&path)?.modified()?;
-            if OffsetDateTime::from(written) <= before {
+            let is_old = OffsetDateTime::from(written) <= before;
+            if is_old {
                 std::fs::remove_file(&path)?;
                 files.refusals().remove(&sha256);
             }
-            Ok::<_, std::io::Error>(())
+            Ok::<_, std::io::Error>(is_old)
         });
-        if let Err(error) = work.await.map_err(OcError::internal)? {
+        Ok(work.await.map_err(OcError::internal)?.unwrap_or_else(|error| {
             // One that cannot be deleted must not keep the others.
             tracing::warn!(name, %error, "an old file could not be deleted");
-        }
-        Ok(())
+            false
+        }))
     }
 }
 
