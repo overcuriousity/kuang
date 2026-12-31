@@ -609,7 +609,7 @@ async fn no_round_of_it_and_no_start_of_a_run_reads_through_all_that_has_ever_ru
         ("runs_to_draft_from", "AS \"has_vector!: bool\"", "runs_confirmed (<expr>>?)"),
         ("vectors_among", "AND model = ? AND item IN", "(kind=? AND item=?)"),
         ("last_looked_up", "AND looked_up ORDER BY", "runs_looked_up (thread_id=?)"),
-        ("same_as", "FROM memories WHERE sameness = ?", "memories_same (sameness=?)"),
+        ("same_as", "FROM memories WHERE sameness IN (?, ?)", "memories_same (sameness=?)"),
     ];
     let t = store().await;
     let mut found = Vec::new();

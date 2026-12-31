@@ -39,6 +39,7 @@ struct RunPage {
     /// Of a worker.
     objective: Option<String>,
     given: Option<GivenView>,
+    is_emptied: bool,
     steps: Vec<StepView>,
 }
 
@@ -138,7 +139,7 @@ impl From<Step> for StepView {
 }
 
 async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, OcError> {
-    let RunDetail { run, steps, .. } = st.service.run(&ctx.user, id).await?;
+    let RunDetail { run, steps, is_emptied, .. } = st.service.run(&ctx.user, id).await?;
     let worker = st.service.worker(&ctx.user, id).await?;
     // The thread of a worker itself is hidden.
     let chat = worker.as_ref().map(|worker| worker.thread).or((run.kind != RunKind::Worker).then_some(run.thread_id));
@@ -209,6 +210,7 @@ async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, O
     let given = if owner { GivenView::new(st.service.given_to(&ctx.user, id).await?) } else { None };
     let body = Html::render(&RunPage {
         given,
+        is_emptied,
         id,
         facts: Facts { rows },
         error: run.error,

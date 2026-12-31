@@ -97,6 +97,8 @@ pub struct Status {
 pub struct RunDetail {
     pub run: Run,
     pub steps: Vec<Step>,
+    /// Most of its steps were deleted, because it ended so long ago.
+    pub is_emptied: bool,
     /// Those of its messages and those that it has sent.
     pub files: Vec<KeptFile>,
     /// Why a worker has its verdict, as in [`Service::worker`].
@@ -595,7 +597,8 @@ impl Service {
         let reason = store.worker(run.id).await?.and_then(|worker| self.told(worker).reason);
         let mut flags = store.flagged(&[run.id]).await?;
         flags.retain(|flag| reply.as_ref().is_some_and(|reply| reply.message == flag.message));
-        Ok(RunDetail { run, steps, files, reason, reply, flags })
+        let is_emptied = self.parts.store.is_emptied(run.id).await?;
+        Ok(RunDetail { run, steps, is_emptied, files, reason, reply, flags })
     }
 
     /// A file in a thread of the user, without its content.
@@ -789,8 +792,8 @@ impl Service {
     /// other server uses the same data.
     pub async fn resume(&self) -> Result<(), Error> {
         let ServiceParts { store, engine, runner, settings, .. } = &*self.parts;
-        store.look_back(settings.checks.look_back()).await?;
-        store.measure_judges(settings.measures_judges()).await?;
+        store.look_back(settings.looks_back()).await?;
+        store.measure_judges(settings.looks_back()).await?;
         let open_threads = recover(store, engine.tools()).await?;
         self.librarian.get_or_init(|| {
             let jobs = librarian::jobs(&self.parts);

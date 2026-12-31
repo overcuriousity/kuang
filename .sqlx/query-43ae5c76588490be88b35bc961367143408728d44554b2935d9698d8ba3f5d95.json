@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE skills SET name = '(deleted ' || id || ')', purged_at = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "43ae5c76588490be88b35bc961367143408728d44554b2935d9698d8ba3f5d95"
+}

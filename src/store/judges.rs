@@ -288,6 +288,11 @@ pub(super) async fn rates_of(db: &mut SqliteConnection, judge: Option<&str>) -> 
 
 /// Notes anew what judges have said in this run beside what is right, and gives those of whom something has changed.
 async fn observe(db: &mut SqliteConnection, run: i64, measuring: &Measuring) -> Result<Vec<Asked>, Error> {
+    let unchecked = sqlx::query_scalar!(r#"SELECT unchecked AS "unchecked!: bool" FROM runs WHERE id = ?"#, run);
+    if unchecked.fetch_one(&mut *db).await? {
+        // What was observed before cannot be read from the checks once more.
+        return Ok(Vec::new());
+    }
     let before = sqlx::query_as!(Asked, "SELECT judge, question, wording FROM observations WHERE run_id = ?", run);
     let mut touched = before.fetch_all(&mut *db).await?;
     sqlx::query!("DELETE FROM observations WHERE run_id = ?", run).execute(&mut *db).await?;

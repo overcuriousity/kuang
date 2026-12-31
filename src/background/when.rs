@@ -31,7 +31,7 @@ pub fn clock(text: &str) -> Result<Time, String> {
 }
 
 /// A time that the clocks skip is moved on by the length of the gap; of one that comes twice, this is the first.
-pub(super) fn local_time(date: Date, time: Time, zone: &TimeZone) -> Option<OffsetDateTime> {
+pub(crate) fn local_time(date: Date, time: Time, zone: &TimeZone) -> Option<OffsetDateTime> {
     utc(zone.to_zoned_datetime(date.to_datetime(time)).ok()?.timestamp())
 }
 

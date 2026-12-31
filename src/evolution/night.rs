@@ -1,0 +1,354 @@
+//! The night: once in each one Kuang cleans up, in small steps that give way to runs.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::{Duration as StdDuration, Instant};
+
+use jiff::civil::Time;
+use serde::{Deserialize, Deserializer};
+use time::{Duration, OffsetDateTime};
+use tokio::sync::Mutex;
+
+use super::sweep::Workspace;
+use crate::background::when::{clock, local_time};
+use crate::engine::prompt::zoned;
+use crate::error::Error;
+use crate::files::Files;
+use crate::memory::librarian::{Did, Job, Planned};
+use crate::store::{Night, Store};
+
+/// Steps, what a judge was shown, hidden conversations of workers, their notes, files, and what came and went by a
+/// messenger.
+const KEPT: Duration = Duration::days(90);
+const CHECKS_KEPT: Duration = Duration::days(180);
+/// So long after the last message of a chat it is quiet, and a night that was missed is made up.
+const QUIET: Duration = Duration::hours(1);
+/// A file is saved before the row that names it.
+const NEW_FILE: Duration = Duration::days(1);
+/// How long one step goes on.
+const STEP: StdDuration = StdDuration::from_secs(1);
+
+/// From when to when it is night, by the local time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    from: Time,
+    to: Time,
+}
+
+/// One night as it was or will be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Span {
+    /// The date on which it begins.
+    day: String,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self { from: Time::constant(1, 0, 0, 0), to: Time::constant(6, 0, 0, 0) }
+    }
+}
+
+impl<'de> Deserialize<'de> for Window {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(from)?;
+        // Without the value, as with every other setting.
+        let sentence = "app.evolution.night is not two different times of a day; write it as 01:00-06:00";
+        Self::read(&text).ok_or_else(|| serde::de::Error::custom(sentence))
+    }
+}
+
+impl Window {
+    fn read(text: &str) -> Option<Self> {
+        let (from, to) = text.split_once('-')?;
+        let (from, to) = (clock(from).ok()?, clock(to).ok()?);
+        (from != to).then_some(Self { from, to })
+    }
+
+    /// The last night that has begun, and when the next one begins.
+    ///
+    /// Where the clocks go forward in the night, it can be over before it has begun. Then it is made up.
+    fn last(self, now: OffsetDateTime, timezone: &str) -> Option<(Span, OffsetDateTime)> {
+        let (local, _) = zoned(now, timezone);
+        let zone = local.time_zone();
+        let mut day = local.date().tomorrow().ok()?;
+        let mut next = local_time(day, self.from, zone)?;
+        loop {
+            let from = local_time(day, self.from, zone)?;
+            if from <= now {
+                let last = if self.from < self.to { day } else { day.tomorrow().ok()? };
+                return Some((Span { day: day.to_string(), from, to: local_time(last, self.to, zone)? }, next));
+            }
+            next = from;
+            day = day.yesterday().ok()?;
+        }
+    }
+}
+
+/// What is done in a night, in this order: a file only goes once no row names it any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Questions,
+    Runs,
+    Checks,
+    Memories,
+    Skills,
+    Tasks,
+    Sent,
+    Received,
+    Files,
+    Inbox,
+    Contents,
+    Notes,
+}
+
+impl Part {
+    const ALL: [Self; 12] = [
+        Self::Questions,
+        Self::Runs,
+        Self::Checks,
+        Self::Memories,
+        Self::Skills,
+        Self::Tasks,
+        Self::Sent,
+        Self::Received,
+        Self::Files,
+        Self::Inbox,
+        Self::Contents,
+        Self::Notes,
+    ];
+
+    /// As it stands in the table `nights`.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Questions => "questions",
+            Self::Runs => "runs",
+            Self::Checks => "checks",
+            Self::Memories => "memories",
+            Self::Skills => "skills",
+            Self::Tasks => "tasks",
+            Self::Sent => "sent",
+            Self::Received => "received",
+            Self::Files => "files",
+            Self::Inbox => "inbox",
+            Self::Contents => "contents",
+            Self::Notes => "notes",
+        }
+    }
+
+    /// Another version may have left a name that is not known here.
+    fn named(name: &str) -> Self {
+        Self::ALL.into_iter().find(|part| part.name() == name).unwrap_or(Self::Questions)
+    }
+
+    fn next(self) -> Option<Self> {
+        Self::ALL.into_iter().skip_while(|part| *part != self).nth(1)
+    }
+}
+
+pub struct HousekeepingParts {
+    pub store: Store,
+    pub files: Files,
+    pub workspace: PathBuf,
+    pub window: Window,
+    pub timezone: String,
+    /// Whether anything still asks a judge about runs.
+    pub asks: bool,
+}
+
+/// Deletes what was kept for long enough. A night in which the server was off is made up once it is quiet.
+pub struct Housekeeping {
+    parts: HousekeepingParts,
+    workspace: Workspace,
+    planned: Planned<Step>,
+    /// What is still to be looked at in the folder of this part.
+    names: Mutex<Option<(Part, VecDeque<String>)>>,
+}
+
+enum Step {
+    Do(String, Part),
+    /// Nothing is due before.
+    Wait(OffsetDateTime),
+}
+
+impl Housekeeping {
+    pub fn new(parts: HousekeepingParts) -> Self {
+        let workspace = Workspace::new(parts.workspace.clone());
+        Self { parts, workspace, planned: Planned::default(), names: Mutex::default() }
+    }
+
+    async fn plan(&self, now: OffsetDateTime) -> Result<Step, Error> {
+        let HousekeepingParts { store, window, timezone, .. } = &self.parts;
+        let (night, next) = window.last(now, timezone).ok_or(Error::Impossible)?;
+        let part = match store.night(&night.day).await? {
+            Night::Done => return Ok(Step::Wait(next)),
+            Night::NotBegun => Part::Questions,
+            Night::At(name) => Part::named(&name),
+        };
+        if now >= night.to
+            && let Some(last) = store.last_chatted(now - QUIET).await?
+        {
+            return Ok(Step::Wait(next.min(last + QUIET)));
+        }
+        Ok(Step::Do(night.day, part))
+    }
+
+    /// Does a little of it. False once nothing of it is left.
+    async fn go_on(&self, part: Part, now: OffsetDateTime) -> Result<bool, Error> {
+        let store = &self.parts.store;
+        let (kept, checks_kept) = (now - KEPT, now - CHECKS_KEPT);
+        let done = match part {
+            Part::Questions => {
+                let waits = if self.parts.asks { checks_kept } else { kept };
+                store.end_old_questions(waits).await?
+            }
+            Part::Runs => store.empty_runs(kept, now).await?,
+            Part::Checks => store.delete_checks(checks_kept).await?,
+            Part::Memories => store.purge_memories(now).await?,
+            Part::Skills => store.purge_skills(now).await?,
+            Part::Tasks => store.purge_tasks(now).await?,
+            Part::Sent => store.delete_sent(kept).await?,
+            Part::Received => store.delete_received(kept).await?,
+            Part::Files => store.delete_files(kept).await?,
+            Part::Inbox | Part::Contents | Part::Notes => return self.sweep(part, now).await,
+        };
+        Ok(done > 0)
+    }
+
+    /// Looks at one name of the folder.
+    async fn sweep(&self, part: Part, now: OffsetDateTime) -> Result<bool, Error> {
+        let HousekeepingParts { store, files, .. } = &self.parts;
+        let mut names = self.names.lock().await;
+        if !matches!(&*names, Some((of, _)) if *of == part) {
+            let found = match part {
+                Part::Inbox => self.workspace.inbox().await,
+                Part::Notes => self.workspace.notes().await,
+                _ => files.names().await,
+            };
+            *names = Some((part, found.into()));
+        }
+        let Some((_, left)) = &mut *names else { return Ok(false) };
+        let Some(name) = left.front() else {
+            *names = None;
+            return Ok(false);
+        };
+        let new = now - NEW_FILE;
+        match part {
+            Part::Inbox => self.workspace.sweep_inbox(store, files, name, new).await?,
+            Part::Notes => self.workspace.sweep_notes(store, name, now - KEPT).await?,
+            _ => files.sweep(store, name, new).await?,
+        }
+        left.pop_front();
+        Ok(true)
+    }
+}
+
+impl Job for Housekeeping {
+    fn name(&self) -> &'static str {
+        "housekeeping"
+    }
+
+    /// It asks none, but nobody waits for it, and it writes a lot.
+    async fn wants_model(&self, now: OffsetDateTime) -> Result<bool, Error> {
+        let step = self.plan(now).await?;
+        let is_due = matches!(step, Step::Do(..));
+        self.planned.keep(now, Some(step));
+        Ok(is_due)
+    }
+
+    async fn next(&self, now: OffsetDateTime) -> Result<Did, Error> {
+        let step = match self.planned.take(now).flatten() {
+            Some(step) => step,
+            None => self.plan(now).await?,
+        };
+        let (day, mut part) = match step {
+            Step::Do(day, part) => (day, part),
+            Step::Wait(until) => return Ok(Did::NotBefore(until)),
+        };
+        let store = &self.parts.store;
+        let started = Instant::now();
+        while started.elapsed() < STEP {
+            if self.go_on(part, now).await? {
+                continue;
+            }
+            match part.next() {
+                Some(next) => {
+                    store.night_at(&day, next.name()).await?;
+                    part = next;
+                }
+                None => {
+                    store.end_night(&day, now).await?;
+                    tracing::info!(day, "the housekeeping of this night is done");
+                    return Ok(Did::Something);
+                }
+            }
+        }
+        Ok(Did::Something)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use time::macros::datetime;
+
+    use super::*;
+
+    fn span(window: &str, now: OffsetDateTime, zone: &str) -> (String, OffsetDateTime, OffsetDateTime, OffsetDateTime) {
+        let (Span { day, from, to }, next) = Window::read(window).unwrap().last(now, zone).unwrap();
+        (day, from, to, next)
+    }
+
+    #[test]
+    fn a_night_begins_and_ends_by_the_local_clock() {
+        let now = datetime!(2026-12-31 00:00 UTC);
+        let of_31 = ("2026-12-31".into(), now, datetime!(2026-12-31 05:00 UTC), datetime!(2027-01-01 00:00 UTC));
+        assert_eq!(span("01:00-06:00", now, "Europe/Berlin"), of_31);
+        let before = now - Duration::seconds(1);
+        let of_30 = ("2026-12-30".into(), datetime!(2026-12-30 00:00 UTC), datetime!(2026-12-30 05:00 UTC), now);
+        assert_eq!(span("01:00-06:00", before, "Europe/Berlin"), of_30);
+    }
+
+    #[test]
+    fn a_night_can_go_past_midnight() {
+        let (from, to) = (datetime!(2026-12-30 22:00 UTC), datetime!(2026-12-31 04:00 UTC));
+        let expected = ("2026-12-30".into(), from, to, datetime!(2026-12-31 22:00 UTC));
+        assert_eq!(span("22:00-04:00", datetime!(2026-12-31 03:00 UTC), "UTC"), expected);
+    }
+
+    #[test]
+    fn a_night_is_an_hour_shorter_or_longer_when_the_clocks_change() {
+        let (_, from, to, _) = span("01:00-06:00", datetime!(2026-03-29 12:00 UTC), "Europe/Berlin");
+        assert_eq!((from, to - from), (datetime!(2026-03-29 00:00 UTC), Duration::hours(4)));
+        let (_, from, to, _) = span("01:00-06:00", datetime!(2026-10-25 12:00 UTC), "Europe/Berlin");
+        assert_eq!((from, to - from), (datetime!(2026-10-24 23:00 UTC), Duration::hours(6)));
+    }
+
+    #[test]
+    fn a_night_begins_once_when_its_first_hour_is_skipped_or_comes_twice() {
+        let zone = "Europe/Berlin";
+        // 02:30 is not there, and moves on to 03:30.
+        let (day, from, to, next) = span("02:30-06:00", datetime!(2026-03-29 01:30 UTC), zone);
+        assert_eq!(
+            (day.as_str(), from, to),
+            ("2026-03-29", datetime!(2026-03-29 01:30 UTC), datetime!(2026-03-29 04:00 UTC))
+        );
+        assert_eq!(next, datetime!(2026-03-30 00:30 UTC));
+        // It would be over before, so it is made up.
+        let (_, from, to, _) = span("02:30-03:15", datetime!(2026-03-29 02:00 UTC), zone);
+        assert!(to < from);
+        for now in [datetime!(2026-10-25 00:30 UTC), datetime!(2026-10-25 01:30 UTC)] {
+            let (day, from, ..) = span("02:30-06:00", now, zone);
+            assert_eq!((day.as_str(), from), ("2026-10-25", datetime!(2026-10-25 00:30 UTC)));
+        }
+    }
+
+    #[test]
+    fn only_two_different_times_are_a_night() {
+        for text in ["", "01:00", "01:00-", "01:00-01:00", "25:00-06:00", "1-6", "01:00-06:00-07:00"] {
+            assert_eq!(Window::read(text), None, "{text}");
+        }
+        assert_eq!(Window::read("01:00 - 06:00"), Some(Window::default()));
+    }
+}

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT ended_at AS \"at!: OffsetDateTime\" FROM runs INDEXED BY runs_full\n               WHERE ended_at IS NOT NULL AND emptied_at IS NULL AND kind = 'chat'\n                 AND julianday(ended_at) > julianday(?)\n               ORDER BY julianday(ended_at) DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "at!: OffsetDateTime",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "ended_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "a403d8dd954233f2559118cef2340e06e21b17312c8ca77b9d25d66fccc7bd33"
+}

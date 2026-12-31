@@ -120,14 +120,14 @@ impl Store {
 
     /// What the run was for, if it is a confirmed one of this user and had nothing but that: no earlier message, no file or
     /// result of others that came with it, no result of the last time, and no memory of which a judge has said that it relied
-    /// on it, or nothing.
+    /// on it, or nothing. Not one whose steps are no longer kept.
     pub(crate) async fn repeatable(&self, run: i64, username: &str) -> Result<Option<Repeatable>, Error> {
         let found = sqlx::query!(
             r#"SELECT c.aim AS "aim!: String", c.task_id AS "task: i64",
                       (SELECT outside FROM messages WHERE run_id = r.id AND role = 'user' ORDER BY id LIMIT 1)
                         AS "outside!: bool"
                FROM confirmed_runs c JOIN runs r ON r.id = c.id
-               WHERE c.id = ?1 AND c.username = ?2 COLLATE NOCASE
+               WHERE c.id = ?1 AND c.username = ?2 COLLATE NOCASE AND r.emptied_at IS NULL
                  AND (SELECT COUNT(*) FROM messages WHERE run_id = r.id AND role = 'user' AND NOT correction) = 1
                  AND NOT EXISTS (SELECT 1 FROM messages m JOIN files f ON f.message_id = m.id WHERE m.run_id = r.id)
                  AND NOT EXISTS (SELECT 1 FROM workers w WHERE w.run_id = r.id AND (

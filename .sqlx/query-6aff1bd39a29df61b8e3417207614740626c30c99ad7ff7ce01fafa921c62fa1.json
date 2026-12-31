@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM skills s\n               WHERE state = 'deleted' AND purged_at IS NULL AND julianday(COALESCE(\n                   (SELECT h.created_at FROM changed c JOIN changes h ON h.id = c.change_id\n                    WHERE c.kind = 'skill' AND c.item = s.id ORDER BY c.change_id DESC LIMIT 1), s.created_at))\n                 <= julianday(?1)\n               LIMIT ?2",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6aff1bd39a29df61b8e3417207614740626c30c99ad7ff7ce01fafa921c62fa1"
+}

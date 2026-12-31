@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE changed SET before = ?, after = ? WHERE change_id = ? AND kind = 'task' AND item = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "b660b901742e35dec8183a662e35e2b17550594443f977a3a5bb18c32c3f3786"
+}

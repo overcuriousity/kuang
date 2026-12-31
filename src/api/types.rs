@@ -264,6 +264,8 @@ pub(super) struct RunView {
     #[serde(with = "time::serde::rfc3339::option")]
     pub(super) ended_at: Option<OffsetDateTime>,
     pub(super) steps: Vec<StepView>,
+    /// It ended so long ago that most of its steps were deleted, and what the others did.
+    pub(super) emptied: bool,
     pub(super) reply: Option<ReplyView>,
     /// What came with the message and what the run has sent you. `/files/{id}` has the content.
     pub(super) files: Vec<FileView>,
@@ -350,7 +352,7 @@ impl From<Step> for StepView {
 }
 
 impl From<RunDetail> for RunView {
-    fn from(RunDetail { run, steps, files, reason, reply, flags }: RunDetail) -> Self {
+    fn from(RunDetail { run, steps, is_emptied, files, reason, reply, flags }: RunDetail) -> Self {
         Self {
             id: run.id,
             thread: run.thread_id,
@@ -363,6 +365,7 @@ impl From<RunDetail> for RunView {
             created_at: run.created_at,
             ended_at: run.ended_at,
             steps: steps.into_iter().map(StepView::from).collect(),
+            emptied: is_emptied,
             files: files.into_iter().map(FileView::from).collect(),
             reply: reply.map(|answer| ReplyView {
                 message: answer.message,

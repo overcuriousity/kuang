@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO nights (day, job) VALUES (?, ?) ON CONFLICT (day) DO UPDATE SET job = excluded.job",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "bdce2dab65c5017407cca9a568be972ea700982be1d79eebf5ae9ad17d6a7d1b"
+}

@@ -83,7 +83,8 @@ impl Engine {
         let Some(facts) = self.facts(run, scope, conversation).await? else { return Ok(false) };
         let questions = Question::open(&facts);
         // Only in a request that is made anyway or costs little. The librarian asks a language model later.
-        let is_asked = parts.judges.has_active_decision() && run.kind == RunKind::Chat && scope.owner;
+        let is_asked =
+            parts.evolution.enabled && parts.judges.has_active_decision() && run.kind == RunKind::Chat && scope.owner;
         let asks = is_asked && !facts.answer.trim().is_empty() && was_asked(run, conversation);
         let beside: &[Question] = if asks { &[Question::Answered] } else { &[] };
         let may_correct = parts.checks.correct && !store.corrected(run.id).await?;

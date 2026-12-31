@@ -941,3 +941,24 @@ async fn until_met(j: &Judged, run: i64) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+#[tokio::test]
+async fn without_evolution_nobody_is_asked_how_a_run_went() {
+    let (mut j, decision) = decided(Some(0.2)).await;
+    j.f.restart(|settings| settings.evolution.enabled = false);
+    let service = j.f.restarted().await;
+    let run = j.chat("When does it open?", "I have set the reminder for nine.").await;
+    let asked = decision.requests()[0]["questions"].as_object().unwrap().clone();
+    assert!(asked.contains_key("claimed_task") && !asked.contains_key("answered"), "{asked:?}");
+    assert_eq!(j.counts(run.id).await, (Verdict::Unknown, None));
+    for table in [
+        "asked_runs WHERE topic IN ('answered','follow_up')",
+        "to_weigh",
+        "judge_rates",
+        "followed WHERE is_on OR measures",
+    ] {
+        let sql = sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}"));
+        assert_eq!(sqlx::query_scalar::<_, i64>(sql).fetch_one(&j.f.store.pool).await.unwrap(), 0, "{table}");
+    }
+    service.shutdown().await;
+}

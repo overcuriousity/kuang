@@ -17,7 +17,7 @@
         {%- endif %}
       </p>
       {%- for item in change.items %}
-      <p class="kg-item oc-secondary"><a class="oc-link--data" href="{{ item.place }}">{{ item.name }}</a>{% if !item.text.as_str().is_empty() %}<span>{{ item.text }}</span>{% endif %}</p>
+      <p class="kg-item oc-secondary">{% if let Some(place) = item.place %}<a class="oc-link--data" href="{{ place }}">{{ item.name }}</a>{% else %}<span>{{ item.name }}</span>{% endif %}{% if !item.text.as_str().is_empty() %}<span>{{ item.text }}</span>{% endif %}</p>
       {%- if let Some(before) = item.before %}
       <p class="kg-item oc-secondary"><span>Before: {{ before }}</span></p>
       {%- endif %}
@@ -25,7 +25,8 @@
       <p class="kg-facts oc-secondary"><span>{{ origin }}</span><span>With text from a web page, a file or a command</span>{% if let Some(run) = run %}<a class="oc-link--data" href="/runs/{{ run }}">Run {{ run }}</a>{% endif %}</p>
       {%- endif %}
       {%- endfor %}
-      {%- if let Some((later, place)) = change.later %}
+      {%- if change.is_gone %}
+      {%- else if let Some((later, place)) = change.later %}
       {%- if change.undone_by.is_none() %}
       <p class="kg-item oc-secondary"><a class="oc-link--data" href="{{ place }}">Change {{ later }}</a><span>came later, so undo that one first.</span></p>
       {%- endif %}

@@ -132,6 +132,13 @@ passkeys = true
 # shown = 20                     # skills listed in a prompt at most, in a twentieth of context_size; 0: none, only a search finds them
 # draft = true                   # write a skill from a confirmed run, if a judge says that it is worth it; asks the model of roles.memory
 
+# Whether Kuang looks at how its work went, tries out what helps, and changes what it has learned by that.
+# [app.evolution]
+# enabled = true                 # false: no run is judged afterwards, nothing is left out of a prompt to see what it changes, and
+#                                # no memory, skill or task is changed because of how runs went; what was changed so far stays
+# night = "01:00-06:00"          # when Kuang deletes what is too old, by app.timezone; a missed night is made up once no chat was
+#                                # used for an hour. This is also done with enabled = false
+
 # Matrix: write to Kuang from any client. Whoever is in none of the lists gets no answer.
 # [app.matrix]
 # homeserver = "https://matrix.example.org"  # no user name or password in it

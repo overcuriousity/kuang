@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE steps SET input = '{}', output = NULL, why = NULL WHERE run_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "ee0ed522ce4dda220343756ddb3b0a4d7958b84913a17b9f2a5b39b78647f9bd"
+}

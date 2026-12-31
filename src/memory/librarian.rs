@@ -27,6 +27,7 @@ use crate::evolution::loops::judges::{AFTER_START, Judges, JudgesParts};
 use crate::evolution::loops::memories::{Memories, Sources};
 use crate::evolution::loops::skills::{Skills, SkillsParts};
 use crate::evolution::loops::tasks::{Tasks, TasksParts};
+use crate::evolution::night::{Housekeeping, HousekeepingParts};
 use crate::evolution::verdicts::{VerdictParts, Verdicts};
 use crate::llm::LlmError;
 use crate::service::ServiceParts;
@@ -74,8 +75,9 @@ pub trait Job: Send + Sync {
     /// Does the next step. After an error the job pauses, 1 minute at first and up to an hour.
     fn next(&self, now: OffsetDateTime) -> impl Future<Output = Result<Did, Error>> + Send;
 
-    /// Of a job that asks a language model: whether it has something to ask now. Then the librarian calls `next` only
-    /// in a quiet moment, and drops it when a run wants the model. The job needs nothing of its own for that.
+    /// Of a job that asks a language model, or that has much to do which nobody waits for: whether it has something to do
+    /// now. Then the librarian calls `next` only in a quiet moment, and drops it when a run begins. The job needs nothing
+    /// of its own for that.
     fn wants_model(&self, _now: OffsetDateTime) -> impl Future<Output = Result<bool, Error>> + Send {
         async { Ok(false) }
     }
@@ -165,7 +167,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             skills: settings.skills.enabled,
         })));
     }
-    if settings.checks.look_back() {
+    if settings.looks_back() {
         let (engine, owner) = (parts.engine.clone(), settings.owner.trim().to_owned());
         jobs.push(boxed(Verdicts::new(VerdictParts { store: store.clone(), engine, owner: owner.clone() })));
         if settings.memory.enabled {
@@ -174,7 +176,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
         }
     }
     // Before the other loops, which count by what is known of the judges.
-    if settings.measures_judges() {
+    if settings.looks_back() {
         let judges = JudgesParts {
             store: store.clone(),
             engine: parts.engine.clone(),
@@ -205,7 +207,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
         let (backends, prompt) = (parts.remembering.clone(), parts.prompts.revise.clone());
         jobs.push(boxed(Skills::new(SkillsParts { store, owner, decider, backends, prompt, redactor })));
     }
-    if settings.evolution.enabled && settings.evolution.cases && settings.checks.look_back() {
+    if settings.evolution.cases && settings.looks_back() {
         jobs.push(boxed(Cases::new(CaseParts {
             store: store.clone(),
             owner: settings.owner.trim().to_owned(),
@@ -268,6 +270,17 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             decider: parts.decider.clone(),
             prompt: parts.prompts.draft.clone(),
             redactor: parts.redactor.clone(),
+        })));
+    }
+    // Last, so that nothing goes that one of the others was still about to take up.
+    if settings.evolution.housekeeping {
+        jobs.push(boxed(Housekeeping::new(HousekeepingParts {
+            store: store.clone(),
+            files: parts.files.clone(),
+            workspace: parts.engine.toolbox().sandbox().workspace().to_owned(),
+            window: settings.evolution.night,
+            timezone: settings.timezone.clone(),
+            asks: settings.evolution.enabled,
         })));
     }
     jobs

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT e.text, c.mark AS \"mark!: CheckAnswer\"\n               FROM checks c JOIN evidence e ON e.id = c.evidence_id WHERE c.id IN (\n                 SELECT id FROM checks WHERE user_id = ? AND question = ? AND wording = ? AND mark IS NOT NULL)\n                 AND e.text <> ''\n               ORDER BY c.id DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "text",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "evidence",
+            "name": "text"
+          }
+        }
+      },
+      {
+        "name": "mark!: CheckAnswer",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "mark"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "12fc5233a91edf3fbd24533bab886bd6e8b8b10ce602727ad670384cde6e9803"
+}

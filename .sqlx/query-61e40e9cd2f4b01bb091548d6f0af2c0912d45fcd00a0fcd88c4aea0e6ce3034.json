@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE memories SET content = '', quote = NULL, sameness = ?, purged_at = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "61e40e9cd2f4b01bb091548d6f0af2c0912d45fcd00a0fcd88c4aea0e6ce3034"
+}

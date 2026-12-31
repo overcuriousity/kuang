@@ -10,6 +10,7 @@ use serde::de::IgnoredAny;
 
 use crate::store::{Message, Role};
 use crate::tools::path::{ATTACHMENT, UNHEARD, UNSEEN, VOICE, readable, readable_lines};
+use crate::tools::sha256;
 
 pub(crate) const FEWEST_CHARS: usize = 10;
 const MOST_CHARS: usize = 2000;
@@ -137,6 +138,11 @@ fn is_repetitive(lower: &str) -> bool {
 pub(crate) fn sameness(text: &str) -> String {
     let words = text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     words.trim_end_matches(['.', '。', ' ']).to_owned()
+}
+
+/// The [`sameness`] of a text that is not kept any more.
+pub(crate) fn purged_sameness(sameness: &str) -> String {
+    format!("sha256:{}", sha256(sameness.as_bytes()))
 }
 
 /// What the owner has typed of a message, without what is attached to it.

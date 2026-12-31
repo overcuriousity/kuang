@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM tasks t INDEXED BY tasks_deleted\n               WHERE status = 'deleted' AND purged_at IS NULL AND julianday(deleted_at) <= julianday(?1)\n                 AND NOT EXISTS (SELECT 1 FROM workflows WHERE task_id = t.id AND status = 'open')\n               LIMIT ?2",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7a915aedb734f62bbd5a0117d3ee57716e11dbf927c52197c23538383fa39a0a"
+}

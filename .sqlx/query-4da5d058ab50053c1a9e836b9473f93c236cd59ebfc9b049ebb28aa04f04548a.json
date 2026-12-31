@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT created_at AS \"at!: OffsetDateTime\" FROM runs INDEXED BY runs_open\n               WHERE status IN ('queued','running','waiting') AND kind = 'chat' ORDER BY id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "at!: OffsetDateTime",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4da5d058ab50053c1a9e836b9473f93c236cd59ebfc9b049ebb28aa04f04548a"
+}

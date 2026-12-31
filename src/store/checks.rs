@@ -702,7 +702,7 @@ impl Store {
     }
 
     /// What was judged and what the right answer is, of the checks of this question in this wording that a person has
-    /// marked in runs of their own. The newest first.
+    /// marked in runs of their own, as long as that is kept. The newest first.
     pub async fn marked_checks(
         &self,
         user: i64,
@@ -713,6 +713,7 @@ impl Store {
             r#"SELECT e.text, c.mark AS "mark!: CheckAnswer"
                FROM checks c JOIN evidence e ON e.id = c.evidence_id WHERE c.id IN (
                  SELECT id FROM checks WHERE user_id = ? AND question = ? AND wording = ? AND mark IS NOT NULL)
+                 AND e.text <> ''
                ORDER BY c.id DESC"#,
             user,
             question,

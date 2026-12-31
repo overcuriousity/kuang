@@ -114,10 +114,19 @@ A model can say that it has done what it has not. So a judge is asked about each
 - **Cost**: one more request to a model for nearly every answer and every worker, and at least two more for a correction. You read the answer before its check, but your next message waits for the end of the run: at most two minutes for a check, with the correction and its own check on top.
 - **Afterwards**: while no answer is under way, a judge is also asked whether an answer did what you had asked for, for at most 50 answers a day, and what your next message says about it, for at most 100 a day. That gives the answer a verdict, but neither corrects nor marks it. Your own rating counts more. An active decision model says the first in the request of the check.
 - **Errors**: the judge is a model too, so it misses false claims and doubts true ones. How often is not known: it has not been measured with real models yet.
-- **Data**: the judge gets parts of the conversation. It is the model that also answers, unless `app.roles.checks` names another. What it was shown is saved with each check, so the database grows, and nothing deletes it yet.
+- **Data**: the judge gets parts of the conversation. It is the model that also answers, unless `app.roles.checks` names another. What it was shown is saved with each check, for 90 days.
 - `[app.checks]` turns the checks of answers, with what is asked afterwards, and those of workers off. With `correct = false`, what they find is only marked, a repeated answer is left alone, and a worker is not sent back to its work. With `learned = false`, no judge is asked in the background about what was saved after a text from elsewhere.
 
 The Checks page, linked from the chat, lists what the judge has said. Mark there whether it was right, or how a worker really ended. A false alarm that you mark as wrong goes from the chat, and your marks are what the judges are measured by. The answers to guests are checked too, but are not on the page.
+
+### Learning from how it went
+
+By these verdicts Kuang changes what it has learned: it takes a memory out of use that harms, revises a skill that fails, and gives a task that misses its aim another text or pauses it. To see whether something helps, it now and then leaves a memory or a skill out of a prompt. Each change is in the log and can be undone.
+
+```toml
+[app.evolution]
+enabled = false   # stops all of it; what was changed so far stays
+```
 
 ### A decision model
 
@@ -170,6 +179,19 @@ model = "qwen3:8b"
 [app.roles]
 base = ["local"]
 ```
+
+## What is kept, and for how long
+
+Once in each night, from 01:00 to 06:00 by `app.timezone` or as `[app.evolution] night` says, Kuang deletes what is too old. If the server was off, it does so once no chat was used for an hour. It gives way to answers and workers.
+
+| What | Kept for |
+| --- | --- |
+| Your conversations, how each run went, memories, skills and tasks that are not deleted | always |
+| What a run did step by step, what a judge was shown of it, the conversation of a worker and its notes in `workspace/scratch/` | 90 days after the run or its workflow has ended, and longer while a skill, a test case, a task or an open question needs it |
+| What a judge has said, and your marks | 180 days, as above |
+| Files that you or Kuang have sent, with the copy in `workspace/inbox/` | 90 days. A copy that you have changed stays |
+| Messages as they went to and came from a messenger | 90 days |
+| Deleted memories, skills and tasks | 30 days. After that nothing brings them back |
 
 ## Settings of a thread
 

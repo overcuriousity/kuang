@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM steps WHERE run_id = ?1\n                   AND seq < COALESCE((SELECT seq FROM steps WHERE run_id = ?1 AND corrected), 9223372036854775807)\n                   AND NOT EXISTS (SELECT 1 FROM checks WHERE step_id = steps.id)\n                   AND NOT EXISTS (SELECT 1 FROM evidence WHERE step_id = steps.id)\n                   AND NOT EXISTS (SELECT 1 FROM files WHERE step_id = steps.id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "c392e6b60330305e39617a530fcfab6dad21ac2a9c02ce4b4cee43d08ec2e55e"
+}

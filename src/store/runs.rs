@@ -182,7 +182,8 @@ impl Store {
         let mut tx = self.write().await?;
         let Some(rated) = sqlx::query!(
             r#"SELECT id AS "id!" FROM runs WHERE id = (
-                 SELECT MAX(id) FROM runs r WHERE thread_id = ?1 AND EXISTS (SELECT 1 FROM steps WHERE run_id = r.id)
+                 SELECT MAX(id) FROM runs r WHERE thread_id = ?1
+                 AND (EXISTS (SELECT 1 FROM steps WHERE run_id = r.id) OR emptied_at IS NOT NULL AND rounds > 0)
                  AND (status IN ('done','failed','cancelled') OR (status IN ('running','waiting') AND (
                    EXISTS (SELECT 1 FROM steps WHERE run_id = r.id AND corrected)
                    OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages

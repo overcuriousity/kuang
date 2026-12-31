@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM checks WHERE step_id IN (SELECT id FROM steps WHERE run_id = ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "6320a8bf429a098f6740f9edab6bbb929c7c5e8ceff44f4fc67192c916dc664f"
+}

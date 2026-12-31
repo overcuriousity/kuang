@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM skill_versions v JOIN skills s ON s.id = v.skill_id\n                              WHERE v.id = ? AND s.purged_at IS NOT NULL) AS \"is!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c0e68d3329b12dad7cd3682a9013d593cbccb9820dcb4915ebb091d20c267a9d"
+}

@@ -298,9 +298,9 @@ impl Store {
     /// is written there is a quotation all the same.
     pub(crate) async fn marked_texts(&self) -> Result<Vec<String>, Error> {
         let rows = sqlx::query_scalar!(
-            r#"SELECT content AS "text!" FROM tasks WHERE outside
+            r#"SELECT content AS "text!" FROM tasks WHERE outside AND content <> ''
                UNION SELECT prompt FROM tasks WHERE outside AND prompt IS NOT NULL
-               UNION SELECT content FROM memories WHERE outside"#
+               UNION SELECT content FROM memories WHERE outside AND content <> ''"#
         );
         Ok(rows.fetch_all(&self.pool).await?)
     }
@@ -338,7 +338,7 @@ impl Store {
                       stated AS "stated: bool", outside AS "outside: bool", replaced_by, m.run_id, quote,
                       created_at AS "created_at: OffsetDateTime"
                FROM shown s JOIN memories m ON m.id = s.item
-               WHERE s.run_id = ? AND s.kind = 'memory' AND NOT s.withheld ORDER BY s.place"#,
+               WHERE s.run_id = ? AND s.kind = 'memory' AND NOT s.withheld AND m.purged_at IS NULL ORDER BY s.place"#,
             run
         )
         .fetch_all(&mut *tx)
@@ -346,7 +346,7 @@ impl Store {
         let skills = sqlx::query!(
             r#"SELECT s.name, v.version AS "version: u32" FROM shown x
                JOIN skills s ON s.id = x.item JOIN skill_versions v ON v.id = x.version_id
-               WHERE x.run_id = ? AND x.kind = 'skill' AND NOT x.withheld ORDER BY x.place"#,
+               WHERE x.run_id = ? AND x.kind = 'skill' AND NOT x.withheld AND s.purged_at IS NULL ORDER BY x.place"#,
             run
         )
         .fetch_all(&mut *tx)

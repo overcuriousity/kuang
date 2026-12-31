@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM summaries WHERE thread_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "497e4e5c7a76a5e8dfb1b9f88fe04418ea642b30dd8ca82c410fe3a73483fee9"
+}

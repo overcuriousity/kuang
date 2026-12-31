@@ -134,7 +134,7 @@ What runs used, and what was left out of them (`src/evolution/effects.rs`, `src/
 - `Store::look_up` leaves each memory and skill out of a prompt with the probability `LeaveOut::each`, and all from one source together with `LeaveOut::source`, by a draw of its own. It saves both, with the marks `withheld` and `source_withheld`. So whoever reads `shown` for what a prompt had needs `NOT withheld`. It is left out only if it was in ten prompts before, and never in the conversation that it is from, nor within a day in the same thread. Whether it could be left out is saved for each, also when it was not (`could_be_withheld`). Nothing takes its place.
 - While things are left out, each prompt with memories or skills says that there can be more, and that `recall` or `skill` finds it (`runs.leaves_out`). So the runs that are compared differ only in what is missing.
 - `Store::withheld_effect` compares the runs in which a source was left out as a whole with the other runs in which it could have been. Only `source_withheld` says that: a run with many memories nearly always lacks one of them. A run counts by this draw also if it has found again with `recall` or `skill` what was left out: those that look have the harder work, so without them the sides would differ.
-- `Evolution` in `src/config.rs` switches off the leaving out and the order by usefulness (`by_usefulness` in `src/engine/known.rs`). It is no setting yet. `leave_out` is `LeaveOut::NOTHING` in `tests/support` and in `kuang eval tasks`.
+- `Evolution` in `src/config.rs` switches off the leaving out and the order by usefulness (`by_usefulness` in `src/engine/known.rs`). `enabled = false` also stops the loops, `Verdicts` and `Effects` (`Settings::looks_back`), and the prompt is then that of stage 5. `leave_out`, which is no setting, is `LeaveOut::NOTHING` in `tests/support` and in `kuang eval tasks`.
 - `Store::usefulness` counts the last 100 uses of each memory. Retiring counts all since the last time, but not `misled` of a run that had text from outside in view (`runs.outside`), which could have been written to have a memory retired.
 
 The loops that act by themselves (`src/evolution/loops/`):
@@ -154,6 +154,13 @@ The loops that act by themselves (`src/evolution/loops/`):
 - The threshold of `[app.decision] thresholds` comes first, then that in `thresholds`, then the likeliest answer. The loop looks for a better one after `JUDGE_REST_HOURS` (`better_threshold`): the one with the best mean of both rates, between two neighbours, and only if it beats the present one on the same observations. It is a change in the log (`Kind::Threshold`). After a change by the owner, also an undo, only newer runs count for the next one.
 - The owner marks rather what was flagged. So a mark counts by how often the answer was given that the page showed (`weights_of_marks`), and marks count only if each answer has `JUDGE_MARKED_EACH`.
 - Of the language models, the first one is measured for what it decides, and any for each question that it has answered (`Store::has_answered`).
+
+The night (`src/evolution/night.rs`, `sweep.rs`, `src/store/{keeping,purged,nights}.rs`):
+
+- `Housekeeping` is the last job of the librarian. It has a row in `nights` for each night, by the local date of its start, with the `Part` that comes next, so that a stop loses nothing. It says `wants_model` although it asks none, because that is how a job gives way to runs. Each call of the store is one small transaction. `[app.evolution] enabled = false` does not stop it. `Evolution::housekeeping`, which is no setting, does in `tests/support` and in `kuang eval tasks`.
+- A run is never deleted, because verdicts, effects and counts refer to it. `emptied_at` says that its steps are gone, except those that a check or the standing answer needs, and `unchecked` that the checks are too. Whoever asks a judge about a run, or makes something of what it did, looks at `Store::is_emptied` first. What still needs its steps is in `needed` in `keeping.rs`; whatever reads the steps of old runs has to be added there.
+- A memory, skill or task that is purged (`purged_at`) keeps its row without any text, because SQLite would give the number again. For the same reason the last row of a table stays. `Store::memory`, `skill_with_id` and `task` give nothing for a purged one, undoing says `Undone::Gone`, and the log shows `Touched::Gone`. The `sameness` of a purged memory is a hash, by which no job saves it again.
+- Rows go first, and a file only once no row names it, so a kill leaves files too many and never a row without its file. Each night looks at the names in `files/`, so these are found again. A copy in `inbox/` is known by its content, which is why it is looked at before `files/`.
 
 Test cases of confirmed work (`src/evolution/cases.rs`, `src/store/cases.rs`):
 
@@ -321,7 +328,6 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 
 | Rule | Deviation | Why | Status |
 |---|---|---|---|
-| INT-01 | Tasks deleted more than 30 days ago are no longer listed, but stay in the database. | Purging them comes with the nightly work of stage 6. | planned |
 | LAY-01 | The chat has a thread list and one column. Stage 1 has no rail, search, facets or inspector. | Nothing here would fill them yet. | planned |
 | OPS-22 | The unit does not set `MemoryDenyWriteExecute`. | Programs the agent runs, such as Node, and the Java of `signal-cli` need writable and executable memory. | accepted |
 | SEC-16 | `deny.toml` allows BSL-1.0 for the crate `xxhash-rust` only. | `matrix-sdk` depends on it, which the default feature `matrix` compiles. The owner allowed it; the licence is permissive. | accepted |

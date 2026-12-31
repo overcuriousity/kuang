@@ -16,7 +16,7 @@ use super::{Ctx, Id, checks, memories, owners_only, skills, tasks};
 use crate::engine::prompt::shown;
 use crate::service::learned::{Logged, MergeBehind, Touched};
 use crate::state::AppState;
-use crate::store::changes::{Area, Change, Source, Undone, What};
+use crate::store::changes::{Area, Change, Kind, Source, Undone, What};
 use crate::store::memories::Memory;
 use crate::tools::path::one_line;
 
@@ -72,12 +72,13 @@ struct ChangeView {
     undone_by: Option<i64>,
     /// The later change that has to be undone first, and where it stands.
     later: Option<(i64, String)>,
+    is_gone: bool,
     items: Vec<ItemView>,
 }
 
 struct ItemView {
-    /// Where it stands.
-    place: String,
+    /// Where it stands. Nothing for what was deleted for good.
+    place: Option<String>,
     name: String,
     text: Html,
     /// What it said before, of a task that says something else now.
@@ -109,20 +110,25 @@ pub(super) async fn log(st: &AppState, ctx: &Ctx, area: Area, from: Option<i64>)
         .last()
         .filter(|_| older)
         .map(|last| format!("{}?changes={}#changes", address(area), last.change.id - 1));
-    let view = |Logged { change, items, later, .. }: Logged| ChangeView {
-        id: change.id,
-        what: match change.undoes {
-            Some(undone) => format!("Change {undone} undone by {}", who(change.by)),
-            None if change.by == Source::Update && change.what == What::Approved => {
-                "Put in use by the update".to_owned()
-            }
-            None => format!("{} by {}", done_by(&change), who(change.by)),
-        },
-        created: shown(change.created_at, &st.settings.timezone, "%Y-%m-%d %H:%M"),
-        run: change.run_id,
-        undone_by: change.undone_by,
-        later: later.map(|later| (later, place_of(area, later))),
-        items: touched(items, change.run_id),
+    let view = |logged: Logged| {
+        let is_gone = logged.is_gone();
+        let Logged { change, items, later, .. } = logged;
+        ChangeView {
+            id: change.id,
+            what: match change.undoes {
+                Some(undone) => format!("Change {undone} undone by {}", who(change.by)),
+                None if change.by == Source::Update && change.what == What::Approved => {
+                    "Put in use by the update".to_owned()
+                }
+                None => format!("{} by {}", done_by(&change), who(change.by)),
+            },
+            created: shown(change.created_at, &st.settings.timezone, "%Y-%m-%d %H:%M"),
+            run: change.run_id,
+            undone_by: change.undone_by,
+            later: later.map(|later| (later, place_of(area, later))),
+            is_gone,
+            items: touched(items, change.run_id),
+        }
     };
     let changes = changes.into_iter().map(view).collect();
     Ok(Html::render(&Log { changes, newest: from.map(|_| address(area)), older }))
@@ -137,7 +143,7 @@ fn touched(items: Vec<Touched>, by: Option<i64>) -> Vec<ItemView> {
         Touched::Task(task, before) => {
             let work = visible(&one_line(task.prompt.as_ref().unwrap_or(&task.content)));
             ItemView {
-                place: format!("/tasks#task-{}", task.id),
+                place: Some(format!("/tasks#task-{}", task.id)),
                 name: format!("Task {}", task.id),
                 text: work,
                 before: before.map(|before| visible(&one_line(&before))),
@@ -145,28 +151,35 @@ fn touched(items: Vec<Touched>, by: Option<i64>) -> Vec<ItemView> {
             }
         }
         Touched::Source(strictness) => ItemView {
-            place: "/memories".to_owned(),
+            place: Some("/memories".to_owned()),
             name: "How strict saving is".to_owned(),
             text: visible(&strictness.told()),
             before: None,
             outside: None,
         },
         Touched::Threshold(moved) => ItemView {
-            place: "/checks".to_owned(),
+            place: Some("/checks".to_owned()),
             name: "What counts as yes".to_owned(),
             text: visible(&moved.told()),
             before: None,
             outside: None,
         },
+        Touched::Gone(kind, item) => ItemView {
+            place: None,
+            name: gone(kind, item),
+            text: visible("Deleted for good"),
+            before: None,
+            outside: None,
+        },
         Touched::Memory(memory) => ItemView {
-            place: memories::place_of(memory.id),
+            place: Some(memories::place_of(memory.id)),
             name: format!("Memory {}", memory.id),
             text: visible(&one_line(&memory.content)),
             before: None,
             outside: mark(memory.outside, memory.source, memory.run_id),
         },
         Touched::Skill(skill) => ItemView {
-            place: format!("/skills/{}", skill.name),
+            place: Some(format!("/skills/{}", skill.name)),
             name: format!("Skill {}", skill.name),
             text: Html::default(),
             before: None,
@@ -177,7 +190,7 @@ fn touched(items: Vec<Touched>, by: Option<i64>) -> Vec<ItemView> {
                 .and_then(|version| mark(version.outside, version.author(), version.run_id)),
         },
         Touched::Version(name, version) => ItemView {
-            place: format!("/skills/{name}#version-{}", version.id),
+            place: Some(format!("/skills/{name}#version-{}", version.id)),
             name: format!("Version {} of {name}", version.version),
             text: visible(&one_line(&version.summary)),
             before: None,
@@ -185,6 +198,15 @@ fn touched(items: Vec<Touched>, by: Option<i64>) -> Vec<ItemView> {
         },
     };
     items.into_iter().map(view).collect()
+}
+
+/// The numbers of skills and their versions stand nowhere else.
+fn gone(kind: Kind, item: i64) -> String {
+    match kind {
+        Kind::Memory => format!("Memory {item}"),
+        Kind::Task => format!("Task {item}"),
+        Kind::Skill | Kind::Version | Kind::Source | Kind::Threshold => "A skill".to_owned(),
+    }
 }
 
 fn verb(what: What) -> &'static str {
@@ -272,6 +294,7 @@ pub(super) async fn done(st: &AppState, ctx: &Ctx, change: i64) -> Result<Html, 
         Err(OcError::NotFound) => return Ok(Html::default()),
         logged => logged?,
     };
+    let is_gone = logged.is_gone();
     let Logged { change, items, later, merge } = logged;
     if change.undone_by.is_some() {
         return Ok(Html::default());
@@ -281,7 +304,7 @@ pub(super) async fn done(st: &AppState, ctx: &Ctx, change: i64) -> Result<Html, 
         None => told(&change, &items),
     };
     // Undoing that would only be the thing itself again, and the log offers it.
-    let can_undo = change.undoes.is_none() && later.is_none();
+    let can_undo = change.undoes.is_none() && later.is_none() && !is_gone;
     let merge =
         merge.filter(|_| later.is_none()).map(|MergeBehind { memory, instead_of, .. }| (memory, others(&instead_of)));
     Ok(Html::render(&Done { id: change.id, ended: text.ends_with(".'"), text: visible(&text), can_undo, merge }))
@@ -377,6 +400,10 @@ async fn after_undo(
         }
         Ok(Undone::TaskChanged(task)) => {
             let sentence = format!("Change {change} cannot be undone, because task {task} was changed since.");
+            (StatusCode::CONFLICT, sentence.into())
+        }
+        Ok(Undone::Gone) => {
+            let sentence = format!("What change {change} was about was deleted for good, so it cannot be undone.");
             (StatusCode::CONFLICT, sentence.into())
         }
         Ok(Undone::NotUndoable) => (StatusCode::CONFLICT, format!("Change {change} is undone already.").into()),

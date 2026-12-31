@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM files WHERE workspace_path = ?) AS \"is_named!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_named!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "aa76315c09c440b9ba822e5531c3729a92c708f863db7b3a007f7372772873cf"
+}

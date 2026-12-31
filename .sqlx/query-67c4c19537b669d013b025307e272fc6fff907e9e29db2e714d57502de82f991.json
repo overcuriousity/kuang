@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT change_id, before AS \"before: Json<Value>\", after AS \"after: Json<Value>\" FROM changed\n           WHERE kind = 'task' AND item = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "change_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "change_id"
+          }
+        }
+      },
+      {
+        "name": "before: Json<Value>",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "before"
+          }
+        }
+      },
+      {
+        "name": "after: Json<Value>",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "after"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "67c4c19537b669d013b025307e272fc6fff907e9e29db2e714d57502de82f991"
+}

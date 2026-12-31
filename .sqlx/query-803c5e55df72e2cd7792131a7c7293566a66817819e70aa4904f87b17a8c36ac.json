@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.name, v.version AS \"version: u32\" FROM shown x\n               JOIN skills s ON s.id = x.item JOIN skill_versions v ON v.id = x.version_id\n               WHERE x.run_id = ? AND x.kind = 'skill' AND NOT x.withheld AND s.purged_at IS NULL ORDER BY x.place",
+  "describe": {
+    "columns": [
+      {
+        "name": "name",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "version: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "803c5e55df72e2cd7792131a7c7293566a66817819e70aa4904f87b17a8c36ac"
+}

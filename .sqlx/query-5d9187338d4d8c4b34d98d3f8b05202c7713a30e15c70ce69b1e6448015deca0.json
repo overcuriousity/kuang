@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE skill_versions SET summary = '', documentation = '' WHERE skill_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "5d9187338d4d8c4b34d98d3f8b05202c7713a30e15c70ce69b1e6448015deca0"
+}

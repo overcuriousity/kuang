@@ -314,6 +314,8 @@ struct ChangeView {
 #[derive(Serialize, ToSchema)]
 struct ItemView {
     kind: Kind,
+    /// It was deleted so long ago that only its number is left, if it has one.
+    gone: bool,
     /// The number of a memory.
     memory: Option<i64>,
     /// The name of a skill.
@@ -349,6 +351,7 @@ impl From<Touched> for ItemView {
     fn from(item: Touched) -> Self {
         let of = |kind: Kind, source: Option<Source>, outside: bool, run: Option<i64>| Self {
             kind,
+            gone: false,
             memory: None,
             skill: None,
             version: None,
@@ -374,6 +377,12 @@ impl From<Touched> for ItemView {
                 before,
                 text: Some(task.prompt.unwrap_or(task.content)),
                 ..of(Kind::Task, None, task.outside, task.prompt_run.or(task.content_run))
+            },
+            Touched::Gone(kind, item) => Self {
+                gone: true,
+                memory: (kind == Kind::Memory).then_some(item),
+                task: (kind == Kind::Task).then_some(item),
+                ..of(kind, None, false, None)
             },
             Touched::Skill(Skill { name, current, .. }) => {
                 let current = current.as_ref();
@@ -432,7 +441,7 @@ async fn changes(
 #[utoipa::path(post, path = "/changes/{id}/undo", params(("id" = i64, Path)),
     responses((status = 200, body = ChangeView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 409, description = "It is undone already, or a later change has to be undone first, which the \
-            sentence names, or the task was changed since.", body = ErrorBody),
+            sentence names, or the task was changed since, or what it was about was deleted for good.", body = ErrorBody),
         (status = 422, description = "What would come back does not fit what is there now.", body = ErrorBody)))]
 async fn undo(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<ChangeView> {
     let sentence = match st.service.undo(&user, id).await? {
@@ -443,6 +452,7 @@ async fn undo(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path
         Undone::TaskChanged(task) => {
             format!("Change {id} cannot be undone, because task {task} was changed since.")
         }
+        Undone::Gone => format!("What change {id} was about was deleted for good, so it cannot be undone."),
         Undone::NotUndoable => format!("Change {id} is undone already."),
     };
     Err(OcError::Conflict(sentence).into())

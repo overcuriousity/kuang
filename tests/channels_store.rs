@@ -1163,7 +1163,7 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
         ("first_parcel", "SELECT id AS \"id!\" FROM outbox WHERE chat_id = ? AND state IN"),
         ("told_last", "r.ended_at IS NOT NULL AND r.id > c.told_run"),
         ("decision", "FROM chats c CROSS JOIN outbox o"),
-        ("questions", "o.kind = 'approval'"),
+        ("questions", "o.kind = 'approval' AND o.item = s.id"),
         ("runs", "FROM messages m WHERE m.run_id = r.id AND m.id > ?3"),
         ("next_parcel", "AS \"is_settled!: bool\""),
         ("is_told", "kind IN ('answer','correction')"),

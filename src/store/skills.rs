@@ -13,7 +13,7 @@ use super::changes::{Changed, Kind, NewChange, Source, What, before_last, record
 use super::decisions::{self, About, Judged};
 use super::index::{Indexed, drop_words, set_words};
 use super::memories::Asked;
-use super::{Store, Verdict};
+use super::{Store, Verdict, purged};
 use crate::error::Error;
 use crate::memory::valid::first_line;
 
@@ -302,6 +302,9 @@ impl Store {
     /// False when it is not deleted, or when it has no version but rejected ones.
     pub async fn restore_skill(&self, id: i64) -> Result<bool, Error> {
         let mut tx = self.write().await?;
+        if purged::is_purged(&mut tx, Kind::Skill, id).await? {
+            return Ok(false);
+        }
         let deleted = |skill: &Skill| !skill.is_active();
         let Some(skill) = find(&mut tx, id).await?.filter(deleted) else { return Ok(false) };
         if versions_of(&mut tx, id).await?.iter().all(|version| version.state == VersionState::Rejected) {
@@ -329,9 +332,12 @@ impl Store {
         named(&mut tx, name).await
     }
 
-    /// As [`Store::skill`], by number.
+    /// As [`Store::skill`], by number. Nothing for one that was deleted for good.
     pub async fn skill_with_id(&self, id: i64) -> Result<Option<Skill>, Error> {
         let mut tx = self.pool.begin().await?;
+        if purged::is_purged(&mut tx, Kind::Skill, id).await? {
+            return Ok(None);
+        }
         find(&mut tx, id).await
     }
 
@@ -341,7 +347,7 @@ impl Store {
         let limit = filter.limit.map_or(-1, i64::from);
         let ids = sqlx::query_scalar!(
             r#"SELECT id AS "id!" FROM skills
-               WHERE (?1 IS NULL OR state = ?1) AND (NOT ?2 OR (state = 'active' AND version_id IS NOT NULL))
+               WHERE purged_at IS NULL AND (?1 IS NULL OR state = ?1) AND (NOT ?2 OR (state = 'active' AND version_id IS NOT NULL))
                ORDER BY name LIMIT ?3"#,
             filter.state,
             filter.usable,
@@ -374,7 +380,8 @@ impl Store {
                       revised AS "revised: bool", run_id,
                       created_at AS "created_at: OffsetDateTime"
                FROM skill_versions v
-               WHERE outside AND EXISTS (SELECT 1 FROM changed WHERE kind = 'version' AND item = v.id
+               WHERE outside AND documentation <> ''
+                 AND EXISTS (SELECT 1 FROM changed WHERE kind = 'version' AND item = v.id
                                                                  AND after ->> 'state' = 'approved')"#
         )
         .fetch_all(&self.pool)
@@ -655,8 +662,9 @@ pub(super) async fn versioned(db: &mut SqliteConnection, version: i64) -> Result
 }
 
 async fn named(db: &mut SqliteConnection, name: &str) -> Result<Option<Skill>, Error> {
-    let id =
-        sqlx::query_scalar!(r#"SELECT id AS "id!" FROM skills WHERE name = ?"#, name).fetch_optional(&mut *db).await?;
+    let id = sqlx::query_scalar!(r#"SELECT id AS "id!" FROM skills WHERE name = ? AND purged_at IS NULL"#, name)
+        .fetch_optional(&mut *db)
+        .await?;
     match id {
         Some(id) => find(db, id).await,
         None => Ok(None),

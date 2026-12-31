@@ -78,6 +78,10 @@ pub(super) async fn ask_about(job: &impl Asks, asking: Asking, now: OffsetDateTi
 
 /// The run and its answer, if it has ended well and is one of the owner. `owner` is the username.
 pub(super) async fn answered(store: &Store, owner: &str, run: i64) -> Result<Option<(Run, Answer)>, Error> {
+    // The answer of a chat is still there, but not what was done for it, and the judge would take that for nothing.
+    if store.is_emptied(run).await? {
+        return Ok(None);
+    }
     let run = store.run(run).await?;
     if run.status != RunStatus::Done || !store.username(&run).await?.eq_ignore_ascii_case(owner.trim()) {
         return Ok(None);

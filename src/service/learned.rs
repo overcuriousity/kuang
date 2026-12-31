@@ -110,6 +110,15 @@ pub enum Touched {
     Task(Box<Task>, Option<String>),
     Source(Strictness),
     Threshold(Moved),
+    /// It was deleted so long ago that only its number is left.
+    Gone(Kind, i64),
+}
+
+impl Logged {
+    /// Something that it was about was deleted for good, so that it cannot be undone.
+    pub fn is_gone(&self) -> bool {
+        self.items.iter().any(|item| matches!(item, Touched::Gone(..)))
+    }
 }
 
 impl Service {
@@ -358,19 +367,22 @@ impl Service {
         let store = &self.parts.store;
         let mut items = Vec::with_capacity(change.items.len());
         for changed in &change.items {
+            let gone = Touched::Gone(changed.kind, changed.item);
             items.push(match changed.kind {
-                Kind::Memory => Touched::Memory(store.memory(changed.item).await?.ok_or(Error::Impossible)?),
-                Kind::Skill => Touched::Skill(store.skill_with_id(changed.item).await?.ok_or(Error::Impossible)?),
+                Kind::Memory => store.memory(changed.item).await?.map_or(gone, Touched::Memory),
+                Kind::Skill => store.skill_with_id(changed.item).await?.map_or(gone, Touched::Skill),
                 Kind::Source => Touched::Source(store.strictness_after(changed).await?),
                 Kind::Threshold => Touched::Threshold(store.threshold_after(changed).await?),
-                Kind::Task => {
-                    let task = store.task(changed.item).await?.ok_or(Error::Impossible)?;
-                    Touched::Task(Box::new(task), text_before(changed))
-                }
+                Kind::Task => match store.task(changed.item).await? {
+                    Some(task) => Touched::Task(Box::new(task), text_before(changed)),
+                    None => gone,
+                },
                 Kind::Version => {
                     let version = store.version(changed.item).await?.ok_or(Error::Impossible)?;
-                    let skill = store.skill_with_id(version.skill_id).await?.ok_or(Error::Impossible)?;
-                    Touched::Version(skill.name, version)
+                    match store.skill_with_id(version.skill_id).await? {
+                        Some(skill) => Touched::Version(skill.name, version),
+                        None => gone,
+                    }
                 }
             });
         }

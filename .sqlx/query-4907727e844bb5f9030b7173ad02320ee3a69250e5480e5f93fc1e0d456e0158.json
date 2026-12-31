@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT x.runs AS \"runs: Json<Value>\" FROM task_texts x JOIN tasks t ON t.id = x.task_id\n           WHERE t.status IN ('active','paused')",
+  "describe": {
+    "columns": [
+      {
+        "name": "runs: Json<Value>",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "task_texts",
+            "name": "runs"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4907727e844bb5f9030b7173ad02320ee3a69250e5480e5f93fc1e0d456e0158"
+}

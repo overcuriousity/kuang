@@ -109,11 +109,13 @@ struct Read {
     outside: bool,
     /// No text from outside can have led to this verdict.
     is_sound: bool,
+    /// What it has done is no longer known.
+    is_emptied: bool,
     created_at: OffsetDateTime,
 }
 
 /// The most of a version that count, the newest ones.
-const MOST_READS: i64 = 500;
+pub(super) const MOST_READS: i64 = 500;
 
 impl Store {
     /// Saves what a judge has said of the skills that a failed run had read. With nothing it had no answer that can be
@@ -377,7 +379,7 @@ async fn drawn(
 ) -> Result<Drawn, Error> {
     let chance = |read: &&Read| {
         let created_at = read.created_at.unix_timestamp_nanos();
-        sha256(format!("{} {} {created_at}", version.id, read.run).as_bytes())
+        (read.is_emptied, sha256(format!("{} {} {created_at}", version.id, read.run).as_bytes()))
     };
     let mut failed: Vec<&Read> = own.iter().copied().filter(|read| !read.good).collect();
     failed.sort_by_cached_key(chance);
@@ -424,9 +426,10 @@ async fn reads(db: &mut SqliteConnection, skill: i64, owner: &str) -> Result<Vec
                   judge AS "judge?: String", outside AS "outside!: bool",
                   -- That it had to be corrected is only what a judge has said.
                   NOT outside OR by_somebody AND (good OR verdict = 'not_met') AS "is_sound!: bool",
-                  created_at AS "created_at!: OffsetDateTime"
+                  is_emptied AS "is_emptied!: bool", created_at AS "created_at!: OffsetDateTime"
            FROM (
              SELECT v.id AS version, r.id AS run, r.outside, r.created_at, r.verdict,
+                    r.emptied_at IS NOT NULL AS is_emptied,
                     r.verdict_source IN ('owner','code') AS is_exact,
                     r.verdict_source IN ('owner','code','follow_up') AS by_somebody, r.verdict_source = 'owner' AS by_owner,
                     (SELECT judge FROM verdicts WHERE run_id = r.id AND source = r.verdict_source) AS judge,

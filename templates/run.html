@@ -19,7 +19,11 @@
     </ul>
   </details>
   {%- endif %}
-  {%- if steps.is_empty() %}
+  {%- if is_emptied %}
+  <p class="oc-empty">This run ended more than 90 days ago, so what it did step by step was deleted.</p>
+  {%- endif %}
+  {%- if steps.is_empty() && is_emptied %}
+  {%- else if steps.is_empty() %}
   <p class="oc-empty">No steps yet. Load the page again once the run has begun.</p>
   {%- else %}
   <ol class="kg-run" role="list">

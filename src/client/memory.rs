@@ -101,6 +101,9 @@ pub(super) struct Change {
 
 #[derive(Deserialize)]
 struct Item {
+    /// An older server knows nothing of it.
+    #[serde(default)]
+    gone: bool,
     memory: Option<i64>,
     skill: Option<String>,
     version: Option<u32>,
@@ -267,8 +270,13 @@ impl Item {
             Self { task: Some(task), .. } => format!("task {task}"),
             Self { skill: Some(skill), version: Some(version), .. } => format!("version {version} of {skill}"),
             Self { skill: Some(skill), .. } => format!("skill {skill}"),
+            // Its name was deleted with it.
+            Self { gone: true, .. } => "a skill".to_owned(),
             _ => "how strict saving is".to_owned(),
         };
+        if self.gone {
+            return format!("{name}: deleted for good");
+        }
         let from = self.source.as_ref().filter(|_| self.outside).map(|source| format!(" ({})", origin(source, true)));
         let text = self.text.as_ref().map(|text| format!(": {text}")).unwrap_or_default();
         let before = self.before.as_ref().map(|before| format!(" (before: {before})")).unwrap_or_default();

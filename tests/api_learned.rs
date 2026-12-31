@@ -176,7 +176,7 @@ async fn a_memory_is_added_edited_deleted_and_brought_back() {
     let mut change = done(&a, &token, "DELETE", "/memories/2", None).await;
     assert!(change["created_at"].take().is_string());
     let item = json!({
-        "kind": "memory", "memory": 2, "skill": null, "version": null, "task": null, "before": null, "text": "The user lives in Trier.",
+        "kind": "memory", "gone": false, "memory": 2, "skill": null, "version": null, "task": null, "before": null, "text": "The user lives in Trier.",
         "source": "owner", "outside": false, "run": null,
     });
     assert_eq!(
@@ -271,7 +271,7 @@ async fn a_change_is_undone_unless_a_later_one_is_in_the_way() {
     assert_eq!(log["changes"][2]["undone_by"], 4);
     let items = &log["changes"][1]["items"];
     let of_version = json!({
-        "kind": "version", "memory": null, "skill": "backup", "version": 1, "task": null, "before": null, "text": "Saves the shop",
+        "kind": "version", "gone": false, "memory": null, "skill": "backup", "version": 1, "task": null, "before": null, "text": "Saves the shop",
         "source": "chat", "outside": false, "run": null,
     });
     assert!(items.as_array().unwrap().contains(&of_version), "{items}");

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM sent_parts WHERE outbox_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "a3028acf5e170f4c5464de648a61038b1d75ea12b709579a65b45b39db13fdd9"
+}

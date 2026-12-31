@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id AS \"id!\", r.thread_id AS \"thread!\", w.run_id IS NOT NULL AS \"is_worker!: bool\"\n               FROM runs r INDEXED BY runs_full\n               LEFT JOIN workers w ON w.run_id = r.id LEFT JOIN workflows f ON f.id = w.workflow_id\n               WHERE r.ended_at IS NOT NULL AND r.emptied_at IS NULL AND julianday(r.ended_at) <= julianday(?1)\n                 AND (w.run_id IS NULL OR f.status = 'ended' AND julianday(f.ended_at) <= julianday(?1))\n                 AND r.id NOT IN (SELECT value FROM json_each(?2))\n                 AND NOT EXISTS (SELECT 1 FROM asked_runs WHERE run_id = r.id AND NOT done\n                                   AND topic IN ('follow_up','answered','used','caused','case'))\n                 AND r.id <> COALESCE((SELECT run_id FROM steps ORDER BY id DESC LIMIT 1), 0)\n                 AND r.id <> COALESCE((SELECT run_id FROM messages ORDER BY id DESC LIMIT 1), 0)\n               ORDER BY julianday(r.ended_at), r.id LIMIT ?3",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "thread!",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "is_worker!: bool",
+        "ordinal": 2,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "fc1ed75ef98251b847c44dfa4bd9a94a6471670a622fa5cf9250d89563e7cf41"
+}

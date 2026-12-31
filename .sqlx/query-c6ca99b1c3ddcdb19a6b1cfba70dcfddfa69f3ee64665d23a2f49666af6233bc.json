@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE workers SET context = NULL WHERE run_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "c6ca99b1c3ddcdb19a6b1cfba70dcfddfa69f3ee64665d23a2f49666af6233bc"
+}

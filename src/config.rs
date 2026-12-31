@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::channels::{Arrived, ChannelName, ChatKind};
 use crate::checks::has_threshold;
 use crate::error::Error;
+use crate::evolution::night::Window;
 use crate::tools::defs::{RECALL, SEND_FILE, TOOL_NAMES};
 
 /// Also the API token prefix.
@@ -38,8 +39,6 @@ pub struct Settings {
     pub decision: Option<DecisionSettings>,
     pub memory: Memory,
     pub skills: Skills,
-    /// Not a setting yet.
-    #[serde(skip)]
     pub evolution: Evolution,
     pub matrix: Option<Matrix>,
     pub signal: Option<Signal>,
@@ -272,14 +271,14 @@ pub struct Checks {
 }
 
 impl Settings {
-    /// Whether the judges are measured, by how the runs of the owner went.
-    pub(crate) fn measures_judges(&self) -> bool {
+    /// Whether anybody is asked how the runs of the owner went. The judges are measured by that.
+    pub(crate) fn looks_back(&self) -> bool {
         self.evolution.enabled && self.checks.look_back()
     }
 }
 
 impl Checks {
-    /// Whether anybody is asked how the runs of the owner went.
+    /// Whether the checks leave room for asking how the runs of the owner went.
     pub(crate) fn look_back(&self) -> bool {
         self.answers && self.afterwards
     }
@@ -424,14 +423,22 @@ impl Default for Skills {
 }
 
 /// What Kuang does to find out whether what it has learned helps, and what it makes of that.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct Evolution {
-    /// Without it, memories come in the order of the search, and nothing is left out.
+    /// Without it, no run is judged afterwards, memories come in the order of the search, and nothing is left out.
     pub enabled: bool,
+    /// When the housekeeping is done, by the clock of `timezone`.
+    pub night: Window,
     /// Only tests, and work that is itself measured, take another value.
+    #[serde(skip)]
     pub leave_out: LeaveOut,
     /// Whether confirmed work becomes test cases.
+    #[serde(skip)]
     pub cases: bool,
+    /// Whether the housekeeping is done. It is also done without `enabled`.
+    #[serde(skip)]
+    pub housekeeping: bool,
 }
 
 /// How probable it is that something that a prompt would get is left out of it, to see what that changes.
@@ -460,7 +467,13 @@ impl Evolution {
 
 impl Default for Evolution {
     fn default() -> Self {
-        Self { enabled: true, leave_out: LeaveOut { each: 0.1, source: 0.05 }, cases: true }
+        Self {
+            enabled: true,
+            night: Window::default(),
+            leave_out: LeaveOut { each: 0.1, source: 0.05 },
+            cases: true,
+            housekeeping: true,
+        }
     }
 }
 

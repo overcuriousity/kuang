@@ -995,8 +995,11 @@ async fn a_judge_that_goes_away_before_the_last_question_is_waited_for_too() {
 /// However many runs there are: each query begins at a skill or at a run.
 #[tokio::test]
 async fn no_query_reads_all_runs() {
-    let queries =
-        [("the runs of a skill", "CROSS JOIN skill_reads x", "SEARCH x USING PRIMARY KEY (version_id=? AND run_id>?)")];
+    let queries = [(
+        "the runs of a skill",
+        "CROSS JOIN skill_reads x ON x.version_id = v.id",
+        "SEARCH x USING PRIMARY KEY (version_id=? AND run_id>?)",
+    )];
     // The table has one row.
     support::assert_plans(&queries, &["USE TEMP B-TREE FOR", "SCAN skill_runs_after"]).await;
 }

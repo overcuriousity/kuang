@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id AS \"id!\", r.thread_id AS \"thread!\",\n                      EXISTS (SELECT 1 FROM workers WHERE run_id = r.id) AS \"is_worker!: bool\"\n               FROM runs r INDEXED BY runs_emptied\n               WHERE r.emptied_at IS NOT NULL AND NOT r.unchecked AND julianday(r.ended_at) <= julianday(?1)\n                 AND r.id NOT IN (SELECT value FROM json_each(?2))\n                 AND NOT EXISTS (SELECT 1 FROM asked_runs WHERE run_id = r.id AND NOT done\n                                   AND topic IN ('follow_up','answered','used','caused','case'))\n                 -- While they are measured. Otherwise nothing ever takes it up.\n                 AND NOT ((SELECT measures FROM followed)\n                          AND EXISTS (SELECT 1 FROM to_weigh WHERE loop = 'judges' AND item = r.id))\n                 AND r.id <> COALESCE((SELECT run_id FROM checks ORDER BY id DESC LIMIT 1), 0)\n                 AND r.id <> COALESCE((SELECT run_id FROM steps ORDER BY id DESC LIMIT 1), 0)\n                 AND r.id <> COALESCE((SELECT run_id FROM messages ORDER BY id DESC LIMIT 1), 0)\n               ORDER BY julianday(r.ended_at), r.id LIMIT ?3",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "thread!",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "is_worker!: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "dbb4701ed490462c2cbcf8c3b5de1383d620f7367eaa25ab6455f4639b12af48"
+}

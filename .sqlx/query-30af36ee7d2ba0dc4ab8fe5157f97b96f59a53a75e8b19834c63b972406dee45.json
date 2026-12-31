@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM runs WHERE id = (\n                 SELECT MAX(id) FROM runs r WHERE thread_id = ?1\n                 AND (EXISTS (SELECT 1 FROM steps WHERE run_id = r.id) OR emptied_at IS NOT NULL AND rounds > 0)\n                 AND (status IN ('done','failed','cancelled') OR (status IN ('running','waiting') AND (\n                   EXISTS (SELECT 1 FROM steps WHERE run_id = r.id AND corrected)\n                   OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages\n                       WHERE thread_id = ?1 AND run_id = r.id ORDER BY id DESC LIMIT 1)))))\n               AND (status IN ('done','failed','cancelled')\n                    OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages\n                        WHERE thread_id = ?1 AND run_id = runs.id ORDER BY id DESC LIMIT 1))",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "30af36ee7d2ba0dc4ab8fe5157f97b96f59a53a75e8b19834c63b972406dee45"
+}

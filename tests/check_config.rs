@@ -487,6 +487,30 @@ fn the_example_shows_the_settings_of_memory_and_skills_with_their_defaults() {
     assert_eq!(defaults(&shown), defaults(&least));
 }
 
+#[test]
+fn the_example_shows_the_settings_of_the_night_with_their_defaults() {
+    let app = &example()["app"];
+    let keys: Vec<&str> = app["evolution"].as_table().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["enabled", "night"]);
+    let shown: Settings = app.clone().try_into().unwrap();
+    assert_eq!(shown.evolution, Settings::default().evolution);
+}
+
+#[test]
+fn a_night_is_two_different_times_of_a_day() {
+    let dir = tempdir();
+    let fine =
+        config("owner = \"alice\"", &format!("{BACKEND}[app.evolution]\nenabled = false\nnight = \"22:30-04:00\"\n"));
+    assert!(run(dir.path(), &fine).status.success());
+    for night in ["01:00-01:00", "1-6", "01:00", "24:00-06:00"] {
+        let toml = config("owner = \"alice\"", &format!("{BACKEND}[app.evolution]\nnight = \"{night}\"\n"));
+        assert_refused(&toml, "app.evolution.night is not two different times of a day; write it as 01:00-06:00");
+    }
+    // What only tests set is no setting.
+    let toml = config("owner = \"alice\"", &format!("{BACKEND}[app.evolution]\nhousekeeping = false\n"));
+    assert_refused(&toml, "housekeeping");
+}
+
 const MATRIX: &str = r#"
 [app.matrix]
 homeserver = "https://matrix.example.org"

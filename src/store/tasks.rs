@@ -1,6 +1,7 @@
 //! Tasks, as they are added, changed and listed.
 
 use oc_kit::OcError;
+use oc_kit::trash::TRASH_RETENTION;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::SqliteConnection;
@@ -9,7 +10,7 @@ use utoipa::ToSchema;
 
 use super::changes::{Changed, Kind};
 use super::decisions::{self, About, Judged};
-use super::{FIRED, Finding, Run, Store, Verdict, texts};
+use super::{FIRED, Finding, Run, Store, Verdict, purged, texts};
 use crate::background::schedule::Schedule;
 use crate::error::Error;
 
@@ -415,17 +416,21 @@ impl Store {
     }
 
     /// Brings a deleted task back: paused if it has times, some of which may have passed, and otherwise as it was. One
-    /// that has run for the last time in the meantime is completed. False when it is not deleted.
+    /// that has run for the last time in the meantime is completed. False when it is not deleted, or was deleted for
+    /// longer than what is deleted can be brought back.
     pub async fn restore_task(&self, id: i64) -> Result<bool, Error> {
         let mut tx = self.write().await?;
+        let since = OffsetDateTime::now_utc() - TRASH_RETENTION;
         let deleted = sqlx::query!(
             r#"SELECT thread_id, schedule IS NOT NULL AS "timed!: bool", deleted_from AS "was: TaskStatus",
                       (schedule IS NOT NULL AND next_at IS NULL AND reason IS NULL AND fired > 0 AND NOT EXISTS (
                          SELECT 1 FROM workflows
                          WHERE thread_id = tasks.thread_id AND status = 'open' AND task_id = tasks.id
                        )) AS "over!: bool"
-               FROM tasks WHERE id = ? AND status = 'deleted'"#,
-            id
+               FROM tasks WHERE id = ? AND status = 'deleted' AND purged_at IS NULL
+                 AND julianday(deleted_at) > julianday(?)"#,
+            id,
+            since
         );
         let Some(task) = deleted.fetch_optional(&mut *tx).await? else { return Ok(false) };
         let status = match task.was {
@@ -580,8 +585,11 @@ impl Store {
         Ok(rows.into_iter().map(Task::from).collect())
     }
 
-    /// Also one that is deleted.
+    /// Also one that is deleted, but not for good.
     pub async fn task(&self, id: i64) -> Result<Option<Task>, Error> {
+        if purged::is_purged(&mut *self.pool.acquire().await?, Kind::Task, id).await? {
+            return Ok(None);
+        }
         Ok(find(&mut *self.pool.acquire().await?, id).await?.map(Task::from))
     }
 
@@ -595,7 +603,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let owned = sqlx::query!(
             r#"SELECT t.id AS "id!" FROM tasks t JOIN threads h ON h.id = t.thread_id
-               WHERE t.id = ? AND h.user_id = ?"#,
+               WHERE t.id = ? AND h.user_id = ? AND t.purged_at IS NULL"#,
             id,
             user
         )

@@ -9,14 +9,14 @@ use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
 pub use super::AskedBy as Asked;
-use super::Store;
 pub use super::changes::Source;
 use super::changes::{Changed, Kind, NewChange, What, before_last, record};
 use super::decisions::{self, About, Judged};
 use super::harvests::again_at;
 use super::index::{Indexed, drop_words, set_words};
+use super::{Store, purged};
 use crate::error::Error;
-use crate::memory::valid::sameness;
+use crate::memory::valid::{purged_sameness, sameness};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
@@ -270,6 +270,9 @@ impl Store {
     /// the same.
     pub async fn restore_memory(&self, id: i64) -> Result<bool, Error> {
         let mut tx = self.write().await?;
+        if purged::is_purged(&mut tx, Kind::Memory, id).await? {
+            return Ok(false);
+        }
         let gone = |memory: &Memory| matches!(memory.state, MemoryState::Rejected | MemoryState::Deleted);
         let Some(memory) = find(&mut tx, id).await?.filter(gone) else { return Ok(false) };
         let Some(before) = before_last(&mut tx, Kind::Memory, id).await? else { return Ok(false) };
@@ -428,8 +431,11 @@ impl Store {
         Ok(())
     }
 
-    /// Whatever its state is.
+    /// Whatever its state is. Nothing for one that was deleted for good.
     pub async fn memory(&self, id: i64) -> Result<Option<Memory>, Error> {
+        if purged::is_purged(&mut *self.pool.acquire().await?, Kind::Memory, id).await? {
+            return Ok(None);
+        }
         find(&mut *self.pool.acquire().await?, id).await
     }
 
@@ -441,7 +447,7 @@ impl Store {
                       stated AS "stated: bool", outside AS "outside: bool", replaced_by, run_id, quote,
                       created_at AS "created_at: OffsetDateTime"
                FROM memories
-               WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR source = ?2) AND (?3 IS NULL OR id < ?3)
+               WHERE purged_at IS NULL AND (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR source = ?2) AND (?3 IS NULL OR id < ?3)
                ORDER BY id DESC LIMIT ?4"#,
             filter.state,
             filter.source,
@@ -463,7 +469,7 @@ impl Store {
                       stated AS "stated: bool", outside AS "outside: bool", replaced_by, run_id, quote,
                       created_at AS "created_at: OffsetDateTime"
                FROM memories
-               WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR source = ?2) AND (?3 IS NULL OR id < ?3)
+               WHERE purged_at IS NULL AND (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR source = ?2) AND (?3 IS NULL OR id < ?3)
                  AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE content NOT LIKE '%' || value || '%' ESCAPE '\')
                ORDER BY id DESC LIMIT ?4"#,
             filter.state,
@@ -485,7 +491,7 @@ impl Store {
                       stated AS "stated: bool", outside AS "outside: bool", replaced_by, run_id, quote,
                       created_at AS "created_at: OffsetDateTime"
                FROM memories
-               WHERE state = 'replaced' AND replaced_by IN (SELECT value FROM json_each(?)) ORDER BY id"#,
+               WHERE state = 'replaced' AND purged_at IS NULL AND replaced_by IN (SELECT value FROM json_each(?)) ORDER BY id"#,
             memories
         )
         .fetch_all(&self.pool)
@@ -673,16 +679,19 @@ async fn insert(
     .last_insert_rowid())
 }
 
-/// Every memory that says the same but for case, whitespace and the full stop, the newest first.
+/// Every memory that says the same but for case, whitespace and the full stop, the newest first. Also those that were
+/// deleted for good, which do not have their text any more.
 async fn same_as(db: &mut SqliteConnection, content: &str) -> Result<Vec<Memory>, Error> {
     let wanted = sameness(content);
+    let purged = purged_sameness(&wanted);
     Ok(sqlx::query_as!(
         Memory,
         r#"SELECT id AS "id!", content, state AS "state: MemoryState", source AS "source: Source",
                   stated AS "stated: bool", outside AS "outside: bool", replaced_by, run_id, quote,
                   created_at AS "created_at: OffsetDateTime"
-           FROM memories WHERE sameness = ? ORDER BY id DESC"#,
-        wanted
+           FROM memories WHERE sameness IN (?, ?) ORDER BY id DESC"#,
+        wanted,
+        purged
     )
     .fetch_all(db)
     .await?)

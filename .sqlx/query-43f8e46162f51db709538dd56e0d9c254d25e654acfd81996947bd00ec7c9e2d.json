@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE nights SET ended_at = ? WHERE day = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "43f8e46162f51db709538dd56e0d9c254d25e654acfd81996947bd00ec7c9e2d"
+}

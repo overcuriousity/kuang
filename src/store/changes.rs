@@ -9,7 +9,7 @@ use sqlx::types::Json;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::{Store, judges, memories, skills, sources, tasks};
+use super::{Store, judges, memories, purged, skills, sources, tasks};
 use crate::error::Error;
 
 /// Who made something, and who changed it.
@@ -117,6 +117,8 @@ pub enum Undone {
     Later(i64),
     /// Somebody has changed this task since, which the log does not have.
     TaskChanged(i64),
+    /// Something that it was about was deleted for good.
+    Gone,
     /// There is no such change, or it is undone already.
     NotUndoable,
 }
@@ -420,6 +422,11 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime, timez
     }
     if let Some(refused) = undone_before(db, change).await? {
         return Ok(refused);
+    }
+    for changed in &changed {
+        if purged::is_purged(db, changed.kind, changed.item).await? {
+            return Ok(Undone::Gone);
+        }
     }
     let mut later = None;
     let mut back = Vec::with_capacity(changed.len());
