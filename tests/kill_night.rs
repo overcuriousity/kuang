@@ -133,11 +133,13 @@ async fn fill(server: &Server) {
         memory.execute(&mut *tx).await.unwrap();
     }
     // One of them was in use all the time.
-    for month in 0..7 {
-        let at = now - time::Duration::days(30 * month + 1);
+    for number in 0..7 * 20 {
+        let at = now - time::Duration::days(30 * (number / 20) + 1);
         let run = sqlx::query(run).bind(at).execute(&mut *tx).await.unwrap().last_insert_rowid();
         let sql = "INSERT INTO steps (run_id, seq, kind, status, name, input, output, started_at, ended_at)
                    VALUES (?1, 1, 'tool', 'done', 'x', '{}', 'secret', ?2, ?2)";
+        sqlx::query(sql).bind(run).bind(at).execute(&mut *tx).await.unwrap();
+        let sql = "INSERT INTO messages (thread_id, run_id, role, content, created_at) VALUES (1, ?, 'user', 'Hi', ?)";
         sqlx::query(sql).bind(run).bind(at).execute(&mut *tx).await.unwrap();
         let sql = "INSERT INTO shown (run_id, kind, item, place) SELECT ?, 'memory', MAX(id), 1 FROM memories";
         sqlx::query(sql).bind(run).execute(&mut *tx).await.unwrap();
@@ -197,7 +199,7 @@ async fn killed_in(part: &'static str) -> String {
     assert_whole(&server, &pool, &about).await;
     assert_at_rest(&pool, &about).await;
     for (what, sql, left) in [
-        ("runs with their steps", "SELECT COUNT(*) FROM runs WHERE emptied_at IS NULL", 5),
+        ("runs with their steps", "SELECT COUNT(*) FROM runs WHERE emptied_at IS NULL", 62),
         ("tasks with their text", "SELECT COUNT(*) FROM tasks WHERE content <> ''", 1),
         ("files", "SELECT COUNT(*) FROM files", 1),
         (

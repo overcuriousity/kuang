@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT julianday(?1) >= ?2 AS \"is_old!: bool\",\n                          (SELECT COUNT(*) FROM (\n                             SELECT 1 FROM runs r INDEXED BY runs_by_end\n                             WHERE ended_at IS NOT NULL\n                               AND julianday(ended_at) > julianday(?1) AND julianday(ended_at) <= julianday(?3)\n                               AND EXISTS (SELECT 1 FROM shown WHERE run_id = r.id AND kind = 'memory')\n                               AND (SELECT role = 'user' AND NOT hidden FROM messages\n                                    WHERE run_id = r.id ORDER BY id LIMIT 1)\n                             LIMIT ?4)) >= ?4 AS \"is_enough!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_old!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "is_enough!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "72c607817ee6f2a572390e490ac1c5a3059f6a309f2469c3b1c92c3b87d99e1f"
+}

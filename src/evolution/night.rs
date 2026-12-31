@@ -24,8 +24,8 @@ use crate::store::{Night, Store};
 /// messenger.
 const KEPT: Duration = Duration::days(90);
 const CHECKS_KEPT: Duration = Duration::days(180);
-/// After so long without having been of use, a memory is retired.
-const UNUSED: Duration = Duration::days(180);
+/// After so many months without having been of use, a memory is retired.
+const UNUSED: u32 = 6;
 /// So long after the last message of a chat it is quiet, and a night that was missed is made up.
 const QUIET: Duration = Duration::hours(1);
 /// After so long without any run or night the clock may be wrong. Also how long a deleted thing can be brought back, the

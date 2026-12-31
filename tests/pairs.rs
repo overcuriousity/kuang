@@ -152,14 +152,26 @@ impl Bench {
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).execute(&self.t.pool).await.unwrap();
     }
 
-    /// A run that ended then and whose prompt had this memory.
+    /// A run that ended then, that a message of the owner has begun, and whose prompt had this memory.
     async fn shown(&self, memory: i64, at: OffsetDateTime) {
+        self.runs(memory, at, 1, false).await;
+    }
+
+    /// So many of them. A report is a hidden message.
+    async fn runs(&self, memory: i64, at: OffsetDateTime, count: usize, is_report: bool) {
         let thread = self.t.store.thread(self.t.user, Some("t"), kuang::store::Origin::Web).await.unwrap().id;
-        let sql =
-            "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (?1, 'chat', 'done', ?2, ?2)";
-        let run = sqlx::query(sql).bind(thread).bind(at).execute(&self.t.pool).await.unwrap().last_insert_rowid();
-        let sql = "INSERT INTO shown (run_id, kind, item, place) VALUES (?, 'memory', ?, 1)";
-        sqlx::query(sql).bind(run).bind(memory).execute(&self.t.pool).await.unwrap();
+        let mut tx = self.t.pool.begin().await.unwrap();
+        for _ in 0..count {
+            let sql =
+                "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (?1, 'chat', 'done', ?2, ?2)";
+            let run = sqlx::query(sql).bind(thread).bind(at).execute(&mut *tx).await.unwrap().last_insert_rowid();
+            let sql = "INSERT INTO messages (thread_id, run_id, role, content, hidden, created_at)
+                       VALUES (?, ?, 'user', 'Hi', ?, ?)";
+            sqlx::query(sql).bind(thread).bind(run).bind(is_report).bind(at).execute(&mut *tx).await.unwrap();
+            let sql = "INSERT INTO shown (run_id, kind, item, place) VALUES (?, 'memory', ?, 1)";
+            sqlx::query(sql).bind(run).bind(memory).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
     }
 }
 
@@ -319,7 +331,7 @@ async fn a_model_that_is_away_costs_no_pair_its_turn_and_bad_answers_cost_three_
 
 // What nothing has used
 
-/// One that others were shown beside, in each month of the last half year.
+/// One that another was shown beside, often enough in each of the last seven months.
 async fn old(b: &Bench, now: OffsetDateTime) -> [i64; 2] {
     let (old, used) = (b.add("Has a canoe.", 0.0).await, b.add("Likes tea.", 90.0).await);
     let long_ago = now - DAY * 400;
@@ -327,7 +339,7 @@ async fn old(b: &Bench, now: OffsetDateTime) -> [i64; 2] {
         sqlx::query(sql).bind(long_ago).execute(&b.t.pool).await.unwrap();
     }
     for month in 0..7 {
-        b.shown(used, now - DAY * (30 * month + 1)).await;
+        b.runs(used, now - DAY * (30 * month + 1), 20, false).await;
     }
     [old, used]
 }
@@ -343,9 +355,11 @@ async fn a_memory_that_nothing_has_used_for_180_days_is_retired_and_can_be_broug
     let change = b.t.store.changes(1, None).await.unwrap()[0].id;
     assert!(matches!(b.t.store.undo(change, NOW + DAY * 29).await.unwrap(), Undone::Done(_)));
     assert_eq!(b.t.store.unused_among(&[unused]).await.unwrap(), Vec::<i64>::new());
-    // It has all of its time again.
-    b.shown(used, NOW + DAY * 25).await;
-    b.night(NOW + DAY * 30).await;
+    // The owner has said that it is to stay, so it does, however long nothing uses it.
+    for month in 1..=14 {
+        b.runs(used, NOW + DAY * (30 * month - 1), 20, false).await;
+    }
+    b.night(NOW + DAY * 420).await;
     assert_eq!(b.state(unused).await, MemoryState::Active);
 }
 
@@ -371,17 +385,52 @@ async fn what_was_shown_recalled_changed_or_stated_is_not_retired() {
     }
 }
 
+/// Otherwise a few chats, or the reports of a task that nobody reads, would retire nearly everything.
 #[tokio::test]
-async fn a_time_in_which_no_memory_was_used_at_all_does_not_count() {
-    let b = bench(true).await;
-    let [memory, used] = old(&b, NOW).await;
-    // Memory was off, or the owner was away.
-    b.run("DELETE FROM shown WHERE run_id = (SELECT run_id FROM shown ORDER BY run_id LIMIT 1 OFFSET 3)").await;
-    b.night(NOW).await;
-    assert_eq!(b.state(memory).await, MemoryState::Active);
-    b.shown(used, NOW - DAY * 95).await;
-    b.night(NOW + DAY).await;
-    assert_eq!(b.state(memory).await, MemoryState::Deleted);
+async fn a_month_with_few_messages_of_the_owner_does_not_count_and_the_time_goes_on() {
+    // Beside 190 days without it: enough messages, too few, and enough only with reports of tasks.
+    for (own, reports, is_retired) in [(20, 0, true), (19, 0, false), (1, 0, false), (19, 20, false)] {
+        let b = bench(true).await;
+        let [memory, used] = old(&b, NOW).await;
+        b.shown(memory, NOW - DAY * 190).await;
+        let month = "ended_at > strftime('%Y-%m-%dT%H:%M:%SZ', '2026-12-10', '-95 days')
+                     AND ended_at < strftime('%Y-%m-%dT%H:%M:%SZ', '2026-12-10', '-85 days')";
+        for sql in ["DELETE FROM shown WHERE", "DELETE FROM messages WHERE"] {
+            b.run(&format!("{sql} run_id IN (SELECT id FROM runs WHERE {month})")).await;
+        }
+        b.runs(used, NOW - DAY * 91, own, false).await;
+        b.runs(used, NOW - DAY * 91, reports, true).await;
+        b.night(NOW).await;
+        let state = if is_retired { MemoryState::Deleted } else { MemoryState::Active };
+        assert_eq!(b.state(memory).await, state, "{own} {reports}");
+        if is_retired {
+            continue;
+        }
+        // With one month more it was unused for long enough also without that one.
+        b.runs(used, NOW + DAY * 29, 20, false).await;
+        b.night(NOW + DAY * 30).await;
+        assert_eq!(b.state(memory).await, MemoryState::Deleted, "{own} {reports}");
+    }
+}
+
+/// A fact that the owner has stated can live on only in a memory that is not marked so.
+#[tokio::test]
+async fn what_stands_for_a_stated_memory_is_not_retired() {
+    for (is_stated, is_far) in [(true, false), (true, true), (false, true)] {
+        let b = bench(true).await;
+        let [memory, _] = old(&b, NOW).await;
+        let told = b.add_memory(NewMemory { stated: is_stated, ..noted("Owns a canoe.") }, 180.0).await;
+        let between = b.add("Has a boat.", 270.0).await;
+        let by = if is_far { between } else { memory };
+        b.run(&format!(
+            "UPDATE memories SET state = 'replaced', replaced_by = {by} WHERE id = {told};
+             UPDATE memories SET state = 'replaced', replaced_by = {memory} WHERE id = {between};"
+        ))
+        .await;
+        b.night(NOW).await;
+        let state = if is_stated { MemoryState::Active } else { MemoryState::Deleted };
+        assert_eq!(b.state(memory).await, state, "{is_stated} {is_far}");
+    }
 }
 
 #[tokio::test]
@@ -392,5 +441,9 @@ async fn no_question_of_the_night_reads_all_runs() {
         ("the unused memories", "FROM shown s INDEXED BY shown_item CROSS JOIN runs r", "shown_item"),
     ];
     // As few as there are memories.
-    support::assert_plans(&queries, &["SCAN m"]).await;
+    support::assert_plans(
+        &queries,
+        &["SCAN m", "SCAN s", "SCAN stands_for_stated", "SCAN CONSTANT ROW", "SCAN (subquery"],
+    )
+    .await;
 }

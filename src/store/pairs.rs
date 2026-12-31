@@ -17,9 +17,10 @@ use crate::evolution::rules::Act;
 
 /// After so many nights in which a model failed with a pair, it is not asked about any more.
 const MOST_TRIES: i64 = 3;
-/// In each of so many parts of the time that a memory was not used, others have to have been. Otherwise nobody was there
-/// who could have used it, or memory was off.
-const PARTS: i32 = 6;
+/// A time without use is made of months in which the owner has written so many messages that memories were looked for.
+/// In any other they were away, or memory was off, so it says nothing about a memory.
+const MONTH: Duration = Duration::days(30);
+const FEWEST_MESSAGES: i64 = 20;
 
 impl Store {
     /// The active ones with their texts, the oldest first.
@@ -81,34 +82,50 @@ impl Store {
         Ok(())
     }
 
-    /// Takes the next memory out of use that was neither in a prompt nor found by `recall` for so long, as one that
-    /// harms: undoing it brings it back, and then it has all of that time again. None that the owner has stated. False
-    /// if there is none.
-    pub(crate) async fn retire_unused(&self, unused: Duration, now: OffsetDateTime) -> Result<bool, Error> {
-        let since = now - unused;
-        let part = unused / PARTS;
-        let parts: Vec<_> = (0..PARTS)
-            .map(|part_at| {
-                [since + part * part_at, since + part * (part_at + 1)].map(|time| time.to_offset(UtcOffset::UTC))
-            })
-            .collect();
-        for [from, to] in parts {
-            let used = sqlx::query_scalar!(
-                r#"SELECT 1 AS "used!" FROM runs r INDEXED BY runs_by_end
-                   WHERE julianday(ended_at) >= julianday(?1) AND julianday(ended_at) < julianday(?2)
-                     AND ended_at IS NOT NULL
-                     AND EXISTS (SELECT 1 FROM shown WHERE run_id = r.id AND kind = 'memory') LIMIT 1"#,
-                from,
-                to
+    /// Takes the next memory out of use that was neither in a prompt nor found by `recall` for so many months, as one that
+    /// harms. None that the owner has stated, or that has taken the place of such a one, and none that they have brought
+    /// back after this. False if there is none.
+    pub(crate) async fn retire_unused(&self, months: u32, now: OffsetDateTime) -> Result<bool, Error> {
+        let oldest = sqlx::query_scalar!(
+            r#"SELECT MIN(julianday(created_at)) AS "oldest: f64" FROM memories WHERE state = 'active' AND NOT stated"#
+        );
+        let Some(oldest) = oldest.fetch_one(&self.pool).await? else { return Ok(false) };
+        let (mut since, mut left) = (now, months);
+        while left > 0 {
+            let to = since;
+            since -= MONTH;
+            let enough = sqlx::query!(
+                r#"SELECT julianday(?1) >= ?2 AS "is_old!: bool",
+                          (SELECT COUNT(*) FROM (
+                             SELECT 1 FROM runs r INDEXED BY runs_by_end
+                             WHERE ended_at IS NOT NULL
+                               AND julianday(ended_at) > julianday(?1) AND julianday(ended_at) <= julianday(?3)
+                               AND EXISTS (SELECT 1 FROM shown WHERE run_id = r.id AND kind = 'memory')
+                               AND (SELECT role = 'user' AND NOT hidden FROM messages
+                                    WHERE run_id = r.id ORDER BY id LIMIT 1)
+                             LIMIT ?4)) >= ?4 AS "is_enough!: bool""#,
+                since,
+                oldest,
+                to,
+                FEWEST_MESSAGES
             );
-            if used.fetch_optional(&self.pool).await?.is_none() {
+            let month = enough.fetch_one(&self.pool).await?;
+            if !month.is_old {
                 return Ok(false);
             }
+            left -= u32::from(month.is_enough);
         }
         let mut tx = self.write().await?;
         let next = sqlx::query_scalar!(
-            r#"SELECT id AS "id!" FROM memories m
-               WHERE state = 'active' AND NOT stated AND julianday(created_at) <= julianday(?1)
+            r#"WITH RECURSIVE stands_for_stated(id) AS (
+                 SELECT replaced_by FROM memories WHERE stated AND replaced_by IS NOT NULL
+                 UNION SELECT n.replaced_by FROM stands_for_stated s JOIN memories n ON n.id = s.id
+                   WHERE n.replaced_by IS NOT NULL)
+               SELECT id AS "id!" FROM memories m
+               WHERE state = 'active' AND NOT stated AND id NOT IN (SELECT id FROM stands_for_stated)
+                 AND NOT EXISTS (SELECT 1 FROM changed c JOIN acts a ON a.change_id = c.change_id
+                                 WHERE c.kind = 'memory' AND c.item = m.id AND a.measured ->> 'unused_days' IS NOT NULL)
+                 AND julianday(created_at) <= julianday(?1)
                  AND (recalled_at IS NULL OR julianday(recalled_at) <= julianday(?1))
                  AND NOT EXISTS (SELECT 1 FROM shown s INDEXED BY shown_item CROSS JOIN runs r ON r.id = s.run_id
                                  WHERE s.kind = 'memory' AND s.item = m.id AND julianday(r.created_at) > julianday(?1))
@@ -119,7 +136,7 @@ impl Store {
         );
         let Some(memory) = next.fetch_optional(&mut *tx).await? else { return Ok(false) };
         let Some(gone) = retired(&mut tx, memory).await? else { return Ok(false) };
-        let measured = json!({"unused_days": unused.whole_days()});
+        let measured = json!({"unused_days": (now - since).whole_days()});
         let act = NewAct { of: Loop::Memories, item: Some(memory), act: Act::Retire, measured: &measured };
         acts::save(&mut tx, act, Some((What::Deleted, &[gone])), now).await?;
         tx.commit().await?;

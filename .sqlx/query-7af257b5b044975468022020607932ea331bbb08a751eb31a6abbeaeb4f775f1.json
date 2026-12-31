@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH RECURSIVE stands_for_stated(id) AS (\n                 SELECT replaced_by FROM memories WHERE stated AND replaced_by IS NOT NULL\n                 UNION SELECT n.replaced_by FROM stands_for_stated s JOIN memories n ON n.id = s.id\n                   WHERE n.replaced_by IS NOT NULL)\n               SELECT id AS \"id!\" FROM memories m\n               WHERE state = 'active' AND NOT stated AND id NOT IN (SELECT id FROM stands_for_stated)\n                 AND NOT EXISTS (SELECT 1 FROM changed c JOIN acts a ON a.change_id = c.change_id\n                                 WHERE c.kind = 'memory' AND c.item = m.id AND a.measured ->> 'unused_days' IS NOT NULL)\n                 AND julianday(created_at) <= julianday(?1)\n                 AND (recalled_at IS NULL OR julianday(recalled_at) <= julianday(?1))\n                 AND NOT EXISTS (SELECT 1 FROM shown s INDEXED BY shown_item CROSS JOIN runs r ON r.id = s.run_id\n                                 WHERE s.kind = 'memory' AND s.item = m.id AND julianday(r.created_at) > julianday(?1))\n                 AND NOT EXISTS (SELECT 1 FROM changed c CROSS JOIN changes h ON h.id = c.change_id\n                                 WHERE c.kind = 'memory' AND c.item = m.id AND julianday(h.created_at) > julianday(?1))\n               ORDER BY id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7af257b5b044975468022020607932ea331bbb08a751eb31a6abbeaeb4f775f1"
+}
