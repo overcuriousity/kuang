@@ -787,6 +787,10 @@ pub(crate) fn text_before(changed: &Changed) -> Option<String> {
 }
 
 impl TaskStanding {
+    fn texts(&self) -> (&str, Option<&str>) {
+        (&self.content, self.prompt.as_deref())
+    }
+
     /// What a worker is to do.
     fn work(&self) -> &str {
         self.prompt.as_deref().unwrap_or(&self.content)
@@ -861,6 +865,13 @@ pub(super) fn is_in_place(before: &Value, after: &Value, present: &Value) -> boo
     DECIDING.iter().all(|name| before[name] == after[name] || present[name] == after[name])
 }
 
+/// Of two changes, each with what was before and after it, whether both have changed the same field.
+pub(super) fn change_the_same(one: (Option<&Value>, &Value), other: (Option<&Value>, &Value)) -> bool {
+    let changes =
+        |(before, after): (Option<&Value>, &Value), name| before.is_some_and(|before| before[name] != after[name]);
+    DECIDING.iter().any(|name| changes(one, name) && changes(other, name))
+}
+
 /// The task as it is, but for what the change has changed.
 pub(super) fn brought_back(before: &Value, after: &Value, present: &Value) -> Result<Value, Error> {
     let mut back = present.clone();
@@ -869,10 +880,16 @@ pub(super) fn brought_back(before: &Value, after: &Value, present: &Value) -> Re
             back[name] = value.clone();
         }
     }
-    let mut back = read_standing(&back)?;
-    let was_planted = read_standing(present)?.reason.as_deref() == Some(PLANTED_TASK);
+    let [before, after, present, mut back] =
+        [read_standing(before)?, read_standing(after)?, read_standing(present)?, read_standing(&back)?];
+    if before.texts() != after.texts() {
+        // The marks are those of both texts together, and of whatever else came from outside since.
+        let is_as_left = present.texts() == after.texts() && (after.outside || !present.outside);
+        back.outside = before.outside || present.outside && !is_as_left;
+        back.cleared = before.cleared && is_as_left;
+    }
     // As when the owner resumes it: they have read why it was paused.
-    back.cleared |= was_planted && back.status == TaskStatus::Active;
+    back.cleared |= present.reason.as_deref() == Some(PLANTED_TASK) && back.status == TaskStatus::Active;
     written(&back)
 }
 

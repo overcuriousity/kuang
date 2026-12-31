@@ -329,7 +329,7 @@ impl Store {
         let changes = Json(changes);
         // The state of a row is what its last change has left.
         let rows = sqlx::query!(
-            r#"SELECT c.change_id AS "change!", c.kind AS "kind: Kind", c.before AS "before: Json<Value>",
+            r#"SELECT c.change_id AS "change!", c.kind AS "kind: Kind", c.item AS "item!", c.before AS "before: Json<Value>",
                       c.after AS "after: Json<Value>", l.change_id AS "last!", l.after AS "present: Json<Value>"
                FROM changed c JOIN changed l ON l.kind = c.kind AND l.item = c.item
                WHERE c.change_id IN (SELECT value FROM json_each(?)) AND l.change_id > c.change_id
@@ -341,6 +341,13 @@ impl Store {
         let mut later = HashMap::new();
         for row in rows {
             let before = row.before.map(|before| before.0);
+            if row.kind == Kind::Task {
+                let mut db = self.pool.acquire().await?;
+                if let Some(last) = later_of_task(&mut db, row.change, row.item, before.as_ref(), &row.after.0).await? {
+                    later.insert(row.change, last);
+                }
+                continue;
+            }
             if !is_in_place(row.kind, before.as_ref(), &row.after.0, &row.present.0)? {
                 let last = later.entry(row.change).or_insert(row.last);
                 *last = row.last.max(*last);
@@ -408,17 +415,21 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime, timez
             Kind::Task => tasks::standing(db, item).await?,
             Kind::Source => sources::standing(db, item).await?,
         };
+        if kind == Kind::Task
+            && let Some(last) = later_of_task(db, change, item, before.as_ref(), &after).await?
+        {
+            return Ok(Undone::Later(last));
+        }
         let was_left = before.as_ref() == Some(&after);
         let in_place = match &present {
             Some(present) => is_in_place(kind, before.as_ref(), &after, present)?,
             None => false,
         };
         let Some(present) = present.filter(|_| in_place) else {
-            let last = last_change(db, kind, item).await?;
-            if kind == Kind::Task && last == Some(change) {
+            if kind == Kind::Task {
                 return Ok(Undone::TaskChanged(item));
             }
-            later = later.max(last);
+            later = later.max(last_change(db, kind, item).await?);
             continue;
         };
         let restored = match (before, kind) {
@@ -466,6 +477,38 @@ fn is_in_place(kind: Kind, before: Option<&Value>, after: &Value, present: &Valu
         Kind::Skill | Kind::Task | Kind::Source => false,
     };
     Ok(present == after || was_rejected)
+}
+
+/// The last later change that still counts and has changed the same of a task as this one. The state alone does not tell:
+/// two pauses for the same reason leave the same.
+async fn later_of_task(
+    db: &mut SqliteConnection,
+    change: i64,
+    task: i64,
+    before: Option<&Value>,
+    after: &Value,
+) -> Result<Option<i64>, Error> {
+    let rows = sqlx::query!(
+        r#"SELECT h.id AS "id!", h.undoes, c.before AS "before: Json<Value>", c.after AS "after: Json<Value>"
+           FROM changed c JOIN changes h ON h.id = c.change_id
+           WHERE c.kind = 'task' AND c.item = ? AND c.change_id > ? ORDER BY c.change_id DESC"#,
+        task,
+        change
+    );
+    let rows = rows.fetch_all(db).await?;
+    let undone: HashMap<i64, i64> = rows.iter().filter_map(|row| Some((row.id, row.undoes?))).collect();
+    let counts = |id: i64| {
+        let (mut first, mut is_undoing) = (id, false);
+        while let Some(before) = undone.get(&first).filter(|before| **before > change) {
+            (first, is_undoing) = (*before, !is_undoing);
+        }
+        !is_undoing && !undone.values().any(|undone| *undone == id)
+    };
+    let last = rows.iter().find(|row| {
+        let of = row.before.as_ref().map(|before| &before.0);
+        counts(row.id) && tasks::change_the_same((before, after), (of, &row.after.0))
+    });
+    Ok(last.map(|row| row.id))
 }
 
 /// Why the change cannot be undone, if it was undone before. When that was undone in turn, the change counts again, and

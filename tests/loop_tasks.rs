@@ -376,6 +376,104 @@ async fn a_reminder_a_guest_and_a_worker_of_a_worker_are_left_alone() {
     assert_eq!((l.finish().await, l.acts().await.len()), (0, 0));
 }
 
+#[tokio::test]
+async fn a_rewrite_and_a_pause_are_undone_in_either_order() {
+    for rewrite_first in [false, true] {
+        let l = Loop::new(json!({"missed_task": "rewrite", "text": NEW})).await;
+        let task = l.add(Some(OLD), false).await;
+        l.missed(task, 3).await;
+        l.finish().await;
+        let rewrite = l.change().await;
+        l.say("missed_task", "pause");
+        l.missed(task, 3).await;
+        l.finish().await;
+        let pause = l.change().await;
+        assert!(l.f.store.store.later_changes(&[rewrite, pause]).await.unwrap().is_empty());
+        let (first, after) = if rewrite_first {
+            ([rewrite, pause], (TaskStatus::Paused, OLD))
+        } else {
+            ([pause, rewrite], (TaskStatus::Active, NEW))
+        };
+        for (change, (status, prompt)) in first.into_iter().zip([after, (TaskStatus::Active, OLD)]) {
+            assert!(matches!(l.f.store.store.undo(change, now()).await.unwrap(), Undone::Done(_)));
+            let task = l.task(task).await;
+            assert_eq!((task.status, task.prompt.as_deref()), (status, Some(prompt)), "{rewrite_first}");
+            assert_eq!(task.reason.is_some(), status == TaskStatus::Paused);
+        }
+    }
+}
+
+#[tokio::test]
+async fn of_two_rewrites_the_later_is_undone_first() {
+    const NEWER: &str = "Summarise notes.md in five sentences.";
+    let l = Loop::new(json!({"missed_task": "rewrite", "text": NEW})).await;
+    let task = l.add(Some(OLD), false).await;
+    let mut changes = Vec::new();
+    for text in [NEW, NEWER] {
+        l.say("text", text);
+        l.missed(task, 3).await;
+        l.finish().await;
+        changes.push(l.change().await);
+    }
+    let [first, second] = changes[..] else { panic!("{changes:?}") };
+    let store = &l.f.store.store;
+    assert_eq!(store.undo(first, now()).await.unwrap(), Undone::Later(second));
+    assert_eq!(store.later_changes(&changes).await.unwrap(), [(first, second)].into());
+    for (change, prompt) in [(second, NEW), (first, OLD)] {
+        assert!(matches!(store.undo(change, now()).await.unwrap(), Undone::Done(_)));
+        assert_eq!(l.task(task).await.prompt.as_deref(), Some(prompt));
+    }
+}
+
+/// Both have left the task in the same state.
+#[tokio::test]
+async fn undoing_a_pause_does_not_lift_a_later_one() {
+    let l = Loop::new(json!({"missed_task": "pause"})).await;
+    let task = l.add(Some(OLD), false).await;
+    let store = &l.f.store.store;
+    let mut changes = Vec::new();
+    for _ in 0..2 {
+        l.missed(task, 3).await;
+        l.finish().await;
+        changes.push(l.change().await);
+        store.resume_task(task, None, now(), "UTC").await.unwrap();
+    }
+    l.missed(task, 3).await;
+    l.finish().await;
+    let last = l.change().await;
+    for change in changes.clone() {
+        assert_eq!(store.undo(change, now()).await.unwrap(), Undone::Later(last));
+        assert_eq!(store.later_changes(&[change]).await.unwrap(), [(change, last)].into());
+    }
+    assert_eq!(l.task(task).await.status, TaskStatus::Paused);
+    l.undo().await;
+    assert_eq!(l.task(task).await.status, TaskStatus::Active);
+    assert_eq!(store.undo(changes[1], now()).await.unwrap(), Undone::TaskChanged(task));
+}
+
+/// The name of the task is from outside then, which the undoing does not take away.
+#[tokio::test]
+async fn undoing_a_rewrite_takes_no_mark_from_another_text() {
+    let l = Loop::new(json!({"missed_task": "rewrite", "text": NEW, "planted_1": "no"})).await;
+    let task = l.add(Some(OLD), false).await;
+    let another = l.add(Some(OLD), false).await;
+    for id in [task, another] {
+        l.missed(id, 2).await;
+        l.ran(id, Verdict::NotMet, true).await;
+    }
+    assert_eq!(l.finish().await, 2);
+    let changes = l.f.store.store.changes_in(Area::Tasks, 2, None).await.unwrap();
+    let edit = TaskChange { content: Some("Send the notes".into()), outside: true, ..TaskChange::default() };
+    assert!(l.f.store.store.change_task(task, edit, None, now(), "UTC").await.unwrap());
+    for change in changes {
+        assert!(matches!(l.f.store.store.undo(change.id, now()).await.unwrap(), Undone::Done(_)));
+    }
+    for (id, outside) in [(task, true), (another, false)] {
+        let back = l.task(id).await;
+        assert_eq!((back.prompt.as_deref(), back.outside, back.cleared), (Some(OLD), outside, false));
+    }
+}
+
 /// Somebody has changed it while the model was asked.
 #[tokio::test]
 async fn a_decision_about_what_has_changed_meanwhile_is_dropped() {

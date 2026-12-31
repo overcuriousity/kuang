@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT c.change_id AS \"change!\", c.kind AS \"kind: Kind\", c.before AS \"before: Json<Value>\",\n                      c.after AS \"after: Json<Value>\", l.change_id AS \"last!\", l.after AS \"present: Json<Value>\"\n               FROM changed c JOIN changed l ON l.kind = c.kind AND l.item = c.item\n               WHERE c.change_id IN (SELECT value FROM json_each(?)) AND l.change_id > c.change_id\n                 AND l.change_id = (SELECT MAX(change_id) FROM changed WHERE kind = c.kind AND item = c.item)",
+  "query": "SELECT c.change_id AS \"change!\", c.kind AS \"kind: Kind\", c.item AS \"item!\", c.before AS \"before: Json<Value>\",\n                      c.after AS \"after: Json<Value>\", l.change_id AS \"last!\", l.after AS \"present: Json<Value>\"\n               FROM changed c JOIN changed l ON l.kind = c.kind AND l.item = c.item\n               WHERE c.change_id IN (SELECT value FROM json_each(?)) AND l.change_id > c.change_id\n                 AND l.change_id = (SELECT MAX(change_id) FROM changed WHERE kind = c.kind AND item = c.item)",
   "describe": {
     "columns": [
       {
@@ -26,8 +26,19 @@
         }
       },
       {
-        "name": "before: Json<Value>",
+        "name": "item!",
         "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "item"
+          }
+        }
+      },
+      {
+        "name": "before: Json<Value>",
+        "ordinal": 3,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -38,7 +49,7 @@
       },
       {
         "name": "after: Json<Value>",
-        "ordinal": 3,
+        "ordinal": 4,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -49,7 +60,7 @@
       },
       {
         "name": "last!",
-        "ordinal": 4,
+        "ordinal": 5,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -60,7 +71,7 @@
       },
       {
         "name": "present: Json<Value>",
-        "ordinal": 5,
+        "ordinal": 6,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -76,11 +87,12 @@
     "nullable": [
       false,
       false,
+      false,
       true,
       false,
       false,
       false
     ]
   },
-  "hash": "954d74573e3ab6552d6e58e38dd8d5cfc6f19789994809ae05737b11c6c3666a"
+  "hash": "9ce29b8a5919d09682a1e21b2a0b9a31608cb8d15f4ea5ee142c4e5bc45d37f5"
 }
