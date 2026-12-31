@@ -29,6 +29,8 @@ const RUNS_BEFORE: i64 = 5;
 
 /// The same for what a run used, in one request for each. As few as for [`Question::Answered`], because the evidence is as long.
 const MOST_USED: u32 = 50;
+/// The same for whether a skill was the reason.
+const MOST_CAUSED: u32 = 50;
 
 /// What is asked about runs that have ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
@@ -38,6 +40,8 @@ pub(crate) enum Topic {
     Answered,
     /// Which of its memories a run relied on, and which misled it.
     Used,
+    /// Whether a skill that a failed run had read was the reason.
+    Caused,
 }
 
 /// One that the librarian is to ask about.
@@ -193,6 +197,11 @@ impl Store {
     /// The next run to be asked what it used, as [`Self::next_asking`].
     pub(crate) async fn next_used(&self, now: OffsetDateTime) -> Result<Option<Asking>, Error> {
         self.newest_asking(Topic::Used, MOST_USED, now).await
+    }
+
+    /// The next failed run to be asked whether a skill was the reason, as [`Self::next_asking`].
+    pub(crate) async fn next_caused(&self, now: OffsetDateTime) -> Result<Option<Asking>, Error> {
+        self.newest_asking(Topic::Caused, MOST_CAUSED, now).await
     }
 
     async fn newest_asking(&self, topic: Topic, most: u32, now: OffsetDateTime) -> Result<Option<Asking>, Error> {

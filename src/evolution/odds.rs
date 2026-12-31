@@ -65,9 +65,11 @@ pub fn line_seen(line: f64, rates: Rates) -> f64 {
     line * rates.accepts_good + (1.0 - line) * (1.0 - rates.catches_bad)
 }
 
-/// Which of the others is most likely better than `current`, if one is with at least this certainty.
-pub fn best_instead(current: Counts, others: &[Counts], certainty: f64) -> Option<usize> {
-    let chances = others.iter().map(|other| better(current, *other)).enumerate();
+/// Which of the others is most likely better than `current`, if one is with at least this certainty. One with fewer outcomes
+/// than `fewest` is passed over: without any, it would seem better than whatever has failed, and nobody knows what it does.
+pub fn best_instead(current: Counts, others: &[Counts], certainty: f64, fewest: u32) -> Option<usize> {
+    let known = others.iter().enumerate().filter(|(_, other)| other.good + other.bad >= f64::from(fewest));
+    let chances = known.map(|(place, other)| (place, better(current, *other)));
     chances.filter(|(_, chance)| *chance >= certainty).max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(place, _)| place)
 }
 
@@ -231,8 +233,11 @@ mod tests {
     fn only_one_that_is_certainly_better_takes_the_place() {
         let counts = |good, bad| Counts { good, bad };
         let current = counts(1.0, 6.0);
-        assert_eq!(best_instead(current, &[counts(5.0, 5.0), counts(9.0, 1.0), counts(0.0, 5.0)], 0.8), Some(1));
-        assert_eq!(best_instead(current, &[counts(1.0, 6.0), counts(0.0, 5.0)], 0.8), None);
-        assert_eq!(best_instead(current, &[], 0.8), None);
+        assert_eq!(best_instead(current, &[counts(5.0, 5.0), counts(9.0, 1.0), counts(0.0, 5.0)], 0.8, 5), Some(1));
+        assert_eq!(best_instead(current, &[counts(1.0, 6.0), counts(0.0, 5.0)], 0.8, 5), None);
+        let untried = [counts(0.0, 0.0), counts(4.0, 0.0)];
+        assert!(better(current, untried[0]) >= 0.8, "it would win otherwise");
+        assert_eq!(best_instead(current, &untried, 0.8, 5), None);
+        assert_eq!(best_instead(current, &[], 0.8, 5), None);
     }
 }

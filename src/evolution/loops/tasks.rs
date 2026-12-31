@@ -3,18 +3,19 @@
 //! notice. A model that is away is waited for.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
+use super::Failed;
 use crate::checks::{Asked, Decider, Matter};
 use crate::engine::Engine;
 use crate::error::Error;
 use crate::evolution::asking::answered;
 use crate::evolution::rules::TASK_REWRITES;
-use crate::llm::{LlmError, Pool};
+use crate::llm::Pool;
 use crate::memory::asking::{Asker, LONGEST, Question};
 use crate::memory::librarian::{Did, Job, Planned};
 use crate::memory::valid::sameness;
@@ -54,9 +55,7 @@ pub struct TasksParts {
 pub struct Tasks {
     parts: TasksParts,
     planned: Planned<Missed>,
-    /// The runs of the last request that failed while its model was away. Only in memory, because after a restart it may
-    /// fail once more.
-    failed: Mutex<Option<Vec<i64>>>,
+    failed: Failed,
 }
 
 /// What a judge and a model are shown.
@@ -71,7 +70,7 @@ type Given<T> = Result<Option<T>, Error>;
 
 impl Tasks {
     pub fn new(parts: TasksParts) -> Self {
-        Self { parts, planned: Planned::default(), failed: Mutex::default() }
+        Self { parts, planned: Planned::default(), failed: Failed::default() }
     }
 
     async fn shown(&self, Missed { task, runs, earlier, .. }: &Missed) -> Result<Shown, Error> {
@@ -107,29 +106,13 @@ impl Tasks {
         Ok(Shown { text, outside })
     }
 
-    /// Whether a request about these runs has failed before while its model was away.
-    fn has_failed(&self, missed: &Missed) -> bool {
-        self.failed.lock().unwrap_or_else(PoisonError::into_inner).as_ref() == Some(&missed.runs)
-    }
-
-    /// An error if the model is only away, which says nothing about the task, so that it is asked again after a pause.
-    /// Not twice in a row if it was there before it was asked: then the text may be what ends it each time.
-    async fn unless_away(&self, missed: &Missed, asker: &Asker<'_>, failure: &LlmError) -> Result<(), Error> {
-        let is_refused = matches!(failure, LlmError::RateLimited { .. } | LlmError::Unauthorized);
-        if !is_refused && (self.has_failed(missed) || asker.is_about_the_text(failure).await) {
-            return Ok(());
-        }
-        *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(missed.runs.clone());
-        Err(Error::Endpoint(asker.redactor.clean(&failure.to_string())))
-    }
-
     async fn choice(&self, missed: &Missed, shown: &str) -> Given<Judged> {
         let decider = &self.parts.decider;
         let asked = [Asked { matter: Matter::MissedTask, about: "" }];
         let (mut decided, failure) = decider.ask_or_fail(shown, &asked, LONGEST).await;
         let decided = decided.pop().flatten();
         if let Some(failure) = failure.filter(|_| decided.is_none()) {
-            self.unless_away(missed, &decider.asker(), &failure).await?;
+            self.failed.unless_away(&missed.runs, &decider.asker(), &failure).await?;
         }
         Ok(decided.map(|decided| decider.judged(decided)))
     }
@@ -144,12 +127,12 @@ impl Tasks {
             text: format!("{}\n\n{END}", redactor.clean_hidden(shown)),
             schema: &schema,
             max_tokens: backends.longest_answer(MAX_TOKENS),
-            tried: self.has_failed(missed),
+            tried: self.failed.is_about(&missed.runs),
         };
         let object = match asker.ask(asked).await? {
             Ok(answer) => answer.object,
             Err(failure) => {
-                self.unless_away(missed, &asker, &failure.error).await?;
+                self.failed.unless_away(&missed.runs, &asker, &failure.error).await?;
                 tracing::warn!(task = missed.task.id, why = failure.sentence, "no new text for a task was written");
                 None
             }
@@ -172,7 +155,7 @@ impl Tasks {
             return Ok((Next::Pause(Cause::Tried), Vec::new()));
         }
         // Before the text, because that may end the judge, and then nobody could say whose fault it was.
-        if self.has_failed(missed) {
+        if self.failed.is_about(&missed.runs) {
             self.parts.decider.asker().is_there().await?;
         }
         let Shown { text: shown, outside } = self.shown(missed).await?;
@@ -245,7 +228,7 @@ impl Tasks {
         let asked = told_to_judge(&new, timezone);
         let (planted, failure) = is_entry_planted(decider, redactor, &asked, entry, views, is_known, LONGEST).await;
         if let Some(failure) = failure.filter(|_| planted.is_none()) {
-            self.unless_away(missed, &decider.asker(), &failure).await?;
+            self.failed.unless_away(&missed.runs, &decider.asker(), &failure).await?;
         }
         Ok((planted, newest.filter(|_| is_known), from.into_iter().collect()))
     }
@@ -273,7 +256,7 @@ impl Job for Tasks {
         let Some(missed) = missed else { return Ok(Did::Nothing) };
         let (next, judged) = self.decide(&missed).await?;
         let changes = store.end_missed(&missed, owner, &judged, &next, now + started.elapsed()).await?;
-        *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.failed.forget();
         let Some(changes) = changes else { return Ok(Did::Something) };
         for notice in &changes.notices {
             engine.send_notice(notice);

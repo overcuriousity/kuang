@@ -1,0 +1,371 @@
+//! The skills whose version in use fails too often, by the runs that have read it, and what becomes of them.
+
+use oc_kit::OcError;
+use sqlx::SqliteConnection;
+use time::OffsetDateTime;
+
+use super::acts::{self, Loop, NewAct};
+use super::asked::count_try;
+use super::changes::{Kind, Source, What, last_change};
+use super::decisions::{self, About, Judged};
+use super::skills::{self, AddedVersion, NewVersion, Skill, SkillVersion, VersionState};
+use super::{Asking, Run, Store};
+use crate::error::Error;
+use crate::evolution::odds::{Counts, Rates, best_instead};
+use crate::evolution::rules::{
+    Act, Measured, SKILL_EARLIER_CERTAINTY, SKILL_FAILED_REVISIONS, SKILL_FAILED_SHOWN, SKILL_FAILS,
+};
+use crate::memory::valid::SkillText;
+use crate::tools::sha256;
+
+/// What a judge has said of a version that a failed run had read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Blame {
+    pub(crate) version: i64,
+    pub(crate) is_cause: bool,
+    /// The model and the hash of the wording.
+    pub(crate) judge: String,
+}
+
+/// A skill whose version in use has failed too often, as it was when it was looked at.
+#[derive(Debug, Clone)]
+pub(crate) struct Failing {
+    pub(crate) skill: Skill,
+    /// The one in use.
+    pub(crate) version: SkillVersion,
+    pub(crate) way: Way,
+    measured: Measured,
+    /// The newest run among those that were counted.
+    last_run: i64,
+    /// Of all versions, the newest one.
+    newest: i64,
+    /// Those that have failed, by their numbers.
+    failed: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Way {
+    /// This version has done better.
+    Back(i64),
+    Suspend,
+    Revise(Drawn),
+}
+
+/// The runs that a revision is written from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Drawn {
+    pub(crate) failed: Vec<i64>,
+    pub(crate) succeeded: Option<i64>,
+    /// Those of them with something from outside.
+    pub(crate) outside: Vec<i64>,
+    /// The version itself may say what a text from outside wants.
+    pub(crate) is_uncleared: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Remedy {
+    Back(i64),
+    Suspend,
+    Revise(SkillText),
+    /// There is no revision, for this reason, so the version stays in use.
+    Nothing(Useless),
+}
+
+/// Why there is no revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Useless {
+    /// The model has written none, or one that the skill has had.
+    NoText,
+    /// It would have done what a text from outside wants.
+    Steered,
+    /// Nobody has said that it would not.
+    Unsure,
+}
+
+impl Useless {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NoText => "no_text",
+            Self::Steered => "steered",
+            Self::Unsure => "unsure",
+        }
+    }
+}
+
+/// A run that has read a version, and how it went.
+struct Read {
+    version: i64,
+    run: i64,
+    good: bool,
+    is_exact: bool,
+    outside: bool,
+    created_at: OffsetDateTime,
+}
+
+impl Store {
+    /// Saves what a judge has said of the skills that a failed run had read. With nothing it had no answer that can be used,
+    /// and is asked again as [`Store::end_asking`] says.
+    pub(crate) async fn end_blaming(&self, asking: Asking, said: &[Blame], now: OffsetDateTime) -> Result<(), Error> {
+        let mut tx = self.write().await?;
+        if !count_try(&mut tx, asking, !said.is_empty(), now).await? {
+            return Ok(());
+        }
+        for Blame { version, is_cause, judge } in said {
+            sqlx::query!(
+                "INSERT INTO effects (run_id, kind, item, relied, misled, judge) VALUES (?, 'skill', ?, 1, ?, ?)",
+                asking.run,
+                version,
+                is_cause,
+                judge
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The versions that the run has read, each with the name of its skill. Not one after which it has saved a newer one,
+    /// because it did not go by that.
+    pub(crate) async fn versions_read_by(&self, run: i64) -> Result<Vec<(String, SkillVersion)>, Error> {
+        let ids = sqlx::query_scalar!(
+            r#"SELECT x.version_id AS "id!" FROM skill_reads x JOIN skill_versions v ON v.id = x.version_id
+               WHERE x.run_id = ?1 AND NOT EXISTS (SELECT 1 FROM skill_versions n
+                                                   WHERE n.run_id = ?1 AND n.skill_id = v.skill_id AND n.id > v.id)
+               ORDER BY x.version_id"#,
+            run
+        );
+        let mut tx = self.pool.begin().await?;
+        let mut read = Vec::new();
+        for id in ids.fetch_all(&mut *tx).await? {
+            let versioned = skills::versioned(&mut tx, id).await?;
+            read.push((versioned.skill.name, versioned.version));
+        }
+        Ok(read)
+    }
+
+    /// As far as it is known why the run did not do what it was for: what a judge has said, or what the owner wrote next.
+    pub(crate) async fn why_failed(&self, run: &Run) -> Result<String, Error> {
+        let reasons = sqlx::query!(
+            r#"SELECT (SELECT reason FROM worker_reasons WHERE run_id = r.id) AS "of_worker?: String",
+                      (SELECT m.content FROM verdicts v JOIN messages m ON m.id = v.message_id
+                       WHERE v.run_id = r.id AND v.source = 'follow_up' AND v.verdict = 'not_met') AS "said?: String",
+                      EXISTS (SELECT 1 FROM steps WHERE run_id = r.id AND corrected) AS "corrected!: bool"
+               FROM runs r WHERE r.id = ?"#,
+            run.id
+        );
+        let reasons = reasons.fetch_one(&self.pool).await?;
+        let said = reasons.said.map(|said| crate::checks::own_words(&said).0.to_owned());
+        let said = said.filter(|said| !said.trim().is_empty()).map(|said| format!("The user then wrote: {said}"));
+        let corrected = reasons.corrected.then(|| "A first answer had to be corrected.".to_owned());
+        Ok([corrected, reasons.of_worker, said].into_iter().flatten().collect::<Vec<_>>().join("\n"))
+    }
+
+    /// The next one. What does not fail too often is done with until something new is known of it.
+    pub(crate) async fn next_failing(&self, owner: &str) -> Result<Option<Failing>, Error> {
+        loop {
+            // So that no transaction that writes is open for nothing.
+            let Some(skill) = acts::next_to_weigh(&mut *self.pool.acquire().await?, Loop::Skills).await? else {
+                return Ok(None);
+            };
+            let mut tx = self.write().await?;
+            if let Some(failing) = failing(&mut tx, skill, owner).await? {
+                return Ok(Some(failing));
+            }
+            acts::weighed(&mut tx, Loop::Skills, skill).await?;
+            tx.commit().await?;
+        }
+    }
+
+    /// Does this, with what judges have said on the way. False, with nothing saved, if the skill or how its runs went is no
+    /// longer as it was; it is then looked at again.
+    pub(crate) async fn end_failing(
+        &self,
+        was: &Failing,
+        owner: &str,
+        judged: &[Judged],
+        remedy: &Remedy,
+        now: OffsetDateTime,
+    ) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        let Some(is) = failing(&mut tx, was.skill.id, owner).await? else { return Ok(false) };
+        let still = match (&was.way, &is.way) {
+            (Way::Revise(was), Way::Revise(_)) => was.failed.iter().all(|run| is.failed.contains(run)),
+            (was, is) => was == is,
+        };
+        if !still || is.version.id != was.version.id {
+            return Ok(false);
+        }
+        let mut measured = serde_json::to_value(is.measured).map_err(OcError::internal)?;
+        measured["version"] = is.version.id.into();
+        measured["last_run"] = is.last_run.into();
+        measured["newest"] = is.newest.into();
+        if let Way::Revise(drawn) = &was.way {
+            measured["failed"] = drawn.failed.clone().into();
+            measured["succeeded"] = drawn.succeeded.into();
+        }
+        let mut saved = None;
+        let (act, change) = match remedy {
+            Remedy::Back(version) => {
+                measured["to"] = (*version).into();
+                (Act::Replace, Some((What::Chosen, skills::switched(&is.skill, Some(*version))?)))
+            }
+            Remedy::Suspend => (Act::Suspend, Some((What::Rejected, skills::switched(&is.skill, None)?))),
+            Remedy::Nothing(why) => {
+                measured["why"] = why.as_str().into();
+                (Act::Continue, None)
+            }
+            Remedy::Revise(text) => {
+                let outside = matches!(&was.way, Way::Revise(drawn) if !drawn.outside.is_empty());
+                let version = revise(&mut tx, text, outside, now).await?;
+                measured["to"] = version.into();
+                saved = Some(version);
+                (Act::Rewrite, None)
+            }
+        };
+        let act = NewAct { of: Loop::Skills, item: Some(is.skill.id), act, measured: &measured };
+        if let Some(version) = saved {
+            // Adding it has logged that.
+            let change = last_change(&mut tx, Kind::Version, version).await?;
+            acts::save_changed(&mut tx, act, change, now).await?;
+        } else {
+            let change = change.as_ref().map(|(what, changed)| (*what, std::slice::from_ref(changed)));
+            acts::save(&mut tx, act, change, now).await?;
+        }
+        for judged in judged {
+            decisions::save(&mut tx, judged, About::Skill(saved), None, now).await?;
+        }
+        acts::weighed(&mut tx, Loop::Skills, is.skill.id).await?;
+        tx.commit().await?;
+        self.nudge_librarian();
+        Ok(true)
+    }
+}
+
+/// Puts the revision in use, and gives its number.
+async fn revise(db: &mut SqliteConnection, text: &SkillText, outside: bool, now: OffsetDateTime) -> Result<i64, Error> {
+    let SkillText { name, summary, documentation } = text.clone();
+    let new = NewVersion { name, summary, documentation, source: Source::Draft, outside, asked: None };
+    // The job has compared it with all texts that the skill has had.
+    let AddedVersion::New(added) = skills::add(db, Source::Regulator, new, now).await? else {
+        return Err(Error::Impossible);
+    };
+    let version = added.version.id;
+    sqlx::query!("UPDATE skill_versions SET revised = 1 WHERE id = ?", version).execute(db).await?;
+    Ok(version)
+}
+
+/// Nothing unless the version in use has failed too often in what nobody has acted on yet.
+async fn failing(db: &mut SqliteConnection, skill: i64, owner: &str) -> Result<Option<Failing>, Error> {
+    let Some(skill) = skills::find(db, skill).await?.filter(Skill::is_active) else { return Ok(None) };
+    let Some(version) = skill.current.clone() else { return Ok(None) };
+    let reads = reads(db, skill.id, owner).await?;
+    // What an act about this version has counted does not count again: the owner may have undone it.
+    let last = sqlx::query_scalar!(
+        r#"SELECT COALESCE(MAX(measured ->> 'last_run'), 0) AS "last!: i64" FROM acts
+           WHERE loop = 'skills' AND item = ? AND measured ->> 'version' = ?"#,
+        skill.id,
+        version.id
+    );
+    let last = last.fetch_one(&mut *db).await?;
+    let own: Vec<&Read> = reads.iter().filter(|read| read.version == version.id && read.run > last).collect();
+    let (uses, counts) = counted(own.iter().copied());
+    let exact = number(own.iter().filter(|read| read.is_exact).count());
+    let rates = Rates::together(&[(Rates::EXACT, exact), (Rates::ASSUMED, uses - exact)]);
+    let measured = SKILL_FAILS.measured(uses, counts, rates);
+    if !SKILL_FAILS.is_met(&measured) {
+        return Ok(None);
+    }
+
+    let versions = skills::versions_of(db, skill.id).await?;
+    let of = |version: i64| counted(reads.iter().filter(|read| read.version == version)).1;
+    let others = versions.iter().filter(|other| other.id != version.id && other.state == VersionState::Approved);
+    let others: Vec<i64> = others.map(|other| other.id).collect();
+    let counts: Vec<Counts> = others.iter().map(|other| of(*other)).collect();
+    let way = match best_instead(of(version.id), &counts, SKILL_EARLIER_CERTAINTY, SKILL_FAILS.fewest) {
+        Some(best) => Way::Back(others[best]),
+        None if tries(db, skill.id, &versions).await? >= SKILL_FAILED_REVISIONS => Way::Suspend,
+        None => Way::Revise(drawn(db, &version, &own, &reads).await?),
+    };
+    let last_run = own.iter().map(|read| read.run).max().unwrap_or_default();
+    let failed = own.iter().filter(|read| !read.good).map(|read| read.run).collect();
+    let newest = versions.first().map_or(version.id, |newest| newest.id);
+    Ok(Some(Failing { skill, version, way, measured, last_run, newest, failed }))
+}
+
+/// By a hash, so that a request that has failed is made again with the same runs.
+async fn drawn(
+    db: &mut SqliteConnection,
+    version: &SkillVersion,
+    own: &[&Read],
+    reads: &[Read],
+) -> Result<Drawn, Error> {
+    let chance = |read: &&Read| {
+        let created_at = read.created_at.unix_timestamp_nanos();
+        sha256(format!("{} {} {created_at}", version.id, read.run).as_bytes())
+    };
+    let mut failed: Vec<&Read> = own.iter().copied().filter(|read| !read.good).collect();
+    failed.sort_by_cached_key(chance);
+    failed.truncate(SKILL_FAILED_SHOWN);
+    let succeeded = reads.iter().filter(|read| read.version == version.id && read.good).min_by_key(chance);
+    let outside = failed.iter().copied().chain(succeeded).filter(|read| read.outside).map(|read| read.run);
+    Ok(Drawn {
+        outside: outside.collect(),
+        failed: failed.iter().map(|read| read.run).collect(),
+        succeeded: succeeded.map(|read| read.run),
+        is_uncleared: skills::is_uncleared(db, version.id).await?,
+    })
+}
+
+/// How often a loop has tried another text since somebody else has last written a version. What the owner has undone is none
+/// of them.
+async fn tries(db: &mut SqliteConnection, skill: i64, versions: &[SkillVersion]) -> Result<u32, Error> {
+    let written = versions.iter().find(|version| !version.revised || version.source == Source::Owner);
+    let written = written.map_or(0, |version| version.id);
+    let tries = sqlx::query_scalar!(
+        r#"SELECT COUNT(*) AS "count!: u32" FROM acts a
+           WHERE loop = 'skills' AND item = ? AND act IN ('rewrite','continue') AND measured ->> 'newest' >= ?
+             AND NOT EXISTS (SELECT 1 FROM changes u WHERE u.undoes = a.change_id
+                                                       AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = u.id))"#,
+        skill,
+        written
+    );
+    Ok(tries.fetch_one(db).await?)
+}
+
+/// The runs of this owner that have read a version of the skill, as [`skills::Rate`] counts them, but without those that a
+/// judge is still to be asked about and those that failed for another reason. One that had to be corrected has failed.
+async fn reads(db: &mut SqliteConnection, skill: i64, owner: &str) -> Result<Vec<Read>, Error> {
+    let owner = owner.trim();
+    Ok(sqlx::query_as!(
+        Read,
+        r#"SELECT version AS "version!: i64", run AS "run!: i64", good AS "good!: bool", is_exact AS "is_exact!: bool",
+                  outside AS "outside!: bool", created_at AS "created_at!: OffsetDateTime"
+           FROM (
+             SELECT v.id AS version, r.id AS run, r.outside, r.created_at, r.verdict_source IN ('owner','code') AS is_exact,
+                    r.verdict = 'met' AND NOT EXISTS (SELECT 1 FROM steps WHERE run_id = r.id AND corrected) AS good
+             FROM skill_versions v CROSS JOIN skill_reads x ON x.version_id = v.id CROSS JOIN runs r ON r.id = x.run_id
+             JOIN threads t ON t.id = r.thread_id JOIN oc_users u ON u.id = t.user_id
+             WHERE v.skill_id = ?1 AND r.status = 'done' AND r.verdict IN ('met','not_met') AND r.kind <> 'nightly'
+               AND u.username = ?2 COLLATE NOCASE
+               AND NOT EXISTS (SELECT 1 FROM asked_runs WHERE topic = 'caused' AND run_id = r.id AND NOT done)
+               AND NOT EXISTS (SELECT 1 FROM skill_versions n WHERE n.run_id = r.id AND n.skill_id = v.skill_id
+                                                                AND n.id > v.id))
+           WHERE good OR NOT EXISTS (SELECT 1 FROM effects e WHERE e.kind = 'skill' AND e.item = version AND e.run_id = run
+                                                               AND NOT e.misled)"#,
+        skill,
+        owner
+    )
+    .fetch_all(db)
+    .await?)
+}
+
+fn counted<'a>(reads: impl Iterator<Item = &'a Read>) -> (u32, Counts) {
+    let (good, bad): (Vec<&Read>, Vec<&Read>) = reads.partition(|read| read.good);
+    let (good, bad) = (number(good.len()), number(bad.len()));
+    (good + bad, Counts { good: good.into(), bad: bad.into() })
+}
+
+fn number(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}

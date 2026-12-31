@@ -412,7 +412,7 @@ impl Judges {
 }
 
 /// As much of the evidence as each of the backends has room for, beside the `taken` tokens and its answer.
-pub(super) fn fitted(evidence: &Evidence, language: &Pool, taken: u32, max_tokens: u32) -> String {
+pub(crate) fn fitted(evidence: &Evidence, language: &Pool, taken: u32, max_tokens: u32) -> String {
     let bytes = bytes_left(language, taken, max_tokens);
     let mut chars = EVIDENCE_CHARS.min(bytes).max(FEWEST_CHARS);
     loop {

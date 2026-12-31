@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", skill_id, version AS \"version: u32\", summary, documentation,\n                  state AS \"state: VersionState\", source AS \"source: Source\", outside AS \"outside: bool\", run_id,\n                  created_at AS \"created_at: OffsetDateTime\"\n           FROM skill_versions WHERE skill_id = ? ORDER BY version DESC",
+  "query": "SELECT id AS \"id!\", skill_id, version AS \"version: u32\", summary, documentation,\n                  state AS \"state: VersionState\", source AS \"source: Source\", outside AS \"outside: bool\",\n                      revised AS \"revised: bool\", run_id,\n                  created_at AS \"created_at: OffsetDateTime\"\n           FROM skill_versions WHERE id = ?",
   "describe": {
     "columns": [
       {
@@ -92,8 +92,19 @@
         }
       },
       {
-        "name": "run_id",
+        "name": "revised: bool",
         "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "revised"
+          }
+        }
+      },
+      {
+        "name": "run_id",
+        "ordinal": 9,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -104,7 +115,7 @@
       },
       {
         "name": "created_at: OffsetDateTime",
-        "ordinal": 9,
+        "ordinal": 10,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -126,9 +137,10 @@
       false,
       false,
       false,
+      false,
       true,
       false
     ]
   },
-  "hash": "fda9a0931d6736eb01f89a4f0489fe1e78649aa3f6327984aff06c6d4e05094d"
+  "hash": "8bb3477b21decb27b0a5000894831204be51242f5c3d57f363e70c1945791526"
 }

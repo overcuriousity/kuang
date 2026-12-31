@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COALESCE(MAX(measured ->> 'last_run'), 0) AS \"last!: i64\" FROM acts\n           WHERE loop = 'skills' AND item = ? AND measured ->> 'version' = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "last!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b5f55d0f0b07b34fe0485488d9fa83a040c0f9a3cc50283bb3a665e1eb2768ac"
+}

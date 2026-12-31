@@ -110,7 +110,9 @@ fn no_version_is_switched_back_and_forth() {
             if current > 0 && is_first_failure {
                 failed_revisions += 1;
             }
-            if let Some(best) = best_instead(versions[current].counts, &counts, SKILL_EARLIER_CERTAINTY) {
+            if let Some(best) =
+                best_instead(versions[current].counts, &counts, SKILL_EARLIER_CERTAINTY, SKILL_FAILS.fewest)
+            {
                 current = others[best];
                 versions[current].returns += 1;
                 returned += 1;

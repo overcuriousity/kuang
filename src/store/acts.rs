@@ -17,6 +17,7 @@ pub(crate) enum Loop {
     /// Where memories come from.
     Sources,
     Tasks,
+    Skills,
 }
 
 pub(super) struct NewAct<'a> {
@@ -40,6 +41,16 @@ pub(super) async fn save(
         Some((what, items)) => Some(record(db, NewChange::by_regulator(what, now), items).await?),
         None => None,
     };
+    save_changed(db, NewAct { of, item, act, measured }, change, now).await
+}
+
+/// As [`save`], if the change is in the log already.
+pub(super) async fn save_changed(
+    db: &mut SqliteConnection,
+    NewAct { of, item, act, measured }: NewAct<'_>,
+    change: Option<i64>,
+    now: OffsetDateTime,
+) -> Result<(), Error> {
     let (measured, now) = (Json(measured), now.to_offset(UtcOffset::UTC));
     sqlx::query!(
         "INSERT INTO acts (loop, item, act, measured, change_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",

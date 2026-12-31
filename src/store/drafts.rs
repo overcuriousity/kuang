@@ -38,6 +38,8 @@ pub struct Comparable {
     pub has_vector: bool,
     /// Whether it was drafted from, or judges have said that it is not to be. What is like it is not drafted from.
     pub is_used: bool,
+    /// Only what has ended until then is not drafted from. After that the skill that there was for it was suspended.
+    pub used_until: Option<OffsetDateTime>,
 }
 
 /// Runs that a model is asked about together.
@@ -93,8 +95,14 @@ impl Store {
     ) -> Result<Vec<Comparable>, Error> {
         let no_steps = Json(NO_STEPS);
         let rows = sqlx::query!(
-            r#"WITH wanted(run, is_used) AS (
-                 SELECT d.run_id, TRUE FROM drafts f JOIN draft_runs d ON d.draft_id = f.id
+            r#"WITH wanted(run, is_used, used_until) AS (
+                 SELECT d.run_id, TRUE,
+                        -- Of a draft without a skill nobody knows which one was there already.
+                        (SELECT MAX(p.since) FROM suspended_skills p
+                         WHERE julianday(p.since) >= julianday(f.created_at)
+                           AND (f.version_id IS NULL
+                                OR p.id = (SELECT skill_id FROM skill_versions WHERE id = f.version_id)))
+                 FROM drafts f JOIN draft_runs d ON d.draft_id = f.id
                  WHERE julianday(f.created_at) >= julianday(?2)
                    -- `skip_draft`: about these, nobody has said anything that would hold for others.
                    AND NOT (f.status = 'failed' AND f.tries = 0)
@@ -104,18 +112,20 @@ impl Store {
                             AND NOT EXISTS (SELECT 1 FROM decisions WHERE question = 'new_skill' AND about = 'run'
                                               AND item = d.run_id AND answer = 'no'))
                  UNION ALL
-                 SELECT id, FALSE FROM runs r
+                 SELECT id, FALSE, NULL FROM runs r
                  WHERE verdict = 'met' AND status = 'done' AND julianday(ended_at) >= julianday(?2)
                    AND NOT EXISTS (SELECT 1 FROM draft_runs WHERE run_id = r.id)
                    AND NOT EXISTS (SELECT 1 FROM skill_reads x JOIN skill_versions v ON v.id = x.version_id
                                    JOIN skills s ON s.id = v.skill_id
-                                   WHERE x.run_id = r.id AND s.state = 'active' AND s.version_id IS NOT NULL)
+                                   WHERE x.run_id = r.id AND s.state = 'active'
+                                     AND (s.version_id IS NOT NULL OR s.id IN (SELECT id FROM suspended_skills)))
                    -- As `has_run` says it.
                    AND (SELECT COUNT(*) FROM steps
                         WHERE run_id = r.id AND kind = 'tool' AND name NOT IN (SELECT value FROM json_each(?3))
                           AND (status = 'done' OR name = 'execute_shell' AND status = 'failed' AND outside)) >= ?4)
                SELECT r.id AS "id!: i64", r.aim AS "aim!: String", r.task_id AS "task: i64",
                       r.ended_at AS "ended_at!: OffsetDateTime", w.is_used AS "is_used!: bool",
+                      w.used_until AS "used_until?: OffsetDateTime",
                       r.id IN (SELECT item FROM vectors WHERE kind = 'run' AND model = ?5)
                         AS "has_vector!: bool"
                FROM wanted w CROSS JOIN confirmed_runs r ON r.id = w.run
@@ -135,6 +145,7 @@ impl Store {
             ended_at: row.ended_at,
             has_vector: row.has_vector,
             is_used: row.is_used,
+            used_until: row.used_until,
         });
         // The others are not in the index either, so their vectors would be waited for in vain.
         Ok(comparable.filter(|run| !run.confirmed.aim.is_empty()).collect())
@@ -166,6 +177,7 @@ impl Store {
             ended_at: row.ended_at,
             has_vector: false,
             is_used: false,
+            used_until: None,
         });
         Ok(comparable.collect())
     }
@@ -310,7 +322,7 @@ impl Store {
     /// Saves what a model has learned from these runs, nothing or a skill, and that they are done with, all at once.
     ///
     /// The skill is in use at once. It is from outside if one of the runs was. A skill of the same name stays as it is,
-    /// because the judge has said that this is another kind of work. One that the owner has deleted or refused does not
+    /// because the judge has said that this is another kind of work. Only one that is suspended gets another version. One that the owner has deleted or refused does not
     /// come back, and neither does its text under another name.
     pub async fn end_draft(
         &self,
@@ -401,12 +413,12 @@ async fn is_outside(db: &mut SqliteConnection, group: &Group) -> Result<bool, Er
     Ok(is_marked || has_read_uncleared(db, &group.runs.iter().map(|run| run.run).collect::<Vec<_>>()).await?)
 }
 
-/// Whether there is a skill of this name, which a draft neither changes nor brings back, or whether the owner has deleted
+/// Whether there is a skill of this name, which a draft neither changes nor brings back unless it is suspended, or whether the owner has deleted
 /// one with this text or has refused the text.
 async fn is_refused(db: &mut SqliteConnection, text: &SkillText) -> Result<bool, Error> {
     Ok(sqlx::query_scalar!(
         r#"SELECT EXISTS (
-             SELECT 1 FROM skills WHERE name = ?1)
+             SELECT 1 FROM skills WHERE name = ?1 AND id NOT IN (SELECT id FROM suspended_skills))
              OR EXISTS (SELECT 1 FROM skill_versions v JOIN skills s ON s.id = v.skill_id
                         WHERE (s.state = 'deleted' OR v.state = 'rejected') AND v.documentation = ?2) AS "refused!: bool""#,
         text.name,

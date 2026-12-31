@@ -77,6 +77,8 @@ pub enum Matter {
     Misled,
     /// What becomes of a task whose last runs have all missed their aim.
     MissedTask,
+    /// Whether a skill was the reason why a run that had read it failed.
+    Caused,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -147,7 +149,7 @@ struct Shown<'a> {
 }
 
 impl Matter {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::AboutUser,
         Self::Lasting,
         Self::Relation,
@@ -157,6 +159,7 @@ impl Matter {
         Self::Relied,
         Self::Misled,
         Self::MissedTask,
+        Self::Caused,
     ];
 
     pub(crate) const CONTINUE: &'static str = "continue";
@@ -174,6 +177,7 @@ impl Matter {
             Self::Relied => "relied",
             Self::Misled => "misled",
             Self::MissedTask => "missed_task",
+            Self::Caused => "caused",
         }
     }
 
@@ -211,12 +215,13 @@ impl Matter {
             Self::Relied => include_str!("../../prompts/checks/relied.txt"),
             Self::Misled => include_str!("../../prompts/checks/misled.txt"),
             Self::MissedTask => include_str!("../../prompts/matters/missed_task.txt"),
+            Self::Caused => include_str!("../../prompts/checks/caused.txt"),
         }
     }
 
-    /// Where such a file is, below `prompts`. Those about an answer stand with the other questions about answers.
+    /// Where such a file is, below `prompts`. Those about an answer or a run stand with the other questions about answers.
     fn folder(self) -> &'static str {
-        if matches!(self, Self::Relied | Self::Misled) { "checks" } else { "matters" }
+        if matches!(self, Self::Relied | Self::Misled | Self::Caused) { "checks" } else { "matters" }
     }
 
     /// So many steps away from the measured threshold, towards saving less. It never gets so far that no answer counts, nor

@@ -5,6 +5,8 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+use time::OffsetDateTime;
+
 use super::search::similarity;
 use super::words::{start_of, words_at};
 use crate::store::drafts::{Comparable, Confirmed};
@@ -133,6 +135,8 @@ struct Known {
     aim: Aim,
     has_vector: bool,
     is_used: bool,
+    ended_at: OffsetDateTime,
+    used_until: Option<OffsetDateTime>,
     /// One that is used and that this one is like.
     used_one: Option<i64>,
     /// Earlier ones that this one is like and that can be drafted from too, the newest first, as many as are shown.
@@ -141,13 +145,13 @@ struct Known {
 
 impl Known {
     fn new(run: &Comparable) -> Self {
-        let Comparable { task, has_vector, is_used, .. } = *run;
+        let Comparable { task, has_vector, is_used, ended_at, used_until, .. } = *run;
         let aim = Aim::of(&run.confirmed.aim);
-        Self { task, aim, has_vector, is_used, used_one: None, earlier: Vec::new() }
+        Self { task, aim, has_vector, is_used, ended_at, used_until, used_one: None, earlier: Vec::new() }
     }
 
     fn is_as_before(&self, run: &Comparable) -> bool {
-        (self.has_vector, self.is_used) == (run.has_vector, run.is_used)
+        (self.has_vector, self.is_used, self.used_until) == (run.has_vector, run.is_used, run.used_until)
     }
 
     fn is_like(&self, vector: Option<&[f32]>, other: &Self, other_vector: Option<&[f32]>) -> bool {
@@ -219,7 +223,12 @@ impl Compared {
             }
             if known[one].used_one.is_none() {
                 let mut others = used.iter().filter(|other| is_new[one] || is_new[**other]);
-                known[one].used_one = others.find(|other| are_alike(&known, one, **other)).map(|other| ids[*other]);
+                known[one].used_one = others
+                    .find(|other| {
+                        known[**other].used_until.is_none_or(|until| known[one].ended_at <= until)
+                            && are_alike(&known, one, **other)
+                    })
+                    .map(|other| ids[*other]);
             }
         }
 
@@ -260,8 +269,6 @@ impl Compared {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use time::OffsetDateTime;
-
     use super::*;
 
     /// Always the same numbers.
@@ -282,6 +289,7 @@ mod tests {
             ended_at: OffsetDateTime::UNIX_EPOCH,
             has_vector,
             is_used: false,
+            used_until: None,
         };
         let runs = |has_vector| {
             let aims = [(3, "Water the tomatoes"), (2, "Prune the roses"), (1, "Feed the giraffes")];
@@ -344,6 +352,7 @@ mod tests {
                                 ended_at: OffsetDateTime::UNIX_EPOCH,
                                 has_vector: false,
                                 is_used: false,
+                                used_until: None,
                             });
                         }
                     }

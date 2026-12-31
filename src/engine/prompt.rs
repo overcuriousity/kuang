@@ -68,6 +68,8 @@ pub struct Prompts {
     pub draft: String,
     /// For the loop that gives a task another text. The whole system prompt.
     pub task_rewrite: String,
+    /// How a skill is revised.
+    pub revise: String,
     /// By the tool whose calls they are for.
     translations: Vec<(&'static str, String)>,
     seeds: Vec<(&'static str, String)>,
@@ -108,6 +110,7 @@ impl Prompts {
         let merge = read(&dir.join("merge.txt"), include_str!("../../prompts/merge.txt"))?;
         let draft = read(&dir.join("draft.txt"), include_str!("../../prompts/draft.txt"))?;
         let task_rewrite = read(&dir.join("task_rewrite.txt"), include_str!("../../prompts/task_rewrite.txt"))?;
+        let revise = read(&dir.join("revise.txt"), include_str!("../../prompts/revise.txt"))?;
 
         let places = [
             (ARGUMENTS, "the arguments of the tool belong"),
@@ -131,7 +134,7 @@ impl Prompts {
                 Ok((*language, text))
             })
             .collect::<Result<_, Error>>()?;
-        Ok(Self { base, worker, compaction, harvest, merge, draft, task_rewrite, translations, seeds })
+        Ok(Self { base, worker, compaction, harvest, merge, draft, task_rewrite, revise, translations, seeds })
     }
 
     pub fn system(

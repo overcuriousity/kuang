@@ -164,20 +164,77 @@ pub(crate) fn experience(
     let known = known.into_iter().map(|line| Entry { line: format!("- {}", flat(&line)), output: None }).collect();
     let mut parts = vec![Part { label: "the skills that are there".to_owned(), body: Body::Listed(known, None) }];
     for (number, (aim, calls)) in (1..).zip(runs) {
-        let calls = calls.iter().map(|call| {
-            // All of them and not only the main one, because how to make such a call is what is to be learned.
-            let arguments = flat(&redactor.clean(&call.input.to_string()));
-            let arguments = without_marks(&cut(&arguments, ARGUMENT_CHARS));
-            let entry = entry(call, true, redactor);
-            Entry { line: format!("- {}: {} {arguments}", how(call), redactor.clean(&call.name)), ..entry }
-        });
         parts.extend([
             Part { label: format!("what run {number} was for"), body: Body::Written(redactor.clean(aim)) },
-            Part { label: format!("the tool calls of run {number}"), body: Body::Listed(calls.collect(), None) },
+            Part { label: format!("the tool calls of run {number}"), body: with_arguments(calls, redactor) },
         ]);
     }
     parts.push(Part { label: "what to answer".to_owned(), body: Body::Written(asked.to_owned()) });
     Evidence(parts)
+}
+
+/// For who is to learn how such calls are made.
+fn with_arguments(calls: &[Call], redactor: &Redactor) -> Body {
+    let calls = calls.iter().map(|call| {
+        // All of them and not only the main one, because how to make such a call is what is to be learned.
+        let arguments = flat(&redactor.clean(&call.input.to_string()));
+        let arguments = without_marks(&cut(&arguments, ARGUMENT_CHARS));
+        let entry = entry(call, true, redactor);
+        Entry { line: format!("- {}: {} {arguments}", how(call), redactor.clean(&call.name)), ..entry }
+    });
+    Body::Listed(calls.collect(), None)
+}
+
+/// A piece of work that was done with a skill.
+pub(crate) struct Worked {
+    pub(crate) aim: String,
+    pub(crate) calls: Vec<Call>,
+    pub(crate) answer: String,
+    pub(crate) has_failed: bool,
+    /// As far as it is known.
+    pub(crate) why: String,
+    /// The source, if something from outside was in view.
+    pub(crate) outside: Option<String>,
+}
+
+/// What a model is given that is to revise a skill. `source` is there if that may say what a text from outside wants. As
+/// with [`experience`], no judge is given this.
+pub(crate) fn revising(
+    skill: &str,
+    source: Option<&str>,
+    runs: &[Worked],
+    asked: &str,
+    redactor: &Redactor,
+) -> Evidence {
+    // Written by a model that may have read it there.
+    let written = |text: &str, source: Option<&str>| {
+        let text = redactor.clean(text);
+        match source {
+            Some(source) => Body::Marked(marked(source, &text)),
+            None => Body::Written(text),
+        }
+    };
+    let mut parts = vec![Part { label: "the skill".to_owned(), body: written(skill, source) }];
+    for (number, run) in (1..).zip(runs) {
+        let ended = if run.has_failed { "It failed." } else { "It succeeded." };
+        let ended = if run.why.is_empty() { ended.to_owned() } else { format!("{ended}\n{}", run.why) };
+        let source = run.outside.as_deref();
+        parts.extend([
+            Part { label: format!("what run {number} was for"), body: Body::Written(redactor.clean(&run.aim)) },
+            Part { label: format!("the tool calls of run {number}"), body: with_arguments(&run.calls, redactor) },
+            Part { label: format!("the answer of run {number}"), body: written(&run.answer, source) },
+            Part { label: format!("how run {number} ended"), body: written(&ended, source) },
+        ]);
+    }
+    parts.push(Part { label: "what to answer".to_owned(), body: Body::Written(asked.to_owned()) });
+    Evidence(parts)
+}
+
+/// What [`used`] gives, with why the work was not good enough as far as that is known.
+pub(crate) fn reasoned(used: &str, why: &str, redactor: &Redactor) -> String {
+    const WHY: usize = 1_500;
+    let why = if why.is_empty() { "Nobody has said." } else { why };
+    format!("{used}\n\nWhy it was not good enough:\n{}", Body::Written(redactor.clean(why)).render(WHY))
 }
 
 /// What a judge is given that says whether a skill is to be drafted from a piece of work. In the form of the examples in

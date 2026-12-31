@@ -11,17 +11,19 @@ use super::odds::{Counts, Rates, below, line_seen};
 pub enum Act {
     /// Takes a memory out of use.
     Retire,
-    /// Puts another version of a skill in use: an earlier one that is better, or else a revision.
+    /// Puts another version of a skill in use that is there already.
     Replace,
     /// Asks for more certainty before something is saved from a source.
     Stricter,
     /// Takes one step of that back.
     Looser,
-    /// Leaves a task as it is for now.
+    /// Leaves a task or a skill as it is for now.
     Continue,
-    /// Gives a task another text.
+    /// Gives a task or a skill another text.
     Rewrite,
     Pause,
+    /// Takes a skill out of use until there is another version.
+    Suspend,
 }
 
 /// What a rule was asked with and how certain that makes it, as it is saved with the act.
@@ -77,8 +79,11 @@ pub const SKILL_FAILS: Rule =
 /// How certain it must be that an earlier version of a skill is better before it is used again.
 pub const SKILL_EARLIER_CERTAINTY: f64 = 0.8;
 
-/// After so many failed revisions a skill is suspended.
+/// After so many revisions that did not help, or that were of no use, a skill is suspended.
 pub const SKILL_FAILED_REVISIONS: u32 = 2;
+
+/// A revision is written from so many failed runs, drawn by chance.
+pub const SKILL_FAILED_SHOWN: usize = 2;
 
 /// How certain it must be that runs with something from a source do worse, or better, than runs from which it was
 /// withheld, before the threshold for saving from that source moves.

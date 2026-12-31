@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO effects (run_id, kind, item, relied, misled, judge) VALUES (?, 'skill', ?, 1, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "e6d10cc7f578d2f4a4c4aad6600c333f4b19aee64bc256337d7157cf84382e8d"
+}

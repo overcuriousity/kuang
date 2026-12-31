@@ -528,7 +528,7 @@ async fn undone_before(db: &mut SqliteConnection, change: i64) -> Result<Option<
     })
 }
 
-async fn last_change(db: &mut SqliteConnection, kind: Kind, item: i64) -> Result<Option<i64>, Error> {
+pub(super) async fn last_change(db: &mut SqliteConnection, kind: Kind, item: i64) -> Result<Option<i64>, Error> {
     Ok(sqlx::query_scalar!(
         r#"SELECT MAX(change_id) AS "last?: i64" FROM changed WHERE kind = ? AND item = ?"#,
         kind,

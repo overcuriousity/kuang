@@ -20,8 +20,10 @@ use super::unjudged::{Unjudged, UnjudgedParts};
 use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
 use crate::error::Error;
+use crate::evolution::causes::{CauseParts, Causes};
 use crate::evolution::effects::{EffectParts, Effects};
 use crate::evolution::loops::memories::{Memories, Sources};
+use crate::evolution::loops::skills::{Skills, SkillsParts};
 use crate::evolution::loops::tasks::{Tasks, TasksParts};
 use crate::evolution::verdicts::{VerdictParts, Verdicts};
 use crate::llm::LlmError;
@@ -174,6 +176,16 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
         if settings.decision.as_ref().is_some_and(|decision| decision.active) {
             jobs.push(boxed(Sources::new(store.clone())));
         }
+    }
+    if settings.evolution.enabled && settings.skills.enabled {
+        let (store, decider, redactor) = (store.clone(), parts.decider.clone(), parts.redactor.clone());
+        let owner = settings.owner.trim().to_owned();
+        if settings.checks.afterwards {
+            let (store, decider, redactor) = (store.clone(), decider.clone(), redactor.clone());
+            jobs.push(boxed(Causes::new(CauseParts { store, decider, redactor, owner: owner.clone() })));
+        }
+        let (backends, prompt) = (parts.remembering.clone(), parts.prompts.revise.clone());
+        jobs.push(boxed(Skills::new(SkillsParts { store, owner, decider, backends, prompt, redactor })));
     }
     if settings.evolution.enabled {
         jobs.push(boxed(Tasks::new(TasksParts {
