@@ -20,6 +20,7 @@ use super::unjudged::{Unjudged, UnjudgedParts};
 use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
 use crate::error::Error;
+use crate::evolution::cases::{CaseParts, Cases};
 use crate::evolution::causes::{CauseParts, Causes};
 use crate::evolution::effects::{EffectParts, Effects};
 use crate::evolution::loops::judges::{AFTER_START, Judges, JudgesParts};
@@ -203,6 +204,16 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
         }
         let (backends, prompt) = (parts.remembering.clone(), parts.prompts.revise.clone());
         jobs.push(boxed(Skills::new(SkillsParts { store, owner, decider, backends, prompt, redactor })));
+    }
+    if settings.evolution.enabled && settings.evolution.cases && settings.checks.look_back() {
+        jobs.push(boxed(Cases::new(CaseParts {
+            store: store.clone(),
+            owner: settings.owner.trim().to_owned(),
+            workspace: parts.engine.toolbox().sandbox().workspace().to_owned(),
+            backends: parts.remembering.clone(),
+            prompt: parts.prompts.case.clone(),
+            redactor: parts.redactor.clone(),
+        })));
     }
     if settings.evolution.enabled {
         jobs.push(boxed(Tasks::new(TasksParts {

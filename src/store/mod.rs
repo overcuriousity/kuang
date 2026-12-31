@@ -2,6 +2,7 @@
 
 mod acts;
 mod asked;
+pub mod cases;
 pub mod changes;
 mod chats;
 mod checks;

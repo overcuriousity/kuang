@@ -202,7 +202,8 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
             break;
         }
         let measured = match bench.measure(&specs[*task], &variants[*variant], &stopping).await {
-            Ok(Outcome::Measured(measured)) => measured,
+            // Only a case is judged.
+            Ok(Outcome::Measured(measured) | Outcome::Judged(measured, _)) => measured,
             Ok(Outcome::Hopeless(why)) => {
                 ended_early = Some(why);
                 continue;

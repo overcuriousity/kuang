@@ -9,6 +9,9 @@ use super::{CANCELLED, MAX_CHARS, ToolOutput, Toolbox, shorten, text_arg};
 use crate::sandbox::{Finished, Op, policy};
 
 const MAX_READ: u64 = 8 * 1024 * 1024;
+const SHORTENED: &str = "\n[This text is shortened; do not write it back to the file.";
+const CUT: &str = "\n[This file is larger than 8 MiB; what comes after that is not shown.]";
+const EMPTY: &str = "[This file is empty.]";
 pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Toolbox {
@@ -35,7 +38,7 @@ impl Toolbox {
         }
         let mut text = shorten(&content, MAX_CHARS);
         if text != content {
-            text.push_str("\n[This text is shortened; do not write it back to the file.");
+            text.push_str(SHORTENED);
             if self.defs.iter().any(|def| def.name == "execute_shell") {
                 // The first line that is missing or incomplete.
                 let line = content.chars().take(MAX_CHARS - MAX_CHARS / 3).filter(|c| *c == '\n').count() + 1;
@@ -47,10 +50,10 @@ impl Toolbox {
             text.push(']');
         }
         if done.cut {
-            text.push_str("\n[This file is larger than 8 MiB; what comes after that is not shown.]");
+            text.push_str(CUT);
         }
         if text.is_empty() {
-            text.push_str("[This file is empty.]");
+            text.push_str(EMPTY);
         }
         ToolOutput { text, ok: true, outside: !clean, file: None }
     }
@@ -118,8 +121,16 @@ enum Unresolved {
     Cancelled,
 }
 
+/// The content of the file, from what `read_file` has given. Nothing if that is not all of it.
+pub(crate) fn read_whole(output: &str) -> Option<&str> {
+    match output {
+        EMPTY => Some(""),
+        output => (!output.contains(SHORTENED) && !output.ends_with(CUT)).then_some(output),
+    }
+}
+
 /// The shell's home folder is the workspace, so `~/` means the same here.
-pub(super) fn in_workspace(path: &str) -> PathBuf {
+pub(crate) fn in_workspace(path: &str) -> PathBuf {
     match path.strip_prefix('~') {
         Some("") => PathBuf::new(),
         Some(rest) if rest.starts_with('/') => rest.trim_start_matches('/').into(),

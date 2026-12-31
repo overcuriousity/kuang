@@ -41,7 +41,7 @@ use crate::tools::defs::{APPEND_MEMORY, RECALL, SEND_FILE, SKILL, TASK, ToolDef,
 use crate::tools::redact::Redactor;
 use crate::tools::web::Web;
 
-pub(crate) use files::sha256;
+pub(crate) use files::{in_workspace, read_whole, sha256};
 pub use web::is_public;
 
 const MAX_CHARS: usize = 30_000;

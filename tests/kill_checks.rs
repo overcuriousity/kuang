@@ -380,11 +380,9 @@ async fn asked_afterwards(kill: Option<Duration>) -> (Duration, i64) {
     let pool = database(&server.file(), true).await;
     assert_at_rest(&pool, &about).await;
     let asked = "SELECT topic || ' ' || run_id || ' ' || tries FROM asked_runs ORDER BY topic, run_id";
-    assert_eq!(
-        texts(&pool, asked).await,
-        ["answered 1 1", "answered 2 1", "follow_up 1 1", "used 1 1", "used 2 1"],
-        "{about}"
-    );
+    // Nobody knows yet how good the judge is that has confirmed them, so no case is made of them.
+    let expected = ["answered 1 1", "answered 2 1", "case 1 0", "case 2 0", "follow_up 1 1", "used 1 1", "used 2 1"];
+    assert_eq!(texts(&pool, asked).await, expected, "{about}");
     let effects = "SELECT run_id || ' ' || item || ' ' || relied || ' ' || misled FROM effects ORDER BY run_id";
     assert_eq!(texts(&pool, effects).await, ["1 1 1 0", "2 1 1 0"], "{about}");
     assert_eq!(numbers(&pool, "SELECT COUNT(*) FROM decisions").await, [3], "{about}");
@@ -404,6 +402,61 @@ async fn what_is_asked_about_past_runs_survives_a_kill_at_any_moment() {
     let found: BTreeSet<i64> = kills.buffer_unordered(ABREAST).collect().await;
     assert!(found.iter().any(|done| *done < 4), "no kill came long before the end: {found:?}");
     assert!(found.len() > 1, "all kills came at the same place: {found:?}");
+}
+
+/// The time from the word of the owner until there is a case, and whether it was there at the kill.
+async fn made_a_case(kill: Option<Duration>) -> (Duration, bool) {
+    let model = ModelServer::start().await;
+    model.follow(|request| {
+        if !request["response_format"].is_null() {
+            let expect = json!({"expect": [{"answer_contains": {"any_of": ["ten"], "ignore_case": true}}]});
+            return (Duration::from_millis(100), Reply::Text(expect.to_string()));
+        }
+        (Duration::from_millis(20), Reply::Text("At ten.".into()))
+    });
+    let server = Server::with(&model, "").await;
+    let mut first = server.start().await;
+    let thread = server.ask("threads", Some(json!({"origin": "terminal"}))).await["id"].as_i64().unwrap();
+    server.ask(&format!("threads/{thread}/messages"), Some(json!({"text": "When does it open?"}))).await;
+    server.until("SELECT COUNT(*) FROM runs WHERE status = 'done'").await;
+    let sent = Instant::now();
+    server.ask(&format!("threads/{thread}/messages"), Some(json!({"text": "/good"}))).await;
+    let (mut was_there, mut second) = (true, None);
+    if let Some(after) = kill {
+        tokio::time::sleep_until((sent + after).into()).await;
+        first.kill().unwrap();
+        first.wait().unwrap();
+        let pool = server.left_behind(true).await;
+        let there = numbers(&pool, "SELECT COUNT(*) FROM cases").await;
+        let done = numbers(&pool, "SELECT COUNT(*) FROM asked_runs WHERE topic = 'case' AND done").await;
+        assert_eq!(there, done, "{kill:?}: half done");
+        was_there = there == [1];
+        pool.close().await;
+        second = Some(server.start().await);
+    }
+    server.until("SELECT COUNT(*) FROM cases").await;
+    let took = sent.elapsed();
+    // Time for one more, if there were one.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pool = database(&server.file(), true).await;
+    assert_at_rest(&pool, &format!("{kill:?}")).await;
+    let cases = "SELECT run_id || ' ' || judged || ' ' || state || ' ' || (spec ->> '$.messages[0]') FROM cases";
+    assert_eq!(texts(&pool, cases).await, ["1 0 active When does it open?"], "{kill:?}");
+    let asked = "SELECT tries || ' ' || done FROM asked_runs WHERE topic = 'case'";
+    assert_eq!(texts(&pool, asked).await, ["1 1"], "{kill:?}");
+    pool.close().await;
+    drop(second);
+    (took, was_there)
+}
+
+#[tokio::test]
+async fn a_case_is_made_once_whenever_the_server_is_killed() {
+    const KILLS: u32 = 12;
+    let whole = made_a_case(None).await.0;
+    let kills = futures_util::stream::iter((0..KILLS).map(|n| whole * (2 * n + 1) / (2 * KILLS)));
+    let kills = kills.map(|after| async move { made_a_case(Some(after)).await.1 });
+    let found: Vec<bool> = kills.buffer_unordered(ABREAST).collect().await;
+    assert!(found.contains(&false), "no kill came before the case: {found:?}");
 }
 
 /// When a server is killed that was asked to stop a run during its check.

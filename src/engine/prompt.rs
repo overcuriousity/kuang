@@ -70,6 +70,8 @@ pub struct Prompts {
     pub task_rewrite: String,
     /// How a skill is revised.
     pub revise: String,
+    /// For the job that makes test cases of confirmed runs. The whole system prompt.
+    pub case: String,
     /// By the tool whose calls they are for.
     translations: Vec<(&'static str, String)>,
     seeds: Vec<(&'static str, String)>,
@@ -111,6 +113,7 @@ impl Prompts {
         let draft = read(&dir.join("draft.txt"), include_str!("../../prompts/draft.txt"))?;
         let task_rewrite = read(&dir.join("task_rewrite.txt"), include_str!("../../prompts/task_rewrite.txt"))?;
         let revise = read(&dir.join("revise.txt"), include_str!("../../prompts/revise.txt"))?;
+        let case = read(&dir.join("case.txt"), include_str!("../../prompts/case.txt"))?;
 
         let places = [
             (ARGUMENTS, "the arguments of the tool belong"),
@@ -134,7 +137,7 @@ impl Prompts {
                 Ok((*language, text))
             })
             .collect::<Result<_, Error>>()?;
-        Ok(Self { base, worker, compaction, harvest, merge, draft, task_rewrite, revise, translations, seeds })
+        Ok(Self { base, worker, compaction, harvest, merge, draft, task_rewrite, revise, case, translations, seeds })
     }
 
     pub fn system(

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO cases (run_id, spec, judged, sealed, state, created_at)\n                 SELECT id, ?2, ?3, 0, 'active', ?4 FROM confirmed_runs\n                 WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = ?1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "e2b97633cf65f846e7d269a62a74199981642a3c6b71106b6b0afd5b078def05"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR IGNORE INTO case_database (id) VALUES (1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "925ab1a4992996869f7e1e9b3532b90c016d0e6f7d833575e9f3159609e7e784"
+}

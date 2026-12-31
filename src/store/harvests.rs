@@ -124,6 +124,7 @@ impl Store {
                  ON h.id = (SELECT MAX(id) FROM harvests WHERE thread_id = t.id AND status <> 'trying')
                LEFT JOIN messages l ON l.id = h.last_message
                WHERE t.origin <> 'worker' AND u.username = ? COLLATE NOCASE
+                 AND NOT EXISTS (SELECT 1 FROM runs WHERE thread_id = t.id AND for_case)
                  AND (h.chars_read IS NOT NULL OR EXISTS (
                    SELECT 1 FROM messages m WHERE m.thread_id = t.id AND NOT m.hidden AND m.role <> 'tool'
                    AND m.tool_calls IS NULL AND m.run_id = l.run_id AND m.id > l.id) OR EXISTS (

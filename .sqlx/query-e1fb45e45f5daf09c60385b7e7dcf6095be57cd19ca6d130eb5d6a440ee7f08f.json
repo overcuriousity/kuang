@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE cases SET sealed = id % ? = 0 WHERE run_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "e1fb45e45f5daf09c60385b7e7dcf6095be57cd19ca6d130eb5d6a440ee7f08f"
+}

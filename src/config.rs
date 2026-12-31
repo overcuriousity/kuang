@@ -430,6 +430,8 @@ pub struct Evolution {
     pub enabled: bool,
     /// Only tests, and work that is itself measured, take another value.
     pub leave_out: LeaveOut,
+    /// Whether confirmed work becomes test cases.
+    pub cases: bool,
 }
 
 /// How probable it is that something that a prompt would get is left out of it, to see what that changes.
@@ -458,7 +460,7 @@ impl Evolution {
 
 impl Default for Evolution {
     fn default() -> Self {
-        Self { enabled: true, leave_out: LeaveOut { each: 0.1, source: 0.05 } }
+        Self { enabled: true, leave_out: LeaveOut { each: 0.1, source: 0.05 }, cases: true }
     }
 }
 

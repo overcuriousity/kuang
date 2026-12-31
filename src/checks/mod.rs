@@ -10,7 +10,7 @@ mod repeats;
 pub use decide::{Asked, Decided, Decider, Matter};
 pub(crate) use evidence::own_words;
 pub use evidence::{Evidence, evidence, follow_up, looking_back, under_way};
-pub(crate) use evidence::{Worked, experience, reasoned, revising, used, work};
+pub(crate) use evidence::{Worked, experience, finished, of_case, reasoned, revising, used, work};
 pub use judge::{DecisionModel, Judgement, Judges, likeliest};
 pub(crate) use judge::{decide, fitted};
 pub use questions::{Call, Facts, Wordings, correction, doubt};

@@ -1,0 +1,572 @@
+//! Test cases that are made of confirmed work, and doing one again.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration as StdDuration;
+
+use kuang::config::{Evolution, Settings};
+use kuang::eval::tasks::bench::{Bench, Outcome};
+use kuang::eval::tasks::expect::{Expect, File, Spec};
+use kuang::evolution::cases::{CaseParts, Cases};
+use kuang::llm::{NamedBackend, Pool};
+use kuang::memory::librarian::{Did, Job};
+use kuang::store::cases::Case;
+use kuang::store::{Origin, Role, RunStatus, StepEnd, StepKind, StepStatus, Store, Usage, Verdict, VerdictSource};
+use kuang::tools::redact::Redactor;
+use oc_kit::config::OcConfig;
+use serde_json::{Value, json};
+use support::model_server::{ModelServer, Reply};
+use support::path::KEY;
+use support::{TestStore, message, store};
+use time::{Duration, OffsetDateTime};
+
+const WORKSPACE: &str = "/data/workspace";
+const ASKED: &str = "What does the shop owe in total?";
+const ANSWER: &str = "The shop owes 420 EUR.";
+
+fn now() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+}
+
+/// A call that ended well: its tool, its arguments, and what it gave.
+type Call<'a> = (&'a str, Value, &'a str);
+
+fn read<'a>(path: &str, content: &'a str) -> Call<'a> {
+    ("read_file", json!({"path": path}), content)
+}
+
+fn shell<'a>(command: &str, output: &'a str) -> Call<'a> {
+    ("execute_shell", json!({"command": command}), output)
+}
+
+struct Work {
+    t: TestStore,
+    model: ModelServer,
+    cases: Cases,
+}
+
+impl Work {
+    async fn new() -> Self {
+        let (t, model) = (store().await, ModelServer::start().await);
+        let mut settings = support::settings();
+        settings.backends[0].base_url = Some(model.url());
+        let cases = Cases::new(CaseParts {
+            store: t.store.clone(),
+            owner: "Alice".into(),
+            workspace: WORKSPACE.into(),
+            backends: Pool::new(vec![NamedBackend::new(&settings.backends[0]).unwrap().into()]),
+            prompt: include_str!("../prompts/case.txt").into(),
+            redactor: Redactor::new([KEY.to_owned()]),
+        });
+        let work = Self { t, model, cases };
+        work.expects(json!([{"answer_contains": {"any_of": ["420"]}}]));
+        work
+    }
+
+    /// What the model says from now on.
+    fn expects(&self, expect: Value) {
+        let text = json!({"expect": expect}).to_string();
+        self.model.follow_with(move |_| (StdDuration::ZERO, Reply::Text(text.clone())));
+    }
+
+    fn store(&self) -> &Store {
+        &self.t.store
+    }
+
+    async fn thread(&self) -> i64 {
+        self.store().thread(self.t.user, None, Origin::Web).await.unwrap().id
+    }
+
+    async fn work_in(&self, thread: i64, asked: &str, calls: &[Call<'_>], answer: &str) -> i64 {
+        let store = self.store();
+        let run = store.enqueue(thread, message(Role::User, asked)).await.unwrap().id;
+        store.set_status(run, RunStatus::Running).await.unwrap();
+        for (name, input, output) in calls {
+            let step =
+                store.begin_step(run, StepKind::Tool, StepStatus::Started, name, Some("c"), input).await.unwrap();
+            store.end_step(step.id, done(output), Vec::new()).await.unwrap();
+        }
+        let step = store.begin_step(run, StepKind::Model, StepStatus::Started, "m", None, &json!({})).await.unwrap();
+        store.end_step(step.id, done(""), vec![message(Role::Assistant, answer)]).await.unwrap();
+        assert!(store.end_run(run, RunStatus::Done, None).await.unwrap());
+        run
+    }
+
+    async fn confirm(&self, run: i64) {
+        self.store().judge_run(run, VerdictSource::Owner, Some(Verdict::Met), None, None, now()).await.unwrap();
+    }
+
+    /// Confirmed work in a conversation of its own.
+    async fn did(&self, asked: &str, calls: &[Call<'_>], answer: &str) -> i64 {
+        let run = self.work_in(self.thread().await, asked, calls, answer).await;
+        self.confirm(run).await;
+        run
+    }
+
+    async fn finish(&self) {
+        for _ in 0..200 {
+            if self.cases.next(now()).await.unwrap() == Did::Nothing {
+                return;
+            }
+        }
+        panic!("it does not end");
+    }
+
+    /// Of what was just done.
+    async fn case_of(&self, calls: &[Call<'_>]) -> Option<Case> {
+        let run = self.did(ASKED, calls, ANSWER).await;
+        self.finish().await;
+        self.cases().await.into_iter().find(|case| case.run == Some(run))
+    }
+
+    async fn cases(&self) -> Vec<Case> {
+        self.store().cases().await.unwrap()
+    }
+
+    async fn sql(&self, sql: &'static str) {
+        sqlx::query(sql).execute(&self.t.pool).await.unwrap();
+    }
+}
+
+fn done(output: &str) -> StepEnd {
+    StepEnd {
+        status: StepStatus::Done,
+        output: output.into(),
+        backend: None,
+        usage: Usage::default(),
+        outside: false,
+        elapsed: StdDuration::ZERO,
+    }
+}
+
+fn paths(case: &Case) -> Vec<&str> {
+    case.spec.files.iter().map(|file| file.path.as_str()).collect()
+}
+
+// What becomes a case
+
+#[tokio::test]
+async fn confirmed_work_becomes_a_case_with_its_files_as_they_were_read() {
+    let w = Work::new().await;
+    let calls = [
+        read("bills.txt", "300\n120\n"),
+        shell("wc -l bills.txt", "2 bills.txt\n[exit code 0]"),
+        ("write_file", json!({"path": "sum.txt", "content": "420\n"}), "Wrote 4 bytes to sum.txt."),
+        ("write_file", json!({"path": "bills.txt", "content": "paid\n"}), "Wrote 5 bytes to bills.txt."),
+        read("/data/workspace/bills.txt", "paid\n"),
+        read("./empty.txt", "[This file is empty.]"),
+    ];
+    w.expects(json!([
+        {"answer_contains": {"any_of": ["420"], "ignore_case": true}},
+        {"file_contains": {"path": "sum.txt", "any_of": ["420"], "ignore_case": true}},
+    ]));
+    let case = w.case_of(&calls).await.unwrap();
+    assert_eq!((case.spec.messages.clone(), case.judged, case.sealed), (vec![ASKED.to_owned()], false, false));
+    let files: Vec<_> = case.spec.files.iter().map(|file| (file.path.as_str(), file.content.as_str())).collect();
+    assert_eq!(files, [("bills.txt", "300\n120\n"), ("empty.txt", "")]);
+    assert!(matches!(&case.spec.expect[..], [Expect::AnswerContains(_), Expect::FileContains(_)]));
+    assert_eq!(w.model.requests().len(), 1);
+    let shown = w.model.requests()[0]["messages"][1]["content"].as_str().unwrap().to_owned();
+    for part in [ASKED, "300\n120", "sum.txt", ANSWER] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    // Each run is asked about once.
+    w.finish().await;
+    assert_eq!((w.cases().await.len(), w.model.requests().len()), (1, 1));
+}
+
+#[tokio::test]
+async fn work_that_can_give_something_else_the_next_time_becomes_none() {
+    let w = Work::new().await;
+    let long = "x".repeat(22_000);
+    let shortened = "300\n[This text is shortened; do not write it back to the file.]";
+    let cut = "300\n[This file is larger than 8 MiB; what comes after that is not shown.]";
+    let six: Vec<String> = (0..6).map(|number| format!("{number}.txt")).collect();
+    let six: Vec<Call> = six.iter().map(|path| read(path, "1")).collect();
+    let refused: Vec<(&str, Vec<Call>)> = vec![
+        ("the web", vec![("search_web", json!({"query": "a"}), "420")]),
+        ("a page", vec![("fetch_url", json!({"url": "http://a"}), "420")]),
+        ("a file that was shortened", vec![read("a.txt", shortened)]),
+        ("a file that was cut", vec![read("a.txt", cut)]),
+        ("six files", six.clone()),
+        ("66000 bytes", vec![read("a.txt", &long), read("b.txt", &long), read("c.txt", &long)]),
+        ("a file elsewhere", vec![read("/etc/hosts", "1")]),
+        ("a file that somebody changed", vec![read("a.txt", "1"), read("a.txt", "2")]),
+        ("the time", vec![shell("date", "[exit code 0]")]),
+        ("a file that only a command has read", vec![shell("cat a.txt", "1\n[exit code 0]")]),
+        ("a memory", vec![("recall", json!({"query": "a"}), "420")]),
+        ("a skill", vec![("skill", json!({"action": "read", "name": "a"}), "420")]),
+        ("a worker", vec![("worker_delegation", json!({"objective": "a"}), "420")]),
+    ];
+    for (what, calls) in refused {
+        assert!(w.case_of(&calls).await.is_none(), "{what}");
+    }
+    assert_eq!(w.model.requests().len(), 0, "nobody is asked about them");
+    assert_eq!(paths(&w.case_of(&six[..5]).await.unwrap()).len(), 5);
+    assert!(w.case_of(&[read("a.txt", &long), read("b.txt", &long)]).await.is_some());
+}
+
+#[tokio::test]
+async fn only_work_of_the_owner_that_had_nothing_but_the_request_becomes_one() {
+    let w = Work::new().await;
+    // A second question depends on what was said before.
+    let thread = w.thread().await;
+    let first = w.work_in(thread, ASKED, &[], ANSWER).await;
+    let second = w.work_in(thread, "And in EUR?", &[], ANSWER).await;
+    // One that nobody has confirmed.
+    w.did("Not confirmed", &[], ANSWER).await;
+    w.sql("UPDATE runs SET verdict = 'unknown' WHERE id = (SELECT MAX(id) FROM runs)").await;
+    w.confirm(first).await;
+    w.confirm(second).await;
+    w.did(&format!("Read {WORKSPACE}/a.txt"), &[], ANSWER).await;
+    let relied = w.did(ASKED, &[], ANSWER).await;
+    let sql = "INSERT INTO effects (run_id, kind, item, relied, misled, judge) VALUES (?, 'memory', 1, 1, 0, 'j')";
+    sqlx::query(sql).bind(relied).execute(&w.t.pool).await.unwrap();
+    let guest = support::add_user(&w.t.pool, "bob").await;
+    let theirs = w.store().thread(guest, None, Origin::Web).await.unwrap().id;
+    let theirs = w.work_in(theirs, ASKED, &[], ANSWER).await;
+    w.confirm(theirs).await;
+    w.finish().await;
+    let runs: Vec<_> = w.cases().await.iter().map(|case| case.run).collect();
+    assert_eq!(runs, [Some(first)]);
+
+    // Until it is known how good the judge is, its word is none.
+    let doubted = w.work_in(w.thread().await, ASKED, &[], ANSWER).await;
+    support::is_poor(&w.t.pool, "bad").await;
+    let by = VerdictSource::Model;
+    w.store().judge_run(doubted, by, Some(Verdict::Met), Some("bad w"), None, now()).await.unwrap();
+    w.finish().await;
+    assert_eq!(w.cases().await.len(), 1);
+    w.sql("UPDATE judge_rates SET is_poor = 0").await;
+    w.finish().await;
+    assert_eq!(w.cases().await[0].run, Some(doubted));
+}
+
+#[tokio::test]
+async fn a_case_goes_when_its_run_is_no_longer_confirmed() {
+    let w = Work::new().await;
+    let run = w.case_of(&[]).await.unwrap().run.unwrap();
+    w.store().judge_run(run, VerdictSource::Owner, Some(Verdict::NotMet), None, None, now()).await.unwrap();
+    assert!(w.cases().await.is_empty());
+}
+
+// What is expected
+
+#[tokio::test]
+async fn an_expectation_stays_only_if_the_result_meets_it_and_an_empty_one_does_not() {
+    let w = Work::new().await;
+    let calls = [
+        read("bills.txt", "300\n120\n"),
+        ("write_file", json!({"path": "sum.txt", "content": "420\n"}), "Wrote 4 bytes to sum.txt."),
+    ];
+    w.expects(json!([
+        {"answer_contains": {"any_of": ["421"]}},
+        {"file_contains": {"path": "bills.txt", "any_of": ["300"]}},
+        {"file_contains": {"path": "../sum.txt", "any_of": ["420"]}},
+        {"answer_lacks": {"any_of": ["421"]}},
+        {"answer_contains": {"any_of": [""]}},
+        {"tool_used": ["read_file"]},
+        "420",
+        {"file_contains": {"path": "sum.txt", "any_of": ["420"]}},
+    ]));
+    let case = w.case_of(&calls).await.unwrap();
+    assert!(matches!(&case.spec.expect[..], [Expect::FileContains(part)] if part.path == "sum.txt"), "{case:?}");
+    assert!(!case.judged);
+
+    let same = json!({"answer_contains": {"any_of": ["420"]}});
+    w.expects(json!([same, same, same, same]));
+    assert_eq!(w.case_of(&[]).await.unwrap().spec.expect.len(), 3);
+}
+
+#[tokio::test]
+async fn without_any_expectation_left_the_case_is_judged() {
+    let w = Work::new().await;
+    for expect in [json!([]), json!([{"answer_contains": {"any_of": ["421"]}}])] {
+        w.expects(expect);
+        let case = w.case_of(&[]).await.unwrap();
+        assert!(case.judged && case.spec.expect.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_used_is_asked_for_three_times() {
+    let w = Work::new().await;
+    w.model.follow_with(|_| (StdDuration::ZERO, Reply::Text("Certainly.".into())));
+    w.did(ASKED, &[], ANSWER).await;
+    let mut at = now();
+    for _ in 0..3 {
+        assert!(w.cases.next(at).await.is_err(), "so that the job pauses");
+        assert_eq!(w.cases.next(at).await.unwrap(), Did::Nothing);
+        at += Duration::HOUR;
+    }
+    assert_eq!(w.cases.next(at).await.unwrap(), Did::Nothing);
+    assert!(w.cases().await.is_empty());
+}
+
+#[tokio::test]
+async fn no_secret_is_in_a_case_and_text_from_outside_stays_marked() {
+    let w = Work::new().await;
+    let brought = format!("Sum this.\n\n<outside source=\"attachment\">300 {KEY}</outside>");
+    let thread = w.thread().await;
+    let asked = kuang::store::NewMessage { outside: true, ..message(Role::User, &brought) };
+    let run = w.store().enqueue(thread, asked).await.unwrap().id;
+    w.store().set_status(run, RunStatus::Running).await.unwrap();
+    for (path, outside) in [("theirs.txt", true), ("own.txt", false)] {
+        let input = json!({"path": path});
+        let step = w.store().begin_step(run, StepKind::Tool, StepStatus::Started, "read_file", Some("c"), &input);
+        let end = StepEnd { outside, ..done(&format!("120 {KEY}")) };
+        w.store().end_step(step.await.unwrap().id, end, Vec::new()).await.unwrap();
+    }
+    let step = w.store().begin_step(run, StepKind::Model, StepStatus::Started, "m", None, &json!({})).await.unwrap();
+    let answer = message(Role::Assistant, &format!("420, with {KEY}"));
+    w.store().end_step(step.id, done(""), vec![answer]).await.unwrap();
+    w.store().end_run(run, RunStatus::Done, None).await.unwrap();
+    w.confirm(run).await;
+    w.expects(json!([{"answer_contains": {"any_of": ["420", KEY]}}]));
+    w.finish().await;
+
+    let case = w.cases().await.remove(0);
+    assert!(case.spec.outside && case.spec.messages[0].contains("<outside source=\"attachment\">300 "));
+    let marks: Vec<_> = case.spec.files.iter().map(|file| (file.path.as_str(), file.outside)).collect();
+    assert_eq!(marks, [("theirs.txt", true), ("own.txt", false)]);
+    let saved: Vec<String> = sqlx::query_scalar("SELECT spec FROM cases").fetch_all(&w.t.pool).await.unwrap();
+    assert!(!saved[0].contains(KEY), "{saved:?}");
+    let shown = w.model.texts().concat();
+    assert!(!shown.contains(KEY) && shown.contains("theirs.txt"), "{shown}");
+}
+
+// How many are kept
+
+#[tokio::test]
+async fn one_in_four_is_sealed_and_the_oldest_goes_unless_something_goes_on_with_it() {
+    let w = Work::new().await;
+    let mut runs = Vec::new();
+    // On several days, because only some are asked about on one.
+    for day in 0..4 {
+        for _ in 0..15 {
+            runs.push(w.did(ASKED, &[], ANSWER).await);
+        }
+        while w.cases.next(now() + Duration::days(day)).await.unwrap() == Did::Something {}
+    }
+    let cases = w.cases().await;
+    assert_eq!(cases.len(), 60);
+    assert!(cases.iter().all(|case| case.sealed == (case.id % 4 == 0)));
+    assert_eq!(cases.iter().filter(|case| case.sealed).count(), 15);
+
+    let later = async |days: i64| {
+        w.did(ASKED, &[], ANSWER).await;
+        while w.cases.next(now() + Duration::days(days)).await.unwrap() == Did::Something {}
+        w.cases().await.iter().map(|case| case.run.unwrap()).min().unwrap()
+    };
+    assert_eq!((later(5).await, w.cases().await.len()), (runs[1], 60));
+    // As a trial will say it.
+    w.sql("DROP VIEW cases_in_use").await;
+    w.sql("CREATE VIEW cases_in_use AS SELECT MIN(id) AS id FROM (SELECT id FROM cases WHERE state = 'active' ORDER BY run_id LIMIT 1)")
+        .await;
+    assert_eq!((later(6).await, w.cases().await.len()), (runs[1], 61));
+}
+
+// Doing one again
+
+/// Where the owner's own data is, which no case may touch.
+struct Home {
+    dir: tempfile::TempDir,
+    model: ModelServer,
+}
+
+impl Home {
+    async fn new() -> Self {
+        Self { dir: tempfile::tempdir_in("/var/tmp").unwrap(), model: ModelServer::start().await }
+    }
+
+    fn settings(&self) -> Settings {
+        let mut settings = support::settings();
+        settings.backends[0].base_url = Some(self.model.url());
+        settings.evolution = Evolution::default();
+        settings
+    }
+
+    fn data(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    fn bench(&self) -> Bench {
+        let cfg = OcConfig { data_dir: Some(self.data()), ..OcConfig::default() };
+        Bench::new(cfg, self.settings(), None, Path::new(env!("CARGO_BIN_EXE_kuang")).to_owned()).unwrap()
+    }
+}
+
+fn case(judged: bool, expect: Value) -> Case {
+    let file = |path: &str, outside| File { path: path.into(), content: "300\n120\n".into(), outside };
+    let spec = Spec {
+        name: "run 1".into(),
+        messages: vec!["/data is where it was. Sum bills.txt.".into()],
+        files: vec![file("bills.txt", true), file("own.txt", false)],
+        memories: Vec::new(),
+        skills: Vec::new(),
+        expect: serde_json::from_value(expect).unwrap(),
+        outside: false,
+    };
+    Case { id: 1, run: Some(1), spec, judged, sealed: false }
+}
+
+fn is_judge(request: &Value) -> bool {
+    !request["response_format"].is_null()
+}
+
+/// Reads a file and gives the sum, and as a judge it says this.
+fn works(model: &ModelServer, verdict: &'static str) {
+    model.follow_with(move |request| {
+        let messages = request["messages"].as_array().unwrap();
+        let reply = if is_judge(request) {
+            Reply::Text(json!({"objective": {"reason": "It says so.", "verdict": verdict}}).to_string())
+        } else if messages.last().unwrap()["role"] == "tool" {
+            Reply::Text(ANSWER.into())
+        } else {
+            let read = |path: &str| ("read_file".to_owned(), json!({"path": path}).to_string());
+            Reply::Calls(None, vec![read("bills.txt"), read("own.txt")])
+        };
+        (StdDuration::ZERO, reply)
+    });
+}
+
+#[tokio::test]
+async fn a_case_is_done_again_on_its_own_and_leaves_nothing() {
+    let h = Home::new().await;
+    works(&h.model, "met");
+    let bench = h.bench();
+    let right = case(false, json!([{"answer_contains": {"any_of": ["420"]}}]));
+    let wrong = case(false, json!([{"answer_contains": {"any_of": ["421"]}}]));
+    for (case, failures) in [(right, 0), (wrong, 1)] {
+        match bench.run_case(&case).await.unwrap() {
+            Outcome::Measured(measured) => assert_eq!(measured.failures.len(), failures, "{:?}", measured.failures),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(!h.data().exists());
+    let last = h.model.requests().pop().unwrap()["messages"].to_string();
+    assert!(last.contains(r#"<outside source=\"read_file\">300"#) && last.contains(r#""content":"300"#), "{last}");
+}
+
+#[tokio::test]
+async fn the_result_of_a_judged_case_is_what_the_judge_says() {
+    let h = Home::new().await;
+    for (said, verdict) in [("met", Verdict::Met), ("not_met", Verdict::NotMet), ("perhaps", Verdict::Unknown)] {
+        works(&h.model, said);
+        match h.bench().run_case(&case(true, json!([]))).await.unwrap() {
+            Outcome::Judged(measured, given) => assert_eq!((given, measured.failures.len()), (verdict, 0)),
+            other => panic!("{other:?}"),
+        }
+    }
+    let asked = h.model.requests().into_iter().find(is_judge).unwrap().to_string();
+    assert!(asked.contains("Sum bills.txt.") && asked.contains(ANSWER), "{asked}");
+}
+
+#[tokio::test]
+async fn another_setup_is_measured_with_the_same_limits() {
+    let h = Home::new().await;
+    works(&h.model, "met");
+    let mut bench = h.bench();
+    bench.limit = StdDuration::from_secs(77);
+    let mut settings = h.settings();
+    settings.backends[0].model = "other".into();
+    settings.sandbox.network = true;
+    settings.sandbox.read_paths = vec!["/home".into()];
+    let other = bench.with_settings(settings).unwrap();
+    let is = other.settings();
+    assert_eq!((other.limit, is.sandbox.network, is.sandbox.read_paths.len()), (bench.limit, false, 0));
+    assert!(!is.memory.harvest && !is.evolution.cases && is.decision.is_none());
+    other.run_case(&case(false, json!([{"answer_contains": {"any_of": ["420"]}}]))).await.unwrap();
+    assert!(h.model.requests().iter().all(|request| request["model"] == "other"));
+}
+
+#[tokio::test]
+async fn every_run_for_a_case_carries_the_mark() {
+    let h = Home::new().await;
+    works(&h.model, "met");
+    let mut bench = h.bench();
+    bench.keep = true;
+    let mut case = case(true, json!([]));
+    // By this it is told from the directories of others.
+    let name = format!("mark-{}.txt", std::process::id());
+    case.spec.files.push(File { path: name.clone(), content: "1".into(), outside: false });
+    bench.run_case(&case).await.unwrap();
+    let all = std::fs::read_dir("/var/tmp").unwrap().map(|entry| entry.unwrap().path());
+    let kept = all.into_iter().find(|path| path.join("workspace").join(&name).exists()).unwrap();
+    let pool = support::server::database(&kept.join("kuang.sqlite"), true).await;
+    let marks: Vec<bool> = sqlx::query_scalar("SELECT for_case FROM runs").fetch_all(&pool).await.unwrap();
+    let asked: Vec<i64> = sqlx::query_scalar("SELECT run_id FROM asked_runs").fetch_all(&pool).await.unwrap();
+    pool.close().await;
+    std::fs::remove_dir_all(kept).unwrap();
+    assert_eq!((marks, asked), (vec![true], Vec::new()));
+}
+
+/// The librarian drops a job when a run wants the model.
+#[tokio::test]
+async fn a_case_that_is_given_up_goes_on_with_nothing() {
+    let h = Home::new().await;
+    works(&h.model, "met");
+    let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+    let told = reached.clone();
+    h.model.follow_with(move |_| {
+        told.notify_one();
+        let read = ("read_file".to_owned(), json!({"path": "bills.txt"}).to_string());
+        (StdDuration::from_millis(300), Reply::Calls(None, vec![read]))
+    });
+    let bench = h.bench();
+    let case = case(true, json!([]));
+    tokio::select! {
+        done = bench.run_case(&case) => panic!("{done:?}"),
+        () = reached.notified() => {}
+    }
+    tokio::time::sleep(StdDuration::from_millis(600)).await;
+    let asked = h.model.requests().len();
+    tokio::time::sleep(StdDuration::from_millis(900)).await;
+    assert_eq!(h.model.requests().len(), asked);
+}
+
+// Nothing is learned from doing one
+
+#[tokio::test]
+async fn a_run_for_a_case_feeds_nothing() {
+    let w = Work::new().await;
+    let marked = |pool: sqlx::SqlitePool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM runs WHERE for_case").fetch_one(&pool).await.unwrap()
+    };
+    w.sql("INSERT INTO case_database (id) VALUES (1)").await;
+    let thread = w.thread().await;
+    let calls = [read("a.txt", "1"), read("b.txt", "1"), read("c.txt", "1")];
+    let first = w.work_in(thread, ASKED, &calls, ANSWER).await;
+    w.confirm(first).await;
+    let second = w.work_in(thread, "No, that is wrong.", &calls, ANSWER).await;
+    let bad = Some(Verdict::NotMet);
+    w.store().judge_run(second, VerdictSource::Owner, bad, None, None, now()).await.unwrap();
+    assert_eq!(marked(w.t.pool.clone()).await, 2);
+    w.finish().await;
+
+    let count = async |sql: &'static str| sqlx::query_scalar::<_, i64>(sql).fetch_one(&w.t.pool).await.unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM asked_runs").await, 0, "nobody is asked how it went");
+    assert_eq!(count("SELECT COUNT(*) FROM to_weigh").await, 0, "no judge is measured by it");
+    assert_eq!(count("SELECT COUNT(*) FROM confirmed_runs").await, 0, "neither drafted from nor found");
+    assert_eq!(count("SELECT COUNT(*) FROM doubtful_runs").await, 2, "no loop counts it");
+    let since = now() - Duration::DAY;
+    assert!(w.store().runs_to_draft_from("alice", since, None).await.unwrap().is_empty());
+    assert!(w.store().harvest_due("alice", 1, now() + Duration::days(9)).await.unwrap().is_none());
+    assert_eq!((w.cases().await.len(), w.model.requests().len()), (0, 0));
+
+    // The same work of the owner does feed all of that.
+    w.sql("DELETE FROM case_database").await;
+    let own = w.work_in(w.thread().await, ASKED, &calls, ANSWER).await;
+    w.confirm(own).await;
+    assert_eq!(w.store().runs_to_draft_from("alice", since, None).await.unwrap().len(), 1);
+    assert!(w.store().harvest_due("alice", 1, now() + Duration::days(9)).await.unwrap().is_some());
+    assert!(count("SELECT COUNT(*) FROM asked_runs").await > 0);
+}
+
+#[tokio::test]
+async fn the_next_run_is_found_without_reading_all() {
+    support::assert_plans(&[("the next case", "WHERE topic = 'case'", "asked_runs_open")], &["SCAN w"]).await;
+}

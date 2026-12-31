@@ -42,6 +42,8 @@ pub(crate) enum Topic {
     Used,
     /// Whether a skill that a failed run had read was the reason.
     Caused,
+    /// Whether it can be made a case, and what is to be expected then.
+    Case,
 }
 
 /// One that the librarian is to ask about.
@@ -220,7 +222,7 @@ impl Store {
     }
 
     /// About how many runs the librarian has asked this on the UTC day.
-    async fn asked_on(&self, topic: Topic, now: OffsetDateTime) -> Result<u32, Error> {
+    pub(super) async fn asked_on(&self, topic: Topic, now: OffsetDateTime) -> Result<u32, Error> {
         let day = now.to_offset(UtcOffset::UTC).date();
         let asked = sqlx::query_scalar!(
             r#"SELECT COUNT(*) AS "count!: u32" FROM asked_runs INDEXED BY asked_runs_day WHERE topic = ? AND asked_on = ?"#,

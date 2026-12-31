@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT r.id AS \"run!\", MAX(v.version) AS \"version!: u32\", r.verdict AS \"verdict!: Verdict\",\n                      r.created_at AS \"at!: OffsetDateTime\"\n               FROM skill_versions v JOIN skill_reads x ON x.version_id = v.id JOIN runs r ON r.id = x.run_id\n               WHERE v.skill_id = ? GROUP BY r.id ORDER BY r.id DESC LIMIT ?",
+  "query": "SELECT r.id AS \"run!\", MAX(v.version) AS \"version!: u32\", r.verdict AS \"verdict!: Verdict\",\n                      r.created_at AS \"at!: OffsetDateTime\"\n               FROM skill_versions v JOIN skill_reads x ON x.version_id = v.id JOIN runs r ON r.id = x.run_id\n               WHERE v.skill_id = ? AND NOT r.for_case GROUP BY r.id ORDER BY r.id DESC LIMIT ?",
   "describe": {
     "columns": [
       {
@@ -53,5 +53,5 @@
       true
     ]
   },
-  "hash": "7ca27fbb8e21016a1273b21efcf72a88cd68f40fdf4eb574f4fd7109e52d1306"
+  "hash": "1f2115654f4c638ffa5168472b309e09194034aa0d97475830918d131722aa77"
 }

@@ -3,6 +3,7 @@
 
 pub(crate) mod accuracy;
 mod asking;
+pub mod cases;
 pub mod causes;
 pub mod effects;
 pub mod loops;

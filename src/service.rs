@@ -18,7 +18,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::background::keeper::{Keeper, KeeperParts};
 use crate::channels::{Channel, ChannelName, State};
-use crate::checks::{Decider, DecisionModel};
+use crate::checks::{Decider, DecisionModel, calls, of_case};
 use crate::commands::{self, Command, Input, TaskAction};
 use crate::config::{Checks, Settings};
 use crate::engine::prompt::{Prompts, WorkerTexts};
@@ -32,9 +32,9 @@ use crate::memory::librarian::{self, Librarian, LibrarianParts};
 use crate::store::index::IndexStatus;
 use crate::store::{
     Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, KeptFile, Known, Message, NOTHING_TO_STOP,
-    NewMessage, Origin, Received, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus, Stopping, Store, Task,
-    TaskFilter, TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer,
-    first_answer_stands,
+    NewCheck, NewMessage, Origin, Question, Received, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus,
+    Stopping, Store, Task, TaskFilter, TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, Worker, Workflow,
+    answer, final_answer, first_answer_stands,
 };
 use crate::tools::path::{DECLINED, Envelope, marked};
 use crate::tools::redact::Redactor;
@@ -696,14 +696,28 @@ impl Service {
         if content.is_empty() {
             return Err(unprocessable("Write a message first.".to_owned()));
         }
-        let (parts, first) = (parts.clone(), message(content, false, attachment.is_some()));
+        self.queue(thread, content, attachment.is_some()).await.map(Sent::Run)
+    }
+
+    /// Queues a message as it is, also one that looks like a command, and gives its run.
+    pub(crate) async fn queue(&self, thread: i64, content: String, outside: bool) -> Result<i64, Error> {
+        let (parts, first) = (self.parts.clone(), message(content, false, outside));
         to_the_end(async move {
             let run = parts.store.enqueue(thread, first).await?;
             parts.engine.send_queued(&run);
             parts.runner.wake(thread);
-            Ok(Sent::Run(run.id))
+            Ok(run.id)
         })
         .await
+    }
+
+    /// Whether this answer does what the request of a case asks for, by the judge of the checks.
+    pub(crate) async fn judge_case(&self, request: &str, run: &RunDetail) -> Verdict {
+        let engine = &self.parts.engine;
+        let answer = run.reply.as_ref().map(|reply| reply.text.as_str()).unwrap_or_default();
+        let evidence = of_case(request, &calls(&run.steps), answer, engine.redactor());
+        let judged = engine.judge(&evidence, Question::Objective).await;
+        judged.checks.first().and_then(NewCheck::verdict).unwrap_or(Verdict::Unknown)
     }
 
     /// Changes nothing when the run has already ended. A worker ends a moment later, with those it has started.

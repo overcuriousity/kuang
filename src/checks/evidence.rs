@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::checks::questions::{Call, Facts};
 use crate::engine::context::shortened_content;
 use crate::engine::prompt::{is_report, quoted};
+use crate::eval::tasks::expect::{File, Spec};
 use crate::llm::text_of;
 use crate::store::{Conversation, Known, Message, Role, Run, StepStatus, Task, TaskStatus, ToolCall, Worker};
 use crate::tools::args::parse_args;
@@ -25,6 +26,7 @@ const RESULT: &str = "the result to judge";
 const OUTPUT_CHARS: [usize; 3] = [300, 100, 0];
 const LEAST: usize = 200;
 const OBJECTIVE: &str = "the objective of the worker";
+const WORKER_CALLS: &str = "the tool calls of the worker";
 const UNDER_WAY: &str = "open workers and tasks";
 // In the evidence and not in the prompt, because a decision model reads no prompt.
 const NO_RESULTS: &str = "[The results are not shown, which says nothing about them.]";
@@ -80,7 +82,7 @@ pub fn evidence(
         if !context.is_empty() {
             parts.push(("what the worker was given with it", Body::Marked(context)));
         }
-        parts.push(("the tool calls of the worker", calls(true)));
+        parts.push((WORKER_CALLS, calls(true)));
         if !reports.is_empty() {
             parts.push(("what its own workers have reported", Body::Marked(reports.join("\n\n"))));
         }
@@ -235,6 +237,53 @@ pub(crate) fn revising(
     }
     parts.push(Part { label: "what to answer".to_owned(), body: Body::Written(asked.to_owned()) });
     Evidence(parts)
+}
+
+/// What a model is given that says what is to be expected when a piece of work is done again: the request, the files that
+/// were read, the calls, the files that were written and the answer. `source` is there if the last two may have something
+/// from outside. As with [`experience`], no judge is given this.
+pub(crate) fn finished(
+    spec: &Spec,
+    calls: &[Call],
+    written: &[File],
+    (answer, source): (&str, Option<&str>),
+    redactor: &Redactor,
+) -> Evidence {
+    let text = |text: &str, source: Option<&str>| {
+        let text = redactor.clean(text);
+        match source {
+            Some(source) => Body::Marked(marked(source, &text)),
+            None => Body::Written(text),
+        }
+    };
+    let part = |label: String, body: Body| Part { label, body };
+    // A path is in the text and not in the label, because the model has chosen it.
+    let file = |number: usize, what: &str, file: &File, source: Option<&str>| {
+        let path = without_marks(&flat(&redactor.clean(&file.path)));
+        [
+            part(format!("the path of the {what} file {number}"), Body::Written(path)),
+            part(format!("the content of the {what} file {number}"), text(&file.content, source)),
+        ]
+    };
+    let (own, brought) = own_words(&spec.messages[0]);
+    let mut parts = vec![part("what was asked for".to_owned(), text(own, None))];
+    parts.extend(brought.map(|text| part("what came with that".to_owned(), Body::Marked(redactor.clean(text)))));
+    let read = (1..).zip(&spec.files);
+    parts.extend(read.flat_map(|(number, one)| file(number, "read", one, one.outside.then_some("file"))));
+    parts.push(part("the tool calls".to_owned(), with_arguments(calls, redactor)));
+    parts.extend((1..).zip(written).flat_map(|(number, one)| file(number, "written", one, source)));
+    parts.push(part("the answer".to_owned(), text(answer, source)));
+    Evidence(parts)
+}
+
+/// What a judge is given that says whether the work of a case was done: as of a worker, whose objective is the request.
+pub(crate) fn of_case(request: &str, calls: &[Call], answer: &str, redactor: &Redactor) -> Evidence {
+    let entries = calls.iter().map(|call| entry(call, true, redactor)).collect();
+    let (own, brought) = own_words(request);
+    let mut parts = vec![(OBJECTIVE, Body::Written(redactor.clean(own)))];
+    parts.extend(brought.map(|text| ("what the worker was given with it", Body::Marked(redactor.clean(text)))));
+    parts.extend([(WORKER_CALLS, Body::Listed(entries, None)), (RESULT, Body::Written(redactor.clean(answer)))]);
+    Evidence(parts.into_iter().map(|(label, body)| Part { label: label.to_owned(), body }).collect())
 }
 
 /// What [`used`] gives, with why the work was not good enough as far as that is known.

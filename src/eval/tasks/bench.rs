@@ -9,24 +9,28 @@ use std::time::Duration;
 use oc_kit::OcError;
 use oc_kit::config::OcConfig;
 use oc_kit::identity::users::{self, User};
+use sqlx::SqlitePool;
 use time::OffsetDateTime;
+use tokio::runtime::Handle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::Switch;
-use super::expect::{Procedure, Remembered, Seen, Spec, escaped};
+use super::expect::{File, Procedure, Remembered, Seen, Spec, escaped};
 use crate::config::{APP, LeaveOut, Permission, Settings, secrets};
 use crate::error::Error;
 use crate::llm::{LlmError, NamedBackend, Pool, PoolError};
 use crate::memory::embed::{Embedder, sentence};
 use crate::sandbox::{Sandbox, policy};
 use crate::service::{Sent, Service};
+use crate::store::cases::Case;
 use crate::store::index::Indexed;
 use crate::store::memories::{Added, MemoryFilter, NewMemory, Source};
 use crate::store::skills::{AddedVersion, NewVersion};
-use crate::store::{Cost, Origin, RunKind, RunStatus, StepStatus, Store, TaskFilter};
+use crate::store::{Cost, Origin, RunKind, RunStatus, StepStatus, Store, TaskFilter, Verdict};
 use crate::tools::redact::Redactor;
+use crate::tools::sha256;
 use crate::{app, db};
 
 /// Not `/tmp`, where commands may do as they like, so that no data can be there.
@@ -44,6 +48,8 @@ pub struct Bench {
     /// Commands must reach none of these, besides the fresh data directory.
     protected: Vec<PathBuf>,
     exe: PathBuf,
+    /// What must be in nothing that comes of a run, also of what a run is not given.
+    keys: Vec<String>,
     redactor: Redactor,
     embedder: Option<Embedder>,
     /// Why the vectors of what is known could not be made. From then on words alone have to do, so that an endpoint that
@@ -73,6 +79,9 @@ pub struct Measured {
 #[derive(Debug)]
 pub enum Outcome {
     Measured(Measured),
+    /// Of a case of which no text can be expected: what a judge says of the result. `Unknown` if none has given an answer
+    /// that can be used. A run that has failed or took too long is a failure without a judge.
+    Judged(Measured, Verdict),
     /// No model answers. This is why.
     Hopeless(String),
     Stopped,
@@ -81,7 +90,28 @@ pub enum Outcome {
 impl Bench {
     /// `exe` is the program of Kuang, which confines the commands. Nothing in the configured data directory is opened.
     pub fn new(cfg: OcConfig, settings: Settings, config: Option<&Path>, exe: PathBuf) -> Result<Self, Error> {
-        let mut settings = settings;
+        let mut protected = policy::protected(&cfg.data_dir(APP), config);
+        protected.extend(policy::secret_files(config)?);
+        let keys = secrets(&cfg, &settings);
+        Self::confined(cfg, settings, protected, exe, keys)
+    }
+
+    /// Another one that measures these settings, and works in the same way otherwise.
+    pub fn with_settings(&self, settings: Settings) -> Result<Self, Error> {
+        let keys = [self.keys.clone(), secrets(&self.cfg, &settings)].concat();
+        let bench = Self::confined(self.cfg.clone(), settings, self.protected.clone(), self.exe.clone(), keys)?;
+        Ok(Self { limit: self.limit, keep: self.keep, ..bench })
+    }
+
+    /// With nothing of these settings that could reach out of a run or into one, besides the models.
+    fn confined(
+        cfg: OcConfig,
+        mut settings: Settings,
+        protected: Vec<PathBuf>,
+        exe: PathBuf,
+        keys: Vec<String>,
+    ) -> Result<Self, Error> {
+        let redactor = Redactor::new(keys.iter().cloned());
         for tool in WEB_TOOLS {
             settings.tools.insert(tool.to_owned(), Permission::Deny);
         }
@@ -90,15 +120,13 @@ impl Bench {
         // Those are folders of the owner, and no task needs them.
         settings.sandbox.read_paths.clear();
         settings.sandbox.write_paths.clear();
+        (settings.matrix, settings.signal, settings.transcription) = (None, None, None);
         // Its thresholds are in the configured database, so it would decide otherwise than there.
         settings.decision = None;
         // Work beside the tasks would count as theirs, and nothing of them is worth keeping.
         (settings.memory.harvest, settings.memory.merge, settings.skills.draft) = (false, false, false);
         (settings.checks.learned, settings.checks.afterwards) = (false, false);
-        settings.evolution.leave_out = LeaveOut::NOTHING;
-        let mut protected = policy::protected(&cfg.data_dir(APP), config);
-        protected.extend(policy::secret_files(config)?);
-        let redactor = Redactor::new(secrets(&cfg, &settings));
+        (settings.evolution.leave_out, settings.evolution.cases) = (LeaveOut::NOTHING, false);
         let embedder =
             settings.memory.embeddings.as_ref().map(|one| Embedder::new(one, redactor.clone())).transpose()?;
         let hopeless = pool(&settings, &settings.roles.base)?
@@ -118,6 +146,7 @@ impl Bench {
             settings,
             protected,
             exe,
+            keys,
             redactor,
             embedder,
             by_words: OnceLock::new(),
@@ -178,9 +207,24 @@ impl Bench {
         for (switch, on) in switches {
             (switch.set)(&mut settings, *on);
         }
+        self.run(spec, None, settings, stopping).await
+    }
+
+    /// Does the work of a case once, with the settings of this bench. Dropping it ends the work too.
+    pub async fn run_case(&self, case: &Case) -> Result<Outcome, Error> {
+        self.run(&case.spec, Some(case), self.settings.clone(), &CancellationToken::new()).await
+    }
+
+    async fn run(
+        &self,
+        spec: &Spec,
+        case: Option<&Case>,
+        mut settings: Settings,
+        stopping: &CancellationToken,
+    ) -> Result<Outcome, Error> {
         let place = Place::new(self.keep)?;
         let workspace = place.path.join("workspace");
-        put_files(spec, &workspace).map_err(|error| {
+        put_files(&spec.files, &workspace).map_err(|error| {
             Error::Config(format!("The files of the task {} cannot be written: {error}.", spec.name))
         })?;
         let db = db::open(&place.path).await?;
@@ -189,7 +233,14 @@ impl Bench {
         let sandbox = Sandbox::new(self.exe.clone(), self.policy(&place.path)?, workspace.clone());
         let timezone = settings.timezone.clone();
         let store = Store::new(db.clone());
+        if case.is_some() {
+            store.is_for_cases().await?;
+        }
         teach(&store, spec).await?;
+        for file in spec.files.iter().filter(|file| !file.outside) {
+            let path = policy::resolve(&workspace.join(&file.path))?;
+            store.mark_clean(&path.to_string_lossy(), &sha256(file.content.as_bytes())).await?;
+        }
         if settings.memory.enabled {
             let indexed = tokio::select! {
                 biased;
@@ -208,16 +259,16 @@ impl Bench {
         let with_memory = settings.memory.enabled;
         let service = app::service(&self.cfg, Arc::new(settings), &place.path, db.clone(), sandbox)?;
         service.resume().await?;
-        let mut server = Server { service, store, user, thread: 0, declined: 0 };
-        let mut done = self.work(&mut server, spec, workspace, timezone, stopping).await;
-        if let Ok(Outcome::Measured(measured)) = &mut done
+        let left = Some(Left { db, _place: place });
+        let mut server = Server { service, store, user, thread: 0, declined: 0, left };
+        let mut done = self.work(&mut server, spec, case, workspace, timezone, stopping).await;
+        if let Ok(Outcome::Measured(measured) | Outcome::Judged(measured, _)) = &mut done
             && with_memory
         {
             measured.embeddings_error = self.by_words.get().cloned().or_else(|| server.service.embeddings_failure());
         }
         // Also after an error, so that nothing of it still runs beside the next one.
         server.end().await;
-        db.close().await;
         done
     }
 
@@ -247,6 +298,7 @@ impl Bench {
         &self,
         server: &mut Server,
         spec: &Spec,
+        case: Option<&Case>,
         workspace: PathBuf,
         timezone: String,
         stopping: &CancellationToken,
@@ -257,12 +309,16 @@ impl Bench {
         let mut last = 0;
         let mut in_time = true;
         for message in &spec.messages {
-            match server.service.send(&server.user, server.thread, message, None).await? {
-                Sent::Run(run) => last = run,
-                Sent::Reply(reply) => {
-                    return Err(Error::Config(format!("The task {} sends a command: {reply}", spec.name)));
+            last = if case.is_some() {
+                server.service.queue(server.thread, message.clone(), spec.outside).await?
+            } else {
+                match server.service.send(&server.user, server.thread, message, None).await? {
+                    Sent::Run(run) => run,
+                    Sent::Reply(reply) => {
+                        return Err(Error::Config(format!("The task {} sends a command: {reply}", spec.name)));
+                    }
                 }
-            }
+            };
             tokio::select! {
                 biased;
                 () = stopping.cancelled() => return Ok(Outcome::Stopped),
@@ -295,10 +351,27 @@ impl Bench {
         } else {
             failures.push(format!("expected an end within {} s, found it still at work", self.limit.as_secs_f64()));
         }
+        let verdict = match case {
+            Some(case) if case.judged && failures.is_empty() => {
+                let run = server.service.run(&server.user, last).await?;
+                let request = spec.messages.join("\n\n");
+                let judged = server.service.judge_case(&request, &run);
+                tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => return Ok(Outcome::Stopped),
+                    verdict = judged => Some(verdict),
+                }
+            }
+            _ => None,
+        };
         // A server can repeat its key in an answer.
         let failures = failures.iter().map(|failure| self.redactor.clean(failure)).collect();
         let cost = server.store.cost().await?;
-        Ok(Outcome::Measured(Measured { took, cost, declined: server.declined, embeddings_error: None, failures }))
+        let measured = Measured { took, cost, declined: server.declined, embeddings_error: None, failures };
+        Ok(match verdict {
+            Some(verdict) => Outcome::Judged(measured, verdict),
+            None => Outcome::Measured(measured),
+        })
     }
 }
 
@@ -309,6 +382,26 @@ struct Server {
     user: User,
     thread: i64,
     declined: u32,
+    /// Nothing once it has ended.
+    left: Option<Left>,
+}
+
+/// What a server needs until it has ended. The directory goes last.
+struct Left {
+    db: SqlitePool,
+    _place: Place,
+}
+
+/// A run that is given up in the middle would otherwise go on.
+impl Drop for Server {
+    fn drop(&mut self) {
+        let (Some(left), Ok(runtime)) = (self.left.take(), Handle::try_current()) else { return };
+        let service = self.service.clone();
+        runtime.spawn(async move {
+            service.shutdown().await;
+            left.db.close().await;
+        });
+    }
 }
 
 impl Server {
@@ -355,11 +448,14 @@ impl Server {
         Ok(())
     }
 
-    async fn end(&self) {
+    async fn end(mut self) {
         if let Err(error) = self.stop_all().await {
             tracing::warn!(%error, "not everything could be cancelled");
         }
         self.service.shutdown().await;
+        if let Some(left) = self.left.take() {
+            left.db.close().await;
+        }
     }
 
     /// What there is, and why runs of the chat have failed.
@@ -405,13 +501,17 @@ impl Server {
 }
 
 /// A new data directory, which is removed when this is dropped.
-struct Place {
+pub(crate) struct Place {
     path: PathBuf,
     keep: bool,
 }
 
 impl Place {
-    fn new(keep: bool) -> Result<Self, Error> {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn new(keep: bool) -> Result<Self, Error> {
         let path = Path::new(PLACE).join(format!("{APP}-eval-{}", Uuid::new_v4().simple()));
         DirBuilder::new()
             .mode(0o700)
@@ -490,9 +590,9 @@ async fn teach(store: &Store, spec: &Spec) -> Result<(), Error> {
     Ok(())
 }
 
-fn put_files(spec: &Spec, workspace: &Path) -> std::io::Result<()> {
+pub(crate) fn put_files(files: &[File], workspace: &Path) -> std::io::Result<()> {
     fs::create_dir_all(workspace)?;
-    for file in &spec.files {
+    for file in files {
         let path = workspace.join(&file.path);
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
