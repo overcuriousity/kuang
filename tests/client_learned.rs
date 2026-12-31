@@ -327,6 +327,18 @@ async fn skills_are_listed_and_shown_and_an_earlier_version_is_put_in_use() {
 }
 
 #[tokio::test]
+async fn a_revision_is_named_as_one() {
+    let s = setup().await;
+    s.add_version(version("Run dumpall.", false)).await;
+    s.add_version(version("Run basebackup.", true)).await;
+    let sql = "UPDATE skill_versions SET revised = 1, source = 'draft' WHERE version = 2";
+    sqlx::query(sql).execute(&s.app.st.pool).await.unwrap();
+    let shown = s.client.says(&["skills", "show", "backup"]).await;
+    assert!(shown.starts_with("Version 2 of backup is in use, from revision, with text"), "{shown}");
+    assert!(shown.contains("in use      revision, outside text"), "{shown}");
+}
+
+#[tokio::test]
 async fn a_suspended_skill_says_why() {
     let s = setup().await;
     s.add_version(version("Run dumpall.", false)).await;

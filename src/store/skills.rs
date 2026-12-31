@@ -88,6 +88,13 @@ pub struct SkillVersion {
     pub created_at: OffsetDateTime,
 }
 
+impl SkillVersion {
+    /// Who has written it. What a loop has had written is kept as a draft with a mark, until the owner takes it over.
+    pub fn author(&self) -> Source {
+        if self.revised && self.source != Source::Owner { Source::Regulator } else { self.source }
+    }
+}
+
 /// How the runs have ended that read a version. Those without a clear verdict do not count, nor does one that has saved
 /// a newer version, because it did not go by this one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

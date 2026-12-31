@@ -379,13 +379,13 @@ impl From<Touched> for ItemView {
                 let current = current.as_ref();
                 let outside = current.is_some_and(|version| version.outside);
                 let run = current.and_then(|version| version.run_id);
-                Self { skill: Some(name), ..of(Kind::Skill, current.map(|version| version.source), outside, run) }
+                Self { skill: Some(name), ..of(Kind::Skill, current.map(SkillVersion::author), outside, run) }
             }
             Touched::Version(name, version) => Self {
                 skill: Some(name),
                 version: Some(version.version),
-                text: Some(version.summary),
-                ..of(Kind::Version, Some(version.source), version.outside, version.run_id)
+                text: Some(version.summary.clone()),
+                ..of(Kind::Version, Some(version.author()), version.outside, version.run_id)
             },
         }
     }
@@ -474,7 +474,7 @@ impl From<&Skill> for SkillView {
             state: skill.state,
             version: current.map(|version| version.version),
             summary: current.map(|version| version.summary.clone()),
-            source: current.map(|version| version.source),
+            source: current.map(SkillVersion::author),
             outside: current.is_some_and(|version| version.outside),
             met: skill.rate.met,
             not_met: skill.rate.not_met,
@@ -512,11 +512,11 @@ struct VersionView {
 impl VersionView {
     fn new(version: SkillVersion, made_of: Vec<i64>) -> Self {
         Self {
+            source: version.author(),
             version: version.version,
             state: version.state,
             summary: version.summary,
             documentation: version.documentation,
-            source: version.source,
             outside: version.outside,
             made_of,
             run: version.run_id,

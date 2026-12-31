@@ -174,14 +174,14 @@ fn touched(items: Vec<Touched>, by: Option<i64>) -> Vec<ItemView> {
             outside: skill
                 .current
                 .filter(|_| !has_version)
-                .and_then(|version| mark(version.outside, version.source, version.run_id)),
+                .and_then(|version| mark(version.outside, version.author(), version.run_id)),
         },
         Touched::Version(name, version) => ItemView {
             place: format!("/skills/{name}#version-{}", version.id),
             name: format!("Version {} of {name}", version.version),
             text: visible(&one_line(&version.summary)),
             before: None,
-            outside: mark(version.outside, version.source, version.run_id),
+            outside: mark(version.outside, version.author(), version.run_id),
         },
     };
     items.into_iter().map(view).collect()
@@ -239,7 +239,7 @@ pub(super) fn origin(source: Source) -> &'static str {
         Source::Import => "Imported",
         Source::Update => "From the update",
         Source::Judge => "From a judge",
-        Source::Regulator => "From a loop",
+        Source::Regulator => "Rewritten by Kuang after failures",
     }
 }
 

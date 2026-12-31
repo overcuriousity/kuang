@@ -466,3 +466,15 @@ async fn a_suspended_skill_says_why() {
     done(&a, &token, "POST", "/skills/backup/versions/1/use", None).await;
     assert!(at(&a, &token, "/skills").await[0]["suspended"].is_null());
 }
+
+#[tokio::test]
+async fn a_revision_says_that_a_loop_has_written_it() {
+    let (a, _server, token) = api_app().await;
+    add_version(&a, version("Run dumpall.", false)).await;
+    sqlx::query("UPDATE skill_versions SET revised = 1, source = 'draft'").execute(&a.st.pool).await.unwrap();
+    assert_eq!(at(&a, &token, "/skills").await[0]["source"], "regulator");
+    assert_eq!(at(&a, &token, "/skills/backup").await["versions"][0]["source"], "regulator");
+    // Once the owner has taken it over, it is theirs.
+    sqlx::query("UPDATE skill_versions SET source = 'owner'").execute(&a.st.pool).await.unwrap();
+    assert_eq!(at(&a, &token, "/skills").await[0]["source"], "owner");
+}

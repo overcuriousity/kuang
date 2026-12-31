@@ -19,8 +19,8 @@ use crate::engine::prompt::shown;
 use crate::service::learned::SkillAction;
 use crate::state::AppState;
 use crate::store::Verdict;
-use crate::store::changes::{Area, Source};
-use crate::store::skills::{Reader, Skill, SkillVersion, Suspended, VersionState};
+use crate::store::changes::Area;
+use crate::store::skills::{Reader, Skill, Suspended, VersionState};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -109,7 +109,7 @@ impl SkillView {
             current: skill
                 .current
                 .as_ref()
-                .map(|version| (visible(&version.summary), version.version, origin_of(version))),
+                .map(|version| (visible(&version.summary), version.version, origin(version.author()))),
             outside: skill.current.as_ref().is_some_and(|version| version.outside),
             rate: match runs {
                 0 => "Not checked yet".into(),
@@ -119,11 +119,6 @@ impl SkillView {
             suspended: skill.suspended.map(Suspended::told),
         }
     }
-}
-
-fn origin_of(version: &SkillVersion) -> &'static str {
-    let is_revised = version.revised && version.source != Source::Owner;
-    if is_revised { "Rewritten by Kuang after failures" } else { origin(version.source) }
 }
 
 /// What the page says about something that was not done.
@@ -208,7 +203,7 @@ async fn one(st: &AppState, ctx: &Ctx, name: &str, asked: Asked, outcome: Outcom
             summary: visible(&version.summary),
             documentation: visible(&version.documentation),
             created: shown(version.created_at, timezone, "%Y-%m-%d %H:%M"),
-            origin: origin_of(&version),
+            origin: origin(version.author()),
             outside: version.outside,
             run: version.run_id,
             made_of: service.made_of(user, &version).await?,

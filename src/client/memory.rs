@@ -189,7 +189,8 @@ fn table(memories: &[Memory]) -> String {
 
 /// Short, because it is a column of a table.
 pub(super) fn origin(source: &str, outside: bool) -> String {
-    format!("{}{}", one_line(source), if outside { ", outside text" } else { "" })
+    let source = if source == "regulator" { "revision".to_owned() } else { one_line(source) };
+    format!("{source}{}", if outside { ", outside text" } else { "" })
 }
 
 fn found(Found { memories, messages, not_indexed, timezone }: &Found) -> String {
