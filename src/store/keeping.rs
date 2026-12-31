@@ -195,7 +195,8 @@ impl Store {
     }
 
     /// Takes the messages as they arrived before this, but not one that a thumb of the owner still stands for, nor the last
-    /// of a chat, which says whose the chat is.
+    /// of a chat: it says whose the chat is, and a messenger that reads backwards stops at it. The one that came last need
+    /// not be the newest.
     pub(crate) async fn delete_received(&self, before: OffsetDateTime) -> Result<usize, Error> {
         let done = sqlx::query!(
             "DELETE FROM received WHERE id IN (
@@ -204,6 +205,7 @@ impl Store {
                  AND NOT EXISTS (SELECT 1 FROM thumbs WHERE received_id = r.id)
                  AND NOT EXISTS (SELECT 1 FROM early_reactions WHERE received_id = r.id)
                  AND r.id < (SELECT MAX(id) FROM received WHERE chat_id = r.chat_id)
+                 AND julianday(r.sent_at) < (SELECT MAX(julianday(sent_at)) FROM received WHERE chat_id = r.chat_id)
                LIMIT ?2)",
             before,
             ROWS

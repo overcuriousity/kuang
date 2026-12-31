@@ -14,6 +14,7 @@ CREATE INDEX tasks_deleted ON tasks(julianday(deleted_at)) WHERE status = 'delet
 CREATE INDEX memories_replaced ON memories(replaced_by) WHERE replaced_by IS NOT NULL;
 -- By the time as a number, because two texts of the same second do not always compare as their times do.
 CREATE INDEX received_old ON received(julianday(created_at)) WHERE state <> 'new';
+CREATE INDEX received_newest ON received(chat_id, julianday(sent_at));
 CREATE INDEX outbox_old ON outbox(julianday(COALESCE(ended_at, created_at))) WHERE state IN ('sent','failed','discarded');
 CREATE INDEX files_old ON files(julianday(created_at));
 CREATE INDEX files_content ON files(sha256);

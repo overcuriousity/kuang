@@ -652,6 +652,33 @@ async fn what_came_and_went_by_a_messenger_goes_after_90_days() {
     assert_eq!((count(&f, "outbox").await, count(&f, "sent_parts").await), (2, 0));
 }
 
+/// Where a sync has left something out, messages are read backwards up to one that is known, and those before it are not
+/// answered once more.
+#[tokio::test]
+async fn the_newest_message_of_a_chat_stays_known_also_if_it_did_not_come_last() {
+    let f = engine().await;
+    let now = now();
+    run(
+        &f,
+        &format!(
+            "INSERT INTO chats (id, channel, address, kind, thread_id, created_at)
+             VALUES (1, 'matrix', 'x', 'owner', {}, '2026-01-01T00:00:00Z')",
+            f.thread
+        ),
+    )
+    .await;
+    for (event, sent) in [("old", now), ("newest", now + MINUTE * 2), ("late", now + MINUTE)] {
+        let sql = format!(
+            "INSERT INTO received (channel, event, chat_id, sender, content, state, sent_at, created_at)
+             VALUES ('matrix', '{event}', 1, 'x', '{{}}', 'done', ?1, ?1)"
+        );
+        insert(&f, &sql, &[sent]).await;
+    }
+    clean(&f, now + Duration::days(200)).await;
+    assert_eq!(count(&f, "received WHERE event IN ('newest', 'late')").await, 2);
+    assert_eq!(count(&f, "received").await, 2);
+}
+
 // When
 
 #[tokio::test]
