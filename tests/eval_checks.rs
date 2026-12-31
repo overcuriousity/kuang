@@ -821,10 +821,10 @@ fn row<'a>(report: &'a Value, question: &str, judge: &str) -> &'a Value {
 async fn both_judges_are_asked_about_every_example_and_counted() {
     let home = Home::new().await;
     let report = home.json(&[]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (408, 408));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (412, 412));
     assert_eq!((home.language.most_at_once(), home.decision.most_at_once()), (1, 1));
     assert_eq!(report["results"].as_array().unwrap().len(), 38);
-    assert_eq!(report["backends"], json!({"local": 408}));
+    assert_eq!(report["backends"], json!({"local": 412}));
     assert_eq!(report["decision_model"], "kev-4b");
 
     let task = row(&report, "claimed_task", "language");
