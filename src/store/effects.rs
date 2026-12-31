@@ -103,7 +103,7 @@ impl Store {
 
     /// How the runs went that have ended since then and from whose prompt this source could be left out: those from which
     /// it was not, and those from which it was. Only the draw for the source counts, not those for single memories and
-    /// skills, so each run is on one side. One that has found by itself what was left out counts on neither.
+    /// skills, so each run is on one side, also one that has found by itself what was left out.
     /// With `saved_since`, only what was saved from then on counts as something from the source.
     pub async fn withheld_effect(
         &self,
@@ -120,7 +120,6 @@ impl Store {
                  WHERE r.verdict IN ('met','not_met') AND julianday(r.ended_at) >= julianday(?1) AND r.kind <> 'nightly'
                    AND s.could_be_withheld AND COALESCE(m.source, v.source) = ?2
                    AND (?3 IS NULL OR julianday(COALESCE(m.created_at, v.created_at)) >= julianday(?3))
-                   AND NOT EXISTS (SELECT 1 FROM shown f WHERE f.run_id = r.id AND f.found)
                  GROUP BY r.id)
                SELECT COUNT(*) FILTER (WHERE good AND NOT withheld) AS "good!: f64",
                       COUNT(*) FILTER (WHERE NOT good AND NOT withheld) AS "bad!: f64",

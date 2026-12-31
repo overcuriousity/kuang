@@ -190,21 +190,6 @@ impl Store {
         Ok(())
     }
 
-    /// Notes of what was left out of the prompt of the run by chance that the run has found it by itself.
-    pub(crate) async fn note_found(&self, run: i64, kind: Kind, items: &[i64]) -> Result<(), Error> {
-        let items = Json(items);
-        sqlx::query!(
-            "UPDATE shown SET found = 1
-             WHERE run_id = ? AND kind = ? AND item IN (SELECT value FROM json_each(?)) AND withheld",
-            run,
-            kind,
-            items
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     /// Whether things are left out of prompts by chance while this run works.
     pub(crate) async fn leaves_out(&self, run: i64) -> Result<bool, Error> {
         Ok(sqlx::query_scalar!(r#"SELECT leaves_out AS "leaves_out: bool" FROM runs WHERE id = ?"#, run)

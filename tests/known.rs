@@ -528,9 +528,9 @@ async fn while_things_are_left_out_each_prompt_says_that_there_can_be_more() {
     assert!(!system(&f).contains("There can be more"), "nothing is left out by chance");
 }
 
-/// Otherwise what was left out would seem to be of no use, although the run had it.
+/// Who looks for something has a harder task than who does not, so leaving out those that find it would move the comparison.
 #[tokio::test]
-async fn a_run_that_finds_what_was_left_out_counts_on_neither_side() {
+async fn a_run_counts_by_its_draw_also_when_it_finds_what_was_left_out() {
     let f = engine_with(|_| {}).await;
     put(&f, "The user has a boat called Moss.", false).await;
     put_skill(&f, "washing").await;
@@ -540,7 +540,6 @@ async fn a_run_that_finds_what_was_left_out_counts_on_neither_side() {
         ("skill", json!({"action": "read", "skill_name": "washing"})),
         ("skill", json!({"action": "search", "query": "washing"})),
     ] {
-        let finds = asked["query"] != "tea";
         let run = f.send("What do I need?").await;
         f.server.reply(calls(&[(tool, asked.clone())]));
         f.advance(&run).await;
@@ -557,8 +556,7 @@ async fn a_run_that_finds_what_was_left_out_counts_on_neither_side() {
 
         let (with, without) =
             f.store.store.withheld_effect(Source::Chat, now() - Duration::days(1), None).await.unwrap();
-        let expected = Counts { good: if finds { 0.0 } else { 1.0 }, bad: 0.0 };
-        assert_eq!((with, without), (Counts::default(), expected), "{asked}");
+        assert_eq!((with, without), (Counts::default(), Counts { good: 1.0, bad: 0.0 }), "{asked}");
         sqlx::query("DELETE FROM shown WHERE run_id = ?").bind(run.id).execute(&f.store.pool).await.unwrap();
     }
 }

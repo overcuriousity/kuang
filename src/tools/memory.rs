@@ -13,7 +13,6 @@ use crate::engine::prompt::MemoryList;
 use crate::error::Error;
 use crate::memory::search::Search;
 use crate::memory::{valid, words};
-use crate::store::changes::Kind;
 use crate::store::decisions::{About, Judged};
 use crate::store::index::{Indexed, MessageFilter};
 use crate::store::memories::{Added, Asked, FoundIn, Memory, MemoryState, NewMemory, Source};
@@ -135,7 +134,7 @@ impl Toolbox {
         let memories = memories.iter().map(|memory| {
             let place = found_in.iter().find(|place| place.memory == memory.id).map(origin).unwrap_or_default();
             let line = format!("{}{place}", MemoryList::line(memory));
-            Entry { memory: Some(memory.id), line, outside: uncleared.iter().any(|(id, _)| *id == memory.id) }
+            Entry { is_memory: true, line, outside: uncleared.iter().any(|(id, _)| *id == memory.id) }
         });
         let entries = taking_turns(messages.into_iter(), memories);
         if entries.is_empty() {
@@ -146,11 +145,7 @@ impl Toolbox {
             let parts = [Some(NOTHING_FOUND.to_owned()), older, missing];
             return Ok(ToolOutput::done(parts.into_iter().flatten().collect::<Vec<_>>().join(" ")));
         }
-        let most = entries.len();
-        let chosen = fitting(entries, room, missing.as_deref());
-        let given: Vec<i64> = chosen.iter().filter_map(|entry| entry.memory).collect();
-        self.store.note_found(caller.run, Kind::Memory, &given).await?;
-        Ok(given_as(&chosen, most, missing.as_deref()))
+        Ok(within(entries, room, missing.as_deref()))
     }
 
     /// Those that match best, without the ones that the prompt of the run has.
@@ -188,7 +183,7 @@ impl Toolbox {
             let mark = if message.outside { ", from outside text" } else { "" };
             let doubt = if doubted { ", but a check doubted this" } else { "" };
             let line = format!("\n- {time}, {speaker} {place}{mark}{doubt}: {passage}");
-            Entry { memory: None, line, outside: message.outside }
+            Entry { is_memory: false, line, outside: message.outside }
         });
         Ok(entries.collect())
     }
@@ -260,8 +255,7 @@ pub enum Speaker {
 
 /// Something that was found.
 struct Entry {
-    /// The number of a memory. Nothing for a passage.
-    memory: Option<i64>,
+    is_memory: bool,
     /// With the line break before it.
     line: String,
     outside: bool,
@@ -276,7 +270,7 @@ fn taking_turns(first: impl Iterator<Item = Entry>, second: impl Iterator<Item =
 }
 
 /// As many of them, each whole and in their order, as `room` tokens have place for. One that is too long is passed over.
-fn fitting(entries: Vec<Entry>, room: u32, missing: Option<&str>) -> Vec<Entry> {
+fn within(entries: Vec<Entry>, room: u32, missing: Option<&str>) -> ToolOutput {
     let most = entries.len();
     let fits = |chosen: &[Entry]| {
         // With what is put around it later, and the longest that can be said of those left out.
@@ -290,24 +284,18 @@ fn fitting(entries: Vec<Entry>, room: u32, missing: Option<&str>) -> Vec<Entry> 
             chosen.pop();
         }
     }
-    chosen
-}
-
-/// `most` is how many there were.
-fn given_as(chosen: &[Entry], most: usize, missing: Option<&str>) -> ToolOutput {
     if chosen.is_empty() {
         let parts: Vec<&str> = [Some(TOO_LONG), missing].into_iter().flatten().collect();
         return ToolOutput::done(parts.join(" "));
     }
     let outside = chosen.iter().any(|entry| entry.outside);
-    ToolOutput { text: told(chosen, most - chosen.len(), missing), ok: true, outside, file: None }
+    ToolOutput { text: told(&chosen, most - chosen.len(), missing), ok: true, outside, file: None }
 }
 
 fn told(entries: &[Entry], left_out: usize, missing: Option<&str>) -> String {
     let mut parts = vec![FROM_EARLIER.to_owned()];
     for (heading, is_memory) in [("Memories:", true), ("Earlier messages, the best match first:", false)] {
-        let lines: String =
-            entries.iter().filter(|e| e.memory.is_some() == is_memory).map(|e| e.line.as_str()).collect();
+        let lines: String = entries.iter().filter(|e| e.is_memory == is_memory).map(|e| e.line.as_str()).collect();
         if !lines.is_empty() {
             parts.push(format!("{heading}{lines}"));
         }

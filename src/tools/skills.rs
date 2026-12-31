@@ -10,7 +10,6 @@ use time::OffsetDateTime;
 use crate::engine::prompt::SkillList;
 use crate::error::Error;
 use crate::memory::valid::{self, SkillText};
-use crate::store::changes::Kind;
 use crate::store::decisions::About;
 use crate::store::memories::{Asked as AskedBy, Source};
 use crate::store::skills::{AddedVersion, NewVersion, Skill, SkillVersion, VersionState, Versioned};
@@ -95,8 +94,7 @@ impl Toolbox {
     }
 
     async fn read_skill(&self, name: &str, run: i64) -> Result<String, Refusal> {
-        if let Some(Skill { id, name, current: Some(current), .. }) = self.store.read_skill(run, name).await? {
-            self.store.note_found(run, Kind::Skill, &[id]).await?;
+        if let Some(Skill { name, current: Some(current), .. }) = self.store.read_skill(run, name).await? {
             self.mark_if_uncleared(run, std::slice::from_ref(&current)).await?;
             let SkillVersion { version, documentation, .. } = current;
             let documentation = without_headings(&without_marks(&documentation));
@@ -114,16 +112,14 @@ impl Toolbox {
     }
 
     async fn find_skills(&self, query: &str, run: i64) -> Result<String, Refusal> {
-        let (mut lines, mut given, mut ids) = (String::new(), Vec::new(), Vec::new());
+        let (mut lines, mut given) = (String::new(), Vec::new());
         for found in self.search.skills(query, MOST_FOUND).await? {
             // The owner can have deleted it at this moment.
             if let Some(skill) = self.store.skill_with_id(found.item).await?.filter(Skill::is_active) {
                 lines.push_str(&SkillList::line(&skill));
-                ids.push(skill.id);
                 given.extend(skill.current);
             }
         }
-        self.store.note_found(run, Kind::Skill, &ids).await?;
         self.mark_if_uncleared(run, &given).await?;
         Ok(if lines.is_empty() { NOTHING_FOUND.to_owned() } else { format!("{FOUND}\n{lines}") })
     }
