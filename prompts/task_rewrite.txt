@@ -10,6 +10,7 @@ The whole new text of the task, in the language of the old one. The worker sees 
 - Keep every name, number, path and address of the old text, written in the same way.
 - Say what the runs have got wrong or left out, as something to do: which way to take, what to check, what the result has to have in it.
 - Say nothing about when the task runs, and nothing about earlier runs.
+- If texts are listed that the task had before, those did not help either. Never write one of them again, nor the present one.
 - If the text cannot be made better, write "".
 
 # Form of your answer

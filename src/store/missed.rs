@@ -94,7 +94,8 @@ impl Store {
     }
 
     /// Saves what judges have said about it, with what comes of it, and tells the chat of the task unless it goes on as it
-    /// is. Nothing is saved, and nothing given, if the task or how its runs went is no longer as it was; it is then looked at again.
+    /// is. Nothing is saved, and nothing given, if the task or how its runs went is no longer as it was; it is then
+    /// looked at again.
     pub(crate) async fn end_missed(
         &self,
         Missed { task, runs, .. }: &Missed,
