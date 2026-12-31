@@ -21,14 +21,25 @@ const NIGHT: &str = "[app.checks]\nanswers = false\nworkers = false\nlearned = f
 
 const OLD_RUNS: u32 = 150;
 const OLD_FILES: u32 = 60;
+/// Runs with a check, messages that came and went by a messenger, and deleted skills.
+const OLD_OTHERS: u32 = 120;
 /// Of each two, the first one says all that the second one says.
 const SAME: u32 = 8;
 
 /// The parts of a night in which something takes long enough to be killed in it.
-const PARTS: [&str; 8] = ["runs", "stale", "memories", "tasks", "sent", "files", "contents", "pairs"];
+const PARTS: [&str; 11] =
+    ["runs", "checks", "stale", "memories", "skills", "tasks", "sent", "received", "files", "contents", "pairs"];
+
+/// After three answers about pairs, saving the next one takes longer than the test, in the middle of its transaction. A
+/// trigger cannot have the query itself.
+const HOLD: &str = "CREATE VIEW long_time AS
+      WITH RECURSIVE number(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM number LIMIT 100000000000) SELECT MAX(i) AS i FROM number;
+    CREATE TRIGGER hold BEFORE INSERT ON decisions
+      WHEN NEW.question = 'relation' AND (SELECT COUNT(*) FROM decisions WHERE question = 'relation') = 3
+    BEGIN SELECT i FROM long_time; END;";
 
 /// What there must never be, whenever the server is killed.
-const HALF_DONE: [(&str, &str); 7] = [
+const HALF_DONE: [(&str, &str); 9] = [
     (
         "a run that has lost only a part of what goes, or has lost it without a note",
         "SELECT 'run ' || id FROM runs r WHERE (emptied_at IS NOT NULL) = EXISTS (
@@ -56,6 +67,15 @@ const HALF_DONE: [(&str, &str); 7] = [
         "an answer about a pair that would be asked about again",
         "SELECT 'pair ' || d.item FROM decisions d WHERE about = 'pair' AND NOT EXISTS (
            SELECT 1 FROM asked_pairs WHERE one = MIN(d.item, d.other) AND other = MAX(d.item, d.other) AND done)",
+    ),
+    (
+        "a run without its checks that still has one, or the reverse",
+        "SELECT 'run ' || id FROM runs r WHERE thread_id = 2 AND unchecked = EXISTS (SELECT 1 FROM checks WHERE run_id = r.id)",
+    ),
+    (
+        "a skill that has lost only a part of its texts, or has lost them without a note",
+        "SELECT 'version ' || v.id FROM skill_versions v JOIN skills s ON s.id = v.skill_id
+         WHERE (s.purged_at IS NOT NULL) <> (v.summary = '' AND v.documentation = '' AND s.name LIKE '(deleted%')",
     ),
     ("a row that names one that is gone", "SELECT \"table\" || ' ' || rowid FROM pragma_foreign_key_check"),
 ];
@@ -97,6 +117,40 @@ async fn fill(server: &Server) {
                    VALUES (1, 'A task', 'deleted', 'reminder', ?1, ?1)";
         sqlx::query(sql).bind(at).execute(&mut *tx).await.unwrap();
     }
+    let long_ago = now - time::Duration::days(400);
+    sqlx::raw_sql(
+        "INSERT INTO threads (user_id, name, origin, created_at, updated_at) SELECT 1, 'c', 'web', created_at, created_at FROM threads;
+         INSERT INTO chats (id, channel, address, kind, thread_id, told_run, created_at)
+         VALUES (1, 'signal', 'x', 'owner', 2, 1000000, '2026-01-01T00:00:00Z')",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for number in 0..=OLD_OTHERS {
+        let at = if number == OLD_OTHERS { recent } else { long_ago };
+        let run = "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (2, 'chat', 'done', ?1, ?1)";
+        let run = sqlx::query(run).bind(at).execute(&mut *tx).await.unwrap().last_insert_rowid();
+        for sql in [
+            "INSERT INTO messages (thread_id, run_id, role, content, created_at) VALUES (2, ?1, 'user', 'Hi', ?2)",
+            "INSERT INTO steps (run_id, seq, kind, status, name, input, output, started_at, ended_at)
+             VALUES (?1, 1, 'check', 'done', 'x', '{}', 'secret', ?2, ?2)",
+            "INSERT INTO evidence (step_id, text) SELECT id, 'secret' FROM steps WHERE run_id = ?1",
+            "INSERT INTO checks (user_id, run_id, step_id, message_id, question, wording, evidence_id, outside, answer,
+                                 judge, created_at)
+             SELECT 1, ?1, s.id, (SELECT MAX(id) FROM messages), 'claimed_task', 'x', e.id, 0, 'no', 'language', ?2
+             FROM steps s JOIN evidence e ON e.step_id = s.id WHERE s.run_id = ?1",
+            "INSERT INTO received (channel, event, chat_id, sender, content, state, sent_at, created_at)
+             VALUES ('signal', ?1, 1, 'x', '{}', 'done', ?2, ?2)",
+            "INSERT INTO outbox (chat_id, kind, item, content, state, created_at)
+             VALUES (1, 'answer', ?1, '{}', 'sent', ?2)",
+            "INSERT INTO sent_parts (chat_id, event, outbox_id) SELECT 1, ?1, MAX(id) FROM outbox",
+            "INSERT INTO skills (name, state, created_at) VALUES ('s' || ?1, 'deleted', ?2)",
+            "INSERT INTO skill_versions (skill_id, version, summary, documentation, state, source, created_at)
+             SELECT (SELECT MAX(id) FROM skills), value, 'a', 'b', 'approved', 'draft', ?2 FROM json_each('[1, 2, 3]')",
+        ] {
+            sqlx::query(sql).bind(run).bind(at).execute(&mut *tx).await.unwrap();
+        }
+    }
     let folder = server.dir.path().join("data/files");
     std::fs::create_dir_all(&folder).unwrap();
     for file in 0..=OLD_FILES {
@@ -114,7 +168,6 @@ async fn fill(server: &Server) {
         .execute(&mut *tx)
         .await
         .unwrap();
-    let long_ago = now - time::Duration::days(400);
     let mut remember = Vec::new();
     for number in 0..40 {
         remember.push((format!("Fact{number} was never used."), "active", false));
@@ -170,6 +223,11 @@ async fn killed_in(part: &'static str) -> String {
     endpoint.follow(model);
     let server = Server::with(&endpoint, NIGHT).await;
     fill(&server).await;
+    if part == "pairs" {
+        let pool = database(&server.file(), false).await;
+        sqlx::raw_sql(HOLD).execute(&pool).await.unwrap();
+        pool.close().await;
+    }
     let mut running = server.start().await;
     let pool = database(&server.file(), true).await;
     let at = "SELECT job FROM nights WHERE ended_at IS NULL";
@@ -179,8 +237,17 @@ async fn killed_in(part: &'static str) -> String {
         assert!(started.elapsed() < Duration::from_secs(60), "the night does not come to {part}");
         tokio::time::sleep(Duration::from_micros(200)).await;
     }
+    let mut wait = Duration::from_millis(40).mul_f64(chance());
+    if part == "pairs" {
+        while numbers(&pool, "SELECT COUNT(*) FROM decisions WHERE question = 'relation'").await != [3] {
+            assert!(started.elapsed() < Duration::from_secs(60), "the night does not come to the third pair");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // An answer takes 30 ms.
+        wait = Duration::from_secs(1);
+    }
     pool.close().await;
-    tokio::time::sleep(Duration::from_millis(40).mul_f64(chance())).await;
+    tokio::time::sleep(wait).await;
     running.kill().unwrap();
     running.wait().unwrap();
 
@@ -189,6 +256,14 @@ async fn killed_in(part: &'static str) -> String {
     let about = format!("killed in {reached}");
     assert_whole(&server, &pool, &about).await;
     pool.close().await;
+
+    if part == "pairs" {
+        assert_eq!(reached, part);
+        let pool = database(&server.file(), false).await;
+        assert_eq!(numbers(&pool, "SELECT COUNT(*) FROM changes WHERE what = 'merged'").await, [3]);
+        sqlx::raw_sql("DROP TRIGGER hold; DROP VIEW long_time").execute(&pool).await.unwrap();
+        pool.close().await;
+    }
 
     let mut last = server.start().await;
     let report = server.ask("night", Some(json!({}))).await;
@@ -199,8 +274,12 @@ async fn killed_in(part: &'static str) -> String {
     assert_whole(&server, &pool, &about).await;
     assert_at_rest(&pool, &about).await;
     for (what, sql, left) in [
-        ("runs with their steps", "SELECT COUNT(*) FROM runs WHERE emptied_at IS NULL", 62),
+        ("runs with their steps", "SELECT COUNT(*) FROM runs WHERE emptied_at IS NULL", 63),
         ("tasks with their text", "SELECT COUNT(*) FROM tasks WHERE content <> ''", 1),
+        ("checks", "SELECT COUNT(*) FROM checks", 1),
+        ("skills with their texts", "SELECT COUNT(*) FROM skill_versions WHERE summary <> ''", 3),
+        ("sent messages", "SELECT COUNT(*) FROM outbox", 1),
+        ("received messages", "SELECT COUNT(*) FROM received", 1),
         ("files", "SELECT COUNT(*) FROM files", 1),
         (
             "memories that nothing used",
