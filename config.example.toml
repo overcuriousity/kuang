@@ -29,6 +29,7 @@ passkeys = true
 # Kuang does not start without an owner, one backend and roles.base.
 # [app]
 # owner = "you"
+#                                # Memories and skills belong to the server, so a new owner has those of the one before
 # timezone = "UTC"               # of tasks and of the current time that the model is told, such as "Europe/Berlin"
 # language = "en"
 

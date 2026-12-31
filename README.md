@@ -195,6 +195,8 @@ Once in each night, from 01:00 to 06:00 by `app.timezone` or as `[app.evolution]
 | Messages as they went to and came from a messenger | 90 days |
 | Deleted memories, skills and tasks | 30 days. After that nothing brings them back |
 
+Memories and skills belong to the server and not to an account. If you give `app.owner` another name, that account has all of them, which is what you want when you only change your own. Before somebody else becomes the owner, start with an empty data directory.
+
 ## Settings of a thread
 
 A thread can differ from the configuration. `/set` lists its settings, `/set inline_rounds 5` changes one, and `/set inline_rounds default` takes it back; the chat page has them under "Settings of this thread".

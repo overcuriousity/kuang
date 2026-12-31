@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO runs_to_index (run_id) SELECT id FROM runs\n         WHERE verdict = 'met' AND status = 'done' AND id NOT IN (SELECT run_id FROM runs_to_index) ORDER BY id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "5388238e67e3acd49766b9121e2db9e91a583f10c364ac191457305b0c404f80"
+}

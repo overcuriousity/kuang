@@ -131,14 +131,16 @@ async fn empty_words(db: &mut SqliteConnection, kind: Indexed) -> Result<(), Err
 }
 
 /// Has all messages and runs indexed anew. Rows that are in `runs_to_index` already stay, because their numbers must not
-/// be given again while [`Store::index_runs`] deals with them.
+/// be given again while [`Store::index_runs`] deals with them. Nothing deals with them while no drafts are made, so none
+/// of these runs gets another row.
 async fn start_over(db: &mut SqliteConnection) -> Result<(), Error> {
     empty_words(db, Indexed::Message).await?;
     empty_words(db, Indexed::Run).await?;
     sqlx::query!("DELETE FROM vectors WHERE kind = 'run'").execute(&mut *db).await?;
     sqlx::query!("UPDATE index_state SET last_message = 0").execute(&mut *db).await?;
     sqlx::query!(
-        "INSERT INTO runs_to_index (run_id) SELECT id FROM runs WHERE verdict = 'met' AND status = 'done' ORDER BY id"
+        "INSERT INTO runs_to_index (run_id) SELECT id FROM runs
+         WHERE verdict = 'met' AND status = 'done' AND id NOT IN (SELECT run_id FROM runs_to_index) ORDER BY id"
     )
     .execute(db)
     .await?;
@@ -155,6 +157,14 @@ impl Store {
             return Ok(());
         }
         let mut tx = self.write().await?;
+        let has_learned = sqlx::query_scalar!(
+            r#"SELECT (SELECT owner FROM index_state) IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM memories WHERE state = 'active' UNION ALL SELECT 1 FROM skills WHERE state = 'active'
+               ) AS "has!: bool""#
+        );
+        if has_learned.fetch_one(&mut *tx).await? {
+            tracing::warn!("app.owner has changed; the new owner has all memories and skills of the one before");
+        }
         start_over(&mut tx).await?;
         sqlx::query!("UPDATE index_state SET owner = ?", username).execute(&mut *tx).await?;
         tx.commit().await?;

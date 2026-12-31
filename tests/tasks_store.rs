@@ -1140,3 +1140,13 @@ async fn a_task_that_cannot_be_moved_at_the_start_does_not_keep_the_others_from_
     assert_eq!(f.task(ids[0]).await.next_at, Some(at("2026-12-27 09:00")));
     assert_eq!(f.task(ids[1]).await.next_at, Some(at("2026-12-27 10:00")));
 }
+
+#[tokio::test]
+async fn neither_the_tasks_nor_the_workers_of_a_chat_are_looked_for_among_all() {
+    let queries = [
+        ("tasks", "SELECT id FROM threads WHERE user_id = ?2)\n", "tasks_thread (thread_id=?)"),
+        ("known_workers", "WITH known(run) AS", "workflows_thread (thread_id=?)"),
+    ];
+    let few = ["SCAN k", "SCAN CONSTANT ROW", "SCAN threads", "USE TEMP B-TREE FOR ORDER BY"];
+    support::assert_plans(&queries, &few).await;
+}

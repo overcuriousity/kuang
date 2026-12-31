@@ -572,8 +572,7 @@ impl Store {
                       asked_call, created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime",
                       deleted_at AS "deleted_at: OffsetDateTime"
                FROM tasks
-               WHERE (?1 IS NULL OR thread_id = ?1)
-               AND (?2 IS NULL OR thread_id IN (SELECT id FROM threads WHERE user_id = ?2))
+               WHERE thread_id IN (SELECT ?1 WHERE ?1 IS NOT NULL UNION ALL SELECT id FROM threads WHERE user_id = ?2)
                AND CASE WHEN ?3 IS NULL THEN status <> 'deleted' ELSE status = ?3 END
                ORDER BY next_at IS NULL, julianday(next_at), id"#,
             thread,

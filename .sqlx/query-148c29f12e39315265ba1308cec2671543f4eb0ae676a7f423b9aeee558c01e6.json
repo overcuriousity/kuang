@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT (SELECT owner FROM index_state) IS NOT NULL AND EXISTS (\n                 SELECT 1 FROM memories WHERE state = 'active' UNION ALL SELECT 1 FROM skills WHERE state = 'active'\n               ) AS \"has!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "has!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "148c29f12e39315265ba1308cec2671543f4eb0ae676a7f423b9aeee558c01e6"
+}
