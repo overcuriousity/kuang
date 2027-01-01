@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT last_message FROM followed",
+  "describe": {
+    "columns": [
+      {
+        "name": "last_message",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "followed",
+            "name": "last_message"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "69bee97ccf948c8596dea86efbe7dab4c4fc90063a218a38ebff94913616b08b"
+}

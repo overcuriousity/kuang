@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH seen(run) AS (SELECT value ->> 0 FROM json_each(?))\n               SELECT f.report_run AS \"run!: i64\", r.ended_at AS \"ended_at: OffsetDateTime\"\n               FROM seen n CROSS JOIN workers w ON w.run_id = n.run CROSS JOIN workflows f ON f.id = w.workflow_id\n               CROSS JOIN runs r ON r.id = w.run_id\n               WHERE f.report_run IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "report_run"
+          }
+        }
+      },
+      {
+        "name": "ended_at: OffsetDateTime",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "ended_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "8d8d49ad1d84e2a253f55e1cf7b8550f0047d780db1197768ec1523400f06bd2"
+}

@@ -260,6 +260,23 @@ async fn deleting_a_merged_memory_says_how_the_others_come_back() {
 }
 
 #[tokio::test]
+async fn the_changes_say_which_one_has_resolved_a_contradiction() {
+    let s = setup().await;
+    let (one, other) = (s.add(noted("The user lives in Leeds.")).await, s.add(noted("The user lives in York.")).await);
+    assert!(s.store.merge(one, other, &Relation::Contradict, None, &[], OffsetDateTime::now_utc()).await.unwrap());
+    assert!(s.client.says(&["memory", "changes"]).await.contains("contradiction resolved  merge"));
+    let changes = s.json("/changes").await;
+    assert_eq!(
+        (&changes["changes"][0]["contradiction"], &changes["changes"][1]["contradiction"]),
+        (&json!(true), &Value::Null)
+    );
+    let said = s.client.says(&["memory", "delete", "2"]).await;
+    let expected = "Memory 2 had taken the place of memory 1, which contradicts it and is not in use either; that and \
+        then `kuang memory undo 3` bring both back.\n";
+    assert!(said.ends_with(expected), "{said}");
+}
+
+#[tokio::test]
 async fn a_search_finds_memories_and_messages() {
     let s = setup_with(|s| s.timezone = "Asia/Kolkata".into()).await;
     assert_eq!(s.client.says(&["memory", "search", "tomatoes"]).await, "Nothing found. Try other words.\n");
@@ -324,6 +341,29 @@ async fn skills_are_listed_and_shown_and_an_earlier_version_is_put_in_use() {
     assert_eq!((said.as_str(), s.in_use().await), (expected, Some(1)));
     let sentence = "Version 1 of backup is in use already, so nothing was done.\n";
     assert_eq!(s.client.fails(&["skills", "use", "backup", "1"]).await, sentence);
+}
+
+#[tokio::test]
+async fn a_revision_is_named_as_one() {
+    let s = setup().await;
+    s.add_version(version("Run dumpall.", false)).await;
+    s.add_version(version("Run basebackup.", true)).await;
+    let sql = "UPDATE skill_versions SET revised = 1, source = 'draft' WHERE version = 2";
+    sqlx::query(sql).execute(&s.app.st.pool).await.unwrap();
+    let shown = s.client.says(&["skills", "show", "backup"]).await;
+    assert!(shown.starts_with("Version 2 of backup is in use, from revision, with text"), "{shown}");
+    assert!(shown.contains("in use      revision, outside text"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_suspended_skill_says_why() {
+    let s = setup().await;
+    s.add_version(version("Run dumpall.", false)).await;
+    support::suspend(&s.app.st.pool, "backup").await;
+    let shown = s.client.says(&["skills", "show", "backup"]).await;
+    let why =
+        "No version of backup is in use. Suspended, because it failed in 5 of 6 runs and other texts did not help.";
+    assert!(shown.starts_with(why), "{shown}");
 }
 
 #[tokio::test]
@@ -481,4 +521,20 @@ async fn the_messengers_are_listed_with_what_the_owner_can_do() {
     s.client.login(&token(&s.app, "eve").await).await;
     assert!(s.client.fails(&["connections"]).await.contains("do not have access"));
     assert!(!s.client.says(&["status"]).await.contains("Matrix"));
+}
+
+#[tokio::test]
+async fn loops_are_shown_as_text_and_as_json() {
+    let s = setup().await;
+    let said = s.client.says(&["loops"]).await;
+    for part in [
+        "Memories: Help more often than they mislead.",
+        "Skills: none could be left out",
+        "Cases: 0, sealed: 0",
+        "Last night: none",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+    let answer: Value = serde_json::from_str(&s.client.says(&["loops", "--json"]).await).unwrap();
+    assert_eq!((answer["loops"].as_array().unwrap().len(), &answer["on"]), (5, &json!(true)));
 }

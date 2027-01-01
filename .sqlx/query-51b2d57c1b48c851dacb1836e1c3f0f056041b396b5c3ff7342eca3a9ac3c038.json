@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.item AS \"item!\" FROM json_each(?) w CROSS JOIN changed c ON c.kind = 'memory' AND c.item = w.value\n               JOIN changes h ON h.id = c.change_id\n               WHERE h.by = 'regulator' AND h.what = 'deleted'\n                 AND c.change_id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = c.item)",
+  "describe": {
+    "columns": [
+      {
+        "name": "item!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "item"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "51b2d57c1b48c851dacb1836e1c3f0f056041b396b5c3ff7342eca3a9ac3c038"
+}

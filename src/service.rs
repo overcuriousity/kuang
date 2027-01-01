@@ -2,6 +2,7 @@
 
 pub mod channels;
 pub mod learned;
+pub mod loops;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -24,17 +25,19 @@ use crate::config::{Checks, Settings};
 use crate::engine::prompt::{Prompts, WorkerTexts};
 use crate::engine::{Compacted, Engine, Runner, recover, to_the_end};
 use crate::error::Error;
+use crate::evolution::night::{self, NightReport, Nights};
 use crate::files::Files;
 use crate::llm::transcribe::Transcriber;
 use crate::llm::{NamedBackend, Pool};
 use crate::memory::embed::Embedder;
 use crate::memory::librarian::{self, Librarian, LibrarianParts};
+use crate::store::counted;
 use crate::store::index::IndexStatus;
 use crate::store::{
     Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, KeptFile, Known, Message, NOTHING_TO_STOP,
-    NewMessage, Origin, Received, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus, Stopping, Store, Task,
-    TaskFilter, TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer,
-    first_answer_stands,
+    NewMessage, Origin, Rating, Received, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus, Stopping,
+    Store, Task, TaskFilter, TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer,
+    final_answer, first_answer_stands,
 };
 use crate::tools::path::{DECLINED, Envelope, marked};
 use crate::tools::redact::Redactor;
@@ -58,6 +61,7 @@ const RESTARTS: &str = "Kuang restarts now and is back in a moment.";
 const NO_SYSTEMD: &str = "Kuang does not run under systemd here, so restart it yourself.";
 /// Kept as the reason of a task that a person has completed.
 const COMPLETED: &str = "The user has completed it.";
+const NO_NIGHTS: &str = "Kuang does not clean up here.";
 const STILL_STOPPING: &str = "The last answer is still being stopped; send /new again in a moment.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +101,8 @@ pub struct Status {
 pub struct RunDetail {
     pub run: Run,
     pub steps: Vec<Step>,
+    /// Most of its steps were deleted, because it ended so long ago.
+    pub is_emptied: bool,
     /// Those of its messages and those that it has sent.
     pub files: Vec<KeptFile>,
     /// Why a worker has its verdict, as in [`Service::worker`].
@@ -133,6 +139,7 @@ pub struct ServiceParts {
     pub decider: Arc<Decider>,
     pub redactor: Redactor,
     pub shell: Result<(), String>,
+    pub nights: Nights,
     /// Something starts the server again when it ends with a failure.
     pub supervised: bool,
 }
@@ -595,7 +602,8 @@ impl Service {
         let reason = store.worker(run.id).await?.and_then(|worker| self.told(worker).reason);
         let mut flags = store.flagged(&[run.id]).await?;
         flags.retain(|flag| reply.as_ref().is_some_and(|reply| reply.message == flag.message));
-        Ok(RunDetail { run, steps, files, reason, reply, flags })
+        let is_emptied = self.parts.store.is_emptied(run.id).await?;
+        Ok(RunDetail { run, steps, is_emptied, files, reason, reply, flags })
     }
 
     /// A file in a thread of the user, without its content.
@@ -696,12 +704,17 @@ impl Service {
         if content.is_empty() {
             return Err(unprocessable("Write a message first.".to_owned()));
         }
-        let (parts, first) = (parts.clone(), message(content, false, attachment.is_some()));
+        self.queue(thread, content, attachment.is_some()).await.map(Sent::Run)
+    }
+
+    /// Queues a message as it is, also one that looks like a command, and gives its run.
+    pub(crate) async fn queue(&self, thread: i64, content: String, outside: bool) -> Result<i64, Error> {
+        let (parts, first) = (self.parts.clone(), message(content, false, outside));
         to_the_end(async move {
             let run = parts.store.enqueue(thread, first).await?;
             parts.engine.send_queued(&run);
             parts.runner.wake(thread);
-            Ok(Sent::Run(run.id))
+            Ok(run.id)
         })
         .await
     }
@@ -784,6 +797,9 @@ impl Service {
     /// other server uses the same data.
     pub async fn resume(&self) -> Result<(), Error> {
         let ServiceParts { store, engine, runner, settings, .. } = &*self.parts;
+        store.look_back(settings.looks_back()).await?;
+        store.evolve(settings.evolution.enabled).await?;
+        store.measure_judges(settings.measures_judges()).await?;
         let open_threads = recover(store, engine.tools()).await?;
         self.librarian.get_or_init(|| {
             let jobs = librarian::jobs(&self.parts);
@@ -793,6 +809,28 @@ impl Service {
         let settings = settings.clone();
         self.keeper.get_or_init(|| Keeper::start(KeeperParts { store, engine, settings, runner, open_threads }));
         Ok(())
+    }
+
+    /// As [`Self::night_for`], without a key.
+    pub async fn night(&self, user: &User) -> Result<NightReport, Error> {
+        self.night_for(user, None).await
+    }
+
+    /// Has all done at once that is otherwise done in the night, and waits until nothing of it is due any more, but no
+    /// longer than 2 hours. Who calls it while one goes on waits for the same night. It goes on without the caller, and
+    /// gives way to runs as every night does.
+    ///
+    /// `key` is made up by the caller, who can ask with it again if the answer was lost.
+    pub async fn night_for(&self, user: &User, key: Option<String>) -> Result<NightReport, Error> {
+        self.check_owner(user)?;
+        let ServiceParts { store, settings, nights, .. } = &*self.parts;
+        if !settings.evolution.housekeeping || self.librarian.get().is_none() {
+            return Err(OcError::Conflict(NO_NIGHTS.into()).into());
+        }
+        tokio::select! {
+            report = nights.done(night::LONGEST, key, || store.nudge_librarian()) => Ok(report),
+            () = self.closing.cancelled() => Ok(nights.so_far()),
+        }
     }
 
     /// To be called before the process ends.
@@ -852,6 +890,13 @@ impl Service {
                     return Err(unprocessable(commands::alone("memory")));
                 }
                 self.memory_command().await?
+            }
+            Command::Loops(rest) => {
+                self.check_owner(user)?;
+                if !rest.is_empty() {
+                    return Err(unprocessable(commands::alone("loops")));
+                }
+                self.loops_command(user).await?
             }
             Command::RebuildIndex(rest) => {
                 self.check_owner(user)?;
@@ -988,13 +1033,13 @@ impl Service {
     }
 
     async fn rate(&self, thread: i64, verdict: Verdict) -> Result<&'static str, Error> {
-        if !self.parts.store.rate_last_run(thread, verdict).await? {
-            return Ok("There is no finished answer to rate yet.");
-        }
-        Ok(if verdict == Verdict::Met {
-            "Noted: the last answer was right."
-        } else {
-            "Noted: the last answer was wrong."
+        Ok(match self.parts.store.rate_last_run(thread, verdict).await? {
+            Rating::Nothing => "There is no finished answer to rate yet.",
+            Rating::Notice => {
+                "The last message was no answer but a notice from the system, so there is nothing to rate."
+            }
+            Rating::Noted if verdict == Verdict::Met => "Noted: the last answer was right.",
+            Rating::Noted => "Noted: the last answer was wrong.",
         })
     }
 }
@@ -1030,11 +1075,6 @@ fn refusal_as_reply(done: Result<Sent, Error>) -> Result<Sent, Error> {
 
 fn message(content: String, hidden: bool, outside: bool) -> NewMessage {
     NewMessage { role: Role::User, content, tool_calls: Vec::new(), call_id: None, hidden, outside }
-}
-
-/// `1 skill`, `2 skills`
-fn counted(count: u32, what: &str) -> String {
-    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
 /// `a`, `one of a or b`, `one of a, b or c`

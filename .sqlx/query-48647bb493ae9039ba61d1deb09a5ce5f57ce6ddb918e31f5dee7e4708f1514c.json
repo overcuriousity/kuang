@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM thumbs WHERE event = ?\n                   AND EXISTS (SELECT 1 FROM received r WHERE r.id = thumbs.received_id AND r.chat_id = ? AND r.sender = ?)\n                 RETURNING run_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "thumbs",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "48647bb493ae9039ba61d1deb09a5ce5f57ce6ddb918e31f5dee7e4708f1514c"
+}

@@ -67,6 +67,19 @@ pub enum Verdict {
     Unknown,
 }
 
+/// Whose word a verdict is. The first one has the most authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, sqlx::Type, Serialize, ToSchema)]
+#[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum VerdictSource {
+    Owner,
+    /// Code could compare the result with what was asked for.
+    Code,
+    /// What the owner wrote next says it.
+    FollowUp,
+    Model,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
@@ -133,6 +146,16 @@ pub struct Thread {
     pub updated_at: OffsetDateTime,
 }
 
+/// What came of a word of the user about the last answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rating {
+    Noted,
+    /// No answer is there yet.
+    Nothing,
+    /// A notice came last, which is no answer.
+    Notice,
+}
+
 #[derive(Debug, Clone)]
 pub struct Run {
     pub id: i64,
@@ -140,6 +163,8 @@ pub struct Run {
     pub kind: RunKind,
     pub status: RunStatus,
     pub verdict: Verdict,
+    /// Nothing without a verdict.
+    pub verdict_source: Option<VerdictSource>,
     pub error: Option<String>,
     /// The run has seen content that did not come from its user.
     pub outside: bool,

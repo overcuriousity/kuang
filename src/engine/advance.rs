@@ -61,6 +61,9 @@ pub struct EngineParts {
     pub context: ContextSettings,
     pub memory: config::Memory,
     pub skills: config::Skills,
+    pub evolution: config::Evolution,
+    /// As far as somebody compares it.
+    pub leave_out: config::LeaveOut,
     pub search: Arc<Search>,
     pub events: Events,
     /// The same one that `path` and its tools have, or saved calls no longer match their results.
@@ -225,6 +228,10 @@ impl Engine {
     pub async fn primary_in(&self, thread: i64, owner: bool) -> Result<BackendConfig, Error> {
         let scope = self.scope_of_chats(thread, owner).await?;
         Ok(self.base(&scope).primary().clone())
+    }
+
+    pub(crate) fn redactor(&self) -> &Redactor {
+        &self.parts.redactor
     }
 
     pub(crate) fn toolbox(&self) -> &Toolbox {

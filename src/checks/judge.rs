@@ -62,6 +62,8 @@ struct Decision {
     model: String,
     active: bool,
     evidence_chars: usize,
+    /// Those that the owner has written in the configuration.
+    thresholds: BTreeMap<String, f64>,
 }
 
 /// What came of the questions, ready for `Store::end_check`.
@@ -73,6 +75,8 @@ pub struct Judgement {
     pub usage: Usage,
     /// The language model that was asked, if one was.
     pub backend: Option<String>,
+    /// Why the language model gave no answer at all.
+    pub failure: Option<LlmError>,
 }
 
 /// The decision model, and from which probability on its answers count, where that was measured. Without a threshold it is
@@ -93,6 +97,8 @@ struct Spoken {
     answers: BTreeMap<Question, (CheckAnswer, Option<String>)>,
     usage: Usage,
     backend: Option<String>,
+    /// The one behind the backend.
+    model: Option<String>,
     /// Why there is no answer.
     failure: Option<PoolError>,
 }
@@ -135,18 +141,38 @@ impl Judges {
                 model: settings.model.clone(),
                 active: settings.active,
                 evidence_chars: settings.context_chars,
+                thresholds: settings.thresholds.clone(),
             }),
         })
     }
 
     /// Nothing without a decision model.
     pub async fn decision_model(&self) -> Result<Option<DecisionModel>, Error> {
-        let Some(Decision { model, active, .. }) = &self.decision else { return Ok(None) };
+        let Some(Decision { model, active, thresholds: configured, .. }) = &self.decision else { return Ok(None) };
         let mut thresholds = Vec::new();
         for question in Question::ALL {
-            thresholds.push((question, self.store.threshold(model, question, self.wordings.hash(question)).await?));
+            let threshold = match configured.get(question.as_str()) {
+                Some(threshold) => Some(*threshold),
+                None => self.store.threshold(model, question, self.wordings.hash(question)).await?,
+            };
+            thresholds.push((question, threshold));
         }
         Ok(Some(DecisionModel { model: model.clone(), active: *active, thresholds }))
+    }
+
+    /// The model whose word counts about this question now, if there is one. `language` are those that are asked for it.
+    pub(crate) async fn asked_now(&self, question: Question, language: &Pool) -> Option<String> {
+        if let Some(Decision { model, active: true, .. }) = &self.decision
+            && !goes_to_the_other(&self.store, model, language, question.as_str(), self.wording(question)).await
+        {
+            return Some(model.clone());
+        }
+        (!language.is_empty()).then(|| language.primary().model.clone())
+    }
+
+    /// As [`Wordings::hash`].
+    pub(crate) fn wording(&self, question: Question) -> &str {
+        self.wordings.hash(question)
     }
 
     /// The host of the decision model, if there is one.
@@ -186,18 +212,36 @@ impl Judges {
         Ok(probabilities.remove(question.as_str()))
     }
 
+    /// Whether a decision model answers before the language model.
+    pub fn has_active_decision(&self) -> bool {
+        self.decision.as_ref().is_some_and(|decision| decision.active)
+    }
+
     /// Asks about an evidence. Never fails: a question without a usable answer is unknown. `language` are
     /// the backends that judge.
     pub async fn judge(&self, evidence: &Evidence, questions: &[Question], language: &Pool) -> Judgement {
-        if questions.is_empty() {
+        self.judge_beside(evidence, questions, &[], language).await
+    }
+
+    /// As [`Self::judge`], with more questions that only an active decision model is asked, in the same request. What it
+    /// leaves open of these is unknown. Their checks come last.
+    pub async fn judge_beside(
+        &self,
+        evidence: &Evidence,
+        questions: &[Question],
+        beside: &[Question],
+        language: &Pool,
+    ) -> Judgement {
+        let all = [questions, beside].concat();
+        if all.is_empty() {
             return Judgement::default();
         }
-        let judged = tokio::time::timeout(self.limit, self.ask_all(evidence, questions, language)).await;
+        let judged = tokio::time::timeout(self.limit, self.ask_all(evidence, &all, questions, language)).await;
         judged.unwrap_or_else(|_| {
             tracing::warn!(seconds = self.limit.as_secs(), "a check took too long and was given up");
             let shown = evidence.text(EVIDENCE_CHARS);
-            let checks = questions.iter().map(|question| self.unknown(*question, &shown)).collect();
-            Judgement { checks, ..Judgement::default() }
+            let checks = all.iter().map(|question| self.unknown(*question, &shown)).collect();
+            Judgement { checks, failure: Some(LlmError::TimedOut), ..Judgement::default() }
         })
     }
 
@@ -209,6 +253,7 @@ impl Judges {
             answer: CheckAnswer::Unknown,
             judge: None,
             backend: None,
+            model: None,
             language_answer: None,
             reason: None,
             decision_model: None,
@@ -216,7 +261,14 @@ impl Judges {
         }
     }
 
-    async fn ask_all(&self, evidence: &Evidence, questions: &[Question], language: &Pool) -> Judgement {
+    /// `to_language` are those of the questions that the language model is asked too.
+    async fn ask_all(
+        &self,
+        evidence: &Evidence,
+        questions: &[Question],
+        to_language: &[Question],
+        language: &Pool,
+    ) -> Judgement {
         let ask = |questions: Vec<Question>| async move { self.ask_language(evidence, &questions, language).await };
         let mut decided = BTreeMap::new();
         let mut counted = Usage::default();
@@ -226,16 +278,21 @@ impl Judges {
             counted = found.1;
             for question in questions {
                 let Some(probabilities) = found.0.get(question.as_str()) else { continue };
+                // It was asked all the same, because only so it can be measured that it has become better.
+                let wording = self.wordings.hash(*question);
+                if goes_to_the_other(&self.store, &decision.model, language, question.as_str(), wording).await {
+                    continue;
+                }
                 let answer = match self.threshold(decision, *question).await {
                     Some(threshold) => decide(*question, probabilities, threshold),
                     None => likeliest(*question, probabilities),
                 };
                 decided.extend(answer.map(|answer| (*question, answer)));
             }
-            let left: Vec<Question> = questions.iter().copied().filter(|q| !decided.contains_key(q)).collect();
+            let left: Vec<Question> = to_language.iter().copied().filter(|q| !decided.contains_key(q)).collect();
             (if left.is_empty() { Spoken::default() } else { ask(left).await }, found)
         } else {
-            self.ask_both(evidence, questions, ask(questions.to_vec())).await
+            self.ask_both(evidence, to_language, ask(to_language.to_vec())).await
         };
 
         let model = self.decision.as_ref().map(|decision| &decision.model);
@@ -257,6 +314,7 @@ impl Judges {
                 answer,
                 judge: (answer != CheckAnswer::Unknown).then_some(Judged::Language),
                 backend: spoken.backend.clone(),
+                model: spoken.model.clone(),
                 language_answer: spoken.evidence.is_some().then_some(answer),
                 reason,
                 ..check
@@ -269,10 +327,14 @@ impl Judges {
                 output: spoken.usage.output.saturating_add(counted.output),
             },
             backend: spoken.backend,
+            failure: spoken.failure.map(|failure| failure.error),
         }
     }
 
     async fn threshold(&self, decision: &Decision, question: Question) -> Option<f64> {
+        if let Some(threshold) = decision.thresholds.get(question.as_str()) {
+            return Some(*threshold);
+        }
         let threshold = self.store.threshold(&decision.model, question, self.wordings.hash(question)).await;
         threshold
             .inspect_err(|error| tracing::error!(%error, "a threshold cannot be read, so the likeliest answer counts"))
@@ -372,14 +434,36 @@ impl Judges {
             evidence: Some(evidence.clone()),
             answers: questions.iter().map(answer).collect(),
             usage: completion.usage,
+            model: language.model(&backend).map(str::to_owned),
             backend: Some(backend),
             failure: None,
         }
     }
 }
 
+/// Whether the decision model is wrong so often about this question that the language model decides it, unless that one is
+/// no better.
+async fn goes_to_the_other(
+    store: &Store,
+    decision_model: &str,
+    language: &Pool,
+    question: &str,
+    wording: &str,
+) -> bool {
+    !language.is_empty()
+        && is_poor(store, decision_model, question, wording).await
+        && !is_poor(store, &language.primary().model, question, wording).await
+}
+
+pub(crate) async fn is_poor(store: &Store, judge: &str, question: &str, wording: &str) -> bool {
+    let is_poor = store.is_poor(judge, question, wording).await;
+    is_poor
+        .inspect_err(|error| tracing::error!(%error, "how good a judge is cannot be read, so it is asked"))
+        .unwrap_or_default()
+}
+
 /// As much of the evidence as each of the backends has room for, beside the `taken` tokens and its answer.
-pub(super) fn fitted(evidence: &Evidence, language: &Pool, taken: u32, max_tokens: u32) -> String {
+pub(crate) fn fitted(evidence: &Evidence, language: &Pool, taken: u32, max_tokens: u32) -> String {
     let bytes = bytes_left(language, taken, max_tokens);
     let mut chars = EVIDENCE_CHARS.min(bytes).max(FEWEST_CHARS);
     loop {
@@ -416,7 +500,7 @@ fn schema(questions: &[Question]) -> Value {
 }
 
 fn explanation(question: Question) -> &'static str {
-    if question == Question::Objective { REASON } else { QUOTE }
+    if matches!(question, Question::Objective | Question::Answered | Question::FollowUp) { REASON } else { QUOTE }
 }
 
 /// The verdict of a language model on one question, with its reason or quote.
@@ -427,7 +511,8 @@ fn read(question: Question, given: &Value, answer: &str, redactor: &Redactor) ->
     let verdict = given[VERDICT].as_str().and_then(|word| word.trim().to_lowercase().parse::<CheckAnswer>().ok());
     let verdict = verdict.filter(|verdict| question.answers().contains(verdict));
     // A judge that makes a quote up has not found the claim either.
-    let verdict = verdict.filter(|verdict| *verdict != CheckAnswer::Yes || is_quoted(&text, answer));
+    let needs_quote = |verdict: &CheckAnswer| *verdict == CheckAnswer::Yes && explanation(question) == QUOTE;
+    let verdict = verdict.filter(|verdict| !needs_quote(verdict) || is_quoted(&text, answer));
     (verdict.unwrap_or(CheckAnswer::Unknown), reason)
 }
 
@@ -460,10 +545,16 @@ fn short(text: &str) -> String {
 
 /// The answer of a decision model without a threshold, as the view `judged_checks` finds it too.
 pub fn likeliest(question: Question, probabilities: &BTreeMap<String, f64>) -> Option<CheckAnswer> {
-    if question != Question::Objective {
-        return decide(question, probabilities, 0.5);
+    match question {
+        Question::Objective => most_likely(probabilities)?.parse().ok(),
+        Question::FollowUp => {
+            // A wrong verdict is worse than none.
+            let most = *probabilities.get(most_likely(probabilities)?)?;
+            let is_tie = probabilities.values().filter(|probability| **probability == most).count() > 1;
+            if is_tie { Some(CheckAnswer::Other) } else { most_likely(probabilities)?.parse().ok() }
+        }
+        _ => decide(question, probabilities, 0.5),
     }
-    most_likely(probabilities)?.parse().ok()
 }
 
 /// Of equal ones the first.
@@ -472,8 +563,11 @@ pub(super) fn most_likely(probabilities: &BTreeMap<String, f64>) -> Option<&str>
     Some(first.0)
 }
 
-/// Nothing when a probability is missing.
+/// Nothing when a probability is missing. What the owner's next message says has no threshold.
 pub(crate) fn decide(question: Question, probabilities: &BTreeMap<String, f64>, threshold: f64) -> Option<CheckAnswer> {
+    if question == Question::FollowUp {
+        return likeliest(question, probabilities);
+    }
     let of = |answer: CheckAnswer| probabilities.get(answer.as_str()).copied();
     if question != Question::Objective {
         let yes = of(CheckAnswer::Yes)? >= threshold;

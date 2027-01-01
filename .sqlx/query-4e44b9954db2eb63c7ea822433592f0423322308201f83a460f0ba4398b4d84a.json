@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO thumbs (received_id, run_id, event, up) VALUES (?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "4e44b9954db2eb63c7ea822433592f0423322308201f83a460f0ba4398b4d84a"
+}

@@ -267,6 +267,7 @@ fn worker(id: i64, status: RunStatus, needs: Vec<i64>) -> Worker {
         kind: RunKind::Worker,
         status,
         verdict: Verdict::Unknown,
+        verdict_source: None,
         error: None,
         outside: false,
         hops: 1,

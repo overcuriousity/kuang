@@ -16,7 +16,7 @@ use crate::service::learned::{Logged, MemoryAction, MemoryDetail, MemoryQuery, S
 use crate::state::AppState;
 use crate::store::changes::{Area, Kind, Source, Undone, What};
 use crate::store::memories::{Memory, MemoryState};
-use crate::store::skills::{Skill, SkillState, SkillVersion, VersionState};
+use crate::store::skills::{Skill, SkillState, SkillVersion, Suspended, VersionState};
 use crate::tools::memory::{FoundMessage, Speaker};
 
 pub(super) fn routes() -> OpenApiRouter<AppState> {
@@ -277,7 +277,7 @@ async fn search(
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct ChangesQuery {
-    /// Without one, you get the changes of both.
+    /// Without one, you get the changes of all.
     area: Option<Area>,
     /// The id of the oldest change you have.
     before: Option<i64>,
@@ -302,6 +302,9 @@ struct ChangeView {
     /// The change that this one has undone.
     undoes: Option<i64>,
     undone_by: Option<i64>,
+    /// Only of a merge in which one memory has taken the place of another because both cannot be true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    contradiction: bool,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
     items: Vec<ItemView>,
@@ -314,13 +317,20 @@ struct ChangeView {
 #[derive(Serialize, ToSchema)]
 struct ItemView {
     kind: Kind,
+    /// It was deleted so long ago that only its number is left, if it has one.
+    gone: bool,
     /// The number of a memory.
     memory: Option<i64>,
     /// The name of a skill.
     skill: Option<String>,
     /// The number of a version of that skill.
     version: Option<u32>,
-    /// A memory, or the summary of a version.
+    /// The number of a task.
+    task: Option<i64>,
+    /// What a worker was to do for that task before a change that has rewritten it.
+    before: Option<String>,
+    /// A memory, the summary of a version, what a task says, how strict saving from a source is, or from which probability
+    /// on a yes of the decision model counts.
     text: Option<String>,
     /// Where it was written. Of a skill, the version in use, like what follows.
     source: Option<Source>,
@@ -334,6 +344,9 @@ struct ItemView {
 struct MergeView {
     /// The merge.
     change: i64,
+    /// One memory has taken the place of another because both cannot be true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    contradiction: bool,
     /// The memory that had taken the place of the others.
     memory: i64,
     /// The memories that are not in use because of it.
@@ -344,9 +357,12 @@ impl From<Touched> for ItemView {
     fn from(item: Touched) -> Self {
         let of = |kind: Kind, source: Option<Source>, outside: bool, run: Option<i64>| Self {
             kind,
+            gone: false,
             memory: None,
             skill: None,
             version: None,
+            task: None,
+            before: None,
             text: None,
             source,
             outside,
@@ -358,17 +374,33 @@ impl From<Touched> for ItemView {
                 text: Some(memory.content),
                 ..of(Kind::Memory, Some(memory.source), memory.outside, memory.run_id)
             },
+            Touched::Source(strictness) => {
+                Self { text: Some(strictness.told()), ..of(Kind::Source, Some(strictness.source), false, None) }
+            }
+            Touched::Threshold(moved) => Self { text: Some(moved.told()), ..of(Kind::Threshold, None, false, None) },
+            Touched::Task(task, before) => Self {
+                task: Some(task.id),
+                before,
+                text: Some(task.prompt.unwrap_or(task.content)),
+                ..of(Kind::Task, None, task.outside, task.prompt_run.or(task.content_run))
+            },
+            Touched::Gone(kind, item) => Self {
+                gone: true,
+                memory: (kind == Kind::Memory).then_some(item),
+                task: (kind == Kind::Task).then_some(item),
+                ..of(kind, None, false, None)
+            },
             Touched::Skill(Skill { name, current, .. }) => {
                 let current = current.as_ref();
                 let outside = current.is_some_and(|version| version.outside);
                 let run = current.and_then(|version| version.run_id);
-                Self { skill: Some(name), ..of(Kind::Skill, current.map(|version| version.source), outside, run) }
+                Self { skill: Some(name), ..of(Kind::Skill, current.map(SkillVersion::author), outside, run) }
             }
             Touched::Version(name, version) => Self {
                 skill: Some(name),
                 version: Some(version.version),
-                text: Some(version.summary),
-                ..of(Kind::Version, Some(version.source), version.outside, version.run_id)
+                text: Some(version.summary.clone()),
+                ..of(Kind::Version, Some(version.author()), version.outside, version.run_id)
             },
         }
     }
@@ -383,12 +415,14 @@ impl From<Logged> for ChangeView {
             run: change.run_id,
             undoes: change.undoes,
             undone_by: change.undone_by,
+            contradiction: change.is_contradiction,
             created_at: change.created_at,
             items: items.into_iter().map(ItemView::from).collect(),
             merge: merge.map(|merge| MergeView {
                 change: merge.change,
                 memory: merge.memory,
                 instead_of: merge.instead_of,
+                contradiction: merge.is_contradiction,
             }),
         }
     }
@@ -398,7 +432,7 @@ async fn made(st: &AppState, user: &User, change: i64) -> Answer<ChangeView> {
     Ok(Json(st.service.change(user, change).await?.into()))
 }
 
-/// At most 20 changes of memories and skills, the newest first.
+/// At most 20 changes of memories and skills, and of tasks by a judge or by Kuang itself, the newest first.
 #[utoipa::path(get, path = "/changes", params(ChangesQuery),
     responses((status = 200, body = ChangesView), (status = 403, body = ErrorBody)))]
 async fn changes(
@@ -415,7 +449,7 @@ async fn changes(
 #[utoipa::path(post, path = "/changes/{id}/undo", params(("id" = i64, Path)),
     responses((status = 200, body = ChangeView), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 409, description = "It is undone already, or a later change has to be undone first, which the \
-            sentence names.", body = ErrorBody),
+            sentence names, or the task was changed since, or what it was about was deleted for good.", body = ErrorBody),
         (status = 422, description = "What would come back does not fit what is there now.", body = ErrorBody)))]
 async fn undo(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path<i64>) -> Answer<ChangeView> {
     let sentence = match st.service.undo(&user, id).await? {
@@ -423,6 +457,10 @@ async fn undo(ApiUser(user): ApiUser, State(st): State<AppState>, Path(id): Path
         Undone::Later(later) => {
             format!("Change {id} cannot be undone yet, because of the later change {later}. Undo that one first.")
         }
+        Undone::TaskChanged(task) => {
+            format!("Change {id} cannot be undone, because task {task} was changed since.")
+        }
+        Undone::Gone => format!("What change {id} was about was deleted for good, so it cannot be undone."),
         Undone::NotUndoable => format!("Change {id} is undone already."),
     };
     Err(OcError::Conflict(sentence).into())
@@ -442,6 +480,8 @@ struct SkillView {
     /// How many runs that have read it reached what they were for.
     met: u32,
     not_met: u32,
+    /// Why Kuang has taken it out of use, if it has.
+    suspended: Option<String>,
 }
 
 impl From<&Skill> for SkillView {
@@ -452,10 +492,11 @@ impl From<&Skill> for SkillView {
             state: skill.state,
             version: current.map(|version| version.version),
             summary: current.map(|version| version.summary.clone()),
-            source: current.map(|version| version.source),
+            source: current.map(SkillVersion::author),
             outside: current.is_some_and(|version| version.outside),
             met: skill.rate.met,
             not_met: skill.rate.not_met,
+            suspended: skill.suspended.map(Suspended::told),
         }
     }
 }
@@ -489,11 +530,11 @@ struct VersionView {
 impl VersionView {
     fn new(version: SkillVersion, made_of: Vec<i64>) -> Self {
         Self {
+            source: version.author(),
             version: version.version,
             state: version.state,
             summary: version.summary,
             documentation: version.documentation,
-            source: version.source,
             outside: version.outside,
             made_of,
             run: version.run_id,

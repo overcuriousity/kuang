@@ -1,0 +1,105 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH known(run) AS (\n                 SELECT w.run_id FROM workflows f CROSS JOIN workers w ON w.workflow_id = f.id\n                 WHERE f.thread_id = ?1 AND w.depth = 1\n                 UNION ALL SELECT run_id FROM workers WHERE parent_run = ?2)\n               SELECT w.run_id AS \"worker!\", w.objective, r.status AS \"status: RunStatus\", r.outside AS \"outside: bool\",\n                      r.verdict AS \"verdict: Verdict\",\n                      (SELECT reason FROM worker_reasons WHERE run_id = w.run_id) AS \"reason?: String\",\n                      r.created_at AS \"created_at: OffsetDateTime\", r.ended_at AS \"ended_at: OffsetDateTime\"\n               FROM known k CROSS JOIN workers w ON w.run_id = k.run\n               CROSS JOIN runs r ON r.id = w.run_id CROSS JOIN workflows f ON f.id = w.workflow_id\n               WHERE NOT f.dropped ORDER BY w.run_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "worker!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "objective",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "objective"
+          }
+        }
+      },
+      {
+        "name": "status: RunStatus",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "verdict: Verdict",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "verdict"
+          }
+        }
+      },
+      {
+        "name": "reason?: String",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "ended_at: OffsetDateTime",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "ended_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "d9a6e48ec4f6736f65162281192708eaf901e950a50e0c7452b254a3982c0f75"
+}

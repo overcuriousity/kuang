@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM early_reactions WHERE received_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "42fad1cbb77526be14ffb564194fa7aced8944f714f1498586022239a5d3281c"
+}

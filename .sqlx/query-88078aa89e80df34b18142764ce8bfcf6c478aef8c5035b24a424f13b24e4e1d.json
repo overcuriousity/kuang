@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT one, other FROM asked_pairs WHERE failed AND NOT done",
+  "describe": {
+    "columns": [
+      {
+        "name": "one",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "asked_pairs",
+            "name": "one"
+          }
+        }
+      },
+      {
+        "name": "other",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "asked_pairs",
+            "name": "other"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "88078aa89e80df34b18142764ce8bfcf6c478aef8c5035b24a424f13b24e4e1d"
+}

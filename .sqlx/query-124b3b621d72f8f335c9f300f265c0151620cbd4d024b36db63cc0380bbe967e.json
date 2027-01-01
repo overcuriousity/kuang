@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM received r JOIN chats c ON c.id = r.chat_id\n                                  WHERE r.channel = ? AND r.event = ? AND c.address = ? AND c.kind = ? AND r.sender = ?\n                                    AND json_extract(CASE WHEN json_valid(r.content) THEN r.content END, '$.reaction') IS NOT NULL) AS \"is_there!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_there!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "124b3b621d72f8f335c9f300f265c0151620cbd4d024b36db63cc0380bbe967e"
+}

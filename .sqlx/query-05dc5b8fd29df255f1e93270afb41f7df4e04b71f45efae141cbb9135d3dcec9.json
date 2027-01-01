@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT MIN(change_id) AS \"id?: i64\" FROM changed WHERE kind = ? AND item = ? AND before IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "id?: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "05dc5b8fd29df255f1e93270afb41f7df4e04b71f45efae141cbb9135d3dcec9"
+}

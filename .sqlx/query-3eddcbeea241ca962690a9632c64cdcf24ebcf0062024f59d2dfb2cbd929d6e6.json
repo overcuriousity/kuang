@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE tasks SET failures = CASE WHEN status <> 'active' AND ?1 = 'active' THEN 0 ELSE failures END,\n                          status = ?1, reason = ?2, content = ?3, prompt = ?4, outside = ?5, cleared = ?6,\n                          content_run = ?7, prompt_run = ?8,\n                          counted_run = COALESCE((\n                            SELECT MIN(r.id) - 1 FROM workflows f JOIN workers w ON w.workflow_id = f.id\n                            JOIN runs r ON r.id = w.run_id\n                            WHERE NOT ?10 AND f.task_id = ?9 AND w.parent_run IS NULL AND r.ended_at IS NULL),\n                            (SELECT COALESCE(MAX(id), 0) FROM runs)),\n                          ended_at = CASE WHEN status = 'deleted' AND ?1 <> 'deleted' THEN NULL ELSE ended_at END,\n                          deleted_from = CASE WHEN ?1 = 'deleted' THEN deleted_from END,\n                          deleted_at = CASE WHEN ?1 = 'deleted' THEN deleted_at END\n         WHERE id = ?9",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 10
+    },
+    "nullable": []
+  },
+  "hash": "3eddcbeea241ca962690a9632c64cdcf24ebcf0062024f59d2dfb2cbd929d6e6"
+}

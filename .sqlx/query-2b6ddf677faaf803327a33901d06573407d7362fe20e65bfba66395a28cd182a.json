@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT o.id AS \"id!\" FROM outbox o INDEXED BY outbox_old JOIN chats c ON c.id = o.chat_id\n               WHERE o.state IN ('sent','failed','discarded')\n                 AND julianday(COALESCE(o.ended_at, o.created_at)) <= julianday(?1)\n                 AND NOT EXISTS (SELECT 1 FROM runs INDEXED BY runs_open\n                                 WHERE thread_id = c.thread_id AND status IN ('queued','running','waiting'))\n                 AND NOT EXISTS (SELECT 1 FROM runs e INDEXED BY runs_ended\n                                 WHERE e.thread_id = c.thread_id AND e.ended_at IS NOT NULL AND e.id > c.told_run)\n                 AND NOT (o.kind = 'approval' AND EXISTS (SELECT 1 FROM steps WHERE id = o.item AND status = 'waiting'))\n                 AND o.id < (SELECT MAX(id) FROM outbox)\n               LIMIT ?2",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2b6ddf677faaf803327a33901d06573407d7362fe20e65bfba66395a28cd182a"
+}

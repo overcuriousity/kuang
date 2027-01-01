@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT run_id, last_act, created_at AS \"created_at: OffsetDateTime\" FROM told_acts ORDER BY id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "told_acts",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "last_act",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "told_acts",
+            "name": "last_act"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "told_acts",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "816730d59d53c13f5f31a2d4ece1267a0afe3a5a71c6a64a6c7241d717d3b211"
+}

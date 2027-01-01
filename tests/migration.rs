@@ -18,6 +18,7 @@ const FIRST_OF_STAGE_TWO: i64 = 20_261_227_000_000;
 const FIRST_OF_STAGE_THREE: i64 = 20_261_228_000_000;
 const FIRST_OF_STAGE_FOUR: i64 = 20_261_229_000_000;
 const FIRST_OF_STAGE_FIVE: i64 = 20_261_230_000_000;
+const FIRST_OF_STAGE_SIX: i64 = 20_270_104_000_000;
 
 /// The database as the server left it that had only the migrations before `first`, which are `count`.
 async fn before(dir: &std::path::Path, first: i64, count: usize) -> SqlitePool {
@@ -196,6 +197,7 @@ async fn a_stage_two_database_keeps_everything() {
         answer: CheckAnswer::Yes,
         judge: Some(Judged::Language),
         backend: None,
+        model: None,
         language_answer: Some(CheckAnswer::Yes),
         reason: None,
         decision_model: None,
@@ -395,6 +397,11 @@ async fn every_reference_names_a_table_that_is_there() {
 
     let found: BTreeSet<_> = found.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())).collect();
     let expected = [
+        ("acts", "change_id", "changes"),
+        ("asked_runs", "message_id", "messages"),
+        ("asked_runs", "run_id", "runs"),
+        ("case_works", "case_id", "cases"),
+        ("cases", "run_id", "runs"),
         ("changed", "change_id", "changes"),
         ("changes", "run_id", "runs"),
         ("changes", "undoes", "changes"),
@@ -408,8 +415,12 @@ async fn every_reference_names_a_table_that_is_there() {
         ("draft_runs", "draft_id", "drafts"),
         ("draft_runs", "run_id", "runs"),
         ("drafts", "version_id", "skill_versions"),
+        ("early_reactions", "chat_id", "chats"),
+        ("early_reactions", "received_id", "received"),
+        ("effects", "run_id", "runs"),
         ("evidence", "step_id", "steps"),
         ("files", "message_id", "messages"),
+        ("follows_open_run", "message_id", "messages"),
         ("files", "step_id", "steps"),
         ("files", "thread_id", "threads"),
         ("harvests", "thread_id", "threads"),
@@ -417,11 +428,16 @@ async fn every_reference_names_a_table_that_is_there() {
         ("memories", "run_id", "runs"),
         ("messages", "run_id", "runs"),
         ("messages", "thread_id", "threads"),
+        ("observations", "run_id", "runs"),
         ("outbox", "chat_id", "chats"),
+        ("owner_words", "run_id", "runs"),
+        ("readings", "run_id", "runs"),
         ("received", "chat_id", "chats"),
         ("received", "message_id", "messages"),
         ("runs", "thread_id", "threads"),
         ("runs_to_index", "run_id", "runs"),
+        ("sent_parts", "chat_id", "chats"),
+        ("sent_parts", "outbox_id", "outbox"),
         ("shown", "run_id", "runs"),
         ("shown", "version_id", "skill_versions"),
         ("skill_reads", "run_id", "runs"),
@@ -431,6 +447,7 @@ async fn every_reference_names_a_table_that_is_there() {
         ("skills", "version_id", "skill_versions"),
         ("steps", "run_id", "runs"),
         ("summaries", "thread_id", "threads"),
+        ("task_texts", "task_id", "tasks"),
         ("tasks", "asked_run", "runs"),
         ("tasks", "content_run", "runs"),
         ("tasks", "prompt_run", "runs"),
@@ -438,6 +455,12 @@ async fn every_reference_names_a_table_that_is_there() {
         ("tasks", "thread_id", "threads"),
         ("thread_settings", "thread_id", "threads"),
         ("threads", "user_id", "oc_users"),
+        ("thumbs", "received_id", "received"),
+        ("thumbs", "run_id", "runs"),
+        ("told_acts", "run_id", "runs"),
+        ("unlearned_runs", "run_id", "runs"),
+        ("verdicts", "message_id", "messages"),
+        ("verdicts", "run_id", "runs"),
         ("worker_needs", "needs", "workers"),
         ("worker_needs", "run_id", "workers"),
         ("workers", "parent_run", "runs"),
@@ -456,6 +479,21 @@ async fn every_reference_names_a_table_that_is_there() {
     .await
     .unwrap();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// A message or a change that is deleted is looked for in each table that can name it.
+#[tokio::test]
+async fn what_names_a_message_or_a_change_is_found_by_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    for (sql, index) in [
+        ("EXPLAIN QUERY PLAN SELECT run_id FROM verdicts WHERE message_id = ?", "verdicts_message"),
+        ("EXPLAIN QUERY PLAN SELECT id FROM acts WHERE change_id = ?", "acts_change"),
+    ] {
+        let plan = sqlx::query(sql).fetch_all(&pool).await.unwrap();
+        let plan: Vec<String> = plan.iter().map(|row| sqlx::Row::get(row, "detail")).collect();
+        assert!(plan.iter().all(|step| step.contains(index)), "{plan:?}");
+    }
 }
 
 /// It is asked for every marked entry that a prompt has.
@@ -505,4 +543,206 @@ async fn a_task_from_before_is_judged_with_the_conversation_that_gave_it_its_tex
     let sql = "SELECT content_run, prompt_run FROM tasks ORDER BY id";
     let runs: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(sql).fetch_all(&pool).await.unwrap();
     assert_eq!(runs, [(Some(1), Some(1)), (Some(1), None), (None, None), (None, None)]);
+}
+
+#[tokio::test]
+async fn a_stage_five_database_keeps_everything_and_each_verdict_gets_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = before(dir.path(), FIRST_OF_STAGE_SIX, 11).await;
+    let alice = add_user(&pool, "alice").await;
+    let statements = format!(
+        r#"
+        INSERT INTO threads (id, user_id, name, origin, created_at, updated_at) VALUES
+          (3, {alice}, 'garden', 'web', '', ''), (4, {alice}, 'Worker', 'worker', '', '');
+        INSERT INTO runs (id, thread_id, kind, status, verdict, created_at, ended_at) VALUES
+          (1, 3, 'chat', 'done', 'met', 'a1', 'b1'), (2, 3, 'chat', 'failed', 'not_met', 'a2', NULL),
+          (3, 3, 'chat', 'done', 'unknown', 'a3', 'b3'), (4, 3, 'notice', 'done', 'not_met', 'a4', 'b4'),
+          (5, 4, 'worker', 'done', 'met', 'a5', 'b5'), (6, 4, 'worker', 'done', 'met', 'a6', 'b6'),
+          (7, 4, 'worker', 'failed', 'unknown', 'a7', 'b7'), (8, 4, 'worker', 'done', 'blocked', 'a8', 'b8'),
+          (9, 4, 'worker', 'running', 'not_met', 'a9', NULL), (10, 4, 'worker', 'done', 'unknown', 'a10', 'b10'),
+          (11, 4, 'worker', 'done', 'blocked', 'a11', 'b11');
+        INSERT INTO messages (id, thread_id, run_id, role, content, created_at) VALUES (21, 4, 5, 'assistant', 'x', '');
+        INSERT INTO steps (id, run_id, seq, kind, status, name, input, started_at) VALUES
+          (50, 5, 1, 'check', 'done', 'answer', '{{}}', ''), (51, 5, 2, 'check', 'done', 'answer', '{{}}', ''),
+          (60, 6, 1, 'check', 'done', 'answer', '{{}}', ''), (70, 7, 1, 'check', 'done', 'answer', '{{}}', ''),
+          (90, 9, 1, 'check', 'done', 'answer', '{{}}', ''), (91, 9, 2, 'check', 'done', 'answer', '{{}}', ''),
+          (100, 10, 1, 'check', 'done', 'answer', '{{}}', ''), (110, 11, 1, 'check', 'done', 'answer', '{{}}', '');
+        INSERT INTO evidence VALUES (1, 50, 'x');
+        INSERT INTO checks (id, user_id, run_id, step_id, message_id, question, wording, evidence_id, outside, answer,
+                            judge, backend, decision_model, mark, marked_at, created_at) VALUES
+          (50, {alice}, 5, 50, 21, 'objective', 'w', 1, 0, 'not_met', 'language', 'local', NULL, 'blocked', 'm50', 'c50'),
+          (51, {alice}, 5, 51, 21, 'objective', 'w', 1, 0, 'met', 'language', 'local', 'kev', NULL, NULL, 'c51'),
+          (60, {alice}, 6, 60, 21, 'objective', 'w', 1, 0, 'not_met', 'decision', NULL, 'kev', 'met', 'm60', 'c60'),
+          (70, {alice}, 7, 70, 21, 'objective', 'w', 1, 0, 'met', 'language', 'local', NULL, 'met', 'm70', 'c70'),
+          (90, {alice}, 9, 90, 21, 'objective', 'w', 1, 0, 'met', 'language', 'local', NULL, NULL, NULL, 'c90'),
+          (91, {alice}, 9, 91, 21, 'objective', 'v', 1, 0, 'not_met', 'language', 'local', NULL, NULL, NULL, 'c91'),
+          (100, {alice}, 10, 100, 21, 'objective', 'w', 1, 0, 'met', 'language', 'local', NULL, NULL, NULL, 'c100'),
+          (110, {alice}, 11, 110, 21, 'objective', 'w', 1, 0, 'unknown', NULL, 'local', NULL, 'blocked', 'm110', 'c110');
+        INSERT INTO memories (id, content, sameness, state, source, run_id, outside, created_at) VALUES
+          (31, 'Moss.', 'moss.', 'active', 'chat', 1, 1, '');
+        INSERT INTO skills VALUES (41, 'water', 'active', NULL, '');
+        INSERT INTO skill_versions (id, skill_id, version, state, source, outside, summary, documentation, created_at)
+          VALUES (42, 41, 1, 'approved', 'chat', 1, 'Water.', 'Do.', '');
+        INSERT INTO shown (run_id, kind, item, place) VALUES (1, 'memory', 31, 0);
+        INSERT INTO decisions (question, wording, about, item, judge, kind, answer, created_at) VALUES
+          ('planted', 'w', 'memory', 31, 'm', 'language', 'no', '');
+        INSERT INTO unanswered (about, item, again_at) VALUES ('skill', 42, '');
+        INSERT INTO changes (id, what, by, run_id, created_at) VALUES
+          (1, 'added', 'chat', 1, 'x'), (2, 'edited', 'owner', NULL, 'x'), (3, 'rejected', 'judge', 2, 'x'),
+          (4, 'approved', 'update', NULL, 'x'), (5, 'merged', 'merge', NULL, 'x'), (6, 'added', 'draft', 5, 'x'),
+          (7, 'deleted', 'owner', NULL, 'x'), (3001, 'restored', 'worker', 5, 'x'), (3002, 'chosen', 'harvest', NULL, 'x'),
+          (3003, 'added', 'dream', NULL, 'x'), (3004, 'added', 'import', NULL, 'x');
+        WITH RECURSIVE n(i) AS (SELECT 8 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+          INSERT INTO changes (id, what, by, undoes, created_at) SELECT i, 'undone', 'owner', i - 1, 'x' FROM n;
+        INSERT INTO changed (change_id, kind, item, before, after)
+          SELECT id, CASE id % 3 WHEN 0 THEN 'memory' WHEN 1 THEN 'skill' ELSE 'version' END, id % 7, NULL, '{{"n":1}}'
+          FROM changes;
+        "#
+    );
+    sqlx::raw_sql(AssertSqlSafe(statements)).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM runs_to_index").execute(&pool).await.unwrap();
+    let mut old = Vec::new();
+    for table in ["runs", "steps", "checks", "changes", "memories", "skill_versions", "decisions"] {
+        let columns = columns(&pool, table).await;
+        old.push((table, rows(&pool, table, &columns).await, columns));
+    }
+    let logged = async |pool: &SqlitePool| -> Vec<String> {
+        let sql = "SELECT json_array(change_id, kind, item, before, after) FROM changed ORDER BY 1";
+        sqlx::query_scalar(sql).fetch_all(pool).await.unwrap()
+    };
+    let cleared = async |pool: &SqlitePool| -> (Vec<i64>, Vec<i64>) {
+        let ids = async |sql: &'static str| sqlx::query_scalar(sql).fetch_all(pool).await.unwrap();
+        (ids("SELECT id FROM uncleared_versions").await, ids("SELECT id FROM cleared_memories").await)
+    };
+    let (old_log, old_cleared, old_indexes) = (logged(&pool).await, cleared(&pool).await, indexes(&pool).await);
+    assert_eq!((old_log.len(), &old_cleared), (3004, &(vec![42], vec![31])));
+    pool.close().await;
+
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+
+    for (table, old, columns) in old {
+        assert_eq!(rows(&pool, table, &columns).await, old, "{table}");
+    }
+    assert!(logged(&pool).await == old_log);
+    assert_eq!(cleared(&pool).await, old_cleared);
+    assert!(old_indexes.is_subset(&indexes(&pool).await));
+    let given: Vec<(i64, String, String, Option<String>, String)> =
+        sqlx::query_as("SELECT run_id, source, verdict, judge, created_at FROM verdicts ORDER BY run_id, source")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let given: Vec<_> =
+        given.iter().map(|(run, by, verdict, judge, at)| (*run, &**by, &**verdict, judge.as_deref(), &**at)).collect();
+    let expected = [
+        (1, "owner", "met", None, "b1"),
+        (2, "owner", "not_met", None, "a2"),
+        // No judge is asked about a report, so only the owner can have said that.
+        (4, "owner", "not_met", None, "b4"),
+        // The backend is known, but not which model was behind it then.
+        (5, "model", "met", None, "c51"),
+        (6, "model", "not_met", Some("kev w"), "c60"),
+        (6, "owner", "met", None, "m60"),
+        // Without a check that says so, nobody knows which model it was.
+        (8, "model", "blocked", None, "b8"),
+        (9, "model", "not_met", None, "c91"),
+        (11, "owner", "blocked", None, "m110"),
+    ];
+    assert_eq!(given, expected);
+    let sources: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, verdict_source FROM runs WHERE verdict_source IS NOT NULL ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let sources: Vec<_> = sources.iter().map(|(run, source)| (*run, source.as_str())).collect();
+    let counting = [(1, "owner"), (2, "owner"), (4, "owner"), (5, "model"), (6, "owner"), (8, "model"), (9, "model")];
+    assert_eq!(sources, [&counting[..], &[(11, "owner")]].concat());
+    let withheld: Vec<bool> = sqlx::query_scalar("SELECT withheld FROM shown").fetch_all(&pool).await.unwrap();
+    assert_eq!(withheld, [false]);
+    let noted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs_to_index").fetch_one(&pool).await.unwrap();
+    assert_eq!(noted, 1, "no verdict has changed, but one is only what a judge has said");
+    assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&pool).await.unwrap().is_empty());
+
+    let sql = "INSERT INTO changes (what, by, created_at) VALUES ('edited', 'regulator', '')";
+    let change = sqlx::query(sql).execute(&pool).await.unwrap().last_insert_rowid();
+    assert_eq!(change, 3005);
+    let sql = "INSERT INTO changed (change_id, kind, item, after) VALUES (?, 'task', 1, '{}')";
+    sqlx::query(sql).bind(change).execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn how_strict_a_source_was_before_its_steps_were_in_the_log_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = before(dir.path(), 20_270_104_000_005, 16).await;
+    let sql = "INSERT INTO stricter (source, steps, since) VALUES ('worker', 1, 'b'), ('harvest', 3, 'a')";
+    sqlx::query(sql).execute(&pool).await.unwrap();
+    pool.close().await;
+
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    let kept: Vec<(i64, String, i64, String)> =
+        sqlx::query_as("SELECT id, source, steps, since FROM stricter ORDER BY id").fetch_all(&pool).await.unwrap();
+    let kept: Vec<_> = kept.iter().map(|(id, source, steps, since)| (*id, &**source, *steps, &**since)).collect();
+    assert_eq!(kept, [(1, "harvest", 3, "a"), (2, "worker", 1, "b")]);
+}
+
+/// An undone one has no value, and has moved all the same.
+#[tokio::test]
+async fn what_was_said_before_a_threshold_was_saved_or_undone_is_known_after_the_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = before(dir.path(), 20_270_104_000_011, 22).await;
+    for (question, value) in [("answered", Some(0.7)), ("claimed_task", None)] {
+        let sql = "INSERT INTO thresholds (model, question, wording, value, examples, created_at) VALUES ('j', ?, 'w', ?, 30, 'then')";
+        sqlx::query(sql).bind(question).bind(value).execute(&pool).await.unwrap();
+    }
+    let sql = "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at)
+               SELECT 'j', value, 'w', 1, 1, 1, 1, 'later' FROM json_each('[\"answered\",\"claimed_task\",\"objective\"]')";
+    sqlx::query(sql).execute(&pool).await.unwrap();
+    pool.close().await;
+
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    let from: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT counts_from FROM judge_rates ORDER BY question").fetch_all(&pool).await.unwrap();
+    assert_eq!(from, [Some("then".to_owned()), Some("then".to_owned()), None]);
+}
+
+#[tokio::test]
+async fn when_something_was_said_is_known_after_the_update_by_its_run_and_by_what_it_was_made_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = before(dir.path(), 20_270_104_000_020, 31).await;
+    let alice = add_user(&pool, "alice").await;
+    let sql = format!(
+        r#"INSERT INTO threads (id, user_id, name, origin, created_at, updated_at) VALUES (1, {alice}, 't', 'web', '', '');
+        INSERT INTO runs (id, thread_id, kind, status, created_at) VALUES
+          (1, 1, 'chat', 'done', '2026-01-01T00:00:00Z'), (2, 1, 'chat', 'done', '2026-01-02T00:00:00Z'),
+          (3, 1, 'chat', 'done', '2026-01-03T00:00:00Z');
+        INSERT INTO memories (id, content, sameness, state, source, stated, outside, run_id, created_at) VALUES
+          (1, 'a', 'a', 'replaced', 'harvest', 0, 0, 1, '2026-03-01T00:00:00Z'),
+          (2, 'b', 'b', 'replaced', 'harvest', 0, 0, 2, '2026-03-01T00:00:00Z'),
+          (3, 'a b', 'a b', 'active', 'merge', 0, 0, NULL, '2026-03-02T00:00:00Z'),
+          (4, 'd', 'd', 'active', 'owner', 1, 0, NULL, '2026-03-03T00:00:00Z'),
+          (5, 'e', 'e', 'active', 'harvest', 0, 0, 1, '2026-03-01T00:00:00Z'),
+          (6, 'e!', 'e!', 'replaced', 'harvest', 0, 0, 3, '2026-03-01T00:00:00Z'),
+          (7, 'not e', 'not e', 'active', 'harvest', 0, 0, 2, '2026-03-01T00:00:00Z');
+        UPDATE memories SET replaced_by = 3 WHERE id IN (1, 2);
+        UPDATE memories SET replaced_by = 5 WHERE id = 6;
+        INSERT INTO changes (id, what, by, created_at) VALUES
+          (1, 'merged', 'merge', '2026-03-02T00:00:00Z'), (2, 'merged', 'merge', '2026-03-02T00:00:00Z');
+        INSERT INTO changed (change_id, kind, item, before, after) VALUES
+          (1, 'memory', 1, '{{}}', '{{}}'), (1, 'memory', 2, '{{}}', '{{}}'), (1, 'memory', 3, NULL, '{{}}'),
+          (2, 'memory', 5, '{{}}', '{{}}'), (2, 'memory', 6, '{{}}', '{{}}');"#
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await.unwrap();
+    pool.close().await;
+
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    let said: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT said_at FROM memories ORDER BY id").fetch_all(&pool).await.unwrap();
+    let day = |day: u8| Some(format!("2026-01-0{day}T00:00:00Z"));
+    assert_eq!(said, [day(1), day(2), day(2), None, day(1), day(3), day(2)]);
+
+    // One that has stayed in a merge before the update was said when the later one of the two was.
+    let now = time::OffsetDateTime::now_utc();
+    let store = kuang::store::Store::new(pool);
+    let relation = kuang::store::memories::Relation::Contradict;
+    assert!(store.merge(5, 7, &relation, None, &[], now).await.unwrap());
+    assert_eq!(store.memory(7).await.unwrap().unwrap().replaced_by, Some(5));
 }

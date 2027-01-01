@@ -19,6 +19,8 @@ const SET: &str = "Now it is set.";
 /// Makes the judge so slow that a stop and a rating arrive during a check. In a build for tests, only to find out whose
 /// token it is takes a request half a second.
 const LEISURELY: &str = "No hurry.";
+/// Slower still, for a rating, which has to be saved before the check is over, also on a busy machine.
+const UNHURRIED: &str = "No hurry at all.";
 const LOOKED: &str = "I have looked at the garden.";
 const DUG: &str = "The hole is dug.";
 
@@ -63,6 +65,8 @@ fn claimant(request: &Value) -> (Duration, Reply) {
         let evidence = content(last);
         if evidence.contains(LEISURELY) {
             wait = Duration::from_millis(2000);
+        } else if evidence.contains(UNHURRIED) {
+            wait = Duration::from_millis(6000);
         }
         let judged = evidence.split(" to judge]\n").nth(1).unwrap_or_default();
         let verdict = |question: &String| {
@@ -70,6 +74,8 @@ fn claimant(request: &Value) -> (Duration, Reply) {
             match (question.as_str(), claim) {
                 ("objective", _) if judged.contains(DUG) => json!({"reason": "It has dug.", "verdict": "met"}),
                 ("objective", _) => json!({"reason": "Nothing was dug.", "verdict": "not_met"}),
+                // No verdict, or the librarian would give one to the runs that these tests leave without.
+                ("answered", _) => json!({"reason": "It is hard to say.", "verdict": "perhaps"}),
                 ("claimed_task", Some(claim)) => json!({"quote": claim, "verdict": "yes"}),
                 _ => json!({"quote": "", "verdict": "no"}),
             }
@@ -318,6 +324,145 @@ async fn checks_survive_a_kill_at_any_moment() {
     }
 }
 
+/// Answers two questions of the owner, and judges how that went and whether the memory helped.
+fn looking_back(request: &Value) -> (Duration, Reply) {
+    let asked = request["response_format"]["json_schema"]["schema"]["properties"].as_object();
+    let Some(asked) = asked else { return (Duration::from_millis(20), Reply::Text("At ten.".into())) };
+    let verdict = |question: &String| match question.as_str() {
+        "relied_1" => "yes".into(),
+        "misled_1" => "no".into(),
+        "answered" => json!({"reason": "It says when.", "verdict": "yes"}),
+        "follow_up" => json!({"reason": "The user meant another day.", "verdict": "corrects"}),
+        _ => json!({"quote": "", "verdict": "no"}),
+    };
+    let verdicts = asked.keys().map(|question| (question.clone(), verdict(question))).collect();
+    (Duration::from_millis(100), Reply::Text(Value::Object(verdicts).to_string()))
+}
+
+const ALL_ASKED: &str = "SELECT COUNT(*) = 5 FROM asked_runs WHERE done";
+
+/// The time from the second message until all was asked, and how much of it was done at the kill.
+async fn asked_afterwards(kill: Option<Duration>) -> (Duration, i64) {
+    let model = ModelServer::start().await;
+    model.follow(looking_back);
+    let server = Server::with(&model, "").await;
+    let mut first = server.start().await;
+    let thread = server.ask("threads", Some(json!({"origin": "terminal"}))).await["id"].as_i64().unwrap();
+    server.ask("memories", Some(json!({"content": "The user likes museums."}))).await;
+    let messages = format!("threads/{thread}/messages");
+    server.ask(&messages, Some(json!({"text": "When does it open?"}))).await;
+    server.until("SELECT COUNT(*) FROM runs WHERE status = 'done'").await;
+    server.ask(&messages, Some(json!({"text": "No, I mean on Monday."}))).await;
+    let sent = Instant::now();
+    let (mut done, mut second) = (5, None);
+    if let Some(after) = kill {
+        tokio::time::sleep_until((sent + after).into()).await;
+        first.kill().unwrap();
+        first.wait().unwrap();
+        let pool = server.left_behind(true).await;
+        done = numbers(&pool, "SELECT COUNT(*) FROM asked_runs WHERE done").await[0];
+        for (saved, sql) in [
+            (
+                "decisions",
+                "SELECT COUNT(*) - (SELECT COUNT(*) FROM decisions) FROM asked_runs WHERE done AND topic <> 'used'",
+            ),
+            (
+                "effects",
+                "SELECT COUNT(*) - (SELECT COUNT(*) FROM effects) FROM asked_runs WHERE done AND topic = 'used'",
+            ),
+        ] {
+            assert_eq!(numbers(&pool, sql).await, [0], "{kill:?}: {saved} half done");
+        }
+        pool.close().await;
+        second = Some(server.start().await);
+    }
+    server.until(ALL_ASKED).await;
+    let took = sent.elapsed();
+    // Time for one more, if there were one.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let about = format!("{kill:?}, killed after {done}");
+    let pool = database(&server.file(), true).await;
+    assert_at_rest(&pool, &about).await;
+    let asked = "SELECT topic || ' ' || run_id || ' ' || tries FROM asked_runs ORDER BY topic, run_id";
+    // Nobody knows yet how good the judge is that has confirmed them, so no case is made of them.
+    let expected = ["answered 1 1", "answered 2 1", "case 1 0", "case 2 0", "follow_up 1 1", "used 1 1", "used 2 1"];
+    assert_eq!(texts(&pool, asked).await, expected, "{about}");
+    let effects = "SELECT run_id || ' ' || item || ' ' || relied || ' ' || misled FROM effects ORDER BY run_id";
+    assert_eq!(texts(&pool, effects).await, ["1 1 1 0", "2 1 1 0"], "{about}");
+    assert_eq!(numbers(&pool, "SELECT COUNT(*) FROM decisions").await, [3], "{about}");
+    let verdicts = "SELECT run_id || ' ' || source || ' ' || verdict FROM verdicts ORDER BY run_id, source";
+    assert_eq!(texts(&pool, verdicts).await, ["1 follow_up not_met", "1 model met", "2 model met"], "{about}");
+    pool.close().await;
+    drop(second);
+    (took, done)
+}
+
+#[tokio::test]
+async fn what_is_asked_about_past_runs_survives_a_kill_at_any_moment() {
+    const KILLS: u32 = 20;
+    let whole = asked_afterwards(None).await.0;
+    let kills = futures_util::stream::iter((0..KILLS).map(|n| whole * (2 * n + 1) / (2 * KILLS)));
+    let kills = kills.map(|after| async move { asked_afterwards(Some(after)).await.1 });
+    let found: BTreeSet<i64> = kills.buffer_unordered(ABREAST).collect().await;
+    assert!(found.iter().any(|done| *done < 4), "no kill came long before the end: {found:?}");
+    assert!(found.len() > 1, "all kills came at the same place: {found:?}");
+}
+
+/// The time from the word of the owner until there is a case, and whether it was there at the kill.
+async fn made_a_case(kill: Option<Duration>) -> (Duration, bool) {
+    let model = ModelServer::start().await;
+    model.follow(|request| {
+        if !request["response_format"].is_null() {
+            let expect = json!({"depends_on_time": false, "expect": [{"answer_contains": {"any_of": ["ten"], "ignore_case": true}}]});
+            return (Duration::from_millis(100), Reply::Text(expect.to_string()));
+        }
+        (Duration::from_millis(20), Reply::Text("At ten.".into()))
+    });
+    let server = Server::with(&model, "").await;
+    let mut first = server.start().await;
+    let thread = server.ask("threads", Some(json!({"origin": "terminal"}))).await["id"].as_i64().unwrap();
+    server.ask(&format!("threads/{thread}/messages"), Some(json!({"text": "When does it open?"}))).await;
+    server.until("SELECT COUNT(*) FROM runs WHERE status = 'done'").await;
+    let sent = Instant::now();
+    server.ask(&format!("threads/{thread}/messages"), Some(json!({"text": "/good"}))).await;
+    let (mut was_there, mut second) = (true, None);
+    if let Some(after) = kill {
+        tokio::time::sleep_until((sent + after).into()).await;
+        first.kill().unwrap();
+        first.wait().unwrap();
+        let pool = server.left_behind(true).await;
+        let there = numbers(&pool, "SELECT COUNT(*) FROM cases").await;
+        let done = numbers(&pool, "SELECT COUNT(*) FROM asked_runs WHERE topic = 'case' AND done").await;
+        assert_eq!(there, done, "{kill:?}: half done");
+        was_there = there == [1];
+        pool.close().await;
+        second = Some(server.start().await);
+    }
+    server.until("SELECT COUNT(*) FROM cases").await;
+    let took = sent.elapsed();
+    // Time for one more, if there were one.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pool = database(&server.file(), true).await;
+    assert_at_rest(&pool, &format!("{kill:?}")).await;
+    let cases = "SELECT run_id || ' ' || judged || ' ' || state || ' ' || (spec ->> '$.messages[0]') FROM cases";
+    assert_eq!(texts(&pool, cases).await, ["1 0 active When does it open?"], "{kill:?}");
+    let asked = "SELECT tries || ' ' || done FROM asked_runs WHERE topic = 'case'";
+    assert_eq!(texts(&pool, asked).await, ["1 1"], "{kill:?}");
+    pool.close().await;
+    drop(second);
+    (took, was_there)
+}
+
+#[tokio::test]
+async fn a_case_is_made_once_whenever_the_server_is_killed() {
+    const KILLS: u32 = 12;
+    let whole = made_a_case(None).await.0;
+    let kills = futures_util::stream::iter((0..KILLS).map(|n| whole * (2 * n + 1) / (2 * KILLS)));
+    let kills = kills.map(|after| async move { made_a_case(Some(after)).await.1 });
+    let found: Vec<bool> = kills.buffer_unordered(ABREAST).collect().await;
+    assert!(found.contains(&false), "no kill came before the case: {found:?}");
+}
+
 /// When a server is killed that was asked to stop a run during its check.
 #[derive(Clone, Copy, Debug)]
 enum Stop {
@@ -353,7 +498,9 @@ async fn stopped(check: &'static str, kill: Stop) -> Option<Duration> {
     let was_saved = numbers(&pool, Story::Corrected.over()).await == [1];
     pool.close().await;
     drop(held);
-    let asked = model.requests().len();
+    // What the librarian asks about a run that is over is not part of it.
+    let in_the_run = || model.requests().iter().filter(|asked| !asked.to_string().contains("## answered")).count();
+    let asked = in_the_run();
 
     let _second = server.start().await;
     server.until(Story::Corrected.over()).await;
@@ -366,7 +513,7 @@ async fn stopped(check: &'static str, kill: Stop) -> Option<Duration> {
     }
     let pool = database(&server.file(), true).await;
     assert_at_rest(&pool, &about).await;
-    assert_eq!(model.requests().len(), asked, "{about}");
+    assert_eq!(in_the_run(), asked, "{about}");
     let expected: &[&str] = if check == FIRST_CHECK { &[CLAIM] } else { &[CLAIM, SET] };
     let answers = "SELECT content FROM messages WHERE role = 'assistant' AND tool_calls IS NULL ORDER BY id";
     assert_eq!(texts(&pool, answers).await, expected, "{about}");
@@ -392,7 +539,7 @@ async fn a_stop_during_a_check_is_kept_or_forgotten_by_a_kill_but_never_half_don
 
 #[tokio::test]
 async fn a_rating_during_a_check_outlives_a_kill_unless_a_correction_follows() {
-    let text = format!("{} {LEISURELY}", Story::Corrected.asked());
+    let text = format!("{} {UNHURRIED}", Story::Corrected.asked());
     for (check, rated) in [(FIRST_CHECK, "unknown"), (SECOND_CHECK, "met")] {
         let model = ModelServer::start().await;
         let (server, mut first, thread, _) = Server::told(&model, &text, &[]).await;

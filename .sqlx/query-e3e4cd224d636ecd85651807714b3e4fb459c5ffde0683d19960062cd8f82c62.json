@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE followed SET evolves = ?1 WHERE evolves <> ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "e3e4cd224d636ecd85651807714b3e4fb459c5ffde0683d19960062cd8f82c62"
+}

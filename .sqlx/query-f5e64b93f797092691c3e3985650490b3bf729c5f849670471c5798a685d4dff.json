@@ -1,0 +1,81 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH seen(run, since) AS MATERIALIZED (SELECT value ->> 0, value ->> 1 FROM json_each(?1))\n           SELECT m.id AS \"id!\", content, state AS \"state: MemoryState\", source AS \"source: Source\",\n                  outside AS \"outside: bool\", purged_at IS NOT NULL AS \"is_purged!: bool\"\n           FROM memories m CROSS JOIN seen n ON n.run = m.run_id\n           WHERE source <> 'owner' AND (?2 OR outside AND NOT stated AND source <> 'harvest')\n             AND (n.since IS NULL OR julianday(created_at) >= julianday(n.since))\n           ORDER BY m.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "content",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "content"
+          }
+        }
+      },
+      {
+        "name": "state: MemoryState",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "name": "source: Source",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "is_purged!: bool",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f5e64b93f797092691c3e3985650490b3bf729c5f849670471c5798a685d4dff"
+}

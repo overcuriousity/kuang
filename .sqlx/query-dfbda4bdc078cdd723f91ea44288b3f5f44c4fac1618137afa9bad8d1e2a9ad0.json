@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT source AS \"source: VerdictSource\", verdict AS \"verdict: Verdict\",\n                  NOT EXISTS (SELECT 1 FROM doubtful_verdicts d WHERE d.run_id = v.run_id AND d.source = v.source)\n                    AS \"counts!: bool\"\n           FROM verdicts v WHERE run_id = ? AND source <> 'model'",
+  "describe": {
+    "columns": [
+      {
+        "name": "source: VerdictSource",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "verdicts",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "name": "verdict: Verdict",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "verdicts",
+            "name": "verdict"
+          }
+        }
+      },
+      {
+        "name": "counts!: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "dfbda4bdc078cdd723f91ea44288b3f5f44c4fac1618137afa9bad8d1e2a9ad0"
+}

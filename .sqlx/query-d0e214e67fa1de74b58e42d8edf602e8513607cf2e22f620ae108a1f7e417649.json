@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE cases SET state = 'dropped' WHERE state = 'active' AND id NOT IN (SELECT id FROM cases_in_use)\n           AND run_id < (SELECT run_id FROM cases INDEXED BY cases_active WHERE state = 'active'\n                         ORDER BY run_id DESC LIMIT 1 OFFSET ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "d0e214e67fa1de74b58e42d8edf602e8513607cf2e22f620ae108a1f7e417649"
+}

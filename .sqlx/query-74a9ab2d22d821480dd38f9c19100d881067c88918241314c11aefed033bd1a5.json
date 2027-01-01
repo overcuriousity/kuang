@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH seen(run, since) AS (SELECT value ->> 0, value ->> 1 FROM json_each(?))\n               SELECT w.run_id AS \"run!\" FROM seen n CROSS JOIN workers w ON w.parent_run = n.run\n               CROSS JOIN runs r ON r.id = w.run_id\n               WHERE n.since IS NULL OR julianday(r.created_at) >= julianday(n.since)",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "74a9ab2d22d821480dd38f9c19100d881067c88918241314c11aefed033bd1a5"
+}

@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT run_id, tries > 0 OR failed AS \"tried!: bool\" FROM asked_runs INDEXED BY asked_runs_open\n               WHERE topic = ? AND NOT done AND (again_at IS NULL OR julianday(again_at) <= julianday(?))\n               ORDER BY run_id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "asked_runs",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "tried!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "6ec39ad28664673186a9c4553c83115c8c388927c6a7a82b2c6404960561582a"
+}

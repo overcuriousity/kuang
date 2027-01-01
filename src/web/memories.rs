@@ -18,7 +18,7 @@ use super::{Ctx, Fields, Id, owners_only, workbench};
 use crate::engine::prompt::shown;
 use crate::service::learned::{MemoryAction, MemoryDetail, MemoryQuery, SavedMemory};
 use crate::state::AppState;
-use crate::store::changes::Area;
+use crate::store::changes::{Area, MergedInto};
 use crate::store::harvests::Unread;
 use crate::store::memories::{Memory, MemoryState, Source};
 use crate::tools::memory::{FoundMessage, Speaker};
@@ -139,7 +139,7 @@ struct View {
     replaced_by: Option<(i64, String)>,
     /// The number, where it stands, the text and the owner's words of each.
     instead_of: Vec<(i64, String, Html, Option<Html>)>,
-    merge: Option<i64>,
+    merge: Option<MergedInto>,
     is_active: bool,
     is_gone: bool,
     edit: Option<EditForm>,
@@ -170,13 +170,17 @@ struct MessageView {
 impl View {
     /// `is_off`: memory is, so it can only be looked at and taken away.
     fn new(detail: MemoryDetail, timezone: &str, is_off: bool) -> Self {
-        let MemoryDetail { memory, found_in, instead_of, merge } = detail;
+        let MemoryDetail { memory, found_in, instead_of, merge, is_retired, is_unused } = detail;
         let Memory { id, content, state, source, stated, outside, replaced_by, run_id, quote, created_at } = memory;
         let is_active = state == MemoryState::Active;
         Self {
             id,
             text: visible(&content),
-            state: (!is_active).then(|| state_name(state)),
+            state: (!is_active).then(|| match (is_unused, is_retired) {
+                (true, _) => "Retired, because nothing has used it for half a year",
+                (_, true) => "Retired, because it did harm",
+                _ => state_name(state),
+            }),
             origin: origin(source),
             created: shown(created_at, timezone, "%Y-%m-%d %H:%M"),
             run: run_id,

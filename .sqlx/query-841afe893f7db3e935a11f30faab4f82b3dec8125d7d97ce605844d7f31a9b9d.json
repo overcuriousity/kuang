@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT NOT EXISTS (SELECT 1 FROM nights)\n                  AND EXISTS (SELECT 1 FROM cleaning WHERE julianday(since) > julianday(?)) AS \"is_new!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_new!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "841afe893f7db3e935a11f30faab4f82b3dec8125d7d97ce605844d7f31a9b9d"
+}

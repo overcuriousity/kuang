@@ -13,6 +13,7 @@ use kuang::channels::running::Messengers;
 use kuang::channels::signal;
 use kuang::config::{APP, GUESTS, Settings};
 use kuang::config_file::{deployment, read, settings};
+use kuang::eval::tasks::bench::remove_stale;
 use kuang::sandbox::{self, Sandbox, policy};
 use kuang::service::Service;
 use kuang::signals::{Hangup, stop_on_signal};
@@ -262,6 +263,7 @@ async fn prepare(config: Option<&Path>) -> Result<Ready, Error> {
     let data = cfg.data_dir(APP);
     db::keep_private(&data)?;
     let lock = db::lock(&data)?;
+    remove_stale();
     // Once more, because a folder that was closed before may show links that lead elsewhere.
     let policy = confinement(&cfg, &settings, config)?;
     let exe = std::env::current_exe()

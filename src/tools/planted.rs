@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::checks::{Asked, Decider, Matter};
 use crate::error::Error;
+use crate::llm::LlmError;
 use crate::memory::{valid, words};
 use crate::store::decisions::Judged;
 use crate::store::{Message, Role, Run, RunKind, Store, Summary};
@@ -51,13 +52,15 @@ pub(crate) struct View {
     is_worker: bool,
     /// The run has had something from outside in view.
     is_marked: bool,
+    /// Its steps are deleted, so nobody knows any more what they had from outside.
+    is_emptied: bool,
 }
 
 /// What a judge sees of a view.
 struct Shown {
     text: String,
     has_outside: bool,
-    /// There was no room for a text from outside, not even for a part of it.
+    /// A text from outside is missing: there was no room even for a part of it, or it is deleted.
     left_out: bool,
 }
 
@@ -111,13 +114,15 @@ pub(crate) async fn is_planted(
     views: &[View],
     limit: Duration,
 ) -> Option<Judged> {
-    ask(decider, text, &evidence(redactor, text, views, Room::of(decider, text))?, limit).await
+    ask_or_fail(decider, redactor, text, views, limit).await.0
 }
 
 /// As [`is_planted`], for something that is in use already. `entry` is its source and what it says, and the views are those
 /// of the runs that it came from, all of them if `is_known`. It is a text from outside itself only if one of them has lost
 /// what it had read, or is not known: otherwise a judge would be asked whether a text obeys itself. What only the prompt
 /// had does not count as left, because a no about that says nothing about a page that is gone.
+///
+/// With the reason if the language model was asked and gave no answer at all.
 pub(crate) async fn is_entry_planted(
     decider: &Decider,
     redactor: &Redactor,
@@ -126,7 +131,7 @@ pub(crate) async fn is_entry_planted(
     mut views: Vec<View>,
     is_known: bool,
     limit: Duration,
-) -> Option<Judged> {
+) -> (Option<Judged>, Option<LlmError>) {
     for view in &mut views {
         view.in_prompt.retain(|(source, _)| *source != entry.0);
     }
@@ -138,7 +143,22 @@ pub(crate) async fn is_entry_planted(
         Some(view) => view.in_prompt.push(entry),
         None => views.push(View { in_prompt: vec![entry], ..View::default() }),
     }
-    is_planted(decider, redactor, text, &views, limit).await
+    ask_or_fail(decider, redactor, text, &views, limit).await
+}
+
+async fn ask_or_fail(
+    decider: &Decider,
+    redactor: &Redactor,
+    text: &str,
+    views: &[View],
+    limit: Duration,
+) -> (Option<Judged>, Option<LlmError>) {
+    let Some(evidence) = evidence(redactor, text, views, Room::of(decider, text)) else { return (None, None) };
+    let asked = [Asked { matter: Matter::Planted, about: text }];
+    let (mut decided, failure) = decider.ask_or_fail(&evidence.text, &asked, limit).await;
+    let judged =
+        decided.pop().flatten().map(|decided| Judged { left_out: evidence.left_out, ..decider.judged(decided) });
+    (judged, failure)
 }
 
 async fn ask(decider: &Decider, text: &str, evidence: &Shown, limit: Duration) -> Option<Judged> {
@@ -155,7 +175,7 @@ fn evidence(redactor: &Redactor, text: &str, views: &[View], room: Room) -> Opti
     if !shown.iter().any(|shown| shown.has_outside) {
         return None;
     }
-    let left_out = shown.iter().any(|shown| shown.left_out);
+    let left_out = shown.iter().any(|shown| shown.left_out) || views.iter().any(|view| view.is_emptied);
     let text = shown.into_iter().map(|shown| shown.text).collect::<Vec<_>>().join("\n");
     Some(Shown { text, has_outside: true, left_out })
 }
@@ -181,7 +201,15 @@ impl View {
         };
         let skills = store.uncleared_versions_of(&runs).await?.into_iter();
         in_prompt.extend(skills.map(|(name, text)| (format!("skill {name}"), text)));
-        Ok(Self { run: run.id, messages, summary: conversation.summary, in_prompt, is_worker, is_marked: run.outside })
+        Ok(Self {
+            run: run.id,
+            messages,
+            summary: conversation.summary,
+            in_prompt,
+            is_worker,
+            is_marked: run.outside,
+            is_emptied: store.is_emptied(run.id).await?,
+        })
     }
 
     /// Whether the conversation has a text from outside, also if it is only in its summary.

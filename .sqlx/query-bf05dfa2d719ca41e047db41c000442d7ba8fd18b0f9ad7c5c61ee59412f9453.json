@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO task_texts (task_id, text, outside, runs, is_known, last_run)\n         VALUES (?, ?, ?, ?, ?, (SELECT COALESCE(MAX(id), 0) FROM runs))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "bf05dfa2d719ca41e047db41c000442d7ba8fd18b0f9ad7c5c61ee59412f9453"
+}

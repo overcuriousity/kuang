@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", sameness FROM memories m\n               WHERE state = 'deleted' AND purged_at IS NULL AND julianday(COALESCE(\n                   (SELECT h.created_at FROM changed c JOIN changes h ON h.id = c.change_id\n                    WHERE c.kind = 'memory' AND c.item = m.id ORDER BY c.change_id DESC LIMIT 1), m.created_at))\n                 <= julianday(?1)\n               UNION ALL\n               SELECT m.id, m.sameness FROM memories m JOIN memories n ON n.id = m.replaced_by\n               WHERE m.state = 'replaced' AND m.purged_at IS NULL AND n.purged_at IS NOT NULL\n               LIMIT ?2",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "sameness",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "sameness"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "245bdc4b739053bd4c96b51edce25e2951aa707208c80c1d04413ead53368403"
+}

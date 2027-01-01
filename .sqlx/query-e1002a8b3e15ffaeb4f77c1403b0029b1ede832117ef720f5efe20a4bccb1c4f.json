@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM outbox WHERE chat_id = ? AND state IN ('waiting','sending')\n                            AND (state = 'sending' OR tries > 0)) AS \"is_unfinished!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_unfinished!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e1002a8b3e15ffaeb4f77c1403b0029b1ede832117ef720f5efe20a4bccb1c4f"
+}

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT created_at AS \"created_at: OffsetDateTime\" FROM owner_words WHERE run_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "owner_words",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "586db7dd2f07b7e1e801bdc7e22d906441d8aed8d4dd148c23e3bad914f3256e"
+}

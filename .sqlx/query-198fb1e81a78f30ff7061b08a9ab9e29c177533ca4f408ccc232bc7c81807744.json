@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO cases (run_id, spec, judged, sealed, state, created_at) VALUES (?, ?, ?, 0, 'active', ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "198fb1e81a78f30ff7061b08a9ab9e29c177533ca4f408ccc232bc7c81807744"
+}

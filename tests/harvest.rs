@@ -12,7 +12,7 @@ use kuang::llm::{Backend, NamedBackend, OpenAi, Pool, Timeouts};
 use kuang::memory::harvest::{Harvest, HarvestParts};
 use kuang::memory::librarian::{Did, Job};
 use kuang::store::Origin;
-use kuang::store::memories::{FoundIn, Memory, MemoryFilter, MemoryState, NewMemory, Source};
+use kuang::store::memories::{FoundIn, Memory, MemoryFilter, MemoryState, NewMemory, Relation, Source};
 use kuang::tools::path::marked;
 use kuang::tools::redact::Redactor;
 use serde_json::{Map, Value, json};
@@ -1035,6 +1035,152 @@ async fn what_is_known_or_gone_stays_as_it_is_and_what_waits_gives_way() {
     assert_eq!(b.harvests().await, [("done".to_owned(), 0, 6, 3)]);
 }
 
+const LEEDS: &str = "The user lives in Leeds.";
+const YORK: &str = "The user lives in York.";
+
+impl Bench {
+    /// The harvest finds this in a conversation of so many days after [`SAID`]. How many memories there are then.
+    async fn finds(&self, fact: &str, days: i64) -> usize {
+        let thread = self.thread(&format!("{fact} {days} {}", self.server.requests().len())).await;
+        self.say_at(thread, &[User("You know where I live.")], SAID + Duration::days(days)).await;
+        self.answers(&[(fact, "where I live")]);
+        self.finish(LATER + Duration::days(days)).await;
+        self.memories().await.len()
+    }
+
+    async fn add(&self, content: &str, stated: bool, days: i64) -> i64 {
+        let new = NewMemory {
+            content: content.to_owned(),
+            source: Source::Chat,
+            stated,
+            outside: false,
+            quote: None,
+            asked: None,
+        };
+        self.t.store.add_memory(new, SAID + Duration::days(days)).await.unwrap();
+        self.memories().await.last().unwrap().id
+    }
+
+    /// Those that are in use after a judge has said this about the two.
+    async fn merge(&self, one: i64, other: i64, relation: Relation) -> Vec<i64> {
+        assert!(self.t.store.merge(one, other, &relation, None, &[], LATER).await.unwrap());
+        let active = self.memories().await.into_iter().filter(|memory| memory.state == MemoryState::Active);
+        active.map(|memory| memory.id).collect()
+    }
+}
+
+#[tokio::test]
+async fn of_two_that_contradict_each_other_the_one_stays_that_was_said_later() {
+    let b = bench().await;
+    // The older conversation is read last.
+    b.add(YORK, false, 2).await;
+    assert_eq!(b.finds(LEEDS, 0).await, 2);
+    assert_eq!(b.merge(1, 2, Relation::Contradict).await, [1]);
+
+    // The one that is there is said again.
+    let b = bench().await;
+    b.finds(LEEDS, 0).await;
+    b.add(YORK, false, 2).await;
+    assert_eq!(b.finds(LEEDS, 4).await, 2);
+    assert_eq!(b.finds(LEEDS, 1).await, 2);
+    assert_eq!(b.merge(1, 2, Relation::Contradict).await, [1]);
+
+    // What was made of two was said when the later one was.
+    let b = bench().await;
+    b.add(YORK, false, 2).await;
+    b.finds("The user has a flat.", 0).await;
+    b.finds(LEEDS, 1).await;
+    b.merge(2, 3, Relation::BothNeeded("The user has a flat in Leeds.".into())).await;
+    assert_eq!(b.merge(1, 4, Relation::Contradict).await, [1]);
+}
+
+const NEAR_THE_PARK: &str = "The user lives in Leeds, near the park.";
+
+/// Otherwise York would win, although Leeds was said last.
+#[tokio::test]
+async fn one_that_stays_was_said_when_the_later_one_of_the_two_was() {
+    for is_undone in [false, true] {
+        let b = bench().await;
+        b.finds(NEAR_THE_PARK, 0).await;
+        b.finds(YORK, 2).await;
+        b.finds(LEEDS, 4).await;
+        assert_eq!(b.merge(1, 3, Relation::FirstSaysAll).await, [1, 2]);
+        if is_undone {
+            let change = b.t.store.changes(1, None).await.unwrap()[0].id;
+            b.t.store.undo(change, LATER).await.unwrap();
+        }
+        let stay = b.merge(1, 2, Relation::Contradict).await;
+        assert_eq!(stay, if is_undone { vec![2, 3] } else { vec![1] });
+    }
+}
+
+#[tokio::test]
+async fn words_that_were_merged_away_and_are_said_again_say_the_one_that_has_stayed() {
+    for has_lost in [false, true] {
+        let b = bench().await;
+        b.finds(LEEDS, 0).await;
+        b.finds(NEAR_THE_PARK, 1).await;
+        assert_eq!(b.merge(1, 2, Relation::SecondSaysAll).await, [2]);
+        b.finds(YORK, 3).await;
+        if has_lost {
+            assert_eq!(b.merge(2, 3, Relation::Contradict).await, [3]);
+            assert_eq!(b.finds(LEEDS, 2).await, 3);
+            assert_eq!(b.finds(LEEDS, 4).await, 4);
+            assert_eq!(b.merge(3, 4, Relation::Contradict).await, [4]);
+        } else {
+            assert_eq!(b.finds(LEEDS, 4).await, 3);
+            assert_eq!(b.merge(2, 3, Relation::Contradict).await, [2]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_has_lost_a_contradiction_and_is_said_again_later_is_a_new_fact() {
+    let b = bench().await;
+    b.finds(LEEDS, 0).await;
+    b.finds(YORK, 2).await;
+    assert_eq!(b.merge(1, 2, Relation::Contradict).await, [2]);
+    // Said before the other one, or at the same time.
+    assert_eq!(b.finds(LEEDS, 1).await, 2);
+    assert_eq!(b.finds(LEEDS, 2).await, 2);
+    assert_eq!(b.finds(LEEDS, 4).await, 3);
+    assert_eq!(b.merge(2, 3, Relation::Contradict).await, [3]);
+    // The words that have lost now are older too.
+    assert_eq!(b.finds(YORK, 3).await, 3);
+    assert_eq!(b.finds(YORK, 5).await, 4);
+}
+
+#[tokio::test]
+async fn the_same_old_message_brings_nothing_back_a_second_time() {
+    let b = bench().await;
+    b.finds(LEEDS, 0).await;
+    b.add(YORK, true, 2).await;
+    assert_eq!(b.merge(1, 2, Relation::Contradict).await, [2]);
+    assert_eq!(b.finds(LEEDS, 4).await, 3);
+    // What is stated stays all the same.
+    assert_eq!(b.merge(2, 3, Relation::Contradict).await, [2]);
+    assert_eq!(b.finds(LEEDS, 4).await, 3);
+    assert_eq!(b.finds(LEEDS, 5).await, 4);
+}
+
+#[tokio::test]
+async fn what_was_merged_away_deleted_or_brought_back_by_undoing_is_known_also_when_it_is_said_again() {
+    let b = bench().await;
+    b.finds(LEEDS, 0).await;
+    b.finds("The user lives in Leeds, near the park.", 1).await;
+    assert_eq!(b.merge(1, 2, Relation::SecondSaysAll).await, [2]);
+    assert_eq!(b.finds(LEEDS, 4).await, 2);
+
+    let b = bench().await;
+    b.finds(LEEDS, 0).await;
+    b.finds(YORK, 1).await;
+    b.merge(1, 2, Relation::Contradict).await;
+    let change = b.t.store.changes(1, None).await.unwrap()[0].id;
+    b.t.store.undo(change, LATER).await.unwrap();
+    assert!(b.t.store.delete_memory(1).await.unwrap());
+    assert_eq!(b.finds(LEEDS, 4).await, 2);
+}
+
 #[tokio::test]
 async fn only_what_can_be_a_memory_is_saved_and_no_more_than_20() {
     let b = bench().await;
@@ -1148,4 +1294,29 @@ async fn the_server_harvests_with_the_backend_of_the_role_and_saves_no_command()
     assert_eq!(memories(&f.store.store).await[0].quote.as_deref(), Some("I live in Bonn."));
     assert_eq!(count(&f.store.pool, "SELECT COUNT(*) FROM decisions WHERE item = 1").await, 2);
     assert_eq!((f.server.requests().len(), other.requests().len()), (0, 2));
+}
+
+#[tokio::test]
+async fn a_conversation_that_was_taken_back_while_it_is_read_gives_nothing() {
+    let mut b = bench().await;
+    let judge = ModelServer::start().await;
+    judge.reply(Reply::Slow(std::time::Duration::from_secs(1)));
+    b.judge = Some(judge);
+    let thread = b.thread("a").await;
+    let run = b.say(thread, &[User("I live in Bonn.")]).await;
+    b.say(thread, &[User("I like rivers.")]).await;
+    b.answers(&[("The user lives in Bonn.", "I live in Bonn")]);
+    let job = b.job();
+    let taken_back = async {
+        until(|| !b.judge.as_ref().unwrap().requests().is_empty()).await;
+        let sql = "INSERT INTO unlearned_runs (run_id, said) VALUES (?, 1)";
+        sqlx::query(sql).bind(run).execute(&b.t.pool).await.unwrap();
+    };
+    let (done, ()) = tokio::join!(job.next(LATER), taken_back);
+    done.unwrap();
+    assert!(b.memories().await.is_empty());
+    // It is read once more, without that.
+    b.answers(&[]);
+    b.finish(LATER).await;
+    assert!(b.read()[1].ends_with("\n[USER] I like rivers.") && !b.read()[1].contains("Bonn"));
 }

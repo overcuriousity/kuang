@@ -21,12 +21,12 @@ use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{Request, Response, StatusCode, header};
 use kuang::checks::Decider;
-use kuang::config::{BackendConfig, Checks, Provider, Settings};
+use kuang::config::{BackendConfig, Checks, LeaveOut, Provider, Settings};
 use kuang::llm::{DecisionClient, Pool};
 use kuang::memory::librarian::{Job, LeftWaiting};
 use kuang::state::AppState;
 use kuang::store::Store;
-use kuang::store::{NewFile, NewMessage, Role, StepKind, StepStatus, ToolCall};
+use kuang::store::{Added, NewFile, NewMessage, NewTask, Role, StepKind, StepStatus, TaskMode, ToolCall};
 use kuang::tools::redact::Redactor;
 use oc_kit::config::OcConfig;
 use tower::ServiceExt;
@@ -46,7 +46,7 @@ pub struct App {
 /// Without checks and without the jobs of the librarian that ask a model, which are on otherwise: their requests would
 /// take the replies that a test has queued for others.
 pub fn settings() -> Settings {
-    let checks = Checks { answers: false, workers: false, learned: false, ..Checks::default() };
+    let checks = Checks { answers: false, workers: false, learned: false, afterwards: false, ..Checks::default() };
     let mut s = Settings { owner: "alice".into(), checks, ..Settings::default() };
     s.backends.push(BackendConfig {
         name: "local".into(),
@@ -61,6 +61,9 @@ pub fn settings() -> Settings {
     });
     s.roles.base.push("local".into());
     (s.memory.harvest, s.memory.merge, s.skills.draft) = (false, false, false);
+    // Chance would make every test about a prompt fail now and then.
+    s.evolution.leave_out = LeaveOut::NOTHING;
+    (s.evolution.cases, s.evolution.housekeeping) = (false, false);
     s
 }
 
@@ -322,4 +325,82 @@ pub async fn index_words(pool: &sqlx::SqlitePool, kind: &str, item: i64, text: &
     let sql = format!("INSERT OR REPLACE INTO words_{kind} (rowid, text) VALUES (?, ?)");
     let words = kuang::memory::words::indexed(text);
     sqlx::query(sqlx::AssertSqlSafe(sql)).bind(item).bind(words).execute(pool).await.unwrap();
+}
+
+/// Finds each of the saved queries by a part of it, and looks whether SQLite goes through this index and reads no table from
+/// end to end. Each entry is a name for the test, that part, and that index. `fine` are
+/// the beginnings of steps that only go through what was found before.
+pub async fn assert_plans(queries: &[(&str, &str, &str)], fine: &[&str]) {
+    let t = store().await;
+    let mut found = Vec::new();
+    for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.sqlx")).unwrap() {
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
+        let query = saved["query"].as_str().unwrap();
+        let Some((name, _, index)) = queries.iter().find(|(_, part, _)| query.contains(part)) else { continue };
+        found.push(*name);
+        let plan = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&t.pool).await.unwrap();
+        let steps: Vec<String> = plan.into_iter().map(|(.., step)| step).collect();
+        assert!(steps.iter().any(|step| step.contains(index)), "{name}: {steps:#?}");
+        // They have only the judges that are wrong too often, a single row, and the judges of one answer.
+        let is_fine = |step: &str| {
+            step.ends_with("USING INDEX judge_rates_poor")
+                || step == "SCAN followed"
+                || step.starts_with("SCAN named VIRTUAL TABLE")
+                || fine.iter().any(|fine| step.starts_with(fine))
+        };
+        let reads_all = |step: &str| step.starts_with("SCAN") || step.contains("TEMP B-TREE");
+        assert!(!steps.iter().any(|step| reads_all(step) && !is_fine(step)), "{name}: {steps:#?}");
+    }
+    found.sort_unstable();
+    let mut wanted = queries.iter().map(|(name, ..)| *name).collect::<Vec<_>>();
+    wanted.sort_unstable();
+    assert_eq!(found, wanted);
+}
+
+/// As if this judge had said yes to everything that it was asked in the wording `w`.
+pub async fn is_poor(pool: &sqlx::SqlitePool, judge: &str) {
+    let sql =
+        "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at, is_poor)
+               VALUES (?, 'answered', 'w', 10, 10, 0, 10, '2026-01-01T00:00:00Z', 1)";
+    sqlx::query(sql).bind(judge).execute(pool).await.unwrap();
+}
+
+/// A task whose text Kuang has rewritten, as the loop of tasks leaves it, with the change in the log.
+pub async fn rewritten_task(store: &Store, pool: &sqlx::SqlitePool, thread: i64) -> i64 {
+    let task = NewTask {
+        thread,
+        content: "Look after the files".into(),
+        schedule: None,
+        mode: TaskMode::AutonomousSilent,
+        prompt: Some("Read the new text.".into()),
+        profile: None,
+        outside: false,
+        asked: None,
+    };
+    let now = time::OffsetDateTime::now_utc();
+    let (Added::New(task) | Added::Already(task)) = store.add_task(task, now, "UTC").await.unwrap();
+    let sql = "INSERT INTO changes (what, by, created_at) VALUES ('edited', 'regulator', ?)";
+    let change = sqlx::query(sql).bind(now).execute(pool).await.unwrap().last_insert_rowid();
+    let standing = |text: &str| {
+        serde_json::json!({"status": "active", "reason": null, "content": "Look after the files", "prompt": text,
+                           "outside": false, "cleared": false, "content_run": null, "prompt_run": null})
+    };
+    sqlx::query("INSERT INTO changed (change_id, kind, item, before, after) VALUES (?, 'task', ?, ?, ?)")
+        .bind(change)
+        .bind(task)
+        .bind(standing("Read the old text.").to_string())
+        .bind(standing("Read the new text.").to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+    task
+}
+
+/// As the loop of skills leaves one that it has given up.
+pub async fn suspend(pool: &sqlx::SqlitePool, name: &str) {
+    let sql = "INSERT INTO acts (loop, item, act, measured, created_at)
+               SELECT 'skills', id, 'suspend', '{\"uses\": 6, \"bad\": 5}', ? FROM skills WHERE name = ?";
+    sqlx::query(sql).bind(time::OffsetDateTime::now_utc()).bind(name).execute(pool).await.unwrap();
+    sqlx::query("UPDATE skills SET version_id = NULL WHERE name = ?").bind(name).execute(pool).await.unwrap();
 }

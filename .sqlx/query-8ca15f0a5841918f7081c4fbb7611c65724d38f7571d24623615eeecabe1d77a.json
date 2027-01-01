@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM follows_open_run",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "8ca15f0a5841918f7081c4fbb7611c65724d38f7571d24623615eeecabe1d77a"
+}

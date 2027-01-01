@@ -20,7 +20,7 @@ use crate::service::learned::SkillAction;
 use crate::state::AppState;
 use crate::store::Verdict;
 use crate::store::changes::Area;
-use crate::store::skills::{Reader, Skill, VersionState};
+use crate::store::skills::{Reader, Skill, Suspended, VersionState};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -67,6 +67,8 @@ struct SkillView {
     current: Option<(Html, u32, &'static str)>,
     outside: bool,
     rate: String,
+    /// Why none is in use, if a loop has seen to that.
+    suspended: Option<String>,
 }
 
 #[derive(Template)]
@@ -107,13 +109,14 @@ impl SkillView {
             current: skill
                 .current
                 .as_ref()
-                .map(|version| (visible(&version.summary), version.version, origin(version.source))),
+                .map(|version| (visible(&version.summary), version.version, origin(version.author()))),
             outside: skill.current.as_ref().is_some_and(|version| version.outside),
             rate: match runs {
                 0 => "Not checked yet".into(),
                 1 => format!("Right in {} of 1 run", skill.rate.met),
                 runs => format!("Right in {} of {runs} runs", skill.rate.met),
             },
+            suspended: skill.suspended.map(Suspended::told),
         }
     }
 }
@@ -200,7 +203,7 @@ async fn one(st: &AppState, ctx: &Ctx, name: &str, asked: Asked, outcome: Outcom
             summary: visible(&version.summary),
             documentation: visible(&version.documentation),
             created: shown(version.created_at, timezone, "%Y-%m-%d %H:%M"),
-            origin: origin(version.source),
+            origin: origin(version.author()),
             outside: version.outside,
             run: version.run_id,
             made_of: service.made_of(user, &version).await?,

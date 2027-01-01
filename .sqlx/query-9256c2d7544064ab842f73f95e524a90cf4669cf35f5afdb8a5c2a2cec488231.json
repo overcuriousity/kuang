@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR REPLACE INTO sent_parts (chat_id, event, outbox_id) VALUES (?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "9256c2d7544064ab842f73f95e524a90cf4669cf35f5afdb8a5c2a2cec488231"
+}

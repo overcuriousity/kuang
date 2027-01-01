@@ -82,6 +82,17 @@ fn found(told: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn a_memory_that_is_found_is_noted_as_used() {
+    let f = engine_with(|s| s.memory.shown = 0).await;
+    let found = put(&f, "The user has a canoe.", false).await;
+    put(&f, "The user likes tea.", false).await;
+    let run = f.send("What do I row?").await;
+    recall(&f, &run, "canoe").await;
+    let sql = "SELECT id FROM memories WHERE recalled_at IS NOT NULL";
+    assert_eq!(sqlx::query_scalar::<_, i64>(sql).fetch_all(&f.store.pool).await.unwrap(), [found]);
+}
+
+#[tokio::test]
 async fn what_compaction_removed_is_found_again() {
     let f = engine().await;
     talk(&f, f.thread, f.first("My tulips are called Queen of Night."), "What a fine name.").await;

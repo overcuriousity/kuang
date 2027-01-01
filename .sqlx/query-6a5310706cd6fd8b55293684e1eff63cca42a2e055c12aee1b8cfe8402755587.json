@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM evidence WHERE step_id IN (SELECT id FROM steps WHERE run_id = ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "6a5310706cd6fd8b55293684e1eff63cca42a2e055c12aee1b8cfe8402755587"
+}

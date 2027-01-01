@@ -23,7 +23,8 @@ use tokio::time::{Instant, sleep, timeout};
 
 use super::media::media;
 use super::message::{
-    Odd, is_edit, is_empty, is_forwarded, is_mentioned, is_odd_mention, message, quote_in, replied, text, without_quote,
+    Odd, is_edit, is_empty, is_forwarded, is_mentioned, is_odd_mention, message, quote_in, reaction, replied, text,
+    without_quote,
 };
 use super::rescue::{Rescued, Unread, is_of_content};
 use super::rooms::Seen;
@@ -423,6 +424,7 @@ impl Inner {
         while let Some(mut item) = items.pop_front() {
             let is_locked = is_locked(&item.event);
             if !is_locked
+                && reaction(&item.event).is_none()
                 && matches!(message(room.room_id(), &item.event), Ok(read) if read.as_ref().is_none_or(is_empty))
             {
                 continue;
@@ -456,6 +458,7 @@ impl Inner {
                 quoted: None,
                 forwarded: false,
                 media: Vec::new(),
+                reaction: None,
                 sent_at: sent_at
                     .and_then(|at| OffsetDateTime::from_unix_timestamp_nanos(at).ok())
                     .unwrap_or_else(OffsetDateTime::now_utc),
@@ -492,6 +495,21 @@ impl Inner {
             } else {
                 item.event
             };
+            if let Some(reaction) = reaction(&event) {
+                // Of anybody else it says nothing, and nobody is told that one was left out.
+                if is_admitted && self.config.owners.contains(&arrived.sender) {
+                    // Clients do not encrypt them, so the homeserver could write one, which is a rating and no more.
+                    if event.encryption_info().is_some()
+                        && let Some(why) = self.why_not(room, &sender, &event).await?
+                    {
+                        tracing::debug!(?why, "a reaction in Matrix from an owner does not count");
+                        continue;
+                    }
+                    arrived.reaction = Some(reaction);
+                    found.push(Found::Message(arrived));
+                }
+                continue;
+            }
             let message = match message(room.room_id(), &event) {
                 Ok(message) => message,
                 Err(Odd) if !is_admitted => None,

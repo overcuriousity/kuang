@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR IGNORE INTO taken_back (kind, address, created_at) VALUES ('run', ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "6b3b2f78a7ddf178751baff87606295dc08e18c04ddd90fdaac900f683bca7e3"
+}

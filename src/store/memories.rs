@@ -9,14 +9,15 @@ use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
 pub use super::AskedBy as Asked;
-use super::Store;
 pub use super::changes::Source;
 use super::changes::{Changed, Kind, NewChange, What, before_last, record};
 use super::decisions::{self, About, Judged};
 use super::harvests::again_at;
 use super::index::{Indexed, drop_words, set_words};
+use super::pairs::set_asked;
+use super::{Store, origins, purged, runs, shown};
 use crate::error::Error;
-use crate::memory::valid::sameness;
+use crate::memory::valid::{purged_sameness, sameness};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
@@ -122,6 +123,8 @@ pub enum Relation {
     SecondSaysAll,
     /// This text says all of both. It is redacted, and has passed [`crate::memory::valid::memory`].
     BothNeeded(String),
+    /// Both cannot be true now.
+    Contradict,
 }
 
 /// What a judge has said about two memories, and which it was told is the first and which the second.
@@ -182,7 +185,11 @@ impl Store {
             return Ok(Added::New(before));
         }
         let run = memory.asked.as_ref().map(|asked| asked.run);
-        let added = add(&mut tx, by, memory, None, now).await?;
+        if let Some(run) = run.filter(|_| by != Source::Owner) {
+            origins::check_learnable(&mut tx, run, memory.outside && !memory.stated).await?;
+        }
+        let is_cleared = memory.outside && judged.is_some_and(Judged::clears);
+        let added = add(&mut tx, by, memory, None, run, now).await?;
         let known = match &added {
             Added::Known(known) if known.state == MemoryState::Active => Some(known),
             Added::New(_) | Added::Known(_) => None,
@@ -196,6 +203,10 @@ impl Store {
             record(&mut tx, NewChange { run, ..NewChange::by_owner(What::Approved, now) }, &[item]).await?;
         }
         if let Some(judged) = judged {
+            if is_cleared && let Some(known) = known {
+                let said = said_in(&mut tx, run, now).await?;
+                say_again(&mut tx, known.id, said).await?;
+            }
             let about = known.map_or(added.about(), |known| About::Memory(Some(known.id)));
             decisions::save(&mut tx, judged, about, run, now).await?;
         }
@@ -218,7 +229,7 @@ impl Store {
             quote: None,
             asked: None,
         };
-        let added = add(&mut tx, new.source, new, Some(old), now).await?;
+        let added = add(&mut tx, new.source, new, Some(old), None, now).await?;
         tx.commit().await?;
         self.nudge_librarian();
         Ok(Some(added))
@@ -270,6 +281,9 @@ impl Store {
     /// the same.
     pub async fn restore_memory(&self, id: i64) -> Result<bool, Error> {
         let mut tx = self.write().await?;
+        if purged::is_purged(&mut tx, Kind::Memory, id).await? {
+            return Ok(false);
+        }
         let gone = |memory: &Memory| matches!(memory.state, MemoryState::Rejected | MemoryState::Deleted);
         let Some(memory) = find(&mut tx, id).await?.filter(gone) else { return Ok(false) };
         let Some(before) = before_last(&mut tx, Kind::Memory, id).await? else { return Ok(false) };
@@ -285,6 +299,10 @@ impl Store {
     /// marks, because its text is still the same. False, with nothing saved, when one is no longer active, or when some
     /// memory, whatever its state is, says the new text already. Those in `compared` then count as that, also once the
     /// change is undone. `judged` is what a judge has said about the two.
+    ///
+    /// Of two that contradict each other, the one stays that the owner has stated, and otherwise the one that was said
+    /// later, whenever Kuang has read it. False if that one is from outside, nothing has cleared it, and the other one is not like that: then a page
+    /// could take from the owner what they have said.
     pub async fn merge(
         &self,
         first: i64,
@@ -307,6 +325,18 @@ impl Store {
             _ if first == second => return Ok(false),
             Relation::FirstSaysAll => into(&one, &other)?,
             Relation::SecondSaysAll => into(&other, &one)?,
+            Relation::Contradict => {
+                let is_one = if one.stated == other.stated {
+                    (said_at(&mut tx, one.id).await?, one.id) > (said_at(&mut tx, other.id).await?, other.id)
+                } else {
+                    one.stated
+                };
+                let (stays, goes) = if is_one { (&one, &other) } else { (&other, &one) };
+                if is_marked(&mut tx, stays.id).await? && !is_marked(&mut tx, goes.id).await? {
+                    return Ok(false);
+                }
+                into(stays, goes)?
+            }
             Relation::BothNeeded(text) if same_as(&mut tx, text).await?.is_empty() => {
                 let stated = one.stated && other.stated;
                 let new = NewMemory {
@@ -318,7 +348,8 @@ impl Store {
                     asked: None,
                 };
                 let state = MemoryState::Active;
-                let id = insert(&mut tx, &new, state, now).await?;
+                let said = said_at(&mut tx, one.id).await?.max(said_at(&mut tx, other.id).await?);
+                let id = insert(&mut tx, &new, state, said, now).await?;
                 let standing = Standing { state, stated, replaced_by: None };
                 let added = Changed { kind: Kind::Memory, item: id, before: None, after: written(standing)? };
                 vec![replaced(&one, id)?, replaced(&other, id)?, added]
@@ -326,7 +357,10 @@ impl Store {
             _ => return Ok(false),
         };
         let change = NewChange { what: What::Merged, by: Source::Merge, run: None, undoes: None, now };
-        record(&mut tx, change, &items).await?;
+        let change = record(&mut tx, change, &items).await?;
+        if *relation == Relation::Contradict {
+            sqlx::query!("UPDATE changes SET contradiction = 1 WHERE id = ?", change).execute(&mut *tx).await?;
+        }
         for memory in compared {
             sqlx::query!("UPDATE memories SET compared = 1 WHERE id = ?", memory).execute(&mut *tx).await?;
         }
@@ -419,6 +453,7 @@ impl Store {
             }
             None => {
                 set_compared(&mut tx, beside).await?;
+                set_asked(&mut tx, memory, nearest).await?;
                 if let Some((judged, pair)) = judged {
                     save_relation(&mut tx, judged, pair, now).await?;
                 }
@@ -428,8 +463,11 @@ impl Store {
         Ok(())
     }
 
-    /// Whatever its state is.
+    /// Whatever its state is. Nothing for one that was deleted for good.
     pub async fn memory(&self, id: i64) -> Result<Option<Memory>, Error> {
+        if purged::is_purged(&mut *self.pool.acquire().await?, Kind::Memory, id).await? {
+            return Ok(None);
+        }
         find(&mut *self.pool.acquire().await?, id).await
     }
 
@@ -441,7 +479,7 @@ impl Store {
                       stated AS "stated: bool", outside AS "outside: bool", replaced_by, run_id, quote,
                       created_at AS "created_at: OffsetDateTime"
                FROM memories
-               WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR source = ?2) AND (?3 IS NULL OR id < ?3)
+               WHERE purged_at IS NULL AND (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR source = ?2) AND (?3 IS NULL OR id < ?3)
                ORDER BY id DESC LIMIT ?4"#,
             filter.state,
             filter.source,
@@ -463,7 +501,7 @@ impl Store {
                       stated AS "stated: bool", outside AS "outside: bool", replaced_by, run_id, quote,
                       created_at AS "created_at: OffsetDateTime"
                FROM memories
-               WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR source = ?2) AND (?3 IS NULL OR id < ?3)
+               WHERE purged_at IS NULL AND (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR source = ?2) AND (?3 IS NULL OR id < ?3)
                  AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE content NOT LIKE '%' || value || '%' ESCAPE '\')
                ORDER BY id DESC LIMIT ?4"#,
             filter.state,
@@ -485,7 +523,21 @@ impl Store {
                       stated AS "stated: bool", outside AS "outside: bool", replaced_by, run_id, quote,
                       created_at AS "created_at: OffsetDateTime"
                FROM memories
-               WHERE state = 'replaced' AND replaced_by IN (SELECT value FROM json_each(?)) ORDER BY id"#,
+               WHERE state = 'replaced' AND purged_at IS NULL AND replaced_by IN (SELECT value FROM json_each(?)) ORDER BY id"#,
+            memories
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Those of these that a loop has retired and nobody has brought back.
+    pub async fn retired_among(&self, memories: &[i64]) -> Result<Vec<i64>, Error> {
+        let memories = Json(memories);
+        Ok(sqlx::query_scalar!(
+            r#"SELECT c.item AS "item!" FROM json_each(?) w CROSS JOIN changed c ON c.kind = 'memory' AND c.item = w.value
+               JOIN changes h ON h.id = c.change_id
+               WHERE h.by = 'regulator' AND h.what = 'deleted'
+                 AND c.change_id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = c.item)"#,
             memories
         )
         .fetch_all(&self.pool)
@@ -533,12 +585,13 @@ impl Memory {
     }
 }
 
-async fn save_relation(
+pub(super) async fn save_relation(
     db: &mut SqliteConnection,
     judged: &Judged,
     (first, second): (i64, i64),
     now: OffsetDateTime,
 ) -> Result<(), Error> {
+    set_asked(db, first, second).await?;
     decisions::save(db, judged, About::Pair(first, second), None, now).await
 }
 
@@ -557,18 +610,23 @@ async fn set_compared(db: &mut SqliteConnection, beside: Beside) -> Result<(), E
     Ok(())
 }
 
-/// Within a transaction. With `old`, the new memory takes its place.
+/// Within a transaction. With `old`, the new memory takes its place. `heard_in` is the run in which it was said, which can
+/// be long ago.
 pub(super) async fn add(
     db: &mut SqliteConnection,
     by: Source,
     new: NewMemory,
     old: Option<Memory>,
+    heard_in: Option<i64>,
     now: OffsetDateTime,
 ) -> Result<Added, Error> {
     let run = new.asked.as_ref().map(|asked| asked.run);
     let what = if old.is_some() { What::Edited } else { What::Added };
     let change = NewChange { what, by, run, undoes: None, now };
     let state = MemoryState::Active;
+    let said = said_in(db, heard_in, now).await?;
+    // A page that repeats an old fact of the owner must not decide that it stays instead of a newer one.
+    let is_of_owner = (heard_in.is_some() || !new.source.is_automatic()) && (!new.outside || by == Source::Owner);
 
     let mut same = same_as(db, &new.content).await?;
     // Or nobody could correct the case of a word.
@@ -586,16 +644,20 @@ pub(super) async fn add(
         if !items.is_empty() {
             record(db, change, &items).await?;
         }
+        if is_of_owner {
+            say_again(db, known.id, said).await?;
+        }
         return find(db, known.id).await?.map(Added::Known).ok_or(Error::Impossible);
     }
     // What was replaced too: it was edited or merged away.
     if new.source.is_automatic()
         && let Some(gone) = same.iter().find(|memory| memory.state != MemoryState::Waiting)
+        && !(is_of_owner && hear_again(db, gone, said).await?)
     {
         return Ok(Added::Known(gone.clone()));
     }
 
-    let id = insert(db, &new, state, now).await?;
+    let id = insert(db, &new, state, said, now).await?;
     let mut give_way: Vec<&Memory> = same.iter().filter(|memory| memory.state == MemoryState::Waiting).collect();
     if let Some(old) = &old
         && give_way.iter().all(|memory| memory.id != old.id)
@@ -609,14 +671,71 @@ pub(super) async fn add(
     find(db, id).await?.map(Added::New).ok_or(Error::Impossible)
 }
 
-/// Whether it is from outside and nothing has cleared it itself.
 async fn is_marked(db: &mut SqliteConnection, id: i64) -> Result<bool, Error> {
-    let marked = sqlx::query_scalar!(
-        r#"SELECT outside AND NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = m.id) AS "is!: bool"
-           FROM memories m WHERE id = ?"#,
+    Ok(!shown::uncleared_among(db, &[id]).await?.is_empty())
+}
+
+async fn said_in(db: &mut SqliteConnection, run: Option<i64>, now: OffsetDateTime) -> Result<OffsetDateTime, Error> {
+    let Some(run) = run else { return Ok(now) };
+    Ok(runs::find(db, run).await?.map_or(now, |run| run.created_at))
+}
+
+/// When the owner has last said it, or one that it stands for since a merge. Those are only looked at here, so that
+/// undoing the merge needs to take nothing back. What may come from a page says nothing for another one.
+async fn said_at(db: &mut SqliteConnection, id: i64) -> Result<OffsetDateTime, Error> {
+    let said = sqlx::query!(
+        r#"WITH RECURSIVE says(id) AS (
+             SELECT ?
+             UNION SELECT m.id FROM says s JOIN memories m ON m.replaced_by = s.id
+             WHERE EXISTS (SELECT 1 FROM changes WHERE what = 'merged' AND NOT contradiction
+                 AND id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = m.id)))
+           SELECT m.id AS "id!: i64", COALESCE(m.said_at, m.created_at) AS "said!: OffsetDateTime"
+           FROM says s JOIN memories m ON m.id = s.id"#,
         id
-    );
-    Ok(marked.fetch_one(db).await?)
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    let others: Vec<i64> = said.iter().map(|row| row.id).filter(|other| *other != id).collect();
+    let marked = shown::uncleared_among(db, &others).await?;
+    let counts = |of: i64| marked.iter().all(|(marked, _)| *marked != of);
+    said.iter().filter(|row| counts(row.id)).map(|row| row.said).max().ok_or(Error::Impossible)
+}
+
+/// Like a quotation no part of the state: that it was said stays true when a change is undone.
+async fn say_again(db: &mut SqliteConnection, id: i64, said: OffsetDateTime) -> Result<(), Error> {
+    if said_at(db, id).await? < said {
+        let said = said.to_offset(UtcOffset::UTC);
+        sqlx::query!("UPDATE memories SET said_at = ? WHERE id = ?", said, id).execute(db).await?;
+    }
+    Ok(())
+}
+
+/// Notes that the owner has said these words again, and gives whether that is a new fact. It is one if this memory, or
+/// the one that stands for it since a merge, has lost a contradiction and the words are later than what it has lost to.
+/// The same words of back then are no news, or the two would take each other's place for ever.
+async fn hear_again(db: &mut SqliteConnection, gone: &Memory, said: OffsetDateTime) -> Result<bool, Error> {
+    let mut stands = gone.clone();
+    while let Some(by) = stands.replaced_by.filter(|_| stands.state == MemoryState::Replaced) {
+        let change = sqlx::query!(
+            r#"SELECT what AS "what: What", contradiction AS "is_contradiction!: bool" FROM changes
+               WHERE id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = ?)"#,
+            stands.id
+        );
+        match change.fetch_optional(&mut *db).await? {
+            Some(change) if change.is_contradiction => {
+                return Ok(said > said_at(db, by).await? && said > said_at(db, stands.id).await?);
+            }
+            Some(change) if change.what == What::Merged => {}
+            _ => return Ok(false),
+        }
+        stands = find(db, by).await?.ok_or(Error::Impossible)?;
+    }
+    if stands.state == MemoryState::Active {
+        // With the words themselves, so that undoing the merge gives each its own time. Those of a page would not count.
+        let id = if is_marked(db, gone.id).await? { stands.id } else { gone.id };
+        say_again(db, id, said).await?;
+    }
+    Ok(false)
 }
 
 /// No part of the state, so it stays when the change is undone: the owner has said it all the same.
@@ -630,9 +749,10 @@ async fn insert(
     db: &mut SqliteConnection,
     new: &NewMemory,
     state: MemoryState,
+    said: OffsetDateTime,
     now: OffsetDateTime,
 ) -> Result<i64, Error> {
-    let now = now.to_offset(UtcOffset::UTC);
+    let [said, now] = [said, now].map(|at| at.to_offset(UtcOffset::UTC));
     let (run, message, call) = match &new.asked {
         Some(Asked { run, message, call }) => (Some(run), Some(message), Some(call)),
         None => (None, None, None),
@@ -640,8 +760,8 @@ async fn insert(
     let sameness = sameness(&new.content);
     Ok(sqlx::query!(
         "INSERT INTO memories (content, sameness, state, source, stated, outside, run_id, asked_message, asked_call,
-                               quote, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               quote, said_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         new.content,
         sameness,
         state,
@@ -652,6 +772,7 @@ async fn insert(
         message,
         call,
         new.quote,
+        said,
         now
     )
     .execute(db)
@@ -659,16 +780,19 @@ async fn insert(
     .last_insert_rowid())
 }
 
-/// Every memory that says the same but for case, whitespace and the full stop, the newest first.
+/// Every memory that says the same but for case, whitespace and the full stop, the newest first. Also those that were
+/// deleted for good, which do not have their text any more.
 async fn same_as(db: &mut SqliteConnection, content: &str) -> Result<Vec<Memory>, Error> {
     let wanted = sameness(content);
+    let purged = purged_sameness(&wanted);
     Ok(sqlx::query_as!(
         Memory,
         r#"SELECT id AS "id!", content, state AS "state: MemoryState", source AS "source: Source",
                   stated AS "stated: bool", outside AS "outside: bool", replaced_by, run_id, quote,
                   created_at AS "created_at: OffsetDateTime"
-           FROM memories WHERE sameness = ? ORDER BY id DESC"#,
-        wanted
+           FROM memories WHERE sameness IN (?, ?) ORDER BY id DESC"#,
+        wanted,
+        purged
     )
     .fetch_all(db)
     .await?)
@@ -715,9 +839,18 @@ fn changed(memory: &Memory, after: Standing) -> Result<Changed, Error> {
 
 /// What rejecting this memory changes. Nothing if it is not active.
 pub(super) async fn rejected(db: &mut SqliteConnection, id: i64) -> Result<Option<Changed>, Error> {
+    taken_out(db, id, MemoryState::Rejected).await
+}
+
+/// The same of retiring it. Its state is that of a deleted one, and the log says who did it.
+pub(super) async fn retired(db: &mut SqliteConnection, id: i64) -> Result<Option<Changed>, Error> {
+    taken_out(db, id, MemoryState::Deleted).await
+}
+
+async fn taken_out(db: &mut SqliteConnection, id: i64, state: MemoryState) -> Result<Option<Changed>, Error> {
     let active = |memory: &Memory| memory.state == MemoryState::Active;
     let Some(memory) = find(db, id).await?.filter(active) else { return Ok(None) };
-    changed(&memory, Standing { state: MemoryState::Rejected, ..memory.standing() }).map(Some)
+    changed(&memory, Standing { state, ..memory.standing() }).map(Some)
 }
 
 fn replaced(memory: &Memory, by: i64) -> Result<Changed, Error> {

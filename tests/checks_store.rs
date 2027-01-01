@@ -61,6 +61,7 @@ fn check(question: Question, answer: CheckAnswer) -> NewCheck {
         answer,
         judge: (answer != CheckAnswer::Unknown).then_some(Judged::Language),
         backend: Some("local".into()),
+        model: Some("m".into()),
         language_answer: Some(answer),
         reason: None,
         decision_model: None,
@@ -439,7 +440,7 @@ async fn a_mark_on_a_chat_answer_leaves_its_verdict_alone() {
     let f = fixture().await;
     f.checked(vec![check(Question::ClaimedTask, CheckAnswer::Yes)]).await;
     assert!(f.t.store.end_run(f.chat.id, RunStatus::Done, None).await.unwrap());
-    assert!(f.t.store.rate_last_run(f.thread, Verdict::Met).await.unwrap());
+    assert_eq!(f.t.store.rate_last_run(f.thread, Verdict::Met).await.unwrap(), kuang::store::Rating::Noted);
     let id = f.listed(None, OnlyChecks::All).await[0];
 
     assert!(f.t.store.mark_check(f.t.user, id, Some(CheckAnswer::No)).await.unwrap());
@@ -604,9 +605,10 @@ async fn no_question_about_checks_reads_through_the_table() {
         ("checks", "SELECT id FROM judged_checks"),
         ("check", "WHERE c.id = ? AND user_id"),
         ("marked_checks", "wording = ? AND mark IS NOT NULL"),
+        ("known", "c.model,\n                  c.language_answer"),
         ("checks_in", "FROM steps s CROSS JOIN checks c"),
         ("check_counts", "COUNT(mark)"),
-        ("take_verdict", "SELECT COALESCE(c.mark, c.answer)"),
+        ("take_verdicts", "c.mark AS \"mark: Verdict\""),
         ("mark_check", "FROM checks WHERE id = ? AND user_id"),
         ("is_result_judged", "FROM checks WHERE message_id = ? AND question"),
         ("keep_verdict_of_result", "AS given_up"),
@@ -666,10 +668,12 @@ fn questions_and_answers_are_written_as_they_are_stored() {
         "claimed_file",
         "empty_promise",
         "objective",
+        "answered",
+        "follow_up",
     ];
     assert_eq!(Question::ALL.map(|question| question.to_string()), names);
     assert_eq!(names.map(|name| name.parse::<Question>().unwrap()), Question::ALL);
-    let answers = ["yes", "no", "met", "not_met", "blocked", "unknown"];
+    let answers = ["yes", "no", "met", "not_met", "blocked", "accepts", "corrects", "repeats", "other", "unknown"];
     assert_eq!(answers.map(|name| name.parse::<CheckAnswer>().unwrap().to_string()), answers);
     assert!("Objective".parse::<Question>().is_err());
     assert!("maybe".parse::<CheckAnswer>().is_err());

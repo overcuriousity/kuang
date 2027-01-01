@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (\n             SELECT 1 FROM skills WHERE name = ?1 AND id NOT IN (SELECT id FROM suspended_skills))\n             OR EXISTS (SELECT 1 FROM skill_versions v JOIN skills s ON s.id = v.skill_id\n                        WHERE (s.state = 'deleted' OR v.state = 'rejected') AND v.documentation = ?2) AS \"refused!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "refused!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6176eb6cb4095f7072c21db494d28b22789c6da255f12692d811b525bb6446b1"
+}

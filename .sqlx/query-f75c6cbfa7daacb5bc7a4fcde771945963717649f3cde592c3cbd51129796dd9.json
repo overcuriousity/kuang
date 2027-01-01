@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT job, ended_at FROM nights WHERE day = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "job",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "nights",
+            "name": "job"
+          }
+        }
+      },
+      {
+        "name": "ended_at",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "nights",
+            "name": "ended_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "f75c6cbfa7daacb5bc7a4fcde771945963717649f3cde592c3cbd51129796dd9"
+}

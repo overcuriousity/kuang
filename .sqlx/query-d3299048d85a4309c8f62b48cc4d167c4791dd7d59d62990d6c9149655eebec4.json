@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT model, question FROM thresholds WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "model",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "thresholds",
+            "name": "model"
+          }
+        }
+      },
+      {
+        "name": "question",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "thresholds",
+            "name": "question"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "d3299048d85a4309c8f62b48cc4d167c4791dd7d59d62990d6c9149655eebec4"
+}

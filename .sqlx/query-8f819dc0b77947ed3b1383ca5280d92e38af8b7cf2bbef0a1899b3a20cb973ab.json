@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE judge_rates SET threshold = ?, counts_from = ? WHERE judge = ? AND question = ? AND wording = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "8f819dc0b77947ed3b1383ca5280d92e38af8b7cf2bbef0a1899b3a20cb973ab"
+}

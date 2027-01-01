@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT d.run_id, r.aim AS \"aim?: String\"\n               FROM draft_runs d LEFT JOIN confirmed_runs r ON r.id = d.run_id\n                    AND NOT EXISTS (SELECT 1 FROM unlearned_runs WHERE run_id = d.run_id)\n               WHERE d.draft_id = ? ORDER BY d.run_id DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "draft_runs",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "aim?: String",
+        "ordinal": 1,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "ebcff7ffbc2df1b30633598e69a5f8d9f3790c17b38554b3b103d2aa01d6ba42"
+}

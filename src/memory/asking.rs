@@ -1,6 +1,7 @@
 //! One question to the model of the role `memory` that is answered with a JSON object, and whether it was the fault of
 //! the text when it is not.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -12,45 +13,45 @@ use crate::memory::valid::sameness;
 use crate::store::Usage;
 use crate::tools::redact::Redactor;
 
-pub(super) const NO_ANSWER: &str = "The model gave no answer that can be used.";
+pub(crate) const NO_ANSWER: &str = "The model gave no answer that can be used.";
 
 /// For judges that the librarian asks: as long as any other request of it may take, because nobody waits.
-pub(super) const LONGEST: Duration = Duration::from_secs(5 * 60);
+pub(crate) const LONGEST: Duration = Duration::from_secs(5 * 60);
 
-pub(super) struct Asker<'a> {
-    pub(super) backends: &'a Pool,
-    pub(super) redactor: &'a Redactor,
+pub(crate) struct Asker<'a> {
+    pub(crate) backends: Cow<'a, Pool>,
+    pub(crate) redactor: &'a Redactor,
     /// In place of the sentence of the error itself, which is about a chat.
-    pub(super) too_long: &'static str,
+    pub(crate) too_long: &'static str,
 }
 
-pub(super) struct Question<'a> {
-    pub(super) system: &'a str,
-    pub(super) text: String,
-    pub(super) schema: &'a Value,
-    pub(super) max_tokens: u32,
+pub(crate) struct Question<'a> {
+    pub(crate) system: &'a str,
+    pub(crate) text: String,
+    pub(crate) schema: &'a Value,
+    pub(crate) max_tokens: u32,
     /// A request with this text has failed before.
-    pub(super) tried: bool,
+    pub(crate) tried: bool,
 }
 
-pub(super) struct Answer {
+pub(crate) struct Answer {
     /// Without secrets. Nothing if there was none, or if the answer was cut off, because it can then end within a text.
-    pub(super) object: Option<Value>,
-    pub(super) backend: String,
-    pub(super) usage: Usage,
+    pub(crate) object: Option<Value>,
+    pub(crate) backend: String,
+    pub(crate) usage: Usage,
 }
 
 /// To be saved before [`Asker::is_about_the_text`], which can end in the middle: then it is known the next time that this
 /// text has failed.
-pub(super) struct Failure {
-    pub(super) error: LlmError,
-    pub(super) sentence: String,
-    pub(super) backend: Option<String>,
+pub(crate) struct Failure {
+    pub(crate) error: LlmError,
+    pub(crate) sentence: String,
+    pub(crate) backend: Option<String>,
 }
 
 impl Asker<'_> {
     /// An error when the text was tried before and the model is not there now, which says nothing about the text.
-    pub(super) async fn ask(&self, asked: Question<'_>) -> Result<Result<Answer, Failure>, Error> {
+    pub(crate) async fn ask(&self, asked: Question<'_>) -> Result<Result<Answer, Failure>, Error> {
         let Question { system, text, schema, max_tokens, tried } = asked;
         // Before the text, because that may end the server, and then nobody could say whose fault it was.
         if tried {
@@ -80,7 +81,7 @@ impl Asker<'_> {
     }
 
     /// An error if the model does not even answer a small request.
-    pub(super) async fn is_there(&self) -> Result<(), Error> {
+    pub(crate) async fn is_there(&self) -> Result<(), Error> {
         self.probe().await.map_err(|error| Error::Endpoint(self.sentence(&error)))
     }
 
@@ -93,8 +94,8 @@ impl Asker<'_> {
 
     /// Whether the model would have answered to something else, so that this counts as a try of a text that has not
     /// failed before. One that is away or takes nothing says nothing about the text, which would otherwise be passed over.
-    pub(super) async fn is_about_the_text(&self, failure: &Failure) -> bool {
-        match failure.error {
+    pub(crate) async fn is_about_the_text(&self, error: &LlmError) -> bool {
+        match error {
             LlmError::ContextTooLarge => true,
             LlmError::Unreachable | LlmError::Unauthorized | LlmError::RateLimited { .. } => false,
             LlmError::TimedOut | LlmError::BadResponse(_) | LlmError::Status(_) => self.probe().await.is_ok(),

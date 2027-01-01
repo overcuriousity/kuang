@@ -205,6 +205,7 @@ fn from(address: &str, event: &str, text: &str, media: Vec<Media>) -> Arrived {
         quoted: None,
         forwarded: false,
         media,
+        reaction: None,
         sent_at: OffsetDateTime::now_utc(),
     }
 }

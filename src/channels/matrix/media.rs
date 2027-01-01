@@ -267,7 +267,7 @@ impl Inner {
         (name, mime): (&str, &str),
         bytes: &[u8],
         caption: &str,
-    ) -> Result<(), SendError> {
+    ) -> Result<Option<String>, SendError> {
         let (client, room) = (self.client()?, self.room(chat)?);
         let state = room.latest_encryption_state().await.map_err(|error| Trouble::of(&error))?;
         let transaction = transaction(key, &format!("{name}\n{caption}\n{}", sha256(bytes)));

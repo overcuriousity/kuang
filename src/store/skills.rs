@@ -9,11 +9,11 @@ use sqlx::{Sqlite, SqliteConnection, Transaction};
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::changes::{Changed, Kind, NewChange, Source, What, record};
+use super::changes::{Changed, Kind, NewChange, Source, What, before_last, record};
 use super::decisions::{self, About, Judged};
 use super::index::{Indexed, drop_words, set_words};
 use super::memories::Asked;
-use super::{Store, Verdict};
+use super::{Store, Verdict, origins, purged};
 use crate::error::Error;
 use crate::memory::valid::first_line;
 
@@ -47,6 +47,26 @@ pub struct Skill {
     pub waiting: u32,
     /// Of the version in use.
     pub rate: Rate,
+    /// It has failed too often and is out of use until it gets another version.
+    pub suspended: Option<Suspended>,
+}
+
+/// What the loop of skills had counted of the last version when it took the skill out of use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Suspended {
+    pub failed: u32,
+    pub uses: u32,
+}
+
+impl Suspended {
+    /// For the owner.
+    pub fn told(self) -> String {
+        let Self { failed, uses } = self;
+        format!(
+            "Suspended, because it failed in {failed} of {uses} runs and other texts did not help. It is used again once new \
+             confirmed work gives it another version, or you do."
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,8 +82,17 @@ pub struct SkillVersion {
     /// It was written with content from outside in view, or after a version that was and that nobody had cleared. That
     /// stays so when the owner takes over its text.
     pub outside: bool,
+    /// A loop has had it written in place of one that failed.
+    pub revised: bool,
     pub run_id: Option<i64>,
     pub created_at: OffsetDateTime,
+}
+
+impl SkillVersion {
+    /// Who has written it. What a loop has had written is kept as a draft with a mark, until the owner takes it over.
+    pub fn author(&self) -> Source {
+        if self.revised && self.source != Source::Owner { Source::Regulator } else { self.source }
+    }
 }
 
 /// How the runs have ended that read a version. Those without a clear verdict do not count, nor does one that has saved
@@ -189,6 +218,9 @@ impl Store {
             return Ok(AddedVersion::New(before));
         }
         let run = version.asked.as_ref().map(|asked| asked.run);
+        if let Some(run) = run.filter(|_| by != Source::Owner) {
+            origins::check_learnable(&mut tx, run, version.outside).await?;
+        }
         let added = add(&mut tx, by, version, now).await?;
         let known = match &added {
             AddedVersion::Known(Versioned { version, .. }) if version.state == VersionState::Approved => Some(version),
@@ -273,6 +305,9 @@ impl Store {
     /// False when it is not deleted, or when it has no version but rejected ones.
     pub async fn restore_skill(&self, id: i64) -> Result<bool, Error> {
         let mut tx = self.write().await?;
+        if purged::is_purged(&mut tx, Kind::Skill, id).await? {
+            return Ok(false);
+        }
         let deleted = |skill: &Skill| !skill.is_active();
         let Some(skill) = find(&mut tx, id).await?.filter(deleted) else { return Ok(false) };
         if versions_of(&mut tx, id).await?.iter().all(|version| version.state == VersionState::Rejected) {
@@ -300,9 +335,12 @@ impl Store {
         named(&mut tx, name).await
     }
 
-    /// As [`Store::skill`], by number.
+    /// As [`Store::skill`], by number. Nothing for one that was deleted for good.
     pub async fn skill_with_id(&self, id: i64) -> Result<Option<Skill>, Error> {
         let mut tx = self.pool.begin().await?;
+        if purged::is_purged(&mut tx, Kind::Skill, id).await? {
+            return Ok(None);
+        }
         find(&mut tx, id).await
     }
 
@@ -312,7 +350,7 @@ impl Store {
         let limit = filter.limit.map_or(-1, i64::from);
         let ids = sqlx::query_scalar!(
             r#"SELECT id AS "id!" FROM skills
-               WHERE (?1 IS NULL OR state = ?1) AND (NOT ?2 OR (state = 'active' AND version_id IS NOT NULL))
+               WHERE purged_at IS NULL AND (?1 IS NULL OR state = ?1) AND (NOT ?2 OR (state = 'active' AND version_id IS NOT NULL))
                ORDER BY name LIMIT ?3"#,
             filter.state,
             filter.usable,
@@ -341,10 +379,12 @@ impl Store {
         Ok(sqlx::query_as!(
             SkillVersion,
             r#"SELECT id AS "id!", skill_id, version AS "version: u32", summary, documentation,
-                      state AS "state: VersionState", source AS "source: Source", outside AS "outside: bool", run_id,
+                      state AS "state: VersionState", source AS "source: Source", outside AS "outside: bool",
+                      revised AS "revised: bool", run_id,
                       created_at AS "created_at: OffsetDateTime"
                FROM skill_versions v
-               WHERE outside AND EXISTS (SELECT 1 FROM changed WHERE kind = 'version' AND item = v.id
+               WHERE outside AND documentation <> ''
+                 AND EXISTS (SELECT 1 FROM changed WHERE kind = 'version' AND item = v.id
                                                                  AND after ->> 'state' = 'approved')"#
         )
         .fetch_all(&self.pool)
@@ -368,7 +408,7 @@ impl Store {
             r#"SELECT r.id AS "run!", MAX(v.version) AS "version!: u32", r.verdict AS "verdict!: Verdict",
                       r.created_at AS "at!: OffsetDateTime"
                FROM skill_versions v JOIN skill_reads x ON x.version_id = v.id JOIN runs r ON r.id = x.run_id
-               WHERE v.skill_id = ? GROUP BY r.id ORDER BY r.id DESC LIMIT ?"#,
+               WHERE v.skill_id = ? AND NOT r.for_case GROUP BY r.id ORDER BY r.id DESC LIMIT ?"#,
             skill,
             most
         )
@@ -508,7 +548,7 @@ async fn taken_over(
 }
 
 /// Whether it may say what a text from outside wants.
-async fn is_uncleared(db: &mut SqliteConnection, version: i64) -> Result<bool, Error> {
+pub(super) async fn is_uncleared(db: &mut SqliteConnection, version: i64) -> Result<bool, Error> {
     let uncleared =
         sqlx::query_scalar!(r#"SELECT EXISTS (SELECT 1 FROM uncleared_versions WHERE id = ?) AS "is!: bool""#, version);
     Ok(uncleared.fetch_one(db).await?)
@@ -544,6 +584,9 @@ async fn deleted_before(db: &mut SqliteConnection, skill: i64) -> Result<Option<
         r#"SELECT c.before AS "before!: Json<Value>", h.what AS "what: What"
            FROM changed c JOIN changes h ON h.id = c.change_id
            WHERE c.kind = 'skill' AND c.item = ? AND c.before ->> 'state' = 'deleted'
+             -- Since then it was suspended, and is that again.
+             AND NOT EXISTS (SELECT 1 FROM acts a WHERE a.loop = 'skills' AND a.item = c.item AND a.act = 'suspend'
+                                                    AND a.change_id > c.change_id)
            ORDER BY c.change_id DESC LIMIT 1"#,
         skill
     )
@@ -622,8 +665,9 @@ pub(super) async fn versioned(db: &mut SqliteConnection, version: i64) -> Result
 }
 
 async fn named(db: &mut SqliteConnection, name: &str) -> Result<Option<Skill>, Error> {
-    let id =
-        sqlx::query_scalar!(r#"SELECT id AS "id!" FROM skills WHERE name = ?"#, name).fetch_optional(&mut *db).await?;
+    let id = sqlx::query_scalar!(r#"SELECT id AS "id!" FROM skills WHERE name = ? AND purged_at IS NULL"#, name)
+        .fetch_optional(&mut *db)
+        .await?;
     match id {
         Some(id) => find(db, id).await,
         None => Ok(None),
@@ -644,13 +688,16 @@ pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Sk
                   (SELECT COUNT(*) FROM skill_versions WHERE skill_id = s.id AND state = 'waiting') AS "waiting!: u32",
                   (SELECT COUNT(*) FROM skill_reads x JOIN runs r ON r.id = x.run_id
                    WHERE x.version_id = s.version_id AND r.verdict = 'met'
+                     AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
                      AND NOT EXISTS (SELECT 1 FROM skill_versions n WHERE n.run_id = r.id AND n.skill_id = s.id
                                                                       AND n.id > x.version_id)) AS "met!: u32",
                   (SELECT COUNT(*) FROM skill_reads x JOIN runs r ON r.id = x.run_id
                    WHERE x.version_id = s.version_id AND r.verdict = 'not_met'
+                     AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
                      AND NOT EXISTS (SELECT 1 FROM skill_versions n WHERE n.run_id = r.id AND n.skill_id = s.id
-                                                                      AND n.id > x.version_id)) AS "not_met!: u32"
-           FROM skills s WHERE s.id = ?"#,
+                                                                      AND n.id > x.version_id)) AS "not_met!: u32",
+                  d.measured ->> 'bad' AS "failed?: f64", d.measured ->> 'uses' AS "uses?: u32"
+           FROM skills s LEFT JOIN suspended_skills d ON d.id = s.id WHERE s.id = ?"#,
         id
     )
     .fetch_optional(&mut *db)
@@ -663,14 +710,17 @@ pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Sk
         None => None,
     };
     let rate = Rate { met: row.met, not_met: row.not_met };
-    Ok(Some(Skill { id: row.id, name: row.name, state: row.state, current, waiting: row.waiting, rate }))
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a count of runs")]
+    let suspended = row.failed.zip(row.uses).map(|(failed, uses)| Suspended { failed: failed as u32, uses });
+    Ok(Some(Skill { id: row.id, name: row.name, state: row.state, current, waiting: row.waiting, rate, suspended }))
 }
 
 pub(super) async fn find_version(db: &mut SqliteConnection, id: i64) -> Result<Option<SkillVersion>, Error> {
     Ok(sqlx::query_as!(
         SkillVersion,
         r#"SELECT id AS "id!", skill_id, version AS "version: u32", summary, documentation,
-                  state AS "state: VersionState", source AS "source: Source", outside AS "outside: bool", run_id,
+                  state AS "state: VersionState", source AS "source: Source", outside AS "outside: bool",
+                      revised AS "revised: bool", run_id,
                   created_at AS "created_at: OffsetDateTime"
            FROM skill_versions WHERE id = ?"#,
         id
@@ -680,11 +730,12 @@ pub(super) async fn find_version(db: &mut SqliteConnection, id: i64) -> Result<O
 }
 
 /// The newest first.
-async fn versions_of(db: &mut SqliteConnection, skill: i64) -> Result<Vec<SkillVersion>, Error> {
+pub(super) async fn versions_of(db: &mut SqliteConnection, skill: i64) -> Result<Vec<SkillVersion>, Error> {
     Ok(sqlx::query_as!(
         SkillVersion,
         r#"SELECT id AS "id!", skill_id, version AS "version: u32", summary, documentation,
-                  state AS "state: VersionState", source AS "source: Source", outside AS "outside: bool", run_id,
+                  state AS "state: VersionState", source AS "source: Source", outside AS "outside: bool",
+                      revised AS "revised: bool", run_id,
                   created_at AS "created_at: OffsetDateTime"
            FROM skill_versions WHERE skill_id = ? ORDER BY version DESC"#,
         skill
@@ -698,13 +749,18 @@ fn changed(skill: &Skill, after: Standing) -> Result<Changed, Error> {
     Ok(Changed { kind: Kind::Skill, item: skill.id, before, after: written(after)? })
 }
 
+/// Another version in use, or none.
+pub(super) fn switched(skill: &Skill, version: Option<i64>) -> Result<Changed, Error> {
+    changed(skill, Standing { version_id: version, ..skill.standing() })
+}
+
 fn changed_version(version: &SkillVersion, state: VersionState, source: Source) -> Result<Changed, Error> {
     let before = Some(written(version.standing())?);
     Ok(Changed { kind: Kind::Version, item: version.id, before, after: written(VersionStanding { state, source })? })
 }
 
-/// What rejecting this version changes, which gives way to the one before it that can be in use, if there is one. Nothing
-/// if it is not the one in use.
+/// What rejecting this version changes, which gives way to the one before it that can be in use, if there is one. If the
+/// skill was suspended before, it is so again. Nothing if it is not the one in use.
 pub(super) async fn rejected(
     db: &mut SqliteConnection,
     skill: i64,
@@ -714,8 +770,22 @@ pub(super) async fn rejected(
     let Some(current) = skill.current.as_ref().filter(|current| current.id == version) else { return Ok(None) };
     let versions = versions_of(db, skill.id).await?;
     let before = versions.iter().find(|of| of.version < current.version && of.state == VersionState::Approved);
+    let before = if was_suspended(db, skill.id).await? { None } else { before };
     let after = Standing { version_id: before.map(|version| version.id), ..skill.standing() };
     Ok(Some(vec![changed_version(current, VersionState::Rejected, current.source)?, changed(&skill, after)?]))
+}
+
+/// Whether it was suspended until its last change.
+async fn was_suspended(db: &mut SqliteConnection, skill: i64) -> Result<bool, Error> {
+    let before = before_last(db, Kind::Skill, skill).await?.as_ref().map(read::<Standing>).transpose()?;
+    if before != Some(Standing { state: SkillState::Active, version_id: None }) {
+        return Ok(false);
+    }
+    let is_there = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM acts WHERE loop = 'skills' AND item = ? AND act = 'suspend') AS "is!: bool""#,
+        skill
+    );
+    Ok(is_there.fetch_one(db).await?)
 }
 
 fn written(standing: impl Serialize) -> Result<Value, Error> {

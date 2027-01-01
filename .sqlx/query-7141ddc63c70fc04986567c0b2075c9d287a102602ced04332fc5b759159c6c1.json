@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH seen(run) AS (SELECT value ->> 0 FROM json_each(?))\n               SELECT r.id AS \"run!: i64\", r.thread_id FROM seen n CROSS JOIN runs r ON r.id = n.run ORDER BY r.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "thread_id",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "thread_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "7141ddc63c70fc04986567c0b2075c9d287a102602ced04332fc5b759159c6c1"
+}

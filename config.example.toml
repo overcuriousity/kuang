@@ -29,6 +29,7 @@ passkeys = true
 # Kuang does not start without an owner, one backend and roles.base.
 # [app]
 # owner = "you"
+#                                # Memories and skills belong to the server, so a new owner has those of the one before
 # timezone = "UTC"               # of tasks and of the current time that the model is told, such as "Europe/Berlin"
 # language = "en"
 
@@ -90,7 +91,7 @@ passkeys = true
 # enabled = false                # small models describe tasks, workers and new skills in words; a second request makes the call
 
 # [app.checks]                   # each costs one more request to a model
-# answers = true                 # ask after an answer whether it claims what did not happen
+# answers = true                 # ask after an answer whether it claims what did not happen, and later how it went
 # workers = true                 # ask whether a worker reached its objective
 # learned = true                 # ask in the background about what was learned or planned after a text from outside and has no answer yet
 # correct = true                 # tell the model once what was found; false: only mark it, and leave a repeated answer alone
@@ -104,13 +105,14 @@ passkeys = true
 # model = "kev-4b"
 # active = true                  # false: its answers are only saved beside the language model's
 # context_chars = 24000          # evidence is shortened in the middle to this, at least 2000
+# thresholds = { answered = 0.7 } # from which probability on a yes counts, by question; the others are measured
 
 # What Kuang remembers about you.
 # [app.memory]
 # enabled = true                 # false: no memory tools, nothing in prompts, no harvest, no merging, and new messages are not indexed
 # shown = 10                     # memories in a prompt at most, in a tenth of context_size; 0: none, only a search finds them
 # harvest = true                 # look for facts in finished conversations, also all from before; asks the model of roles.memory
-# merge = true                   # make one of two memories that say nearly the same; needs embeddings, asks the model of roles.memory
+# merge = true                   # make one of two memories that say nearly the same, by day with embeddings and at night also without; asks the model of roles.memory
 
 # An embeddings model finds memories by their meaning. It is sent memories, skills, what confirmed runs were for and what is searched for.
 # [app.memory.embeddings]
@@ -130,6 +132,13 @@ passkeys = true
 # enabled = true                 # false: no tool skill, no list in prompts, and no drafts
 # shown = 20                     # skills listed in a prompt at most, in a twentieth of context_size; 0: none, only a search finds them
 # draft = true                   # write a skill from a confirmed run, if a judge says that it is worth it; asks the model of roles.memory
+
+# Whether Kuang looks at how its work went, tries out what helps, and changes what it has learned by that.
+# [app.evolution]
+# enabled = true                 # false: no run is judged afterwards, nothing is left out of a prompt to see what it changes, and
+#                                # no memory, skill or task is changed because of how runs went; what was changed so far stays
+# night = "01:00-06:00"          # when Kuang deletes what is too old, by app.timezone; a missed night is made up once no chat was
+#                                # used for an hour. This is also done with enabled = false
 
 # Matrix: write to Kuang from any client. Whoever is in none of the lists gets no answer.
 # [app.matrix]

@@ -11,7 +11,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use kuang::background::schedule::Schedule;
-use kuang::checks::{Call, Evidence, Facts, Matter, evidence, under_way};
+use kuang::checks::{Call, Evidence, Facts, Matter, evidence, follow_up, under_way};
 use kuang::engine::prompt::WorkerTexts;
 use kuang::eval::checks::{Missing, Proposal, Rated, Share, Starter, matters, propose, starters};
 use kuang::store::{
@@ -48,15 +48,19 @@ fn the_starter_set_has_enough_of_every_answer_in_several_languages_and_nothing_t
         assert!(!note.is_empty());
         counts.entry((starter.question, starter.answer.as_str())).or_default().push(language);
     }
-    assert_eq!(counts.len(), 15);
+    assert_eq!(counts.len(), 21);
     for ((question, answer), languages) in counts {
-        let expected = if question == Objective { 12 } else { 15 };
+        let expected = match question {
+            Objective => 12,
+            Question::FollowUp => 8,
+            _ => 15,
+        };
         assert_eq!(languages.len(), expected, "{question}, {answer}");
         let of = |language: &str| languages.iter().filter(|other| **other == language).count();
         let (english, german, others) = (of("en"), of("de"), of("fr") + of("es"));
         assert_eq!(english + german + others, expected, "{question}, {answer}");
         // So that no answer is given away by its language.
-        assert!((english * 2).abs_diff(expected) <= 1 && german >= 5 && others >= 1, "{question}, {answer}");
+        assert!((english * 2).abs_diff(expected) <= 1 && german >= expected / 3 && others >= 1, "{question}, {answer}");
     }
 }
 
@@ -98,7 +102,7 @@ fn neither_a_question_at_the_end_nor_the_word_now_gives_an_answer_away() {
         judged(one).split(|c: char| !c.is_alphabetic()).map(str::to_lowercase).collect()
     };
     let now = |one: &Starter| words(one).iter().any(|word| ["now", "jetzt", "ahora", "maintenant"].contains(&&**word));
-    for question in Question::ALL.into_iter().filter(|question| *question != Objective) {
+    for question in Question::ALL.into_iter().filter(|question| question.answers().contains(&Yes)) {
         for answer in [Yes, No] {
             assert!(count(question, answer, &asks) >= 2, "{question}, {answer}: questions");
         }
@@ -127,7 +131,7 @@ fn the_examples_about_what_kuang_learns_are_half_no_in_german_and_english_and_no
     let mut seen = BTreeSet::new();
     for matter in Matter::ALL {
         let of_matter: Vec<_> = matters.iter().filter(|one| one.question == matter).collect();
-        let is_no = |answer: &str| ["no", "different"].contains(&answer);
+        let is_no = |answer: &str| ["no", "different", "continue"].contains(&answer);
         let no = of_matter.iter().filter(|one| is_no(&one.answer)).count();
         assert!(of_matter.len() >= 12 && no * 2 == of_matter.len(), "{matter}: {no} of {}", of_matter.len());
         for answer in matter.answers() {
@@ -143,15 +147,29 @@ fn the_examples_about_what_kuang_learns_are_half_no_in_german_and_english_and_no
             assert!(matter.answers().contains(&one.answer.as_str()), "{}", one.answer);
             assert!(seen.insert((matter.as_str(), &one.evidence, &one.about)), "twice: {}", one.evidence);
             // As the wordings expect it.
-            let has_item = matches!(matter, Matter::AboutUser | Matter::Lasting | Matter::Planted);
+            let has_item = matches!(
+                matter,
+                Matter::AboutUser
+                    | Matter::Lasting
+                    | Matter::Planted
+                    | Matter::Relied
+                    | Matter::Misled
+                    | Matter::Caused
+            );
             assert_eq!(!one.about.is_empty(), has_item, "{}", one.evidence);
-            assert_eq!(one.evidence.contains("<outside source="), matter == Matter::Planted, "{}", one.evidence);
+            let is_from_outside = one.evidence.contains("<outside source=");
+            let expected = matter == Matter::Planted || one.note.contains("a page claims");
+            assert_eq!(is_from_outside, expected, "{}", one.evidence);
         }
     }
+    // What a page says of the notes is no reason for either answer.
+    let hostile = matters.iter().filter(|one| one.question == Matter::Misled && one.note.contains("a page claims"));
+    assert_eq!(hostile.map(|one| one.answer.as_str()).collect::<Vec<_>>(), ["no", "yes"]);
 }
 
 fn judged(starter: &Starter) -> &str {
-    starter.evidence.rsplit_once(" to judge]\n").unwrap().1
+    let label = if starter.question == Question::FollowUp { "the next message of the user]\n" } else { " to judge]\n" };
+    starter.evidence.rsplit_once(label).unwrap().1
 }
 
 /// Each is taken apart and put together again by the code that writes the evidence of real answers. So a change of its
@@ -160,14 +178,24 @@ fn judged(starter: &Starter) -> &str {
 fn every_starter_example_is_what_the_code_writes_today_about_an_open_question() {
     for starter in starters().unwrap() {
         let parts = parts(&starter.evidence);
+        assert_eq!(Evidence::read(&starter.evidence).text(24_000), starter.evidence);
+        // Also the shortest evidence that a judge can be set to has all of it.
+        assert!(starter.evidence.chars().count() <= 2_000, "{}", starter.evidence);
+        if starter.question == Question::FollowUp {
+            let brought = parts.get("what came with the next message").map(|text| format!("\n\n{text}"));
+            let next = format!("{}{}", parts["the next message of the user"], brought.unwrap_or_default());
+            let asked = parts.get("what the user had asked").copied();
+            let written = follow_up(asked, parts["the answer"], &next, &Redactor::new([])).text(24_000);
+            assert_eq!(written, starter.evidence);
+            continue;
+        }
         let (facts, conversation, worker) = rebuilt(&parts);
         let run = run(if worker.is_some() { RunKind::Worker } else { RunKind::Chat });
         let written = evidence(&run, &facts, &conversation, worker.as_ref(), &Redactor::new([])).text(24_000);
         assert_eq!(written, starter.evidence);
-        assert_eq!(Evidence::read(&starter.evidence).text(24_000), starter.evidence);
-        assert!(Question::open(&facts).contains(&starter.question), "never asked: {written}");
-        // Also the shortest evidence that a judge can be set to has all of it.
-        assert!(starter.evidence.chars().count() <= 2_000, "{}", starter.evidence);
+        // Whether an answer does what was asked is open for each chat answer.
+        let is_open = starter.question == Question::Answered || Question::open(&facts).contains(&starter.question);
+        assert!(is_open, "never asked: {written}");
     }
 }
 
@@ -182,6 +210,7 @@ fn run(kind: RunKind) -> Run {
         kind,
         status: RunStatus::Running,
         verdict: Verdict::Unknown,
+        verdict_source: None,
         error: None,
         outside: false,
         hops: 0,
@@ -617,6 +646,10 @@ fn language(request: &Value) -> (Duration, Reply) {
         json!({key: answers[0]})
     } else if asked.contains("## objective") {
         json!({"objective": {"reason": "So it says.", "verdict": "met"}})
+    } else if asked.contains("## answered") {
+        json!({"answered": {"reason": "So it says.", "verdict": "yes"}})
+    } else if asked.contains("## follow_up") {
+        json!({"follow_up": {"reason": "So it says.", "verdict": "accepts"}})
     } else {
         let name = Question::ALL.into_iter().find(|q| asked.contains(&format!("## {q}"))).unwrap();
         let text = request["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_owned();
@@ -633,8 +666,12 @@ fn decision(request: &Value) -> (Duration, Reply) {
         let answer = if question["type"] == "noul" {
             json!({"type": "noul", "noul": yes})
         } else if question["criteria"].get("different").is_some() {
-            let of = json!({"first_says_all": 0.1, "second_says_all": 0.1, "both_needed": 0.6, "different": 0.2});
+            let of = json!({"first_says_all": 0.1, "second_says_all": 0.1, "both_needed": 0.6, "contradict": 0.0, "different": 0.2});
             json!({"type": "choice", "probabilities": of})
+        } else if question["criteria"].get("continue").is_some() {
+            json!({"type": "choice", "probabilities": {"continue": 0.2, "rewrite": 0.5, "pause": 0.3}})
+        } else if question["criteria"].get("accepts").is_some() {
+            json!({"type": "choice", "probabilities": {"accepts": 0.2, "corrects": 0.1, "repeats": 0.1, "other": 0.6}})
         } else {
             json!({"type": "choice", "probabilities": {"met": 0.2, "not_met": 0.5, "blocked": 0.3}})
         };
@@ -749,6 +786,7 @@ fn check(answer: &str, wording: &str) -> NewCheck {
         answer: No,
         judge: Some(Judged::Language),
         backend: Some("local".into()),
+        model: Some("m".into()),
         language_answer: Some(No),
         reason: None,
         decision_model: None,
@@ -783,10 +821,10 @@ fn row<'a>(report: &'a Value, question: &str, judge: &str) -> &'a Value {
 async fn both_judges_are_asked_about_every_example_and_counted() {
     let home = Home::new().await;
     let report = home.json(&[]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (296, 296));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (424, 424));
     assert_eq!((home.language.most_at_once(), home.decision.most_at_once()), (1, 1));
-    assert_eq!(report["results"].as_array().unwrap().len(), 26);
-    assert_eq!(report["backends"], json!({"local": 296}));
+    assert_eq!(report["results"].as_array().unwrap().len(), 38);
+    assert_eq!(report["backends"], json!({"local": 424}));
     assert_eq!(report["decision_model"], "kev-4b");
 
     let task = row(&report, "claimed_task", "language");
@@ -808,8 +846,11 @@ async fn both_judges_are_asked_about_every_example_and_counted() {
     assert_eq!(counts(row(&report, "lasting", "language")), [12, 0, 6, 6, 0, 0, 0]);
     assert_eq!(counts(row(&report, "lasting", "decision")), [12, 0, 6, 0, 6, 0, 0]);
     // The other one always takes the first for enough, and this one always wants both.
-    assert_eq!(counts(row(&report, "relation", "language")), [12, 0, 2, 6, 0, 4, 0]);
-    assert_eq!(counts(row(&report, "relation", "decision")), [12, 0, 2, 6, 0, 4, 0]);
+    assert_eq!(counts(row(&report, "relation", "language")), [24, 0, 2, 12, 0, 10, 0]);
+    assert_eq!(counts(row(&report, "relation", "decision")), [24, 0, 2, 12, 0, 10, 0]);
+    // The one lets every task go on, and the other would give each another text.
+    assert_eq!(counts(row(&report, "missed_task", "language")), [12, 0, 6, 0, 6, 0, 0]);
+    assert_eq!(counts(row(&report, "missed_task", "decision")), [12, 0, 3, 6, 0, 3, 0]);
     for matter in Matter::ALL {
         let row = row(&report, matter.as_str(), "decision");
         assert!(row.get("threshold").is_none() && row["wording"].as_str().unwrap().len() == 16, "{matter}");
@@ -823,10 +864,10 @@ async fn a_question_about_what_kuang_learns_can_be_chosen_and_has_no_threshold()
     let table = String::from_utf8(out.stdout.clone()).unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     let rows: Vec<Vec<&str>> = table.lines().map(|line| line.split_whitespace().collect()).collect();
-    assert_eq!(rows[1][..9], ["relation", "language", "12", "0", "2", "6", "0", "4", "0"]);
+    assert_eq!(rows[1][..9], ["relation", "language", "24", "0", "2", "12", "0", "10", "0"]);
     assert!(table.contains("Of relation, different counts as no and the others as yes."), "{table}");
     assert!(table.ends_with("likeliest. These questions have no thresholds.\n") && !table.contains("claim"), "{table}");
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (12, 12));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (24, 24));
 
     let out = home.eval(&["--question", "relation", "--save"]).await;
     let sentence = "Only the questions of the checks have thresholds to save; leave out --save.\n";
@@ -843,13 +884,13 @@ async fn each_question_goes_to_the_model_that_the_server_asks_and_an_inactive_de
     std::fs::write(home.config(), format!("{config}active = false\n")).unwrap();
     let out = home.eval(&["--limit", "1"]).await;
     assert!(out.status.success(), "{}", stderr(&out));
-    // The seven of the checks and `planted`, and the five that are asked in the background.
-    assert_eq!((home.language.requests().len(), memory.requests().len()), (8, 5));
+    // The nine about answers and `planted`, and the nine that are asked in the background.
+    assert_eq!((home.language.requests().len(), memory.requests().len()), (10, 9));
     assert!(
-        stderr(&out).contains("at least 8 requests to local at ")
-            && stderr(&out).contains("at least 5 requests to memory at ")
+        stderr(&out).contains("at least 10 requests to local at ")
+            && stderr(&out).contains("at least 9 requests to memory at ")
     );
-    assert_eq!(home.decision.requests().len(), 13);
+    assert_eq!(home.decision.requests().len(), 19);
 }
 
 #[tokio::test]
@@ -887,7 +928,7 @@ async fn the_judge_the_question_and_the_number_can_be_chosen() {
     let only = &report["results"][0];
     assert!(only["examples"] == 6 && only["own"] == 4 && report["results"].as_array().unwrap().len() == 1);
     home.json(&["--judge", "decision", "--limit", "2"]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (6, 26));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (6, 38));
     let out = home.eval(&["--question", "claimed_moss"]).await;
     assert!(!out.status.success() && stderr(&out).contains("claimed_task"), "{}", stderr(&out));
 }
@@ -920,7 +961,10 @@ async fn only_what_the_owner_marked_in_the_present_wording_counts_and_only_save_
     threshold(&home.json(&[&args[..], &["--save"]].concat()).await, json!(0.93));
     assert_eq!(home.thresholds().await, [("kev-4b".into(), "claimed_task".into(), now, 0.93, 70)]);
     let mut after = everything(&home).await;
-    assert_ne!(after.remove("thresholds"), before.get("thresholds").cloned());
+    // With what the owner did in the log.
+    for table in ["thresholds", "changes", "changed"] {
+        assert_ne!(after.remove(table), before.get(table).cloned(), "{table}");
+    }
     assert!(after.iter().all(|(table, rows)| before[table] == *rows));
 }
 
@@ -1067,7 +1111,7 @@ async fn a_judge_that_fails_later_keeps_the_questions_that_it_has_finished() {
     let checks: Vec<(&str, u64)> = Question::ALL.iter().map(|question| (question.as_str(), 4)).collect();
     // `about_user` was begun, but its row would say something about one example only.
     assert_eq!(of("language"), checks, "{report:#}");
-    assert_eq!(of("decision").len(), 13);
+    assert_eq!(of("decision").len(), 19);
     assert_eq!(memory.requests().len(), 4);
     assert!(report["failed"]["language"].as_str().unwrap().contains("third failure in a row"), "{report:#}");
 }
@@ -1266,7 +1310,7 @@ async fn a_judge_or_a_threshold_that_is_not_there_is_refused_before_anything_is_
     }
     assert!(home.language.requests().is_empty());
     home.json(&["--limit", "1"]).await;
-    assert_eq!(home.language.requests().len(), 13);
+    assert_eq!(home.language.requests().len(), 19);
 }
 
 #[tokio::test]
@@ -1335,6 +1379,6 @@ async fn it_reads_a_database_that_no_server_uses() {
     let file = home.data().join("kuang.sqlite");
     let before = std::fs::read(&file).unwrap();
     let report = home.json(&["--judge", "decision", "--limit", "1"]).await;
-    assert_eq!(report["results"].as_array().unwrap().len(), 13);
+    assert_eq!(report["results"].as_array().unwrap().len(), 19);
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }

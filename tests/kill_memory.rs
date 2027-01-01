@@ -1,5 +1,5 @@
 //! The real server, ended by a real SIGKILL while a chat saves memories, skills and tasks and while the librarian
-//! harvests, merges, drafts and puts in use what waited before an update.
+//! harvests, merges, drafts, acts by itself and puts in use what waited before an update.
 
 #![allow(clippy::unwrap_used)]
 
@@ -11,11 +11,14 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use kuang::background::schedule::Schedule;
+use kuang::checks::{Matter, Wordings};
+use kuang::config::Settings;
+use kuang::llm::Pool;
 use kuang::memory::words;
 use kuang::store::changes::{Source, Undone, What};
 use kuang::store::memories::{Added, NewMemory};
 use kuang::store::skills::{AddedVersion, NewVersion};
-use kuang::store::{Added as AddedTask, NewTask, Origin, Store, TaskMode};
+use kuang::store::{Added as AddedTask, NewTask, Origin, Question, Store, TaskMode, Verdict, VerdictSource};
 use serde_json::{Map, Value, json};
 use sqlx::{Row, SqlitePool};
 use support::model_server::{ModelServer, Reply};
@@ -982,7 +985,13 @@ async fn memories_and_skills_survive_a_kill_at_any_moment() {
 const UNJUDGED: [(&str, bool); 2] = [("Look at the heating", false), ("Send the letters", true)];
 
 /// What there must never be of what a judge was asked about by the librarian, whenever the server is killed.
-const HALF_JUDGED: [(&str, &str); 6] = [
+const HALF_JUDGED: [(&str, &str); 7] = [
+    (
+        "a task that a judge has paused without its row in the log, or the reverse",
+        "SELECT 'task ' || id FROM tasks t WHERE (status = 'paused') <> EXISTS (
+           SELECT 1 FROM changed c JOIN changes h ON h.id = c.change_id
+           WHERE c.kind = 'task' AND c.item = t.id AND h.by = 'judge' AND h.what = 'rejected')",
+    ),
     (
         "a memory or a version that was judged without what comes of it, or the reverse",
         "WITH entries(about, item, is_rejected) AS (
@@ -997,7 +1006,8 @@ const HALF_JUDGED: [(&str, &str); 6] = [
            SELECT (SELECT COUNT(*) FROM memories WHERE state = 'rejected')
                     + (SELECT COUNT(*) FROM skill_versions WHERE state = 'rejected') AS rejected,
                   (SELECT COUNT(DISTINCT change_id) FROM changed
-                   WHERE change_id IN (SELECT id FROM changes WHERE by = 'judge' AND what = 'rejected')) AS logged)
+                   WHERE change_id IN (SELECT id FROM changes WHERE by = 'judge' AND what = 'rejected')
+                     AND kind <> 'task') AS logged)
          WHERE rejected <> logged",
     ),
     (
@@ -1161,5 +1171,457 @@ async fn what_the_librarian_has_judged_survives_a_kill_at_any_moment() {
     let cases: Vec<_> = refused.into_iter().chain(at_random).collect();
     futures_util::stream::iter(cases)
         .for_each_concurrent(ABREAST, |(trigger, after)| killed_while_judging(trigger, after))
+        .await;
+}
+
+/// What a judge says of each task that keeps missing its aim. The last runs of the second one had text from elsewhere.
+const MISSED: [(&str, &str); 4] = [
+    ("Read the meter", "continue"),
+    ("Summarise the notes", "rewrite"),
+    ("Clean the pond", "rewrite"),
+    ("Post the figures", "pause"),
+];
+
+/// What there must never be of what the loops do by themselves, whenever the server is killed.
+const HALF_ACTED: [(&str, &str); 9] = [
+    (
+        "an act without its change, or the reverse",
+        "SELECT 'act ' || id FROM acts WHERE (act = 'continue') <> (change_id IS NULL)
+         UNION ALL
+         SELECT 'change ' || id FROM changes h WHERE by = 'regulator' AND (
+           SELECT COUNT(*) FROM acts WHERE change_id = h.id) <> 1",
+    ),
+    (
+        "a memory that was retired without its act, or the reverse",
+        "SELECT 'memory ' || id FROM memories m WHERE (state = 'deleted') <> EXISTS (
+           SELECT 1 FROM acts a JOIN changed c ON c.change_id = a.change_id AND c.kind = 'memory' AND c.item = m.id
+           WHERE a.loop = 'memories' AND a.item = m.id)",
+    ),
+    (
+        "a task that was changed without its act, or the reverse",
+        "SELECT 'task ' || id FROM tasks t
+         WHERE (status = 'paused') <> EXISTS (SELECT 1 FROM acts WHERE loop = 'tasks' AND item = t.id AND act = 'pause')
+            OR (content LIKE '% now') <> EXISTS (
+                 SELECT 1 FROM acts WHERE loop = 'tasks' AND item = t.id AND act = 'rewrite')
+            OR (counted_run > 0) <> EXISTS (
+                 SELECT 1 FROM acts WHERE loop = 'tasks' AND item = t.id)",
+    ),
+    (
+        "a new text without the one before, or the reverse",
+        "SELECT 'task ' || id FROM tasks t WHERE (content LIKE '% now') <> (
+           SELECT COUNT(*) FROM task_texts WHERE task_id = t.id AND by_loop AND text || ' now' = t.content)
+         UNION ALL SELECT 'text ' || id FROM task_texts WHERE NOT by_loop",
+    ),
+    (
+        "a change of a task that its chat was not told of, or was told of twice",
+        "SELECT 'task ' || id FROM tasks t WHERE (
+           SELECT COUNT(*) FROM acts WHERE loop = 'tasks' AND item = t.id AND act <> 'continue') <> (
+           SELECT COUNT(*) FROM messages m JOIN runs r ON r.id = m.run_id
+           WHERE r.kind = 'notice' AND m.role = 'assistant' AND m.content LIKE 'Task ' || t.id || ' %')",
+    ),
+    (
+        "what a judge has said of a task without what came of it, or the reverse",
+        "SELECT 'task ' || id FROM tasks t WHERE (
+           SELECT COUNT(*) FROM decisions WHERE about = 'task' AND item = t.id AND question = 'missed_task') <> (
+           SELECT COUNT(*) FROM acts WHERE loop = 'tasks' AND item = t.id)",
+    ),
+    (
+        "what is still to be weighed after an act, or no longer without one",
+        "WITH looked_at(loop, item) AS (SELECT 'memories', id FROM memories UNION ALL SELECT 'tasks', id FROM tasks)
+         SELECT loop || ' ' || item FROM looked_at l
+         WHERE (SELECT COUNT(*) FROM to_weigh WHERE loop = l.loop AND item = l.item)
+             + (SELECT COUNT(*) FROM acts WHERE loop = l.loop AND item = l.item) <> 1",
+    ),
+    (
+        "a version of a loop without its act, or the reverse, or one that is not in use",
+        "SELECT 'version ' || v.id FROM skill_versions v JOIN skills s ON s.id = v.skill_id
+         WHERE (v.revised OR v.documentation LIKE '% now') AND (
+           NOT v.revised OR v.documentation NOT LIKE '% now' OR s.version_id <> v.id OR (
+             SELECT COUNT(*) FROM acts WHERE loop = 'skills' AND item = s.id AND act = 'rewrite'
+                                         AND measured ->> 'to' = v.id) <> 1)
+         UNION ALL
+         SELECT 'act ' || id FROM acts a WHERE loop = 'skills'
+           AND measured ->> 'to' IS NOT (SELECT version_id FROM skills WHERE id = a.item)",
+    ),
+    (
+        "a failure that a judge was asked about without an answer, or the reverse",
+        "SELECT 'run ' || run_id FROM asked_runs a WHERE topic = 'caused' AND done <> (
+           SELECT COUNT(*) FROM effects WHERE kind = 'skill' AND run_id = a.run_id)",
+    ),
+];
+
+/// Each with the job that it ends, at another place in what that saves.
+const NO_ACT_OF: [(&str, &str); 14] = [
+    (
+        "CREATE TRIGGER refuse BEFORE INSERT ON effects WHEN NEW.kind = 'skill'
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "causes",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE UPDATE OF revised ON skill_versions BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of skills",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE INSERT ON acts WHEN NEW.loop = 'skills' AND NEW.act = 'rewrite'
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of skills",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE INSERT ON acts WHEN NEW.loop = 'skills' AND NEW.act = 'replace'
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of skills",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE DELETE ON to_weigh
+         WHEN OLD.loop = 'skills' AND EXISTS (SELECT 1 FROM acts WHERE loop = 'skills')
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of skills",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE UPDATE OF state ON memories WHEN NEW.state = 'deleted'
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of memories",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE INSERT ON acts WHEN NEW.loop = 'memories'
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of memories",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE DELETE ON to_weigh WHEN OLD.loop = 'memories'
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of memories",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE INSERT ON changed WHEN NEW.kind = 'task'
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of tasks",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE INSERT ON acts WHEN NEW.act = 'continue'
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of tasks",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE INSERT ON acts WHEN NEW.act = 'pause'
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of tasks",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE UPDATE OF by_loop ON task_texts BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of tasks",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE INSERT ON messages WHEN NEW.content LIKE 'Task % has another text now, %'
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of tasks",
+    ),
+    (
+        "CREATE TRIGGER refuse BEFORE INSERT ON messages WHEN NEW.content LIKE 'Task % is paused, %'
+         BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+        "loop of tasks",
+    ),
+];
+
+/// Two memories that misled every time, tasks whose last runs have all missed their aim, a skill that failed each time, and
+/// one that has done so only since its last version.
+async fn gone_wrong(server: &Server) {
+    let pool = database(&server.file(), false).await;
+    let store = Store::new(pool.clone());
+    let user = numbers(&pool, "SELECT id FROM oc_users").await[0];
+    let thread = store.thread(user, Some("home"), Origin::Web).await.unwrap().id;
+    let now = OffsetDateTime::now_utc();
+    let run = async |kind: &str, outside: bool| {
+        let sql = "INSERT INTO runs (thread_id, kind, status, outside, created_at) VALUES (?, ?, 'running', ?, ?)";
+        let run = sqlx::query(sql).bind(thread).bind(kind).bind(outside).bind(now).execute(&pool).await.unwrap();
+        run.last_insert_rowid()
+    };
+    let missed = async |run: i64| {
+        let sql = "UPDATE runs SET status = 'done', ended_at = ?, verdict = 'not_met', verdict_source = 'owner'
+                   WHERE id = ?";
+        sqlx::query(sql).bind(now).bind(run).execute(&pool).await.unwrap();
+    };
+    // No loop counts what somebody has said of whom nothing is known.
+    let decider = support::decider(&Settings::default(), Pool::new(Vec::new()), &std::env::temp_dir(), &store);
+    for (question, wording) in [("misled", "w"), ("caused", decider.wording(Matter::Caused))] {
+        let sql = "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at)
+                   VALUES ('m', ?, ?, 20, 20, 20, 20, ?)";
+        sqlx::query(sql).bind(question).bind(wording).bind(now).execute(&pool).await.unwrap();
+    }
+    for content in [BICYCLE, CANOE] {
+        let memory = NewMemory {
+            content: content.into(),
+            source: Source::Owner,
+            stated: true,
+            outside: false,
+            quote: None,
+            asked: None,
+        };
+        let Added::New(memory) = store.add_memory(memory, now).await.unwrap() else { panic!("{content}") };
+        for _ in 0..4 {
+            let run = run("chat", false).await;
+            let sql = "INSERT INTO effects (run_id, kind, item, relied, misled, judge) VALUES (?, 'memory', ?, 1, 1, 'm w, m w')";
+            sqlx::query(sql).bind(run).bind(memory.id).execute(&pool).await.unwrap();
+            missed(run).await;
+        }
+    }
+    for (at, (content, _)) in MISSED.iter().enumerate() {
+        let task = NewTask {
+            thread,
+            content: (*content).into(),
+            schedule: None,
+            mode: TaskMode::AutonomousSilent,
+            prompt: None,
+            profile: None,
+            outside: false,
+            asked: None,
+        };
+        let AddedTask::New(task) = store.add_task(task, now, "UTC").await.unwrap() else { panic!("{content}") };
+        for _ in 0..3 {
+            let run = run("worker", at == 1).await;
+            let sql = "INSERT INTO workflows (thread_id, task_id, status, created_at, ended_at)
+                       VALUES (?, ?, 'ended', ?, ?)";
+            let flow = sqlx::query(sql).bind(thread).bind(task).bind(now).bind(now).execute(&pool).await.unwrap();
+            let sql = "INSERT INTO workers (run_id, workflow_id, depth, profile, objective, seconds)
+                       VALUES (?, ?, 1, 'full_worker', ?, 60)";
+            let flow = flow.last_insert_rowid();
+            sqlx::query(sql).bind(run).bind(flow).bind(content).execute(&pool).await.unwrap();
+            missed(run).await;
+        }
+    }
+    let version = async |name: &str, documentation: &str| {
+        let new = NewVersion {
+            name: name.into(),
+            summary: None,
+            documentation: documentation.into(),
+            source: Source::Owner,
+            outside: false,
+            asked: None,
+        };
+        store.add_version(new, now).await.unwrap();
+    };
+    let read = async |name: &str| {
+        let run = run("chat", false).await;
+        let sql = "INSERT INTO messages (thread_id, run_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)";
+        for (role, content) in [("user", "Do it."), ("assistant", "Done.")] {
+            sqlx::query(sql).bind(thread).bind(run).bind(role).bind(content).bind(now).execute(&pool).await.unwrap();
+        }
+        store.read_skill(run, name).await.unwrap().unwrap();
+        run
+    };
+    version("deploy", "Run make online.").await;
+    version("backup", "Run dumpall.").await;
+    for _ in 0..5 {
+        let run = read("backup").await;
+        let sql =
+            "UPDATE runs SET status = 'done', ended_at = ?, verdict = 'met', verdict_source = 'owner' WHERE id = ?";
+        sqlx::query(sql).bind(now).bind(run).execute(&pool).await.unwrap();
+    }
+    version("backup", "Copy the folder.").await;
+    for name in ["deploy", "backup"] {
+        for _ in 0..5 {
+            missed(read(name).await).await;
+        }
+    }
+    pool.close().await;
+}
+
+/// Kills the server with this trigger, or after this time, and lets it go on.
+async fn killed_while_acting(refused: Option<(&'static str, &'static str)>, after: Duration) {
+    let endpoint = ModelServer::start().await;
+    endpoint.follow(|request| {
+        let messages = request["messages"].as_array().unwrap();
+        let asked = messages.last().unwrap()["content"].as_str().unwrap();
+        let form = &request["response_format"]["json_schema"]["schema"]["properties"];
+        if !form["caused_1"].is_null() {
+            return (Duration::from_millis(10), Reply::Text(json!({"caused_1": "yes"}).to_string()));
+        }
+        if !form["documentation"].is_null() {
+            let revised = json!({"summary": "Puts it online", "documentation": "Run make online now"});
+            return (Duration::from_millis(40), Reply::Text(revised.to_string()));
+        }
+        let (text, next) = MISSED.iter().find(|(text, _)| asked.contains(text)).unwrap();
+        let answer = if !form["missed_task"].is_null() {
+            json!({"missed_task": next})
+        } else if !form["text"].is_null() {
+            json!({"text": format!("{text} now")})
+        } else {
+            json!({"planted_1": "no"})
+        };
+        (Duration::from_millis(40), Reply::Text(answer.to_string()))
+    });
+    let quiet = "[app.checks]\nanswers = false\nworkers = false\n[app.memory]\nharvest = false\nmerge = false\n\
+                 [app.skills]\ndraft = false\n";
+    let server = Server::with(&endpoint, quiet).await;
+    gone_wrong(&server).await;
+    if let Some((trigger, _)) = refused {
+        server.change(trigger).await;
+    }
+    let mut running = server.start().await;
+    match refused {
+        Some((_, job)) => server.until_logged(&format!("the librarian failed and pauses job=\"{job}\"")).await,
+        None => tokio::time::sleep(after).await,
+    }
+    running.kill().unwrap();
+    running.wait().unwrap();
+    let about = format!("{refused:?} {after:?}");
+    let pool = server.left_behind(true).await;
+    for (what, sql) in HALF_ACTED {
+        assert_eq!(texts(&pool, sql).await, Vec::<String>::new(), "{what}: {about}");
+    }
+    pool.close().await;
+    server.change("DROP TRIGGER IF EXISTS refuse").await;
+
+    let mut last = server.start().await;
+    server.until("SELECT COUNT(*) >= 8 FROM acts").await;
+    // Time for something to be done a second time.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    last.kill().unwrap();
+    last.wait().unwrap();
+    let pool = database(&server.file(), false).await;
+    for (what, sql) in HALF_ACTED {
+        assert_eq!(texts(&pool, sql).await, Vec::<String>::new(), "{what}: {about}");
+    }
+    for (sql, expected) in [
+        (
+            "SELECT loop || ' ' || item || ' ' || act FROM acts ORDER BY loop, item",
+            vec![
+                "memories 1 retire",
+                "memories 2 retire",
+                "skills 1 rewrite",
+                "skills 2 replace",
+                "tasks 1 continue",
+                "tasks 2 rewrite",
+                "tasks 3 rewrite",
+                "tasks 4 pause",
+            ],
+        ),
+        (
+            "SELECT content || ', ' || status || ' ' || outside || cleared FROM tasks ORDER BY id",
+            vec![
+                "Read the meter, active 00",
+                "Summarise the notes now, active 11",
+                "Clean the pond now, active 00",
+                "Post the figures, paused 00",
+            ],
+        ),
+    ] {
+        assert_eq!(texts(&pool, sql).await, expected, "{about}");
+    }
+    pool.close().await;
+    assert_eq!(endpoint.refused(), 0, "{about}");
+}
+
+#[tokio::test]
+async fn what_the_loops_do_survives_a_kill_at_any_moment() {
+    let refused = NO_ACT_OF.map(|refused| (Some(refused), Duration::ZERO));
+    let at_random = (0..6).map(|_| (None, Duration::from_millis(1_000).mul_f64(chance())));
+    let cases: Vec<_> = refused.into_iter().chain(at_random).collect();
+    futures_util::stream::iter(cases)
+        .for_each_concurrent(ABREAST, |(refused, after)| killed_while_acting(refused, after))
+        .await;
+}
+
+/// What the judges are measured by, and what comes of it: in one transaction for some runs, and then for a threshold.
+const HALF_MEASURED: [(&str, &str); 3] = [
+    (
+        "a run that is still to be looked at and was, or neither",
+        "SELECT 'run ' || run_id FROM verdicts v WHERE source = 'owner' AND
+           (SELECT COUNT(*) FROM observations WHERE run_id = v.run_id)
+           + (SELECT COUNT(*) FROM to_weigh WHERE loop = 'judges' AND item = v.run_id) <> 1",
+    ),
+    (
+        "a threshold without its act, or the reverse",
+        "SELECT 'threshold ' || t.id FROM thresholds t WHERE (value IS NOT NULL) <> (
+           SELECT COUNT(*) FROM acts a JOIN changed c ON c.change_id = a.change_id AND c.kind = 'threshold'
+           WHERE a.loop = 'judges' AND a.item = t.id AND c.item = t.id AND c.after ->> 'value' = t.value)
+         UNION ALL SELECT 'act ' || id FROM acts WHERE item NOT IN (SELECT id FROM thresholds)",
+    ),
+    (
+        "a judge that was looked at this week and was not, or the reverse",
+        "SELECT judge FROM judge_rates WHERE (measured_at IS NOT NULL) <> (SELECT COUNT(*) FROM acts)
+           OR threshold IS NOT (SELECT value FROM thresholds)",
+    ),
+];
+
+const NOT_MEASURED: [&str; 5] = [
+    "CREATE TRIGGER refuse BEFORE INSERT ON observations WHEN (SELECT COUNT(*) FROM observations) = 20
+     BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    "CREATE TRIGGER refuse BEFORE INSERT ON judge_rates BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    "CREATE TRIGGER refuse BEFORE INSERT ON acts BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    "CREATE TRIGGER refuse BEFORE UPDATE OF value ON thresholds BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+    "CREATE TRIGGER refuse BEFORE UPDATE OF threshold ON judge_rates WHEN NEW.threshold IS NOT NULL
+     BEGIN SELECT RAISE(ABORT, 'not yet'); END",
+];
+
+async fn killed_while_measuring(refused: Option<&'static str>, after: Duration) {
+    let endpoint = ModelServer::start().await;
+    endpoint.follow(|_| (Duration::from_millis(10), Reply::Status(500, "{}".into())));
+    let quiet = format!(
+        "[app.checks]\nworkers = false\n[app.memory]\nharvest = false\nmerge = false\n[app.skills]\ndraft = false\n\
+         [app.decision]\nformat = \"systemone\"\nbase_url = \"{}\"\nmodel = \"kev-4b\"\n",
+        endpoint.url()
+    );
+    let server = Server::with(&endpoint, &quiet).await;
+    let pool = database(&server.file(), false).await;
+    let store = Store::new(pool.clone());
+    let user = numbers(&pool, "SELECT id FROM oc_users").await[0];
+    let thread = store.thread(user, Some("home"), Origin::Web).await.unwrap().id;
+    let wordings = Wordings::load(std::path::Path::new("/nonexistent")).unwrap();
+    // Too sure of itself in the half that is bad.
+    for at in 0..120 {
+        let (is_good, now) = (at % 2 == 0, OffsetDateTime::now_utc());
+        let sql = "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (?, 'chat', 'done', ?, ?)";
+        let run = sqlx::query(sql).bind(thread).bind(now).bind(now).execute(&pool).await.unwrap().last_insert_rowid();
+        let sql =
+            "INSERT INTO decisions (question, wording, about, item, judge, kind, probabilities, answer, created_at)
+                   VALUES ('answered', ?, 'run', ?, 'kev-4b', 'decision', ?, 'yes', ?)";
+        let row = sqlx::query(sql).bind(wordings.hash(Question::Answered)).bind(run);
+        row.bind(json!({"yes": if is_good { 0.8 } else { 0.6 }})).bind(now).execute(&pool).await.unwrap();
+        let verdict = if is_good { Verdict::Met } else { Verdict::NotMet };
+        store.judge_run(run, VerdictSource::Owner, Some(verdict), None, None, now).await.unwrap();
+    }
+    pool.close().await;
+    if let Some(trigger) = refused {
+        server.change(trigger).await;
+    }
+    let mut running = server.start().await;
+    match refused {
+        Some(_) => server.until_logged("the librarian failed and pauses job=\"loop of judges\"").await,
+        None => tokio::time::sleep(after).await,
+    }
+    running.kill().unwrap();
+    running.wait().unwrap();
+    let about = format!("{refused:?} {after:?}");
+    let pool = server.left_behind(true).await;
+    for (what, sql) in HALF_MEASURED {
+        assert_eq!(texts(&pool, sql).await, Vec::<String>::new(), "{what}: {about}");
+    }
+    pool.close().await;
+    server.change("DROP TRIGGER IF EXISTS refuse").await;
+
+    let mut last = server.start().await;
+    server.until("SELECT COUNT(*) >= 1 FROM acts").await;
+    // Time for something to be done a second time.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    last.kill().unwrap();
+    last.wait().unwrap();
+    let pool = database(&server.file(), false).await;
+    for (what, sql) in HALF_MEASURED {
+        assert_eq!(texts(&pool, sql).await, Vec::<String>::new(), "{what}: {about}");
+    }
+    let sql = "SELECT question || ' ' || round(threshold, 3) || ' ' || is_poor || ' ' ||
+                 (SELECT COUNT(*) FROM observations) || ' ' || (SELECT COUNT(*) FROM acts) FROM judge_rates";
+    assert_eq!(texts(&pool, sql).await, ["answered 0.7 0 120 1"], "{about}");
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn what_is_known_of_the_judges_survives_a_kill_at_any_moment() {
+    let refused = NOT_MEASURED.map(|refused| (Some(refused), Duration::ZERO));
+    let at_random = (0..6).map(|_| (None, Duration::from_millis(600).mul_f64(chance())));
+    let cases: Vec<_> = refused.into_iter().chain(at_random).collect();
+    futures_util::stream::iter(cases)
+        .for_each_concurrent(ABREAST, |(refused, after)| killed_while_measuring(refused, after))
         .await;
 }

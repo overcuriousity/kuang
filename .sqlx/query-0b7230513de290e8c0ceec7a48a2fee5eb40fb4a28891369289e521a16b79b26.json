@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT judge, question, wording FROM observations WHERE run_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "judge",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "judge"
+          }
+        }
+      },
+      {
+        "name": "question",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "question"
+          }
+        }
+      },
+      {
+        "name": "wording",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "observations",
+            "name": "wording"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "0b7230513de290e8c0ceec7a48a2fee5eb40fb4a28891369289e521a16b79b26"
+}

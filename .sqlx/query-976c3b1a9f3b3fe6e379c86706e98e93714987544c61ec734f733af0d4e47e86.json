@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT ended_at AS \"ended_at: OffsetDateTime\", done AS \"done: Json<BTreeMap<String, u64>>\"\n               FROM nights ORDER BY day DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "ended_at: OffsetDateTime",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "nights",
+            "name": "ended_at"
+          }
+        }
+      },
+      {
+        "name": "done: Json<BTreeMap<String, u64>>",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "nights",
+            "name": "done"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "976c3b1a9f3b3fe6e379c86706e98e93714987544c61ec734f733af0d4e47e86"
+}

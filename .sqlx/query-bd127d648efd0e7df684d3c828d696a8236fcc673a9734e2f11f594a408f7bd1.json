@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT run_id AS \"run!: i64\", misled AS \"misled!: bool\", misled_judge AS \"judge!: String\" FROM known_effects\n           WHERE kind = 'memory' AND item = ? AND run_id > ? AND NOT outside ORDER BY run_id LIMIT ? OFFSET ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "effects",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "misled!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "effects",
+            "name": "misled"
+          }
+        }
+      },
+      {
+        "name": "judge!: String",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "effects",
+            "name": "judge_2"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "bd127d648efd0e7df684d3c828d696a8236fcc673a9734e2f11f594a408f7bd1"
+}

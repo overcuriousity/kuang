@@ -124,6 +124,7 @@ impl Store {
                  ON h.id = (SELECT MAX(id) FROM harvests WHERE thread_id = t.id AND status <> 'trying')
                LEFT JOIN messages l ON l.id = h.last_message
                WHERE t.origin <> 'worker' AND u.username = ? COLLATE NOCASE
+                 AND NOT EXISTS (SELECT 1 FROM runs WHERE thread_id = t.id AND for_case)
                  AND (h.chars_read IS NOT NULL OR EXISTS (
                    SELECT 1 FROM messages m WHERE m.thread_id = t.id AND NOT m.hidden AND m.role <> 'tool'
                    AND m.tool_calls IS NULL AND m.run_id = l.run_id AND m.id > l.id) OR EXISTS (
@@ -216,12 +217,15 @@ impl Store {
         }))
     }
 
-    /// The answers that a correction has replaced stay in the stretch without their text, because it can end with one.
+    /// The messages of runs that the owner has taken back, and the answers that a correction has replaced, stay in the
+    /// stretch without their text, because it can end with one.
     async fn leave_out_replaced(&self, messages: &mut [Message]) -> Result<(), Error> {
         let answers: Vec<i64> =
             messages.iter().filter(|message| message.role == Role::Assistant).map(|message| message.id).collect();
         let replaced = self.taken_back(&answers).await?;
-        for message in messages.iter_mut().filter(|message| replaced.contains(&message.id)) {
+        let unlearned = unlearned(&mut *self.pool.acquire().await?, messages).await?;
+        let is_left_out = |message: &Message| replaced.contains(&message.id) || unlearned.contains(&message.run_id);
+        for message in messages.iter_mut().filter(|message| is_left_out(message)) {
             message.content.clear();
             message.outside = false;
         }
@@ -243,7 +247,7 @@ impl Store {
     }
 
     /// Saves the facts and that the stretch was read, all at once. False, with nothing saved, when it was read in the
-    /// meantime.
+    /// meantime, or when the owner has taken back a run that it shows; it is then read again without that.
     pub async fn end_harvest(
         &self,
         stretch: &Stretch,
@@ -255,10 +259,14 @@ impl Store {
         if last_ended(&mut tx, stretch.thread).await? != stretch.after {
             return Ok(false);
         }
+        let gone = unlearned(&mut tx, &stretch.messages).await?;
+        if stretch.messages.iter().any(|message| !message.content.is_empty() && gone.contains(&message.run_id)) {
+            return Ok(false);
+        }
         let mut saved = 0;
         for HarvestedFact { memory, run, judged, is_kept } in facts {
             let about = if is_kept {
-                add(&mut tx, memory.source, memory, None, now).await?.about()
+                add(&mut tx, memory.source, memory, None, Some(run), now).await?.about()
             } else {
                 About::Memory(None)
             };
@@ -383,6 +391,16 @@ async fn is_enough(
     let answered = runs::find(db, last_run).await?.and_then(|run| run.ended_at);
     let quiet = said.at.max(answered).map_or(Duration::ZERO, |since| now - since);
     Ok(said.count >= MANY || said.count >= SOME && quiet >= SHORT_QUIET || quiet >= LONG_QUIET)
+}
+
+/// Those of the runs of these messages that the owner has taken back.
+async fn unlearned(db: &mut SqliteConnection, messages: &[Message]) -> Result<Vec<i64>, Error> {
+    let runs = Json(messages.iter().map(|message| message.run_id).collect::<Vec<_>>());
+    let unlearned = sqlx::query_scalar!(
+        r#"SELECT run_id AS "run!" FROM unlearned_runs WHERE said AND run_id IN (SELECT value FROM json_each(?))"#,
+        runs
+    );
+    Ok(unlearned.fetch_all(db).await?)
 }
 
 async fn last_ended(db: &mut SqliteConnection, thread: i64) -> Result<i64, Error> {

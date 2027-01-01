@@ -721,6 +721,7 @@ async fn pages_and_api_show_the_verdict_with_its_reason() {
         answer: CheckAnswer::NotMet,
         judge: Some(Judged::Language),
         backend: None,
+        model: None,
         language_answer: Some(CheckAnswer::NotMet),
         reason: reason.clone(),
         decision_model: None,

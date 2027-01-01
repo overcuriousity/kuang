@@ -10,7 +10,8 @@ use kuang::background::schedule::Schedule;
 use kuang::config::Permission;
 use kuang::engine::prompt::WorkerTexts;
 use kuang::store::{
-    Asker, NewTask, NewWorker, Origin, Parent, RunStatus, Spawned, StepKind, StepStatus, TaskMode, TaskStatus, Verdict,
+    Asker, NewMessage, NewTask, NewWorker, Origin, Parent, RunStatus, Spawned, StepKind, StepStatus, TaskMode,
+    TaskStatus, Verdict,
 };
 use oc_kit::OcError;
 use serde_json::json;
@@ -170,6 +171,60 @@ async fn good_and_bad_set_the_verdict_of_the_last_run() {
 
     assert_eq!(say("/bad").await, "Noted: the last answer was wrong.");
     assert_eq!(verdicts().await, [Verdict::Unknown, Verdict::NotMet, Verdict::Unknown, Verdict::Unknown]);
+}
+
+/// The chat answer before it can be a day old and fine.
+#[tokio::test]
+async fn good_and_bad_after_a_report_are_about_it_and_after_a_reminder_about_nothing() {
+    const NO_ANSWER: &str = "The last message was no answer but a notice from the system, so there is nothing to rate.";
+    let f = engine().await;
+    let (service, alice, store) = (f.service(), f.user().await, &f.store.store);
+    let say = async |text| reply(service.send(&alice, f.thread, text, None).await.unwrap());
+    f.server.reply(Reply::Text("Yes.".into()));
+    let chat = run_id(service.send(&alice, f.thread, "one", None).await.unwrap());
+    f.ended(chat).await;
+    let verdict = async |run: i64| store.run(run).await.unwrap().verdict;
+
+    // The work of a task, of which an answer of its own tells.
+    let report = NewMessage { hidden: true, ..f.first("Worker 7 has counted 3 files.") };
+    let report = store.enqueue(f.thread, report).await.unwrap();
+    sqlx::query("UPDATE runs SET hops = 1 WHERE id = ?").bind(report.id).execute(&f.store.pool).await.unwrap();
+    f.server.reply(Reply::Text("There are 3 files.".into()));
+    f.drive(&report).await;
+    assert_eq!(say("/bad").await, "Noted: the last answer was wrong.");
+    assert_eq!((verdict(chat).await, verdict(report.id).await), (Verdict::Unknown, Verdict::NotMet));
+
+    let notice = async || {
+        let task = task_in(&f, f.thread, "Water the moss", TaskMode::Reminder).await;
+        sqlx::query("UPDATE tasks SET next_at = ? WHERE id = ?")
+            .bind(OffsetDateTime::now_utc())
+            .bind(task)
+            .execute(&f.store.pool)
+            .await
+            .unwrap();
+        let changes = store.fire_due(OffsetDateTime::now_utc(), &f.settings).await.unwrap();
+        changes.notices[0].run.id
+    };
+    let reminder = notice().await;
+    for command in ["/good", "/bad"] {
+        assert_eq!(say(command).await, NO_ANSWER);
+    }
+    assert_eq!((verdict(reminder).await, verdict(report.id).await), (Verdict::Unknown, Verdict::NotMet));
+
+    // One that came while an answer was written is not the last word.
+    let run = f.send("two").await;
+    let reminder = notice().await;
+    f.server.reply(Reply::Text("Two.".into()));
+    f.drive(&run).await;
+    assert_eq!(say("/good").await, "Noted: the last answer was right.");
+    assert_eq!((verdict(run.id).await, verdict(reminder).await), (Verdict::Met, Verdict::Unknown));
+    // Nor is it while the next answer has not come, or if that has failed.
+    notice().await;
+    let run = f.send("three").await;
+    f.server.reply(Reply::Status(400, "broken".into()));
+    f.drive(&run).await;
+    assert_eq!(say("/bad").await, "Noted: the last answer was wrong.");
+    assert_eq!(verdict(run.id).await, Verdict::NotMet);
 }
 
 #[tokio::test]
@@ -502,7 +557,18 @@ async fn a_guest_is_told_of_the_commands_that_a_guest_can_use() {
         names(say(&f, "/commands").await),
         [
             &everyone[..],
-            &["/allow", "/deny", "/tasks", "/workers", "/set", "/memory", "/rebuild-index", "/restart", "/commands"]
+            &[
+                "/allow",
+                "/deny",
+                "/tasks",
+                "/workers",
+                "/set",
+                "/memory",
+                "/loops",
+                "/rebuild-index",
+                "/restart",
+                "/commands"
+            ]
         ]
         .concat()
     );
@@ -517,6 +583,8 @@ async fn a_guest_is_told_of_the_commands_that_a_guest_can_use() {
         "/allow 1",
         "/allow",
         "/deny nonsense",
+        "/loops",
+        "/loops now",
     ] {
         assert_eq!(of_guest(text).await, OWNER_ONLY, "{text}");
     }
@@ -566,4 +634,20 @@ async fn stop_ends_only_the_run_under_way() {
     assert_eq!(stopped, "Stopped. One more answer is to come.");
     assert_eq!(f.ended(slow).await.status, RunStatus::Cancelled);
     assert_eq!(f.ended(next).await.status, RunStatus::Done);
+}
+
+#[tokio::test]
+async fn loops_says_what_each_is_for_and_what_has_to_happen_first() {
+    let f = engine().await;
+    let said = say(&f, "/loops").await;
+    for part in [
+        "Memories: Help more often than they mislead.\nNothing measured in the last 28 days.",
+        "Judges: Decide as you would.",
+        "Left out by chance, to compare:\nMemories: none could be left out in the last 28 days.",
+        "Cases: None yet.",
+        "Night: There was none yet. The next one begins",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+    assert!(say(&f, "/loops now").await.contains("on its own"));
 }

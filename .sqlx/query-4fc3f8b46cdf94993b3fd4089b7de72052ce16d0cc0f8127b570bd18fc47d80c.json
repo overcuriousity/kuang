@@ -1,0 +1,56 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) FILTER (WHERE NOT s.withheld) AS \"all_with!: u32\",\n                      COUNT(*) FILTER (WHERE NOT s.withheld AND r.verdict = 'met') AS \"well_with!: u32\",\n                      COUNT(*) FILTER (WHERE s.withheld) AS \"all_without!: u32\",\n                      COUNT(DISTINCT CASE WHEN NOT s.withheld THEN r.id END) AS \"runs_with!: u32\",\n                      COUNT(DISTINCT CASE WHEN s.withheld THEN r.id END) AS \"runs_without!: u32\",\n                      COUNT(*) FILTER (WHERE s.withheld AND r.verdict = 'met') AS \"well_without!: u32\"\n               FROM runs r INDEXED BY runs_judged CROSS JOIN shown s ON s.run_id = r.id AND s.kind = ?2\n               WHERE r.verdict IN ('met','not_met') AND julianday(r.ended_at) >= julianday(?1) AND r.kind <> 'nightly'\n                 AND s.could_be_withheld AND NOT s.source_withheld\n                 AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)",
+  "describe": {
+    "columns": [
+      {
+        "name": "all_with!: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "well_with!: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "all_without!: u32",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "runs_with!: u32",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "runs_without!: u32",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "well_without!: u32",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "4fc3f8b46cdf94993b3fd4089b7de72052ce16d0cc0f8127b570bd18fc47d80c"
+}

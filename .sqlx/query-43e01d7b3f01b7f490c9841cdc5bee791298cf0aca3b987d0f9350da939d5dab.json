@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) FROM asked_pairs WHERE night = ?1 AND (done OR failed_in = ?1 OR unanswered_in = ?1)",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(*)",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "43e01d7b3f01b7f490c9841cdc5bee791298cf0aca3b987d0f9350da939d5dab"
+}

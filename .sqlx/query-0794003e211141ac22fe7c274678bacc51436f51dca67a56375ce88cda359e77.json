@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM messages WHERE run_id = ?\n                       AND NOT EXISTS (SELECT 1 FROM checks WHERE message_id = messages.id)\n                       AND NOT EXISTS (SELECT 1 FROM files WHERE message_id = messages.id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "0794003e211141ac22fe7c274678bacc51436f51dca67a56375ce88cda359e77"
+}

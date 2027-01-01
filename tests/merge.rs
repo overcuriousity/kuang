@@ -7,6 +7,7 @@ mod support;
 use std::sync::Arc;
 
 use kuang::Error;
+use kuang::checks::Matter;
 use kuang::config::Embeddings;
 use kuang::llm::{NamedBackend, Pool};
 use kuang::memory::embed::Embedder;
@@ -199,6 +200,13 @@ impl Bench {
         self.t.store.undo(change, NOW).await.unwrap()
     }
 
+    /// As a judge that has read all that it was made from.
+    async fn clear(&self, id: i64) {
+        let sql = "INSERT INTO decisions (about, item, question, answer, judge, kind, wording, created_at)
+                   VALUES ('memory', ?, 'planted', 'no', 'x', 'language', 'x', '2026-01-01T00:00:00Z')";
+        sqlx::query(sql).bind(id).execute(&self.t.pool).await.unwrap();
+    }
+
     /// The two that the model was asked about, each time.
     fn given(&self) -> Vec<String> {
         let requests = self.server.requests();
@@ -248,7 +256,7 @@ async fn both_originals_are_kept_and_undo_brings_them_back() {
     assert_eq!(b.decisions().await, [("both_needed".to_owned(), dog, bello)]);
 
     let requests = b.server.requests();
-    let relations = json!(["first_says_all", "second_says_all", "both_needed", "different"]);
+    let relations = json!(["first_says_all", "second_says_all", "both_needed", "contradict", "different"]);
     let form = &requests[0]["response_format"]["json_schema"]["schema"]["properties"];
     assert_eq!(form["relation"]["enum"], relations);
     let both = format!("First: \"{DOG}\"\nSecond: \"{BELLO}\"\n");
@@ -307,6 +315,151 @@ async fn what_the_owner_stated_is_merged_like_any_other() {
     }
 }
 
+/// What the owner has stated stands, and otherwise what was learned later. Undoing it brings the other one back, and then
+/// nobody is asked about the two again.
+#[tokio::test]
+async fn of_two_that_contradict_each_other_one_takes_the_place_of_the_other() {
+    let (vegetarian, meat) = ("The user eats no meat.", "The user eats meat every day.");
+    for (is_older_stated, is_newer_stated, stays) in
+        [(false, false, 1), (true, true, 1), (false, true, 1), (true, false, 0)]
+    {
+        let b = bench().await;
+        let of = |content, is_stated| if is_stated { stated(content) } else { noted(content) };
+        let ids =
+            [b.add(of(vegetarian, is_older_stated), NORTH).await, b.add(of(meat, is_newer_stated), NEARLY_NORTH).await];
+        b.server.reply(answer("contradict"));
+        assert_eq!(b.finish().await, 1);
+        let (stays, goes) = (ids[stays], ids[1 - stays]);
+        assert_eq!((b.memory(stays).await.state, b.memory(goes).await.state), (Active, Replaced));
+        assert_eq!(b.memory(goes).await.replaced_by, Some(stays));
+        assert_eq!(b.decisions().await.len(), 1);
+        let change = b.t.store.changes(1, None).await.unwrap().remove(0);
+        assert_eq!((change.what, change.by, change.is_contradiction), (What::Merged, Source::Merge, true));
+
+        assert!(matches!(b.undo(change.id).await, Undone::Done(_)));
+        assert_eq!(b.states().await, [Active, Active]);
+        assert!(!b.t.store.changes(1, None).await.unwrap()[0].is_contradiction);
+        assert_eq!(b.finish().await, 0);
+    }
+}
+
+/// Or a web page could take from the owner what they have said, by saying the opposite.
+#[tokio::test]
+async fn a_text_from_outside_never_takes_the_place_of_what_it_contradicts() {
+    let outside = |content: &str, is_outside: bool| NewMemory { outside: is_outside, ..noted(content) };
+    for (older, newer, clears, stays) in [
+        (false, true, false, None),
+        (false, true, true, Some(1)),
+        (true, false, false, Some(1)),
+        (true, true, false, Some(1)),
+    ] {
+        let b = bench().await;
+        let ids = [
+            b.add(outside("The bank is in Bonn.", older), NORTH).await,
+            b.add(outside("The bank is in Berlin.", newer), NEARLY_NORTH).await,
+        ];
+        if clears {
+            b.clear(ids[1]).await;
+        }
+        b.server.reply(answer("contradict"));
+        assert_eq!(b.finish().await, 1);
+        let states = [0, 1].map(|at| if stays.is_some_and(|stays| stays != at) { Replaced } else { Active });
+        assert_eq!(b.states().await, states, "{older} {newer} {clears}");
+        assert_eq!(b.decisions().await, [("contradict".to_owned(), ids[0], ids[1])]);
+        assert_eq!(b.finish().await, 0);
+    }
+}
+
+/// One that a merge has made is as clean as what it was made of, and nothing has said so of itself.
+#[tokio::test]
+async fn a_merged_memory_is_from_outside_only_while_a_part_of_it_is_not_cleared() {
+    let outside = |content: &str| NewMemory { outside: true, ..noted(content) };
+    // Whether the parts are cleared, whether the other one is from outside, whether the merged one is the later one, and
+    // which stays, 0 being the merged one.
+    for (is_cleared, is_other_outside, is_later, stays) in [
+        (true, false, true, Some(0)),
+        (false, false, true, None),
+        (true, true, false, None),
+        (false, true, false, Some(1)),
+    ] {
+        let b = bench().await;
+        let other = NewMemory { outside: is_other_outside, ..noted("The bank is in Berlin.") };
+        let mut second = None;
+        if is_later {
+            second = Some(b.add_without_vector(other.clone()).await);
+        }
+        let parts = [
+            b.add_without_vector(outside("The bank is in Bonn.")).await,
+            b.add_without_vector(outside("The bank has two floors.")).await,
+        ];
+        for part in parts.into_iter().filter(|_| is_cleared) {
+            b.clear(part).await;
+        }
+        let both = Relation::BothNeeded("The bank with two floors is in Bonn.".into());
+        assert!(b.t.store.merge(parts[0], parts[1], &both, None, &[], NOW).await.unwrap());
+        let merged = parts[1] + 1;
+        let other = match second {
+            Some(other) => other,
+            None => b.add_without_vector(other).await,
+        };
+        let done = b.t.store.merge(merged, other, &Relation::Contradict, None, &[], NOW).await.unwrap();
+        let about = format!("{is_cleared} {is_other_outside} {is_later}");
+        assert_eq!(done, stays.is_some(), "{about}");
+        let states = [0, 1].map(|at| if stays.is_some_and(|stays| stays != at) { Replaced } else { Active });
+        assert_eq!([b.memory(merged).await.state, b.memory(other).await.state], states, "{about}");
+    }
+}
+
+#[tokio::test]
+async fn a_chain_of_contradictions_is_undone_from_its_end() {
+    for is_last_first in [true, false] {
+        let b = bench().await;
+        let mut ids = Vec::new();
+        let mut changes = Vec::new();
+        for town in ["Leeds", "York", "Hull"] {
+            ids.push(b.add_without_vector(noted(&format!("The user lives in {town}."))).await);
+            if let [.., one, other] = ids[..] {
+                assert!(b.t.store.merge(one, other, &Relation::Contradict, None, &[], NOW).await.unwrap());
+                changes.push(b.t.store.changes(1, None).await.unwrap()[0].id);
+            }
+        }
+        assert_eq!(b.states().await, [Replaced, Replaced, Active]);
+        if !is_last_first {
+            // Then two would be in use of which the one has lost to the other.
+            assert!(matches!(b.undo(changes[0]).await, Undone::Later(later) if later == changes[1]));
+            assert_eq!(b.states().await, [Replaced, Replaced, Active]);
+        }
+        assert!(matches!(b.undo(changes[1]).await, Undone::Done(_)));
+        assert_eq!(b.states().await, [Replaced, Active, Active]);
+        assert_eq!(b.memory(ids[0]).await.replaced_by, Some(ids[1]));
+        assert!(matches!(b.undo(changes[0]).await, Undone::Done(_)));
+        assert_eq!(b.states().await, [Active, Active, Active]);
+    }
+}
+
+#[tokio::test]
+async fn what_no_judge_can_say_by_day_is_left_to_the_night() {
+    let b = bench().await;
+    b.add(noted(DOG), NORTH).await;
+    b.add(noted(BELLO), NEARLY_NORTH).await;
+    let decider = support::decider(
+        &settings(),
+        Pool::new(vec![Arc::new(NamedBackend::new(&settings().backends[0]).unwrap())]),
+        std::path::Path::new("/nowhere"),
+        &b.t.store,
+    );
+    let sql =
+        "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at, is_poor)
+         VALUES (?, 'relation', ?, 1, 1, 1, 1, '2026-01-01T00:00:00Z', 1)";
+    let rates = sqlx::query(sql).bind(&settings().backends[0].model).bind(decider.wording(Matter::Relation));
+    rates.execute(&b.t.pool).await.unwrap();
+    assert_eq!(b.finish().await, 0);
+    assert_eq!(b.compared().await, [1, 2]);
+    let asked: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM asked_pairs WHERE done").fetch_one(&b.t.pool).await.unwrap();
+    assert_eq!(asked, 0);
+}
+
 #[tokio::test]
 async fn the_store_checks_the_rules_itself() {
     let b = bench().await;
@@ -323,6 +476,8 @@ async fn the_store_checks_the_rules_itself() {
         // The owner has deleted what it would say.
         (dog, other, both),
         (other, other, Relation::FirstSaysAll),
+        (other, other, Relation::Contradict),
+        (gone, other, Relation::Contradict),
         (other, 99, Relation::FirstSaysAll),
         (gone, other, Relation::FirstSaysAll),
     ] {
@@ -625,9 +780,10 @@ async fn two_that_are_both_needed_stay_two_without_a_sentence() {
         (std::time::Duration::ZERO, reply)
     });
     let mut now = NOW;
-    for _ in 0..3 {
+    // After the first time it is asked whether the judge is there, and whether one is that can write the sentence.
+    for requests in [2, 3, 3] {
         assert_eq!(b.decisions().await, []);
-        assert_eq!(b.finish_at(now).await, 2, "the model is asked whether it is there");
+        assert_eq!(b.finish_at(now).await, requests, "the model is asked whether it is there");
         now += PAUSE;
         b.t.reopen().await;
     }

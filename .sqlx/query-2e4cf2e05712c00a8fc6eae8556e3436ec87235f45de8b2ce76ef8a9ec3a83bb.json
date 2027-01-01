@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT one, other FROM asked_pairs WHERE done OR failed_in = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "one",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "asked_pairs",
+            "name": "one"
+          }
+        }
+      },
+      {
+        "name": "other",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "asked_pairs",
+            "name": "other"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "2e4cf2e05712c00a8fc6eae8556e3436ec87235f45de8b2ce76ef8a9ec3a83bb"
+}

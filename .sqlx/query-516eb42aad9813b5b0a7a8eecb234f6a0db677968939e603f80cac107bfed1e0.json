@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.before AS \"before!: Json<Value>\", h.what AS \"what: What\"\n           FROM changed c JOIN changes h ON h.id = c.change_id\n           WHERE c.kind = 'skill' AND c.item = ? AND c.before ->> 'state' = 'deleted'\n             -- Since then it was suspended, and is that again.\n             AND NOT EXISTS (SELECT 1 FROM acts a WHERE a.loop = 'skills' AND a.item = c.item AND a.act = 'suspend'\n                                                    AND a.change_id > c.change_id)\n           ORDER BY c.change_id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "before!: Json<Value>",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "before"
+          }
+        }
+      },
+      {
+        "name": "what: What",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "what"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "516eb42aad9813b5b0a7a8eecb234f6a0db677968939e603f80cac107bfed1e0"
+}

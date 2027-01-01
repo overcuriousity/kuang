@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE followed SET last_message = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "738ab4467bb4c4d59df1a77e0295758aa6498b23ff6e00a6be1c5e6063ad0842"
+}

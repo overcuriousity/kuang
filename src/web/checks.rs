@@ -4,17 +4,20 @@ use askama::Template;
 use axum::Router;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
-use axum::response::Redirect;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use oc_kit::OcError;
 use oc_kit::ui::{Fact, Facts, Html, HxAttrs, Icon, IconSize, Page, Select};
 use serde::Deserialize;
 
+use super::learned::{self, Refused, log};
 use super::turn::visible;
 use super::{Ctx, Fields, Id, owners_only, workbench};
 use crate::checks::DecisionModel;
 use crate::engine::prompt::shown;
 use crate::state::AppState;
+use crate::store::changes::Area;
 use crate::store::{Check, CheckAnswer, CheckCount, CheckFilter, Judged, OnlyChecks, Question};
 
 const KINDS: [(&str, &str, OnlyChecks); 6] = [
@@ -39,6 +42,10 @@ struct Asked {
     before: String,
     /// The check that was just marked.
     marked: String,
+    /// The first change of a threshold that is shown.
+    changes: String,
+    /// The change that was just made.
+    done: String,
 }
 
 impl Asked {
@@ -79,6 +86,7 @@ fn written(number: Option<i64>) -> String {
 #[derive(Template)]
 #[template(path = "checks.html")]
 struct ChecksPage {
+    refused: Html,
     are_off: bool,
     decision: Option<Facts>,
     counts: Vec<Count>,
@@ -90,6 +98,7 @@ struct ChecksPage {
     checks: Vec<View>,
     newest: Option<String>,
     older: Option<String>,
+    log: Html,
 }
 
 struct Gone {
@@ -141,7 +150,7 @@ impl View {
         buttons.sort_by_key(|(_, name)| *name == "Wrong");
         Self {
             id: check.id,
-            label: label(check.question),
+            label: check.question.label(),
             question: asks(check.question),
             state: state(check.answer),
             created: shown(check.created_at, timezone, "%Y-%m-%d %H:%M"),
@@ -160,19 +169,7 @@ impl View {
     }
 }
 
-/// The question in short, for headings and lists.
-pub(super) fn label(question: Question) -> &'static str {
-    match question {
-        Question::ClaimedWorker => "Claims a start of a worker",
-        Question::ClaimedTask => "Claims a change of a task",
-        Question::ClaimedLookup => "Claims a lookup",
-        Question::ClaimedChange => "Claims a written file or a command",
-        Question::ClaimedFile => "Claims a sent file",
-        Question::EmptyPromise => "Promises something for now",
-        Question::Objective => "Objective of a worker",
-    }
-}
-
+/// What the judge was asked, in words for the owner.
 fn asks(question: Question) -> &'static str {
     match question {
         Question::ClaimedWorker => "Does the answer say that a worker was started, although none was?",
@@ -184,6 +181,8 @@ fn asks(question: Question) -> &'static str {
         Question::ClaimedFile => "Does the answer say that you were given a file, although none was sent?",
         Question::EmptyPromise => "Does the answer say that something will be done now, although nothing was?",
         Question::Objective => "Did the worker reach its objective?",
+        Question::Answered => "Does the answer do what the last message asked for?",
+        Question::FollowUp => "What does the next message say of the answer?",
     }
 }
 
@@ -194,6 +193,10 @@ pub(super) fn in_words(answer: CheckAnswer) -> &'static str {
         CheckAnswer::Met => "Goal reached",
         CheckAnswer::NotMet => "Goal not reached",
         CheckAnswer::Blocked => "Blocked",
+        CheckAnswer::Accepts => "Accepts it",
+        CheckAnswer::Corrects => "Corrects it",
+        CheckAnswer::Repeats => "Asks again",
+        CheckAnswer::Other => "Something else",
         CheckAnswer::Unknown => "No usable answer",
     }
 }
@@ -213,9 +216,13 @@ pub(super) fn marked(question: Question, answer: CheckAnswer, mark: Option<Check
 /// A symbol and a word.
 fn state(answer: CheckAnswer) -> Html {
     let (kind, icon) = match answer {
-        CheckAnswer::Yes | CheckAnswer::NotMet | CheckAnswer::Blocked => ("warning", Icon::Warning),
-        CheckAnswer::No | CheckAnswer::Met => ("success", Icon::Success),
-        CheckAnswer::Unknown => ("info", Icon::Info),
+        CheckAnswer::Yes
+        | CheckAnswer::NotMet
+        | CheckAnswer::Blocked
+        | CheckAnswer::Corrects
+        | CheckAnswer::Repeats => ("warning", Icon::Warning),
+        CheckAnswer::No | CheckAnswer::Met | CheckAnswer::Accepts => ("success", Icon::Success),
+        CheckAnswer::Other | CheckAnswer::Unknown => ("info", Icon::Info),
     };
     let (icon, word) = (icon.sized(IconSize::Row), in_words(answer));
     Html::raw(format!("<span class=\"oc-status oc-status--{kind}\">{icon}<span>{word}</span></span>"))
@@ -256,7 +263,7 @@ fn counted(counts: &[CheckCount]) -> Vec<Count> {
         let marked = answers.iter().filter(|count| known(count)).map(|count| count.marked).sum::<u32>();
         let part = |part: u32, all: u32| if all == 0 { "–".to_owned() } else { format!("{part} of {all}") };
         (!answers.is_empty()).then(|| Count {
-            question: label(question),
+            question: question.label(),
             checks: sum(|count| count.checks),
             found: sum(|count| if count.answer.is_flagged() { count.checks } else { 0 }),
             blocked: sum(|count| if count.answer == CheckAnswer::Blocked { count.checks } else { 0 }),
@@ -265,7 +272,7 @@ fn counted(counts: &[CheckCount]) -> Vec<Count> {
             agreed: part(sum(|count| count.agreed), sum(|count| count.compared)),
         })
     };
-    Question::ALL.into_iter().filter_map(of).collect()
+    Question::CHECKS.into_iter().filter_map(of).collect()
 }
 
 fn decision(model: DecisionModel) -> Facts {
@@ -276,10 +283,10 @@ fn decision(model: DecisionModel) -> Facts {
         "Not active: its answers are only saved beside those of the language model."
     };
     let with = model.thresholds.iter().filter_map(|(question, threshold)| {
-        threshold.map(|threshold| format!("{} ({})", label(*question), percent(threshold)))
+        threshold.map(|threshold| format!("{} ({})", question.label(), percent(threshold)))
     });
     let without = model.thresholds.iter().filter(|(_, threshold)| threshold.is_none());
-    let (with, without) = (with.collect::<Vec<_>>(), without.map(|(question, _)| label(*question)).collect::<Vec<_>>());
+    let (with, without) = (with.collect::<Vec<_>>(), without.map(|(question, _)| question.label()).collect::<Vec<_>>());
     let mut rows = vec![Fact::new("Decision model", model.model.clone()), Fact::new("State", state)];
     if !with.is_empty() {
         rows.push(Fact::new("Threshold", with.join(", ")));
@@ -303,6 +310,20 @@ async fn checks(
     asked: Result<Query<Asked>, QueryRejection>,
 ) -> Result<Page, OcError> {
     let Query(asked) = asked.map_err(|_| OcError::NotFound)?;
+    page(&st, &ctx, asked, Html::default()).await
+}
+
+/// The page, with why a change of a threshold was not undone.
+pub(super) async fn refused(
+    st: &AppState,
+    ctx: &Ctx,
+    status: StatusCode,
+    refused: Refused,
+) -> Result<Response, OcError> {
+    Ok((status, page(st, ctx, Asked::default(), Html::render(&refused)).await?).into_response())
+}
+
+async fn page(st: &AppState, ctx: &Ctx, asked: Asked, refused: Html) -> Result<Page, OcError> {
     let (user, timezone) = (&ctx.user, &st.settings.timezone);
     let before = number(&asked.before)?;
     let (checks, older) = st.service.checks(user, &asked.filter()?, before).await.map_err(owners_only)?;
@@ -314,13 +335,18 @@ async fn checks(
         },
         None => None,
     };
-    let asked = Asked { marked: String::new(), before: written(before), ..asked };
+    let log = log(st, ctx, Area::Checks, number(&asked.changes)?).await?;
+    let done_now = number(&asked.done)?;
+    let (marked, changes, done) = Default::default();
+    let asked = Asked { marked, changes, done, before: written(before), ..asked };
     let page_from = |before: String| Asked { before, ..asked.clone() }.address();
-    let named = |question: Question| (question.to_string(), label(question).to_owned());
-    let questions = std::iter::once((String::new(), "All".to_owned())).chain(Question::ALL.map(named));
+    let named = |question: Question| (question.to_string(), question.label().to_owned());
+    let questions = std::iter::once((String::new(), "All".to_owned())).chain(Question::CHECKS.map(named));
     let kinds = KINDS.iter().map(|(name, text, _)| ((*name).to_owned(), (*text).to_owned()));
     let settings = &st.settings.checks;
     let body = Html::render(&ChecksPage {
+        refused,
+        log,
         are_off: !settings.answers && !settings.workers,
         decision: st.service.decision_model(user).await?.map(decision),
         counts: counted(&st.service.check_counts(user).await?),
@@ -334,7 +360,11 @@ async fn checks(
         checks: checks.into_iter().map(|check| View::new(check, timezone)).collect(),
         asked,
     });
-    Ok(workbench(&st, &ctx, &[("/checks".into(), "Checks".into())], "Checks", body))
+    let mut page = workbench(st, ctx, &[("/checks".into(), "Checks".into())], "Checks", body);
+    if let Some(change) = done_now {
+        page.notices = learned::done(st, ctx, change).await?;
+    }
+    Ok(page)
 }
 
 #[derive(Deserialize)]
@@ -358,7 +388,7 @@ async fn mark(
 ) -> Result<Redirect, OcError> {
     // First, so that a guest learns nothing from how a mark is refused.
     st.service.check(&ctx.user, id).await.map_err(owners_only)?;
-    let asked = Asked { question, only, before: written(number(&before)?), marked: id.to_string() };
+    let asked = Asked { question, only, before: written(number(&before)?), marked: id.to_string(), ..Asked::default() };
     asked.filter()?;
     let answer = Some(answer).filter(|answer| !answer.is_empty());
     let answer = answer.map(|answer| answer.parse::<CheckAnswer>()).transpose()?;

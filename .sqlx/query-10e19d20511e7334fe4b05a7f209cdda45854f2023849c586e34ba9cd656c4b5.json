@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM files WHERE sha256 = ?1)\n                   OR EXISTS (SELECT 1 FROM received INDEXED BY received_new WHERE state = 'new' AND instr(heard, ?1))\n                 AS \"is_named!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_named!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "10e19d20511e7334fe4b05a7f209cdda45854f2023849c586e34ba9cd656c4b5"
+}

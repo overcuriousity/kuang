@@ -4,6 +4,7 @@
 //! Nothing from outside is in what the model reads: no attachment, and no answer with the outside mark. A judge then says
 //! of each fact whether it is about the owner and will last. Without an answer it is kept.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
@@ -107,7 +108,7 @@ impl Harvest {
             store.end_harvest(&stretch, Vec::new(), Harvested::default(), now).await?;
             return Ok(());
         }
-        let asker = Asker { backends, redactor, too_long: TOO_LONG };
+        let asker = Asker { backends: Cow::Borrowed(backends), redactor, too_long: TOO_LONG };
         let text = format!("{transcript}{END}");
         let tried = stretch.tried;
         let asked = Question { system: prompt, text, schema: &schema, max_tokens, tried };
@@ -123,7 +124,7 @@ impl Harvest {
                 if !tried {
                     store.fail_harvest(&stretch, why(false), now + started.elapsed()).await?;
                 }
-                let is_about_the_text = tried || asker.is_about_the_text(&failure).await;
+                let is_about_the_text = tried || asker.is_about_the_text(&failure.error).await;
                 // Some providers limit the tokens of each minute, and a small request still has room in that.
                 let is_too_much = matches!(
                     failure.error,
@@ -163,8 +164,11 @@ impl Harvest {
             // Nothing in it is from outside, so what looks like a mark is none.
             let decided = decider.ask(&without_marks(&text), &asked.collect::<Vec<_>>(), left).await;
             for (fact, decided) in facts.iter_mut().zip(decided.chunks(MATTERS.len())) {
-                let decided = decided.iter().flatten();
-                fact.judged = decided.map(|decided| decider.judged(decided.clone())).collect();
+                fact.judged.clear();
+                for decided in decided.iter().flatten() {
+                    let decided = decider.for_source(Source::Harvest, decided.clone()).await;
+                    fact.judged.push(decider.judged(decided));
+                }
                 fact.is_kept = fact.judged.iter().all(|judged| judged.decided.is_yes());
             }
         }

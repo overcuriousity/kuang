@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE judge_rates SET measured_at = ? WHERE judge = ? AND question = ? AND wording = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "c2639705c8566dc0c0806f0450a343cd9df3857cd854868bf0f049b18a773ecb"
+}

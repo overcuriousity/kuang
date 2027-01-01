@@ -8,7 +8,7 @@ use kuang::Error;
 use kuang::checks::{Decided, Matter};
 use kuang::store::changes::{Change, Kind, Undone, What};
 use kuang::store::decisions::{About, Judged};
-use kuang::store::memories::{Added, Asked, Memory, MemoryFilter, MemoryState, NewMemory, Source};
+use kuang::store::memories::{Added, Asked, Memory, MemoryFilter, MemoryState, NewMemory, Relation, Source};
 use kuang::store::{Origin, Store};
 use oc_kit::OcError;
 use serde_json::{Value, json};
@@ -189,6 +189,39 @@ async fn a_stated_duplicate_makes_the_known_one_stated() {
     assert_eq!(again, Memory { stated: true, ..quoted });
 }
 
+/// A page could decide otherwise which of two facts of the owner stays, by repeating the older one.
+#[tokio::test]
+async fn what_a_page_says_again_was_not_said_again_by_the_owner() {
+    let (leeds, york) = ("The user lives in Leeds.", "The user lives in York.");
+    for (is_outside, answer, is_absorbed, stays) in [
+        (false, None, false, 0),
+        (true, None, false, 1),
+        (true, Some("no"), false, 0),
+        (false, None, true, 0),
+        (true, None, true, 1),
+        (true, Some("no"), true, 0),
+    ] {
+        let t = store().await;
+        let at = |days| now() + time::Duration::days(days);
+        let mut ids = Vec::new();
+        for (content, days) in [(leeds, 0), (york, 2)] {
+            let Added::New(memory) = t.store.add_memory(noted(content), at(days)).await.unwrap() else { panic!() };
+            ids.push(memory.id);
+        }
+        let again = if is_absorbed { "The user lives in the city of Leeds." } else { leeds };
+        let again = NewMemory { outside: is_outside, ..noted(again) };
+        let judged = answer.map(judged);
+        let added = t.store.add_judged_memory(again, judged.as_ref(), at(4)).await.unwrap();
+        if let Added::New(memory) = added {
+            let same = Relation::FirstSaysAll;
+            assert!(is_absorbed && t.store.merge(ids[0], memory.id, &same, None, &[], at(5)).await.unwrap());
+        }
+        assert!(t.store.merge(ids[0], ids[1], &Relation::Contradict, None, &[], at(5)).await.unwrap());
+        let active = [state(&t.store, ids[0]).await, state(&t.store, ids[1]).await].map(|of| of == MemoryState::Active);
+        assert_eq!(active, [stays == 0, stays == 1], "{is_outside} {answer:?} {is_absorbed}");
+    }
+}
+
 #[tokio::test]
 async fn a_duplicate_from_outside_is_not_saved() {
     let t = store().await;
@@ -239,8 +272,8 @@ fn judged(answer: &str) -> Judged {
 async fn an_answer_is_saved_with_the_memory_that_it_is_about() {
     let t = store().await;
     let thread = t.store.thread(t.user, Some("a"), Origin::Web).await.unwrap().id;
-    let run = sqlx::query("INSERT INTO runs (thread_id, kind, status, created_at) VALUES (?, 'chat', 'done', '')");
-    let run = run.bind(thread).execute(&t.pool).await.unwrap().last_insert_rowid();
+    let run = sqlx::query("INSERT INTO runs (thread_id, kind, status, created_at) VALUES (?, 'chat', 'done', ?)");
+    let run = run.bind(thread).bind(now()).execute(&t.pool).await.unwrap().last_insert_rowid();
     let by = |call: &str, content: &str| {
         let asked = Asked { run, message: 7, call: call.to_owned() };
         NewMemory { asked: Some(asked), ..from_outside(content) }
@@ -302,8 +335,8 @@ async fn an_edit_to_what_another_memory_says_leaves_that_one() {
 async fn the_same_call_adds_one_memory() {
     let t = store().await;
     let thread = t.store.thread(t.user, Some("a"), Origin::Web).await.unwrap().id;
-    let run = sqlx::query("INSERT INTO runs (thread_id, kind, status, created_at) VALUES (?, 'chat', 'done', '')");
-    let run = run.bind(thread).execute(&t.pool).await.unwrap().last_insert_rowid();
+    let run = sqlx::query("INSERT INTO runs (thread_id, kind, status, created_at) VALUES (?, 'chat', 'done', ?)");
+    let run = run.bind(thread).bind(now()).execute(&t.pool).await.unwrap().last_insert_rowid();
     let by = |call: &str, content: &str| {
         let asked = Asked { run, message: 7, call: call.to_owned() };
         NewMemory { asked: Some(asked), ..noted(content) }

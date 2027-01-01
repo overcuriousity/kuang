@@ -10,7 +10,7 @@ use sqlx::types::Json;
 use time::OffsetDateTime;
 
 use super::threads::touch;
-use super::{Chat, Due, NewFile, NewMessage, Run, Store, files, messages, outbox, runs};
+use super::{Chat, Due, NewFile, NewMessage, Run, Store, files, messages, outbox, reactions, runs};
 use crate::channels::{Arrived, ChannelName, ChatKind, Media, Parcel};
 use crate::commands::overtakes;
 use crate::error::Error;
@@ -64,7 +64,7 @@ const NOT_SHORTENED: &str = "Stopped shortening the context.";
 /// What differs when the same text is shown with and without its Markdown.
 const SIGNS: &str = "*_~`#>|[]()\\•-";
 
-fn bare(text: &str) -> String {
+pub(super) fn bare(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace() && !SIGNS.contains(*c)).collect()
 }
 
@@ -89,6 +89,11 @@ impl Store {
             .fetch_optional(&mut *tx)
             .await?;
             if known.is_some() {
+                continue;
+            }
+            if let Some(reaction) = &message.reaction
+                && !reactions::is_of_use(&mut tx, channel, message, reaction).await?
+            {
                 continue;
             }
             let chat = self.chat_of(&mut tx, channel, message, now).await?;
@@ -510,7 +515,7 @@ async fn decline(db: &mut SqliteConnection, received: i64) -> Result<Option<i64>
 }
 
 /// As [`decline`], for a command.
-async fn answered(db: &mut SqliteConnection, received: i64) -> Result<Option<i64>, Error> {
+pub(super) async fn answered(db: &mut SqliteConnection, received: i64) -> Result<Option<i64>, Error> {
     let done = sqlx::query_scalar!(
         "UPDATE received SET state = 'done', message_id = NULL WHERE id = ? AND state = 'new' RETURNING chat_id",
         received

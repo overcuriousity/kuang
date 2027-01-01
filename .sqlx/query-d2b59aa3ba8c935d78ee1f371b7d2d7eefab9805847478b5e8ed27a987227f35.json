@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR REPLACE INTO asked_runs (run_id, topic, done) VALUES (?, ?, 1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "d2b59aa3ba8c935d78ee1f371b7d2d7eefab9805847478b5e8ed27a987227f35"
+}

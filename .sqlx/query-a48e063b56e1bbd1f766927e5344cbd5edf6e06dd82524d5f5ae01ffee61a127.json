@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE outbox SET state = 'sent', error = NULL, ended_at = ? WHERE id = ? AND state = 'sending'\n             RETURNING chat_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "chat_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "chat_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a48e063b56e1bbd1f766927e5344cbd5edf6e06dd82524d5f5ae01ffee61a127"
+}

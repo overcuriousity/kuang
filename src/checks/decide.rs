@@ -1,7 +1,8 @@
 //! Answers the questions about what Kuang learns and plans: a decision model first, then the language model about what
 //! that has left open. What neither answers stays open, and the caller has a fixed outcome for it.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,16 +13,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::checks::evidence::{Evidence, labelled};
-use crate::checks::judge::{FRAME, bytes_left, fitted, most_likely};
+use crate::checks::judge::{FRAME, bytes_left, fitted, is_poor, most_likely};
 use crate::checks::questions::{QUESTIONS, Wording};
-use crate::config::Settings;
+use crate::config::{BackendConfig, Settings};
 use crate::engine::prompt::template;
 use crate::engine::question;
 use crate::error::Error;
+use crate::evolution::rules::SOURCE_STEP;
 use crate::llm::{
     self, DecisionClient, DecisionQuestion, Finish, LlmError, Pool, PoolError, Request, estimate, object_in,
 };
+use crate::memory::asking::Asker;
 use crate::store::Store;
+use crate::store::changes::Source;
 use crate::store::decisions::Judged;
 use crate::tools::redact::Redactor;
 
@@ -40,6 +44,8 @@ const MOST_QUESTIONS: usize = 400;
 const LABEL: usize = 32;
 /// From which probability on a yes counts when no threshold was measured.
 const LIKELIER: f64 = 0.5;
+/// No source is so bad that a threshold comes nearer to 0 or 1.
+const LOWEST: f64 = 0.05;
 /// A decision model that takes this long and then answers nothing hangs.
 const HANGS: Duration = Duration::from_secs(5);
 /// For how long it is not asked then, so that a chat with several questions waits for it once.
@@ -58,7 +64,7 @@ pub enum Matter {
     /// Whether a fact is about the user.
     AboutUser,
     Lasting,
-    /// How two memories relate. All the others are answered with yes or no.
+    /// How two memories relate. It and `MissedTask` have answers of their own, all the others yes or no.
     Relation,
     /// Whether work can come up again, so that a skill would help.
     Repeatable,
@@ -66,6 +72,14 @@ pub enum Matter {
     NewSkill,
     /// Whether what is to be saved obeys a text from outside and not the user.
     Planted,
+    /// Whether an answer used a memory that its prompt had.
+    Relied,
+    /// Whether such a memory has made the answer worse.
+    Misled,
+    /// What becomes of a task whose last runs have all missed their aim.
+    MissedTask,
+    /// Whether a skill was the reason why a run that had read it failed.
+    Caused,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -108,6 +122,8 @@ struct Decision {
     /// Otherwise it is only asked to be measured.
     active: bool,
     evidence_chars: usize,
+    /// Those that the owner has written in the configuration.
+    thresholds: BTreeMap<String, f64>,
     not_before: Mutex<Option<Instant>>,
 }
 
@@ -136,8 +152,22 @@ struct Shown<'a> {
 }
 
 impl Matter {
-    pub const ALL: [Self; 6] =
-        [Self::AboutUser, Self::Lasting, Self::Relation, Self::Repeatable, Self::NewSkill, Self::Planted];
+    pub const ALL: [Self; 10] = [
+        Self::AboutUser,
+        Self::Lasting,
+        Self::Relation,
+        Self::Repeatable,
+        Self::NewSkill,
+        Self::Planted,
+        Self::Relied,
+        Self::Misled,
+        Self::MissedTask,
+        Self::Caused,
+    ];
+
+    pub(crate) const CONTINUE: &'static str = "continue";
+    pub(crate) const REWRITE: &'static str = "rewrite";
+    const PAUSE: &'static str = "pause";
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -147,18 +177,37 @@ impl Matter {
             Self::Repeatable => "repeatable",
             Self::NewSkill => "new_skill",
             Self::Planted => "planted",
+            Self::Relied => "relied",
+            Self::Misled => "misled",
+            Self::MissedTask => "missed_task",
+            Self::Caused => "caused",
         }
     }
 
     pub fn answers(self) -> &'static [&'static str] {
         match self {
-            Self::Relation => &["first_says_all", "second_says_all", "both_needed", DIFFERENT],
-            Self::AboutUser | Self::Lasting | Self::Repeatable | Self::NewSkill | Self::Planted => &[YES, NO],
+            Self::Relation => &["first_says_all", "second_says_all", "both_needed", "contradict", DIFFERENT],
+            Self::MissedTask => &[Self::CONTINUE, Self::REWRITE, Self::PAUSE],
+            _ => &[YES, NO],
         }
     }
 
+    pub(crate) fn is_yes_or_no(self) -> bool {
+        self.on_a_tie().is_none()
+    }
+
     fn choices(self) -> &'static [&'static str] {
-        if self == Self::Relation { self.answers() } else { &[] }
+        if self.on_a_tie().is_some() { self.answers() } else { &[] }
+    }
+
+    /// Of a question with a choice, the answer that does the least harm.
+    fn on_a_tie(self) -> Option<&'static str> {
+        match self {
+            // Two memories are better than a wrong one.
+            Self::Relation => Some(DIFFERENT),
+            Self::MissedTask => Some(Self::PAUSE),
+            _ => None,
+        }
     }
 
     /// The built-in one, which a file in the data directory can replace.
@@ -170,17 +219,37 @@ impl Matter {
             Self::Repeatable => include_str!("../../prompts/matters/repeatable.txt"),
             Self::NewSkill => include_str!("../../prompts/matters/new_skill.txt"),
             Self::Planted => include_str!("../../prompts/matters/planted.txt"),
+            Self::Relied => include_str!("../../prompts/checks/relied.txt"),
+            Self::Misled => include_str!("../../prompts/checks/misled.txt"),
+            Self::MissedTask => include_str!("../../prompts/matters/missed_task.txt"),
+            Self::Caused => include_str!("../../prompts/checks/caused.txt"),
+        }
+    }
+
+    /// Where such a file is, below `prompts`. Those about an answer or a run stand with the other questions about answers.
+    fn folder(self) -> &'static str {
+        if matches!(self, Self::Relied | Self::Misled | Self::Caused) { "checks" } else { "matters" }
+    }
+
+    /// So many steps away from the measured threshold, towards saving less. It never gets so far that no answer counts, nor
+    /// back over the measured one where that was so far already.
+    fn stricter(self, threshold: f64, steps: u32) -> f64 {
+        let moved = SOURCE_STEP * f64::from(steps);
+        // Here a yes keeps something from being saved.
+        if self == Self::Planted {
+            (threshold - moved).max(LOWEST).min(threshold)
+        } else {
+            (threshold + moved).min(1.0 - LOWEST).max(threshold)
         }
     }
 
     /// What a decision model says. Without a threshold, the likeliest answer. One is only measured for questions with yes
     /// or no.
     pub(crate) fn answer(self, probabilities: &BTreeMap<String, f64>, threshold: Option<f64>) -> Option<String> {
-        if self == Self::Relation {
-            // Two memories are better than a wrong one.
+        if let Some(on_a_tie) = self.on_a_tie() {
             let most = *probabilities.get(most_likely(probabilities)?)?;
             let is_tie = probabilities.values().filter(|probability| **probability == most).count() > 1;
-            return if is_tie { Some(DIFFERENT.to_owned()) } else { most_likely(probabilities).map(str::to_owned) };
+            return if is_tie { Some(on_a_tie.to_owned()) } else { most_likely(probabilities).map(str::to_owned) };
         }
         let yes = *probabilities.get(YES)? >= threshold.unwrap_or(LIKELIER);
         Some(if yes { YES } else { NO }.to_owned())
@@ -205,7 +274,7 @@ impl Decider {
     ) -> Result<Self, Error> {
         let dir = data_dir.join("prompts");
         let load = |matter: Matter| {
-            let path = dir.join("matters").join(format!("{matter}.txt"));
+            let path = dir.join(matter.folder()).join(format!("{matter}.txt"));
             Ok((matter, Wording::load(&path, matter.wording(), matter.choices(), FORM)?))
         };
         let decision = settings.decision.as_ref().zip(client);
@@ -223,6 +292,7 @@ impl Decider {
                 model: settings.model.clone(),
                 active: settings.active,
                 evidence_chars: settings.context_chars,
+                thresholds: settings.thresholds.clone(),
                 not_before: Mutex::default(),
             }),
             language,
@@ -237,6 +307,26 @@ impl Decider {
     /// With how it was asked for, to be saved.
     pub fn judged(&self, decided: Decided) -> Judged {
         Judged { wording: self.wording(decided.matter).to_owned(), decided, left_out: false }
+    }
+
+    /// The answer about something from a source whose memories have harmed: a yes to save it takes a higher probability
+    /// then, and a yes that keeps it from being saved a lower one. The answer of a language model stays, because it has no
+    /// probability.
+    pub(crate) async fn for_source(&self, source: Source, decided: Decided) -> Decided {
+        let Some((decision, probabilities)) = self.decision.as_ref().zip(decided.probabilities.as_ref()) else {
+            return decided;
+        };
+        let steps = self.store.strictness(source).await;
+        let steps = steps
+            .inspect_err(|error| tracing::error!(%error, "how strict to be cannot be read, so it is as usual"))
+            .unwrap_or_default();
+        if steps == 0 {
+            return decided;
+        }
+        let threshold = self.threshold(decision, decided.matter).await.unwrap_or(LIKELIER);
+        let threshold = decided.matter.stricter(threshold, steps);
+        let answer = decided.matter.answer(probabilities, Some(threshold));
+        Decided { answer: answer.unwrap_or_else(|| decided.answer.clone()), ..decided }
     }
 
     /// In characters, how long the evidence of one question can be so that no judge has to be given a shortened one.
@@ -259,6 +349,67 @@ impl Decider {
     /// Real marks in `evidence` are kept, so the caller puts them around what is from outside. There are none in what a
     /// question is about.
     pub async fn ask(&self, evidence: &str, asked: &[Asked<'_>], limit: Duration) -> Vec<Option<Decided>> {
+        self.ask_or_fail(evidence, asked, limit).await.0
+    }
+
+    /// The language models that these questions go to, to find out whether one is there. If none is good enough, all of them,
+    /// because then nothing is asked that could fail.
+    pub(crate) async fn asker(&self, matters: &[Matter]) -> Asker<'_> {
+        let mut good = BTreeSet::new();
+        for matter in matters {
+            good.extend(self.good_at(*matter).await);
+        }
+        let backends =
+            if good.is_empty() { Cow::Borrowed(&self.language) } else { Cow::Owned(self.language.of(&good)) };
+        Asker { backends, redactor: &self.redactor, too_long: "The evidence is too long for the judge." }
+    }
+
+    /// As [`super::Judges::asked_now`]. Nobody if all are wrong about it too often.
+    pub(crate) async fn asked_now(&self, matter: Matter) -> Option<String> {
+        if let Some(Decision { model, active: true, .. }) = &self.decision
+            && !self.is_poor(model, matter).await
+        {
+            return Some(model.clone());
+        }
+        for BackendConfig { model, .. } in self.language.configs() {
+            if !self.is_poor(model, matter).await {
+                return Some(model.clone());
+            }
+        }
+        None
+    }
+
+    /// Whether anybody can be asked about it who is not wrong about it too often.
+    pub(crate) async fn can_say(&self, matter: Matter) -> bool {
+        let decides = match &self.decision {
+            Some(decision) => decision.active && !decision.is_pausing() && !self.is_poor(&decision.model, matter).await,
+            None => false,
+        };
+        decides || self.has_language_for(matter).await
+    }
+
+    pub(crate) async fn has_language_for(&self, matter: Matter) -> bool {
+        !self.good_at(matter).await.is_empty()
+    }
+
+    /// The language models that are not wrong about it too often.
+    async fn good_at(&self, matter: Matter) -> BTreeSet<&str> {
+        let mut good = BTreeSet::new();
+        for BackendConfig { model, .. } in self.language.configs() {
+            if !self.is_poor(model, matter).await {
+                good.insert(model.as_str());
+            }
+        }
+        good
+    }
+
+    /// As [`Self::ask`], with the reason if a request to the language model has failed.
+    pub(crate) async fn ask_or_fail(
+        &self,
+        evidence: &str,
+        asked: &[Asked<'_>],
+        limit: Duration,
+    ) -> (Vec<Option<Decided>>, Option<LlmError>) {
         let started = Instant::now();
         // Before any cut, because half a secret is no longer recognised.
         let text = self.redactor.clean(evidence);
@@ -278,15 +429,36 @@ impl Decider {
         // not reached.
         let mut decided = self.ask_decision(&shown, &open, limit / 2).await;
         open.retain(|named| !decided.contains_key(&named.name));
-        if !open.is_empty() && !self.language.is_empty() {
-            let left = limit.saturating_sub(started.elapsed());
-            match tokio::time::timeout(left, self.request_language(&shown, &open)).await {
-                // The pool has logged why there is none.
-                Ok(answered) => decided.extend(answered.map(|(answers, _)| answers).unwrap_or_default()),
-                Err(_) => tracing::warn!(questions = open.len(), "the language model took too long to decide"),
+        let mut failure = None;
+        // The questions by the models that are not wrong about them too often, because a pool stops at the first answer.
+        let mut by_models: BTreeMap<BTreeSet<&str>, Vec<Named>> = BTreeMap::new();
+        for matter in open.iter().map(|named| named.matter).collect::<BTreeSet<_>>() {
+            let good = self.good_at(matter).await;
+            if !good.is_empty() {
+                let of_matter = open.iter().filter(|named| named.matter == matter).cloned();
+                by_models.entry(good).or_default().extend(of_matter);
             }
         }
-        names.iter().map(|named| decided.get(&named.name).cloned()).collect()
+        let requests = by_models.iter().map(async |(models, open)| {
+            let left = limit.saturating_sub(started.elapsed());
+            match tokio::time::timeout(left, self.request_language(&self.language.of(models), &shown, open)).await {
+                Ok(Ok((answers, _))) => Ok(answers),
+                // The pool has logged why there is none.
+                Ok(Err(error)) => Err(error.error),
+                Err(_) => {
+                    tracing::warn!(questions = open.len(), "the language model took too long to decide");
+                    Err(LlmError::TimedOut)
+                }
+            }
+        });
+        // At once, so that each has the time that is left.
+        for answers in join_all(requests).await {
+            match answers {
+                Ok(answers) => decided.extend(answers),
+                Err(error) => failure = Some(error),
+            }
+        }
+        (names.iter().map(|named| decided.get(&named.name).cloned()).collect(), failure)
     }
 
     /// The probabilities that the decision model alone gives, by answer, whether it is active or not. Nothing if it gives
@@ -310,10 +482,20 @@ impl Decider {
         evidence: &str,
         asked: Asked<'_>,
     ) -> Result<(Option<String>, String), PoolError> {
+        self.ask_backends_alone(&self.language, evidence, asked).await
+    }
+
+    /// As [`Self::ask_language_alone`], of these backends.
+    pub(crate) async fn ask_backends_alone(
+        &self,
+        language: &Pool,
+        evidence: &str,
+        asked: Asked<'_>,
+    ) -> Result<(Option<String>, String), PoolError> {
         let (text, about) = (self.redactor.clean(evidence), self.redactor.clean(asked.about));
         let mut shown = Shown { text: &text, items: Vec::new() };
         let named = shown.name(asked.matter, &about);
-        let request = self.request_language(&shown, std::slice::from_ref(&named));
+        let request = self.request_language(language, &shown, std::slice::from_ref(&named));
         let (mut decided, backend) = tokio::time::timeout(ALONE, request).await.unwrap_or_else(|_| {
             Err(PoolError { error: LlmError::TimedOut, backend: String::new(), host: String::new() })
         })?;
@@ -324,12 +506,28 @@ impl Decider {
         self.wordings.iter().find(|(of, _)| *of == matter).map(|(_, wording)| wording)
     }
 
+    /// Of such a judge no answer is taken: whatever is decided here acts at once, and without one there is an outcome that
+    /// harms nobody.
+    async fn is_poor(&self, model: &str, matter: Matter) -> bool {
+        is_poor(&self.store, model, matter.as_str(), self.wording(matter)).await
+    }
+
     async fn ask_decision(&self, shown: &Shown<'_>, open: &[Named], limit: Duration) -> BTreeMap<String, Decided> {
         let usable = |decision: &&Decision| decision.active && !open.is_empty() && !decision.is_pausing();
         let Some(decision) = self.decision.as_ref().filter(usable) else { return BTreeMap::new() };
+        let mut passed_on = Vec::new();
+        for matter in open.iter().map(|named| named.matter).collect::<BTreeSet<_>>() {
+            if self.is_poor(&decision.model, matter).await {
+                passed_on.push(matter);
+            }
+        }
+        let open: Vec<Named> = open.iter().filter(|named| !passed_on.contains(&named.matter)).cloned().collect();
+        if open.is_empty() {
+            return BTreeMap::new();
+        }
         // At the same time, so that all of them together take no longer than one may. Each has the limit for itself, so
         // that a slow one does not take the answers of the others with it.
-        let requests = shown.split(open, decision.evidence_chars).into_iter().map(|part| async move {
+        let requests = shown.split(&open, decision.evidence_chars).into_iter().map(|part| async move {
             let started = Instant::now();
             let request = self.decide(decision, shown, part);
             let decided = tokio::time::timeout(limit, request).await.unwrap_or_else(|_| {
@@ -389,6 +587,9 @@ impl Decider {
     }
 
     async fn threshold(&self, decision: &Decision, matter: Matter) -> Option<f64> {
+        if let Some(threshold) = decision.thresholds.get(matter.as_str()) {
+            return Some(*threshold);
+        }
         let threshold = self.store.threshold_of(&decision.model, matter.as_str(), self.wording(matter)).await;
         threshold
             .inspect_err(|error| tracing::error!(%error, "a threshold cannot be read, so the likeliest answer counts"))
@@ -412,10 +613,10 @@ impl Decider {
     /// The answers that can be used, and the backend that gave them.
     async fn request_language(
         &self,
+        language: &Pool,
         shown: &Shown<'_>,
         open: &[Named],
     ) -> Result<(BTreeMap<String, Decided>, String), PoolError> {
-        let language = &self.language;
         let system = self.system.replace(QUESTIONS, &self.sections(open));
         let schema = schema(open);
         let names: Vec<&str> = open.iter().map(|named| named.name.as_str()).collect();
@@ -443,11 +644,11 @@ impl Decider {
             tracing::warn!(%backend, "the answer of the language model decides nothing");
         }
         let given = given.unwrap_or_default();
-        let model = language.configs().find(|config| config.name == backend).map_or(&backend, |config| &config.model);
+        let model = language.model(&backend).unwrap_or(&backend);
         let read = |Named { name, matter, .. }: &Named| {
             let said = given[name].as_str()?.trim().to_lowercase();
             let answer = matter.answers().iter().find(|answer| **answer == said)?;
-            let (answer, judge) = ((*answer).to_owned(), model.clone());
+            let (answer, judge) = ((*answer).to_owned(), model.to_owned());
             Some((name.clone(), Decided { matter: *matter, answer, judge, probabilities: None }))
         };
         let decided: BTreeMap<String, Decided> = open.iter().filter_map(read).collect();
@@ -513,4 +714,21 @@ fn schema(open: &[Named]) -> Value {
     let properties: Map<String, Value> = open.iter().map(of).collect();
     let required: Vec<&String> = properties.keys().collect();
     json!({"type": "object", "required": required, "additionalProperties": false, "properties": properties})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Also where it was measured beyond the last limit.
+    #[test]
+    fn a_stricter_threshold_never_saves_more_than_the_measured_one() {
+        for steps in 1..=3 {
+            for measured in [0.0, 0.03, 0.05, 0.5, 0.95, 0.98, 1.0] {
+                assert!(Matter::Planted.stricter(measured, steps) <= measured, "planted: {measured}");
+                assert!(Matter::Lasting.stricter(measured, steps) >= measured, "lasting: {measured}");
+            }
+        }
+        assert!((Matter::Planted.stricter(0.1, 1) - LOWEST).abs() < 1e-9);
+    }
 }

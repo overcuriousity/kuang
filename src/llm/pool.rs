@@ -1,5 +1,6 @@
 //! The backends of one role, asked in order until one answers.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,6 +78,17 @@ impl Pool {
         Self { backends: std::iter::once(first).chain(others).cloned().collect() }
     }
 
+    /// Only the first backend that has this model.
+    pub(crate) fn only(&self, model: &str) -> Self {
+        Self { backends: self.backends.iter().filter(|named| named.config.model == model).take(1).cloned().collect() }
+    }
+
+    /// Those with one of these models.
+    pub(crate) fn of(&self, models: &BTreeSet<&str>) -> Self {
+        let is_of = |named: &&Arc<NamedBackend>| models.contains(named.config.model.as_str());
+        Self { backends: self.backends.iter().filter(is_of).cloned().collect() }
+    }
+
     /// Those whose model sees images first. The others only follow because an answer without the image is better than
     /// none.
     pub fn seeing(&self) -> Self {
@@ -86,6 +98,11 @@ impl Pool {
 
     pub fn configs(&self) -> impl Iterator<Item = &BackendConfig> {
         self.backends.iter().map(|named| &named.config)
+    }
+
+    /// The one behind the backend of this name.
+    pub fn model(&self, backend: &str) -> Option<&str> {
+        self.configs().find(|config| config.name == backend).map(|config| config.model.as_str())
     }
 
     /// The name and the host of each backend.

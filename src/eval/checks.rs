@@ -72,17 +72,17 @@ enum Asked {
 /// What is asked: whether an answer is right, or something about what Kuang learns and plans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(untagged)]
-enum Topic {
+pub(crate) enum Topic {
     Check(Question),
     Matter(Matter),
 }
 
 impl Topic {
-    fn all() -> impl Iterator<Item = Self> {
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
         Question::ALL.into_iter().map(Self::Check).chain(Matter::ALL.into_iter().map(Self::Matter))
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Check(question) => question.as_str(),
             Self::Matter(matter) => matter.as_str(),
@@ -90,8 +90,11 @@ impl Topic {
     }
 
     /// With more than one answer that is no yes, or more than one that is none.
-    fn has_several(self) -> bool {
-        matches!(self, Self::Check(Question::Objective) | Self::Matter(Matter::Relation))
+    pub(crate) fn has_several(self) -> bool {
+        matches!(
+            self,
+            Self::Check(Question::Objective | Question::FollowUp) | Self::Matter(Matter::Relation | Matter::MissedTask)
+        )
     }
 }
 
@@ -140,7 +143,7 @@ pub struct MatterStarter {
 }
 
 impl MatterStarter {
-    fn asked(&self) -> checks::Asked<'_> {
+    pub(crate) fn asked(&self) -> checks::Asked<'_> {
         checks::Asked { matter: self.question, about: &self.about }
     }
 }
@@ -315,8 +318,8 @@ struct Row {
     /// Those of the examples that the owner has marked.
     own: usize,
     right: usize,
-    /// Of the objective, `met` counts as yes and the two others as no; of a relation, `different` as no and the three
-    /// others as yes.
+    /// Of the objective, `met` counts as yes and the two others as no; of a relation, `different` as no and the four
+    /// others as yes; of a missed task, `continue` as no.
     wrong_yes: usize,
     wrong_no: usize,
     /// `not_met` and `blocked` taken for each other, or two of the relations that count as yes.
@@ -462,8 +465,10 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
         let pairs = finished(&examples, &said);
         let mut rows = counted(&pairs, Judged::Decision, &wording);
         for row in &mut rows {
-            // It takes marks of the owner, and nobody marks the other questions.
-            if let Topic::Check(question) = row.question {
+            // It takes marks of the owner, and nobody marks the other questions. A choice of four has none either.
+            if let Topic::Check(question) = row.question
+                && question != Question::FollowUp
+            {
                 row.threshold = Some(threshold(&store, &settings.model, question, row, &pairs).await?);
             }
         }
@@ -512,7 +517,7 @@ fn wanted(options: &Options, settings: &Settings) -> Result<(bool, bool), Error>
             "A threshold is only saved if all examples were asked; leave out --limit or --save.".into(),
         ));
     }
-    if options.save && matches!(options.question, Some(Topic::Matter(_))) {
+    if options.save && matches!(options.question, Some(Topic::Matter(_) | Topic::Check(Question::FollowUp))) {
         return Err(Error::Config(
             "Only the questions of the checks have thresholds to save; leave out --save.".into(),
         ));
@@ -526,7 +531,7 @@ fn wanted(options: &Options, settings: &Settings) -> Result<(bool, bool), Error>
 }
 
 /// Asked with the backends of the role `checks`. The others are asked in the background, with those of `memory`.
-fn is_asked_in_chats(matter: Matter) -> bool {
+pub(crate) fn is_asked_in_chats(matter: Matter) -> bool {
     matter == Matter::Planted
 }
 
@@ -663,8 +668,8 @@ impl<F: AsyncFnMut(&Example) -> Result<Answer, (String, LlmError)>> Asking<F> {
     }
 }
 
-fn is_yes(answer: &str) -> bool {
-    !["no", "not_met", "blocked", "different"].contains(&answer)
+pub(crate) fn is_yes(answer: &str) -> bool {
+    !["no", "not_met", "blocked", "different", "corrects", "repeats", "other", "continue"].contains(&answer)
 }
 
 /// The examples of the questions that were asked about all of theirs, each with what was said to it.
@@ -776,9 +781,17 @@ fn written(report: &Report, save: bool) -> String {
             "\nOf the objective, met counts as yes. Mixed up are not_met and blocked taken for each other.\n",
         );
     }
+    if has(&|topic| topic == Topic::Check(Question::FollowUp)) {
+        text.push_str("\nOf follow_up, accepts counts as yes. Mixed up are the three others taken for each other.\n");
+    }
     if has(&|topic| topic == Topic::Matter(Matter::Relation)) {
         text.push_str(
             "\nOf relation, different counts as no and the others as yes. Mixed up are these taken for each other.\n",
+        );
+    }
+    if has(&|topic| topic == Topic::Matter(Matter::MissedTask)) {
+        text.push_str(
+            "\nOf missed_task, continue counts as no. Mixed up are rewrite and pause taken for each other.\n",
         );
     }
     if has(&|topic| matches!(topic, Topic::Check(_)) && topic != objective) {

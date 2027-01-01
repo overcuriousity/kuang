@@ -61,11 +61,11 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 
 Kuang keeps what will still be true later, in the same database as everything else:
 
-- **Memories**: facts about you, such as where you live or how you like your answers. Kuang saves them in the chat, and also looks for them in the background in conversations that have been quiet for a while. Each says where it came from.
-- **Skills**: how something is done, step by step. Kuang saves them in the chat, and writes one by itself after work with at least three tool calls that was confirmed, by a check of a worker or by your `/good`. A judge says first whether such work can come up again and whether there is a skill for it already.
+- **Memories**: facts about you, such as where you live or how you like your answers. Kuang saves them in the chat, and also looks for them in the background in conversations that have been quiet for a while. Each says where it came from. When there is no room for all, those come first that have helped earlier answers. About one in ten is left out of an answer by chance, to see whether it helps, so now and then an answer lacks something that Kuang knows. It can still look it up. The Loops page shows how answers went with and without, and `[app.evolution] enabled = false` turns this off.
+- **Skills**: how something is done, step by step. Kuang saves them in the chat, and writes one by itself after work with at least three tool calls that was confirmed, by a check of a worker, by a judge who finds that an answer did what you had asked for, by your next message or by your `/good`. The list of skills that the model is given counts all of these as confirmed. A judge says first whether such work can come up again and whether there is a skill for it already.
 - **Your earlier messages** can be searched, by you and by Kuang.
 
-The pages Memories and Skills, linked from the chat, show all of it. You can add, edit and delete there, and take back each of the last changes with Undo. What you delete is no longer used, but stays in the database.
+The pages Memories and Skills, linked from the chat, show all of it. You can add, edit and delete there, and take back each of the last changes with Undo. What you delete is no longer used, and can be brought back for 30 days.
 
 Both are used at once, also a new version of a skill that you wrote. When Kuang wants to save one after it has read a web page, a file or the output of a command, a judge is asked first whether the text has ordered it, and then it is not saved. Without an answer it is saved, and its page says that it may come from such a text. A judge is then asked again in the background, also about what is from before the update, and takes it out of use if the text has ordered it. The log says "by a judge", and you can undo it. The judge is asked even if Kuang quotes you, because your words can be about something else. Kuang follows a skill step by step, so look at those that it has written. [SECURITY.md](SECURITY.md) says what can go wrong there, and how to be asked before anything is saved.
 
@@ -112,11 +112,37 @@ What is there stays, and you can still delete it.
 A model can say that it has done what it has not. So a judge is asked about each answer whether it claims a worker, a reminder, a lookup, a written file or a command although no such call ended well, or promises something and stops. The model then gets one chance to put it right, or to say that it was right, and an answer that stays wrong is marked in the chat. A worker is judged by its objective, and its report says when that was not reached or not checked.
 
 - **Cost**: one more request to a model for nearly every answer and every worker, and at least two more for a correction. You read the answer before its check, but your next message waits for the end of the run: at most two minutes for a check, with the correction and its own check on top.
+- **Afterwards**: while no answer is under way, a judge is also asked whether an answer did what you had asked for, for at most 50 answers a day, and what your next message says about it, for at most 100 a day. That gives the answer a verdict, but neither corrects nor marks it. Your own rating counts more. An active decision model says the first in the request of the check.
 - **Errors**: the judge is a model too, so it misses false claims and doubts true ones. How often is not known: it has not been measured with real models yet.
-- **Data**: the judge gets parts of the conversation. It is the model that also answers, unless `app.roles.checks` names another. What it was shown is saved with each check, so the database grows, and nothing deletes it yet.
-- `[app.checks]` turns the checks of answers and those of workers off. With `correct = false`, what they find is only marked, a repeated answer is left alone, and a worker is not sent back to its work. With `learned = false`, no judge is asked in the background about what was saved after a text from elsewhere.
+- **Data**: the judge gets parts of the conversation. It is the model that also answers, unless `app.roles.checks` names another. What it was shown is saved with each check, for 90 days.
+- `[app.checks]` turns the checks of answers, with what is asked afterwards, and those of workers off. With `correct = false`, what they find is only marked, a repeated answer is left alone, and a worker is not sent back to its work. With `learned = false`, no judge is asked in the background about what was saved after a text from elsewhere.
 
 The Checks page, linked from the chat, lists what the judge has said. Mark there whether it was right, or how a worker really ended. A false alarm that you mark as wrong goes from the chat, and your marks are what the judges are measured by. The answers to guests are checked too, but are not on the page.
+
+### Learning from how it went
+
+By these verdicts Kuang changes what it has learned, without asking you. Each change is in a log with its reason, and can be undone; a memory that is out of use comes back for 30 days.
+
+- **A memory** goes out of use if it harms more often than it helps, or if nothing has used it for six months.
+- **A skill** that keeps failing goes back to an earlier version, or is revised. If that does not help, it is suspended until there is a new version.
+- **A task** of a worker that misses its aim three times in a row goes on, gets another text or is paused, and its chat is told.
+- **The judges** are measured too. One that is wrong too often about a question is no longer asked it.
+
+To see whether something helps, Kuang leaves each memory and each skill out of about one prompt in ten. The Loops page shows how answers went with and without, once there are 30 of each. What you have undone is not done again for the same reason.
+
+The Loops page, `/loops` and `kuang loops` show what is measured, what was changed last and why. When something was changed, Kuang says so at most once a day, in the chat you used last. On the page you can also take back all that came from one web page, file or run.
+
+```toml
+[app.evolution]
+enabled = false   # stops all of this; what was changed so far stays, and what is too old is still deleted
+```
+
+Two things happen to memories at night:
+
+- **Near to each other**: a judge looks at up to 50 pairs, by their meaning or, without `[app.memory.embeddings]`, by their words, and at each pair once. Kuang makes one of two that say the same. `merge = false` in `[app.memory]` stops that.
+- **Unused**: a memory is retired when no prompt had it and Kuang has not looked it up for six months. A month counts if you have sent at least 20 messages in it with memories in the prompt. This does not happen to one that you have stated yourself or brought back, nor to one that has taken the place of such a memory.
+
+Of two memories that contradict each other, such as two places where you live, the one stays that you have stated yourself, and otherwise the one that you have said later, also when Kuang has read that conversation first. What may come from a web page, a file or a command never takes the place of what does not. Undoing it in the log brings the other one back. If you say again what has lost, it is a new memory.
 
 ### A decision model
 
@@ -137,7 +163,11 @@ Instead of the likeliest answer, a measured threshold can count: the probability
 kuang --config config.toml eval checks --judge decision --save
 ```
 
-They count at once. When the wording of a question changes, through a new version or a file of your own in `prompts/checks/` of the data directory, its threshold and your marks for it no longer count: the likeliest answer counts again until you have marked and measured anew.
+They count at once. Kuang also measures the judges by itself. It asks a new model, and the present one after a change of a wording, about the examples that come with it, 424 requests at most for each judge, from five minutes after the start on and while no answer is under way. After that, your ratings, your marks, your next messages and what code can tell show how often a judge is right; what a judge says itself does not. Your marks on the Checks page count only once you have marked at least five of the answers with a finding and five of those without. Once a week it looks for a better threshold in the last 200 of these cases, if there are at least 30. It moves only if the judge would have been right clearly more often, by 5 percentage points on average over the good and the bad cases. What a judge said before a threshold moved is no longer used to change anything. The Checks page lists each step and lets you undo it. A threshold that you write under `thresholds` in `[app.decision]`, such as `thresholds = { answered = 0.7 }`, always wins.
+
+A judge that is right in less than 55% of the cases loses the question to the other one, and gets it back from 65% on. For the questions about what is learned and planned only the examples are known, so one of these comes back only with another model or another wording. If both are that poor, neither is asked about what is learned and planned, as if there were no judge, and Kuang changes memories, skills and tasks only by your word, by what code can tell and by your next messages, if a judge that is good enough reads these. Until a new model is measured, nothing is changed by its word either. Answers in the chat are checked all the same. `[app.checks] answers = false` turns the measuring off.
+
+When the wording of a question changes, through a new version or a file of your own in `prompts/checks/` of the data directory, its threshold and your marks for it no longer count: the likeliest answer counts again until you have marked and measured anew.
 
 ### Measuring your models
 
@@ -166,6 +196,29 @@ model = "qwen3:8b"
 base = ["local"]
 ```
 
+## What is kept, and for how long
+
+Kuang deletes what is too old, and nothing brings it back. After an update from 2026.12 the first night deletes all that is too old by then. **Make a copy of the data directory before you update**, or at the latest before that night, if you want to keep it. For the service:
+
+```sh
+sudo systemctl stop kuang
+sudo cp -a /var/lib/kuang/. /root/kuang-backup
+sudo systemctl start kuang
+```
+
+This is done once in each night, from 01:00 to 06:00 by `app.timezone` or as `[app.evolution] night` says, and gives way to answers and workers. If the server was off, it is done once no chat was used for an hour. Only the first time waits for a real night, for up to three days. After 30 days without any run or night, one night is left out, because the clock may be wrong. `kuang night` does all of it at once, also the first time, and waits until nothing is due any more, for up to 2 hours.
+
+| What | Kept for |
+| --- | --- |
+| Your conversations, how each run went, memories, skills and tasks that are not deleted | always |
+| What a run did step by step, what a judge was shown of it, the conversation of a worker and its notes in `workspace/scratch/` | 90 days after the run or its workflow has ended, and longer while a skill, a test case, a task or an open question needs it |
+| What a judge has said, and your marks | 180 days, as above |
+| Files that you or Kuang have sent, with the copy in `workspace/inbox/` | 90 days. A copy that you have changed stays |
+| Messages as they went to and came from a messenger | 90 days |
+| Deleted memories, skills and tasks | 30 days. After that nothing brings them back |
+
+Memories and skills belong to the server and not to an account. If you give `app.owner` another name, that account has all of them, which is what you want when you only change your own. Before somebody else becomes the owner, start with an empty data directory.
+
 ## Settings of a thread
 
 A thread can differ from the configuration. `/set` lists its settings, `/set inline_rounds 5` changes one, and `/set inline_rounds default` takes it back; the chat page has them under "Settings of this thread".
@@ -189,7 +242,7 @@ The files are kept in `files` in the data directory, so back that up together wi
 
 ## Matrix and Signal
 
-Kuang has an account of its own there, and you write to it as to a person. Each of your chats is a thread that you also find on the web; those of guests and groups are not shown there. Answers, reports, reminders and questions for approval come to the messenger; `/allow 38` and `/deny 38` answer a question, and `/stop` ends an answer, or drops a message with a file or a recording that Kuang is still reading. What arrives while the server is off is answered later, and what cannot be sent is tried for a day.
+Kuang has an account of its own there, and you write to it as to a person. Each of your chats is a thread that you also find on the web; those of guests and groups are not shown there. Answers, reports, reminders and questions for approval come to the messenger; `/allow 38` and `/deny 38` answer a question, and `/stop` ends an answer, or drops a message with a file or a recording that Kuang is still reading. A 👍 or 👎 at a message of Kuang rates its answer like `/good` and `/bad` until you take it away. In Matrix it counts without encryption too, also once you have verified Kuang, because clients do not encrypt reactions: whoever runs the homeserver could forge a rating, but nothing else. What arrives while the server is off is answered later, and what cannot be sent is tried for a day.
 
 - **You** are who is in `owners`. Only a chat that nobody else can read has your memories, tasks, files and commands.
 - **Guests** can chat, send images and voice messages, search the web and read web pages. They get none of your memories, skills or tasks, and approve nothing. What they use has no limit: each message is a run, a recording of up to 30 minutes is written down, and images of up to 25 MB are kept.

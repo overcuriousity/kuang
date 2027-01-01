@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM to_weigh WHERE loop = ? AND item = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "75911dc4801ec79c9113a05458f010b0e8e9850312adff29cd351633313f4712"
+}

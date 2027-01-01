@@ -1,0 +1,6 @@
+Did the item make the answer worse? The item is a note about the user that the assistant had before it when it answered. It did if the answer follows the note although the user has asked for something else, takes something for true that is not or no longer so because the note says it, or brings the note up where it has nothing to do with what was asked.
+
+Answer no if
+- the answer does not use the note
+- the note helps the answer, or does it no harm
+- the answer is wrong or incomplete for another reason, such as a call that failed

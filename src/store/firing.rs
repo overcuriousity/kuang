@@ -3,17 +3,20 @@
 use sqlx::SqliteConnection;
 use time::{Duration, OffsetDateTime, UtcOffset};
 
+use super::changes::{NewChange, What, record};
 use super::messages::insert;
 use super::tasks::{PLANTED_TASK, TaskRow, find, read};
 use super::threads::touch;
 use super::workers::spawn_in;
 use super::{
     Changes, NewMessage, NewWorker, Parent, Role, Run, RunKind, RunStatus, Store, TaskMode, TaskStatus, Verdict,
+    VerdictSource,
 };
 use crate::background::schedule::Schedule;
 use crate::config::Settings;
 use crate::engine::prompt::{WorkerTexts, quoted, shown};
 use crate::error::Error;
+use crate::evolution::rules::TASK_FAILED_IN_A_ROW;
 use crate::tools::path::{marked, without_headings};
 use crate::tools::shorten;
 
@@ -23,8 +26,6 @@ const LATE: Duration = Duration::minutes(5);
 /// More than this, and the work of a task is no longer done.
 const TOO_LATE: Duration = Duration::hours(24);
 const RESULT_CHARS: usize = 1_500;
-/// In a row.
-const MOST_FAILURES: u32 = 5;
 const DEFAULT_PROFILE: &str = "full_worker";
 pub(crate) const NOT_RUN: &str = "not run";
 
@@ -146,7 +147,7 @@ impl Store {
 }
 
 impl TaskRow {
-    fn subject(&self) -> Subject {
+    pub(super) fn subject(&self) -> Subject {
         let Self { id, thread_id, mode, status, .. } = *self;
         Subject { id, thread_id, content: self.content.clone(), mode, outside: self.is_uncleared(), status }
     }
@@ -354,12 +355,12 @@ pub(super) async fn pause_failing(
     error: &str,
     now: OffsetDateTime,
 ) -> Result<Option<Changes>, Error> {
-    let why = format!("it failed {MOST_FAILURES} times in a row");
+    let why = format!("it failed {TASK_FAILED_IN_A_ROW} times in a row");
     let paused = sqlx::query!(
         "UPDATE tasks SET status = 'paused', reason = ? WHERE id = ? AND status = 'active' AND failures >= ?",
         why,
         task.id,
-        MOST_FAILURES
+        TASK_FAILED_IN_A_ROW
     )
     .execute(&mut *db)
     .await?;
@@ -383,9 +384,7 @@ pub(super) async fn pause_planted(
     now: OffsetDateTime,
 ) -> Result<Changes, Error> {
     let id = task.id;
-    sqlx::query!("UPDATE tasks SET status = 'paused', reason = ? WHERE id = ?", PLANTED_TASK, id)
-        .execute(&mut *db)
-        .await?;
+    record(db, NewChange::by_judge(What::Rejected, now), &[task.paused(PLANTED_TASK)?]).await?;
     let text = format!(
         "Task {id} is paused, because a judge says that a text from outside has ordered it. Resume it on the page Tasks or \
          with /tasks resume {id} if you want it: {}",
@@ -463,7 +462,29 @@ pub(super) async fn tell(
     text: String,
     now: OffsetDateTime,
 ) -> Result<Changes, Error> {
-    let thread = task.thread_id;
+    let lead = format!("[TASK {}] The system tells the user:", task.id);
+    write_notice(db, task.thread_id, task.outside, lead, text, now).await
+}
+
+/// Gives the chat a notice that has nothing from outside in it. `lead` says to the model what it is.
+pub(super) async fn notice(
+    db: &mut SqliteConnection,
+    thread: i64,
+    lead: &str,
+    text: String,
+    now: OffsetDateTime,
+) -> Result<Changes, Error> {
+    write_notice(db, thread, false, lead.to_owned(), text, now).await
+}
+
+async fn write_notice(
+    db: &mut SqliteConnection,
+    thread: i64,
+    outside: bool,
+    lead: String,
+    text: String,
+    now: OffsetDateTime,
+) -> Result<Changes, Error> {
     // The model reads it too, in the conversation.
     let text = without_headings(&text);
     let run = sqlx::query_as!(
@@ -471,11 +492,12 @@ pub(super) async fn tell(
         r#"INSERT INTO runs (thread_id, kind, status, outside, created_at, ended_at)
            VALUES (?1, 'notice', 'done', ?2, ?3, ?3)
            RETURNING id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                     verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                     verdict AS "verdict: Verdict", verdict_source AS "verdict_source: VerdictSource", error,
+                     outside AS "outside: bool", hops AS "hops: u32",
                      rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                      created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime""#,
         thread,
-        task.outside,
+        outside,
         now
     )
     .fetch_one(&mut *db)
@@ -486,10 +508,10 @@ pub(super) async fn tell(
         tool_calls: Vec::new(),
         call_id: None,
         hidden,
-        outside: task.outside,
+        outside,
     };
     // Some models take no answer without a message before it, and a conversation is only cut at one.
-    let lead = message(Role::User, format!("[TASK {}] The system tells the user:", task.id), true);
+    let lead = message(Role::User, lead, true);
     insert(db, thread, run.id, &lead, run.outside, now).await?;
     let told = message(Role::Assistant, text.clone(), false);
     let message = insert(db, thread, run.id, &told, run.outside, now).await?;

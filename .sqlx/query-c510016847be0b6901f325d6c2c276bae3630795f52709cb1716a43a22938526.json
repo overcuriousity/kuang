@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE asked_runs SET done = 1, again_at = NULL WHERE (topic, run_id) IN (\n               SELECT a.topic, a.run_id FROM asked_runs a INDEXED BY asked_runs_open CROSS JOIN runs r ON r.id = a.run_id\n               WHERE a.topic IN ('follow_up','answered','used','caused','case') AND NOT a.done\n                 AND julianday(r.ended_at) <= julianday(IIF(a.topic = 'caused', ?, ?)) LIMIT ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "c510016847be0b6901f325d6c2c276bae3630795f52709cb1716a43a22938526"
+}

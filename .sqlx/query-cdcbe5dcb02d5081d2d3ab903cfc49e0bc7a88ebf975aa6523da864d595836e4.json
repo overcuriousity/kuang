@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"all!: u32\", COALESCE(SUM(r.verdict = 'met'), 0) AS \"well!: u32\"\n               FROM runs r INDEXED BY runs_by_end CROSS JOIN workers w ON w.run_id = r.id\n               JOIN workflows f ON f.id = w.workflow_id\n               WHERE r.verdict IN ('met','not_met','blocked') AND r.ended_at IS NOT NULL\n                 AND julianday(r.ended_at) >= julianday(?) AND r.kind <> 'nightly'\n                 AND w.parent_run IS NULL AND f.task_id IS NOT NULL\n                 AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)",
+  "describe": {
+    "columns": [
+      {
+        "name": "all!: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "well!: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "cdcbe5dcb02d5081d2d3ab903cfc49e0bc7a88ebf975aa6523da864d595836e4"
+}

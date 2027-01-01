@@ -1,0 +1,109 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.id AS \"id!\", a.change_id AS \"change!: i64\", a.created_at AS \"created_at: OffsetDateTime\", a.act,\n                  a.measured ->> 'good' AS \"good!: f64\", a.measured ->> 'bad' AS \"bad!: f64\",\n                  a.measured ->> 'good_without' AS \"good_without!: f64\", a.measured ->> 'bad_without' AS \"bad_without!: f64\",\n                  a.measured ->> 'since' AS \"since: OffsetDateTime\",\n                  (SELECT c.created_at FROM changed x JOIN changes c ON c.id = x.change_id\n                   WHERE x.kind = 'source' AND x.item = s.id AND c.id < a.change_id ORDER BY c.id DESC LIMIT 1)\n                    AS \"last?: OffsetDateTime\"\n           FROM stricter s JOIN acts a ON a.loop = 'sources' AND a.item = s.id\n           WHERE s.source = ? AND a.change_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = a.change_id)\n           ORDER BY a.id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "stricter",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "change!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "acts",
+            "name": "change_id"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "acts",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "act",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "acts",
+            "name": "act"
+          }
+        }
+      },
+      {
+        "name": "good!: f64",
+        "ordinal": 4,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "bad!: f64",
+        "ordinal": 5,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "good_without!: f64",
+        "ordinal": 6,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "bad_without!: f64",
+        "ordinal": 7,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "since: OffsetDateTime",
+        "ordinal": 8,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "last?: OffsetDateTime",
+        "ordinal": 9,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      true
+    ]
+  },
+  "hash": "2e812b832e51ef9c7d46e45e5defc74a5d803531749600927e612a4d109d8506"
+}

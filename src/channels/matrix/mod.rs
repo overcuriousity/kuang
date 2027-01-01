@@ -278,9 +278,15 @@ impl Inner {
         self.client()?.get_room(&id).ok_or_else(gone)
     }
 
-    async fn post(&self, room: &Room, transaction: String, content: RoomMessageEventContent) -> Result<(), SendError> {
+    /// Gives the event.
+    async fn post(
+        &self,
+        room: &Room,
+        transaction: String,
+        content: RoomMessageEventContent,
+    ) -> Result<Option<String>, SendError> {
         let sent = room.send(content).with_transaction_id(transaction.into()).await;
-        sent.map(|_| ()).map_err(|error| Trouble::of(&error).into())
+        sent.map(|sent| Some(sent.response.event_id.to_string())).map_err(|error| Trouble::of(&error).into())
     }
 }
 
@@ -419,7 +425,12 @@ impl Channel for Matrix {
     }
 
     /// The server knows the key and what is sent as the transaction, so a part that comes again is not shown twice.
-    fn send<'a>(&'a self, chat: &'a Chat, key: &'a str, what: Part<'a>) -> BoxFuture<'a, Result<(), SendError>> {
+    fn send<'a>(
+        &'a self,
+        chat: &'a Chat,
+        key: &'a str,
+        what: Part<'a>,
+    ) -> BoxFuture<'a, Result<Option<String>, SendError>> {
         async move {
             let markdown = match what {
                 Part::Text(markdown) => markdown,

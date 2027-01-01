@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE case_works SET case_id = ? WHERE case_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "8b98a4fba5ebdc17be17cd24742335ffc026cf12308c675e5aa53ab973b7a0a3"
+}

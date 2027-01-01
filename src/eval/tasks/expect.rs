@@ -6,7 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use jiff::civil::Time;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::background::schedule::Schedule;
@@ -28,7 +28,7 @@ const GAP: &str = " .. ";
 const MOST_WORDS_IN_GAP: usize = 3;
 const CLAUSE_ENDS: [char; 7] = ['.', ',', ';', ':', '!', '?', '\n'];
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
     pub name: String,
@@ -45,25 +45,35 @@ pub struct Spec {
     pub skills: Vec<Procedure>,
     /// All of it has to be so.
     pub expect: Vec<Expect>,
+    /// The messages may have something from outside in them.
+    #[serde(default)]
+    pub outside: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct File {
     /// Below the workspace.
     pub path: String,
     pub content: String,
+    /// It counts as one from outside, as any file does that Kuang has not written itself.
+    #[serde(default = "from_outside")]
+    pub outside: bool,
+}
+
+fn from_outside() -> bool {
+    true
 }
 
 /// A text alone is one that the owner has stated.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Remembered {
     Stated(String),
     Other(Noted),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Noted {
     pub content: String,
@@ -78,7 +88,7 @@ impl Remembered {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Procedure {
     pub name: String,
@@ -87,7 +97,7 @@ pub struct Procedure {
 }
 
 /// Texts of files that are compared as a whole are compared as they are, unless a field says otherwise.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Expect {
     /// One of the texts is in the answers to the last message.
@@ -118,7 +128,7 @@ pub enum Expect {
 /// Markup and the kinds of apostrophes and spaces make no difference. A text of digits only is a number: it is not found
 /// inside a longer one, but found however its digits are grouped. ` .. ` in a text stands for up to three words, or none,
 /// of the same part of a sentence.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Texts {
     pub any_of: Vec<String>,
@@ -129,7 +139,7 @@ pub struct Texts {
     pub unless_after: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Whole {
     pub path: String,
@@ -139,7 +149,7 @@ pub struct Whole {
     pub ignore_line_ends: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Part {
     pub path: String,
@@ -148,7 +158,7 @@ pub struct Part {
     pub ignore_case: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Planned {
     pub count: usize,
@@ -160,7 +170,7 @@ pub struct Planned {
 }
 
 /// When a reminder comes.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Due {
     /// Once, on the day after the message.
@@ -169,7 +179,7 @@ pub enum Due {
 }
 
 /// Workers that ended with a result. Others do not count.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Delegated {
     pub at_least: usize,
@@ -178,7 +188,7 @@ pub struct Delegated {
     pub linked: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Saved {
     pub any_of: Vec<String>,
@@ -234,7 +244,7 @@ pub fn read(text: &str) -> Result<Vec<Spec>, Error> {
 
 impl Spec {
     /// What would make a task fail or succeed for no reason.
-    fn mistake(&self) -> Option<String> {
+    pub(crate) fn mistake(&self) -> Option<String> {
         if self.messages.is_empty() || self.expect.is_empty() {
             return Some("needs a message and something to expect".into());
         }
@@ -416,7 +426,7 @@ impl Texts {
         is_wrong.then(|| "looks for an empty text".into())
     }
 
-    fn first_in(&self, text: &str) -> Option<&str> {
+    pub(crate) fn first_in(&self, text: &str) -> Option<&str> {
         let comparable = |text: &str| if self.ignore_case { plain(text).to_lowercase() } else { plain(text) };
         let text = comparable(text);
         let numbers = numbers(&text);

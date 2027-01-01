@@ -17,7 +17,8 @@ use kuang::channels::courier::Courier;
 use kuang::channels::inbox::Inbox;
 use kuang::channels::signal::{GROUP_LIMIT, START_LIMIT, Signal, SignalParts};
 use kuang::channels::{
-    Arrived, Author, Channel, ChannelName, ChannelParts, ChatKind, Media, MediaKind, Part, Quoted, SendError, State,
+    Arrived, Author, Channel, ChannelName, ChannelParts, ChatKind, Media, MediaKind, Part, Quoted, Reaction, SendError,
+    State,
 };
 use kuang::config::Settings;
 use kuang::service::Service;
@@ -135,14 +136,14 @@ fn alive(pid: u64) -> bool {
     fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| !line.is_empty())
 }
 
-fn never(result: Result<(), SendError>) -> String {
+fn never(result: Result<impl std::fmt::Debug, SendError>) -> String {
     match result {
         Err(SendError::Never(reason)) => reason,
         other => panic!("{other:?}"),
     }
 }
 
-fn later(result: Result<(), SendError>) -> (Option<Duration>, String) {
+fn later(result: Result<impl std::fmt::Debug, SendError>) -> (Option<Duration>, String) {
     match result {
         Err(SendError::Later { after, reason }) => (after, reason),
         other => panic!("{other:?}"),
@@ -296,7 +297,7 @@ impl World {
     }
 
     async fn send(&self, chat: &Chat, key: &str, text: &str) -> Result<(), SendError> {
-        self.signal().send(chat, key, Part::Text(text)).await
+        self.signal().send(chat, key, Part::Text(text)).await.map(|_| ())
     }
 }
 
@@ -619,7 +620,7 @@ async fn it_is_known_what_may_work_later_and_what_never_will() {
     assert!(
         outcome(refusal(-1, failed, &[failure("UNREGISTERED_FAILURE")]))
             .await
-            .is_err_and(|e| never(Err(e)).contains("no longer"))
+            .is_err_and(|e| never(Err::<(), _>(e)).contains("no longer"))
     );
     let reason = never(outcome(refusal(-1, &format!("The user {ALICE} is not registered."), &[])).await);
     assert!(reason.contains("no longer") && !reason.contains(ALICE), "{reason}");
@@ -1146,6 +1147,57 @@ async fn an_owner_whom_the_directory_first_knows_by_a_pni_is_not_dropped() {
     assert_eq!(left, BTreeSet::from(["attachments".into(), "tmp".into()]));
 }
 
+/// In a chat with one person and in a group, where nobody has to mention Kuang for it.
+#[tokio::test]
+async fn a_thumb_of_an_owner_whom_the_directory_first_knows_by_a_pni_waits_too() {
+    let w = with_a_pni().await;
+    let react = |at: i64, group: Value| {
+        let reaction =
+            json!({"emoji": "👍", "targetAuthorUuid": KUANG_ACI, "targetSentTimestamp": 5, "isRemove": false});
+        hidden(at, json!({"message": null, "reaction": reaction, "groupInfo": group}))
+    };
+    // Both chats are there and something is being sent to them, but nothing has shown the number and the ACI together.
+    w.say(&bob(SENT_AT, json!({"message": "\u{fffc} hi", "mentions": [mention(KUANG_ACI, 0)], "groupInfo": garden()})));
+    let of_bob = w.arrived(1).await.remove(0);
+    let (event, address, sender) = ("hers".to_owned(), format!("user:{ALICE_ACI}"), ALICE.to_owned());
+    let of_alice = Arrived { event, address, sender, kind: ChatKind::Owner, ..of_bob };
+    w.f.store.store.receive(ChannelName::Signal, &[of_alice], None).await.unwrap();
+    w.sql(
+        "INSERT INTO outbox (chat_id, kind, content, state, created_at)
+         SELECT id, 'reply', '{}', 'sending', '2027-01-01T00:00:00Z' FROM chats",
+    )
+    .await;
+    w.say(&react(SENT_AT + 1, Value::Null));
+    w.say(&react(SENT_AT + 2, garden()));
+    until(|| w.asked("getUserStatus").len() >= 2).await;
+    assert_eq!(w.saved().await.len(), 2);
+    directory(&w, ALICE_ACI);
+    let saved = w.arrived(4).await;
+    assert!(saved[2..].iter().all(|arrived| arrived.reaction == Some(Reaction::Given { to: "5".into(), up: true })));
+    assert_eq!((saved[2].kind, saved[3].kind), (ChatKind::Owner, ChatKind::Group));
+}
+
+#[tokio::test]
+async fn a_thumb_at_a_message_of_an_aci_that_may_be_kuang_waits_for_the_directory() {
+    let mut w = quiet().await;
+    w.write("numbers", &json!({KUANG: HER_PNI, ALICE: ALICE_ACI, BOB: BOB_ACI}).to_string());
+    w.start();
+    w.connected().await;
+    w.made_of(&[alice(SENT_AT, json!({"message": "one"}))]).await;
+    let before = w.saved().await.len();
+    w.sql(
+        "INSERT INTO outbox (chat_id, kind, content, state, created_at)
+         SELECT id, 'reply', '{}', 'sending', '2027-01-01T00:00:00Z' FROM chats",
+    )
+    .await;
+    let reaction = json!({"emoji": "👍", "targetAuthorUuid": KUANG_ACI, "targetSentTimestamp": 5, "isRemove": false});
+    w.say(&alice(SENT_AT + 1, json!({"message": null, "reaction": reaction})));
+    until(|| w.asked("getUserStatus").len() >= 2).await;
+    assert_eq!(w.saved().await.len(), before);
+    directory(&w, ALICE_ACI);
+    assert!(w.arrived(before + 1).await[before].reaction.is_some());
+}
+
 #[tokio::test]
 async fn who_stays_unknown_is_named_with_what_to_do() {
     let w = with_a_pni().await;
@@ -1557,4 +1609,59 @@ async fn what_waited_and_cannot_be_read_is_put_aside() {
     w.start();
     assert_eq!(texts(&w.arrived(1).await), ["one"]);
     assert_eq!(fs::read_to_string(w.data().join("signal").join(aside(&w).unwrap())).unwrap(), content);
+}
+
+#[tokio::test]
+async fn thumbs_and_their_removal_are_saved_as_of_the_message_that_they_are_at() {
+    let w = world().await;
+    let garden = |text: &str| {
+        json!({"message": format!("\u{fffc} {text}"), "mentions": [mention(KUANG_ACI, 0)],
+                                     "groupInfo": garden()})
+    };
+    w.made_of(&[alice(SENT_AT, garden("Hello"))]).await;
+    let mut sent = Vec::new();
+    for (at, (address, kind)) in w.chats().await.into_iter().enumerate() {
+        let known = "INSERT INTO outbox (chat_id, kind, content, state, created_at)
+                     SELECT id, 'reply', '{}', 'sending', '2027-01-01T00:00:00Z' FROM chats WHERE address = ? RETURNING id";
+        let parcel: i64 = sqlx::query_scalar(known).bind(&address).fetch_one(&w.f.store.pool).await.unwrap();
+        w.answer(&json!({"method": "send", "result": {"timestamp": 1_798_000_500_000_i64 + at as i64, "results": []}}));
+        let kind = if kind == "group" { ChatKind::Group } else { ChatKind::Owner };
+        let event = w.signal().send(&chat(&address, kind), &format!("k{at}"), Part::Text("Moss.")).await.unwrap();
+        assert!(w.f.store.store.sent_part(parcel, event.as_deref()).await.unwrap());
+        // Or a reaction at anything could be at what is on its way.
+        assert!(w.f.store.store.sent(parcel).await.unwrap());
+        sent.push((address, event.unwrap().parse::<i64>().unwrap()));
+    }
+    let to = |is_group: bool| sent.iter().find(|(address, _)| address.starts_with("group:") == is_group).unwrap().1;
+    let (home, group) = (to(false), to(true));
+    let react = |emoji: &str, author: &str, at: i64, is_remove: bool| {
+        json!({"message": null, "reaction": {"emoji": emoji, "targetAuthor": author, "targetAuthorNumber": null,
+               "targetAuthorUuid": author, "targetSentTimestamp": at, "isRemove": is_remove}})
+    };
+    let in_group = |mut data: Value| {
+        data["groupInfo"] = self::garden();
+        data
+    };
+    let made = w
+        .made_of(&[
+            alice(SENT_AT + 1, react("👍", KUANG_ACI, home, false)),
+            alice(SENT_AT + 2, react("👎🏿", KUANG_ACI, home, false)),
+            alice(SENT_AT + 3, react("👎🏿", KUANG_ACI, home, true)),
+            // Signal keeps one reaction of each person, so this one has taken the place of a thumb.
+            alice(SENT_AT + 4, react("🎉", KUANG_ACI, home, false)),
+            alice(SENT_AT + 5, react("👍", ALICE_ACI, home, false)),
+            alice(SENT_AT + 6, react("👍", KUANG_ACI, 77, false)),
+            bob(SENT_AT + 7, react("👍", KUANG_ACI, home, false)),
+            bob(SENT_AT + 8, in_group(react("👍", KUANG_ACI, group, false))),
+            alice(SENT_AT + 9, in_group(react("👍", KUANG_ACI, group, false))),
+            alice(SENT_AT + 10, json!({"message": null, "reaction": {"emoji": 7}})),
+        ])
+        .await;
+    let given = |to: i64, up| Reaction::Given { to: to.to_string(), up };
+    let taken = |to: i64| Reaction::Taken { to: to.to_string() };
+    let reactions: Vec<_> = made.iter().filter_map(|arrived| arrived.reaction.clone()).collect();
+    assert_eq!(reactions, [given(home, true), given(home, false), taken(home), taken(home), given(group, true)]);
+    assert_eq!(made.len(), reactions.len());
+    assert!(made.iter().all(|arrived| arrived.text.is_empty()));
+    assert_eq!((made[0].kind, made[4].kind), (ChatKind::Owner, ChatKind::Group));
 }

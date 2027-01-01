@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE nights SET done = json_set(COALESCE(done, '{}'), ?1, COALESCE(json_extract(done, ?1), 0) + ?2) WHERE day = ?3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "07daeb0852bfdb12091eab4c74fb197ffdcd9afb71142f41157a63889263d120"
+}

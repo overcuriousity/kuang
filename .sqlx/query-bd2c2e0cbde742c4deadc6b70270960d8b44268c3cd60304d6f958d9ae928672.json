@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT MIN(julianday(created_at)) AS \"oldest: f64\" FROM memories WHERE state = 'active' AND NOT stated",
+  "describe": {
+    "columns": [
+      {
+        "name": "oldest: f64",
+        "ordinal": 0,
+        "type_info": "Float",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "bd2c2e0cbde742c4deadc6b70270960d8b44268c3cd60304d6f958d9ae928672"
+}

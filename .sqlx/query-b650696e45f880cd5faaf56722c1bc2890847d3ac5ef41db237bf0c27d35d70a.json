@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT unchecked AS \"unchecked!: bool\" FROM runs WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "unchecked!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "unchecked"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b650696e45f880cd5faaf56722c1bc2890847d3ac5ef41db237bf0c27d35d70a"
+}

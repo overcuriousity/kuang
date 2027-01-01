@@ -16,7 +16,7 @@
     {%- endif %}
   </p>
   {%- else %}
-  <p class="oc-secondary">{% if skill.is_active %}No version is in use.{% else %}Deleted{% endif %}</p>
+  <p class="oc-secondary">{% if let Some(why) = skill.suspended %}{{ why }}{% else if skill.is_active %}No version is in use.{% else %}Deleted{% endif %}</p>
   {%- endif %}
   {%- if let Some((text, copy)) = documentation %}
   <section aria-labelledby="documentation">

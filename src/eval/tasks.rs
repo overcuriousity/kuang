@@ -181,6 +181,7 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
     let exe = std::env::current_exe()
         .map_err(|error| Error::Config(format!("The program file of Kuang cannot be found: {error}.")))?;
     let decision = settings.decision.as_ref().filter(|decision| decision.active).map(|one| one.model.clone());
+    bench::remove_stale();
     let mut bench = Bench::new(cfg, settings, config, exe)?;
     bench.limit = Duration::from_secs(options.seconds.into());
     bench.keep = options.keep;
@@ -202,7 +203,8 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
             break;
         }
         let measured = match bench.measure(&specs[*task], &variants[*variant], &stopping).await {
-            Ok(Outcome::Measured(measured)) => measured,
+            // Only a case is judged.
+            Ok(Outcome::Measured(measured) | Outcome::Judged(measured, _)) => measured,
             Ok(Outcome::Hopeless(why)) => {
                 ended_early = Some(why);
                 continue;

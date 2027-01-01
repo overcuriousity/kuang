@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO told_acts (run_id, last_act, created_at) VALUES (?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "2ab147d3f6a7e85dac7838bbc7df37a6d425f7785ee57fa95c8a4966696952ac"
+}

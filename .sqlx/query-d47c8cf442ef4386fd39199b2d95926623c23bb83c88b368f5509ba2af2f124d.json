@@ -1,0 +1,81 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH seen(run, since) AS MATERIALIZED (SELECT value ->> 0, value ->> 1 FROM json_each(?1)),\n             led(version, run) AS (\n               SELECT id, run_id FROM skill_versions WHERE run_id IS NOT NULL\n               UNION ALL SELECT d.version_id, r.run_id FROM drafts d CROSS JOIN draft_runs r ON r.draft_id = d.id\n               WHERE d.version_id IS NOT NULL\n               UNION ALL SELECT a.measured ->> 'to', j.value FROM acts a, json_each(a.measured, '$.failed') j\n               WHERE a.loop = 'skills' AND a.act = 'rewrite'\n               UNION ALL SELECT a.measured ->> 'to', a.measured ->> 'succeeded' FROM acts a\n               WHERE a.loop = 'skills' AND a.act = 'rewrite')\n           SELECT DISTINCT v.id AS \"id!\", s.name, v.source AS \"source: Source\", v.state AS \"state: VersionState\",\n                  v.outside AS \"outside: bool\", s.purged_at IS NOT NULL AS \"is_purged!: bool\"\n           FROM led l CROSS JOIN seen n ON n.run = l.run CROSS JOIN skill_versions v ON v.id = l.version\n           JOIN skills s ON s.id = v.skill_id\n           WHERE v.source <> 'owner' AND (?2 OR v.outside)\n             AND (n.since IS NULL OR julianday(v.created_at) >= julianday(n.since))\n           ORDER BY v.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "name",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "source: Source",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "name": "state: VersionState",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "is_purged!: bool",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d47c8cf442ef4386fd39199b2d95926623c23bb83c88b368f5509ba2af2f124d"
+}

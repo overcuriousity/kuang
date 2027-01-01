@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE asked_pairs SET failed = 1, failed_in = ?1, tries = tries + 1, done = tries + 1 >= ?2\n             WHERE one = ?3 AND other = ?4 AND failed_in IS NOT ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "e39ca65d462ce5f2ee76be00cdc4ad7c3ab4606985d74eaf5d60c253fa1f283a"
+}

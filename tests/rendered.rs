@@ -7,7 +7,7 @@ mod support;
 use std::time::Duration;
 
 use axum::http::header;
-use kuang::config::Permission;
+use kuang::config::{LeaveOut, Permission};
 use kuang::store::memories::{NewMemory, Source};
 use kuang::store::skills::{AddedVersion, NewVersion};
 use kuang::store::{
@@ -123,6 +123,7 @@ async fn every_rendered_page_passes_the_html_rules() {
         answer: CheckAnswer::Yes,
         judge: Some(Judged::Language),
         backend: Some("local".into()),
+        model: Some("m".into()),
         language_answer: Some(CheckAnswer::Yes),
         reason: Some("<i>".into()),
         decision_model: None,
@@ -147,7 +148,7 @@ async fn every_rendered_page_passes_the_html_rules() {
         };
         skill = added.skill.id;
     }
-    store.look_up(judged, &[1], &[skill]).await.unwrap();
+    store.look_up(judged, &[1], &[skill], LeaveOut::NOTHING).await.unwrap();
     store.read_skill(judged, "garden").await.unwrap().unwrap();
 
     let mut pages = vec![

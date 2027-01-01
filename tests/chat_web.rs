@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::Extension;
 use axum::http::{StatusCode, header};
 use kuang::config::{Permission, Settings};
-use kuang::store::{Origin, RunStatus};
+use kuang::store::{Origin, RunStatus, Store, Verdict, VerdictSource};
 use kuang::streams::Recheck;
 use oc_kit::config::OcConfig;
 use oc_kit::identity::users;
@@ -293,6 +293,28 @@ async fn declining_a_call_tells_the_model() {
     let (_, turn) = until_shown(&mut stream, "<p>Then not.</p>").await.pop().unwrap();
     assert!(turn.contains("oc-status--danger"), "{turn}");
     assert!(server.requests()[1].to_string().contains("The owner declined this call."));
+}
+
+#[tokio::test]
+async fn a_run_page_says_whose_word_the_verdict_is() {
+    let (a, server, thread) = chat().await;
+    server.reply(Reply::Text("At ten.".into()));
+    let run = run_in(&send(&a, thread, "When does it open?").await);
+    ended(&a, run).await;
+    let page = async || body(a.get(&format!("/runs/{run}")).await).await;
+    let store = Store::new(a.st.pool.clone());
+    assert!(!page().await.contains("Verdict"));
+    for (source, verdict, words) in [
+        (VerdictSource::Model, Verdict::NotMet, "Did not go well, by a judge"),
+        (VerdictSource::FollowUp, Verdict::Met, "Went well, by your next message"),
+        (VerdictSource::Code, Verdict::NotMet, "Did not go well, by a comparison"),
+        (VerdictSource::Owner, Verdict::Met, "Went well, by your own rating"),
+    ] {
+        let now = time::OffsetDateTime::now_utc();
+        store.judge_run(run, source, Some(verdict), None, None, now).await.unwrap();
+        let html = page().await;
+        assert!(html.contains("Verdict") && html.contains(words), "no {words} in {html}");
+    }
 }
 
 #[tokio::test]

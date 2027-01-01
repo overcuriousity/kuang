@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT leaves_out AS \"leaves_out: bool\" FROM runs WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "leaves_out: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "leaves_out"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f556dfdb5fc0673dd9d4290050aa2aaa69253d29d049b82ec906ad328c8d01b1"
+}

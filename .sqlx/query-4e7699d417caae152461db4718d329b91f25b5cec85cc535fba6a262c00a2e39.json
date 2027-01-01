@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM runs WHERE id = ? AND emptied_at IS NOT NULL) AS \"is_emptied!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_emptied!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4e7699d417caae152461db4718d329b91f25b5cec85cc535fba6a262c00a2e39"
+}

@@ -140,7 +140,7 @@ impl FakeChannel {
         }
     }
 
-    async fn send_one(&self, chat: &Chat, key: &str, what: Part<'_>) -> Result<(), SendError> {
+    async fn send_one(&self, chat: &Chat, key: &str, what: Part<'_>) -> Result<Option<String>, SendError> {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.twice_at_once |= inner.under_way.contains(&chat.address);
@@ -158,7 +158,7 @@ impl FakeChannel {
             Part::File { name, mime, bytes, caption } => format!("{name} {mime} {}: {caption}", bytes.len()),
         };
         inner.gone.push(Gone { address: chat.address.clone(), key: key.into(), text });
-        Ok(())
+        Ok(Some(format!("sent-{}", inner.gone.len())))
     }
 }
 
@@ -198,7 +198,12 @@ impl Channel for FakeChannel {
         async move { now.unwrap_or(Ok(chat.kind)) }.boxed()
     }
 
-    fn send<'a>(&'a self, chat: &'a Chat, key: &'a str, what: Part<'a>) -> BoxFuture<'a, Result<(), SendError>> {
+    fn send<'a>(
+        &'a self,
+        chat: &'a Chat,
+        key: &'a str,
+        what: Part<'a>,
+    ) -> BoxFuture<'a, Result<Option<String>, SendError>> {
         self.send_one(chat, key, what).boxed()
     }
 

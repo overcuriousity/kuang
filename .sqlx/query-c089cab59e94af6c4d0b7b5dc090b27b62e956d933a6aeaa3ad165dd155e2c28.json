@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM verdicts WHERE run_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "c089cab59e94af6c4d0b7b5dc090b27b62e956d933a6aeaa3ad165dd155e2c28"
+}

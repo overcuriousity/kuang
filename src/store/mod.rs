@@ -1,5 +1,8 @@
 //! All SQL lives here. Each change is saved before the engine acts on it.
 
+mod acts;
+mod asked;
+pub mod cases;
 pub mod changes;
 mod chats;
 mod checks;
@@ -7,45 +10,70 @@ mod clean_files;
 mod collect;
 pub mod decisions;
 pub mod drafts;
+mod effects;
+mod failing;
 mod files;
 mod firing;
 pub mod harvests;
 pub mod index;
+mod judges;
+mod keeping;
 mod measure;
 pub mod memories;
 mod messages;
+mod missed;
+mod nights;
+pub mod origins;
 mod outbox;
+pub mod overview;
+mod pairs;
+mod purged;
+mod reactions;
 mod received;
 mod runs;
 mod settings;
 mod settle;
 pub mod shown;
 pub mod skills;
+pub(crate) mod sources;
 mod tasks;
+mod telling;
+mod texts;
 mod threads;
 mod turns;
 mod types;
 mod unjudged;
+mod verdicts;
 mod workers;
 
 use std::sync::Arc;
 
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
+pub(crate) use asked::{Asking, Topic};
 pub use chats::{Chat, Due, KnownChat};
 pub use checks::*;
 pub use collect::Collected;
+pub(crate) use effects::Effect;
+pub(crate) use failing::{Blame, Drawn, Failing, Remedy, Useless, Way};
 pub use files::{KeptFile, NewFile};
 pub use firing::*;
+pub use judges::Moved;
+pub(crate) use judges::{Asked, Measuring};
 pub use measure::*;
 pub(crate) use messages::{answer, final_answer, first_answer_stands};
+pub(crate) use missed::{Cause, Missed, NewText, Next};
+pub(crate) use nights::Night;
 pub use outbox::{FailedParcel, Outgoing, ParcelKind};
 pub use received::{Heard, Received, Transcript};
 pub(crate) use received::{NOTHING_TO_STOP, Stopping};
 pub(crate) use runs::STOPPED_WHILE_RUNNING;
 pub use settings::*;
 pub use settle::*;
+pub use sources::Strictness;
+pub(crate) use tasks::text_before;
 pub use tasks::*;
+pub(crate) use texts::{Earlier, Led};
 pub use types::*;
 pub(crate) use unjudged::{Entry, Kinds};
 pub(crate) use workers::DEEPEST;
@@ -122,4 +150,9 @@ impl Store {
     async fn write(&self) -> Result<Transaction<'static, Sqlite>, Error> {
         Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
     }
+}
+
+/// `1 run`, `2 runs`
+pub(crate) fn counted(count: u32, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }

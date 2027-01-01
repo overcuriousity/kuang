@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO runs_to_index (run_id) SELECT run_id FROM verdicts v\n                 WHERE verdict = 'met' AND judge IS NOT NULL\n                   AND NOT EXISTS (SELECT 1 FROM judge_rates WHERE judge || ' ' || wording = v.judge)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "8f65f989e5d13a7832f05143738ce3b348c9208a4f52a1808cfd4d215d6e6c1e"
+}

@@ -58,7 +58,7 @@ pub struct Worker {
     pub extensions: u32,
     pub needs: Vec<i64>,
     pub not_before: Option<OffsetDateTime>,
-    /// Why the run has its verdict. Nothing when the owner has changed that.
+    /// Why the run has its verdict. Nothing when it is not that of the judge.
     pub reason: Option<String>,
 }
 
@@ -320,12 +320,17 @@ impl Store {
         };
         Ok(sqlx::query_as!(
             Known,
-            r#"SELECT w.run_id AS "worker!", w.objective, r.status AS "status: RunStatus", r.outside AS "outside: bool",
+            r#"WITH known(run) AS (
+                 SELECT w.run_id FROM workflows f CROSS JOIN workers w ON w.workflow_id = f.id
+                 WHERE f.thread_id = ?1 AND w.depth = 1
+                 UNION ALL SELECT run_id FROM workers WHERE parent_run = ?2)
+               SELECT w.run_id AS "worker!", w.objective, r.status AS "status: RunStatus", r.outside AS "outside: bool",
                       r.verdict AS "verdict: Verdict",
                       (SELECT reason FROM worker_reasons WHERE run_id = w.run_id) AS "reason?: String",
                       r.created_at AS "created_at: OffsetDateTime", r.ended_at AS "ended_at: OffsetDateTime"
-               FROM workers w JOIN runs r ON r.id = w.run_id JOIN workflows f ON f.id = w.workflow_id
-               WHERE ((f.thread_id = ?1 AND w.depth = 1) OR w.parent_run = ?2) AND NOT f.dropped ORDER BY w.run_id"#,
+               FROM known k CROSS JOIN workers w ON w.run_id = k.run
+               CROSS JOIN runs r ON r.id = w.run_id CROSS JOIN workflows f ON f.id = w.workflow_id
+               WHERE NOT f.dropped ORDER BY w.run_id"#,
             chat,
             parent
         )

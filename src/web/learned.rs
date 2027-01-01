@@ -1,4 +1,4 @@
-//! What the pages of memories and skills share: the log of changes with its ways back, and words for where something
+//! What the pages of memories, skills and tasks share: the log of changes with its ways back, and words for where something
 //! came from.
 
 use askama::Template;
@@ -12,11 +12,11 @@ use oc_kit::trash::UNDO_MS;
 use oc_kit::ui::{Html, HxAttrs, Icon, Select};
 
 use super::turn::visible;
-use super::{Ctx, Id, memories, owners_only, skills};
+use super::{Ctx, Id, checks, memories, owners_only, skills, tasks};
 use crate::engine::prompt::shown;
 use crate::service::learned::{Logged, MergeBehind, Touched};
 use crate::state::AppState;
-use crate::store::changes::{Area, Change, Source, Undone, What};
+use crate::store::changes::{Area, Change, Kind, Source, Undone, What};
 use crate::store::memories::Memory;
 use crate::tools::path::one_line;
 
@@ -72,14 +72,17 @@ struct ChangeView {
     undone_by: Option<i64>,
     /// The later change that has to be undone first, and where it stands.
     later: Option<(i64, String)>,
+    is_gone: bool,
     items: Vec<ItemView>,
 }
 
 struct ItemView {
-    /// Where it stands.
-    place: String,
+    /// Where it stands. Nothing for what was deleted for good.
+    place: Option<String>,
     name: String,
     text: Html,
+    /// What it said before, of a task that says something else now.
+    before: Option<Html>,
     /// Of one that may have text from outside in it: where it was written, and the run in which, unless the change names
     /// that one already.
     outside: Option<(&'static str, Option<i64>)>,
@@ -89,11 +92,13 @@ fn address(area: Area) -> &'static str {
     match area {
         Area::Memories => "/memories",
         Area::Skills => "/skills",
+        Area::Tasks => "/tasks",
+        Area::Checks => "/checks",
     }
 }
 
 /// Where a change stands, with those before it below.
-fn place_of(area: Area, change: i64) -> String {
+pub(super) fn place_of(area: Area, change: i64) -> String {
     format!("{}?changes={change}#change-{change}", address(area))
 }
 
@@ -105,20 +110,25 @@ pub(super) async fn log(st: &AppState, ctx: &Ctx, area: Area, from: Option<i64>)
         .last()
         .filter(|_| older)
         .map(|last| format!("{}?changes={}#changes", address(area), last.change.id - 1));
-    let view = |Logged { change, items, later, .. }: Logged| ChangeView {
-        id: change.id,
-        what: match change.undoes {
-            Some(undone) => format!("Change {undone} undone by {}", who(change.by)),
-            None if change.by == Source::Update && change.what == What::Approved => {
-                "Put in use by the update".to_owned()
-            }
-            None => format!("{} by {}", verb(change.what), who(change.by)),
-        },
-        created: shown(change.created_at, &st.settings.timezone, "%Y-%m-%d %H:%M"),
-        run: change.run_id,
-        undone_by: change.undone_by,
-        later: later.map(|later| (later, place_of(area, later))),
-        items: touched(items, change.run_id),
+    let view = |logged: Logged| {
+        let is_gone = logged.is_gone();
+        let Logged { change, items, later, .. } = logged;
+        ChangeView {
+            id: change.id,
+            what: match change.undoes {
+                Some(undone) => format!("Change {undone} undone by {}", who(change.by)),
+                None if change.by == Source::Update && change.what == What::Approved => {
+                    "Put in use by the update".to_owned()
+                }
+                None => format!("{} by {}", done_by(&change), who(change.by)),
+            },
+            created: shown(change.created_at, &st.settings.timezone, "%Y-%m-%d %H:%M"),
+            run: change.run_id,
+            undone_by: change.undone_by,
+            later: later.map(|later| (later, place_of(area, later))),
+            is_gone,
+            items: touched(items, change.run_id),
+        }
     };
     let changes = changes.into_iter().map(view).collect();
     Ok(Html::render(&Log { changes, newest: from.map(|_| address(area)), older }))
@@ -130,30 +140,73 @@ fn touched(items: Vec<Touched>, by: Option<i64>) -> Vec<ItemView> {
         outside.then(|| (origin(source), run.filter(|run| Some(*run) != by)))
     };
     let view = |item: Touched| match item {
+        Touched::Task(task, before) => {
+            let work = visible(&one_line(task.prompt.as_ref().unwrap_or(&task.content)));
+            ItemView {
+                place: Some(format!("/tasks#task-{}", task.id)),
+                name: format!("Task {}", task.id),
+                text: work,
+                before: before.map(|before| visible(&one_line(&before))),
+                outside: task.outside.then(|| ("Its text", task.prompt_run.or(task.content_run))),
+            }
+        }
+        Touched::Source(strictness) => ItemView {
+            place: Some("/memories".to_owned()),
+            name: "How strict saving is".to_owned(),
+            text: visible(&strictness.told()),
+            before: None,
+            outside: None,
+        },
+        Touched::Threshold(moved) => ItemView {
+            place: Some("/checks".to_owned()),
+            name: "What counts as yes".to_owned(),
+            text: visible(&moved.told()),
+            before: None,
+            outside: None,
+        },
+        Touched::Gone(kind, item) => ItemView {
+            place: None,
+            name: gone(kind, item),
+            text: visible("Deleted for good"),
+            before: None,
+            outside: None,
+        },
         Touched::Memory(memory) => ItemView {
-            place: memories::place_of(memory.id),
+            place: Some(memories::place_of(memory.id)),
             name: format!("Memory {}", memory.id),
             text: visible(&one_line(&memory.content)),
+            before: None,
             outside: mark(memory.outside, memory.source, memory.run_id),
         },
         Touched::Skill(skill) => ItemView {
-            place: format!("/skills/{}", skill.name),
+            place: Some(format!("/skills/{}", skill.name)),
             name: format!("Skill {}", skill.name),
             text: Html::default(),
+            before: None,
             // The version beside it says so itself.
             outside: skill
                 .current
                 .filter(|_| !has_version)
-                .and_then(|version| mark(version.outside, version.source, version.run_id)),
+                .and_then(|version| mark(version.outside, version.author(), version.run_id)),
         },
         Touched::Version(name, version) => ItemView {
-            place: format!("/skills/{name}#version-{}", version.id),
+            place: Some(format!("/skills/{name}#version-{}", version.id)),
             name: format!("Version {} of {name}", version.version),
             text: visible(&one_line(&version.summary)),
-            outside: mark(version.outside, version.source, version.run_id),
+            before: None,
+            outside: mark(version.outside, version.author(), version.run_id),
         },
     };
     items.into_iter().map(view).collect()
+}
+
+/// The numbers of skills and their versions stand nowhere else.
+fn gone(kind: Kind, item: i64) -> String {
+    match kind {
+        Kind::Memory => format!("Memory {item}"),
+        Kind::Task => format!("Task {item}"),
+        Kind::Skill | Kind::Version | Kind::Source | Kind::Threshold => "A skill".to_owned(),
+    }
 }
 
 fn verb(what: What) -> &'static str {
@@ -170,6 +223,19 @@ fn verb(what: What) -> &'static str {
     }
 }
 
+/// As [`verb`], with the words for what only a judge or a loop does.
+fn done_by(change: &Change) -> &'static str {
+    match (change.what, change.area()) {
+        (What::Merged, _) if change.is_contradiction => "Contradiction resolved",
+        (What::Rejected, Area::Tasks) => "Paused",
+        (What::Edited, Area::Tasks) => "Rewritten",
+        (What::Rejected, Area::Skills) if change.by == Source::Regulator => "Suspended",
+        (What::Added | What::Edited, Area::Skills) if change.by == Source::Regulator => "Rewritten",
+        (What::Deleted, _) if change.by == Source::Regulator => "Retired",
+        (what, _) => verb(what),
+    }
+}
+
 fn who(by: Source) -> &'static str {
     match by {
         Source::Owner => "you",
@@ -179,6 +245,7 @@ fn who(by: Source) -> &'static str {
         Source::Import => "an import",
         Source::Update => "the update",
         Source::Judge => "a judge",
+        Source::Regulator => "Kuang, by how its runs went",
     }
 }
 
@@ -195,6 +262,7 @@ pub(super) fn origin(source: Source) -> &'static str {
         Source::Import => "Imported",
         Source::Update => "From the update",
         Source::Judge => "From a judge",
+        Source::Regulator => "Rewritten by Kuang after failures",
     }
 }
 
@@ -204,11 +272,11 @@ pub(super) fn origin(source: Source) -> &'static str {
     source = "<div class=\"oc-notice oc-notice--success\" role=\"status\"\
               {% if merge.is_none() %} data-oc-autohide=\"{{ UNDO_MS }}\"{% endif %}>\
               {{ Icon::Success }}<span class=\"oc-notice__text\">{{ text }}\
-              {% if let Some((memory, others)) = merge %}{% if !ended %}.{% endif %} Memory {{ memory }} had taken the place of {{ others }}.{% endif %}</span>\
+              {% if let Some(merge) = merge %}{% if !ended %}.{% endif %} {{ merge.told }}.{% endif %}</span>\
               {% if can_undo %}<form method=\"post\" action=\"/changes/{{ id }}/undo\">\
               <button type=\"submit\" class=\"oc-btn\">Undo</button></form>{% endif %}\
-              {% if merge.is_some() %}<form method=\"post\" action=\"/changes/{{ id }}/merge\">\
-              <button type=\"submit\" class=\"oc-btn\">Undo the merge instead</button></form>{% endif %}</div>\n",
+              {% if let Some(merge) = merge %}<form method=\"post\" action=\"/changes/{{ id }}/merge\">\
+              <button type=\"submit\" class=\"oc-btn\">{{ merge.way_back }}</button></form>{% endif %}</div>\n",
     ext = "html"
 )]
 struct Done {
@@ -217,8 +285,23 @@ struct Done {
     /// With the full stop of a memory that is quoted in it.
     ended: bool,
     can_undo: bool,
-    /// The memory that this has put out of use, and those that a merge had put out of use for it.
-    merge: Option<(i64, String)>,
+    /// Of the memory that this has put out of use.
+    merge: Option<Before>,
+}
+
+/// Another change had put others out of use for a memory.
+struct Before {
+    told: String,
+    /// Undoes both.
+    way_back: &'static str,
+}
+
+impl From<MergeBehind> for Before {
+    fn from(MergeBehind { memory, instead_of, is_contradiction, .. }: MergeBehind) -> Self {
+        let others = others(&instead_of, is_contradiction);
+        let way_back = if is_contradiction { "Bring both back" } else { "Undo the merge instead" };
+        Self { told: format!("Memory {memory} had taken the place of {others}"), way_back }
+    }
 }
 
 /// Nothing for a change that was undone since, or that never was.
@@ -227,6 +310,7 @@ pub(super) async fn done(st: &AppState, ctx: &Ctx, change: i64) -> Result<Html, 
         Err(OcError::NotFound) => return Ok(Html::default()),
         logged => logged?,
     };
+    let is_gone = logged.is_gone();
     let Logged { change, items, later, merge } = logged;
     if change.undone_by.is_some() {
         return Ok(Html::default());
@@ -236,15 +320,15 @@ pub(super) async fn done(st: &AppState, ctx: &Ctx, change: i64) -> Result<Html, 
         None => told(&change, &items),
     };
     // Undoing that would only be the thing itself again, and the log offers it.
-    let can_undo = change.undoes.is_none() && later.is_none();
-    let merge =
-        merge.filter(|_| later.is_none()).map(|MergeBehind { memory, instead_of, .. }| (memory, others(&instead_of)));
+    let can_undo = change.undoes.is_none() && later.is_none() && !is_gone;
+    let merge = merge.filter(|_| later.is_none()).map(Before::from);
     Ok(Html::render(&Done { id: change.id, ended: text.ends_with(".'"), text: visible(&text), can_undo, merge }))
 }
 
 /// `memory 3, which is not in use either`
-fn others(memories: &[i64]) -> String {
+fn others(memories: &[i64], is_contradiction: bool) -> String {
     match memories {
+        [one] if is_contradiction => format!("memory {one}, which contradicts it and is not in use either"),
         [one] => format!("memory {one}, which is not in use either"),
         many => {
             let many: Vec<String> = many.iter().map(|id| format!("memory {id}")).collect();
@@ -330,12 +414,22 @@ async fn after_undo(
             let before = format!("Change {change} cannot be undone yet, because of the later ");
             (StatusCode::CONFLICT, Refused { before, link, after: ". Undo that one first." })
         }
+        Ok(Undone::TaskChanged(task)) => {
+            let sentence = format!("Change {change} cannot be undone, because task {task} was changed since.");
+            (StatusCode::CONFLICT, sentence.into())
+        }
+        Ok(Undone::Gone) => {
+            let sentence = format!("What change {change} was about was deleted for good, so it cannot be undone.");
+            (StatusCode::CONFLICT, sentence.into())
+        }
         Ok(Undone::NotUndoable) => (StatusCode::CONFLICT, format!("Change {change} is undone already.").into()),
         Err(error) => refusal(error).map(|(status, sentence)| (status, sentence.into()))?,
     };
     match area_of(st, ctx, change).await? {
         Area::Memories => memories::refused(st, ctx, status, refused).await,
         Area::Skills => skills::refused(st, ctx, status, refused).await,
+        Area::Tasks => tasks::refused(st, ctx, status, refused).await,
+        Area::Checks => checks::refused(st, ctx, status, refused).await,
     }
 }
 

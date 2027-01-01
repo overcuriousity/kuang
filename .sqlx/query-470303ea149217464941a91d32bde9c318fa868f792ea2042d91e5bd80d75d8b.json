@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM chats c WHERE c.channel = ? AND c.address = ? AND c.kind = ?\n                     AND (EXISTS (SELECT 1 FROM sent_parts s WHERE s.chat_id = c.id AND s.event = ?)\n                          OR EXISTS (SELECT 1 FROM outbox o WHERE o.chat_id = c.id AND o.state IN ('waiting','sending')\n                                       AND (o.state = 'sending' OR o.tries > 0)))) AS \"is_there!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_there!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "470303ea149217464941a91d32bde9c318fa868f792ea2042d91e5bd80d75d8b"
+}

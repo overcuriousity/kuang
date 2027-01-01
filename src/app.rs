@@ -21,6 +21,7 @@ use crate::config::{APP, Settings, secrets};
 use crate::engine::prompt::Prompts;
 use crate::engine::{Engine, EngineParts, Runner};
 use crate::error::Error;
+use crate::evolution::night::Nights;
 use crate::files::Files;
 use crate::llm::transcribe::Transcriber;
 use crate::llm::{DecisionClient, NamedBackend, Pool};
@@ -45,6 +46,9 @@ struct Assets;
 /// For the routes under a thread. A `/compact` is answered only once the model has, and a model server is given up
 /// after five minutes.
 const THREADS_TIMEOUT: Duration = Duration::from_secs(330);
+
+/// For `/api/v1/night`, which is answered after 2 hours at the latest.
+const NIGHT_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60 + 60);
 
 /// How many events a page or a client may fall behind.
 const EVENTS: usize = 1024;
@@ -111,6 +115,8 @@ pub fn service(
         context: settings.context.clone(),
         memory: settings.memory.clone(),
         skills: settings.skills.clone(),
+        evolution: settings.evolution.clone(),
+        leave_out: settings.left_out(),
         search,
         events,
         redactor: redactor.clone(),
@@ -135,6 +141,7 @@ pub fn service(
         decider,
         redactor,
         shell,
+        nights: Nights::default(),
         supervised,
     }))
 }
@@ -168,8 +175,9 @@ pub async fn build(
         .merge(assets_router);
     let limits = Limits { body_bytes: 1024 * 1024, ..Limits::default() };
     let threads = Limits { timeout: THREADS_TIMEOUT, ..limits.clone() };
+    let night = Limits { timeout: NIGHT_TIMEOUT, ..limits.clone() };
     // The kit matches by the start of the path, so the thread's id cannot be left open to name one route.
-    let overrides = vec![("/api/v1/threads", threads.clone()), ("/threads", threads)];
+    let overrides = vec![("/api/v1/threads", threads.clone()), ("/threads", threads), ("/api/v1/night", night)];
     let limits = Limits { overrides, ..limits };
     // Outermost, so that what the security layers refuse has a sentence too.
     let app = secure(app, &dep, &cfg.trusted_proxies, limits).layer(axum::middleware::from_fn(api::worded_refusals));

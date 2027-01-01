@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT outbox_id FROM sent_parts WHERE chat_id = ? AND event = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "outbox_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "sent_parts",
+            "name": "outbox_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c0d3be5352664ffe3e96c4dcd2963073f005d05269f1f2187758226bc52fff23"
+}

@@ -1,16 +1,18 @@
 //! What happens to an answer before its run ends: whether it claims what did not happen, whether it was given before,
 //! whether that of a worker reaches the objective, and the one correction that can follow.
 
+use std::borrow::Cow;
 use std::time::Instant;
 
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::checks::{Facts, Judgement, correction, evidence, is_alike, is_repeated, under_way};
+use crate::checks::{Evidence, Facts, Judgement, Judges, correction, evidence, is_alike, is_repeated, under_way};
 use crate::engine::advance::{Advance, CANCELLED, Engine, EngineParts};
 use crate::engine::answer::hidden;
 use crate::engine::scope::Scope;
 use crate::error::Error;
+use crate::memory::asking;
 use crate::store::{
     Asker, CheckAnswer, Conversation, Message, NewCheck, Question, Role, Run, RunKind, RunStatus, StepEnd, StepKind,
     StepStatus, TaskFilter, Usage, Verdict, final_answer,
@@ -21,6 +23,8 @@ use crate::tools::path::Event;
 const NO_VERDICT: &str = "No judge gave a usable answer.";
 /// What the output of a step says of an answer that was given before, beside what its checks have found.
 pub(crate) const REPEATED_FINDING: &str = "repeated";
+/// The same where nothing was in doubt.
+const ONLY_ASKED: &str = "A judge was only asked whether the answer does what was asked for.";
 /// How many answers of the thread one is compared with.
 const EARLIER_ANSWERS: usize = 5;
 
@@ -78,10 +82,15 @@ impl Engine {
         }
         let Some(facts) = self.facts(run, scope, conversation).await? else { return Ok(false) };
         let questions = Question::open(&facts);
+        // Only in a request that is made anyway or costs little. The librarian asks a language model later.
+        let is_asked =
+            parts.evolution.enabled && parts.judges.has_active_decision() && run.kind == RunKind::Chat && scope.owner;
+        let asks = is_asked && !facts.answer.trim().is_empty() && was_asked(run, conversation);
+        let beside: &[Question] = if asks { &[Question::Answered] } else { &[] };
         let may_correct = parts.checks.correct && !store.corrected(run.id).await?;
         // Nothing but a correction would follow.
         let repeated = may_correct && repeats(run, &facts, conversation);
-        if questions.is_empty() && !repeated {
+        if questions.is_empty() && beside.is_empty() && !repeated {
             return Ok(false);
         }
 
@@ -94,7 +103,7 @@ impl Engine {
         let judged = tokio::select! {
             biased;
             () = cancel.cancelled() => None,
-            judged = parts.judges.judge(&evidence, &questions, &judging) => Some(judged),
+            judged = parts.judges.judge_beside(&evidence, &questions, beside, &judging) => Some(judged),
         };
         let mut end = StepEnd {
             status: StepStatus::Failed,
@@ -104,12 +113,18 @@ impl Engine {
             outside: false,
             elapsed: began.elapsed(),
         };
-        let Some(Judgement { checks, usage, backend }) = judged else {
+        let Some(Judgement { checks, usage, backend, .. }) = judged else {
             store.end_step(step.id, end, Vec::new()).await?;
             return Ok(false);
         };
         end.status = StepStatus::Done;
+        // It is no reason for a correction, and nobody is told of it.
+        let (answered, checks): (Vec<_>, Vec<_>) =
+            checks.into_iter().partition(|check| check.question == Question::Answered);
         end.output = findings(&checks, repeated);
+        if end.output.is_empty() {
+            end.output = ONLY_ASKED.to_owned();
+        }
         (end.usage, end.backend) = (usage, backend);
 
         // Read now, because the start of the step can have set it.
@@ -135,10 +150,31 @@ impl Engine {
             Some((verdict, reason))
         });
         let corrects = told.is_some();
+        let checks = checks.into_iter().chain(answered).collect();
         if store.end_check(step.id, end, checks, verdict, told).await? && (corrects || !flagged.is_empty()) {
             self.send(run, Event::Checked { message, questions: flagged });
         }
         Ok(true)
+    }
+
+    /// Asks one question about a run that has ended.
+    pub(crate) async fn judge(&self, evidence: &Evidence, question: Question) -> Judgement {
+        self.parts.judges.judge(evidence, &[question], &self.judging().backends).await
+    }
+
+    pub(crate) fn judges(&self) -> &Judges {
+        &self.parts.judges
+    }
+
+    /// Finds out whether the judges of [`Self::judge`] are there.
+    pub(crate) fn judging(&self) -> asking::Asker<'_> {
+        let EngineParts { judging, base, redactor, .. } = &self.parts;
+        let backends = if judging.is_empty() { base } else { judging };
+        asking::Asker {
+            backends: Cow::Borrowed(backends),
+            redactor,
+            too_long: "The evidence is too long for the judge.",
+        }
     }
 
     async fn facts(&self, run: &Run, scope: &Scope, conversation: &Conversation) -> Result<Option<Facts>, Error> {
@@ -156,6 +192,11 @@ impl Engine {
         };
         Ok(Facts::new(run, tools, &steps, conversation, under_way))
     }
+}
+
+/// Whether the user has sent a message for this run. Nobody has asked for an answer to a report.
+fn was_asked(run: &Run, conversation: &Conversation) -> bool {
+    conversation.messages.iter().any(|m| m.run_id == run.id && m.role == Role::User && !m.hidden)
 }
 
 /// Whether the answer was given before although something else was asked. After a report nobody has asked, and the

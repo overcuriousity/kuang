@@ -11,7 +11,7 @@ use kuang::background::schedule::Schedule;
 use kuang::channels::courier::Courier;
 use kuang::channels::inbox::Inbox;
 use kuang::channels::{
-    Arrived, Author, ChannelName, ChannelParts, ChatKind, Media, MediaKind, Quoted, SendError, State,
+    Arrived, Author, ChannelName, ChannelParts, ChatKind, Media, MediaKind, Quoted, Reaction, SendError, State,
 };
 use kuang::config::{Permission, Settings};
 use kuang::service::Service;
@@ -115,6 +115,7 @@ fn from(address: &str, event: &str, text: &str) -> Arrived {
         quoted: None,
         forwarded: false,
         media: Vec::new(),
+        reaction: None,
         sent_at: now(),
     }
 }
@@ -885,6 +886,8 @@ async fn a_stop_ends_a_compaction_that_is_under_way() {
         w.arrive(vec![from(OWN, event, text)]).await;
         w.channel.told(OWN, event.parse().unwrap()).await;
     }
+    // An answer can go out before its run has ended, and until then nothing is shortened.
+    w.rests().await;
     w.f.server.reply(Reply::Slow(Duration::from_secs(60)));
     w.arrive(vec![from(OWN, "3", "/compact"), from(OWN, "4", "/tasks")]).await;
     until(|| w.f.server.requests().len() == 3).await;
@@ -1088,7 +1091,7 @@ async fn what_was_being_sent_at_a_kill_is_sent_again_from_the_part_that_was_not_
     let mut w = quiet(|_| {}).await;
     let long = format!("{}\n\n{}", "a".repeat(5000), "b".repeat(5000));
     w.replies(OWN, &[&long]).await;
-    assert!(w.store().begin_send(1).await.unwrap() && w.store().sent_part(1).await.unwrap());
+    assert!(w.store().begin_send(1).await.unwrap() && w.store().sent_part(1, None).await.unwrap());
     w.courier_only();
     w.channel.told(OWN, 1).await;
     let gone = Gone { address: OWN.into(), key: "kuang-1-1".into(), text: "b".repeat(5000) };
@@ -1213,9 +1216,339 @@ async fn a_file_that_had_gone_before_a_kill_is_not_sent_again() {
     let (first, second) = ("a".repeat(5000), "b".repeat(5000));
     support::sent_file(w.store(), run.id, "c1", &format!("{first}\n\n{second}"), saved).await;
     w.store().collect(now(), None).await.unwrap();
-    assert!(w.store().begin_send(1).await.unwrap() && w.store().sent_part(1).await.unwrap());
+    assert!(w.store().begin_send(1).await.unwrap() && w.store().sent_part(1, None).await.unwrap());
     w.courier_only();
     w.channel.told(OWN, 1).await;
     w.until("SELECT COUNT(*) FROM outbox WHERE state = 'sent' AND part = 2").await;
     assert_eq!(w.channel.gone(), [Gone { address: OWN.into(), key: "kuang-1-1".into(), text: second }]);
+}
+
+/// A thumb of whoever writes in this chat. The stand-in for the messenger calls what it sends `sent-1`, `sent-2` and so on.
+fn thumb(address: &str, event: &str, to: &str, up: bool) -> Arrived {
+    Arrived { reaction: Some(Reaction::Given { to: to.into(), up }), ..from(address, event, "") }
+}
+
+fn taken(address: &str, event: &str, to: &str) -> Arrived {
+    Arrived { reaction: Some(Reaction::Taken { to: to.into() }), ..from(address, event, "") }
+}
+
+fn undone(address: &str, event: &str, reaction: &str) -> Arrived {
+    Arrived { reaction: Some(Reaction::Undone { event: reaction.into() }), ..from(address, event, "") }
+}
+
+impl World {
+    async fn asks(&self, address: &str, event: &str, answer: &str) {
+        self.says(answer);
+        self.arrive(vec![from(address, event, "What grows there?")]).await;
+        self.rests().await;
+    }
+
+    /// Until nothing is left to do for any chat.
+    async fn rests(&self) {
+        self.until(
+            "SELECT NOT EXISTS (SELECT 1 FROM received WHERE state = 'new')
+               AND NOT EXISTS (SELECT 1 FROM runs WHERE status IN ('queued','running'))
+               AND NOT EXISTS (SELECT 1 FROM outbox WHERE state IN ('waiting','sending'))
+               AND NOT EXISTS (SELECT 1 FROM messages m JOIN runs r ON r.id = m.run_id
+                               WHERE m.role = 'assistant' AND m.tool_calls IS NULL AND NOT m.hidden
+                                 AND r.kind <> 'worker' AND m.id NOT IN (SELECT item FROM outbox WHERE item IS NOT NULL))",
+        )
+        .await;
+    }
+
+    async fn reacts(&self, reaction: Arrived) -> Vec<String> {
+        self.arrive(vec![reaction]).await;
+        self.rests().await;
+        self.verdicts().await
+    }
+
+    /// Of each run, with who has said it.
+    async fn verdicts(&self) -> Vec<String> {
+        let sql = "SELECT verdict || COALESCE(' ' || verdict_source, '') FROM runs ORDER BY id";
+        sqlx::query_scalar(sql).fetch_all(&self.f.store.pool).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_thumb_is_what_the_owner_says_of_the_answer_that_it_is_at() {
+    let w = world().await;
+    w.asks(OWN, "1", "Moss.").await;
+    w.asks(OWN, "2", "Fern.").await;
+    assert_eq!(w.reacts(thumb(OWN, "3", "sent-1", true)).await, ["met owner", "unknown"]);
+    assert_eq!(w.reacts(thumb(OWN, "4", "sent-1", false)).await, ["not_met owner", "unknown"]);
+    assert_eq!(w.reacts(taken(OWN, "5", "sent-1")).await, ["unknown", "unknown"]);
+    // Nobody is answered, and no reaction is marked as read.
+    assert_eq!(w.channel.texts(OWN), ["Moss.", "Fern."]);
+    assert_eq!(w.channel.receipts().len(), 2);
+    assert_eq!((w.count("runs").await, w.f.server.requests().len()), (2, 2));
+}
+
+#[tokio::test]
+async fn of_several_thumbs_the_newest_that_is_left_counts() {
+    let w = world().await;
+    w.asks(OWN, "1", "Moss.").await;
+    w.reacts(thumb(OWN, "up", "sent-1", true)).await;
+    assert_eq!(w.reacts(thumb(OWN, "down", "sent-1", false)).await, ["not_met owner"]);
+    assert_eq!(w.reacts(undone(OWN, "2", "up")).await, ["not_met owner"]);
+    assert_eq!(w.reacts(thumb(OWN, "up again", "sent-1", true)).await, ["met owner"]);
+    assert_eq!(w.reacts(undone(OWN, "3", "up again")).await, ["not_met owner"]);
+    assert_eq!(w.reacts(undone(OWN, "4", "down")).await, ["unknown"]);
+}
+
+#[tokio::test]
+async fn a_thumb_that_goes_takes_no_later_word_of_the_owner_with_it() {
+    let w = world().await;
+    w.asks(OWN, "1", "Moss.").await;
+    w.reacts(thumb(OWN, "2", "sent-1", true)).await;
+    w.arrive(vec![from(OWN, "3", "/bad")]).await;
+    w.rests().await;
+    assert_eq!(w.reacts(undone(OWN, "4", "2")).await, ["not_met owner"]);
+    assert_eq!(w.reacts(taken(OWN, "5", "sent-1")).await, ["not_met owner"]);
+    // The messenger gives it again, as after a kill.
+    assert_eq!(w.reacts(thumb(OWN, "2", "sent-1", true)).await, ["not_met owner"]);
+}
+
+#[tokio::test]
+async fn only_the_thumb_of_the_owner_at_a_message_of_kuang_counts() {
+    let w = world().await;
+    w.asks(OWN, "1", "Moss.").await;
+    w.asks(BOB, "2", "Fern.").await;
+    w.asks(GARDEN, "3", "Ivy.").await;
+    let before = w.count("received").await;
+    let of_bob = Arrived { sender: "@bob:example.org".into(), ..thumb(GARDEN, "4", "sent-3", true) };
+    let of_eve = Arrived { sender: "@eve:example.org".into(), ..thumb(OWN, "5", "sent-1", true) };
+    for nothing in [
+        thumb(BOB, "6", "sent-2", true),
+        of_bob,
+        of_eve,
+        // Somebody else's message, one in another chat, and one in a chat that there is not.
+        thumb(OWN, "7", "1", true),
+        thumb(OWN, "8", "sent-2", true),
+        thumb("!new:example.org", "9", "sent-1", true),
+        undone(OWN, "10", "1"),
+        taken(OWN, "11", "1"),
+    ] {
+        assert_eq!(w.reacts(nothing).await, ["unknown"; 3]);
+    }
+    assert_eq!((w.count("received").await, w.count("chats").await), (before, 3));
+    assert_eq!(w.reacts(thumb(GARDEN, "12", "sent-3", true)).await, ["unknown", "unknown", "met owner"]);
+    // Nobody else takes it away.
+    let of_bob = Arrived { sender: "@bob:example.org".into(), ..undone(GARDEN, "13", "12") };
+    assert_eq!(w.reacts(of_bob).await[2], "met owner");
+    assert_eq!(w.reacts(undone(GARDEN, "14", "12")).await[2], "unknown");
+}
+
+#[tokio::test]
+async fn every_part_of_an_answer_leads_to_its_run() {
+    let w = world().await;
+    let long = format!("{}\n\n", "There is a lot of moss there. ".repeat(20)).repeat(10);
+    w.asks(OWN, "1", &long).await;
+    let parts = w.channel.gone().len();
+    assert!(parts > 1);
+    for part in 1..=parts {
+        let to = format!("sent-{part}");
+        assert_eq!(w.reacts(thumb(OWN, &format!("up {part}"), &to, true)).await, ["met owner"]);
+        assert_eq!(w.reacts(undone(OWN, &format!("no {part}"), &format!("up {part}"))).await, ["unknown"]);
+    }
+}
+
+#[tokio::test]
+async fn once_an_answer_is_corrected_only_a_thumb_at_the_correction_counts() {
+    let mut w = quiet(|s| s.checks.answers = true).await;
+    w.courier_only();
+    let run = w.run_by_hand(OWN).await;
+    let answer = w.answers(&run, "It is watered.").await;
+    w.channel.told(OWN, 1).await;
+    w.until("SELECT COUNT(*) FROM outbox WHERE state = 'sent'").await;
+    w.check(&run, answer, true).await;
+    w.answers(&run, "It is not watered.").await;
+    w.channel.told(OWN, 2).await;
+    w.ends(&run).await;
+    w.start();
+    assert_eq!(w.reacts(thumb(OWN, "1", "sent-1", false)).await, ["unknown"]);
+    assert_eq!(w.reacts(thumb(OWN, "2", "sent-2", true)).await, ["met owner"]);
+    assert_eq!(w.reacts(thumb(OWN, "3", "sent-1", false)).await, ["met owner"]);
+}
+
+#[tokio::test]
+async fn an_answer_that_stands_after_a_correction_without_one_can_have_a_thumb() {
+    let mut w = quiet(|s| s.checks.answers = true).await;
+    w.courier_only();
+    let run = w.run_by_hand(OWN).await;
+    let answer = w.answers(&run, "It is watered.").await;
+    w.until("SELECT COUNT(*) FROM outbox WHERE state = 'sent'").await;
+    w.check(&run, answer, true).await;
+    w.ends(&run).await;
+    w.start();
+    assert_eq!(w.reacts(thumb(OWN, "1", "sent-1", true)).await, ["met owner"]);
+}
+
+/// The answer has gone, and the server was killed before it had noted as what, or the messenger has not said it.
+#[tokio::test]
+async fn a_thumb_at_what_is_not_noted_as_sent_yet_waits_for_that_alone() {
+    let up = |event: &str| thumb(OWN, event, "sent-1", true);
+    let cases = [
+        (vec![up("1")], "met owner"),
+        (vec![up("1"), thumb(OWN, "2", "sent-1", false)], "not_met owner"),
+        (vec![up("1"), undone(OWN, "2", "1")], "unknown"),
+        (vec![up("1"), taken(OWN, "2", "sent-1")], "unknown"),
+        (vec![up("1"), taken(OWN, "2", "sent-1"), up("3")], "met owner"),
+        // What the owner has said since stands.
+        (vec![up("1"), from(OWN, "2", "/bad")], "not_met owner"),
+        (vec![from(OWN, "1", "/bad"), up("2")], "met owner"),
+        // One at something else, which is never noted.
+        (vec![thumb(OWN, "1", "of somebody else", true)], "unknown"),
+    ];
+    for (at, (arrived, expected)) in cases.into_iter().enumerate() {
+        for is_put_back in [false, true] {
+            let mut w = quiet(|_| {}).await;
+            let run = w.run_by_hand(OWN).await;
+            w.answers(&run, "Moss.").await;
+            w.ends(&run).await;
+            w.store().collect(now(), None).await.unwrap();
+            assert!(w.store().begin_send(1).await.unwrap());
+            if is_put_back {
+                assert!(w.store().send_later(1, now() + Duration::from_secs(600), "No answer.").await.unwrap());
+            }
+            let parts = ChannelParts { service: w.service.clone(), channels: vec![w.channel.clone()] };
+            w.inbox = Some(Inbox::start(parts));
+            w.arrive(arrived.clone()).await;
+            // It holds up nothing.
+            w.arrive(vec![from(OWN, "last", "/tasks")]).await;
+            w.until("SELECT NOT EXISTS (SELECT 1 FROM received WHERE state = 'new')").await;
+            assert!(w.store().begin_send(1).await.unwrap());
+            assert!(w.store().sent_part(1, Some("sent-1")).await.unwrap());
+            assert_eq!(w.verdicts().await, [expected], "{at}");
+            assert!(w.store().sent(1).await.unwrap());
+            assert_eq!(w.count("early_reactions").await, 0, "{at}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn without_a_thumb_the_word_of_the_owner_from_before_it_stands_again() {
+    let w = world().await;
+    w.asks(OWN, "1", "Moss.").await;
+    w.arrive(vec![from(OWN, "2", "/bad")]).await;
+    w.rests().await;
+    assert_eq!(w.reacts(thumb(OWN, "3", "sent-1", true)).await, ["met owner"]);
+    assert_eq!(w.reacts(undone(OWN, "4", "3")).await, ["not_met owner"]);
+    assert_eq!(w.reacts(thumb(OWN, "5", "sent-1", true)).await, ["met owner"]);
+    assert_eq!(w.reacts(taken(OWN, "6", "sent-1")).await, ["not_met owner"]);
+    // One that is damaged keeps no other from being found.
+    w.execute("UPDATE received SET content = '{' WHERE event = '5'").await;
+    assert_eq!(w.reacts(undone(OWN, "7", "5")).await, ["not_met owner"]);
+    w.reacts(thumb(OWN, "8", "sent-1", true)).await;
+    assert_eq!(w.reacts(undone(OWN, "9", "8")).await, ["not_met owner"]);
+}
+
+/// `/good` finds no answer to rate then either.
+#[tokio::test]
+async fn a_thumb_at_an_answer_that_is_being_corrected_is_not_for_the_next_one() {
+    let mut w = quiet(|s| s.checks.answers = true).await;
+    w.courier_only();
+    let run = w.run_by_hand(OWN).await;
+    let answer = w.answers(&run, "It is watered.").await;
+    w.until("SELECT COUNT(*) FROM outbox WHERE state = 'sent'").await;
+    let inbox = ChannelParts { service: w.service.clone(), channels: vec![w.channel.clone()] };
+    w.inbox = Some(Inbox::start(inbox));
+    w.arrive(vec![thumb(OWN, "1", "sent-1", true)]).await;
+    w.until("SELECT COUNT(*) FROM runs WHERE verdict = 'met'").await;
+    w.check(&run, answer, true).await;
+    w.arrive(vec![thumb(OWN, "2", "sent-1", true)]).await;
+    w.until("SELECT NOT EXISTS (SELECT 1 FROM received WHERE state = 'new')").await;
+    w.answers(&run, "It is not watered.").await;
+    w.ends(&run).await;
+    assert_eq!(w.verdicts().await, ["unknown"]);
+}
+
+#[tokio::test]
+async fn a_reminder_and_a_report_have_a_run_of_their_own_to_judge() {
+    let w = world().await;
+    w.f.server.reply(calls(&[("worker_delegation", json!({"objective": "Count the moss"}))]));
+    w.f.server.follow(|request| {
+        let messages = request["messages"].as_array().unwrap();
+        let last = messages.last().unwrap()["content"].as_str().unwrap_or_default();
+        let text = if last.contains("[WORKFLOW") || last.contains("[WORKER") { "There are seven." } else { "Asked." };
+        (Duration::ZERO, Reply::Text(text.into()))
+    });
+    w.arrive(vec![from(OWN, "1", "How much moss is there?")]).await;
+    assert_eq!(w.channel.told(OWN, 2).await[1], "There are seven.");
+    let thread: i64 = sqlx::query_scalar("SELECT thread_id FROM chats").fetch_one(&w.f.store.pool).await.unwrap();
+    let task = NewTask {
+        thread,
+        content: "Water the moss".into(),
+        schedule: Some(Schedule::Once { at: now() + Duration::from_millis(100) }),
+        mode: TaskMode::Reminder,
+        prompt: None,
+        profile: None,
+        outside: false,
+        asked: None,
+    };
+    assert!(matches!(w.store().add_task(task, now(), "UTC").await.unwrap(), Added::New(_)));
+    w.channel.told(OWN, 3).await;
+    w.rests().await;
+    let of = async |text: &'static str| -> String {
+        let sql = "SELECT r.verdict FROM runs r JOIN messages m ON m.run_id = r.id
+                   WHERE m.role = 'assistant' AND m.content LIKE ? ORDER BY m.id DESC LIMIT 1";
+        sqlx::query_scalar(sql).bind(format!("%{text}%")).fetch_one(&w.f.store.pool).await.unwrap()
+    };
+    w.reacts(thumb(OWN, "2", "sent-2", true)).await;
+    assert_eq!((of("There are seven").await, of("Water the moss").await), ("met".into(), "unknown".into()));
+    w.reacts(thumb(OWN, "3", "sent-3", false)).await;
+    assert_eq!((of("There are seven").await, of("Water the moss").await), ("met".into(), "not_met".into()));
+}
+
+/// Of a question whether a call may run, it could mean yes, and of a doubt, that the doubt is right.
+#[tokio::test]
+async fn a_thumb_at_what_is_no_answer_says_nothing() {
+    let w = world_with(|s| {
+        s.tools.insert("write_file".into(), Permission::Ask);
+    })
+    .await;
+    w.arrive(vec![from(OWN, "1", "/tasks")]).await;
+    w.channel.told(OWN, 1).await;
+    w.f.server.reply(calls(&[("write_file", json!({"path": "a.txt", "content": "hello"}))]));
+    w.arrive(vec![from(OWN, "2", "Write it.")]).await;
+    w.channel.told(OWN, 2).await;
+    w.until("SELECT NOT EXISTS (SELECT 1 FROM outbox WHERE state IN ('waiting','sending'))").await;
+    w.arrive(vec![thumb(OWN, "3", "sent-1", true), thumb(OWN, "4", "sent-2", true)]).await;
+    w.until("SELECT 2 = (SELECT COUNT(*) FROM received WHERE event IN ('3','4') AND state <> 'new')").await;
+    assert_eq!(w.verdicts().await, ["unknown"]);
+    assert_eq!(w.count("steps WHERE status = 'waiting'").await, 1);
+}
+
+#[tokio::test]
+async fn a_thumb_is_kept_until_it_is_dealt_with_and_then_counts_once_and_in_its_order() {
+    let mut w = world().await;
+    w.asks(OWN, "1", "Moss.").await;
+    let (inbox, courier) = (w.inbox.take().unwrap(), w.courier.take().unwrap());
+    tokio::join!(inbox.shutdown(), courier.shutdown());
+    w.arrive(vec![thumb(OWN, "2", "sent-1", true), from(OWN, "3", "/bad"), thumb(OWN, "4", "sent-1", true)]).await;
+    w.arrive(vec![undone(OWN, "5", "4")]).await;
+    assert_eq!((w.verdicts().await, w.count("received WHERE state = 'new'").await), (vec!["unknown".to_owned()], 4));
+
+    // The verdict and the note that the thumb is dealt with are saved together, or not at all.
+    w.execute(
+        "CREATE TRIGGER full BEFORE UPDATE OF state ON received WHEN NEW.event = '2' AND NEW.state = 'done'
+         BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    .await;
+    w.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((w.verdicts().await, w.count("received WHERE state = 'new'").await), (vec!["unknown".to_owned()], 4));
+    w.execute("DROP TRIGGER full").await;
+    w.long_until("SELECT NOT EXISTS (SELECT 1 FROM received WHERE state = 'new')").await;
+    // `/bad` stands in the place of the first thumb, and again once the second one is gone.
+    assert_eq!(w.verdicts().await, ["not_met owner"]);
+}
+
+#[tokio::test]
+async fn nobody_is_told_of_a_thumb_that_always_fails() {
+    let w = world().await;
+    w.asks(OWN, "1", "Moss.").await;
+    w.execute("CREATE TRIGGER no BEFORE INSERT ON verdicts BEGIN SELECT RAISE(ABORT, 'no'); END").await;
+    w.arrive(vec![thumb(OWN, "2", "sent-1", true)]).await;
+    w.long_until("SELECT COUNT(*) FROM received WHERE event = '2' AND state = 'declined'").await;
+    assert_eq!(w.count("outbox").await, 1);
 }

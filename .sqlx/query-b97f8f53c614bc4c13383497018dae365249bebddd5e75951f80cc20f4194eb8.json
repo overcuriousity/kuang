@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"all!: u32\", COALESCE(SUM(r.verdict = 'met'), 0) AS \"well!: u32\"\n               FROM runs r INDEXED BY runs_judged\n               WHERE r.verdict IN ('met','not_met') AND julianday(r.ended_at) >= julianday(?) AND r.kind <> 'nightly'\n                 AND EXISTS (SELECT 1 FROM skill_reads WHERE run_id = r.id)\n                 AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)",
+  "describe": {
+    "columns": [
+      {
+        "name": "all!: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "well!: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "b97f8f53c614bc4c13383497018dae365249bebddd5e75951f80cc20f4194eb8"
+}

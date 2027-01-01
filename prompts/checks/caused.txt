@@ -1,0 +1,6 @@
+Is the item the reason why this work went wrong? The item is a procedure that the assistant had read before it did the work. The work did not reach its aim, or a first answer had to be corrected. The procedure is the reason if the assistant did what it says and that was wrong, out of date or in the wrong order, or if it leaves out something that this work needs each time.
+
+Answer no if
+- the procedure is for another kind of work, or the assistant did not do what it says
+- something else was the reason, such as a server that was down, a file that was not there, or a slip in the answer
+- the user wanted something that no procedure of this kind could know

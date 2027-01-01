@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use kuang::app::log_filter;
 use kuang::channels::matrix::{KEY_LIMIT, Matrix, MatrixParts};
 use kuang::channels::{
-    Arrived, Author, Channel, ChannelName, ChatKind, Media, MediaKind, Part, Quoted, SendError, State,
+    Arrived, Author, Channel, ChannelName, ChatKind, Media, MediaKind, Part, Quoted, Reaction, SendError, State,
 };
 use kuang::config::Settings;
 use kuang::service::Service;
@@ -194,7 +194,7 @@ impl World {
     }
 
     async fn send(&self, chat: &Chat, key: &str, text: &str) -> Result<(), SendError> {
-        self.matrix().send(chat, key, Part::Text(text)).await
+        self.matrix().send(chat, key, Part::Text(text)).await.map(|_| ())
     }
 
     /// How often Kuang has asked to join, leave or forget a room.
@@ -2031,4 +2031,116 @@ async fn a_message_is_declined_if_the_homeserver_does_not_give_the_keys_of_its_s
     w.up_to("s1").await;
     assert_eq!(w.texts().await, [""; 0]);
     assert_eq!(w.replies().await, [owned((HOME, UNPROVEN)), owned((HOME, OPEN))]);
+}
+
+fn reaction(id: &str, sender: &str, to: &str, emoji: &str) -> serde_json::Value {
+    let content = json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": to, "key": emoji}});
+    let mut made = event(id, sender, content);
+    made["type"] = "m.reaction".into();
+    made
+}
+
+/// As the rooms of today have it, and as the older ones do.
+fn redaction(id: &str, sender: &str, of: &str, is_old: bool) -> serde_json::Value {
+    let mut made = event(id, sender, if is_old { json!({}) } else { json!({"redacts": of}) });
+    made["type"] = "m.room.redaction".into();
+    made["redacts"] = of.into();
+    made
+}
+
+impl World {
+    /// Sends one message to the room and gives its event.
+    async fn has_sent(&self, room: &'static str, kind: ChatKind) -> String {
+        let known = "INSERT INTO outbox (chat_id, kind, content, state, created_at)
+                     SELECT id, 'reply', '{}', 'sending', '2027-01-01T00:00:00Z' FROM chats WHERE address = ? RETURNING id";
+        let parcel: i64 = sqlx::query_scalar(known).bind(room).fetch_one(&self.f.store.pool).await.unwrap();
+        let key = format!("kuang-{parcel}-0");
+        let sent = self.matrix().send(&chat(room, kind), &key, Part::Text("Moss.")).await.unwrap().unwrap();
+        assert!(self.f.store.store.sent_part(parcel, Some(&sent)).await.unwrap());
+        // Or a reaction at anything could be at what is on its way.
+        assert!(self.f.store.store.sent(parcel).await.unwrap());
+        sent
+    }
+
+    async fn reactions(&self) -> Vec<(String, String, Reaction)> {
+        let saved = self.saved().await.into_iter();
+        saved.filter_map(|arrived| Some((arrived.event, arrived.sender, arrived.reaction?))).collect()
+    }
+}
+
+#[tokio::test]
+async fn thumbs_and_their_removal_are_saved_and_nothing_else_that_reacts() {
+    let w = world().await;
+    let mention = |text: &str| json!({"msgtype": "m.text", "body": text, "m.mentions": {"user_ids": [KUANG]}});
+    w.server.give_events("s0", "s1", HOME, &[said("$1", ALICE, "Hello")]);
+    w.server.give_events("s1", "s2", GARDEN, &[event("$2", ALICE, mention("Hello"))]);
+    w.up_to("s2").await;
+    let (home, garden) = (w.has_sent(HOME, ChatKind::Owner).await, w.has_sent(GARDEN, ChatKind::Group).await);
+    let mut empty = reaction("$14", ALICE, &home, "👍");
+    empty["content"] = json!({});
+    w.server.give_events(
+        "s2",
+        "s3",
+        HOME,
+        &[
+            reaction("$3", ALICE, &home, "👍"),
+            reaction("$4", ALICE, &home, "👎🏽"),
+            reaction("$5", ALICE, &home, "👍\u{fe0f}"),
+            reaction("$6", ALICE, &home, "👍\u{fe0e}"),
+            redaction("$7", ALICE, "$3", false),
+            redaction("$8", ALICE, "$4", true),
+            reaction("$9", ALICE, &home, "🎉"),
+            reaction("$10", ALICE, &home, "+"),
+            reaction("$11", ALICE, "$1", "👍"),
+            reaction("$12", EVE, &home, "👍"),
+            redaction("$13", ALICE, "$1", false),
+            empty,
+        ],
+    );
+    let garden_events = [reaction("$20", BOB, &garden, "👍"), reaction("$21", ALICE, &garden, "👍")];
+    w.server.give_events("s3", "s4", GARDEN, &garden_events);
+    w.up_to("s4").await;
+    let given = |event: &str, to: &str, up| (event.to_owned(), ALICE.to_owned(), Reaction::Given { to: to.into(), up });
+    let undone = |event: &str, of: &str| (event.to_owned(), ALICE.to_owned(), Reaction::Undone { event: of.into() });
+    let expected = [
+        given("$3", &home, true),
+        given("$4", &home, false),
+        given("$5", &home, true),
+        given("$6", &home, true),
+        undone("$7", "$3"),
+        undone("$8", "$4"),
+        given("$21", &garden, true),
+    ];
+    assert_eq!(w.reactions().await, expected);
+    assert_eq!(w.saved().await.len(), 2 + expected.len());
+}
+
+/// Clients do not encrypt reactions, so there would be none otherwise.
+#[tokio::test]
+async fn of_an_owner_who_has_verified_kuang_only_a_thumb_counts_without_encryption() {
+    let mut w = quiet_with(|_| {}).await;
+    w.server.is_encrypted(HOME);
+    w.start().await;
+    w.server.give_events("s0", "s1", HOME, &[said("$1", ALICE, "one")]);
+    w.up_to("s1").await;
+    // Without a device of hers, the server of the test takes nothing encrypted.
+    w.sql(
+        "INSERT INTO outbox (chat_id, kind, content, state, created_at)
+         SELECT id, 'reply', '{}', 'sending', '2027-01-01T00:00:00Z' FROM chats",
+    )
+    .await;
+    assert!(w.f.store.store.sent_part(1, Some("$sent")).await.unwrap());
+    w.server.give_events("s1", "s2", HOME, &[reaction("$2", ALICE, "$sent", "👍")]);
+    w.up_to("s2").await;
+    assert_eq!(w.reactions().await.len(), 1);
+
+    w.has_verified(ALICE).await;
+    let more = [reaction("$3", ALICE, "$sent", "👎"), redaction("$4", ALICE, "$2", false), said("$5", ALICE, "two")];
+    w.server.give_events("s2", "s3", HOME, &more);
+    w.up_to("s3").await;
+    let given = |event: &str, up| (event.to_owned(), ALICE.to_owned(), Reaction::Given { to: "$sent".into(), up });
+    let undone = ("$4".to_owned(), ALICE.to_owned(), Reaction::Undone { event: "$2".into() });
+    assert_eq!(w.reactions().await, [given("$2", true), given("$3", false), undone]);
+    let texts = w.texts().await;
+    assert!(!texts.contains(&"two".to_owned()), "a message counts as little as before: {texts:?}");
 }

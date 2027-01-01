@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH readers(run) AS MATERIALIZED (\n                 SELECT run_id FROM readings WHERE kind = ?1 AND address IN (SELECT value FROM json_each(?2))\n                 UNION\n                 SELECT m.run_id FROM files f JOIN messages m ON m.id = f.message_id\n                 WHERE ?1 = 'file' AND f.workspace_path IN (SELECT value FROM json_each(?2)))\n               SELECT r.run_id AS \"run!: i64\", r.address AS \"address!: String\", r.sha256,\n                      r.created_at AS \"created_at!: OffsetDateTime\"\n               FROM readers x CROSS JOIN readings r ON r.run_id = x.run AND r.kind = ?1\n               UNION ALL\n               SELECT m.run_id, f.workspace_path, f.sha256, m.created_at\n               FROM readers x CROSS JOIN messages m ON m.run_id = x.run JOIN files f ON f.message_id = m.id\n               WHERE ?1 = 'file' AND f.workspace_path IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "readings",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "address!: String",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "readings",
+            "name": "address"
+          }
+        }
+      },
+      {
+        "name": "sha256",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "readings",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "name": "created_at!: OffsetDateTime",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "readings",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "4073abd290d8a41c29d9af3640c862925bb1a50ac7d7f453b5c61bffc3601d70"
+}

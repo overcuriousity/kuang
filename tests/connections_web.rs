@@ -67,6 +67,7 @@ async fn told(g: &Garden, address: &str, kind: ChatKind, sender: &str, text: &st
         quoted: None,
         forwarded: false,
         media: Vec::new(),
+        reaction: None,
         sent_at: now(),
     };
     g.store.receive(MATRIX, &[message], None).await.unwrap();

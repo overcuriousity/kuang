@@ -11,8 +11,11 @@ use crate::store::changes::{Area, Change, Kind, MergedInto, Undone};
 use crate::store::harvests::Unread;
 use crate::store::index::{IndexStatus, MessageFilter};
 use crate::store::memories::{Added, FoundIn, Learned, Memory, MemoryFilter, MemoryState, NewMemory, Source};
+use crate::store::origins::{self, Origin, TakenBack};
+use crate::store::overview::Traces;
 use crate::store::shown::Given;
 use crate::store::skills::{AddedVersion, NewVersion, Reader, Skill, SkillFilter, SkillVersion, VersionState};
+use crate::store::{Moved, Strictness, Task, text_before};
 use crate::tools::memory::FoundMessage;
 use crate::tools::path::flat;
 
@@ -50,7 +53,11 @@ pub struct MemoryDetail {
     /// Those whose place it has taken, by an edit or a merge.
     pub instead_of: Vec<Memory>,
     /// The merge that has put it there. Undoing that brings them back.
-    pub merge: Option<i64>,
+    pub merge: Option<MergedInto>,
+    /// A loop has taken it out of use, most often because it harmed more often than it helped.
+    pub is_retired: bool,
+    /// The same, because nothing had used it for long. Then it did no harm.
+    pub is_unused: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +102,8 @@ pub struct MergeBehind {
     pub memory: i64,
     /// The others, which are not in use either.
     pub instead_of: Vec<i64>,
+    /// There is one of them, and it contradicts the memory.
+    pub is_contradiction: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +112,19 @@ pub enum Touched {
     Skill(Skill),
     /// With the name of its skill.
     Version(String, SkillVersion),
+    /// With what a worker was to do before the change, if that has changed it.
+    Task(Box<Task>, Option<String>),
+    Source(Strictness),
+    Threshold(Moved),
+    /// It was deleted so long ago that only its number is left.
+    Gone(Kind, i64),
+}
+
+impl Logged {
+    /// Something that it was about was deleted for good, so that it cannot be undone.
+    pub fn is_gone(&self) -> bool {
+        self.items.iter().any(|item| matches!(item, Touched::Gone(..)))
+    }
 }
 
 impl Service {
@@ -203,10 +225,14 @@ impl Service {
         let ids: Vec<i64> = memories.iter().map(|memory| memory.id).collect();
         let (gone, merges) = (self.parts.store.replaced_by(&ids).await?, self.parts.store.merges_into(&ids).await?);
         let found_in = self.parts.store.found_in(&ids).await?;
+        let retired = self.parts.store.retired_among(&ids).await?;
+        let unused = self.parts.store.unused_among(&ids).await?;
         let detail = |memory: Memory| MemoryDetail {
             found_in: found_in.iter().find(|place| place.memory == memory.id).cloned(),
             instead_of: gone.iter().filter(|gone| gone.replaced_by == Some(memory.id)).cloned().collect(),
-            merge: merges.iter().find(|merge| merge.memory == memory.id).map(|merge| merge.change),
+            merge: merges.iter().find(|merge| merge.memory == memory.id).copied(),
+            is_retired: retired.contains(&memory.id),
+            is_unused: unused.contains(&memory.id),
             memory,
         };
         Ok(memories.into_iter().map(detail).collect())
@@ -278,6 +304,35 @@ impl Service {
         Ok(SavedMemory { memory, is_known, instead_of: None, change })
     }
 
+    /// What a run has made of what it could be given, and every word on how it went.
+    pub async fn traces_of(&self, user: &User, run: i64) -> Result<Traces, Error> {
+        self.check_owner(user)?;
+        self.parts.store.traces_of(run).await
+    }
+
+    /// Takes back all that came from a page, a file or a run, and nothing else, and says what had to stay. What is taken back
+    /// is not learned again while the page or the file says the same. Refused with a sentence when no run is known to have
+    /// had it.
+    pub async fn undo_from(&self, user: &User, origin: &Origin) -> Result<TakenBack, Error> {
+        self.check_owner(user)?;
+        let ServiceParts { store, settings, redactor, engine, .. } = &*self.parts;
+        let workspace = engine.toolbox().workspace();
+        let origin = match origin {
+            Origin::Page(address) => {
+                let address = origins::page_address(address).ok_or_else(|| {
+                    unprocessable("This is no full address. Give it with https:// in front.".to_owned())
+                })?;
+                Origin::Page(redactor.clean(&address))
+            }
+            Origin::File(path) if path.trim().is_empty() => {
+                return Err(unprocessable("Give the path of a file in the workspace.".to_owned()));
+            }
+            Origin::File(path) => Origin::File(redactor.clean(path.trim())),
+            Origin::Run(run) => Origin::Run(*run),
+        };
+        store.undo_from(&origin, workspace, OffsetDateTime::now_utc(), &settings.timezone).await
+    }
+
     /// Gives the change. A conflict when the memory is not in a state for that.
     pub async fn memory_action(&self, user: &User, id: i64, action: MemoryAction) -> Result<i64, Error> {
         self.memory(user, id).await?;
@@ -313,7 +368,7 @@ impl Service {
     }
 
     /// At most [`CHANGE_PAGE`] that are older than the change `before`, the newest first, and whether there are older
-    /// ones. Without an area, those of both.
+    /// ones. Without an area, those of all.
     pub async fn changes(
         &self,
         user: &User,
@@ -349,22 +404,31 @@ impl Service {
         let store = &self.parts.store;
         let mut items = Vec::with_capacity(change.items.len());
         for changed in &change.items {
+            let gone = Touched::Gone(changed.kind, changed.item);
             items.push(match changed.kind {
-                Kind::Memory => Touched::Memory(store.memory(changed.item).await?.ok_or(Error::Impossible)?),
-                Kind::Skill => Touched::Skill(store.skill_with_id(changed.item).await?.ok_or(Error::Impossible)?),
+                Kind::Memory => store.memory(changed.item).await?.map_or(gone, Touched::Memory),
+                Kind::Skill => store.skill_with_id(changed.item).await?.map_or(gone, Touched::Skill),
+                Kind::Source => Touched::Source(store.strictness_after(changed).await?),
+                Kind::Threshold => Touched::Threshold(store.threshold_after(changed).await?),
+                Kind::Task => match store.task(changed.item).await? {
+                    Some(task) => Touched::Task(Box::new(task), text_before(changed)),
+                    None => gone,
+                },
                 Kind::Version => {
                     let version = store.version(changed.item).await?.ok_or(Error::Impossible)?;
-                    let skill = store.skill_with_id(version.skill_id).await?.ok_or(Error::Impossible)?;
-                    Touched::Version(skill.name, version)
+                    match store.skill_with_id(version.skill_id).await? {
+                        Some(skill) => Touched::Version(skill.name, version),
+                        None => gone,
+                    }
                 }
             });
         }
         let behind = if change.undone_by.is_none() { store.merge_behind(change.id).await? } else { None };
         let merge = match behind {
-            Some(MergedInto { change, memory }) => {
+            Some(MergedInto { change, memory, is_contradiction }) => {
                 let items = store.change(change).await?.map(|merge| merge.items).unwrap_or_default();
                 let others = items.into_iter().map(|changed| changed.item).filter(|item| *item != memory);
-                Some(MergeBehind { change, memory, instead_of: others.collect() })
+                Some(MergeBehind { change, memory, instead_of: others.collect(), is_contradiction })
             }
             None => None,
         };
@@ -374,7 +438,7 @@ impl Service {
     /// Undoes a change of a memory or a skill.
     pub async fn undo(&self, user: &User, change: i64) -> Result<Undone, Error> {
         self.change(user, change).await?;
-        self.parts.store.undo(change, OffsetDateTime::now_utc()).await
+        self.parts.store.undo_in(change, OffsetDateTime::now_utc(), &self.parts.settings.timezone).await
     }
 
     /// Undoes the change and the merge that [`Logged::merge`] names, or neither.

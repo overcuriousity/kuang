@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM shown WHERE run_id = ? AND kind = ? AND withheld) AS \"withheld!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "withheld!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "97bac3aff761441d96d63a91a39cf2680f3e432866e03a516691a2ba1ab69ece"
+}

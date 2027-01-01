@@ -7,7 +7,7 @@ mod support;
 use std::time::{Duration, Instant};
 
 use kuang::checks::{Call, Evidence, Facts, Judgement, Judges, Wordings, correction, evidence, is_repeated, under_way};
-use kuang::config::{DecisionFormat, DecisionSettings, Permission, Provider};
+use kuang::config::{BackendConfig, DecisionFormat, DecisionSettings, Permission, Provider};
 use kuang::llm::{NamedBackend, Pool};
 use kuang::store::{
     CheckAnswer, Conversation, Judged, Known, Message, NewCheck, Question, Role, Run, RunKind, RunStatus, Step,
@@ -358,7 +358,7 @@ fn a_hash_covers_the_form_of_the_evidence_too() {
         bytes.iter().take(8).map(|byte| format!("{byte:02x}")).collect::<String>()
     };
     let (wordings, text) = (built_in(), ClaimedTask.wording().trim());
-    assert_eq!(wordings.hash(ClaimedTask), of(&format!("evidence 1\n{text}")));
+    assert_eq!(wordings.hash(ClaimedTask), of(&format!("evidence 2\n{text}")));
     assert_ne!(wordings.hash(ClaimedTask), of(text));
 }
 
@@ -405,6 +405,7 @@ fn found(question: Question, answer: CheckAnswer, reason: Option<&str>) -> NewCh
         answer,
         judge: None,
         backend: None,
+        model: None,
         language_answer: None,
         reason: reason.map(str::to_owned),
         decision_model: None,
@@ -475,6 +476,7 @@ fn run(kind: RunKind) -> Run {
         kind,
         status: RunStatus::Running,
         verdict: Verdict::Unknown,
+        verdict_source: None,
         error: None,
         outside: false,
         hops: 0,
@@ -569,8 +571,9 @@ fn a_judge_is_told_the_names_of_images() {
     let mut conversation = chat("A ficus.");
     conversation.messages[2].images.push(support::llm::picture("photo.jpg"));
     let text = shown(&facts(&ALL_TOOLS, Vec::new(), "A ficus."), &conversation, 24_000);
-    let asked = "Remind me to water the plants.\n\n[image photo.jpg, saved as inbox/photo.jpg]\n\n";
-    assert!(text.contains(asked), "{text}");
+    let brought = "[EVIDENCE: what came with the last message]\n[image photo.jpg, saved as inbox/photo.jpg]\n\n\
+                   [EVIDENCE: the last message of the user]\nRemind me to water the plants.\n\n";
+    assert!(text.starts_with(brought), "{text}");
 }
 
 fn asking(run_id: i64, name: &str, arguments: Value) -> Message {
@@ -907,6 +910,7 @@ impl Fixture {
             model: "kev-4b".into(),
             active,
             context_chars: 3_000,
+            thresholds: Default::default(),
         });
         let dir = tempfile::tempdir().unwrap();
         Self { store: store().await, dir, language: ModelServer::start().await, decision, settings }
@@ -1010,6 +1014,20 @@ async fn a_language_model_is_sent_the_questions_as_instructions_and_the_evidence
 }
 
 /// A server has its model write the keys in the order of the schema.
+#[tokio::test]
+async fn a_check_names_the_model_behind_the_backend() {
+    let f = Fixture::alone().await;
+    for model in ["qwen", "gemma"] {
+        f.says(&json!({"empty_promise": {"quote": "", "verdict": "no"}}));
+        let config = backend("local", Provider::Openai, f.language.url()).config.clone();
+        let named = NamedBackend::new(&BackendConfig { model: model.into(), ..config }).unwrap();
+        let judges = f.judges(Duration::from_secs(10));
+        let judgement = judges.judge(&of_answer("Ok."), &[EmptyPromise], &Pool::new(vec![named.into()])).await;
+        let check = &judgement.checks[0];
+        assert_eq!((check.backend.as_deref(), check.model.as_deref()), (Some("local"), Some(model)));
+    }
+}
+
 #[tokio::test]
 async fn the_model_writes_its_quote_or_reason_before_the_verdict() {
     let f = Fixture::alone().await;
@@ -1399,4 +1417,60 @@ async fn a_check_that_takes_too_long_leaves_every_question_unknown() {
         assert_eq!(answers(&judgement), [Unknown, Unknown]);
         assert!(judgement.checks.iter().all(|check| check.judge.is_none() && check.evidence.contains("reminder")));
     }
+}
+
+// How a run went
+
+fn follows(accepts: f64, corrects: f64, repeats: f64, other: f64) -> Value {
+    json!({"type": "choice", "probabilities":
+        {"accepts": accepts, "corrects": corrects, "repeats": repeats, "other": other}})
+}
+
+#[tokio::test]
+async fn a_language_model_gives_a_reason_and_no_quote_for_how_a_run_went() {
+    let f = Fixture::alone().await;
+    for (question, verdict, choices) in [
+        (Question::Answered, "yes", json!(["yes", "no"])),
+        (Question::FollowUp, "repeats", json!(["accepts", "corrects", "repeats", "other"])),
+    ] {
+        f.says(&json!({question.as_str(): {"reason": "It is all there.", "verdict": verdict}}));
+        let judgement = f.judge(&of_answer("At ten."), &[question]).await;
+        // Nothing has to be quoted for a yes, because there is no claim to be found.
+        assert_eq!(judgement.checks[0].answer.as_str(), verdict);
+        assert_eq!(judgement.checks[0].reason.as_deref(), Some("It is all there."));
+        let request = f.language.requests().pop().unwrap();
+        let schema = &request["response_format"]["json_schema"]["schema"]["properties"][question.as_str()];
+        assert_eq!(schema["properties"]["verdict"]["enum"], choices);
+        assert_eq!(schema["required"], json!(["reason", "verdict"]));
+    }
+}
+
+#[tokio::test]
+async fn what_the_owner_wrote_next_is_the_likeliest_of_four_and_a_tie_says_nothing() {
+    let f = Fixture::new(true).await;
+    // One that somebody has saved all the same does not count.
+    f.threshold(Question::FollowUp, 0.99).await;
+    for (given, expected) in [
+        (follows(0.1, 0.5, 0.3, 0.1), CheckAnswer::Corrects),
+        (follows(0.4, 0.2, 0.2, 0.2), CheckAnswer::Accepts),
+        (follows(0.4, 0.4, 0.1, 0.1), CheckAnswer::Other),
+    ] {
+        f.gives(&json!({ "follow_up": given }));
+        let judgement = f.judge(&of_answer("At ten."), &[Question::FollowUp]).await;
+        assert_eq!(answers(&judgement), [expected]);
+    }
+    let asked = &f.decision.requests()[0]["questions"]["follow_up"];
+    assert!(asked.to_string().contains("asks for the same thing again"), "{asked}");
+}
+
+#[tokio::test]
+async fn a_question_beside_the_others_never_goes_to_the_language_model() {
+    let f = Fixture::new(true).await;
+    f.gives(&json!({}));
+    f.says(&json!({"claimed_task": {"quote": "", "verdict": "no"}}));
+    let judges = f.judges(Duration::from_secs(10));
+    let judgement = judges.judge_beside(&of_answer("At ten."), &[ClaimedTask], &[Question::Answered], &f.pool()).await;
+    assert_eq!(answers(&judgement), [No, Unknown]);
+    let request = f.language.requests().pop().unwrap().to_string();
+    assert!(!request.contains("## answered"), "{request}");
 }

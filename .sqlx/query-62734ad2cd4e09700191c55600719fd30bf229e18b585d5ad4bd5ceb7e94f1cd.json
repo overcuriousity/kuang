@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"count!\" FROM\n                 (SELECT 1 FROM shown INDEXED BY shown_item WHERE kind = ? AND item = ? AND withheld = 0 LIMIT ?)",
+  "describe": {
+    "columns": [
+      {
+        "name": "count!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "62734ad2cd4e09700191c55600719fd30bf229e18b585d5ad4bd5ceb7e94f1cd"
+}

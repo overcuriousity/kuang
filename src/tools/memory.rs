@@ -57,6 +57,11 @@ impl Toolbox {
             Some(view) if caller.outside && !caller.is_approved => self.is_planted(&content, view).await,
             _ => None,
         };
+        let source = if is_worker { Source::Worker } else { Source::Chat };
+        let judged = match judged {
+            Some(judged) => Some(Judged { decided: self.decider.for_source(source, judged.decided).await, ..judged }),
+            None => None,
+        };
         let now = OffsetDateTime::now_utc();
         if let Some(judged) = judged.as_ref().filter(|judged| judged.decided.is_yes()) {
             self.store.save_decision(judged, About::Memory(None), Some(caller.run), now).await?;
@@ -64,7 +69,7 @@ impl Toolbox {
         }
         let memory = NewMemory {
             content,
-            source: if is_worker { Source::Worker } else { Source::Chat },
+            source,
             // A page can come with words that the user did say, but that have nothing to do with what it wants saved.
             stated: quote.is_some()
                 && (!caller.outside || caller.is_approved || judged.as_ref().is_some_and(Judged::clears)),
@@ -124,6 +129,7 @@ impl Toolbox {
 
         let room = caller.context_size / PART_OF_CONTEXT;
         let ids: Vec<i64> = memories.iter().map(|memory| memory.id).collect();
+        self.store.note_recalled(&ids, OffsetDateTime::now_utc()).await?;
         let found_in = self.store.found_in(&ids).await?;
         let uncleared = self.store.uncleared_among(&ids).await?;
         let memories = memories.iter().map(|memory| {

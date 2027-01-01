@@ -1,0 +1,40 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT (SELECT reason FROM worker_reasons WHERE run_id = r.id) AS \"of_worker?: String\",\n                      (SELECT m.content FROM verdicts v JOIN messages m ON m.id = v.message_id\n                       WHERE v.run_id = r.id AND v.source = 'follow_up' AND v.verdict = 'not_met') AS \"said?: String\",\n                      EXISTS (SELECT 1 FROM steps WHERE run_id = r.id AND corrected) AS \"corrected!: bool\"\n               FROM runs r WHERE r.id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "of_worker?: String",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "name": "said?: String",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "content"
+          }
+        }
+      },
+      {
+        "name": "corrected!: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "623f56528a8ae652e5be41280337da99236023eed24413a2b13e6e8f585f010c"
+}

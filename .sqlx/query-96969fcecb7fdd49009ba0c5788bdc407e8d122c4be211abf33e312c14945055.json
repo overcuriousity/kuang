@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"count!: u32\" FROM acts a\n           WHERE loop = 'skills' AND item = ? AND act IN ('rewrite','continue') AND measured ->> 'newest' >= ?\n             AND COALESCE(measured ->> 'why', '') NOT IN ('steered','unsure','nothing_better')\n             -- Each undoes the one before it, so it is undone after an odd number of them.\n             AND (WITH RECURSIVE later(id) AS (\n                    SELECT id FROM changes WHERE undoes = a.change_id\n                    UNION ALL SELECT c.id FROM later l CROSS JOIN changes c ON c.undoes = l.id)\n                  SELECT COUNT(*) % 2 = 0 FROM later)",
+  "describe": {
+    "columns": [
+      {
+        "name": "count!: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "96969fcecb7fdd49009ba0c5788bdc407e8d122c4be211abf33e312c14945055"
+}

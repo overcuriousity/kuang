@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.created_at AS \"at: OffsetDateTime\" FROM thresholds t\n             CROSS JOIN changed x ON x.kind = 'threshold' AND x.item = t.id JOIN changes c ON c.id = x.change_id\n           WHERE t.model = ? AND t.question = ? AND t.wording = ? AND c.by = 'owner'\n           ORDER BY x.change_id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "at: OffsetDateTime",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6f25fbc5e40d24cccd6eab9ad0c847346fc43b2629d31bafe716e671772eb410"
+}

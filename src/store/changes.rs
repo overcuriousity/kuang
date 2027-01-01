@@ -9,7 +9,7 @@ use sqlx::types::Json;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::{Store, memories, skills};
+use super::{Store, judges, memories, purged, skills, sources, tasks};
 use crate::error::Error;
 
 /// Who made something, and who changed it.
@@ -30,6 +30,8 @@ pub enum Source {
     Update,
     /// Of changes only: it has rejected what a text from outside had ordered.
     Judge,
+    /// Of changes only: a loop of Kuang that acts by what it has counted.
+    Regulator,
 }
 
 impl Source {
@@ -37,7 +39,9 @@ impl Source {
     pub(super) fn is_automatic(self) -> bool {
         match self {
             Self::Owner | Self::Chat | Self::Worker | Self::Import => false,
-            Self::Harvest | Self::Merge | Self::Draft | Self::Dream | Self::Update | Self::Judge => true,
+            Self::Harvest | Self::Merge | Self::Draft | Self::Dream | Self::Update | Self::Judge | Self::Regulator => {
+                true
+            }
         }
     }
 }
@@ -67,6 +71,19 @@ pub enum Kind {
     Skill,
     /// Of a skill.
     Version,
+    /// Only what a judge or a loop has done with it by itself.
+    Task,
+    /// How strict saving from a source is. Only a loop changes that.
+    Source,
+    /// From which probability on a yes of the decision model counts for a question.
+    Threshold,
+}
+
+impl Kind {
+    /// Changes of these can leave the same state twice, so the state does not tell whether there was a later one.
+    fn has_steps(self) -> bool {
+        matches!(self, Self::Task | Self::Source | Self::Threshold)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,6 +95,8 @@ pub struct Change {
     pub run_id: Option<i64>,
     pub undoes: Option<i64>,
     pub undone_by: Option<i64>,
+    /// Of a merge: one has taken the place of the other because both cannot be true.
+    pub is_contradiction: bool,
     pub created_at: OffsetDateTime,
     pub items: Vec<Changed>,
 }
@@ -98,6 +117,10 @@ pub enum Undone {
     Done(i64),
     /// This later change has to be undone first.
     Later(i64),
+    /// Somebody has changed this task since, which the log does not have.
+    TaskChanged(i64),
+    /// Something that it was about was deleted for good.
+    Gone,
     /// There is no such change, or it is undone already.
     NotUndoable,
 }
@@ -117,6 +140,10 @@ impl NewChange {
 
     pub(super) fn by_judge(what: What, now: OffsetDateTime) -> Self {
         Self { what, by: Source::Judge, run: None, undoes: None, now }
+    }
+
+    pub(super) fn by_regulator(what: What, now: OffsetDateTime) -> Self {
+        Self { what, by: Source::Regulator, run: None, undoes: None, now }
     }
 
     pub(super) fn by_update(what: What, now: OffsetDateTime) -> Self {
@@ -144,6 +171,9 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
             Kind::Memory => memories::set_standing(db, *item, after).await?,
             Kind::Skill => skills::set_standing(db, *item, after).await?,
             Kind::Version => skills::set_version_standing(db, *item, after).await?,
+            Kind::Task => tasks::set_standing(db, *item, after).await?,
+            Kind::Source => sources::set_standing(db, *item, after, now).await?,
+            Kind::Threshold => judges::set_standing(db, *item, after, now).await?,
         }
         let (before, after) = (before.as_ref().map(Json), Json(after));
         sqlx::query!(
@@ -163,7 +193,7 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
             Kind::Memory => memories::check_alone(db, changed).await?,
             Kind::Skill => skills::check_in_use(db, changed.item).await?,
             // Whatever takes one back that is in use changes its skill too.
-            Kind::Version => {}
+            Kind::Version | Kind::Task | Kind::Source | Kind::Threshold => {}
         }
     }
     Ok(id)
@@ -173,9 +203,24 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Area {
+    /// With how strict saving them is.
     Memories,
     /// With their versions.
     Skills,
+    Tasks,
+    /// From which probability on the decision model says yes.
+    Checks,
+}
+
+impl Area {
+    fn kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Memories => &["memory", "source"],
+            Self::Skills => &["skill", "version"],
+            Self::Tasks => &["task"],
+            Self::Checks => &["threshold"],
+        }
+    }
 }
 
 /// A merge that has put a memory in the place of others.
@@ -184,12 +229,19 @@ pub struct MergedInto {
     pub change: i64,
     /// The one that has stayed or was made.
     pub memory: i64,
+    /// It has stayed because the other one contradicts it.
+    pub is_contradiction: bool,
 }
 
 impl Change {
-    /// A change has either memories in it or skills.
+    /// Of all that is in it.
     pub fn area(&self) -> Area {
-        if self.items.iter().any(|changed| changed.kind == Kind::Memory) { Area::Memories } else { Area::Skills }
+        match self.items.first().map(|changed| changed.kind) {
+            Some(Kind::Memory | Kind::Source) => Area::Memories,
+            Some(Kind::Task) => Area::Tasks,
+            Some(Kind::Threshold) => Area::Checks,
+            Some(Kind::Skill | Kind::Version) | None => Area::Skills,
+        }
     }
 }
 
@@ -210,19 +262,21 @@ impl Store {
     }
 
     async fn changes_where(&self, area: Option<Area>, limit: u32, before: Option<i64>) -> Result<Vec<Change>, Error> {
-        let of_memories = area.map(|area| area == Area::Memories);
+        let kinds = area.map(|area| Json(area.kinds()));
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query!(
             r#"SELECT id AS "id!", what AS "what: What", by AS "by: Source", run_id, undoes,
                       (SELECT id FROM changes u WHERE u.undoes = c.id) AS "undone_by?: i64",
+                      contradiction AS "is_contradiction!: bool",
                       created_at AS "created_at: OffsetDateTime"
                FROM changes c
                WHERE (?1 IS NULL OR id < ?1)
-                 AND (?3 IS NULL OR EXISTS (SELECT 1 FROM changed WHERE change_id = c.id AND kind = 'memory') = ?3)
+                 AND (?3 IS NULL OR EXISTS (SELECT 1 FROM changed WHERE change_id = c.id
+                                              AND kind IN (SELECT value FROM json_each(?3))))
                ORDER BY id DESC LIMIT ?2"#,
             before,
             limit,
-            of_memories
+            kinds
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -235,6 +289,7 @@ impl Store {
                 run_id: row.run_id,
                 undoes: row.undoes,
                 undone_by: row.undone_by,
+                is_contradiction: row.is_contradiction,
                 created_at: row.created_at,
                 items: items(&mut tx, row.id).await?,
             });
@@ -247,10 +302,17 @@ impl Store {
     /// then, unless the change was that. Undoing is a change too, so it can be undone in turn. Refused when a memory
     /// would come back that another one says already, or a version that is no longer approved.
     pub async fn undo(&self, change: i64, now: OffsetDateTime) -> Result<Undone, Error> {
+        self.undo_in(change, now, "UTC").await
+    }
+
+    /// As [`Store::undo`]. A task that becomes active again is next due after `now`, by the clock of this time zone, and
+    /// that is refused when it never is.
+    pub async fn undo_in(&self, change: i64, now: OffsetDateTime, timezone: &str) -> Result<Undone, Error> {
         let mut tx = self.write().await?;
-        let undone = undo(&mut tx, change, now).await?;
+        let undone = undo(&mut tx, change, now, timezone).await?;
         if let Undone::Done(_) = undone {
             tx.commit().await?;
+            self.nudge();
             self.nudge_librarian();
         }
         Ok(undone)
@@ -261,10 +323,10 @@ impl Store {
     pub async fn undo_with_merge(&self, change: i64, now: OffsetDateTime) -> Result<Option<Undone>, Error> {
         let mut tx = self.write().await?;
         let merge = merge_behind(&mut tx, change).await?;
-        let mut undone = undo(&mut tx, change, now).await?;
+        let mut undone = undo(&mut tx, change, now, "UTC").await?;
         if let Undone::Done(_) = undone {
             let Some(merge) = merge else { return Ok(None) };
-            undone = undo(&mut tx, merge.change, now).await?;
+            undone = undo(&mut tx, merge.change, now, "UTC").await?;
         }
         if let Undone::Done(_) = undone {
             tx.commit().await?;
@@ -289,7 +351,7 @@ impl Store {
         let changes = Json(changes);
         // The state of a row is what its last change has left.
         let rows = sqlx::query!(
-            r#"SELECT c.change_id AS "change!", c.kind AS "kind: Kind", c.before AS "before: Json<Value>",
+            r#"SELECT c.change_id AS "change!", c.kind AS "kind: Kind", c.item AS "item!", c.before AS "before: Json<Value>",
                       c.after AS "after: Json<Value>", l.change_id AS "last!", l.after AS "present: Json<Value>"
                FROM changed c JOIN changed l ON l.kind = c.kind AND l.item = c.item
                WHERE c.change_id IN (SELECT value FROM json_each(?)) AND l.change_id > c.change_id
@@ -301,6 +363,15 @@ impl Store {
         let mut later = HashMap::new();
         for row in rows {
             let before = row.before.map(|before| before.0);
+            if row.kind.has_steps() {
+                let mut db = self.pool.acquire().await?;
+                if let Some(last) =
+                    later_step(&mut db, row.change, row.kind, row.item, before.as_ref(), &row.after.0).await?
+                {
+                    later.insert(row.change, last);
+                }
+                continue;
+            }
             if !is_in_place(row.kind, before.as_ref(), &row.after.0, &row.present.0)? {
                 let last = later.entry(row.change).or_insert(row.last);
                 *last = row.last.max(*last);
@@ -338,7 +409,8 @@ async fn merges_into(db: &mut SqliteConnection, memories: &[i64]) -> Result<Vec<
     let memories = Json(memories);
     Ok(sqlx::query_as!(
         MergedInto,
-        r#"SELECT c.item AS "memory!: i64", MAX(c.change_id) AS "change!: i64"
+        r#"SELECT c.item AS "memory!: i64", MAX(c.change_id) AS "change!: i64",
+                  h.contradiction AS "is_contradiction!: bool"
            FROM changed c JOIN changes h ON h.id = c.change_id
            WHERE c.kind = 'memory' AND c.item IN (SELECT value FROM json_each(?)) AND h.what = 'merged'
              AND c.after ->> 'state' = 'active' AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = h.id)
@@ -350,13 +422,23 @@ async fn merges_into(db: &mut SqliteConnection, memories: &[i64]) -> Result<Vec<
 }
 
 /// As [`Store::undo`], within a transaction that is to be dropped when it is refused.
-async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime) -> Result<Undone, Error> {
+pub(super) async fn undo(
+    db: &mut SqliteConnection,
+    change: i64,
+    now: OffsetDateTime,
+    timezone: &str,
+) -> Result<Undone, Error> {
     let changed = items(db, change).await?;
     if changed.is_empty() {
         return Ok(Undone::NotUndoable);
     }
     if let Some(refused) = undone_before(db, change).await? {
         return Ok(refused);
+    }
+    for changed in &changed {
+        if purged::is_purged(db, changed.kind, changed.item).await? {
+            return Ok(Undone::Gone);
+        }
     }
     let mut later = None;
     let mut back = Vec::with_capacity(changed.len());
@@ -365,13 +447,24 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime) -> Re
             Kind::Memory => memories::standing(db, item).await?,
             Kind::Skill => skills::standing(db, item).await?,
             Kind::Version => skills::version_standing(db, item).await?,
+            Kind::Task => tasks::standing(db, item).await?,
+            Kind::Source => sources::standing(db, item).await?,
+            Kind::Threshold => judges::standing(db, item).await?,
         };
+        if kind.has_steps()
+            && let Some(last) = later_step(db, change, kind, item, before.as_ref(), &after).await?
+        {
+            return Ok(Undone::Later(last));
+        }
         let was_left = before.as_ref() == Some(&after);
         let in_place = match &present {
             Some(present) => is_in_place(kind, before.as_ref(), &after, present)?,
             None => false,
         };
         let Some(present) = present.filter(|_| in_place) else {
+            if kind == Kind::Task {
+                return Ok(Undone::TaskChanged(item));
+            }
             later = later.max(last_change(db, kind, item).await?);
             continue;
         };
@@ -380,6 +473,10 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime) -> Re
             (Some(before), Kind::Memory) => memories::brought_back(&before, &after)?,
             (Some(before), Kind::Skill) => skills::brought_back(db, item, before).await?,
             (Some(before), Kind::Version) => skills::version_brought_back(&before, &after)?,
+            (Some(before), Kind::Task) => tasks::brought_back(&before, &after, &present)?,
+            (Some(before), Kind::Source | Kind::Threshold) => before,
+            // No change of the log adds one of these.
+            (None, Kind::Task | Kind::Source | Kind::Threshold) => return Err(Error::Impossible),
             (None, Kind::Memory) => memories::taken_back(&after)?,
             (None, Kind::Skill) => skills::taken_back()?,
             (None, Kind::Version) => skills::version_taken_back(&after)?,
@@ -389,22 +486,67 @@ async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime) -> Re
     if let Some(later) = later {
         return Ok(Undone::Later(later));
     }
+    let mut due = Vec::new();
+    for changed in back.iter().filter(|changed| changed.kind == Kind::Task) {
+        due.extend(tasks::due_again(db, changed, now, timezone).await?);
+    }
     let new = NewChange { undoes: Some(change), ..NewChange::by_owner(What::Undone, now) };
-    record(db, new, &back).await.map(Undone::Done)
+    let undone = record(db, new, &back).await?;
+    for (task, next) in due {
+        tasks::set_due(db, task, next).await?;
+    }
+    Ok(Undone::Done(undone))
 }
 
 /// Whether a row is still as the change has left it. One that was left waiting is, if it was rejected since: nothing
 /// waits again, so no undoing could bring that back.
 fn is_in_place(kind: Kind, before: Option<&Value>, after: &Value, present: &Value) -> Result<bool, Error> {
+    if kind == Kind::Task {
+        return Ok(before.is_some_and(|before| tasks::is_in_place(before, after, present)));
+    }
     if kind == Kind::Memory && before == Some(after) {
         return memories::is_in_place(present, after);
     }
     let was_rejected = match kind {
         Kind::Memory => memories::rejected_since(after, present)?,
         Kind::Version => skills::rejected_since(after, present)?,
-        Kind::Skill => false,
+        Kind::Skill | Kind::Task | Kind::Source | Kind::Threshold => false,
     };
     Ok(present == after || was_rejected)
+}
+
+/// The last later change that still counts and has changed the same of a row as this one. The state alone does not tell:
+/// two pauses of a task for the same reason leave the same, and so do a step up and one down again.
+async fn later_step(
+    db: &mut SqliteConnection,
+    change: i64,
+    kind: Kind,
+    item: i64,
+    before: Option<&Value>,
+    after: &Value,
+) -> Result<Option<i64>, Error> {
+    let rows = sqlx::query!(
+        r#"SELECT h.id AS "id!", h.undoes, c.before AS "before: Json<Value>", c.after AS "after: Json<Value>"
+           FROM changed c JOIN changes h ON h.id = c.change_id
+           WHERE c.kind = ? AND c.item = ? AND c.change_id > ? ORDER BY c.change_id DESC"#,
+        kind,
+        item,
+        change
+    );
+    let rows = rows.fetch_all(db).await?;
+    let undone: HashMap<i64, i64> = rows.iter().filter_map(|row| Some((row.id, row.undoes?))).collect();
+    let counts = |id: i64| {
+        let (mut first, mut is_undoing) = (id, false);
+        while let Some(before) = undone.get(&first).filter(|before| **before > change) {
+            (first, is_undoing) = (*before, !is_undoing);
+        }
+        !is_undoing && !undone.values().any(|undone| *undone == id)
+    };
+    let last = rows.iter().find(|row| {
+        let of = row.before.as_ref().map(|before| &before.0);
+        counts(row.id) && (kind != Kind::Task || tasks::change_the_same((before, after), (of, &row.after.0)))
+    });
+    Ok(last.map(|row| row.id))
 }
 
 /// Why the change cannot be undone, if it was undone before. When that was undone in turn, the change counts again, and
@@ -424,7 +566,7 @@ async fn undone_before(db: &mut SqliteConnection, change: i64) -> Result<Option<
     })
 }
 
-async fn last_change(db: &mut SqliteConnection, kind: Kind, item: i64) -> Result<Option<i64>, Error> {
+pub(super) async fn last_change(db: &mut SqliteConnection, kind: Kind, item: i64) -> Result<Option<i64>, Error> {
     Ok(sqlx::query_scalar!(
         r#"SELECT MAX(change_id) AS "last?: i64" FROM changed WHERE kind = ? AND item = ?"#,
         kind,

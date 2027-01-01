@@ -8,7 +8,9 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::channels::{Arrived, ChannelName, ChatKind};
+use crate::checks::has_threshold;
 use crate::error::Error;
+use crate::evolution::night::Window;
 use crate::tools::defs::{RECALL, SEND_FILE, TOOL_NAMES};
 
 /// Also the API token prefix.
@@ -37,6 +39,7 @@ pub struct Settings {
     pub decision: Option<DecisionSettings>,
     pub memory: Memory,
     pub skills: Skills,
+    pub evolution: Evolution,
     pub matrix: Option<Matrix>,
     pub signal: Option<Signal>,
     pub transcription: Option<Transcription>,
@@ -65,6 +68,7 @@ impl Default for Settings {
             decision: None,
             memory: Memory::default(),
             skills: Skills::default(),
+            evolution: Evolution::default(),
             matrix: None,
             signal: None,
             transcription: None,
@@ -260,9 +264,46 @@ pub struct Checks {
     /// Whether the model is told what a check has found, and has one chance to put it right. Otherwise that is only
     /// marked.
     pub correct: bool,
+    /// Whether the librarian asks how the runs of the owner went. Always, but where only the runs themselves are to be
+    /// measured, so it is no setting.
+    #[serde(skip)]
+    pub afterwards: bool,
+}
+
+impl Settings {
+    /// Whether anybody is asked how the runs of the owner went.
+    pub(crate) fn looks_back(&self) -> bool {
+        self.evolution.enabled && self.checks.look_back()
+    }
+
+    /// Whether it is measured how often the judges are right: whenever a loop can act, because the verdicts about workers and
+    /// the questions before an act come from a judge also where nobody looks back at answers.
+    pub(crate) fn measures_judges(&self) -> bool {
+        self.evolution.enabled && self.checks.afterwards
+    }
+
+    /// Whether the threshold for saving is set for each source by how runs went that had nothing from it.
+    pub(crate) fn weighs_sources(&self) -> bool {
+        self.evolution.enabled && self.memory.enabled && self.decision.as_ref().is_some_and(|decision| decision.active)
+    }
+
+    /// Nothing is left out for a loop that does not run: an answer without what was learned costs something.
+    pub fn left_out(&self) -> LeaveOut {
+        let LeaveOut { each, source } = self.evolution.leave_out;
+        if self.evolution.enabled {
+            LeaveOut { each, source: if self.weighs_sources() { source } else { 0.0 } }
+        } else {
+            LeaveOut::NOTHING
+        }
+    }
 }
 
 impl Checks {
+    /// Whether the checks leave room for asking how the runs of the owner went.
+    pub(crate) fn look_back(&self) -> bool {
+        self.answers && self.afterwards
+    }
+
     /// Which are on.
     pub fn in_words(&self) -> String {
         let which = match (self.answers, self.workers) {
@@ -277,7 +318,7 @@ impl Checks {
 
 impl Default for Checks {
     fn default() -> Self {
-        Self { answers: true, workers: true, learned: true, correct: true }
+        Self { answers: true, workers: true, learned: true, correct: true, afterwards: true }
     }
 }
 
@@ -296,6 +337,9 @@ pub struct DecisionSettings {
     /// The evidence is shortened to this before it is sent.
     #[serde(default = "default_context_chars")]
     pub context_chars: usize,
+    /// By the name of a question, from which probability on its yes counts. The others are measured.
+    #[serde(default)]
+    pub thresholds: BTreeMap<String, f64>,
 }
 
 fn default_active() -> bool {
@@ -396,6 +440,55 @@ pub struct Skills {
 impl Default for Skills {
     fn default() -> Self {
         Self { enabled: true, shown: 20, draft: true }
+    }
+}
+
+/// What Kuang does to find out whether what it has learned helps, and what it makes of that.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Evolution {
+    /// Without it, no run is judged afterwards, memories come in the order of the search, and nothing is left out.
+    pub enabled: bool,
+    /// When the housekeeping is done, by the clock of `timezone`.
+    pub night: Window,
+    /// Only tests, and work that is itself measured, take another value.
+    #[serde(skip)]
+    pub leave_out: LeaveOut,
+    /// Whether confirmed work becomes test cases.
+    #[serde(skip)]
+    pub cases: bool,
+    /// Whether the housekeeping is done. It is also done without `enabled`.
+    #[serde(skip)]
+    pub housekeeping: bool,
+}
+
+/// How probable it is that something that a prompt would get is left out of it, to see what that changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeaveOut {
+    /// Each memory and skill by itself.
+    pub each: f64,
+    /// All from one source together. Otherwise a run with many of them would nearly always have some and lack some, and
+    /// there would be nothing to compare.
+    pub source: f64,
+}
+
+impl LeaveOut {
+    pub const NOTHING: Self = Self { each: 0.0, source: 0.0 };
+
+    pub(crate) fn is_on(self) -> bool {
+        self != Self::NOTHING
+    }
+}
+
+impl Default for Evolution {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            night: Window::default(),
+            leave_out: LeaveOut { each: 0.1, source: 0.05 },
+            cases: true,
+            housekeeping: true,
+        }
     }
 }
 
@@ -611,6 +704,11 @@ impl Settings {
             && (message.kind != ChatKind::Group || self.lists(channel, ChatKind::Group, &message.address, ""))
     }
 
+    /// Also in a group, where the owner is a guest otherwise.
+    pub(crate) fn is_from_owner(&self, channel: ChannelName, message: &Arrived) -> bool {
+        self.lists(channel, ChatKind::Owner, &message.address, &message.sender)
+    }
+
     /// Whether a chat of this kind still belongs to somebody in the lists: a group by its address, any other one by the
     /// `sender` who has written there.
     pub(crate) fn lists(&self, channel: ChannelName, kind: ChatKind, address: &str, sender: &str) -> bool {
@@ -708,6 +806,17 @@ impl DecisionSettings {
         }
         if self.context_chars < FEWEST_CONTEXT_CHARS {
             return refuse(format!("Set app.decision.context_chars to a number of at least {FEWEST_CONTEXT_CHARS}."));
+        }
+        for (question, threshold) in &self.thresholds {
+            if !has_threshold(question) {
+                return refuse(format!(
+                    "app.decision.thresholds has {question}, which is no question with a threshold; `kuang eval checks \
+                     --judge decision` lists the questions."
+                ));
+            }
+            if !(0.0..=1.0).contains(threshold) {
+                return refuse(format!("Set app.decision.thresholds.{question} to a number from 0 to 1."));
+            }
         }
         Ok(())
     }
@@ -898,6 +1007,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_source_is_left_out_only_while_somebody_compares_it() {
+        let decides = |active| {
+            let toml =
+                format!("format = \"systemone\"\nbase_url = \"http://127.0.0.1:1/\"\nmodel = \"m\"\nactive = {active}");
+            Settings { decision: Some(toml::from_str(&toml).unwrap()), ..Settings::default() }
+        };
+        let of = |settings: &Settings| (settings.left_out().each, settings.left_out().source);
+        assert_eq!(of(&decides(true)), (0.1, 0.05));
+        assert_eq!(of(&decides(false)), (0.1, 0.0));
+        assert_eq!(of(&Settings::default()), (0.1, 0.0));
+        let mut settings = decides(true);
+        settings.memory.enabled = false;
+        assert_eq!(of(&settings), (0.1, 0.0));
+        settings.evolution.enabled = false;
+        assert_eq!(of(&settings), (0.0, 0.0));
+    }
+
+    #[test]
     fn secrets_are_all_configured_keys_and_passwords() {
         let backend = |name: &str, api_key: Option<&str>| BackendConfig {
             name: name.into(),
@@ -919,6 +1046,7 @@ mod tests {
                 model: "m".into(),
                 active: false,
                 context_chars: default_context_chars(),
+                thresholds: BTreeMap::new(),
             }),
             memory: toml::from_str(
                 "[embeddings]\nbase_url = \"http://127.0.0.1:8081/v1\"\nmodel = \"m\"\napi_key = \" key-e \"",

@@ -11,11 +11,13 @@ use utoipa::{IntoParams, PartialSchema, ToSchema};
 use super::connections::StateView;
 use crate::channels::ChannelName;
 use crate::config::Checks;
+use crate::evolution::night::NightReport;
 use crate::service::{self, RunDetail, Service, WorkerDetail};
 use crate::store::index::IndexStatus;
 use crate::store::{
     Check, CheckAnswer, CheckFilter, Judged, KeptFile, Message, OnlyChecks, Origin, Question, Role, Run, RunStatus,
-    Setting, Step, StepKind, StepStatus, Task, TaskFilter, TaskMode, TaskStatus, Thread, ToolCall, Verdict, Workflow,
+    Setting, Step, StepKind, StepStatus, Task, TaskFilter, TaskMode, TaskStatus, Thread, ToolCall, Verdict,
+    VerdictSource, Workflow,
 };
 use crate::tools::defs::{TASK, defs};
 use crate::tools::path::{Event, line};
@@ -31,6 +33,20 @@ pub(super) struct Me {
     pub(super) username: String,
     /// Only the owner's threads can use commands and files, and only the owner decides about calls.
     pub(super) owner: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct NightView {
+    /// How much was done of what since the night began. What had nothing to do is missing.
+    done: BTreeMap<&'static str, u64>,
+    /// What is not done yet. Empty once nothing is due any more.
+    left: Vec<&'static str>,
+}
+
+impl From<NightReport> for NightView {
+    fn from(NightReport { done, left }: NightReport) -> Self {
+        Self { done, left }
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -73,6 +89,14 @@ pub(super) struct OpenThread {
     /// Without one, the thread is new and gets a name.
     pub(super) name: Option<String>,
     pub(super) origin: ClientOrigin,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(super) struct NightQuery {
+    /// Anything that you make up. If the answer is lost, ask again with the same one: then you get what that night has
+    /// done, also if it has ended in the meantime.
+    pub(super) key: Option<String>,
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -246,10 +270,13 @@ pub(super) struct RunView {
     pub(super) id: i64,
     pub(super) thread: i64,
     pub(super) status: RunStatus,
-    /// Of a worker, whether it has reached its objective; of an answer to you, your rating.
+    /// Of a worker, whether it has reached its objective; of an answer to you, whether it did what you had asked for.
     pub(super) verdict: Verdict,
+    /// Whose word it is: yours, that of a comparison, what your next message says, or that of a model. Nothing without a
+    /// verdict.
+    pub(super) verdict_source: Option<VerdictSource>,
     /// Why a worker that is done has its verdict. It is the text of a model, or that of Kuang when the result was not
-    /// checked. Nothing once you have marked the verdict as wrong.
+    /// checked. Nothing where the verdict that counts is another one than that of the model.
     pub(super) reason: Option<String>,
     /// No message of yours has led to it: it is a notice, or it answers a report of workers.
     pub(super) unasked: bool,
@@ -260,6 +287,8 @@ pub(super) struct RunView {
     #[serde(with = "time::serde::rfc3339::option")]
     pub(super) ended_at: Option<OffsetDateTime>,
     pub(super) steps: Vec<StepView>,
+    /// It ended so long ago that most of its steps were deleted, and what the others did.
+    pub(super) emptied: bool,
     pub(super) reply: Option<ReplyView>,
     /// What came with the message and what the run has sent you. `/files/{id}` has the content.
     pub(super) files: Vec<FileView>,
@@ -346,18 +375,20 @@ impl From<Step> for StepView {
 }
 
 impl From<RunDetail> for RunView {
-    fn from(RunDetail { run, steps, files, reason, reply, flags }: RunDetail) -> Self {
+    fn from(RunDetail { run, steps, is_emptied, files, reason, reply, flags }: RunDetail) -> Self {
         Self {
             id: run.id,
             thread: run.thread_id,
             status: run.status,
             verdict: run.verdict,
+            verdict_source: run.verdict_source,
             reason,
             unasked: run.is_unasked(),
             error: run.error,
             created_at: run.created_at,
             ended_at: run.ended_at,
             steps: steps.into_iter().map(StepView::from).collect(),
+            emptied: is_emptied,
             files: files.into_iter().map(FileView::from).collect(),
             reply: reply.map(|answer| ReplyView {
                 message: answer.message,
@@ -572,6 +603,8 @@ pub(super) struct WorkerView {
     /// Whether it has reached its objective, as far as that was checked.
     pub(super) verdict: Verdict,
     /// As in a run.
+    pub(super) verdict_source: Option<VerdictSource>,
+    /// As in a run.
     pub(super) reason: Option<String>,
     /// Why it failed.
     pub(super) error: Option<String>,
@@ -616,6 +649,7 @@ impl From<WorkerDetail> for WorkerView {
             profile: worker.profile,
             status: run.status,
             verdict: run.verdict,
+            verdict_source: run.verdict_source,
             reason: worker.reason,
             error: run.error,
             needs: worker.needs,

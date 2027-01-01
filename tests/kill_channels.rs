@@ -166,6 +166,24 @@ fn matrix_file(id: &str, sender: &str, name: &str, text: &str) -> Value {
     event(&format!("${id}"), sender, content)
 }
 
+/// What Alice does with the first answer once it is there, each in a sync of its own: two thumbs, of which she takes the
+/// second one away.
+const REACTIONS: [&str; 3] = ["$up", "$down", "$undone"];
+
+fn reaction(id: &str, answer: &str) -> Value {
+    let thumb = |key: &str| {
+        ("m.reaction", json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": answer, "key": key}}))
+    };
+    let (kind, content) = match id {
+        "$up" => thumb("👍"),
+        "$down" => thumb("👎"),
+        _ => ("m.room.redaction", json!({"redacts": "$down"})),
+    };
+    let mut made = event(id, ALICE, content);
+    made["type"] = kind.into();
+    made
+}
+
 /// What each sync of Matrix brings, by room.
 fn syncs() -> [Vec<(&'static str, Value)>; 4] {
     let voice = |name: &str| {
@@ -335,6 +353,20 @@ async fn world() -> World {
         }
         homeserver.give(&format!("s{number}"), sync);
     }
+    let first = syncs().len();
+    let server = homeserver.clone();
+    tokio::spawn(async move {
+        let answer = loop {
+            if let Some(answer) = server.event_of("Hello Alice, in Matrix.") {
+                break answer;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        for (number, id) in (first..).zip(REACTIONS) {
+            let events = [reaction(id, &answer)];
+            server.give_events(&format!("s{number}"), &format!("s{}", number + 1), HOME, &events);
+        }
+    });
     for (id, bytes) in [
         ("notes", b"Milk and bread.".to_vec()),
         ("roses", recording(3.0)),
@@ -474,7 +506,7 @@ impl World {
     }
 }
 
-const SETTLED: &str = "SELECT 20 = (SELECT COUNT(*) FROM received)
+const SETTLED: &str = "SELECT 23 = (SELECT COUNT(*) FROM received)
     AND NOT EXISTS (SELECT 1 FROM received WHERE state = 'new')
     AND NOT EXISTS (SELECT 1 FROM runs WHERE ended_at IS NULL)
     AND 20 = (SELECT COUNT(*) FROM outbox)
@@ -487,7 +519,7 @@ const OPEN: &str = "SELECT 'received ' || event || ' ' || state || ' ' || tries 
                      || COALESCE(o.error, '') FROM outbox o JOIN chats c ON c.id = o.chat_id";
 
 /// What there must never be, whenever the server is killed. Each gives the rows that are half there.
-const HALF_DONE: [(&str, &str); 14] = [
+const HALF_DONE: [(&str, &str); 17] = [
     (
         "a chat without a message",
         "SELECT address FROM chats c WHERE NOT EXISTS (SELECT 1 FROM received WHERE chat_id = c.id)",
@@ -505,7 +537,7 @@ const HALF_DONE: [(&str, &str); 14] = [
         "a message that is done with, but has neither a run nor an answer",
         "SELECT address FROM chats c
          WHERE (SELECT COUNT(*) FROM received WHERE chat_id = c.id AND state <> 'new' AND message_id IS NULL
-                  AND event NOT IN ('$new','$hum'))
+                  AND event NOT IN ('$new','$hum','$up','$down','$undone'))
             <> (SELECT COUNT(*) FROM outbox WHERE chat_id = c.id AND kind = 'reply')",
     ),
     (
@@ -563,6 +595,26 @@ const HALF_DONE: [(&str, &str); 14] = [
         "what has gone in part, but is not noted as begun",
         "SELECT kind || ' ' || item FROM outbox WHERE part > 0 AND state = 'waiting' AND tries = 0",
     ),
+    (
+        "a thumb that is dealt with, but neither counts nor waits for its message to be noted",
+        "SELECT event FROM received r WHERE event = '$up' AND state = 'done'
+           AND NOT EXISTS (SELECT 1 FROM thumbs t JOIN runs ON runs.id = t.run_id
+                           WHERE t.received_id = r.id AND runs.verdict_source = 'owner')
+           AND NOT EXISTS (SELECT 1 FROM early_reactions WHERE received_id = r.id)",
+    ),
+    (
+        "a thumb that is still there after it was taken away, or that waits for nothing",
+        "SELECT 'the second thumb' FROM received d JOIN received u ON u.event = '$undone' AND u.state = 'done'
+         WHERE d.event = '$down' AND (EXISTS (SELECT 1 FROM thumbs WHERE received_id = d.id)
+                                      OR EXISTS (SELECT 1 FROM early_reactions WHERE received_id = d.id))
+         UNION ALL SELECT 'one that waits' FROM early_reactions e
+         WHERE EXISTS (SELECT 1 FROM sent_parts s WHERE s.chat_id = e.chat_id AND s.event = e.event)",
+    ),
+    (
+        "a part whose event is not known, so that a thumb at it would say nothing",
+        "SELECT o.kind || ' ' || o.item FROM outbox o JOIN chats c ON c.id = o.chat_id
+         WHERE c.channel = 'matrix' AND o.part <> (SELECT COUNT(*) FROM sent_parts WHERE outbox_id = o.id)",
+    ),
 ];
 
 /// What holds at every moment.
@@ -573,8 +625,9 @@ async fn assert_nothing_half_done(pool: &SqlitePool, world: &World, again: usize
     // The position and what is before it.
     let position = texts(pool, "SELECT position FROM channel_state WHERE channel = 'matrix'").await;
     let read: usize = position.first().map_or(0, |at| at.rsplit_once(" s").unwrap().1.parse().unwrap());
-    let brought: BTreeSet<String> =
-        syncs()[..read].iter().flatten().map(|(_, event)| event["event_id"].as_str().unwrap().to_owned()).collect();
+    let (syncs, last) = (syncs(), read.saturating_sub(syncs().len()));
+    let messages = syncs.iter().take(read).flatten().map(|(_, event)| event["event_id"].as_str().unwrap());
+    let brought: BTreeSet<String> = messages.chain(REACTIONS.into_iter().take(last)).map(str::to_owned).collect();
     let mut saved = texts(pool, "SELECT event FROM received WHERE channel = 'matrix'").await;
     // One that cannot be read is saved before the others, and comes again with them.
     saved.retain(|event| event != "$odd" || brought.contains(event));
@@ -618,7 +671,11 @@ async fn assert_done_once(pool: &SqlitePool, world: &World, kills: usize, about:
         assert_eq!(counts[address], expected.len(), "{address}: {about}");
     }
     let received = "SELECT state || ' ' || COUNT(*) FROM received GROUP BY state ORDER BY 1";
-    assert_eq!(texts(pool, received).await, ["declined 3", "done 17"], "{about}");
+    assert_eq!(texts(pool, received).await, ["declined 3", "done 20"], "{about}");
+    let judged =
+        "SELECT r.verdict || ' ' || r.verdict_source || ' ' || (SELECT COUNT(*) FROM thumbs) || ' ' || m.content
+                  FROM runs r JOIN messages m ON m.run_id = r.id AND m.role = 'assistant' WHERE r.verdict <> 'unknown'";
+    assert_eq!(texts(pool, judged).await, ["met owner 1 Hello Alice, in Matrix."], "{about}");
     let runs = "SELECT status || ' ' || COUNT(*) FROM runs GROUP BY status ORDER BY 1";
     assert_eq!(texts(pool, runs).await, ["cancelled 1", "done 14"], "{about}");
     let parcels = "SELECT c.address || ' ' || o.state FROM outbox o JOIN chats c ON c.id = o.chat_id
@@ -728,6 +785,14 @@ const NO_PART: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF part ON outbox
 const NO_PART_IN_SIGNAL: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF part ON outbox
                                    WHEN (SELECT channel FROM chats WHERE id = NEW.chat_id) = 'signal'
                                  BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_EVENT_OF_PART: &str = "CREATE TRIGGER refuse BEFORE INSERT ON sent_parts
+                                BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_THUMB: &str = "CREATE TRIGGER refuse BEFORE INSERT ON thumbs
+                        BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NO_VERDICT_OF_THUMB: &str =
+    "CREATE TRIGGER refuse BEFORE UPDATE OF verdict ON runs WHEN NEW.verdict_source = 'owner'
+                                   BEGIN SELECT RAISE(ABORT, 'not yet'); END";
+const NOT_UNDONE: &str = "CREATE TRIGGER refuse BEFORE DELETE ON thumbs BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_PART_OF_FILE: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF part ON outbox WHEN NEW.kind = 'file'
                                BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 const NO_SECOND_PART: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF part ON outbox WHEN NEW.part = 2
@@ -741,7 +806,7 @@ const NO_END_OF_CALLER: &str = "CREATE TRIGGER refuse_end BEFORE UPDATE OF ended
                                   WHEN EXISTS (SELECT 1 FROM steps WHERE run_id = NEW.id AND name = 'send_file')
                                 BEGIN SELECT RAISE(ABORT, 'not yet'); END";
 
-const REFUSED: [(&[&str], &str); 23] = [
+const REFUSED: [(&[&str], &str); 27] = [
     (&[NOTHING_DROPPED], NOT_DONE),
     (&[NO_SENTENCE], NOT_SAVED),
     (&[NEW_NOT_DONE], NOT_DONE),
@@ -761,6 +826,10 @@ const REFUSED: [(&[&str], &str); 23] = [
     (&[NOT_BEGUN], NOT_DONE),
     (&[NO_PART], NOT_DONE),
     (&[NO_PART_IN_SIGNAL], NOT_DONE),
+    (&[NO_EVENT_OF_PART], NOT_DONE),
+    (&[NO_THUMB], NOT_DONE),
+    (&[NO_VERDICT_OF_THUMB], NOT_DONE),
+    (&[NOT_UNDONE], NOT_DONE),
     (&[NO_PART_OF_FILE], NOT_DONE),
     (&[NO_SECOND_PART], NOT_DONE),
     (&[NOT_SENT], NOT_DONE),
@@ -804,7 +873,7 @@ async fn standing(pool: &SqlitePool) -> BTreeSet<&'static str> {
     let voice = "SELECT COUNT(*) FROM received WHERE state = 'new' AND content ->> '$.media[0].kind' = 'voice'";
     let states = [
         ("nothing received", received == 0),
-        ("some received", (1..20).contains(&received)),
+        ("some received", (1..23).contains(&received)),
         ("a run at work", count("SELECT COUNT(*) FROM runs WHERE ended_at IS NULL").await > 0),
         ("a recording waits", count(voice).await > 0),
         ("some has gone", (1..18).contains(&count("SELECT COUNT(*) FROM outbox WHERE state = 'sent'").await)),

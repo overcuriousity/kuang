@@ -1,0 +1,146 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", skill_id, version AS \"version: u32\", summary, documentation,\n                  state AS \"state: VersionState\", source AS \"source: Source\", outside AS \"outside: bool\",\n                      revised AS \"revised: bool\", run_id,\n                  created_at AS \"created_at: OffsetDateTime\"\n           FROM skill_versions WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "skill_id",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "skill_id"
+          }
+        }
+      },
+      {
+        "name": "version: u32",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "name": "summary",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "summary"
+          }
+        }
+      },
+      {
+        "name": "documentation",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "documentation"
+          }
+        }
+      },
+      {
+        "name": "state: VersionState",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "name": "source: Source",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "revised: bool",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "revised"
+          }
+        }
+      },
+      {
+        "name": "run_id",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 10,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "8bb3477b21decb27b0a5000894831204be51242f5c3d57f363e70c1945791526"
+}

@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
+use super::learned::{Refused, done, log};
 use super::markdown::to_html;
 use super::workflows::finding;
 use super::{Ctx, Fields, owners_only, workbench};
@@ -22,6 +23,7 @@ use crate::commands::TaskAction;
 use crate::engine::prompt::shown;
 use crate::engine::to_the_end;
 use crate::state::AppState;
+use crate::store::changes::Area;
 use crate::store::{FIRED, NOT_RUN, RunStatus, Task, TaskFilter, TaskMode, TaskStatus, Thread};
 use crate::tools::path::one_line;
 use crate::tools::tasks::parts_of;
@@ -54,6 +56,10 @@ struct TasksPage {
     form: Option<Form>,
     /// About a task that is not on the page.
     refused: Option<String>,
+    /// Why a change was not undone.
+    not_undone: Html,
+    /// Nothing on the later pages.
+    log: Html,
 }
 
 /// Says what was deleted, with the way back.
@@ -211,6 +217,26 @@ struct Asked {
     deleted_page: Option<u32>,
     /// The task that was just deleted.
     deleted: Option<i64>,
+    /// The first change in the log.
+    changes: Option<i64>,
+    /// The change that was just made.
+    done: Option<i64>,
+}
+
+/// What the page says besides the tasks.
+#[derive(Default)]
+struct Said {
+    status: StatusCode,
+    /// The task that was just deleted.
+    deleted: Option<i64>,
+    changes: Option<i64>,
+    done: Option<i64>,
+    not_undone: Html,
+}
+
+/// The page with the reason why a change of a task was not undone.
+pub(super) async fn refused(st: &AppState, ctx: &Ctx, status: StatusCode, why: Refused) -> Result<Response, OcError> {
+    page(st, ctx, Draft::empty(), None, None, Said { status, not_undone: Html::render(&why), ..Said::default() }).await
 }
 
 async fn tasks(
@@ -224,7 +250,8 @@ async fn tasks(
             return later_page(&st, &ctx, long, number).await;
         }
     }
-    page(&st, &ctx, Draft::empty(), None, None, asked.deleted).await
+    let Asked { deleted, changes, done, .. } = asked;
+    page(&st, &ctx, Draft::empty(), None, None, Said { deleted, changes, done, ..Said::default() }).await
 }
 
 /// `refused` says why the draft was not added, and `undone` why something could not be done with this task.
@@ -234,7 +261,7 @@ async fn page(
     draft: Draft,
     refused: Option<String>,
     mut undone: Option<(i64, String)>,
-    deleted: Option<i64>,
+    said: Said,
 ) -> Result<Response, OcError> {
     let (user, timezone) = (&ctx.user, &st.settings.timezone);
     let of = async |status| st.service.tasks(user, None, TaskFilter::Only(status)).await.map_err(owners_only);
@@ -270,9 +297,14 @@ async fn page(
         timezone: timezone.clone(),
         form: Some(Form::new(st, draft, &threads, refused, is_open)),
         refused: undone.map(|(_, sentence)| sentence),
+        not_undone: said.not_undone,
+        log: log(st, ctx, Area::Tasks, said.changes).await?,
     };
     let mut page = workbench(st, ctx, &[("/tasks".into(), "Tasks".into())], "Tasks", Html::render(&body));
-    if let Some(id) = deleted {
+    if let Some(change) = said.done {
+        page.notices = done(st, ctx, change).await?;
+    }
+    if let Some(id) = said.deleted {
         page.notices = match st.service.deleted_task(user, id).await.map_err(OcError::from) {
             Ok(task) => Html::render(&Undo { id, name: one_line(&task.content) }),
             // It has been brought back since, or never was.
@@ -280,7 +312,7 @@ async fn page(
             Err(error) => return Err(error),
         };
     }
-    Ok(page.into_response())
+    Ok((said.status, page).into_response())
 }
 
 impl Long {
@@ -334,7 +366,14 @@ async fn later_page(st: &AppState, ctx: &Ctx, long: Long, number: u32) -> Result
         newer: Some(long.address(number - 1)),
         older: long.older(number, all),
     };
-    let body = TasksPage { groups: vec![group], timezone: timezone.clone(), form: None, refused: None };
+    let body = TasksPage {
+        groups: vec![group],
+        timezone: timezone.clone(),
+        form: None,
+        refused: None,
+        not_undone: Html::default(),
+        log: Html::default(),
+    };
     let trail = [("/tasks".into(), "Tasks".into()), (long.address(number), format!("Page {number}"))];
     Ok(workbench(st, ctx, &trail, title, Html::render(&body)).into_response())
 }
@@ -443,7 +482,7 @@ async fn add(State(st): State<AppState>, ctx: Ctx, Fields(draft): Fields<Draft>)
     match added.await.map_err(OcError::from) {
         Ok(task) => Ok(Redirect::to(&format!("/tasks#task-{}", task.id)).into_response()),
         Err(OcError::Unprocessable(sentence)) => {
-            let page = page(&st, &ctx, draft, Some(sentence), None, None).await?;
+            let page = page(&st, &ctx, draft, Some(sentence), None, Said::default()).await?;
             Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
         }
         Err(error) => Err(error),
@@ -474,6 +513,6 @@ async fn act(
     };
     // A task that could not be brought back still can be, once there is room for it.
     let deleted = (action == "restore").then_some(id);
-    let page = page(&st, &ctx, Draft::empty(), None, Some((id, sentence)), deleted).await?;
+    let page = page(&st, &ctx, Draft::empty(), None, Some((id, sentence)), Said { deleted, ..Said::default() }).await?;
     Ok((status, page).into_response())
 }

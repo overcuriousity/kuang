@@ -9,7 +9,7 @@ use oc_kit::identity::users::User;
 use tokio_util::sync::CancellationToken;
 
 use super::{NO_ATTACHMENT, Sent, Service, ServiceParts, refusal_as_reply};
-use crate::channels::{Arrived, Channel, ChannelName, ChatKind, NOT_UNDER_WAY, Parcel, State, Verification};
+use crate::channels::{Arrived, Channel, ChannelName, ChatKind, NOT_UNDER_WAY, Parcel, Reaction, State, Verification};
 use crate::commands::{self, Command, Input};
 use crate::engine::to_the_end;
 use crate::error::Error;
@@ -311,6 +311,8 @@ impl Service {
         position: Option<&str>,
     ) -> Result<usize, Error> {
         let ServiceParts { store, settings, .. } = &*self.parts;
+        // Of anybody else it says nothing.
+        arrived.retain(|message| message.reaction.is_none() || settings.is_from_owner(channel, message));
         arrived.retain(|message| {
             let is_admitted = settings.admits(channel, message);
             if !is_admitted {
@@ -423,6 +425,18 @@ impl Service {
         };
         store.answer_command(received, &reply).await?;
         Ok(true)
+    }
+
+    /// Takes a thumb at a message of Kuang for what the owner says of its run, as `/good` and `/bad` are, and its removal
+    /// for taking that back. One of anybody else is dropped. Nobody is answered.
+    pub async fn react(&self, message: &Received, reaction: &Reaction) -> Result<(), Error> {
+        let ServiceParts { store, settings, .. } = &*self.parts;
+        // The lists may have changed since it was saved.
+        if !settings.is_from_owner(store.chat(message.chat).await?.channel, &message.arrived) {
+            store.decline(message.id, None).await?;
+            return Ok(());
+        }
+        store.react(message, reaction).await
     }
 
     /// Queues the run that answers a received message, and tells the chat what is in `told`.

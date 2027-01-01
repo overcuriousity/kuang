@@ -21,6 +21,10 @@ const CONNECT: Duration = Duration::from_secs(10);
 const ANSWER: Duration = Duration::from_secs(30);
 /// A `/compact` is answered once the model has; the server gives up after 330 seconds.
 const SENDING: Duration = Duration::from_secs(340);
+/// The server answers after 2 hours at the latest.
+const NIGHT: Duration = Duration::from_secs(2 * 60 * 60 + 60);
+/// Before asking again for a night whose answer was cut off.
+const CUT_OFF: Duration = Duration::from_secs(5);
 /// The largest file over a slow line.
 const LOADING: Duration = Duration::from_secs(600);
 /// The server sends something at least every 15 seconds.
@@ -395,6 +399,31 @@ impl Server {
         let thread = thread.map(|id| id.to_string());
         let query: Vec<(&str, &str)> = thread.iter().map(|id| ("thread", id.as_str())).collect();
         self.read("/status", &query).await
+    }
+
+    /// What stands between here and the server may not wait for hours. The night goes on then, and asking again waits for
+    /// the same one.
+    pub(super) async fn night(&self) -> Result<Value, Error> {
+        // With it, a night that has ended in the meantime is not done once more.
+        let key = uuid::Uuid::new_v4().to_string();
+        let asking = async {
+            loop {
+                let answered = match self.call(Method::POST, "/night", &[("key", &key)], None, None).await {
+                    Ok(response) => self.json(response).await,
+                    Err(error) => Err(error),
+                };
+                match answered {
+                    Err(Error::Refused { status: 404, .. }) => {
+                        return Err(Error::Failed(format!("{} runs an older version of Kuang.", self.name())));
+                    }
+                    Err(Error::Broken(_) | Error::Refused { status: 502 | 504, .. }) => {
+                        tokio::time::sleep(CUT_OFF).await;
+                    }
+                    answer => return answer,
+                }
+            }
+        };
+        tokio::time::timeout(NIGHT, asking).await.unwrap_or_else(|_| Err(self.broken()))
     }
 
     /// `waits` says how often to wait when the server asks for it.

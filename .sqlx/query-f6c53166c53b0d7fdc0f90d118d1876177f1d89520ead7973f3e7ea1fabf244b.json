@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE evidence SET text = '' WHERE step_id IN (SELECT id FROM steps WHERE run_id = ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "f6c53166c53b0d7fdc0f90d118d1876177f1d89520ead7973f3e7ea1fabf244b"
+}

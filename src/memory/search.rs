@@ -19,7 +19,7 @@ const LIST: u32 = 50;
 /// How long the endpoint is left alone after a failure.
 const PAUSE: Duration = Duration::from_secs(30);
 /// So much that being in both lists counts for more than being the first of one.
-const RANK_OFFSET: f64 = 60.0;
+pub(crate) const RANK_OFFSET: f64 = 60.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Found {

@@ -60,7 +60,7 @@ pub async fn engine_with(change: impl FnOnce(&mut Settings)) -> Fixture {
     let sender = Events::new(4096);
     let events = sender.subscribe();
     let thread = store.store.thread(store.user, Some("a"), Origin::Web).await.unwrap().id;
-    let engine = Arc::new(build(&store, &place, &settings, &sender));
+    let engine = Arc::new(build(&store, &place, &settings, &sender, None));
     Fixture {
         engine,
         server,
@@ -76,7 +76,8 @@ pub async fn engine_with(change: impl FnOnce(&mut Settings)) -> Fixture {
     }
 }
 
-fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events) -> Engine {
+/// `limit` is how long a check may take, if it is another time than that of the server.
+fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events, limit: Option<Duration>) -> Engine {
     let store = store.store.clone();
     let redactor = Redactor::new([KEY.to_owned()]);
     let search = Arc::new(Search::new(store.clone(), &settings.owner, embedder(settings)));
@@ -90,8 +91,12 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
     let sandbox = place.sandbox.clone();
     let tools = Toolbox::new(store.clone(), search.clone(), sandbox, files(place), settings, redactor.clone(), decider);
     let path = ToolPath::new(store.clone(), tools, settings.clone().into(), redactor.clone(), events.clone());
+    let judges = match limit {
+        Some(limit) => Judges::with_limits(limit, limit, data, settings, store.clone(), redactor.clone()),
+        None => Judges::new(data, settings, store.clone(), redactor.clone()),
+    };
     Engine::new(EngineParts {
-        judges: Judges::new(data, settings, store.clone(), redactor.clone()).unwrap(),
+        judges: judges.unwrap(),
         judging: pool(&settings.roles.checks),
         checks: settings.checks.clone(),
         store,
@@ -107,6 +112,8 @@ fn build(store: &TestStore, place: &Place, settings: &Settings, events: &Events)
         context: settings.context.clone(),
         memory: settings.memory.clone(),
         skills: settings.skills.clone(),
+        evolution: settings.evolution.clone(),
+        leave_out: settings.left_out(),
         search,
         events: events.clone(),
         redactor,
@@ -127,7 +134,12 @@ impl Fixture {
     /// What a restart does, with other settings if wanted.
     pub fn restart(&mut self, change: impl FnOnce(&mut Settings)) {
         change(&mut self.settings);
-        self.engine = Arc::new(build(&self.store, &self.place, &self.settings, &self.sender));
+        self.engine = Arc::new(build(&self.store, &self.place, &self.settings, &self.sender, None));
+    }
+
+    /// The same, with less time for each check.
+    pub fn restart_with_limit(&mut self, limit: Duration) {
+        self.engine = Arc::new(build(&self.store, &self.place, &self.settings, &self.sender, Some(limit)));
     }
 
     /// What the interfaces use, with a runner that has not been given any thread yet.
@@ -154,6 +166,7 @@ impl Fixture {
             decider: super::decider(&self.settings, remembering.clone(), data, &self.store.store),
             remembering,
             redactor: Redactor::new([KEY.to_owned()]),
+            nights: kuang::evolution::night::Nights::default(),
             shell: self.place.sandbox.shell_available().map_err(|reason| reason.to_string()),
             supervised: self.supervised,
         })

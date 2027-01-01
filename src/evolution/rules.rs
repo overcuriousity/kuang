@@ -1,0 +1,224 @@
+//! When a loop acts. The starting values that decide this stand here, as data, so that saved ones can take their place.
+//! Those of what is measured, such as how many runs are asked about on a day, stand with what measures it.
+
+use serde::Serialize;
+
+use super::odds::{Counts, Rates, at_least, below, line_seen};
+
+/// What a loop does, as it is saved too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+pub enum Act {
+    /// Takes a memory out of use.
+    Retire,
+    /// Puts another version of a skill in use that is there already.
+    Replace,
+    /// Asks for more certainty before something is saved from a source.
+    Stricter,
+    /// Takes one step of that back.
+    Looser,
+    /// Leaves a task or a skill as it is for now.
+    Continue,
+    /// Gives a task or a skill another text.
+    Rewrite,
+    Pause,
+    /// Takes a skill out of use until there is another version.
+    Suspend,
+    /// Sets from which probability on a yes of a decision model counts.
+    Adjust,
+}
+
+/// What a rule was asked with and how certain that makes it, as it is saved with the act.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Measured {
+    pub uses: u32,
+    pub good: f64,
+    pub bad: f64,
+    /// Moved by the errors of whoever has judged.
+    pub line: f64,
+    pub certainty: f64,
+}
+
+/// Acts once it is certain enough that the true share of good outcomes is below the line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rule {
+    pub line: f64,
+    pub certainty: f64,
+    /// Fewer uses than this say nothing yet.
+    pub fewest: u32,
+    pub act: Act,
+}
+
+impl Rule {
+    /// `uses` is not always the sum of the counts, because an outcome can count half. `rates` are those of whoever
+    /// has judged the outcomes.
+    pub fn holds(&self, uses: u32, counts: Counts, rates: Rates) -> bool {
+        self.is_met(&self.measured(uses, counts, rates))
+    }
+
+    /// As for [`Rule::holds`]. Judges that are no better than chance make nothing certain: with their rates the line would lie
+    /// where any share is below it.
+    pub fn measured(&self, uses: u32, Counts { good, bad }: Counts, rates: Rates) -> Measured {
+        let line = line_seen(self.line, rates);
+        let certainty = if rates.is_better_than_chance() { below(good, bad, line) } else { 0.0 };
+        Measured { uses, good, bad, line, certainty }
+    }
+
+    pub fn is_met(&self, measured: &Measured) -> bool {
+        measured.uses >= self.fewest && measured.certainty >= self.certainty
+    }
+}
+
+/// A memory that harms more often than it helps.
+pub const MEMORY_HARMS: Rule = Rule { line: 0.5, certainty: 0.95, fewest: 4, act: Act::Retire };
+
+/// How likely it may be that a judge has said only by its errors of so many runs that a memory misled them. With more, that
+/// counts for nothing. There are six looks at each window, and all of them in a year are wrong about less than 5% of the
+/// memories that mislead nobody (`tests/regulation.rs`).
+pub const MISLED_BY_ERROR: f64 = 0.002;
+
+/// So many runs that a judge was asked about are looked at together, and then the next ones by themselves. Otherwise a
+/// memory that was true for a year would stay for another one after it went out of date.
+pub const MISLED_WINDOW: u32 = 128;
+
+/// How certain it must be that the judge errs no more often than is assumed. It was asked about few examples.
+pub const MISLED_CERTAINTY: f64 = 0.9;
+
+/// So many of its newest answers about other memories show how often it errs. Most memories mislead nobody, so it does not
+/// do so more often than it says yes there.
+pub const MISLED_OTHERS: u32 = 1_000;
+
+/// How many of the runs that a judge was asked about come before those that are looked at, and how many these are. That is
+/// after 4 runs of a window, 8, 16 and so on, because looking at each new one would find a streak in nearly every memory in
+/// time. The window before is there too: its last look would be missed if the next run is weighed together with its last.
+pub fn looks(asked: u32) -> impl Iterator<Item = (u32, u32)> {
+    let before = asked.saturating_sub(1) / MISLED_WINDOW * MISLED_WINDOW;
+    let whole = (before > 0).then(|| (before - MISLED_WINDOW, MISLED_WINDOW));
+    let new = asked - before;
+    let begun = (new >= MEMORY_HARMS.fewest).then(|| (before, 1 << new.ilog2()));
+    whole.into_iter().chain(begun)
+}
+
+/// Whether a memory has misled more of these runs than the judge would say by its errors, which it makes with this
+/// probability.
+pub fn misleads(misled: u32, looked_at: u32, false_alarms: f64) -> bool {
+    misled > 0 && at_least(misled, looked_at, false_alarms) <= MISLED_BY_ERROR
+}
+
+/// A version of a skill that fails more often than it succeeds.
+pub const SKILL_FAILS: Rule = Rule { line: 0.5, certainty: 0.95, fewest: 5, act: Act::Replace };
+
+/// How certain it must be that an earlier version of a skill is better before it is used again.
+pub const SKILL_EARLIER_CERTAINTY: f64 = 0.8;
+
+/// After so many revisions that did not help, or that were of no use, a skill is suspended.
+pub const SKILL_FAILED_REVISIONS: u32 = 2;
+
+/// A revision is written from so many failed runs, drawn by chance.
+pub const SKILL_FAILED_SHOWN: usize = 2;
+
+/// How certain it must be that runs with something from a source do worse, or better, than runs from which it was
+/// withheld, before the threshold for saving from that source moves. With six looks in a year, chance moves it in at most
+/// one year of ten.
+pub const SOURCE_CERTAINTY: f64 = 0.99;
+
+/// How far that threshold moves each time.
+pub const SOURCE_STEP: f64 = 0.1;
+
+/// It moves so many times at most. After that, nearly nothing would be saved from the source any more, and nothing could
+/// show that it has become better.
+pub const SOURCE_MOST_STEPS: u32 = 3;
+
+/// With fewer runs on one of the sides there is nothing to compare.
+pub const SOURCE_FEWEST: u32 = 4;
+
+/// The runs of so many days are compared, once, and no run a second time. With fewer days there would be more looks, each
+/// at less. A step begins a new window too, so that enough is saved by the new threshold to be compared.
+pub const SOURCE_DAYS: u32 = 56;
+
+/// With fewer different runs with what was learned, or fewer in which some of it was left out by itself, the owner is shown no
+/// comparison: of so many, a share is known to about 20 points.
+pub const LEFT_OUT_FEWEST: u32 = 30;
+
+/// How often it is seen whether a window is full.
+pub const SOURCE_REST_HOURS: u32 = 24;
+
+/// A task is paused after so many failed runs in a row.
+pub const TASK_FAILED_IN_A_ROW: u32 = 5;
+
+/// A judge is asked what becomes of a task after so many runs in a row that missed its aim, and after as many again.
+pub const TASK_MISSED_IN_A_ROW: u32 = 3;
+
+/// So often such a task gets another text. If no run has reached the aim after that either, it is paused.
+pub const TASK_REWRITES: u32 = 2;
+
+/// The bundled examples count as so many observations each way for the error rates of a judge...
+pub const JUDGE_BUNDLED: u32 = 10;
+
+/// ...until there are so many real ones.
+pub const JUDGE_REAL: u32 = 30;
+
+/// The thresholds of a judge are set again after so many hours...
+pub const JUDGE_REST_HOURS: u32 = 7 * 24;
+
+/// ...from so many of the last observations...
+pub const JUDGE_LAST: u32 = 200;
+
+/// ...if there are at least so many.
+pub const JUDGE_FEWEST: u32 = 30;
+
+/// A threshold moves only if the mean of both rates gets better by so much. What the judge said before a move no longer
+/// counts, and by chance alone another one nearly always seems a little better.
+pub const JUDGE_GAIN: f64 = 0.05;
+
+/// A question that a judge answers with less accuracy, which is the mean of its two rates, goes to the other judge...
+pub const JUDGE_POOR: f64 = 0.55;
+
+/// ...until it reaches this much. With one line for both, a judge close to it would lose and win the question all the time.
+pub const JUDGE_GOOD_AGAIN: f64 = 0.65;
+
+/// The owner has to mark so many of the checks with a yes, and as many of the others, or the marks say nothing of how good
+/// a judge is.
+pub const JUDGE_MARKED_EACH: u32 = 5;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rule_waits_for_enough_uses_and_enough_certainty() {
+        let holds = |uses, good, bad| SKILL_FAILS.holds(uses, Counts { good, bad }, Rates::EXACT);
+        assert!(!holds(4, 0.0, 4.0), "certain at 97%, but after too few uses");
+        assert!(holds(5, 0.0, 5.0));
+        assert!(!holds(6, 1.0, 5.0), "only 94% certain");
+        assert!(holds(7, 1.0, 6.0));
+    }
+
+    #[test]
+    fn outcomes_that_count_half_are_whole_uses() {
+        // Four times relied on without success is no more than two times misled.
+        assert!(!MEMORY_HARMS.holds(4, Counts { good: 0.0, bad: 2.0 }, Rates::EXACT));
+        assert!(MEMORY_HARMS.holds(4, Counts { good: 0.0, bad: 4.0 }, Rates::EXACT));
+        assert!(MEMORY_HARMS.holds(8, Counts { good: 0.0, bad: 4.0 }, Rates::EXACT));
+    }
+
+    /// One that is always wrong says nothing that the arithmetic could use either.
+    #[test]
+    fn no_rule_holds_with_judges_that_are_no_better_than_chance() {
+        let counts = Counts { good: 0.0, bad: 50.0 };
+        for (accepts_good, catches_bad) in [(1.0, 0.0), (0.0, 1.0), (0.5, 0.5), (0.2, 0.3), (0.0, 0.0)] {
+            assert!(
+                !SKILL_FAILS.holds(50, counts, Rates { accepts_good, catches_bad }),
+                "{accepts_good} {catches_bad}"
+            );
+        }
+        assert!(SKILL_FAILS.holds(50, counts, Rates { accepts_good: 0.6, catches_bad: 0.5 }));
+    }
+
+    #[test]
+    fn a_lenient_judge_moves_the_line() {
+        let counts = Counts { good: 4.0, bad: 10.0 };
+        assert!(!SKILL_FAILS.holds(14, counts, Rates::EXACT));
+        assert!(SKILL_FAILS.holds(14, counts, Rates { accepts_good: 1.0, catches_bad: 0.5 }));
+    }
+}

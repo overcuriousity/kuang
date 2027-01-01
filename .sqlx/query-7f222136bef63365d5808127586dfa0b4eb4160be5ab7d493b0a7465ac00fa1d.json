@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", run_id, spec AS \"spec: Json<Spec>\", judged AS \"judged: bool\", sealed AS \"sealed: bool\"\n               FROM cases WHERE state = 'active' AND sealed = ? ORDER BY run_id DESC, id DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "cases",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "run_id",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "cases",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "spec: Json<Spec>",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cases",
+            "name": "spec"
+          }
+        }
+      },
+      {
+        "name": "judged: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "cases",
+            "name": "judged"
+          }
+        }
+      },
+      {
+        "name": "sealed: bool",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "cases",
+            "name": "sealed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "7f222136bef63365d5808127586dfa0b4eb4160be5ab7d493b0a7465ac00fa1d"
+}

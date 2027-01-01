@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT (EXISTS (SELECT 1 FROM runs INDEXED BY runs_by_end\n                               WHERE ended_at IS NOT NULL AND julianday(ended_at) <= julianday(?2))\n                       OR EXISTS (SELECT 1 FROM nights WHERE day <> ?1 AND julianday(ended_at) <= julianday(?2)))\n                  AND NOT EXISTS (SELECT 1 FROM runs INDEXED BY runs_by_end\n                                  WHERE ended_at IS NOT NULL AND julianday(ended_at) > julianday(?2)\n                                    AND julianday(ended_at) <= julianday(?3))\n                  AND NOT EXISTS (SELECT 1 FROM nights WHERE day <> ?1 AND julianday(ended_at) > julianday(?2)\n                                    AND julianday(ended_at) <= julianday(?4)) AS \"has_gap!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "has_gap!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ed1f97776dcb5c95a2600acb90b8142f3a17e08f36dc4e23a983692286bb60ec"
+}

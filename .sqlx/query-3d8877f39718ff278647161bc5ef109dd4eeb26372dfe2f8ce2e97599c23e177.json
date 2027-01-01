@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT x.version_id AS \"id!\" FROM skill_reads x JOIN skill_versions v ON v.id = x.version_id\n               WHERE x.run_id = ?1 AND NOT EXISTS (SELECT 1 FROM skill_versions n\n                                                   WHERE n.run_id = ?1 AND n.skill_id = v.skill_id AND n.id > v.id)\n               ORDER BY x.version_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skill_reads",
+            "name": "version_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3d8877f39718ff278647161bc5ef109dd4eeb26372dfe2f8ce2e97599c23e177"
+}

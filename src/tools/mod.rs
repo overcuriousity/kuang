@@ -36,12 +36,13 @@ use crate::error::Error;
 use crate::files::Files;
 use crate::memory::search::Search;
 use crate::sandbox::Sandbox;
+use crate::store::origins::Read;
 use crate::store::{Made, NewFile, Store};
 use crate::tools::defs::{APPEND_MEMORY, RECALL, SEND_FILE, SKILL, TASK, ToolDef, WORKER_DELEGATION};
 use crate::tools::redact::Redactor;
-use crate::tools::web::Web;
+use crate::tools::web::{Fetched, Web};
 
-pub(crate) use files::sha256;
+pub(crate) use files::{in_workspace, read_whole, sha256};
 pub use web::is_public;
 
 const MAX_CHARS: usize = 30_000;
@@ -191,10 +192,20 @@ impl Toolbox {
         let args = args::coerce_args(def, args);
         match (name, &self.web) {
             ("execute_shell", _) => self.execute_shell(&args, cancel).await,
-            ("read_file", _) => self.read_file(&args, cancel).await,
+            ("read_file", _) => self.read_file(&args, caller.run, cancel).await,
             ("write_file", _) => self.write_file(&args, caller.outside, cancel).await,
-            ("search_web", Some(web)) => web.search_web(&args, caller.scope.owner, cancel).await,
-            ("fetch_url", Some(web)) => web.fetch_url(&args, caller.scope.owner, cancel).await,
+            ("search_web", Some(web)) => {
+                let (mut output, read) = web.search_web(&args, caller.scope.owner, cancel).await;
+                for Fetched { addresses, sha256 } in read {
+                    output = self.noted(output, caller.run, Read::Page, &addresses, &sha256).await;
+                }
+                output
+            }
+            ("fetch_url", Some(web)) => {
+                let (output, fetched) = web.fetch_url(&args, caller.scope.owner, cancel).await;
+                let Some(Fetched { addresses, sha256 }) = fetched else { return output };
+                self.noted(output, caller.run, Read::Page, &addresses, &sha256).await
+            }
             (SEND_FILE, _) => self.send_file(&args, cancel).await,
             (WORKER_DELEGATION, _) => self.worker_delegation(&args, caller).await,
             // Each of these can ask a model.
@@ -219,6 +230,21 @@ impl Toolbox {
                 output = self.recall(&args, caller) => output,
             },
             _ => ToolOutput::failed(format!("The tool {name} cannot be used; choose another one.")),
+        }
+    }
+
+    pub(crate) fn workspace(&self) -> &std::path::Path {
+        self.sandbox.workspace()
+    }
+
+    /// What was read, once it is saved where that came from. Otherwise it could not be taken back.
+    async fn noted(&self, output: ToolOutput, run: i64, kind: Read, addresses: &[String], sha256: &str) -> ToolOutput {
+        match self.store.note_reading(run, kind, addresses, sha256).await {
+            Ok(()) => output,
+            Err(error) => {
+                tracing::error!(run, %error, "where a text came from could not be saved");
+                ToolOutput::failed("This could not be read because of an error of Kuang; try again.")
+            }
         }
     }
 

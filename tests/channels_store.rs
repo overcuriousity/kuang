@@ -54,6 +54,7 @@ fn arrived(event: &str, kind: ChatKind) -> Arrived {
         quoted: None,
         forwarded: false,
         media: Vec::new(),
+        reaction: None,
         sent_at: now(),
     }
 }
@@ -85,6 +86,7 @@ fn flagged() -> NewCheck {
         answer: CheckAnswer::Yes,
         judge: Some(Judged::Language),
         backend: None,
+        model: None,
         language_answer: Some(CheckAnswer::Yes),
         reason: None,
         decision_model: None,
@@ -177,7 +179,7 @@ impl Fixture {
     async fn send_next(&self, chat: i64) -> Outgoing {
         let parcel = self.next(chat).await;
         assert!(self.store.begin_send(parcel.id).await.unwrap());
-        assert!(self.store.sent_part(parcel.id).await.unwrap());
+        assert!(self.store.sent_part(parcel.id, None).await.unwrap());
         assert!(self.store.sent(parcel.id).await.unwrap());
         parcel
     }
@@ -578,7 +580,7 @@ async fn a_correction_of_a_sent_answer_says_that_it_is_one() {
             let parcel = f.next(chat).await.id;
             f.store.begin_send(parcel).await.unwrap();
             if sent == "part" {
-                f.store.sent_part(parcel).await.unwrap();
+                f.store.sent_part(parcel, None).await.unwrap();
                 f.store.send_later(parcel, now(), "It is busy.").await.unwrap();
             }
         }
@@ -961,7 +963,7 @@ async fn the_order_is_kept_while_an_earlier_entry_waits() {
     let first = f.next(chat).await;
     assert_eq!((first.kind, first.part, first.tries), (ParcelKind::Reply, 0, 0));
     f.store.begin_send(first.id).await.unwrap();
-    assert!(f.store.sent_part(first.id).await.unwrap());
+    assert!(f.store.sent_part(first.id, None).await.unwrap());
     let soon = now() + seconds(5);
     assert!(f.store.send_later(first.id, soon, "It is busy.").await.unwrap());
     assert_eq!(f.store.next_parcel(chat, now()).await.unwrap(), None);
@@ -992,7 +994,7 @@ async fn a_failed_entry_lets_the_next_one_go_and_can_be_sent_again_or_discarded(
     let second = f.next(chat).await;
     assert_ne!(second.id, first.id);
     // Whoever was still sending it changes nothing.
-    assert!(!f.store.sent(first.id).await.unwrap() && !f.store.sent_part(first.id).await.unwrap());
+    assert!(!f.store.sent(first.id).await.unwrap() && !f.store.sent_part(first.id, None).await.unwrap());
     assert!(!f.store.begin_send(first.id).await.unwrap());
 
     assert!(f.store.retry(first.id).await.unwrap());
@@ -1161,15 +1163,23 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
         ("first_parcel", "SELECT id AS \"id!\" FROM outbox WHERE chat_id = ? AND state IN"),
         ("told_last", "r.ended_at IS NOT NULL AND r.id > c.told_run"),
         ("decision", "FROM chats c CROSS JOIN outbox o"),
-        ("questions", "o.kind = 'approval'"),
+        ("questions", "o.kind = 'approval' AND o.item = s.id"),
         ("runs", "FROM messages m WHERE m.run_id = r.id AND m.id > ?3"),
         ("next_parcel", "AS \"is_settled!: bool\""),
         ("is_told", "kind IN ('answer','correction')"),
         ("files", "files f ON f.step_id = s.id WHERE s.run_id"),
-        ("asked_elsewhere", "FROM received WHERE message_id = ?"),
+        ("asked_elsewhere", "FROM received WHERE message_id = ? LIMIT 1"),
         ("last_sender", "SELECT sender FROM received"),
         ("drop_unsent", "ended_at = ?\n         WHERE chat_id = ? AND kind = 'answer'"),
         ("was_sent", "OR part > 0"),
+        ("given_thumb", "OR EXISTS (SELECT 1 FROM outbox o WHERE o.chat_id = c.id"),
+        ("known_reaction", "'$.reaction') IS NOT NULL"),
+        ("undone", "AND event = ?2 AND chat_id = ?1 AND sender = ?3"),
+        ("undone_thumb", "DELETE FROM thumbs WHERE received_id ="),
+        ("taken_thumb", "DELETE FROM thumbs WHERE event ="),
+        ("newest_thumb", "AS \"up: bool\" FROM thumbs WHERE run_id"),
+        ("is_unfinished", "AS \"is_unfinished!: bool\""),
+        ("early_reactions", "FROM early_reactions e"),
     ];
     let f = fixture().await;
     let mut found = Vec::new();
@@ -1183,6 +1193,7 @@ async fn no_query_of_an_idle_round_reads_all_of_a_table_that_grows() {
         for (.., step) in plan {
             // There are as many chats as people, and these indexes have only what is open.
             let few = format!("{step} ").starts_with("SCAN c ")
+                || step == "SCAN CONSTANT ROW"
                 || ["INDEX received_new", "INDEX outbox_open", "INDEX runs_open"].iter().any(|i| step.contains(i));
             assert!(!step.starts_with("SCAN") || few, "{name}: {step}");
             // From some number on, which is most of the table when the chat has been quiet for long.

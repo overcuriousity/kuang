@@ -6,6 +6,7 @@ pub mod errors;
 pub(crate) mod files;
 mod learned;
 mod live;
+mod loops;
 pub mod markdown;
 mod memories;
 mod runs;
@@ -48,6 +49,7 @@ pub fn routes() -> Router<AppState> {
         .merge(memories::routes())
         .merge(skills::routes())
         .merge(learned::routes())
+        .merge(loops::routes())
         .merge(workflows::routes())
         .merge(account::routes())
 }

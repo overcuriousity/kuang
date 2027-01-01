@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COALESCE(SUM(good), 0) AS \"good!: f64\", COALESCE(SUM(NOT good), 0) AS \"bad!: f64\" FROM (\n             SELECT r.verdict = 'met' AS good\n             FROM runs r INDEXED BY runs_judged CROSS JOIN shown s ON s.run_id = r.id\n             LEFT JOIN memories m ON s.kind = 'memory' AND m.id = s.item\n             LEFT JOIN skill_versions v ON s.kind = 'skill' AND v.id = s.version_id\n             WHERE r.verdict IN ('met','not_met') AND julianday(r.ended_at) >= julianday(?1)\n               AND julianday(r.ended_at) <= julianday(?2) AND r.kind <> 'nightly'\n               AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)\n               AND s.could_be_withheld AND COALESCE(m.source, v.source) = ?3\n               AND (?4 IS NULL OR julianday(COALESCE(m.created_at, v.created_at)) >= julianday(?4))\n             GROUP BY r.id\n             HAVING NOT MAX(s.source_withheld)\n                AND MAX(COALESCE(m.id IN (SELECT value FROM json_each(?5)), v.id IN (SELECT value FROM json_each(?6)))))",
+  "describe": {
+    "columns": [
+      {
+        "name": "good!: f64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "bad!: f64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "fc730e6f1155ae9dd1de0b74b347ecebbb87fdc4f178d8da68d9bb887b840ec3"
+}

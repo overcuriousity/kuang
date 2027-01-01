@@ -1,0 +1,117 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT j.judge, j.question, j.wording, good_accepted, good, bad_caught, bad, threshold,\n                      COALESCE(o.answers, 0) AS \"answers!: u32\"\n               FROM judge_rates j LEFT JOIN (\n                 SELECT judge, question, wording, COUNT(*) AS answers FROM observations WHERE said IS NOT NULL\n                 GROUP BY judge, question, wording) o\n                 ON o.judge = j.judge AND o.question = j.question AND o.wording = j.wording\n               ORDER BY j.question, j.judge",
+  "describe": {
+    "columns": [
+      {
+        "name": "judge",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "judge_rates",
+            "name": "judge"
+          }
+        }
+      },
+      {
+        "name": "question",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "judge_rates",
+            "name": "question"
+          }
+        }
+      },
+      {
+        "name": "wording",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "judge_rates",
+            "name": "wording"
+          }
+        }
+      },
+      {
+        "name": "good_accepted",
+        "ordinal": 3,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "judge_rates",
+            "name": "good_accepted"
+          }
+        }
+      },
+      {
+        "name": "good",
+        "ordinal": 4,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "judge_rates",
+            "name": "good"
+          }
+        }
+      },
+      {
+        "name": "bad_caught",
+        "ordinal": 5,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "judge_rates",
+            "name": "bad_caught"
+          }
+        }
+      },
+      {
+        "name": "bad",
+        "ordinal": 6,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "judge_rates",
+            "name": "bad"
+          }
+        }
+      },
+      {
+        "name": "threshold",
+        "ordinal": 7,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "judge_rates",
+            "name": "threshold"
+          }
+        }
+      },
+      {
+        "name": "answers!: u32",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "44f5c3b1fa87940584a2631b823a1d72f948ede2877e5df61569e186f6802f36"
+}

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM judge_rates WHERE judge = ? AND question = ? AND wording = ? AND is_poor)\n                 AS \"is_poor!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_poor!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "abbc09f051a3a3b7e0ff9f4d82142da50450fdcab006b7142b48a0401eef88fe"
+}

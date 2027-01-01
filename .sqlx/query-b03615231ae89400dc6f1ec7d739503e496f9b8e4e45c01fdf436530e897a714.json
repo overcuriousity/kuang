@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT CAST(j.value AS INTEGER) AS \"run!: i64\" FROM acts a, json_tree(a.measured) j\n               WHERE a.loop = 'skills' AND a.item = ? AND a.act = 'rewrite' AND a.measured ->> 'to' = ?\n                 AND (j.path = '$.failed' OR j.fullkey = '$.succeeded' AND j.value IS NOT NULL)",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!: i64",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b03615231ae89400dc6f1ec7d739503e496f9b8e4e45c01fdf436530e897a714"
+}

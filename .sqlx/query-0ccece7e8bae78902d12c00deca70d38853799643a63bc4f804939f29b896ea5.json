@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT h.id AS \"id!\", h.undoes, c.before AS \"before: Json<Value>\", c.after AS \"after: Json<Value>\"\n           FROM changed c JOIN changes h ON h.id = c.change_id\n           WHERE c.kind = ? AND c.item = ? AND c.change_id > ? ORDER BY c.change_id DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "undoes",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "undoes"
+          }
+        }
+      },
+      {
+        "name": "before: Json<Value>",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "before"
+          }
+        }
+      },
+      {
+        "name": "after: Json<Value>",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "after"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "0ccece7e8bae78902d12c00deca70d38853799643a63bc4f804939f29b896ea5"
+}

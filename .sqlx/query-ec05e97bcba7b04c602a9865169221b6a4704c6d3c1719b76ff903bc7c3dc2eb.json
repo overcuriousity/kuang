@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT source AS \"source: Source\" FROM stricter WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "source: Source",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "stricter",
+            "name": "source"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ec05e97bcba7b04c602a9865169221b6a4704c6d3c1719b76ff903bc7c3dc2eb"
+}

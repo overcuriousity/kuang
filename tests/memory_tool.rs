@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::routing::get;
 use kuang::checks::{Decided, Matter};
-use kuang::config::{DecisionFormat, DecisionSettings, Embeddings, Permission, Profile, Settings};
+use kuang::config::{DecisionFormat, DecisionSettings, Embeddings, LeaveOut, Permission, Profile, Settings};
 use kuang::engine::Advance;
 use kuang::engine::prompt::WorkerTexts;
 use kuang::memory::librarian::{Job, LeftWaiting};
@@ -462,6 +462,7 @@ async fn a_judge_with_little_room_is_shown_a_part_of_each_page() {
             model: "kev-4b".into(),
             active: true,
             context_chars: 2_000,
+            thresholds: Default::default(),
         });
     });
     let run = read_pages(&f).await;
@@ -614,6 +615,7 @@ async fn a_decision_model_that_hangs_holds_a_chat_up_once_and_the_language_model
             model: "kev-4b".into(),
             active: true,
             context_chars: 24_000,
+            thresholds: Default::default(),
         });
     })
     .await;
@@ -1109,7 +1111,7 @@ async fn a_stop_between_the_search_and_the_first_request_changes_nothing() {
     }
     let run = f.send("Is my bike red?").await;
     // All that is saved by then.
-    f.store.store.look_up(run.id, &[1], &[]).await.unwrap();
+    f.store.store.look_up(run.id, &[1], &[], LeaveOut::NOTHING).await.unwrap();
     f.reboot().await;
     f.server.reply(Reply::Text("Yes.".into()));
     assert_eq!(f.drive(&run).await.status, RunStatus::Done);
@@ -1118,7 +1120,7 @@ async fn a_stop_between_the_search_and_the_first_request_changes_nothing() {
 
     // Also if there was nothing to show.
     let run = f.send("Is my bike red?").await;
-    f.store.store.look_up(run.id, &[], &[]).await.unwrap();
+    f.store.store.look_up(run.id, &[], &[], LeaveOut::NOTHING).await.unwrap();
     f.reboot().await;
     f.server.reply(Reply::Text("Yes.".into()));
     f.drive(&run).await;

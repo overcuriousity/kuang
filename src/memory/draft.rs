@@ -4,6 +4,7 @@
 //! The steps can have anything in them, also from outside, and what is written is in use at once. So it is judged too if
 //! one of the runs had a text from outside in view.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,6 +29,7 @@ use crate::store::drafts::{Comparable, Confirmed, Drafted, Group, NO_STEPS, Trie
 use crate::store::index::Indexed;
 use crate::store::skills::{Skill, SkillFilter};
 use crate::store::{Store, Usage};
+use crate::tools::path::{marked, without_marks};
 use crate::tools::planted::{View, is_planted};
 use crate::tools::redact::Redactor;
 
@@ -85,6 +87,12 @@ enum Step {
     Ask(Group),
     /// The runs of this draft can no longer be tried together.
     Release(i64),
+}
+
+/// A skill as the model sees it. A page can have led to its summary, and as long as no judge has cleared that it has a mark.
+fn line(name: &str, summary: &str, is_uncleared: bool) -> String {
+    let summary = if is_uncleared { marked("skill", summary) } else { without_marks(summary) };
+    format!("{name}: {summary}")
 }
 
 impl Drafts {
@@ -185,7 +193,7 @@ impl Drafts {
                     }
                     group.judged.clear();
                 }
-                let counts = tried || asker.is_about_the_text(&failure).await;
+                let counts = tried || asker.is_about_the_text(&failure.error).await;
                 let why = &failure.sentence;
                 self.give_up(&group, counts, why, None, Usage::default(), now + started.elapsed()).await?;
                 return if counts { Ok(()) } else { Err(Error::Endpoint(failure.sentence)) };
@@ -218,7 +226,7 @@ impl Drafts {
     }
 
     fn asker(&self) -> Asker<'_> {
-        Asker { backends: &self.parts.backends, redactor: &self.parts.redactor, too_long: TOO_LONG }
+        Asker { backends: Cow::Borrowed(&self.parts.backends), redactor: &self.parts.redactor, too_long: TOO_LONG }
     }
 
     /// Whether judges say that a skill is to be drafted from the newest run. Otherwise it is noted that none is, also
@@ -228,13 +236,14 @@ impl Drafts {
         let DraftParts { store, decider, redactor, .. } = &self.parts;
         let Some(newest) = group.newest().cloned() else { return Ok(false) };
         let tried = group.draft.is_some();
+        let asked_first = [Matter::Repeatable, Matter::NewSkill];
         // Before the steps, because these may end the server, and then nobody could say whose fault it was.
         if tried {
-            self.asker().is_there().await?;
+            decider.asker(&asked_first).await.is_there().await?;
         }
         let (known, earlier) = (self.skills_near(&newest).await?, self.earlier(&newest, now).await?);
         let evidence = work(&known, &newest.aim, &earlier, &self.calls(newest.run).await?, redactor);
-        let asked = [Matter::Repeatable, Matter::NewSkill].map(|matter| Asked { matter, about: "" });
+        let asked = asked_first.map(|matter| Asked { matter, about: "" });
         let answers = decider.ask(&evidence, &asked, LONGEST).await;
         let judged: Vec<Judged> = answers.into_iter().flatten().map(|decided| decider.judged(decided)).collect();
         let is_no = judged.iter().any(|judged| !judged.decided.is_yes());
@@ -249,7 +258,7 @@ impl Drafts {
                 return Ok(false);
             }
             // A model that is away has not been asked.
-            self.asker().is_there().await?;
+            decider.asker(&asked_first).await.is_there().await?;
         }
         group.judged = judged;
         store.skip_draft(group, now + started.elapsed()).await?;
@@ -318,7 +327,13 @@ impl Drafts {
         let near = fused([by_words, by_meaning], usize::MAX).into_iter().map(|found| found.item);
         let places: HashMap<i64, usize> = near.zip(0..).collect();
         skills.sort_by_key(|skill| places.get(&skill.id).copied().unwrap_or(usize::MAX));
-        let line = |skill: Skill| Some(format!("{}: {}", skill.name, skill.current?.summary));
+        let current: Vec<i64> =
+            skills.iter().filter_map(|skill| skill.current.as_ref()).map(|current| current.id).collect();
+        let uncleared = store.uncleared_versions_among(&current).await?;
+        let line = |skill: Skill| {
+            let current = skill.current?;
+            Some(line(&skill.name, &current.summary, uncleared.contains(&current.id)))
+        };
         Ok(skills.into_iter().filter_map(line).collect())
     }
 
@@ -350,11 +365,15 @@ impl Drafts {
             None => Vec::new(),
         };
         known.truncate(MOST_SKILLS);
+        let mut suspended = self.parts.store.suspended_skills().await?;
+        suspended.truncate(MOST_SKILLS);
+        let suspended =
+            suspended.iter().map(|(name, summary, is_uncleared)| line(name, summary, *is_uncleared)).collect();
         let mut runs = Vec::with_capacity(group.runs.len());
         for Confirmed { run, aim } in &group.runs {
             runs.push((aim.clone(), self.calls(*run).await?));
         }
-        Ok(experience(known, &runs, END, &self.parts.redactor))
+        Ok(experience(known, suspended, &runs, END, &self.parts.redactor))
     }
 
     /// As much as each of the backends has room for beside the `taken` tokens and its answer, and half of it after each

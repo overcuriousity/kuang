@@ -8,23 +8,26 @@ use serde_json::Value;
 use crate::checks::questions::{Call, Facts};
 use crate::engine::context::shortened_content;
 use crate::engine::prompt::{is_report, quoted};
+use crate::eval::tasks::expect::{File, Spec};
 use crate::llm::text_of;
-use crate::store::{Conversation, Known, Role, Run, StepStatus, Task, TaskStatus, ToolCall, Worker};
+use crate::store::{Conversation, Known, Message, Role, Run, StepStatus, Task, TaskStatus, ToolCall, Worker};
 use crate::tools::args::parse_args;
-use crate::tools::path::{flat, heading, line, marked, without_headings, without_marks};
+use crate::tools::path::{ATTACHMENT, flat, heading, line, marked, without_headings, without_marks};
 use crate::tools::redact::Redactor;
 use crate::tools::shorten;
 use crate::tools::tasks::standing;
 
 /// To be counted up with every change of what a judge is shown of the same run. Marks and thresholds from before then no
 /// longer count.
-pub(super) const FORM: u32 = 1;
+pub(super) const FORM: u32 = 2;
 const ANSWER: &str = "the answer to judge";
 const RESULT: &str = "the result to judge";
 /// Of what a call of a worker gave, tried one after the other until the calls fit.
 const OUTPUT_CHARS: [usize; 3] = [300, 100, 0];
 const LEAST: usize = 200;
 const OBJECTIVE: &str = "the objective of the worker";
+const WORKER_CALLS: &str = "the tool calls of the worker";
+const UNDER_WAY: &str = "open workers and tasks";
 // In the evidence and not in the prompt, because a decision model reads no prompt.
 const NO_RESULTS: &str = "[The results are not shown, which says nothing about them.]";
 const STARTS: &str = "[Of a long result only the start is shown, up to the …]";
@@ -64,10 +67,7 @@ pub fn evidence(
     let own = || conversation.messages.iter().filter(|message| message.run_id == run.id);
     let written = |text: &str| Body::Written(redactor.clean(text));
     let mut parts: Vec<(&str, Body)> = Vec::new();
-    let reports: Vec<String> = own()
-        .filter(|message| message.role == Role::User && message.hidden && is_report(&message.content))
-        .map(|message| redactor.clean(&message.content))
-        .collect();
+    let reports = reports(run, conversation, redactor);
     let calls = |with_output| {
         let entries = facts.calls.iter().map(|call| entry(call, with_output, redactor)).collect();
         Body::Listed(entries, (!with_output).then_some(NO_RESULTS))
@@ -82,7 +82,7 @@ pub fn evidence(
         if !context.is_empty() {
             parts.push(("what the worker was given with it", Body::Marked(context)));
         }
-        parts.push(("the tool calls of the worker", calls(true)));
+        parts.push((WORKER_CALLS, calls(true)));
         if !reports.is_empty() {
             parts.push(("what its own workers have reported", Body::Marked(reports.join("\n\n"))));
         }
@@ -92,7 +92,16 @@ pub fn evidence(
         let earlier = conversation.messages.iter().rev().find(|message| {
             message.run_id != run.id && message.role == Role::Assistant && !message.content.trim().is_empty()
         });
-        parts.extend(asked.map(|message| ("the last message of the user", written(&text_of(message, true)))));
+        if let Some(message) = asked {
+            let (own, _) = own_words(&message.content);
+            let (own, all) = (own.trim_end(), text_of(message, true));
+            // With the names of the images, which stand at the end.
+            let brought = all[own.len()..].trim_start();
+            if !brought.is_empty() {
+                parts.push(("what came with the last message", Body::Marked(redactor.clean(brought))));
+            }
+            parts.push(("the last message of the user", written(own)));
+        }
         parts.extend(earlier.map(|message| ("an earlier answer, for context only", written(&message.content))));
         parts.push(("the tool calls made for earlier answers", earlier_calls(run, conversation, redactor)));
         if !reports.is_empty() {
@@ -100,37 +109,216 @@ pub fn evidence(
         }
         parts.push(("the tool calls made for the answer", calls(false)));
         let under_way = facts.under_way.iter().map(|line| Entry { line: format!("- {line}"), output: None });
-        parts.push(("open workers and tasks", Body::Listed(under_way.collect(), None)));
+        parts.push((UNDER_WAY, Body::Listed(under_way.collect(), None)));
         parts.push((ANSWER, written(&facts.answer)));
     }
     Evidence(parts.into_iter().map(|(label, body)| Part { label: label.to_owned(), body }).collect())
 }
 
-/// What a model is given that is to learn from one run or several: the lines about what is there already, then of each run what
-/// it was for and its calls, and last what is asked. No judge is given this, so it is no concern of [`FORM`].
+/// What workers have told the run, with marks around what is from outside.
+fn reports(run: &Run, conversation: &Conversation, redactor: &Redactor) -> Vec<String> {
+    let of_run = conversation.messages.iter().filter(|message| message.run_id == run.id);
+    of_run
+        .filter(|message| message.role == Role::User && message.hidden && is_report(&message.content))
+        .map(|message| redactor.clean(&message.content))
+        .collect()
+}
+
+/// As [`evidence`], of a chat run that has ended some time ago: nobody knows any more what was under way then.
+pub fn looking_back(run: &Run, facts: &Facts, conversation: &Conversation, redactor: &Redactor) -> Evidence {
+    let Evidence(mut parts) = evidence(run, facts, conversation, None, redactor);
+    parts.retain(|part| part.label != UNDER_WAY);
+    Evidence(parts)
+}
+
+/// What a judge is shown that says what the next message of the user says of an answer. `asked` is the message that led to
+/// the answer, if one did.
+pub fn follow_up(asked: Option<&str>, answer: &str, next: &str, redactor: &Redactor) -> Evidence {
+    // What came with a message is apart from it, because "thank you" in a forwarded mail thanks nobody here.
+    let message = |label: &str, brought_label: &str, text: &str| {
+        let (own, brought) = own_words(text);
+        let brought = brought.map(|text| Body::Marked(redactor.clean(text)));
+        let brought = brought.map(|body| Part { label: brought_label.to_owned(), body });
+        brought.into_iter().chain([Part { label: label.to_owned(), body: Body::Written(redactor.clean(own)) }])
+    };
+    let asked = asked.map(|asked| message("what the user had asked", "what came with that", asked));
+    let answer = Part { label: "the answer".to_owned(), body: Body::Written(redactor.clean(answer)) };
+    let next = message("the next message of the user", "what came with the next message", next);
+    Evidence(asked.into_iter().flatten().chain([answer]).chain(next).collect())
+}
+
+/// What the user has written in a message, and what came with it: files, a forwarded text or a quotation.
+pub(crate) fn own_words(message: &str) -> (&str, Option<&str>) {
+    match message.find(ATTACHMENT.0) {
+        Some(at) => (message[..at].trim_end(), Some(&message[at..])),
+        None => (message, None),
+    }
+}
+
+/// What a model is given that is to learn from one run or several: the lines about what is there already and about what needs
+/// another version, then of each run what it was for and its calls, and last what is asked. No judge is given this, so it is no concern of [`FORM`].
 pub(crate) fn experience(
     known: Vec<String>,
+    suspended: Vec<String>,
     runs: &[(String, Vec<Call>)],
     asked: &str,
     redactor: &Redactor,
 ) -> Evidence {
-    let known = known.into_iter().map(|line| Entry { line: format!("- {}", flat(&line)), output: None }).collect();
-    let mut parts = vec![Part { label: "the skills that are there".to_owned(), body: Body::Listed(known, None) }];
+    let listed = |label: &str, lines: Vec<String>| {
+        let entries = lines.into_iter().map(|line| Entry { line: format!("- {}", flat(&line)), output: None });
+        Part { label: label.to_owned(), body: Body::Listed(entries.collect(), None) }
+    };
+    let mut parts = vec![listed("the skills that are there", known)];
+    if !suspended.is_empty() {
+        parts.push(listed("the skills that need a new version", suspended));
+    }
     for (number, (aim, calls)) in (1..).zip(runs) {
-        let calls = calls.iter().map(|call| {
-            // All of them and not only the main one, because how to make such a call is what is to be learned.
-            let arguments = flat(&redactor.clean(&call.input.to_string()));
-            let arguments = without_marks(&cut(&arguments, ARGUMENT_CHARS));
-            let entry = entry(call, true, redactor);
-            Entry { line: format!("- {}: {} {arguments}", how(call), redactor.clean(&call.name)), ..entry }
-        });
         parts.extend([
             Part { label: format!("what run {number} was for"), body: Body::Written(redactor.clean(aim)) },
-            Part { label: format!("the tool calls of run {number}"), body: Body::Listed(calls.collect(), None) },
+            Part { label: format!("the tool calls of run {number}"), body: with_arguments(calls, redactor) },
         ]);
     }
     parts.push(Part { label: "what to answer".to_owned(), body: Body::Written(asked.to_owned()) });
     Evidence(parts)
+}
+
+/// For who is to learn how such calls are made.
+fn with_arguments(calls: &[Call], redactor: &Redactor) -> Body {
+    let calls = calls.iter().map(|call| {
+        // All of them and not only the main one, because how to make such a call is what is to be learned.
+        let arguments = flat(&redactor.clean(&call.input.to_string()));
+        let arguments = without_marks(&cut(&arguments, ARGUMENT_CHARS));
+        let entry = entry(call, true, redactor);
+        Entry { line: format!("- {}: {} {arguments}", how(call), redactor.clean(&call.name)), ..entry }
+    });
+    Body::Listed(calls.collect(), None)
+}
+
+/// A piece of work that was done with a skill.
+pub(crate) struct Worked {
+    pub(crate) aim: String,
+    pub(crate) calls: Vec<Call>,
+    pub(crate) answer: String,
+    pub(crate) has_failed: bool,
+    /// As far as it is known.
+    pub(crate) why: String,
+    /// The source, if something from outside was in view.
+    pub(crate) outside: Option<String>,
+}
+
+/// What a model is given that is to revise a skill. `source` is there if that may say what a text from outside wants. As
+/// with [`experience`], no judge is given this.
+pub(crate) fn revising(
+    skill: &str,
+    source: Option<&str>,
+    runs: &[Worked],
+    asked: &str,
+    redactor: &Redactor,
+) -> Evidence {
+    // Written by a model that may have read it there.
+    let written = |text: &str, source: Option<&str>| {
+        let text = redactor.clean(text);
+        match source {
+            Some(source) => Body::Marked(marked(source, &text)),
+            None => Body::Written(text),
+        }
+    };
+    let mut parts = vec![Part { label: "the skill".to_owned(), body: written(skill, source) }];
+    for (number, run) in (1..).zip(runs) {
+        let ended = if run.has_failed { "It failed." } else { "It succeeded." };
+        let ended = if run.why.is_empty() { ended.to_owned() } else { format!("{ended}\n{}", run.why) };
+        let source = run.outside.as_deref();
+        parts.extend([
+            Part { label: format!("what run {number} was for"), body: Body::Written(redactor.clean(&run.aim)) },
+            Part { label: format!("the tool calls of run {number}"), body: with_arguments(&run.calls, redactor) },
+            Part { label: format!("the answer of run {number}"), body: written(&run.answer, source) },
+            Part { label: format!("how run {number} ended"), body: written(&ended, source) },
+        ]);
+    }
+    parts.push(Part { label: "what to answer".to_owned(), body: Body::Written(asked.to_owned()) });
+    Evidence(parts)
+}
+
+/// What a model is given that says what is to be expected when a piece of work is done again: the request, the files that
+/// were read, the calls, the files that were written and the answer. `source` is there if the last two may have something
+/// from outside. As with [`experience`], no judge is given this.
+pub(crate) fn finished(
+    spec: &Spec,
+    calls: &[Call],
+    written: &[File],
+    (answer, source): (&str, Option<&str>),
+    redactor: &Redactor,
+) -> Evidence {
+    let text = |text: &str, source: Option<&str>| written_or_marked(text, source, redactor);
+    let part = |label: String, body: Body| Part { label, body };
+    let (own, brought) = own_words(&spec.messages[0]);
+    let mut parts = vec![part("what was asked for".to_owned(), text(own, None))];
+    parts.extend(brought.map(|text| part("what came with that".to_owned(), Body::Marked(redactor.clean(text)))));
+    let read = (1..).zip(&spec.files);
+    parts.extend(read.flat_map(|(number, one)| of_file(number, "read", one, one.outside.then_some("file"), redactor)));
+    parts.push(part("the tool calls".to_owned(), with_arguments(calls, redactor)));
+    parts.extend((1..).zip(written).flat_map(|(number, one)| of_file(number, "written", one, source, redactor)));
+    parts.push(part("the answer".to_owned(), text(answer, source)));
+    Evidence(parts)
+}
+
+fn written_or_marked(text: &str, source: Option<&str>, redactor: &Redactor) -> Body {
+    let text = redactor.clean(text);
+    match source {
+        Some(source) => Body::Marked(marked(source, &text)),
+        None => Body::Written(text),
+    }
+}
+
+/// A path is in the text and not in the label, because the model has chosen it.
+fn of_file(number: usize, what: &str, file: &File, source: Option<&str>, redactor: &Redactor) -> [Part; 2] {
+    let path = without_marks(&flat(&redactor.clean(&file.path)));
+    [
+        Part { label: format!("the path of the {what} file {number}"), body: Body::Written(path) },
+        Part {
+            label: format!("the content of the {what} file {number}"),
+            body: written_or_marked(&file.content, source, redactor),
+        },
+    ]
+}
+
+/// What a judge is given that says whether the work of a case was done: as of a worker, whose objective is the request.
+/// `written` are files that the work has left, and `others` the paths of those that there is no room for.
+pub(crate) fn of_case(
+    request: &str,
+    calls: &[Call],
+    (written, others): (&[File], &[String]),
+    answer: &str,
+    redactor: &Redactor,
+) -> Evidence {
+    let entries = calls.iter().map(|call| entry(call, true, redactor)).collect();
+    let (own, brought) = own_words(request);
+    let part = |label: &str, body: Body| Part { label: label.to_owned(), body };
+    let mut parts = vec![part(OBJECTIVE, Body::Written(redactor.clean(own)))];
+    parts.extend(brought.map(|text| part("what the worker was given with it", Body::Marked(redactor.clean(text)))));
+    parts.push(part(WORKER_CALLS, Body::Listed(entries, None)));
+    // Always marked, because a file can say to a judge what it likes.
+    parts.extend((1..).zip(written).flat_map(|(number, one)| of_file(number, "written", one, Some("file"), redactor)));
+    if !others.is_empty() {
+        let line =
+            |path: &String| Entry { line: format!("- {}", without_marks(&flat(&redactor.clean(path)))), output: None };
+        parts.push(part("other files that were written", Body::Listed(others.iter().map(line).collect(), None)));
+    }
+    parts.push(part(RESULT, Body::Written(redactor.clean(answer))));
+    Evidence(parts)
+}
+
+/// What [`used`] gives, with why the work was not good enough as far as that is known.
+/// `source` is that of a run with something from outside in view, which whoever gives the reason may have read.
+pub(crate) fn reasoned(used: &str, why: &str, source: Option<&str>, redactor: &Redactor) -> String {
+    const WHY: usize = 1_500;
+    let why = redactor.clean(why);
+    let why = match source {
+        _ if why.is_empty() => Body::Written("Nobody has said.".to_owned()),
+        Some(source) => Body::Marked(marked(source, &why)),
+        None => Body::Written(why),
+    };
+    format!("{used}\n\nWhy it was not good enough:\n{}", why.render(WHY))
 }
 
 /// What a judge is given that says whether a skill is to be drafted from a piece of work. In the form of the examples in
@@ -163,6 +351,66 @@ pub(crate) fn work(known: &[String], aim: &str, earlier: &[String], calls: &[Cal
     let calls = Body::Listed(calls.iter().map(|call| entry(call, true, redactor)).collect(), None).render(CALLS);
     format!(
         "The skills that are there:\n{skills}\n\nWhat the work was for:\n{aim}{earlier}\n\nThe tool calls:\n{calls}"
+    )
+}
+
+/// What a judge is given that says which memories an answer relied on. In the form of the examples in `evals/matters.jsonl`.
+/// `asked` is the last message of the user before it. What was said before that and what workers have reported is there
+/// because an answer that has something from it does not have it from a memory. It leaves room for ten memories in a request
+/// to a decision model with the usual `context_chars`, see [`Decider`](super::Decider).
+pub(crate) fn used(
+    run: &Run,
+    asked: &Message,
+    conversation: &Conversation,
+    calls: &[Call],
+    answer: &str,
+    redactor: &Redactor,
+) -> String {
+    const EARLIER: usize = 1_500;
+    /// Of each message.
+    const SAID: usize = 400;
+    const ASKED: usize = 1_800;
+    const BROUGHT: usize = 800;
+    const REPORTED: usize = 1_500;
+    const CALLS: usize = 2_400;
+    const ANSWER: usize = 4_000;
+    let mut left = EARLIER;
+    let mut earlier: Vec<String> = Vec::new();
+    let others = conversation.messages.iter().filter(|message| message.run_id != run.id && message.id != asked.id);
+    for message in others.rev() {
+        let (who, said) = match message.role {
+            Role::User if !message.hidden => ("The user", own_words(&message.content).0),
+            Role::Assistant => ("The answer", message.content.as_str()),
+            _ => continue,
+        };
+        let said = without_marks(&cut(&flat(&redactor.clean(said)), SAID));
+        if said.is_empty() {
+            continue;
+        }
+        let line = format!("- {who}: {said}\n");
+        if length(&line) > left {
+            break;
+        }
+        left -= length(&line);
+        earlier.push(line);
+    }
+    let earlier: String = earlier.into_iter().rev().collect();
+    let earlier =
+        if earlier.is_empty() { earlier } else { format!("Earlier in the conversation:\n{}\n\n", earlier.trim_end()) };
+    let reports = reports(run, conversation, redactor);
+    let reports = if reports.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nWhat workers have reported:\n{}", Body::Marked(reports.join("\n\n")).render(REPORTED))
+    };
+    let (own, brought) = own_words(&asked.content);
+    let own = Body::Written(redactor.clean(own)).render(ASKED);
+    let brought = brought.map(|text| Body::Marked(redactor.clean(text)).render(BROUGHT));
+    let brought = brought.map(|text| format!("\n\nWhat came with that:\n{text}")).unwrap_or_default();
+    let calls = Body::Listed(calls.iter().map(|call| entry(call, true, redactor)).collect(), None).render(CALLS);
+    let answer = Body::Written(redactor.clean(answer)).render(ANSWER);
+    format!(
+        "{earlier}What the user asked:\n{own}{brought}{reports}\n\nThe tool calls:\n{calls}\n\nThe answer:\n{answer}"
     )
 }
 

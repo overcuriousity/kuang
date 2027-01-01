@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT documentation FROM skill_versions WHERE skill_id IN (SELECT id FROM suspended_skills)",
+  "describe": {
+    "columns": [
+      {
+        "name": "documentation",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "documentation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e0d26290b72d017ed4ee242a4b9a844331c981b546699ef3673c82b0ef745d20"
+}

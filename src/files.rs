@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::engine::prompt::zoned;
 use crate::error::Error;
 use crate::sandbox::{Op, Sandbox};
-use crate::store::{ImageRef, Message, NewFile, Picture, View};
+use crate::store::{ImageRef, Message, NewFile, Picture, Store, View};
 use crate::tools::path::{HIDDEN, readable};
 use crate::tools::sha256;
 
@@ -33,7 +33,7 @@ pub const IMAGES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/we
 /// The folder of the data directory with all that is kept.
 pub(crate) const FOLDER: &str = "files";
 /// The folder of the workspace for what a user has sent.
-const INBOX: &str = "inbox";
+pub(crate) const INBOX: &str = "inbox";
 const NAME_CHARS: usize = 100;
 /// A file system takes 255, and a date and a number are put to the name.
 const NAME_BYTES: usize = 200;
@@ -246,6 +246,56 @@ impl Files {
         }
         Ok(Picture::new(mime, &small))
     }
+}
+
+impl Files {
+    pub(crate) fn has(&self, sha256: &str) -> bool {
+        self.folder.join(sha256).is_file()
+    }
+
+    /// Of all that is kept, also of what a kill has left half written.
+    pub(crate) async fn names(&self) -> Vec<String> {
+        let folder = self.folder.clone();
+        let names = tokio::task::spawn_blocking(move || {
+            let entries = std::fs::read_dir(folder)?;
+            let names = entries.flatten().filter_map(|entry| entry.file_name().into_string().ok());
+            Ok::<_, std::io::Error>(names.filter(|name| content_of(name).is_some()).collect())
+        });
+        // Most often because nothing was ever kept.
+        names.await.ok().and_then(Result::ok).unwrap_or_default()
+    }
+
+    /// Deletes this file if nothing names its content and it was written before this. Whoever saves the same content
+    /// again writes it anew, so a row that is still to come finds it.
+    pub(crate) async fn sweep(&self, store: &Store, name: &str, before: OffsetDateTime) -> Result<bool, Error> {
+        let Some(sha256) = content_of(name) else { return Ok(false) };
+        if store.has_content(sha256).await? {
+            return Ok(false);
+        }
+        let (files, path, sha256) = (self.clone(), self.folder.join(name), sha256.to_owned());
+        let work = tokio::task::spawn_blocking(move || {
+            let _writing = files.writing.lock().unwrap_or_else(PoisonError::into_inner);
+            let written = std::fs::symlink_metadata(&path)?.modified()?;
+            let is_old = OffsetDateTime::from(written) <= before;
+            if is_old {
+                std::fs::remove_file(&path)?;
+                files.refusals().remove(&sha256);
+            }
+            Ok::<_, std::io::Error>(is_old)
+        });
+        Ok(work.await.map_err(OcError::internal)?.unwrap_or_else(|error| {
+            // One that cannot be deleted must not keep the others.
+            tracing::warn!(name, %error, "an old file could not be deleted");
+            false
+        }))
+    }
+}
+
+/// The hash in the name of a file, of its scaled image, or of what a kill has left of one of these.
+fn content_of(name: &str) -> Option<&str> {
+    let whole = name.strip_prefix('.').and_then(|name| name.strip_suffix(".part")).unwrap_or(name);
+    let sha256 = whole.strip_suffix(".scaled").unwrap_or(whole);
+    (sha256.len() == 64 && sha256.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(sha256)
 }
 
 fn newest_first(messages: &mut [Message]) -> impl Iterator<Item = &mut ImageRef> {

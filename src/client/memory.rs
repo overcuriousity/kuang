@@ -93,6 +93,8 @@ pub(super) struct Change {
     by: String,
     undoes: Option<i64>,
     undone_by: Option<i64>,
+    #[serde(default)]
+    contradiction: bool,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
     items: Vec<Item>,
@@ -101,9 +103,14 @@ pub(super) struct Change {
 
 #[derive(Deserialize)]
 struct Item {
+    /// An older server knows nothing of it.
+    #[serde(default)]
+    gone: bool,
     memory: Option<i64>,
     skill: Option<String>,
     version: Option<u32>,
+    task: Option<i64>,
+    before: Option<String>,
     text: Option<String>,
     source: Option<String>,
     outside: bool,
@@ -112,6 +119,9 @@ struct Item {
 #[derive(Deserialize)]
 struct Merge {
     change: i64,
+    /// An older server knows nothing of it.
+    #[serde(default)]
+    contradiction: bool,
     memory: i64,
     instead_of: Vec<i64>,
 }
@@ -187,7 +197,8 @@ fn table(memories: &[Memory]) -> String {
 
 /// Short, because it is a column of a table.
 pub(super) fn origin(source: &str, outside: bool) -> String {
-    format!("{}{}", one_line(source), if outside { ", outside text" } else { "" })
+    let source = if source == "regulator" { "revision".to_owned() } else { one_line(source) };
+    format!("{source}{}", if outside { ", outside text" } else { "" })
 }
 
 fn found(Found { memories, messages, not_indexed, timezone }: &Found) -> String {
@@ -233,12 +244,16 @@ impl Change {
     /// What was done, and how to take it back.
     pub(super) fn done(&self, what: &str) -> String {
         let mut text = format!("{what} {}\n", way_back(self.id));
-        if let Some(Merge { change, memory, instead_of }) = &self.merge {
+        if let Some(Merge { change, memory, instead_of, contradiction }) = &self.merge {
             let others: Vec<String> = instead_of.iter().map(|id| format!("memory {id}")).collect();
             let (others, are) = (others.join(" and "), if instead_of.len() == 1 { "is" } else { "are" });
+            let (why, back) = match contradiction {
+                true => ("contradicts it and ", "both back"),
+                false => ("", "back what was there before the merge"),
+            };
             text.push_str(&format!(
-                "Memory {memory} had taken the place of {others}, which {are} not in use either; that and then \
-                 `kuang memory undo {change}` bring back what was there before the merge.\n"
+                "Memory {memory} had taken the place of {others}, which {why}{are} not in use either; that and then \
+                 `kuang memory undo {change}` bring {back}.\n"
             ));
         }
         text
@@ -248,6 +263,7 @@ impl Change {
         let what = match self.undoes {
             Some(undone) => format!("change {undone} undone"),
             None if self.what == "approved" && self.by == "update" => "put in use".to_owned(),
+            None if self.contradiction => "contradiction resolved".to_owned(),
             None => one_line(&self.what),
         };
         let undone = self.undone_by.map(|by| format!(", undone by {by}")).unwrap_or_default();
@@ -261,13 +277,20 @@ impl Item {
     fn named(&self) -> String {
         let name = match self {
             Self { memory: Some(memory), .. } => format!("memory {memory}"),
+            Self { task: Some(task), .. } => format!("task {task}"),
             Self { skill: Some(skill), version: Some(version), .. } => format!("version {version} of {skill}"),
             Self { skill: Some(skill), .. } => format!("skill {skill}"),
-            _ => String::new(),
+            // Its name was deleted with it.
+            Self { gone: true, .. } => "a skill".to_owned(),
+            _ => "how strict saving is".to_owned(),
         };
+        if self.gone {
+            return format!("{name}: deleted for good");
+        }
         let from = self.source.as_ref().filter(|_| self.outside).map(|source| format!(" ({})", origin(source, true)));
         let text = self.text.as_ref().map(|text| format!(": {text}")).unwrap_or_default();
-        one_line(&format!("{name}{}{text}", from.unwrap_or_default()))
+        let before = self.before.as_ref().map(|before| format!(" (before: {before})")).unwrap_or_default();
+        one_line(&format!("{name}{}{text}{before}", from.unwrap_or_default()))
     }
 }
 

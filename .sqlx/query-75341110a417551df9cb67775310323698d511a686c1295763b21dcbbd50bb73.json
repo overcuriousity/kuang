@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT task_id AS \"task: i64\" FROM confirmed_runs\n           WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM unlearned_runs WHERE run_id = ?1)",
+  "describe": {
+    "columns": [
+      {
+        "name": "task: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "75341110a417551df9cb67775310323698d511a686c1295763b21dcbbd50bb73"
+}

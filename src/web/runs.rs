@@ -11,7 +11,7 @@ use oc_kit::ui::{CopyButton, Fact, Facts, Html, Icon, Page};
 use serde::Deserialize;
 use time::{Duration, OffsetDateTime};
 
-use super::checks::{self, in_words, label, marked};
+use super::checks::{self, in_words, marked};
 use super::turn::{input, is_checking, step_state, visible, waits};
 use super::workflows::finding;
 use super::{Ctx, Fields, Hx, Id, memories, workbench};
@@ -19,9 +19,10 @@ use crate::engine::REPEATED_FINDING;
 use crate::engine::prompt::zoned;
 use crate::service::RunDetail;
 use crate::state::AppState;
-use crate::store::memories::{Memory, MemoryState};
+use crate::store::memories::MemoryState;
+use crate::store::overview::Traces;
 use crate::store::shown::Given;
-use crate::store::{Found, Run, RunKind, RunStatus, Step, StepKind};
+use crate::store::{Found, Run, RunKind, RunStatus, Step, StepKind, Verdict, VerdictSource};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -39,6 +40,13 @@ struct RunPage {
     /// Of a worker.
     objective: Option<String>,
     given: Option<GivenView>,
+    /// Each verdict with whose word it is, if there are several. The first one counts.
+    verdicts: Vec<String>,
+    /// What was left out of the prompt by chance, as what was in it.
+    withheld: Option<GivenView>,
+    /// For the owner.
+    can_take_back: bool,
+    is_emptied: bool,
     steps: Vec<StepView>,
 }
 
@@ -46,14 +54,45 @@ struct RunPage {
 struct GivenView {
     /// Such as `1 memory and 2 skills`.
     count: String,
-    /// The number and the text of each, where it stands, and its state if it is not in use now.
-    memories: Vec<(i64, Html, String, Option<&'static str>)>,
-    skills: Vec<(String, u32)>,
+    /// The number and the text of each, where it stands, and what is to be said of it.
+    memories: Vec<(i64, Html, String, Vec<&'static str>)>,
+    skills: Vec<(String, u32, Vec<&'static str>)>,
 }
 
 impl GivenView {
     /// Nothing when there was neither.
-    fn new(Given { memories, skills }: Given) -> Option<Self> {
+    fn new(given: Given, traces: &Traces) -> Option<Self> {
+        let of_memory = |id: i64| traces.memories.iter().find(|trace| trace.id == id);
+        let memories = given.memories.into_iter().map(|memory| {
+            let mut said: Vec<&str> = of_memory(memory.id)
+                .map(|trace| marks(trace.relied.then_some("Used"), trace.misled, trace.outside))
+                .unwrap_or_default();
+            said.extend((memory.state != MemoryState::Active).then(|| memories::state_name(memory.state)));
+            (memory.id, visible(&memory.content), memories::place_of(memory.id), said)
+        });
+        // With those that it has found by itself.
+        let shown = traces.skills.iter().filter(|trace| !trace.withheld || trace.read);
+        let skills = shown.map(|trace| {
+            (trace.name.clone(), trace.version, marks(trace.read.then_some("Read"), trace.misled, trace.outside))
+        });
+        Self::of(memories.collect(), skills.collect())
+    }
+
+    /// What was left out of the prompt by chance.
+    fn withheld(traces: &Traces) -> Option<Self> {
+        let memories = traces.memories.iter().filter(|trace| trace.withheld).map(|trace| {
+            let said = marks(trace.relied.then_some("Used all the same"), trace.misled, trace.outside);
+            (trace.id, visible(&trace.content), memories::place_of(trace.id), said)
+        });
+        let skills = traces.skills.iter().filter(|trace| trace.withheld && !trace.read);
+        let skills = skills.map(|trace| (trace.name.clone(), trace.version, marks(None, false, trace.outside)));
+        Self::of(memories.collect(), skills.collect())
+    }
+
+    fn of(
+        memories: Vec<(i64, Html, String, Vec<&'static str>)>,
+        skills: Vec<(String, u32, Vec<&'static str>)>,
+    ) -> Option<Self> {
         let some = |count: usize, one: &str, many: &str| match count {
             0 => None,
             1 => Some(format!("1 {one}")),
@@ -61,16 +100,13 @@ impl GivenView {
         };
         let counts = [some(memories.len(), "memory", "memories"), some(skills.len(), "skill", "skills")];
         let counts: Vec<String> = counts.into_iter().flatten().collect();
-        let view = |memory: Memory| {
-            let state = (memory.state != MemoryState::Active).then(|| memories::state_name(memory.state));
-            (memory.id, visible(&memory.content), memories::place_of(memory.id), state)
-        };
-        (!counts.is_empty()).then(|| Self {
-            count: counts.join(" and "),
-            memories: memories.into_iter().map(view).collect(),
-            skills,
-        })
+        (!counts.is_empty()).then(|| Self { count: counts.join(" and "), memories, skills })
     }
+}
+
+fn marks(used: Option<&'static str>, misled: bool, outside: bool) -> Vec<&'static str> {
+    let outside = outside.then_some("With text from a web page, a file or a command");
+    [used, misled.then_some("Misled the answer"), outside].into_iter().flatten().collect()
 }
 
 struct StepView {
@@ -105,7 +141,7 @@ impl CheckView {
         let repeated = output.split(", ").any(|part| part == REPEATED_FINDING);
         let in_words = |found: &&Found| {
             let mark = marked(found.question, found.answer, found.mark).map(|mark| format!(", {mark}"));
-            (label(found.question), format!("{}{}", in_words(found.answer), mark.unwrap_or_default()))
+            (found.question.label(), format!("{}{}", in_words(found.answer), mark.unwrap_or_default()))
         };
         Self {
             found: of_step.iter().map(in_words).collect(),
@@ -138,7 +174,7 @@ impl From<Step> for StepView {
 }
 
 async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, OcError> {
-    let RunDetail { run, steps, .. } = st.service.run(&ctx.user, id).await?;
+    let RunDetail { run, steps, is_emptied, .. } = st.service.run(&ctx.user, id).await?;
     let worker = st.service.worker(&ctx.user, id).await?;
     // The thread of a worker itself is hidden.
     let chat = worker.as_ref().map(|worker| worker.thread).or((run.kind != RunKind::Worker).then_some(run.thread_id));
@@ -178,9 +214,12 @@ async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, O
         rows.push(Fact::new("Workflow", format!("Workflow {workflow}")).href(format!("/workflows/{workflow}")));
         rows.push(Fact::new("Profile", worker.profile.clone()));
         if let Some(finding) = finding(&st, worker.run.status, worker.run.verdict) {
-            rows.push(Fact::new("Objective", finding));
+            rows.push(Fact::new("Objective", with_source(finding, &worker.run)));
             rows.extend(worker.reason.clone().map(|reason| Fact::new("Reason", reason)));
         }
+    }
+    if worker.is_none() {
+        rows.extend(went(run.verdict).map(|words| Fact::new("Verdict", with_source(words, &run))));
     }
     rows.push(Fact::new("Started", started(run.created_at, &st.settings.timezone)));
     if let Some(ended) = run.ended_at {
@@ -197,9 +236,24 @@ async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, O
         _ => StepView::from(step),
     });
     let steps = steps.collect();
-    let given = if owner { GivenView::new(st.service.given_to(&ctx.user, id).await?) } else { None };
+    let (mut given, mut withheld, mut verdicts) = (None, None, Vec::new());
+    if owner {
+        let traces = st.service.traces_of(&ctx.user, id).await?;
+        given = GivenView::new(st.service.given_to(&ctx.user, id).await?, &traces);
+        withheld = GivenView::withheld(&traces);
+        if traces.verdicts.len() > 1 {
+            let said = |(source, verdict): &(VerdictSource, Verdict)| {
+                format!("{}, by {}", went(*verdict).unwrap_or("Not known"), whose(*source))
+            };
+            verdicts = traces.verdicts.iter().map(said).collect();
+        }
+    }
     let body = Html::render(&RunPage {
         given,
+        withheld,
+        verdicts,
+        can_take_back: owner && run.ended_at.is_some(),
+        is_emptied,
         id,
         facts: Facts { rows },
         error: run.error,
@@ -207,6 +261,32 @@ async fn run(State(st): State<AppState>, ctx: Ctx, Id(id): Id) -> Result<Page, O
         steps,
     });
     Ok(workbench(&st, &ctx, &trail, &title, body))
+}
+
+/// Whose word the verdict is, after it.
+fn with_source(verdict: &str, run: &Run) -> String {
+    match run.verdict_source {
+        Some(source) => format!("{verdict}, by {}", whose(source)),
+        None => verdict.to_owned(),
+    }
+}
+
+fn went(verdict: Verdict) -> Option<&'static str> {
+    match verdict {
+        Verdict::Met => Some("Went well"),
+        Verdict::NotMet => Some("Did not go well"),
+        Verdict::Blocked => Some("Something stood in the way"),
+        Verdict::Unknown => None,
+    }
+}
+
+fn whose(source: VerdictSource) -> &'static str {
+    match source {
+        VerdictSource::Owner => "your own rating",
+        VerdictSource::Code => "a comparison",
+        VerdictSource::FollowUp => "your next message",
+        VerdictSource::Model => "a judge",
+    }
 }
 
 fn started(at: OffsetDateTime, timezone: &str) -> String {

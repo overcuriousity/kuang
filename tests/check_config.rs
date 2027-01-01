@@ -316,7 +316,8 @@ model = "kev-4b"
 #[test]
 fn a_decision_model_is_optional_and_needs_only_its_format_address_and_model() {
     let dir = tempdir();
-    let more = format!("{DECISION}api_key = \"k\"\nactive = true\ncontext_chars = 2000\n");
+    let more =
+        format!("{DECISION}api_key = \"k\"\nactive = true\ncontext_chars = 2000\nthresholds = {{answered = 0.7}}\n");
     for decision in [DECISION.to_owned(), DECISION.replace("systemone", "decisions"), more] {
         let checks = "[app.checks]\nanswers = false\nworkers = true\n";
         let out = run(dir.path(), &config("owner = \"alice\"", &format!("{BACKEND}{checks}{decision}")));
@@ -332,6 +333,14 @@ fn a_decision_model_that_cannot_be_asked_is_refused() {
         ("\"systemone\"", "\"system_two\"", "`systemone` or `decisions`"),
         ("kev-4b", " ", "Set app.decision.model to the name of a model."),
         ("model =", "context_chars = 1999\nmodel =", "Set app.decision.context_chars to a number of at least 2000."),
+        ("model =", "thresholds = {answer = 0.7}\nmodel =", "app.decision.thresholds has answer, which is no question"),
+        // There the likeliest answer counts, because there are more than two.
+        ("model =", "thresholds = {missed_task = 0.7}\nmodel =", "app.decision.thresholds has missed_task"),
+        (
+            "model =",
+            "thresholds = {answered = 70}\nmodel =",
+            "Set app.decision.thresholds.answered to a number from 0 to 1.",
+        ),
         ("model =", "modell =", "modell"),
         ("base_url = \"http://127.0.0.1:8080/v1\"\n", "", "base_url"),
     ] {
@@ -378,7 +387,7 @@ fn the_example_shows_the_settings_of_the_checks_with_their_defaults() {
 
     let decision = app["decision"].as_table().unwrap().clone();
     let keys: Vec<&str> = decision.keys().map(String::as_str).collect();
-    assert_eq!(keys, ["active", "api_key", "base_url", "context_chars", "format", "model"]);
+    assert_eq!(keys, ["active", "api_key", "base_url", "context_chars", "format", "model", "thresholds"]);
     let needed = decision.into_iter().filter(|(key, _)| ["base_url", "format", "model"].contains(&key.as_str()));
     let least: DecisionSettings = needed.collect::<toml::Table>().try_into().unwrap();
     assert!(least.active);
@@ -476,6 +485,30 @@ fn the_example_shows_the_settings_of_memory_and_skills_with_their_defaults() {
     let shown = shown.memory.embeddings.unwrap();
     let defaults = |e: &Embeddings| (e.batch, e.max_chars, e.min_similarity, e.merge_similarity);
     assert_eq!(defaults(&shown), defaults(&least));
+}
+
+#[test]
+fn the_example_shows_the_settings_of_the_night_with_their_defaults() {
+    let app = &example()["app"];
+    let keys: Vec<&str> = app["evolution"].as_table().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["enabled", "night"]);
+    let shown: Settings = app.clone().try_into().unwrap();
+    assert_eq!(shown.evolution, Settings::default().evolution);
+}
+
+#[test]
+fn a_night_is_two_different_times_of_a_day() {
+    let dir = tempdir();
+    let fine =
+        config("owner = \"alice\"", &format!("{BACKEND}[app.evolution]\nenabled = false\nnight = \"22:30-04:00\"\n"));
+    assert!(run(dir.path(), &fine).status.success());
+    for night in ["01:00-01:00", "1-6", "01:00", "24:00-06:00"] {
+        let toml = config("owner = \"alice\"", &format!("{BACKEND}[app.evolution]\nnight = \"{night}\"\n"));
+        assert_refused(&toml, "app.evolution.night is not two different times of a day; write it as 01:00-06:00");
+    }
+    // What only tests set is no setting.
+    let toml = config("owner = \"alice\"", &format!("{BACKEND}[app.evolution]\nhousekeeping = false\n"));
+    assert_refused(&toml, "housekeeping");
 }
 
 const MATRIX: &str = r#"

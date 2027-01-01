@@ -600,6 +600,23 @@ async fn a_new_owner_is_read_from_the_first_message_on() {
 }
 
 #[tokio::test]
+async fn starting_over_again_and_again_does_not_queue_the_same_runs_again() {
+    let f = engine().await;
+    f.ask("I like giraffes").await;
+    let sql = "UPDATE runs SET status = 'done', ended_at = created_at, verdict = 'met', verdict_source = 'owner'";
+    sqlx::query(sql).execute(&f.store.pool).await.unwrap();
+    let queued = async || -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM runs_to_index").fetch_one(&f.store.pool).await.unwrap()
+    };
+    sqlx::query("DELETE FROM runs_to_index").execute(&f.store.pool).await.unwrap();
+    for _ in 0..3 {
+        // Nothing takes them out while no drafts are made.
+        f.store.store.reset_index().await.unwrap();
+        assert_eq!(queued().await, 1);
+    }
+}
+
+#[tokio::test]
 async fn no_round_of_it_and_no_start_of_a_run_reads_through_all_that_has_ever_run() {
     // By a part of each query, with what its plan has to have in it. What is not a list, a small table or an index of
     // words must not be read from its first row to its last.
@@ -609,7 +626,7 @@ async fn no_round_of_it_and_no_start_of_a_run_reads_through_all_that_has_ever_ru
         ("runs_to_draft_from", "AS \"has_vector!: bool\"", "runs_confirmed (<expr>>?)"),
         ("vectors_among", "AND model = ? AND item IN", "(kind=? AND item=?)"),
         ("last_looked_up", "AND looked_up ORDER BY", "runs_looked_up (thread_id=?)"),
-        ("same_as", "FROM memories WHERE sameness = ?", "memories_same (sameness=?)"),
+        ("same_as", "FROM memories WHERE sameness IN (?, ?)", "memories_same (sameness=?)"),
     ];
     let t = store().await;
     let mut found = Vec::new();
@@ -623,7 +640,17 @@ async fn no_round_of_it_and_no_start_of_a_run_reads_through_all_that_has_ever_ru
         let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(plan).fetch_all(&t.pool).await.unwrap();
         let steps: Vec<String> = plan.into_iter().map(|(.., step)| step).collect();
         assert!(steps.iter().any(|step| step.contains(index)), "{name}: {steps:#?}");
-        let light = ["SCAN q", "SCAN d", "SCAN words_runs", "SCAN (subquery", "SCAN json_each", "SCAN CONSTANT"];
+        let light = [
+            "SCAN q",
+            "SCAN d",
+            "SCAN words_runs",
+            "SCAN (subquery",
+            "SCAN json_each",
+            "SCAN CONSTANT",
+            "SCAN suspended_skills",
+            // It has a single row.
+            "SCAN followed",
+        ];
         let heavy = |step: &&String| step.starts_with("SCAN") && !light.iter().any(|light| step.starts_with(light));
         assert_eq!(steps.iter().find(heavy), None, "{name}: {steps:#?}");
     }

@@ -49,6 +49,11 @@ async fn a_token_can_send_a_message_and_follow_the_reply() {
     assert_eq!((&step["kind"], &step["status"], &step["backend"]), (&json!("model"), &json!("done"), &json!("local")));
     assert!(step["duration_ms"].as_i64().unwrap() >= 0);
 
+    assert_eq!((&detail["verdict"], &detail["verdict_source"]), (&json!("unknown"), &Value::Null));
+    post(&a, &format!("/api/v1/threads/{thread}/messages"), &token, &json!({"text": "/good"})).await;
+    let detail = json(get(&a, &format!("/api/v1/runs/{run}"), &token).await).await;
+    assert_eq!((&detail["verdict"], &detail["verdict_source"]), (&json!("met"), &json!("owner")));
+
     let messages = json(get(&a, &format!("/api/v1/threads/{thread}/messages"), &token).await).await;
     let said: Vec<(&Value, &Value)> =
         messages.as_array().unwrap().iter().map(|m| (&m["role"], &m["content"])).collect();
@@ -159,6 +164,7 @@ async fn every_route_is_in_the_openapi_document() {
             "GET /api/v1/checks",
             "GET /api/v1/connections",
             "GET /api/v1/files/{id}",
+            "GET /api/v1/loops",
             "GET /api/v1/me",
             "GET /api/v1/memories",
             "GET /api/v1/openapi.json",
@@ -185,8 +191,10 @@ async fn every_route_is_in_the_openapi_document() {
             "POST /api/v1/connections/outbox/{id}/restore",
             "POST /api/v1/connections/outbox/{id}/retry",
             "POST /api/v1/connections/verification/{id}",
+            "POST /api/v1/loops/undo",
             "POST /api/v1/memories",
             "POST /api/v1/memories/{id}/restore",
+            "POST /api/v1/night",
             "POST /api/v1/runs/{id}/cancel",
             "POST /api/v1/skills",
             "POST /api/v1/skills/{name}/restore",
@@ -964,7 +972,7 @@ async fn hand_over(a: &App, user: i64) {
 #[tokio::test]
 async fn the_status_says_which_checks_are_on() {
     for (correct, line) in [(true, "of answers only"), (false, "of answers only, without corrections")] {
-        let checks = Checks { answers: true, workers: false, correct, learned: false };
+        let checks = Checks { answers: true, workers: false, correct, learned: false, afterwards: false };
         let a = app_with(OcConfig::default(), |s| s.checks = checks).await;
         let token = token(&a, "alice").await;
         let status = json(get(&a, "/api/v1/status", &token).await).await;

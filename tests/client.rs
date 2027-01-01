@@ -55,6 +55,8 @@ struct Setup {
     open_streams: Arc<AtomicUsize>,
     /// How many more looks at the runs of a thread fail.
     failing_looks: Arc<AtomicUsize>,
+    /// How many more answers about a night are lost on the way.
+    lost_nights: Arc<AtomicUsize>,
 }
 
 struct OpenStream(Arc<AtomicUsize>);
@@ -91,9 +93,11 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
     let of_open = open_streams.clone();
     let failing_looks = Arc::new(AtomicUsize::new(0));
     let failing = failing_looks.clone();
+    let lost_nights = Arc::new(AtomicUsize::new(0));
+    let lost = lost_nights.clone();
     let breaking = from_fn(move |request: Request, next: Next| {
         let (left, opened, slow, looked) = (left.clone(), opened.clone(), slow.clone(), looked.clone());
-        let (of_open, failing, of_slow) = (of_open.clone(), failing.clone(), of_slow.clone());
+        let (of_open, failing, of_slow, lost) = (of_open.clone(), failing.clone(), of_slow.clone(), lost.clone());
         async move {
             let of_runs =
                 request.uri().path().starts_with("/api/v1/threads/") && request.uri().path().ends_with("/runs");
@@ -115,7 +119,12 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
             if of_workers {
                 tokio::time::sleep(Duration::from_secs(of_slow.load(Ordering::SeqCst) as u64)).await;
             }
+            let of_night = request.uri().path().ends_with("/night");
             let response = next.run(request).await;
+            if of_night && lost.load(Ordering::SeqCst) > 0 {
+                lost.fetch_sub(1, Ordering::SeqCst);
+                return StatusCode::GATEWAY_TIMEOUT.into_response();
+            }
             looked.fetch_add(usize::from(of_workers), Ordering::SeqCst);
             if response.headers().get(CONTENT_TYPE).is_none_or(|kind| kind != "text/event-stream") {
                 return response;
@@ -151,6 +160,7 @@ async fn setup_with(change: impl FnOnce(&mut Settings)) -> Setup {
         looks,
         open_streams,
         failing_looks,
+        lost_nights,
     };
     let out = s.run(&["login", &format!("http://{}", s.host)], Some(&s.token)).await;
     assert_eq!(code(&out), 0, "{}", stderr(&out));
@@ -653,6 +663,49 @@ async fn status_is_for_people_and_for_scripts() {
     let out = s.run(&["status", "--json"], None).await;
     let status: Value = serde_json::from_str(stdout(&out)).unwrap();
     assert_eq!(status["backends"][0]["name"], "local");
+}
+
+#[tokio::test]
+async fn a_night_is_asked_for_from_the_command_line() {
+    let s = setup_with(|s| s.evolution.housekeeping = true).await;
+    let out = s.run(&["night"], None).await;
+    assert_eq!((code(&out), stderr(&out)), (1, "Kuang does not clean up here.\n"));
+    s.app.st.service.resume().await.unwrap();
+    let out = s.run(&["night"], None).await;
+    assert_eq!((code(&out), stdout(&out)), (0, "Nothing is due any more.\n"), "{}", stderr(&out));
+    let out = s.run(&["night", "--json"], None).await;
+    assert_eq!(serde_json::from_str::<Value>(stdout(&out)).unwrap(), json!({"done": {}, "left": []}));
+    s.app.st.service.shutdown().await;
+}
+
+/// A proxy can give up just when the night is done.
+#[tokio::test]
+async fn a_night_whose_answer_is_lost_is_not_done_again() {
+    let s = setup_with(|s| s.evolution.housekeeping = true).await;
+    let pool = &s.app.st.pool;
+    for sql in [
+        "INSERT INTO nights (day, job, ended_at) VALUES ('before', 'pairs', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day'))",
+        "INSERT INTO nights (day, job, ended_at) SELECT date('now', value || ' days'), 'pairs',
+           strftime('%Y-%m-%dT%H:%M:%SZ', 'now') FROM json_each('[-1, 0, 1]')",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await.unwrap();
+    }
+    let alice = oc_kit::identity::users::by_username(pool, "alice").await.unwrap().unwrap();
+    s.app.st.service.open_thread(&alice, Some("files"), Origin::Web).await.unwrap();
+    for _ in 0..2 {
+        let sql = "INSERT INTO files (thread_id, name, mime, bytes, sha256, created_at)
+                   SELECT MAX(id), 'a', 'text/plain', 1, 'x', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-91 days') FROM threads";
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+    s.app.st.service.resume().await.unwrap();
+    s.lost_nights.store(1, Ordering::SeqCst);
+    let out = s.run(&["night"], None).await;
+    let expected = "Files deleted from conversations: 1\nNothing is due any more.\n";
+    assert_eq!((code(&out), stdout(&out)), (0, expected), "{}", stderr(&out));
+    assert_eq!(s.lost_nights.load(Ordering::SeqCst), 0);
+    // Whoever asks again gets another one.
+    assert_eq!(stdout(&s.run(&["night"], None).await), "Nothing is due any more.\n");
+    s.app.st.service.shutdown().await;
 }
 
 #[tokio::test]

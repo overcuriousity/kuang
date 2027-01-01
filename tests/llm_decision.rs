@@ -29,6 +29,7 @@ fn settings(format: DecisionFormat, base_url: Url) -> DecisionSettings {
         model: "kev-4b".into(),
         active: false,
         context_chars: 24000,
+        thresholds: Default::default(),
     }
 }
 

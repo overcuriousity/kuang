@@ -24,7 +24,7 @@ use Matter::{AboutUser, Lasting, NewSkill, Planted, Relation, Repeatable};
 const SECRET: &str = "secret-key-1234567890";
 const LIMIT: Duration = Duration::from_secs(15);
 const FORMATS: [DecisionFormat; 2] = [DecisionFormat::Systemone, DecisionFormat::Decisions];
-const RELATIONS: [&str; 4] = ["first_says_all", "second_says_all", "both_needed", "different"];
+const RELATIONS: [&str; 5] = ["first_says_all", "second_says_all", "both_needed", "contradict", "different"];
 
 struct Fixture {
     store: TestStore,
@@ -49,6 +49,7 @@ impl Fixture {
             model: "kev-4b".into(),
             active: true,
             context_chars: 24_000,
+            thresholds: Default::default(),
         });
         let dir = tempfile::tempdir().unwrap();
         Self { store: store().await, dir, language: ModelServer::start().await, decision, settings }
@@ -138,7 +139,7 @@ fn shown(request: &Value) -> &str {
 async fn a_decision_model_answers_all_in_one_request_in_both_formats() {
     for format in FORMATS {
         let f = Fixture::speaking(format).await;
-        let of = json!({"first_says_all": 0.2, "second_says_all": 0.1, "both_needed": 0.1, "different": 0.6});
+        let of = json!({"first_says_all": 0.2, "second_says_all": 0.1, "both_needed": 0.1, "contradict": 0.0, "different": 0.6});
         f.gives(move |name| match name {
             "about_user_1" => json!(0.9),
             "lasting_1" => json!(0.2),
@@ -151,7 +152,7 @@ async fn a_decision_model_answers_all_in_one_request_in_both_formats() {
         let first = decided[0].as_ref().unwrap();
         assert_eq!((first.matter, first.judge.as_str()), (AboutUser, "kev-4b"));
         assert_eq!(first.probabilities, Some(BTreeMap::from([("yes".to_owned(), 0.9)])));
-        assert_eq!(decided[2].as_ref().unwrap().probabilities.as_ref().unwrap().len(), 4);
+        assert_eq!(decided[2].as_ref().unwrap().probabilities.as_ref().unwrap().len(), 5);
         assert_eq!(f.decision.requests().len(), 1);
         assert!(f.language.requests().is_empty());
 
@@ -228,11 +229,14 @@ async fn the_likeliest_answer_counts_unless_a_threshold_was_measured_for_this_wo
     let ask = async || answers(&decider.ask("text", &[about(Planted, "")], LIMIT).await)[0].map(str::to_owned);
     assert_eq!(ask().await.as_deref(), Some("yes"));
     let save = async |wording: &str| {
-        sqlx::query("INSERT INTO thresholds VALUES ('kev-4b', 'planted', ?, 0.7, 50, '2027-01-02T00:00:00Z')")
-            .bind(wording.to_owned())
-            .execute(&f.store.pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO thresholds (model, question, wording, value, examples, created_at)
+                     VALUES ('kev-4b', 'planted', ?, 0.7, 50, '2027-01-02T00:00:00Z')",
+        )
+        .bind(wording.to_owned())
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
     };
     save("another").await;
     assert_eq!(ask().await.as_deref(), Some("yes"));
@@ -245,18 +249,19 @@ async fn the_likeliest_answer_counts_unless_a_threshold_was_measured_for_this_wo
 #[tokio::test]
 async fn a_tie_between_relations_counts_as_different() {
     let f = Fixture::new().await;
-    for (first, second, both, different, expected) in [
-        (0.4, 0.1, 0.1, 0.4, "different"),
-        (0.4, 0.4, 0.1, 0.1, "different"),
-        (0.1, 0.4, 0.4, 0.1, "different"),
-        (0.4, 0.2, 0.2, 0.2, "first_says_all"),
-        (0.2, 0.2, 0.4, 0.2, "both_needed"),
+    for (given, expected) in [
+        ([0.4, 0.1, 0.1, 0.0, 0.4], "different"),
+        ([0.4, 0.4, 0.1, 0.0, 0.1], "different"),
+        ([0.1, 0.4, 0.4, 0.0, 0.1], "different"),
+        ([0.0, 0.1, 0.1, 0.4, 0.4], "different"),
+        ([0.4, 0.2, 0.2, 0.0, 0.2], "first_says_all"),
+        ([0.2, 0.2, 0.4, 0.0, 0.2], "both_needed"),
+        ([0.0, 0.2, 0.2, 0.4, 0.2], "contradict"),
     ] {
-        let of: Map<String, Value> =
-            RELATIONS.into_iter().map(String::from).zip([first, second, both, different].map(Value::from)).collect();
+        let of: Map<String, Value> = RELATIONS.into_iter().map(String::from).zip(given.map(Value::from)).collect();
         f.gives(move |_| of.clone().into());
         let decided = f.decider().ask("text", &[about(Relation, "")], LIMIT).await;
-        assert_eq!(answers(&decided), [Some(expected)], "{first} {second} {both} {different}");
+        assert_eq!(answers(&decided), [Some(expected)], "{given:?}");
     }
 }
 

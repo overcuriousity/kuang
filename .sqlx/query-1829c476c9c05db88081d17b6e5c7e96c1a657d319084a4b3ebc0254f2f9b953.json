@@ -1,0 +1,76 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT m.id AS \"id!\", m.content, m.outside AS \"outside: bool\", s.withheld AS \"withheld: bool\",\n                      COALESCE(e.relied, FALSE) AS \"relied!: bool\", COALESCE(e.misled, FALSE) AS \"misled!: bool\"\n               FROM shown s JOIN memories m ON m.id = s.item\n               LEFT JOIN effects e ON e.run_id = s.run_id AND e.kind = 'memory' AND e.item = s.item\n               WHERE s.run_id = ? AND s.kind = 'memory' AND m.purged_at IS NULL ORDER BY s.place",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "content",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "content"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "withheld: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "shown",
+            "name": "withheld"
+          }
+        }
+      },
+      {
+        "name": "relied!: bool",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "misled!: bool",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "1829c476c9c05db88081d17b6e5c7e96c1a657d319084a4b3ebc0254f2f9b953"
+}

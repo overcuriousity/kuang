@@ -1,0 +1,122 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.question AS \"question: Question\", c.wording, c.mark AS \"mark: CheckAnswer\",\n                  c.answer AS \"answer: CheckAnswer\", c.model,\n                  c.language_answer AS \"language_answer: CheckAnswer\", c.decision_model,\n                  c.probabilities AS \"probabilities: Json<BTreeMap<String, f64>>\", c.created_at AS \"at: OffsetDateTime\"\n           FROM steps s CROSS JOIN checks c ON c.step_id = s.id WHERE s.run_id = ? ORDER BY s.seq DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "question: Question",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "question"
+          }
+        }
+      },
+      {
+        "name": "wording",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "wording"
+          }
+        }
+      },
+      {
+        "name": "mark: CheckAnswer",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "mark"
+          }
+        }
+      },
+      {
+        "name": "answer: CheckAnswer",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "answer"
+          }
+        }
+      },
+      {
+        "name": "model",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "model"
+          }
+        }
+      },
+      {
+        "name": "language_answer: CheckAnswer",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "language_answer"
+          }
+        }
+      },
+      {
+        "name": "decision_model",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "decision_model"
+          }
+        }
+      },
+      {
+        "name": "probabilities: Json<BTreeMap<String, f64>>",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "probabilities"
+          }
+        }
+      },
+      {
+        "name": "at: OffsetDateTime",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "checks",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "25246a2dd17ba32df8a9dce04d000f365ebb26acba004bf2eeb24a392bd4bb68"
+}

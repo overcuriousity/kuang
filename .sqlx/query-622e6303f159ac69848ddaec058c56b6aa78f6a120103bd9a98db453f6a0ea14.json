@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO asked_pairs (one, other, done) VALUES (?, ?, 1) ON CONFLICT (one, other) DO UPDATE SET done = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "622e6303f159ac69848ddaec058c56b6aa78f6a120103bd9a98db453f6a0ea14"
+}

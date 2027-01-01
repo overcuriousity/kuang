@@ -6,7 +6,7 @@ use sqlx::types::Json;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 
-use super::{Due, Store, collect};
+use super::{Due, Store, collect, reactions};
 use crate::channels::{ChannelName, ChatKind, Parcel};
 use crate::error::Error;
 
@@ -159,25 +159,50 @@ impl Store {
         Ok(!is_outdated)
     }
 
-    /// One more part has gone, which is not sent again.
-    pub async fn sent_part(&self, parcel: i64) -> Result<bool, Error> {
-        let done = sqlx::query!("UPDATE outbox SET part = part + 1 WHERE id = ? AND state = 'sending'", parcel)
-            .execute(&self.pool)
+    /// One more part has gone, which is not sent again. The messenger knows it as this `event`.
+    pub async fn sent_part(&self, parcel: i64, event: Option<&str>) -> Result<bool, Error> {
+        let mut tx = self.write().await?;
+        let chat = sqlx::query_scalar!(
+            "UPDATE outbox SET part = part + 1 WHERE id = ? AND state = 'sending' RETURNING chat_id",
+            parcel
+        );
+        let chat = chat.fetch_optional(&mut *tx).await?;
+        let mut has_caught_up = false;
+        if let (Some(chat), Some(event)) = (chat, event) {
+            sqlx::query!(
+                "INSERT OR REPLACE INTO sent_parts (chat_id, event, outbox_id) VALUES (?, ?, ?)",
+                chat,
+                event,
+                parcel
+            )
+            .execute(&mut *tx)
             .await?;
-        Ok(done.rows_affected() == 1)
+            has_caught_up = reactions::catch_up(&mut tx, chat, event).await?;
+        }
+        tx.commit().await?;
+        if has_caught_up {
+            // A confirmed run can be one to learn from.
+            self.nudge_librarian();
+        }
+        Ok(chat.is_some())
     }
 
     /// All of it has gone.
     pub async fn sent(&self, parcel: i64) -> Result<bool, Error> {
         let now = OffsetDateTime::now_utc();
-        let done = sqlx::query!(
-            "UPDATE outbox SET state = 'sent', error = NULL, ended_at = ? WHERE id = ? AND state = 'sending'",
+        let mut tx = self.write().await?;
+        let chat = sqlx::query_scalar!(
+            "UPDATE outbox SET state = 'sent', error = NULL, ended_at = ? WHERE id = ? AND state = 'sending'
+             RETURNING chat_id",
             now,
             parcel
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() == 1)
+        );
+        let chat = chat.fetch_optional(&mut *tx).await?;
+        if let Some(chat) = chat {
+            reactions::stop_waiting(&mut tx, chat).await?;
+        }
+        tx.commit().await?;
+        Ok(chat.is_some())
     }
 
     /// It could not be sent now, and is tried again at the time `next`.
@@ -197,16 +222,20 @@ impl Store {
     /// It is given up, and the next one can go.
     pub async fn fail(&self, parcel: i64, error: &str) -> Result<bool, Error> {
         let now = OffsetDateTime::now_utc();
-        let done = sqlx::query!(
+        let mut tx = self.write().await?;
+        let chat = sqlx::query_scalar!(
             "UPDATE outbox SET state = 'failed', next_at = NULL, error = ?, ended_at = ?
-             WHERE id = ? AND state IN ('waiting','sending')",
+             WHERE id = ? AND state IN ('waiting','sending') RETURNING chat_id",
             error,
             now,
             parcel
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() == 1)
+        );
+        let chat = chat.fetch_optional(&mut *tx).await?;
+        if let Some(chat) = chat {
+            reactions::stop_waiting(&mut tx, chat).await?;
+        }
+        tx.commit().await?;
+        Ok(chat.is_some())
     }
 
     /// Whether anything still has to be sent, or has failed and was not discarded.

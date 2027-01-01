@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT m.thread_id FROM messages m CROSS JOIN threads t ON t.id = m.thread_id JOIN oc_users u ON u.id = t.user_id\n               WHERE m.role = 'user' AND NOT m.hidden AND t.origin <> 'worker' AND u.username = ? COLLATE NOCASE\n               ORDER BY m.id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "thread_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "thread_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dd69cbf120c5c93f79899e7d9e956b4a8972509fd0dfa312c201c832beeb0ebb"
+}

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_extract(a.measured, '$.from') AS \"runs!: Json<Vec<i64>>\"\n           FROM acts a JOIN changed c ON c.change_id = a.change_id AND c.kind = 'task' AND c.item = a.item\n           WHERE a.loop = 'tasks' AND a.item = ?1 AND a.act = 'rewrite' AND a.measured ->> 'from' IS NOT NULL\n             AND COALESCE(c.after ->> 'prompt', c.after ->> 'content') = ?2",
+  "describe": {
+    "columns": [
+      {
+        "name": "runs!: Json<Vec<i64>>",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4cd4b9cd0b09165a2e1eec9f8808e89d7461da7fac2202e8635b613d4db5bfd3"
+}

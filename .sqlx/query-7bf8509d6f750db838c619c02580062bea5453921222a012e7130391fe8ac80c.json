@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT run_id AS run, created_at AS \"at: OffsetDateTime\", source AS \"source: Source\"\n                   FROM memories WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "run",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "at: OffsetDateTime",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "source: Source",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "source"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "7bf8509d6f750db838c619c02580062bea5453921222a012e7130391fe8ac80c"
+}

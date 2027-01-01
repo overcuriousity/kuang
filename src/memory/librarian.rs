@@ -16,10 +16,21 @@ use super::draft::{DraftParts, Drafts};
 use super::embed::{Embedder, sentence};
 use super::harvest::{Harvest, HarvestParts};
 use super::merge::{MergeParts, Merges};
+use super::pairs::{PairParts, Pairs};
 use super::unjudged::{Unjudged, UnjudgedParts};
 use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
 use crate::error::Error;
+use crate::evolution::cases::{CaseParts, Cases};
+use crate::evolution::causes::{CauseParts, Causes};
+use crate::evolution::effects::{EffectParts, Effects};
+use crate::evolution::loops::judges::{AFTER_START, Judges, JudgesParts};
+use crate::evolution::loops::memories::{Memories, Sources};
+use crate::evolution::loops::skills::{Skills, SkillsParts};
+use crate::evolution::loops::tasks::{Tasks, TasksParts};
+use crate::evolution::loops::telling::{Telling, TellingParts};
+use crate::evolution::night::{Housekeeping, HousekeepingParts};
+use crate::evolution::verdicts::{VerdictParts, Verdicts};
 use crate::llm::LlmError;
 use crate::service::ServiceParts;
 use crate::store::Store;
@@ -66,19 +77,25 @@ pub trait Job: Send + Sync {
     /// Does the next step. After an error the job pauses, 1 minute at first and up to an hour.
     fn next(&self, now: OffsetDateTime) -> impl Future<Output = Result<Did, Error>> + Send;
 
-    /// Of a job that asks a language model: whether it has something to ask now. Then the librarian calls `next` only
-    /// in a quiet moment, and drops it when a run wants the model. The job needs nothing of its own for that.
+    /// Of a job that asks a language model, or that has much to do which nobody waits for: whether it has something to do
+    /// now. Then the librarian calls `next` only in a quiet moment, and drops it when a run begins. The job needs nothing
+    /// of its own for that.
     fn wants_model(&self, _now: OffsetDateTime) -> impl Future<Output = Result<bool, Error>> + Send {
         async { Ok(false) }
     }
 
     /// Forgets what is only in memory, because the index is rebuilt.
     fn start_over(&self) {}
+
+    /// Whether somebody has asked for the job since this was last called. That ends its pause.
+    fn is_asked_for(&self) -> bool {
+        false
+    }
 }
 
 /// The step that [`Job::wants_model`] has found, for the call of [`Job::next`] with the same time, so that it is looked
 /// for once in each turn.
-pub(super) struct Planned<S>(Mutex<Option<(OffsetDateTime, Option<S>)>>);
+pub(crate) struct Planned<S>(Mutex<Option<(OffsetDateTime, Option<S>)>>);
 
 impl<S> Default for Planned<S> {
     fn default() -> Self {
@@ -91,12 +108,12 @@ impl<S> Planned<S> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn keep(&self, now: OffsetDateTime, step: Option<S>) {
+    pub(crate) fn keep(&self, now: OffsetDateTime, step: Option<S>) {
         *self.kept() = Some((now, step));
     }
 
     /// Nothing if none was looked for at this time. What is kept can be had once.
-    pub(super) fn take(&self, now: OffsetDateTime) -> Option<Option<S>> {
+    pub(crate) fn take(&self, now: OffsetDateTime) -> Option<Option<S>> {
         self.kept().take().filter(|(at, _)| *at == now).map(|(_, step)| step)
     }
 }
@@ -107,6 +124,7 @@ pub trait AnyJob: Send + Sync {
     fn next(&self, now: OffsetDateTime) -> BoxFuture<'_, Result<Did, Error>>;
     fn wants_model(&self, now: OffsetDateTime) -> BoxFuture<'_, Result<bool, Error>>;
     fn start_over(&self);
+    fn is_asked_for(&self) -> bool;
 }
 
 impl<J: Job> AnyJob for J {
@@ -124,6 +142,10 @@ impl<J: Job> AnyJob for J {
 
     fn start_over(&self) {
         Job::start_over(self);
+    }
+
+    fn is_asked_for(&self) -> bool {
+        Job::is_asked_for(self)
     }
 }
 
@@ -155,6 +177,68 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             timezone: settings.timezone.clone(),
             memories: settings.memory.enabled,
             skills: settings.skills.enabled,
+        })));
+    }
+    if settings.looks_back() {
+        let (engine, owner) = (parts.engine.clone(), settings.owner.trim().to_owned());
+        jobs.push(boxed(Verdicts::new(VerdictParts { store: store.clone(), engine, owner: owner.clone() })));
+        if settings.memory.enabled {
+            let (decider, redactor) = (parts.decider.clone(), parts.redactor.clone());
+            jobs.push(boxed(Effects::new(EffectParts { store: store.clone(), decider, redactor, owner })));
+        }
+    }
+    // Before the other loops, which count by what is known of the judges.
+    if settings.measures_judges() {
+        let judges = JudgesParts {
+            store: store.clone(),
+            engine: parts.engine.clone(),
+            decider: parts.decider.clone(),
+            remembering: parts.remembering.clone(),
+            settings: settings.clone(),
+            after_start: AFTER_START,
+        };
+        match Judges::new(judges, OffsetDateTime::now_utc()) {
+            Ok(judges) => jobs.push(boxed(judges)),
+            // Only if an example that comes with Kuang is broken, which a test looks at.
+            Err(error) => tracing::error!(%error, "the judges are not measured"),
+        }
+    }
+    if settings.evolution.enabled && settings.memory.enabled {
+        jobs.push(boxed(Memories::new(store.clone())));
+        if settings.weighs_sources() {
+            jobs.push(boxed(Sources::new(store.clone())));
+        }
+    }
+    if settings.evolution.enabled && settings.skills.enabled {
+        let (store, decider, redactor) = (store.clone(), parts.decider.clone(), parts.redactor.clone());
+        let owner = settings.owner.trim().to_owned();
+        if settings.checks.afterwards {
+            let (store, decider, redactor) = (store.clone(), decider.clone(), redactor.clone());
+            jobs.push(boxed(Causes::new(CauseParts { store, decider, redactor, owner: owner.clone() })));
+        }
+        let (backends, prompt) = (parts.remembering.clone(), parts.prompts.revise.clone());
+        jobs.push(boxed(Skills::new(SkillsParts { store, owner, decider, backends, prompt, redactor })));
+    }
+    if settings.evolution.cases && settings.looks_back() {
+        jobs.push(boxed(Cases::new(CaseParts {
+            store: store.clone(),
+            owner: settings.owner.trim().to_owned(),
+            workspace: parts.engine.toolbox().sandbox().workspace().to_owned(),
+            backends: parts.remembering.clone(),
+            prompt: parts.prompts.case.clone(),
+            redactor: parts.redactor.clone(),
+        })));
+    }
+    if settings.evolution.enabled {
+        jobs.push(boxed(Tasks::new(TasksParts {
+            store: store.clone(),
+            owner: settings.owner.trim().to_owned(),
+            decider: parts.decider.clone(),
+            backends: parts.remembering.clone(),
+            prompt: parts.prompts.task_rewrite.clone(),
+            redactor: parts.redactor.clone(),
+            engine: parts.engine.clone(),
+            timezone: settings.timezone.clone(),
         })));
     }
     if kinds.contains(&Indexed::Message) {
@@ -198,6 +282,40 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             decider: parts.decider.clone(),
             prompt: parts.prompts.draft.clone(),
             redactor: parts.redactor.clone(),
+        })));
+    }
+    // After the loops, so that it has what they have just done.
+    if settings.evolution.enabled {
+        jobs.push(boxed(Telling::new(TellingParts {
+            store: store.clone(),
+            owner: settings.owner.trim().to_owned(),
+            engine: parts.engine.clone(),
+            night: settings.evolution.night,
+            timezone: settings.timezone.clone(),
+        })));
+    }
+    // Last, so that nothing goes that one of the others was still about to take up.
+    if settings.evolution.housekeeping {
+        jobs.push(boxed(Housekeeping::new(HousekeepingParts {
+            store: store.clone(),
+            files: parts.files.clone(),
+            workspace: parts.engine.toolbox().sandbox().workspace().to_owned(),
+            window: settings.evolution.night,
+            timezone: settings.timezone.clone(),
+            asks: settings.looks_back(),
+            asks_causes: settings.evolution.enabled && settings.skills.enabled && settings.checks.afterwards,
+            nights: parts.nights.clone(),
+            retires: settings.evolution.enabled && settings.memory.enabled,
+            pairs: (settings.evolution.enabled && settings.memory.enabled && settings.memory.merge).then(|| {
+                Pairs::new(PairParts {
+                    store: store.clone(),
+                    embedder: embedder.clone(),
+                    backends: parts.remembering.clone(),
+                    decider: parts.decider.clone(),
+                    prompt: parts.prompts.merge.clone(),
+                    redactor: parts.redactor.clone(),
+                })
+            }),
         })));
     }
     jobs
@@ -331,6 +449,9 @@ impl Turn {
     }
 
     async fn take(&mut self, store: &Store, longest_wait: Duration) -> Duration {
+        if self.job.is_asked_for() {
+            (self.failures, self.not_before) = (0, None);
+        }
         if let Some(left) = self.not_before.map(|time| time.saturating_duration_since(Instant::now()))
             && !left.is_zero()
         {

@@ -3,6 +3,7 @@
 
 mod connections;
 mod learned;
+mod loops;
 mod types;
 
 use std::sync::Arc;
@@ -39,8 +40,9 @@ use crate::tools::path::Envelope;
 use crate::web::files::respond;
 use types::{
     After, AfterRun, CheckView, ChecksQuery, CommandReply, Decision, ErrorBody, EventData, EventKind, Latest,
-    MarkCheck, Me, MessageView, OpenThread, Queued, RunLine, RunView, SendMessage, SettingChanges, SettingView,
-    StatusOfTasks, StatusQuery, StatusView, TaskArguments, TaskQuery, TaskView, ThreadView, WorkerView, WorkflowView,
+    MarkCheck, Me, MessageView, NightQuery, NightView, OpenThread, Queued, RunLine, RunView, SendMessage,
+    SettingChanges, SettingView, StatusOfTasks, StatusQuery, StatusView, TaskArguments, TaskQuery, TaskView,
+    ThreadView, WorkerView, WorkflowView,
 };
 
 /// Requests a minute from one address, and how many of them may come at once.
@@ -90,8 +92,10 @@ pub fn router() -> Router<AppState> {
         .routes(routes!(file))
         .routes(routes!(decide))
         .routes(routes!(status))
+        .routes(routes!(night))
         .routes(routes!(openapi))
         .merge(learned::routes())
+        .merge(loops::routes())
         .merge(connections::routes())
         .fallback(unknown)
         .layer(rate_limit(PER_MINUTE, BURST));
@@ -271,6 +275,19 @@ type Answer<T> = Result<Json<T>, ApiError>;
 async fn me(ApiUser(user): ApiUser, State(st): State<AppState>) -> Json<Me> {
     let owner = st.service.is_owner(&user);
     Json(Me { username: user.username, owner })
+}
+
+/// Do at once what is otherwise done at night: delete what is too old, and look through the memories. For the owner only.
+/// The answer comes once nothing is due any more, or after 2 hours with what is left. A second request while one goes on
+/// waits for the same night, which also goes on when nobody waits for it.
+#[utoipa::path(post, path = "/night", params(NightQuery), responses((status = 200, body = NightView), (status = 403, body = ErrorBody),
+    (status = 409, body = ErrorBody)))]
+async fn night(
+    ApiUser(user): ApiUser,
+    State(st): State<AppState>,
+    Query(NightQuery { key }): Query<NightQuery>,
+) -> Answer<NightView> {
+    Ok(Json(st.service.night_for(&user, key).await?.into()))
 }
 
 /// Your threads, the one used last first.

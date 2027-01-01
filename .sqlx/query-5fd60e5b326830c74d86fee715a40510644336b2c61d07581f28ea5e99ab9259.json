@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM evidence WHERE step_id IN (SELECT id FROM steps WHERE run_id = ?)\n                   AND NOT EXISTS (SELECT 1 FROM checks WHERE evidence_id = evidence.id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "5fd60e5b326830c74d86fee715a40510644336b2c61d07581f28ea5e99ab9259"
+}

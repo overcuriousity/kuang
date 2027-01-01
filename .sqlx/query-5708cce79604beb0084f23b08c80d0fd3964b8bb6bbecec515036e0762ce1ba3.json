@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT o.kind AS \"kind: ParcelKind\", o.item FROM sent_parts s JOIN outbox o ON o.id = s.outbox_id\n           WHERE s.chat_id = ? AND s.event = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "kind: ParcelKind",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "item",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "item"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "5708cce79604beb0084f23b08c80d0fd3964b8bb6bbecec515036e0762ce1ba3"
+}

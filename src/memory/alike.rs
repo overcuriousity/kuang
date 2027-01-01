@@ -1,9 +1,10 @@
 //! Which runs were for the same kind of work: those of one task, and else those whose aims are near to each other by
 //! their vectors, or by their words where there are none.
 
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
+
+use time::OffsetDateTime;
 
 use super::search::similarity;
 use super::words::{start_of, words_at};
@@ -79,8 +80,8 @@ impl Word {
     }
 }
 
-/// What a run was for, made ready to be compared.
-struct Aim {
+/// What a run was for, or another short text, made ready to be compared.
+pub(super) struct Aim {
     /// All words as the index compares them.
     whole: String,
     /// The words that say what it is about, once each.
@@ -88,7 +89,7 @@ struct Aim {
 }
 
 impl Aim {
-    fn of(text: &str) -> Self {
+    pub(super) fn of(text: &str) -> Self {
         static COMMONS: LazyLock<HashSet<&str>> = LazyLock::new(|| COMMON.split_whitespace().collect());
         let chars: Vec<char> = text.chars().collect();
         let words = words_at(&chars);
@@ -115,15 +116,21 @@ impl Aim {
 
     /// Whether at least half of the words of the longer one are in the other one too, in whatever form.
     fn shares_words_with(&self, other: &Self) -> bool {
+        self.shared_with(other).is_some()
+    }
+
+    /// Which part of the words of the longer one is in the other one too. Nothing if that is less than half.
+    pub(super) fn shared_with(&self, other: &Self) -> Option<f32> {
         let (longer, shorter) = if self.telling.len() >= other.telling.len() { (self, other) } else { (other, self) };
         let (most, fewest) = (longer.telling.len(), shorter.telling.len());
-        if fewest * 2 < most {
-            return false;
+        if fewest * 2 < most || most == 0 {
+            return None;
         }
         let is_shared = |word: &&Word| shorter.telling.iter().any(|other| word.is_like(other));
         // Two forms of one word can both be like the only one of the other aim.
         let shared = longer.telling.iter().filter(is_shared).count().min(fewest);
-        shared >= FEWEST_SHARED.min(most) && shared * 2 >= most
+        #[allow(clippy::cast_precision_loss)]
+        (shared >= FEWEST_SHARED.min(most) && shared * 2 >= most).then_some(shared as f32 / most as f32)
     }
 }
 
@@ -133,21 +140,21 @@ struct Known {
     aim: Aim,
     has_vector: bool,
     is_used: bool,
+    ended_at: OffsetDateTime,
+    used_until: Option<OffsetDateTime>,
     /// One that is used and that this one is like.
     used_one: Option<i64>,
-    /// Earlier ones that this one is like and that can be drafted from too, the newest first, as many as are shown.
-    earlier: Vec<i64>,
 }
 
 impl Known {
     fn new(run: &Comparable) -> Self {
-        let Comparable { task, has_vector, is_used, .. } = *run;
+        let Comparable { task, has_vector, is_used, ended_at, used_until, .. } = *run;
         let aim = Aim::of(&run.confirmed.aim);
-        Self { task, aim, has_vector, is_used, used_one: None, earlier: Vec::new() }
+        Self { task, aim, has_vector, is_used, ended_at, used_until, used_one: None }
     }
 
     fn is_as_before(&self, run: &Comparable) -> bool {
-        (self.has_vector, self.is_used) == (run.has_vector, run.is_used)
+        (self.has_vector, self.is_used, self.used_until) == (run.has_vector, run.is_used, run.used_until)
     }
 
     fn is_like(&self, vector: Option<&[f32]>, other: &Self, other_vector: Option<&[f32]>) -> bool {
@@ -181,78 +188,75 @@ pub(super) fn like(
     others.into_iter().filter(is_like).take(most).collect()
 }
 
-/// What was found when runs were compared. Only what is new is compared the next time, because there can be thousands of
-/// them, and each time that something wakes the librarian it is asked again.
+/// What was found when runs were compared. There can be thousands of them, and each time that something wakes the
+/// librarian it is asked again. So no more is compared than says which group comes next, and nothing twice of what stays.
 #[derive(Default)]
-pub(super) struct Compared(HashMap<i64, Known>);
+pub(super) struct Compared {
+    runs: HashMap<i64, Known>,
+    /// The newest run that is like none that is used, and the newest of the earlier ones that are like it.
+    group: Option<Vec<i64>>,
+}
 
 impl Compared {
     /// Whether nothing has changed since [`Compared::compare`].
     pub(super) fn is_up_to_date(&self, runs: &[Comparable]) -> bool {
-        self.0.len() == runs.len()
-            && runs.iter().all(|run| self.0.get(&run.confirmed.run).is_some_and(|known| known.is_as_before(run)))
+        self.runs.len() == runs.len()
+            && runs.iter().all(|run| self.runs.get(&run.confirmed.run).is_some_and(|known| known.is_as_before(run)))
     }
 
-    /// `runs` are all that there are, the newest first. This takes seconds when thousands of them are new.
+    /// `runs` are all that there are, the newest first. This can take seconds when thousands of them are new.
     pub(super) fn compare(&mut self, runs: &[Comparable], vectors: &HashMap<i64, Vec<f32>>) {
         let ids: Vec<i64> = runs.iter().map(|run| run.confirmed.run).collect();
         let mut known: Vec<Known> = Vec::with_capacity(runs.len());
-        let mut is_new = Vec::with_capacity(runs.len());
+        let mut same = HashSet::new();
         for run in runs {
             // The vectors can have changed since `runs` were read.
             let run = &Comparable { has_vector: vectors.contains_key(&run.confirmed.run), ..run.clone() };
-            let before = self.0.remove(&run.confirmed.run).filter(|known| known.is_as_before(run));
-            is_new.push(before.is_none());
+            let before = self.runs.remove(&run.confirmed.run).filter(|known| known.is_as_before(run));
+            if before.is_some() {
+                same.insert(run.confirmed.run);
+            }
             known.push(before.unwrap_or_else(|| Known::new(run)));
         }
-        self.0.clear();
-        let same: HashSet<i64> = ids.iter().zip(&is_new).filter(|(_, is_new)| !**is_new).map(|(id, _)| *id).collect();
+        for known in &mut known {
+            known.used_one = known.used_one.filter(|used| same.contains(used));
+        }
         let vectors: Vec<Option<&[f32]>> = ids.iter().map(|id| vectors.get(id).map(Vec::as_slice)).collect();
         let are_alike =
             |known: &[Known], one: usize, other: usize| known[one].is_like(vectors[one], &known[other], vectors[other]);
         let (used, free): (Vec<usize>, Vec<usize>) = (0..runs.len()).partition(|at| runs[*at].is_used);
-
-        for &one in &free {
-            if known[one].used_one.is_some_and(|used| !same.contains(&used)) {
-                known[one].used_one = None;
-                is_new[one] = true;
-            }
+        let is_like_a_used_one = |known: &mut Vec<Known>, one: usize| {
             if known[one].used_one.is_none() {
-                let mut others = used.iter().filter(|other| is_new[one] || is_new[**other]);
-                known[one].used_one = others.find(|other| are_alike(&known, one, **other)).map(|other| ids[*other]);
+                let found = used.iter().find(|other| {
+                    known[**other].used_until.is_none_or(|until| known[one].ended_at <= until)
+                        && are_alike(known, one, **other)
+                });
+                known[one].used_one = found.map(|other| ids[*other]);
             }
-        }
+            known[one].used_one.is_some()
+        };
 
-        let free: Vec<usize> = free.into_iter().filter(|at| known[*at].used_one.is_none()).collect();
-        let stay: HashSet<i64> = free.iter().filter(|at| !is_new[**at]).map(|at| ids[*at]).collect();
-        for (place, &one) in free.iter().enumerate() {
-            let mut earlier = std::mem::take(&mut known[one].earlier);
-            let was_full = earlier.len() == MOST_RUNS - 1;
-            earlier.retain(|run| stay.contains(run));
-            // There can be more of them than were kept.
-            let all = is_new[one] || was_full && earlier.len() < MOST_RUNS - 1;
-            if all {
-                earlier.clear();
+        self.group = None;
+        if let Some(place) = free.iter().position(|one| !is_like_a_used_one(&mut known, *one)) {
+            let newest = free[place];
+            let mut group = vec![ids[newest]];
+            for &other in &free[place + 1..] {
+                if group.len() == MOST_RUNS {
+                    break;
+                }
+                if are_alike(&known, newest, other) && !is_like_a_used_one(&mut known, other) {
+                    group.push(ids[other]);
+                }
             }
-            let others = free[place + 1..].iter().filter(|other| all || is_new[**other]);
-            let others = others.filter(|other| are_alike(&known, one, **other)).map(|other| ids[*other]);
-            earlier.extend(others.take(MOST_RUNS - 1));
-            earlier.sort_unstable_by_key(|run| Reverse(*run));
-            earlier.truncate(MOST_RUNS - 1);
-            known[one].earlier = earlier;
+            self.group = Some(group);
         }
-        self.0 = ids.into_iter().zip(known).collect();
+        self.runs = ids.into_iter().zip(known).collect();
     }
 
     /// The newest run that is like none that is used, and the newest of the earlier ones that are like it.
     pub(super) fn group(&self, runs: &[Comparable]) -> Option<Vec<Confirmed>> {
-        let wanted = runs.iter().find_map(|run| {
-            let id = run.confirmed.run;
-            let known = self.0.get(&id).filter(|known| !known.is_used && known.used_one.is_none())?;
-            Some((id, &known.earlier))
-        });
-        let (newest, earlier) = wanted?;
-        let is_wanted = |run: &&Comparable| run.confirmed.run == newest || earlier.contains(&run.confirmed.run);
+        let group = self.group.as_ref()?;
+        let is_wanted = |run: &&Comparable| group.contains(&run.confirmed.run);
         Some(runs.iter().filter(is_wanted).map(|run| run.confirmed.clone()).collect())
     }
 }
@@ -260,7 +264,8 @@ impl Compared {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use time::OffsetDateTime;
+    use std::cmp::Reverse;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -282,6 +287,7 @@ mod tests {
             ended_at: OffsetDateTime::UNIX_EPOCH,
             has_vector,
             is_used: false,
+            used_until: None,
         };
         let runs = |has_vector| {
             let aims = [(3, "Water the tomatoes"), (2, "Prune the roses"), (1, "Feed the giraffes")];
@@ -296,6 +302,19 @@ mod tests {
             assert!(!compared.is_up_to_date(&runs(!has_vector)));
             assert_eq!(compared.group(&runs(has_vector)).unwrap().len(), if has_vector { 3 } else { 1 });
         }
+    }
+
+    /// What [`Compared`] finds, without leaving anything out.
+    fn compared_with_all(runs: &[Comparable], vectors: &HashMap<i64, Vec<f32>>) -> Option<Vec<Confirmed>> {
+        let alike = |one: &Comparable, other: &Comparable| {
+            let vector = |run: &Comparable| vectors.get(&run.confirmed.run).map(Vec::as_slice);
+            Known::new(one).is_like(vector(one), &Known::new(other), vector(other))
+        };
+        let is_free = |one: &&Comparable| !one.is_used && !runs.iter().any(|other| other.is_used && alike(one, other));
+        let mut free = runs.iter().filter(is_free);
+        let newest = free.next()?;
+        let earlier = free.filter(|other| alike(newest, other)).take(MOST_RUNS - 1);
+        Some(std::iter::once(newest).chain(earlier).map(|run| run.confirmed.clone()).collect())
     }
 
     #[test]
@@ -344,6 +363,7 @@ mod tests {
                                 ended_at: OffsetDateTime::UNIX_EPOCH,
                                 has_vector: false,
                                 is_used: false,
+                                used_until: None,
                             });
                         }
                     }
@@ -353,10 +373,8 @@ mod tests {
                     compared.compare(&runs, &vectors);
                 }
                 assert!(compared.is_up_to_date(&runs));
-                let mut anew = Compared::default();
-                anew.compare(&runs, &vectors);
                 let group = compared.group(&runs);
-                assert_eq!(group, anew.group(&runs));
+                assert_eq!(group, compared_with_all(&runs, &vectors));
                 match group.map_or(0, |group| group.len()) {
                     0 => {}
                     1 => alone += 1,
@@ -365,5 +383,35 @@ mod tests {
             }
         }
         assert!(alone > 1000 && together > 1000, "{alone} and {together}");
+    }
+
+    #[test]
+    fn the_runs_of_90_days_are_compared_in_seconds() {
+        // No two are alike, so none of them ends the search for one that is like it.
+        let letters = |mut number: usize| {
+            let mut word = String::new();
+            for _ in 0..5 {
+                word.push(char::from(b'a' + u8::try_from(number % 26).unwrap()));
+                number /= 26;
+            }
+            word
+        };
+        let run = |at: usize| Comparable {
+            confirmed: Confirmed {
+                run: i64::try_from(18_000 - at).unwrap(),
+                aim: (0..6).map(|word| letters(at * 6 + word)).collect::<Vec<_>>().join(" "),
+            },
+            task: None,
+            ended_at: OffsetDateTime::UNIX_EPOCH,
+            has_vector: false,
+            is_used: at % 100 == 99,
+            used_until: None,
+        };
+        let runs: Vec<Comparable> = (0..18_000).map(run).collect();
+        let started = Instant::now();
+        let mut compared = Compared::default();
+        compared.compare(&runs, &HashMap::new());
+        assert_eq!(compared.group(&runs).unwrap().len(), 1);
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
     }
 }

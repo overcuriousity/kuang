@@ -8,7 +8,8 @@ use super::checks::keep_verdict_of_result;
 use super::messages::{self, insert};
 use super::threads::touch;
 use super::{
-    CallResult, NewMessage, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, Usage, Verdict,
+    CallResult, NewMessage, Rating, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, Usage,
+    Verdict, VerdictSource, origins, verdicts,
 };
 use crate::error::Error;
 
@@ -38,7 +39,8 @@ impl Store {
         Ok(sqlx::query_as!(
             Run,
             r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      verdict AS "verdict: Verdict", verdict_source AS "verdict_source: VerdictSource", error,
+                      outside AS "outside: bool", hops AS "hops: u32",
                       rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                       created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting') ORDER BY id LIMIT 1"#,
@@ -83,7 +85,8 @@ impl Store {
         Ok(sqlx::query_as!(
             Run,
             r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      verdict AS "verdict: Verdict", verdict_source AS "verdict_source: VerdictSource", error,
+                      outside AS "outside: bool", hops AS "hops: u32",
                       rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                       created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM runs WHERE thread_id = ? AND id > ? ORDER BY id LIMIT ?"#,
@@ -128,7 +131,8 @@ impl Store {
         sqlx::query_as!(
             Run,
             r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                      verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                      verdict AS "verdict: Verdict", verdict_source AS "verdict_source: VerdictSource", error,
+                      outside AS "outside: bool", hops AS "hops: u32",
                       rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                       created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
                FROM runs WHERE id = ? AND thread_id IN (SELECT id FROM threads WHERE user_id = ?)"#,
@@ -173,26 +177,47 @@ impl Store {
 
     /// Sets the verdict of the newest run that has ended, not counting those that were stopped before they began, or of
     /// the one that has answered and is still being checked. False when there is none, and when its answer is being
-    /// corrected: the user has that one before them, but it is not the last word.
-    pub async fn rate_last_run(&self, thread: i64, verdict: Verdict) -> Result<bool, Error> {
-        let done = sqlx::query!(
-            "UPDATE runs SET verdict = ?1 WHERE id = (
-               SELECT MAX(id) FROM runs r WHERE thread_id = ?2 AND EXISTS (SELECT 1 FROM steps WHERE run_id = r.id)
-               AND (status IN ('done','failed','cancelled') OR (status IN ('running','waiting') AND (
-                 EXISTS (SELECT 1 FROM steps WHERE run_id = r.id AND corrected)
-                 OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages
-                     WHERE thread_id = ?2 AND run_id = r.id ORDER BY id DESC LIMIT 1)))))
-             AND (status IN ('done','failed','cancelled')
-                  OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages
-                      WHERE thread_id = ?2 AND run_id = runs.id ORDER BY id DESC LIMIT 1))",
-            verdict,
+    /// corrected: the user has that one before them, but it is not the last word. A report of what workers did is the answer of
+    /// a run of its own. If a notice came after the answer, the user may mean that, and nothing is rated.
+    pub async fn rate_last_run(&self, thread: i64, verdict: Verdict) -> Result<Rating, Error> {
+        let mut tx = self.write().await?;
+        let rated = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM runs WHERE id = (
+                 SELECT MAX(id) FROM runs r WHERE thread_id = ?1
+                 AND (EXISTS (SELECT 1 FROM steps WHERE run_id = r.id) OR emptied_at IS NOT NULL AND rounds > 0)
+                 AND (status IN ('done','failed','cancelled') OR (status IN ('running','waiting') AND (
+                   EXISTS (SELECT 1 FROM steps WHERE run_id = r.id AND corrected)
+                   OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages
+                       WHERE thread_id = ?1 AND run_id = r.id ORDER BY id DESC LIMIT 1)))))
+               AND (status IN ('done','failed','cancelled')
+                    OR (SELECT role = 'assistant' AND tool_calls IS NULL FROM messages
+                        WHERE thread_id = ?1 AND run_id = runs.id ORDER BY id DESC LIMIT 1))"#,
             thread
         )
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        // By the messages and not by the runs, because a notice can come while the answer is written. An answer that has
+        // failed has none.
+        let is_notice = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                 SELECT 1 FROM runs n LEFT JOIN runs r ON r.id = ?2 WHERE n.thread_id = ?1 AND n.kind = 'notice' AND n.id > ?2
+                 AND COALESCE(
+                   (SELECT MAX(id) FROM messages WHERE run_id = r.id AND role = 'assistant' AND tool_calls IS NULL)
+                     < (SELECT MAX(id) FROM messages WHERE run_id = n.id),
+                   julianday(r.ended_at) <= julianday(n.ended_at), 1)) AS "is_notice!: bool""#,
+            thread,
+            rated.unwrap_or_default()
+        );
+        if is_notice.fetch_one(&mut *tx).await? {
+            return Ok(Rating::Notice);
+        }
+        let Some(rated) = rated else { return Ok(Rating::Nothing) };
+        let now = OffsetDateTime::now_utc();
+        verdicts::judge(&mut tx, rated, VerdictSource::Owner, Some(verdict), None, None, now).await?;
+        tx.commit().await?;
         // A confirmed run can be one to learn from.
         self.nudge_librarian();
-        Ok(done.rows_affected() == 1)
+        Ok(Rating::Noted)
     }
 
     /// How many steps of this kind for this call ended with `output` since a call with this id last had an answer. Some
@@ -637,10 +662,20 @@ impl Store {
         if !status.has_ended() {
             return Err(Error::Impossible);
         }
+        let Some(open) = find(&mut tx, run).await? else {
+            return Ok(false);
+        };
+        // Before the status, so that no run counts as confirmed for a moment by a verdict that it does not keep. If it
+        // has ended already, none of this is committed.
+        if status != RunStatus::Done {
+            sqlx::query!("UPDATE workers SET reason = NULL WHERE run_id = ?", run).execute(&mut *tx).await?;
+            verdicts::forget(&mut tx, run).await?;
+        } else if open.kind == RunKind::Worker {
+            keep_verdict_of_result(&mut tx, &open).await?;
+        }
         let now = OffsetDateTime::now_utc();
         let Some(ended) = sqlx::query!(
-            r#"UPDATE runs SET status = ?1, error = ?2, ended_at = ?3,
-                               verdict = CASE ?1 WHEN 'done' THEN verdict ELSE 'unknown' END
+            r#"UPDATE runs SET status = ?1, error = ?2, ended_at = ?3
                WHERE id = ?4 AND ((status = 'held' AND ?1 <> 'done')
                                   OR (status IN ('queued','running','waiting') AND ?1 <> 'skipped'))
                RETURNING thread_id, outside AS "outside: bool""#,
@@ -654,11 +689,7 @@ impl Store {
         else {
             return Ok(false);
         };
-        if status != RunStatus::Done {
-            sqlx::query!("UPDATE workers SET reason = NULL WHERE run_id = ?", run).execute(&mut *tx).await?;
-        } else if let Some(worker) = find(&mut tx, run).await?.filter(|run| run.kind == RunKind::Worker) {
-            keep_verdict_of_result(&mut tx, &worker).await?;
-        }
+        origins::note_ended(&mut tx, run).await?;
         let mut running = sqlx::query_scalar!(
             r#"SELECT call_id AS "call_id!" FROM steps
                WHERE run_id = ? AND kind = 'tool' AND status = 'started' AND ended_at IS NULL AND call_id IS NOT NULL"#,
@@ -749,7 +780,8 @@ pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Ru
     Ok(sqlx::query_as!(
         Run,
         r#"SELECT id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                  verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                  verdict AS "verdict: Verdict", verdict_source AS "verdict_source: VerdictSource", error,
+                  outside AS "outside: bool", hops AS "hops: u32",
                   rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                   created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime"
            FROM runs WHERE id = ?"#,
@@ -770,7 +802,8 @@ pub(super) async fn queue(
         Run,
         r#"INSERT INTO runs (thread_id, kind, status, outside, hops, created_at) VALUES (?, 'chat', 'queued', ?, ?, ?)
            RETURNING id AS "id!", thread_id, kind AS "kind: RunKind", status AS "status: RunStatus",
-                     verdict AS "verdict: Verdict", error, outside AS "outside: bool", hops AS "hops: u32",
+                     verdict AS "verdict: Verdict", verdict_source AS "verdict_source: VerdictSource", error,
+                     outside AS "outside: bool", hops AS "hops: u32",
                      rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                      created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime""#,
         thread,

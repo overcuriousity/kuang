@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH RECURSIVE led(run) AS (\n             SELECT ?1 UNION SELECT w.parent_run FROM led JOIN workers w ON w.run_id = led.run WHERE w.parent_run IS NOT NULL)\n           SELECT EXISTS (SELECT 1 FROM led CROSS JOIN taken_back t ON t.kind = 'run' AND t.address = CAST(led.run AS TEXT))\n                    AS \"is_run!: bool\",\n                  EXISTS (SELECT 1 FROM taken_back WHERE kind IN ('page','file')) AS \"is_any_read!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_run!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "is_any_read!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "28334a31fe728b3c81c8cc36b891c17b8f96b8f03e761b66f20e93266637fde7"
+}

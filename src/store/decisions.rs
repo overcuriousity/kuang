@@ -1,11 +1,13 @@
-//! What judges have decided about what Kuang does by itself.
+//! What judges have decided about what Kuang does by itself, and what they say of how a run went.
+
+use std::collections::BTreeMap;
 
 use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
-use super::Store;
-use crate::checks::{Decided, Matter};
+use super::{NewCheck, Store};
+use crate::checks::{Decided, Matter, likeliest};
 use crate::error::Error;
 
 /// What an answer was about, by its number. Nothing in the place of the number if nothing was saved.
@@ -17,6 +19,8 @@ pub enum About {
     /// Two memories.
     Pair(i64, i64),
     Run(i64),
+    /// The answer of a run, and the message that followed it if the question is about that.
+    Answer(i64, Option<i64>),
 }
 
 impl About {
@@ -27,6 +31,7 @@ impl About {
             Self::Task(item) => ("task", item, None),
             Self::Pair(first, second) => ("pair", Some(first), Some(second)),
             Self::Run(run) => ("run", Some(run), None),
+            Self::Answer(run, follow_up) => ("run", Some(run), follow_up),
         }
     }
 }
@@ -70,25 +75,102 @@ pub async fn save(
     run: Option<i64>,
     now: OffsetDateTime,
 ) -> Result<(), Error> {
+    let row = Row {
+        question: decided.matter.as_str(),
+        wording,
+        judge: &decided.judge,
+        probabilities: decided.probabilities.as_ref(),
+        answer: &decided.answer,
+        left_out: *left_out,
+        beside: false,
+    };
+    insert(db, row, about, run, now).await
+}
+
+/// Of a question outside of [`Question::CHECKS`](super::Question::CHECKS), which has an answer. The numbers of the run and,
+/// if it is about one, of the message that followed it are kept with it.
+pub(super) async fn save_check(
+    db: &mut SqliteConnection,
+    check: &NewCheck,
+    (about, follow_up): (i64, Option<i64>),
+    run: Option<i64>,
+    now: OffsetDateTime,
+) -> Result<(), Error> {
+    let is_decision = check.judge == Some(super::Judged::Decision);
+    let row = Row {
+        question: check.question.as_str(),
+        wording: &check.wording,
+        judge: check.judged_by().ok_or(Error::Impossible)?,
+        probabilities: check.probabilities.as_ref().filter(|_| is_decision),
+        answer: check.answer.as_str(),
+        left_out: false,
+        beside: false,
+    };
+    insert(db, row, About::Answer(about, follow_up), run, now).await
+}
+
+/// What the decision model has said to it where the language model has judged.
+pub(super) async fn save_beside(
+    db: &mut SqliteConnection,
+    check: &NewCheck,
+    (about, follow_up): (i64, Option<i64>),
+    run: Option<i64>,
+    now: OffsetDateTime,
+) -> Result<(), Error> {
+    let NewCheck { decision_model: Some(model), probabilities: Some(probabilities), .. } = check else { return Ok(()) };
+    let Some(answer) = likeliest(check.question, probabilities) else { return Ok(()) };
+    if check.judge == Some(super::Judged::Decision) {
+        return Ok(());
+    }
+    let row = Row {
+        question: check.question.as_str(),
+        wording: &check.wording,
+        judge: model,
+        probabilities: Some(probabilities),
+        answer: answer.as_str(),
+        left_out: false,
+        beside: true,
+    };
+    insert(db, row, About::Answer(about, follow_up), run, now).await
+}
+
+struct Row<'a> {
+    question: &'a str,
+    wording: &'a str,
+    judge: &'a str,
+    probabilities: Option<&'a BTreeMap<String, f64>>,
+    answer: &'a str,
+    left_out: bool,
+    beside: bool,
+}
+
+async fn insert(
+    db: &mut SqliteConnection,
+    row: Row<'_>,
+    about: About,
+    run: Option<i64>,
+    now: OffsetDateTime,
+) -> Result<(), Error> {
+    let Row { question, wording, judge, probabilities, answer, left_out, beside } = row;
     let (about, item, other) = about.parts();
-    let question = decided.matter.as_str();
-    let kind = if decided.probabilities.is_some() { "decision" } else { "language" };
-    let probabilities = decided.probabilities.as_ref().map(Json);
+    let kind = if probabilities.is_some() { "decision" } else { "language" };
+    let probabilities = probabilities.map(Json);
     sqlx::query!(
         "INSERT INTO decisions (question, wording, about, item, other, run_id, judge, kind, probabilities, answer,
-                                left_out, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                left_out, beside, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         question,
         wording,
         about,
         item,
         other,
         run,
-        decided.judge,
+        judge,
         kind,
         probabilities,
-        decided.answer,
+        answer,
         left_out,
+        beside,
         now
     )
     .execute(db)

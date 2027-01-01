@@ -31,6 +31,9 @@ struct Skill {
     outside: bool,
     met: u32,
     not_met: u32,
+    /// Not said by an older server.
+    #[serde(default)]
+    suspended: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -120,7 +123,7 @@ impl Detail {
         let in_use = skill.version.and_then(|number| versions.iter().find(|version| version.version == number));
         parts.push(match in_use {
             Some(version) => {
-                let from = one_line(skill.source.as_deref().unwrap_or_default());
+                let from = origin(skill.source.as_deref().unwrap_or_default(), false);
                 let mark = if skill.outside { ", with text from a web page, a file or a command" } else { "" };
                 let rate = skill.rate().map(|rate| format!(", confirmed in {rate} runs")).unwrap_or_default();
                 let deleted = if skill.state == "active" { "is in use" } else { "was in use until it was deleted" };
@@ -130,7 +133,10 @@ impl Detail {
                     version.texts()
                 )
             }
-            None => format!("No version of {name} is in use.\n"),
+            None => {
+                let why = skill.suspended.as_deref().map(|why| format!(" {}", one_line(why))).unwrap_or_default();
+                format!("No version of {name} is in use.{why}\n")
+            }
         });
         if versions.len() > 1 {
             let mut rows = vec![["VERSION", "STATE", "FROM", "SUMMARY"].map(str::to_owned)];

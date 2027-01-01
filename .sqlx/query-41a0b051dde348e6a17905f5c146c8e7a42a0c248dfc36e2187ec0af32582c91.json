@@ -1,0 +1,64 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", run_id, role = 'user' AS \"is_user!: bool\", tool_calls IS NULL AS \"is_text!: bool\",\n                  created_at AS \"created_at: OffsetDateTime\"\n           FROM messages INDEXED BY messages_spoken WHERE thread_id = ? AND run_id < ? AND NOT hidden AND role <> 'tool'\n             AND NOT EXISTS (SELECT 1 FROM told_acts WHERE run_id = messages.run_id)\n           ORDER BY run_id DESC, id DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "run_id",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "is_user!: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "is_text!: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "41a0b051dde348e6a17905f5c146c8e7a42a0c248dfc36e2187ec0af32582c91"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO unlearned_runs (run_id, said) SELECT value ->> 0, ?2 FROM json_each(?1) WHERE TRUE\n         ON CONFLICT (run_id) DO UPDATE SET said = said OR excluded.said",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "0f9b2e3a857f6de22fd0a82bd405879200b64befe95e835c60dd4254ca14241a"
+}

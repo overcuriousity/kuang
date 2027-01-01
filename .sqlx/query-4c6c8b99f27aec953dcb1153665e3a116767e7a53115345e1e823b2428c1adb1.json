@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT last_message >= (SELECT COALESCE(MAX(id), 0) FROM messages)\n                      AND NOT EXISTS (SELECT 1 FROM follows_open_run) AS \"is_read!: bool\" FROM followed",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_read!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4c6c8b99f27aec953dcb1153665e3a116767e7a53115345e1e823b2428c1adb1"
+}
