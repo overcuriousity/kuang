@@ -88,6 +88,25 @@ async fn each_loop_says_its_value_its_observations_and_why_it_acted_last() {
 }
 
 #[tokio::test]
+async fn the_loop_of_dreams_says_how_many_were_of_use_and_what_it_did_last() {
+    let g = garden().await;
+    let pool = &g.a.st.pool;
+    g.store.add_first_recipes(now()).await.unwrap();
+    for item in 1..=20 {
+        let sql =
+            "INSERT INTO dreams (id, recipe_id, night, status, created_at) VALUES (?, 1, '2027-01-01', 'done', '')";
+        sqlx::query(sql).bind(item).execute(pool).await.unwrap();
+        let sql = "INSERT INTO dreamt (dream_id, kind, item, useful, judged_at) VALUES (?1, 'experiment', ?1, ?2, ?3)";
+        let query = sqlx::query(sql).bind(item).bind(item <= 5).bind(now());
+        query.execute(pool).await.unwrap();
+    }
+    acted(&g, "dreams", 7, "retire", json!({"unused_days": 31})).await;
+    let page = g.page("/loops").await;
+    let retired = "Memory 7, which was dreamt, was retired. No answer has relied on it for 31 days.";
+    has(item(&page, "loop-dreams"), &["<strong>25%</strong> 5 of 20 dreams turned out to be of use.", retired]);
+}
+
+#[tokio::test]
 async fn cases_and_the_night_are_counted() {
     let g = garden().await;
     let run = g.answered("a", "b").await.0;

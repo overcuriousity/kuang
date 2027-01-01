@@ -84,6 +84,27 @@ async fn it_is_told_once_a_day_in_the_chat_that_was_used_last() {
 }
 
 #[tokio::test]
+async fn a_dream_that_nothing_has_used_goes_without_a_word_and_a_new_recipe_does_not() {
+    let f = engine().await;
+    written(&f, f.thread, "Hello").await;
+    retired(&f, 7).await;
+    sqlx::query("UPDATE acts SET loop = 'dreams'").execute(&f.store.pool).await.unwrap();
+    job(&f).next(NOON).await.unwrap();
+    assert!(told(&f).await.is_empty());
+    let change = retired(&f, 12).await;
+    let measured = json!({"phase": "schema", "gone": 4, "best": 5, "good": 0.0, "bad": 12.0, "best_good": 6.0,
+                          "best_bad": 2.0, "certainty": 0.99});
+    let sql = "UPDATE acts SET loop = 'dreams', act = 'replace', measured = ? WHERE change_id = ?";
+    sqlx::query(sql).bind(measured.to_string()).bind(change).execute(&f.store.pool).await.unwrap();
+    job(&f).next(NOON).await.unwrap();
+    let told = told(&f).await;
+    let wanted = "For rules, recipe 12 took the place of recipe 4, made from recipe 5. Of what it has dreamt 0 of 12 was of \
+                  use, and of recipe 5 6 of 8.";
+    assert!(told.len() == 1 && told[0].1.contains(wanted), "{told:?}");
+    assert!(!told[0].1.contains("Memory 7"), "{told:?}");
+}
+
+#[tokio::test]
 async fn good_and_bad_after_it_rate_nothing() {
     let f = engine().await;
     written(&f, f.thread, "Hello").await;
