@@ -61,6 +61,8 @@ pub struct Said {
     pub(crate) about: Aim,
     thread: i64,
     run: i64,
+    /// Most likely an answer to something that Kuang has said by itself, so it shows nothing of what the owner does.
+    pub(crate) is_answer: bool,
 }
 
 /// The prompt of a run has named a prediction for this day.
@@ -74,7 +76,7 @@ pub struct Named {
 impl Said {
     pub fn new(at: DateTime, content: &str) -> Self {
         let words: String = own_words(content).chars().take(CHARS_READ).collect();
-        Self { at, about: Aim::of(&words), thread: 0, run: 0 }
+        Self { at, about: Aim::of(&words), thread: 0, run: 0, is_answer: false }
     }
 
     /// By the clock of the owner.
@@ -134,9 +136,10 @@ impl Form {
         Some((start, start.checked_add(self.minutes().minutes()).ok()?))
     }
 
-    /// When what it expects has happened, in the order of the messages. Without a topic that comes up after the prompt of the
-    /// same thread has named it for that day, because it can come up for that reason.
-    pub(super) fn events(&self, said: &[Said], named: &[Named]) -> Vec<DateTime> {
+    /// When what it expects has happened, in the order of the messages, and when a topic came up in messages that do not count:
+    /// answers to what Kuang has said by itself, and what comes after the prompt of the same thread has named the topic for that
+    /// day. It can have come up for that reason.
+    pub(super) fn events(&self, said: &[Said], named: &[Named]) -> (Vec<DateTime>, Vec<DateTime>) {
         let words = Aim::of(&self.words.join(" "));
         let is_prompted = |said: &Said| {
             named.iter().filter(|named| named.thread == said.thread && named.run < said.run).any(|named| {
@@ -144,9 +147,18 @@ impl Form {
                 said.at.date() == named.day || self.period_on(named.day).is_some_and(is_in_period)
             })
         };
-        let is_event =
-            |said: &&Said| self.what == Event::Message || said.about.has_word_of(&words) && !is_prompted(said);
-        said.iter().filter(is_event).map(|said| said.at).collect()
+        let (mut events, mut left_out) = (Vec::new(), Vec::new());
+        for said in said {
+            match self.what {
+                Event::Message if !said.is_answer => events.push(said.at),
+                Event::Topic if said.about.has_word_of(&words) => {
+                    let of = if said.is_answer || is_prompted(said) { &mut left_out } else { &mut events };
+                    of.push(said.at);
+                }
+                _ => {}
+            }
+        }
+        (events, left_out)
     }
 
     /// Whether this time lies in a period that it is about.
@@ -255,7 +267,8 @@ impl Side {
 }
 
 /// Whether it came true on this day, beside how often the same happened at other times of the same length in the 60 days
-/// before. Nothing if the day does not count: the owner has written nothing on it, or there is too little to compare with.
+/// before. Nothing if the day does not count: the owner has written nothing on it, a topic came up on it only in messages that
+/// do not count, or there is too little to compare with. None of such days is among the other times either.
 ///
 /// The other times are of two kinds: the same hours on the weekdays that it is not about, and the other hours of those that it
 /// is about, without the hours in which the owner hardly ever writes. It has to do better than both, so the one counts in which
@@ -266,7 +279,8 @@ impl Side {
 pub fn checked(form: &Form, said: &[Said], named: &[Named], day: Date, zone: &TimeZone) -> Option<Checked> {
     let first = day.checked_sub(i64::from(FORECAST_DAYS).days()).ok()?;
     let (mut written, mut in_hours) = (HashSet::new(), HashSet::new());
-    for at in said.iter().map(|said| said.at).filter(|at| (first..=day).contains(&at.date())) {
+    let counting = said.iter().filter(|said| !said.is_answer).map(|said| said.at);
+    for at in counting.filter(|at| (first..=day).contains(&at.date())) {
         written.insert(at.date());
         if at.date() < day {
             in_hours.insert((at.hour(), at.date()));
@@ -278,21 +292,33 @@ pub fn checked(form: &Form, said: &[Said], named: &[Named], day: Date, zone: &Ti
     // In minutes since the first midnight, because there are many periods to look at.
     let place =
         |at: DateTime| Some(i64::from(at.date().since(first).ok()?.get_days()) * MINUTES_OF_DAY + minute_of(at.time()));
-    let events: Vec<i64> = form.events(said, named).into_iter().filter_map(place).collect();
+    let (events, left_out) = form.events(said, named);
+    let [events, left_out] = [events, left_out].map(|of| of.into_iter().filter_map(place).collect::<Vec<i64>>());
+    let is_among =
+        |of: &[i64], start: i64, end: i64| of.get(of.partition_point(|at| *at < start)).is_some_and(|at| *at < end);
     let gaps = skipped(first, day.tomorrow().ok()?, zone);
     let gaps: Vec<(i64, i64)> = gaps.into_iter().filter_map(|(from, to)| Some((place(from)?, place(to)?))).collect();
     // Nothing for a period that the clocks have skipped.
     let has_event = |start: i64, end: i64| {
         let is_there = start < end && !gaps.iter().any(|(from, to)| *from <= start && end <= *to);
-        is_there.then(|| events.get(events.partition_point(|at| *at < start)).is_some_and(|at| *at < end))
+        is_there.then(|| is_among(&events, start, end))
     };
     let (start, length) = (minute_of(form.from), form.minutes());
     let hit_on = |midnight: i64| has_event(midnight + start, midnight + start + length);
-    let hit = hit_on(i64::from(FORECAST_DAYS) * MINUTES_OF_DAY)?;
+    // With a period that goes on after midnight.
+    let says_nothing = |midnight: i64| {
+        let end = midnight + MINUTES_OF_DAY.max(start + length);
+        is_among(&left_out, midnight, end) && !is_among(&events, midnight, end)
+    };
+    let today = i64::from(FORECAST_DAYS) * MINUTES_OF_DAY;
+    if says_nothing(today) {
+        return None;
+    }
+    let hit = hit_on(today)?;
     let (mut same_hours, mut same_days) = (Side::default(), Side::default());
     let other_times = form.other_times(&waking_hours(&in_hours));
     for (midnight, other) in (0..).step_by(24 * 60).zip(first.series(1.day()).take_while(|other| *other < day)) {
-        if !written.contains(&other) {
+        if !written.contains(&other) || says_nothing(midnight) {
             continue;
         }
         if !form.applies_on(other) {
@@ -326,8 +352,9 @@ pub(super) async fn said_since(
             let at = jiff::Timestamp::from_second(at.unix_timestamp()).unwrap_or_default();
             at.to_zoned_datetime(zone.clone()).datetime()
         };
-        let of = |Wrote { at, content, thread, run }: Wrote| {
-            Said::new(local(at), &content.unwrap_or_default()).inside(thread, run)
+        let of = |Wrote { at, content, thread, run, is_answer }: Wrote| {
+            let said = Said::new(local(at), &content.unwrap_or_default()).inside(thread, run);
+            Said { is_answer, ..said }
         };
         let mut said: Vec<Said> = wrote.into_iter().map(of).collect();
         said.sort_by_key(|said| said.at);

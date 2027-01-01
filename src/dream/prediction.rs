@@ -59,7 +59,7 @@ impl Phase for Prediction {
         let since = night.checked_sub(i64::from(days_back).days()).map_err(|_| Error::Impossible)?;
         let mut said = said_since(&self.store, &self.owner, since, &zone, true).await?;
         // The night belongs to a day that is not over.
-        said.retain(|said| (since..night).contains(&said.at.date()));
+        said.retain(|said| !said.is_answer && (since..night).contains(&said.at.date()));
         let days: BTreeSet<Date> = said.iter().map(|said| said.at.date()).collect();
         if days.len() < FEWEST_DAYS {
             // The same for all recipes, so that a night says it once.
@@ -206,7 +206,7 @@ fn form(given: &Value, said: &[Said], language: &str) -> Option<Form> {
         time => clock(time).ok(),
     };
     let form = Form { what, words, weekdays, from: time("from")?, to: time("to")?, text: String::new() };
-    let happened: Vec<_> = form.events(said, &[]).into_iter().filter(|at| form.covers(*at)).collect();
+    let happened: Vec<_> = form.events(said, &[]).0.into_iter().filter(|at| form.covers(*at)).collect();
     let on: BTreeSet<Date> = happened.iter().map(|at| at.date()).collect();
     let fits = LENGTHS.contains(&form.minutes()) && happened.len() >= FEWEST_EVENTS && on.len() >= FEWEST_EVENT_DAYS;
     fits.then(|| Form { text: form.sentence(language), ..form })

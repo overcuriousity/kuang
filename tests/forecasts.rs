@@ -961,8 +961,34 @@ async fn a_prediction_does_not_make_itself_true() {
         assert_eq!(done.rows_affected(), 1);
     }
     b.checks(datetime!(2026-08-15 01:00 UTC)).await;
-    let hits: Vec<bool> = b.days_of(forecast).await.into_iter().map(|(_, hit)| hit).collect();
-    assert_eq!(hits, [false, true]);
+    assert_eq!(b.days_of(forecast).await, [("2026-08-14".to_owned(), true)], "the day before says nothing");
+}
+
+/// It can have come up only because Kuang has spoken of it, so that says neither that it was to be expected nor that it was not.
+#[tokio::test]
+async fn a_day_on_which_a_topic_came_up_only_in_messages_that_do_not_count_is_left_out() {
+    let b = bench().await;
+    let fridays = [date(2026, 8, 7), date(2026, 8, 14), date(2026, 8, 21), date(2026, 8, 28), date(2026, 9, 4)];
+    for day in days(date(2026, 6, 1), 100) {
+        let text = if fridays.contains(&day) { "What is the weather?" } else { "Where is the invoice?" };
+        b.wrote([(day.at(9, 0, 0, 0), "Good morning."), (day.at(16, 30, 0, 0), text)]).await;
+    }
+    let forecast = b.expect(about(&["invoice"], &["fri"], hour(12), hour(14)), datetime!(2026-08-01 02:00 UTC)).await;
+    let asked = "Where is the invoice?";
+    // As an answer to a notice, in its time and at another one.
+    b.told(fridays[0].at(12, 20, 0, 0), "notice", 0).await;
+    b.wrote([(fridays[0].at(12, 30, 0, 0), asked)]).await;
+    b.told(fridays[1].at(18, 0, 0, 0), "notice", 0).await;
+    b.wrote([(fridays[1].at(18, 10, 0, 0), asked)]).await;
+    // Besides, in one that counts, but at another time.
+    b.told(fridays[2].at(18, 0, 0, 0), "notice", 0).await;
+    b.wrote([(fridays[2].at(18, 10, 0, 0), asked), (fridays[2].at(21, 0, 0, 0), asked)]).await;
+    // In its time it counts, whatever else there was. And on the last day it did not come up at all.
+    b.told(fridays[3].at(18, 0, 0, 0), "notice", 0).await;
+    b.wrote([(fridays[3].at(12, 30, 0, 0), asked), (fridays[3].at(18, 10, 0, 0), asked)]).await;
+    b.checks(datetime!(2026-09-05 01:00 UTC)).await;
+    let expected = [(fridays[2], false), (fridays[3], true), (fridays[4], false)];
+    assert_eq!(b.days_of(forecast).await, expected.map(|(day, hit)| (day.to_string(), hit)));
 }
 
 fn proposed(what: &str, weekday: &str, from: &str, to: &str) -> Value {

@@ -40,6 +40,8 @@ pub(crate) struct Wrote {
     pub(crate) content: Option<String>,
     pub(crate) thread: i64,
     pub(crate) run: i64,
+    /// It came in the hour after Kuang has said something by itself in the same chat, so it is most often an answer to that.
+    pub(crate) is_answer: bool,
 }
 
 struct Row {
@@ -63,9 +65,7 @@ impl TryFrom<Row> for Forecast {
 
 impl Store {
     /// The messages that this user has typed in any chat and that have come since then. Commands and the answers to questions
-    /// for approval are no messages, and what Kuang writes in the user's place is hidden. What
-    /// comes in the hour after Kuang has said something by itself in the same chat is left out too, because it is most often an
-    /// answer to that.
+    /// for approval are no messages, and what Kuang writes in the user's place is hidden.
     pub(crate) async fn wrote_since(
         &self,
         username: &str,
@@ -89,18 +89,19 @@ impl Store {
             with_content
         );
         let rows = rows.fetch_all(&self.pool).await?.into_iter();
-        let wrote = rows.filter_map(|row| {
+        let wrote = rows.map(|row| {
             let at = row.sent_at.map_or(row.came_at, |sent| sent.min(row.came_at));
             let is_answer = row.told_at.is_some_and(|told| at - told < ANSWERS_WITHIN);
-            (!is_answer).then_some(Wrote { at, content: row.content, thread: row.thread, run: row.run })
+            Wrote { at, content: row.content, thread: row.thread, run: row.run, is_answer }
         });
         Ok(wrote.collect())
     }
 
-    /// When the owner has written since then.
+    /// When the owner has written since then, without answers to what Kuang has said by itself.
     pub(crate) async fn owner_wrote_since(&self, since: OffsetDateTime) -> Result<Vec<OffsetDateTime>, Error> {
         let owner = &*self.owner;
-        Ok(self.wrote_since(owner, since, false).await?.into_iter().map(|wrote| wrote.at).collect())
+        let wrote = self.wrote_since(owner, since, false).await?.into_iter();
+        Ok(wrote.filter(|wrote| !wrote.is_answer).map(|wrote| wrote.at).collect())
     }
 
     /// When this user has added a task without a model.
