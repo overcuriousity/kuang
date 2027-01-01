@@ -165,16 +165,16 @@ fn touched(items: Vec<Touched>, by: Option<i64>) -> Vec<ItemView> {
             before: None,
             outside: None,
         },
-        Touched::Recipe(phase, why) => ItemView {
-            place: Some("/loops".to_owned()),
-            name: format!("How it dreams of {}", phase.in_words()),
+        Touched::Recipe(id, phase, why) => ItemView {
+            place: Some(format!("/loops#recipe-{id}")),
+            name: format!("Recipe {id}, {}", phase.in_words()),
             text: visible(&one_line(&why)),
             before: None,
             outside: None,
         },
-        Touched::Forecast(text) => ItemView {
-            place: Some("/loops".to_owned()),
-            name: "What it expects".to_owned(),
+        Touched::Forecast(id, text) => ItemView {
+            place: Some(format!("/loops#forecast-{id}")),
+            name: format!("Prediction {id}"),
             text: visible(&one_line(&text)),
             before: None,
             outside: None,

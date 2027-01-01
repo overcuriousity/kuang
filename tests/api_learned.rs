@@ -499,6 +499,11 @@ async fn loops_are_for_the_owner_and_all_from_one_run_can_be_taken_back() {
     assert_eq!(names, ["memories", "sources", "skills", "tasks", "judges", "dreams"]);
     assert_eq!((&list["loops"][0]["value"], &list["cases"]["count"]), (&Value::Null, &json!(0)));
     assert_eq!((&list["left_out"][0]["name"], &list["left_out"][0]["without"]), (&json!("memories"), &json!(0)));
+    let dreaming = &list["dreaming"];
+    assert_eq!(
+        (&dreaming["on"], &dreaming["night"], &dreaming["forecasts"]),
+        (&json!(false), &Value::Null, &json!([]))
+    );
     let path = "/loops/undo";
     let (status, why) = refused(&a, &token, "POST", path, Some(json!({"page": "https://a.example/"}))).await;
     assert_eq!(status, 422);

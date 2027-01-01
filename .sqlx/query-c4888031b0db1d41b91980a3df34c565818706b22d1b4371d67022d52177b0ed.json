@@ -1,0 +1,64 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH last(night) AS (\n                 SELECT MAX(night) FROM (SELECT MAX(day) AS night FROM nights UNION ALL SELECT MAX(night) FROM dream_nights))\n               SELECT l.night AS \"night: String\", d.requests AS \"requests: u32\", d.away AS \"away: u32\", d.why,\n                      n.ended_at IS NOT NULL AS \"is_over!: bool\"\n               FROM last l LEFT JOIN dream_nights d ON d.night = l.night LEFT JOIN nights n ON n.day = l.night",
+  "describe": {
+    "columns": [
+      {
+        "name": "night: String",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "name": "requests: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "requests"
+          }
+        }
+      },
+      {
+        "name": "away: u32",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "away"
+          }
+        }
+      },
+      {
+        "name": "why",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "why"
+          }
+        }
+      },
+      {
+        "name": "is_over!: bool",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "c4888031b0db1d41b91980a3df34c565818706b22d1b4371d67022d52177b0ed"
+}

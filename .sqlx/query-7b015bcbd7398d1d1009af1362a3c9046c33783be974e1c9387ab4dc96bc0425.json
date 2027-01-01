@@ -1,0 +1,140 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id AS \"id!\", r.phase AS \"phase: PhaseName\", r.settings AS \"settings: Json<RecipeSettings>\", r.prompt,\n                      r.parent, r.why, r.created_at AS \"created_at: OffsetDateTime\",\n                      (SELECT COUNT(*) FROM dreams d CROSS JOIN judged_dreamt w ON w.dream_id = d.id\n                       WHERE d.recipe_id = r.id AND w.useful = 1) AS \"useful!: u32\",\n                      (SELECT COUNT(*) FROM dreams d CROSS JOIN judged_dreamt w ON w.dream_id = d.id\n                       WHERE d.recipe_id = r.id AND w.useful = 0) AS \"useless!: u32\",\n                      (SELECT COUNT(*) FROM dreams d CROSS JOIN dreamt w ON w.dream_id = d.id\n                       WHERE d.recipe_id = r.id AND w.judged_at IS NULL) AS \"open!: u32\",\n                      (SELECT COUNT(*) FROM dreams d\n                       WHERE d.recipe_id = r.id AND d.status = 'nothing' AND NOT d.is_refused) AS \"empty!: u32\",\n                      (SELECT COUNT(*) FROM dreams d WHERE d.recipe_id = r.id AND NOT d.is_away\n                         AND (d.status = 'failed' OR d.is_refused)) AS \"refused!: u32\",\n                      (SELECT MAX(change_id) FROM changed WHERE kind = 'recipe' AND item = r.id) AS \"change: i64\"\n               FROM recipes r WHERE r.state = 'active' ORDER BY r.phase, r.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "phase: PhaseName",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "phase"
+          }
+        }
+      },
+      {
+        "name": "settings: Json<RecipeSettings>",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "settings"
+          }
+        }
+      },
+      {
+        "name": "prompt",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "prompt"
+          }
+        }
+      },
+      {
+        "name": "parent",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "parent"
+          }
+        }
+      },
+      {
+        "name": "why",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "why"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "useful!: u32",
+        "ordinal": 7,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "useless!: u32",
+        "ordinal": 8,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "open!: u32",
+        "ordinal": 9,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "empty!: u32",
+        "ordinal": 10,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "refused!: u32",
+        "ordinal": 11,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "change: i64",
+        "ordinal": 12,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "7b015bcbd7398d1d1009af1362a3c9046c33783be974e1c9387ab4dc96bc0425"
+}

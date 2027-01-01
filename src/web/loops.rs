@@ -2,7 +2,8 @@
 
 use askama::Template;
 use axum::Router;
-use axum::extract::State;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -12,7 +13,7 @@ use serde::Deserialize;
 
 use super::learned::{self, Refused, refusal, select};
 use super::turn::visible;
-use super::{Ctx, Fields, memories, owners_only, workbench};
+use super::{Ctx, Fields, dreams, memories, owners_only, workbench};
 use crate::engine::prompt::shown;
 use crate::service::loops::{Acted, JudgeView, LoopView, Loops};
 use crate::state::AppState;
@@ -38,6 +39,7 @@ struct LoopsPage {
     night: String,
     /// What the last night has deleted.
     deleted: Vec<String>,
+    dreaming: Html,
     kind: Select,
     place: String,
 }
@@ -88,7 +90,7 @@ impl ThingView {
                 (format!("/skills/{text}#version-{item}"), format!("Skill {text}"), Html::default())
             }
             Kind::Source | Kind::Threshold => ("/memories#changes".to_owned(), text, Html::default()),
-            Kind::Recipe | Kind::Forecast => ("/loops".to_owned(), text, Html::default()),
+            Kind::Recipe | Kind::Forecast => ("/loops#dreaming".to_owned(), text, Html::default()),
         };
         Self { place, name, text, outside, why }
     }
@@ -136,12 +138,32 @@ impl Asked {
     }
 }
 
-async fn loops(State(st): State<AppState>, ctx: Ctx) -> Result<Page, OcError> {
-    page(&st, &ctx, Html::default(), None, Asked::default()).await
+/// What the address of the page says.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Place {
+    /// The first change in the log of dreams.
+    changes: String,
+    /// The change that was just made.
+    done: String,
+}
+
+async fn loops(
+    State(st): State<AppState>,
+    ctx: Ctx,
+    place: Result<Query<Place>, QueryRejection>,
+) -> Result<Page, OcError> {
+    let Query(Place { changes, done }) = place.map_err(|_| OcError::NotFound)?;
+    let (from, done) = (learned::number(&changes)?, learned::number(&done)?);
+    let mut page = page(&st, &ctx, Html::default(), None, Asked::default(), from).await?;
+    if let Some(change) = done {
+        page.notices = learned::done(&st, &ctx, change).await?;
+    }
+    Ok(page)
 }
 
 pub(super) async fn refused(st: &AppState, ctx: &Ctx, status: StatusCode, why: Refused) -> Result<Response, OcError> {
-    Ok((status, page(st, ctx, Html::render(&why), None, Asked::default()).await?).into_response())
+    Ok((status, page(st, ctx, Html::render(&why), None, Asked::default(), None).await?).into_response())
 }
 
 async fn undo(State(st): State<AppState>, ctx: Ctx, Fields(asked): Fields<Asked>) -> Result<Response, OcError> {
@@ -154,11 +176,13 @@ async fn undo(State(st): State<AppState>, ctx: Ctx, Fields(asked): Fields<Asked>
         Err(error) => Err(error),
     };
     match done {
-        Ok(taken) => Ok(page(&st, &ctx, Html::default(), Some(taken.into()), Asked::default()).await?.into_response()),
+        Ok(taken) => {
+            Ok(page(&st, &ctx, Html::default(), Some(taken.into()), Asked::default(), None).await?.into_response())
+        }
         Err(error) => {
             let (status, sentence): (StatusCode, String) = refusal(error)?;
             let refused = Html::render(&Refused::from(sentence));
-            Ok((status, page(&st, &ctx, refused, None, asked).await?).into_response())
+            Ok((status, page(&st, &ctx, refused, None, asked, None).await?).into_response())
         }
     }
 }
@@ -169,9 +193,10 @@ async fn page(
     refused: Html,
     taken: Option<TakenView>,
     asked: Asked,
+    changes: Option<i64>,
 ) -> Result<Page, OcError> {
     let timezone = &st.settings.timezone;
-    let Loops { on, days, loops, left_out, judges, cases, night, .. } =
+    let Loops { on, days, loops, left_out, judges, cases, night, dreaming, .. } =
         st.service.loops(&ctx.user).await.map_err(owners_only)?;
     let last = |acted: &Acted| LastView {
         at: shown(acted.at, timezone, "%Y-%m-%d %H:%M"),
@@ -194,6 +219,7 @@ async fn page(
         cases: cases.told(),
         night: night.told(timezone),
         deleted: night.lines(),
+        dreaming: dreams::part(st, ctx, dreaming, changes).await?,
         kind: select("kind", "It came from", kinds, if asked.kind.is_empty() { "page" } else { &asked.kind }),
         place: asked.place,
     });

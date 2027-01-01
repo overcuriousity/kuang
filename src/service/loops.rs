@@ -8,6 +8,7 @@ use serde::Serialize;
 use time::{Duration, OffsetDateTime};
 use utoipa::ToSchema;
 
+use super::dreams::Dreaming;
 use super::{Service, ServiceParts, counted};
 use crate::checks::Matter;
 use crate::engine::prompt::shown;
@@ -39,6 +40,7 @@ pub struct Loops {
     pub judges: Vec<JudgeView>,
     pub cases: CasesView,
     pub night: LastNight,
+    pub dreaming: Dreaming,
     /// In which the owner reads times.
     pub timezone: String,
 }
@@ -339,6 +341,7 @@ impl Service {
                 next_at: settings.evolution.night.next(now, &settings.timezone),
                 done: night.and_then(|night| night.done),
             },
+            dreaming: self.dreaming(now).await?,
             timezone: settings.timezone.clone(),
         })
     }
@@ -464,7 +467,7 @@ struct Listed<'a> {
 
 impl fmt::Display for Listed<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { loops: Loops { on, loops, left_out, judges, cases, night, .. }, timezone } = self;
+        let Self { loops: Loops { on, loops, left_out, judges, cases, night, dreaming, .. }, timezone } = self;
         if !on {
             writeln!(f, "These loops are off in the configuration.")?;
         }
@@ -489,6 +492,6 @@ impl fmt::Display for Listed<'_> {
         for line in night.lines() {
             write!(f, "\n{line}")?;
         }
-        Ok(())
+        write!(f, "\n\nDreaming: {}", dreaming.told.join("\n"))
     }
 }

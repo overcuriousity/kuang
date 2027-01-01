@@ -119,10 +119,10 @@ pub enum Touched {
     Task(Box<Task>, Option<String>),
     Source(Strictness),
     Threshold(Moved),
-    /// What a recipe is for, and why it is there.
-    Recipe(PhaseName, String),
-    /// What a dream expects.
-    Forecast(String),
+    /// Its number, what it is for, and why it is there.
+    Recipe(i64, PhaseName, String),
+    /// The number and the text of what a dream expects.
+    Forecast(i64, String),
     /// It was deleted so long ago that only its number is left.
     Gone(Kind, i64),
 }
@@ -421,9 +421,9 @@ impl Service {
                 Kind::Threshold => Touched::Threshold(store.threshold_after(changed).await?),
                 Kind::Recipe => {
                     let (phase, why) = store.recipe_in_log(changed.item).await?;
-                    Touched::Recipe(phase, why)
+                    Touched::Recipe(changed.item, phase, why)
                 }
-                Kind::Forecast => Touched::Forecast(store.forecast_text(changed.item).await?),
+                Kind::Forecast => Touched::Forecast(changed.item, store.forecast_text(changed.item).await?),
                 Kind::Task => match store.task(changed.item).await? {
                     Some(task) => Touched::Task(Box::new(task), text_before(changed)),
                     None => gone,

@@ -1,6 +1,7 @@
 //! What every interface calls. It checks who may do what.
 
 pub mod channels;
+pub mod dreams;
 pub mod learned;
 pub mod loops;
 

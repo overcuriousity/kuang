@@ -1,0 +1,109 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH told(id) AS (\n                 SELECT id FROM forecasts INDEXED BY forecasts_open WHERE state <> 'dropped'\n                 UNION ALL SELECT id FROM forecasts INDEXED BY forecasts_dropped\n                 WHERE dropped_at IS NOT NULL AND julianday(dropped_at) >= julianday(?))\n               SELECT f.id AS \"id!\", f.text, f.state AS \"state: ForecastState\", f.certainty,\n                      f.created_at AS \"created_at: OffsetDateTime\",\n                      (SELECT COUNT(*) FROM forecast_days WHERE forecast_id = f.id) AS \"days!: u32\",\n                      (SELECT COALESCE(SUM(hit), 0) FROM forecast_days WHERE forecast_id = f.id) AS \"hits!: u32\",\n                      (SELECT COALESCE(SUM(others), 0) FROM forecast_days WHERE forecast_id = f.id) AS \"others!: u32\",\n                      (SELECT COALESCE(SUM(others_hit), 0) FROM forecast_days WHERE forecast_id = f.id) AS \"others_hit!: u32\",\n                      (SELECT MAX(change_id) FROM changed WHERE kind = 'forecast' AND item = f.id) AS \"change: i64\"\n               FROM told t CROSS JOIN forecasts f ON f.id = t.id\n               ORDER BY instr('kept checking dropped', f.state), f.id DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "text",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "text"
+          }
+        }
+      },
+      {
+        "name": "state: ForecastState",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "name": "certainty",
+        "ordinal": 3,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "certainty"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "days!: u32",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "hits!: u32",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "others!: u32",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "others_hit!: u32",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "change: i64",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "a9ce1a573ad5c27c1f42caa600e5d7c764e67ee0617332d6e3c7f5974b29d4bc"
+}

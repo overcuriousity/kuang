@@ -1,0 +1,117 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT w.dream_id AS dream, w.item, w.useful AS \"useful: bool\", w.judged_at IS NOT NULL AS \"judged!: bool\",\n                      m.content AS \"content?\", m.state AS \"state?: MemoryState\", m.outside AS \"outside?: bool\",\n                      f.text AS \"text?\", f.state AS \"checks?: ForecastState\"\n               FROM recipes r CROSS JOIN dreams d ON d.recipe_id = r.id AND d.night = ?\n               CROSS JOIN dreamt w ON w.dream_id = d.id\n               LEFT JOIN memories m ON w.kind = 'memory' AND m.id = w.item\n               LEFT JOIN forecasts f ON w.kind = 'forecast' AND f.id = w.item\n               WHERE w.kind IN ('memory','forecast') ORDER BY w.kind DESC, w.item",
+  "describe": {
+    "columns": [
+      {
+        "name": "dream",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dreamt",
+            "name": "dream_id"
+          }
+        }
+      },
+      {
+        "name": "item",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dreamt",
+            "name": "item"
+          }
+        }
+      },
+      {
+        "name": "useful: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dreamt",
+            "name": "useful"
+          }
+        }
+      },
+      {
+        "name": "judged!: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "content?",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "content"
+          }
+        }
+      },
+      {
+        "name": "state?: MemoryState",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "name": "outside?: bool",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "text?",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "text"
+          }
+        }
+      },
+      {
+        "name": "checks?: ForecastState",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      null,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "4883dabbf61082b94905db8e271d860461dfbe2b955dff192a9bff006b69b453"
+}

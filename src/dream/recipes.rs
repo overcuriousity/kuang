@@ -5,8 +5,10 @@ use std::ops::RangeInclusive;
 
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use super::PhaseName;
+use super::schema::FEWEST_MEMBERS;
 use crate::evolution::odds::Random;
 use crate::evolution::rules::{
     DREAM_BEFORE, DREAM_DAYS_BACK, DREAM_HIGH, DREAM_LOW, DREAM_MOST, DREAM_NIGHTS, DREAM_SEEDS,
@@ -16,7 +18,7 @@ use crate::evolution::rules::{
 pub(crate) const FORMAT: &str = "<!-- format -->";
 
 /// What a phase does with them stands there. Between which numbers they lie is in `rules.rs`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct RecipeSettings {
     /// How many memories a dream is made from.
     pub seeds: u32,
@@ -29,10 +31,28 @@ pub struct RecipeSettings {
     pub days_back: u32,
 }
 
+/// By so many the share of each recipe is known to about one in a hundred.
+const SHARE_DRAWS: u32 = 2_000;
 /// The two bounds of an association lie at least so far apart, or there are hardly any pairs between them.
 const NARROWEST: f64 = 0.1;
 
 impl RecipeSettings {
+    /// Those of them that the phase goes by, in words.
+    pub(crate) fn told(self, phase: PhaseName) -> String {
+        let Self { seeds, low, high, most, days_back } = self;
+        let results = if most == 1 { "1 result".to_owned() } else { format!("{most} results") };
+        match phase {
+            PhaseName::Association => {
+                format!("Up to {seeds} memories in pairs that are alike by {low} to {high}, up to {results}")
+            }
+            PhaseName::Schema => {
+                format!("{FEWEST_MEMBERS} to {seeds} memories that are alike by at least {high}, 1 result")
+            }
+            PhaseName::Prediction => format!("Your messages of the last {days_back} days, up to {results}"),
+            PhaseName::WhatIf => format!("Up to {results}"),
+        }
+    }
+
     /// With one number moved by a quarter of its range, up or down, and what that is in words. Only one that the phase goes by,
     /// or nothing would change. Nothing if all that this can give are in `taken`.
     pub fn moved(self, phase: PhaseName, random: &mut Random, taken: &[Self]) -> Option<(Self, String)> {
@@ -158,6 +178,17 @@ impl Recipes {
         let first = due.into_iter().map(|(_, phase)| Some(phase));
         let requests = usize::try_from(self.requests).unwrap_or(usize::MAX);
         first.chain(std::iter::repeat(None)).take(requests).map_while(|phase| self.draw_one(phase, random)).collect()
+    }
+
+    /// Which part of the requests that are not taken by a phase that waits each recipe gets, by its number. Found by drawing often,
+    /// always with the same seed, so that it only changes with what is known.
+    pub(crate) fn shares(&self) -> BTreeMap<i64, f64> {
+        let mut random = Random::seeded("shares");
+        let mut shares: BTreeMap<i64, f64> = self.known.iter().map(|known| (known.recipe.id, 0.0)).collect();
+        for recipe in (0..SHARE_DRAWS).filter_map(|_| self.draw_one(None, &mut random)) {
+            *shares.entry(recipe.id).or_default() += 1.0 / f64::from(SHARE_DRAWS);
+        }
+        shares
     }
 
     /// Each has one draw of what its share of use may be, and the highest is taken. One that is hardly known can have a high

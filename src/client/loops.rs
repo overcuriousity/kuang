@@ -23,6 +23,13 @@ struct Loops {
     judges: Vec<Judge>,
     cases: Cases,
     night: Night,
+    /// A server of an earlier version does not say it.
+    dreaming: Option<Dreaming>,
+}
+
+#[derive(Deserialize)]
+struct Dreaming {
+    told: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -144,6 +151,10 @@ impl Loops {
         text.push_str(&format!("Last night: {last}\nNext night: {}\n", time(next_at, "none")));
         for (part, count) in done.iter().flatten() {
             text.push_str(&format!("  {}: {count}\n", one_line(in_words(part))));
+        }
+        if let Some(Dreaming { told }) = &self.dreaming {
+            let told: Vec<String> = told.iter().map(|line| one_line(line)).collect();
+            text.push_str(&format!("Dreaming: {}\n", told.join("\n")));
         }
         text
     }

@@ -1,0 +1,122 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT d.id AS \"id!\", d.recipe_id AS recipe, r.phase AS \"phase: PhaseName\", d.status, d.backend, d.tokens,\n                      d.is_away AS \"is_away: bool\", d.is_refused AS \"is_refused: bool\",\n                      d.created_at AS \"created_at: OffsetDateTime\"\n               FROM recipes r CROSS JOIN dreams d ON d.recipe_id = r.id AND d.night = ? ORDER BY d.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dreams",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "recipe",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dreams",
+            "name": "recipe_id"
+          }
+        }
+      },
+      {
+        "name": "phase: PhaseName",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "phase"
+          }
+        }
+      },
+      {
+        "name": "status",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dreams",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "backend",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dreams",
+            "name": "backend"
+          }
+        }
+      },
+      {
+        "name": "tokens",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dreams",
+            "name": "tokens"
+          }
+        }
+      },
+      {
+        "name": "is_away: bool",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dreams",
+            "name": "is_away"
+          }
+        }
+      },
+      {
+        "name": "is_refused: bool",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dreams",
+            "name": "is_refused"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dreams",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "2e4a7642cc7be84179bbdae87191a3913449a1b220f3b2e480cbf8eb95a802d8"
+}

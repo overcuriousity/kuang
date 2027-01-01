@@ -21,6 +21,7 @@ use oc_kit::OcError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
+use utoipa::ToSchema;
 
 use self::forecasts::Said;
 use self::recipes::Recipe;
@@ -36,13 +37,13 @@ use crate::tools::redact::Redactor;
 /// For five sentences with what they are made from.
 const MAX_TOKENS: u32 = 1024;
 const TOO_LONG: &str = "What a dream is made from does not fit the model. Check context_size of its backend.";
-const NO_REQUESTS: &str = "Kuang did not dream, because app.evolution.dream_requests is 0.";
+pub(crate) const NO_REQUESTS: &str = "Kuang does not dream, because app.evolution.dream_requests is 0.";
 const NO_RECIPES: &str = "Kuang did not dream, because no recipe is in use.";
 /// For a run, or because the server was stopped.
 const GIVEN_UP: &str = "A dream was given up for something else, which cost the night a request.";
-const AWAY: &str = "Kuang stopped dreaming, because no model answered.";
+pub(crate) const AWAY: &str = "Kuang stopped dreaming, because no model answered.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, sqlx::Type, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, sqlx::Type, Serialize, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum PhaseName {

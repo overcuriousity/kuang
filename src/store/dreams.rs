@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::{OffsetDateTime, UtcOffset};
+use utoipa::ToSchema;
 
 use super::changes::{Changed, Kind, NewChange, Source, What, record};
 use super::memories::{self, Added, NewMemory};
@@ -26,7 +27,7 @@ pub enum RecipeState {
     Replaced,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum ForecastState {

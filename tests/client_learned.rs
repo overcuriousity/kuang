@@ -532,9 +532,10 @@ async fn loops_are_shown_as_text_and_as_json() {
         "Skills: none could be left out",
         "Cases: 0, sealed: 0",
         "Last night: none",
+        "Dreaming: Dreaming is off. Turn it on in the configuration",
     ] {
         assert!(said.contains(part), "{said}");
     }
     let answer: Value = serde_json::from_str(&s.client.says(&["loops", "--json"]).await).unwrap();
-    assert_eq!((answer["loops"].as_array().unwrap().len(), &answer["on"]), (5, &json!(true)));
+    assert_eq!((answer["loops"].as_array().unwrap().len(), &answer["on"]), (6, &json!(true)));
 }

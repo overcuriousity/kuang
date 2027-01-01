@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::channels::{Arrived, ChannelName, ChatKind};
 use crate::checks::has_threshold;
+use crate::dream::PhaseName;
 use crate::error::Error;
 use crate::evolution::night::Window;
 use crate::evolution::rules::MOST_DREAM_REQUESTS;
@@ -296,6 +297,13 @@ impl Settings {
     /// only become more and more.
     pub(crate) fn dreams_of_memories(&self) -> bool {
         self.dreams() && self.memory.enabled && self.looks_back()
+    }
+
+    /// What Kuang dreams of with these settings.
+    pub(crate) fn dream_phases(&self) -> Vec<PhaseName> {
+        let of_messages = self.dreams().then_some(PhaseName::Prediction);
+        let of_memories = self.dreams_of_memories().then_some([PhaseName::Association, PhaseName::Schema]);
+        of_messages.into_iter().chain(of_memories.into_iter().flatten()).collect()
     }
 
     /// Nothing is left out for a loop that does not run: an answer without what was learned costs something.

@@ -9,7 +9,7 @@ use super::{Material, Phase, PhaseName, Written};
 use crate::error::Error;
 
 /// Two alike can be chance.
-const FEWEST_MEMBERS: usize = 3;
+pub(super) const FEWEST_MEMBERS: usize = 3;
 const NO_GROUP: &str = "No three memories are similar enough that were not dreamt about in the last 14 nights.";
 const END: &str = "Write one sentence. Answer with JSON only.";
 

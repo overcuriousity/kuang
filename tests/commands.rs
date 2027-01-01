@@ -646,6 +646,7 @@ async fn loops_says_what_each_is_for_and_what_has_to_happen_first() {
         "Left out by chance, to compare:\nMemories: none could be left out in the last 28 days.",
         "Cases: None yet.",
         "Night: There was none yet. The next one begins",
+        "Dreaming: Dreaming is off.",
     ] {
         assert!(said.contains(part), "{said}");
     }

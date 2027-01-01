@@ -331,6 +331,12 @@ struct ItemView {
     version: Option<u32>,
     /// The number of a task.
     task: Option<i64>,
+    /// The number of a recipe for dreams.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipe: Option<i64>,
+    /// The number of a prediction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forecast: Option<i64>,
     /// What a worker was to do for that task before a change that has rewritten it.
     before: Option<String>,
     /// A memory, the summary of a version, what a task says, how strict saving from a source is, or from which probability
@@ -366,6 +372,8 @@ impl From<Touched> for ItemView {
             skill: None,
             version: None,
             task: None,
+            recipe: None,
+            forecast: None,
             before: None,
             text: None,
             source,
@@ -382,9 +390,11 @@ impl From<Touched> for ItemView {
                 Self { text: Some(strictness.told()), ..of(Kind::Source, Some(strictness.source), false, None) }
             }
             Touched::Threshold(moved) => Self { text: Some(moved.told()), ..of(Kind::Threshold, None, false, None) },
-            Touched::Recipe(_, why) => Self { text: Some(why), ..of(Kind::Recipe, None, false, None) },
-            Touched::Forecast(text) => {
-                Self { text: Some(text), ..of(Kind::Forecast, Some(Source::Dream), false, None) }
+            Touched::Recipe(id, _, why) => {
+                Self { recipe: Some(id), text: Some(why), ..of(Kind::Recipe, None, false, None) }
+            }
+            Touched::Forecast(id, text) => {
+                Self { forecast: Some(id), text: Some(text), ..of(Kind::Forecast, Some(Source::Dream), false, None) }
             }
             Touched::Task(task, before) => Self {
                 task: Some(task.id),
