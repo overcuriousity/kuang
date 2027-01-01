@@ -567,8 +567,20 @@ async fn no_query_reads_all_runs() {
     let queries = [
         ("the uses before", "FROM shown INDEXED BY shown_item", "shown_item (kind=? AND item=? AND withheld=?)"),
         ("a greeting", "FROM runs INDEXED BY runs_ended\n", "runs_ended (thread_id=? AND id>? AND id<?)"),
-        ("the usefulness", "CROSS JOIN effects e ON", "SEARCH e USING PRIMARY KEY (kind=? AND item=? AND run_id>?)"),
-        ("the runs of the days", "FROM runs r INDEXED BY runs_judged", "runs_judged (<expr>>?)"),
+        (
+            "the usefulness",
+            "CROSS JOIN effects e ON e.kind",
+            "SEARCH e USING PRIMARY KEY (kind=? AND item=? AND run_id>?)",
+        ),
+        ("the uses on the page of the loops", "CROSS JOIN effects e ON e.run_id", "runs_judged (<expr>>?)"),
+        (
+            "the runs with skills there",
+            "AND EXISTS (SELECT 1 FROM skill_reads WHERE run_id = r.id)",
+            "runs_judged (<expr>>?)",
+        ),
+        ("the runs of tasks there", "INDEXED BY runs_judged CROSS JOIN workers w", "runs_judged (<expr>>?)"),
+        ("the judges there", "INDEXED BY runs_judged CROSS JOIN observations o", "runs_judged (<expr>>?)"),
+        ("the runs of the days", "FROM runs r INDEXED BY runs_judged CROSS JOIN shown s", "runs_judged (<expr>>?)"),
     ];
     let fine = ["SCAN (subquery-", "SCAN of_source", "SCAN w VIRTUAL TABLE", "USE TEMP B-TREE FOR"];
     support::assert_plans(&queries, &fine).await;

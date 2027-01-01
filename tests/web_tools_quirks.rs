@@ -254,7 +254,8 @@ async fn a_server_that_never_answers_or_a_cancelled_call_ends() {
     // The clock jumps ahead as soon as everything waits.
     tokio::time::pause();
     let started = tokio::time::Instant::now();
-    let done = fetch(&t, &silent.url("/")).await;
+    // Without the row for the run, for which the clock would jump too.
+    let done = t.toolbox.run("fetch_url", url.as_object().unwrap(), t.owner(), &CancellationToken::new()).await;
     assert_eq!(done.text, "No complete answer came within 20 seconds; try another address.");
     assert_eq!(started.elapsed().as_secs(), 20);
 }
