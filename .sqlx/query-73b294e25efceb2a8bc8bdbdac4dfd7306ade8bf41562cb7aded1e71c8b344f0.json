@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", form AS \"form: Json<Form>\", state AS \"state: ForecastState\",\n                      created_at AS \"created_at: OffsetDateTime\", checked_until\n               FROM forecasts INDEXED BY forecasts_open WHERE state <> 'dropped' ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "form: Json<Form>",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "form"
+          }
+        }
+      },
+      {
+        "name": "state: ForecastState",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "checked_until",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "checked_until"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "73b294e25efceb2a8bc8bdbdac4dfd7306ade8bf41562cb7aded1e71c8b344f0"
+}

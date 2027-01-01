@@ -1,11 +1,14 @@
 //! The texts the model is given, built in or replaced by files in the data directory.
 
+use std::cmp::Ordering;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use jiff::civil::Date;
 use time::OffsetDateTime;
 
 use crate::config::Checks;
+use crate::dream::Form;
 use crate::dream::recipes::FORMAT;
 use crate::error::Error;
 use crate::store::memories::Memory;
@@ -77,6 +80,8 @@ pub struct Prompts {
     pub dream_association: String,
     /// The same for those that find the rule behind similar ones.
     pub dream_schema: String,
+    /// The same for those that find out when the owner writes.
+    pub dream_prediction: String,
     /// By the tool whose calls they are for.
     translations: Vec<(&'static str, String)>,
     seeds: Vec<(&'static str, String)>,
@@ -124,6 +129,7 @@ impl Prompts {
         };
         let dream_association = dream("association.txt", include_str!("../../prompts/dream/association.txt"))?;
         let dream_schema = dream("schema.txt", include_str!("../../prompts/dream/schema.txt"))?;
+        let dream_prediction = dream("prediction.txt", include_str!("../../prompts/dream/prediction.txt"))?;
 
         let places = [
             (ARGUMENTS, "the arguments of the tool belong"),
@@ -159,6 +165,7 @@ impl Prompts {
             case,
             dream_association,
             dream_schema,
+            dream_prediction,
             translations,
             seeds,
         })
@@ -271,10 +278,12 @@ fn assembled(
     if let Some(summary) = summary {
         parts.push(format!("# Summary of the earlier conversation\n\n{}", summary_text(summary)));
     }
-    let Lists { memories, skills, tasks } = lists;
+    let Lists { memories, skills, tasks, expected } = lists;
     parts.extend(memories.as_ref().map(|memories| memories.text.clone()));
     parts.extend(skills.as_ref().map(|skills| skills.text.clone()));
     parts.extend(tasks.as_ref().map(|tasks| tasks.text.clone()));
+    // After what is the same in more runs, because these change within a day.
+    parts.extend(expected.as_ref().map(|expected| expected.text.clone()));
     // Last, so that a model server can reuse what it has cached of the text before.
     parts.push(format!("Current date and time: {}", local(now, timezone)));
     parts.join("\n\n")
@@ -286,6 +295,7 @@ pub struct Lists {
     pub memories: Option<MemoryList>,
     pub skills: Option<SkillList>,
     pub tasks: Option<TaskList>,
+    pub expected: Option<ForecastList>,
 }
 
 /// The section of the system prompt with what is known about the owner.
@@ -418,6 +428,34 @@ impl TaskList {
         }
         let is_uncleared = shown.iter().any(Task::is_uncleared);
         Some(Self { text, outside, is_uncleared })
+    }
+}
+
+/// The section of the system prompt with what the owner may soon do.
+#[derive(Debug, Clone)]
+pub struct ForecastList {
+    pub text: String,
+}
+
+impl ForecastList {
+    const HEADING: &str = "# What may come\n\nThe user has often done this at these times. NEVER say that it will happen. When \
+                           it helps the user, you can offer to prepare for it, for example with a task or a reminder.\n";
+
+    /// Each with the day on which its period begins. Nothing when there are none.
+    pub fn new(expected: &[(Form, Date)], now: OffsetDateTime, timezone: &str) -> Option<Self> {
+        let today = zoned(now, timezone).0.date();
+        let line = |(form, day): &(Form, Date)| {
+            let day = match day.cmp(&today) {
+                Ordering::Less => "Since yesterday",
+                Ordering::Equal => "Today",
+                Ordering::Greater => "Tomorrow",
+            };
+            let (from, to) = (form.from.strftime("%H:%M"), form.to.strftime("%H:%M"));
+            let text = without_headings(&without_marks(&readable(&form.text)));
+            format!("\n- {day} from {from} to {to}: {text} (expected, not certain)")
+        };
+        let lines: String = expected.iter().map(line).collect();
+        (!lines.is_empty()).then(|| Self { text: format!("{}{lines}", Self::HEADING) })
     }
 }
 

@@ -709,6 +709,20 @@ async fn the_page_of_a_run_lists_the_memories_and_skills_it_was_given() {
     let page = g.page(&format!("/runs/{run}")).await;
     let given = between(&page, "id=\"given\"", "</details>");
     has(given, &["1 memory", "The user lives in &lt;Bonn&gt;.", "Deleted", &format!("#memory-{id}")]);
+
+    // Also what was expected, whatever has become of it.
+    sqlx::raw_sql(
+        "INSERT INTO forecasts (id, form, text, state, created_at) VALUES (1,
+           '{\"what\":\"message\",\"words\":[],\"weekdays\":[\"mon\"],\"from\":\"08:00:00\",\"to\":\"10:00:00\",\"text\":\"The user is <early>.\"}',
+           'x', 'dropped', '2026-01-01T00:00:00Z');
+         INSERT INTO expected (run_id, forecast_id, place, day) SELECT MAX(id), 1, 0, '2026-01-05' FROM runs",
+    )
+    .execute(&g.a.st.pool)
+    .await
+    .unwrap();
+    let page = g.page(&format!("/runs/{run}")).await;
+    let given = between(&page, "id=\"given\"", "</details>");
+    has(given, &["1 memory and 1 prediction", "The user is &lt;early&gt;.", "Expected on 2026-01-05, not certain"]);
 }
 
 #[tokio::test]

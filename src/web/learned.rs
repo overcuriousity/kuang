@@ -244,6 +244,8 @@ fn done_by(change: &Change) -> &'static str {
     match (change.what, change.area()) {
         (What::Merged, _) if change.is_contradiction => "Contradiction resolved",
         (What::Rejected, Area::Tasks) => "Paused",
+        (What::Approved, Area::Dreams) => "Expected from now on",
+        (What::Rejected, Area::Dreams) => "No longer expected",
         (What::Edited, Area::Tasks) => "Rewritten",
         (What::Rejected, Area::Skills) if change.by == Source::Regulator => "Suspended",
         (What::Added | What::Edited, Area::Skills) if change.by == Source::Regulator => "Rewritten",

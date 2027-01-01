@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE forecasts SET checked_until = ?1\n                   WHERE id = ?2 AND state <> 'dropped' AND (checked_until IS NULL OR checked_until < ?1)\n                   RETURNING state AS \"state: ForecastState\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "state: ForecastState",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "cadeaa1f655ad6525d51dfa89dbc7f11e7746e3b4a39e0bfc29d8ebbd8e80d4d"
+}

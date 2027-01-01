@@ -52,6 +52,7 @@ const COMMON: &str = "\
     zum zur zwei zwischen \
     続け 続き 進め 願い お願 う一 一度 度お 継続 继续 繼續 请继 請繼 好的 谢谢 謝謝";
 
+#[derive(Debug, Clone, PartialEq)]
 struct Word {
     text: String,
     /// Its first four bytes. Only words that are equal in these can be alike, and most pairs are not.
@@ -81,6 +82,7 @@ impl Word {
 }
 
 /// What a run was for, or another short text, made ready to be compared.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Aim {
     /// All words as the index compares them.
     whole: String,
@@ -122,6 +124,11 @@ impl Aim {
     /// It is about nothing that could be compared.
     pub(crate) fn is_empty(&self) -> bool {
         self.telling.is_empty()
+    }
+
+    /// The words that say what it is about, once each.
+    pub(crate) fn telling(&self) -> impl Iterator<Item = &str> {
+        self.telling.iter().map(|word| word.text.as_str())
     }
 
     /// Whether any of its words is in the other one too, in whatever form.

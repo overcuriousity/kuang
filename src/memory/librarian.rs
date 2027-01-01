@@ -21,7 +21,9 @@ use super::unjudged::{Unjudged, UnjudgedParts};
 use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
 use crate::dream::association::Association;
+use crate::dream::forecasts::{self, ForecastParts, Forecasts};
 use crate::dream::material::Remembered;
+use crate::dream::prediction::Prediction;
 use crate::dream::schema::Schema;
 use crate::dream::{DreamParts, Dreams, Registered};
 use crate::error::Error;
@@ -298,6 +300,15 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             timezone: settings.timezone.clone(),
         })));
     }
+    if settings.dreams() {
+        let parts = ForecastParts {
+            store: store.clone(),
+            owner: settings.owner.trim().to_owned(),
+            timezone: settings.timezone.clone(),
+            after_start: forecasts::AFTER_START,
+        };
+        jobs.push(boxed(Forecasts::new(parts, OffsetDateTime::now_utc())));
+    }
     // Last, so that nothing goes that one of the others was still about to take up.
     if settings.evolution.housekeeping {
         jobs.push(boxed(Housekeeping::new(HousekeepingParts {
@@ -325,7 +336,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
                     store: store.clone(),
                     backends: parts.remembering.clone(),
                     redactor: parts.redactor.clone(),
-                    phases: phases(parts, settings.memory.enabled),
+                    phases: phases(parts),
                     requests: settings.evolution.dream_requests,
                 })
             }),
@@ -335,16 +346,17 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
 }
 
 /// The ways in which Kuang dreams. A new one is added here.
-fn phases(ServiceParts { store, embedder, prompts, .. }: &ServiceParts, has_memory: bool) -> Vec<Registered> {
+fn phases(ServiceParts { store, settings, embedder, prompts, .. }: &ServiceParts) -> Vec<Registered> {
+    let (owner, timezone) = (settings.owner.trim().to_owned(), settings.timezone.clone());
+    let prediction = Prediction { store: store.clone(), owner, timezone };
+    let mut phases = vec![Registered::new(prediction, prompts.dream_prediction.clone())];
     // Each of these makes memories of memories.
-    if !has_memory {
-        return Vec::new();
+    if settings.memory.enabled {
+        let remembered = Remembered { store: store.clone(), embedder: embedder.clone(), seed: String::new() };
+        phases.push(Registered::new(Association::new(remembered.clone()), prompts.dream_association.clone()));
+        phases.push(Registered::new(Schema::new(remembered), prompts.dream_schema.clone()));
     }
-    let remembered = Remembered { store: store.clone(), embedder: embedder.clone(), seed: String::new() };
-    vec![
-        Registered::new(Association::new(remembered.clone()), prompts.dream_association.clone()),
-        Registered::new(Schema::new(remembered), prompts.dream_schema.clone()),
-    ]
+    phases
 }
 
 pub struct LibrarianParts {

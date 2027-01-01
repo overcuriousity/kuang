@@ -69,6 +69,7 @@ impl Phase for StandIn {
             schema: json!({"type": "object"}),
             memories: self.memories.clone(),
             texts: Vec::new(),
+            said: Vec::new(),
             outside: false,
         }))
     }
@@ -387,7 +388,7 @@ async fn without_phases_recipes_or_requests_a_night_ends_at_once_and_says_why() 
     let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
     let NightReport { done, left, undreamt } = a.st.service.night(&user).await.unwrap();
     assert!(done.is_empty() && left.is_empty(), "{done:?} {left:?}");
-    assert_eq!(undreamt.unwrap(), "Kuang did not dream, because memory is off.");
+    assert_eq!(undreamt.unwrap(), "No predictions: That takes messages on at least 7 different days.");
     a.st.service.shutdown().await;
 
     let mut b = bench(server.url()).await;

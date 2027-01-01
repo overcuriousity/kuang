@@ -126,6 +126,7 @@ impl Drawn {
             schema,
             memories: chosen.iter().map(|memory| memory.id).collect(),
             texts: chosen.iter().map(|memory| memory.content.clone()).collect(),
+            said: Vec::new(),
             outside: false,
         }
     }

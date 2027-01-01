@@ -2,15 +2,18 @@
 
 use std::fmt::Display;
 
+use jiff::civil::Date;
 use sqlx::SqliteConnection;
 use sqlx::types::Json;
 use time::{Duration, OffsetDateTime};
 
 use super::Store;
 use super::changes::{Kind, Source};
+use super::forecasts::expected;
 use super::memories::{Memory, MemoryState};
 use super::skills::{Rate, Skill, find, find_version};
 use crate::config::LeaveOut;
+use crate::dream::Form;
 use crate::error::Error;
 use crate::tools::sha256;
 
@@ -19,6 +22,8 @@ pub struct Given {
     pub memories: Vec<Memory>,
     /// Their names and the versions that were in use then.
     pub skills: Vec<(String, u32)>,
+    /// What was expected, each with the day on which its time begins.
+    pub expected: Vec<(Form, Date)>,
 }
 
 /// How many prompts something was in before it is left out of one. Without these there would be nothing to compare with.
@@ -333,7 +338,8 @@ impl Store {
         )
         .fetch_all(&mut *tx)
         .await?;
-        Ok(Given { memories, skills: skills.into_iter().map(|row| (row.name, row.version)).collect() })
+        let expected = expected(&mut tx, run, true).await?;
+        Ok(Given { memories, skills: skills.into_iter().map(|row| (row.name, row.version)).collect(), expected })
     }
 
     /// The last run of the thread for which [`Store::look_up`] was called.

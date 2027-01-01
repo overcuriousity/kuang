@@ -145,6 +145,7 @@ impl Engine {
             memories: self.expected_memories(scope, thread).await?,
             skills: self.expected_skills(scope, thread).await?,
             tasks: self.active_tasks(scope, thread).await?,
+            expected: self.expected_forecasts(scope).await?,
         };
         Ok(self.frame(scope, lists, OffsetDateTime::now_utc()))
     }
@@ -321,12 +322,12 @@ impl Engine {
         // worker may have been held for days, so for one it is the time when it was given its message.
         let opening = own().next().filter(|_| scope.kind == RunKind::Worker);
         // The search can ask an embeddings model, and nothing is lost if it is not waited for.
-        let (memories, skills) = tokio::select! {
+        let known = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(Advance::Again),
             known = self.known_in(&run, &scope) => known?,
         };
-        let lists = Lists { memories, skills, tasks: self.tasks_of(&run, &scope).await? };
+        let lists = Lists { tasks: self.tasks_of(&run, &scope).await?, ..known };
         let time = opening.map_or(run.created_at, |message| message.created_at);
         let frame = self.frame(&scope, lists, time);
         if let Some(part) = self.to_summarise(&run, &frame, &conversation).await? {

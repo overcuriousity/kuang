@@ -424,6 +424,8 @@ async fn every_reference_names_a_table_that_is_there() {
         ("early_reactions", "received_id", "received"),
         ("effects", "run_id", "runs"),
         ("evidence", "step_id", "steps"),
+        ("expected", "forecast_id", "forecasts"),
+        ("expected", "run_id", "runs"),
         ("files", "message_id", "messages"),
         ("follows_open_run", "message_id", "messages"),
         ("forecast_days", "forecast_id", "forecasts"),

@@ -5,7 +5,9 @@
 //! whose turn it is, the request, and saving what came of it.
 
 pub mod association;
+pub mod forecasts;
 pub mod material;
+pub mod prediction;
 pub mod recipes;
 pub mod schema;
 
@@ -19,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 
+use self::forecasts::Said;
 use self::recipes::Recipe;
 use crate::error::Error;
 use crate::evolution::odds::Random;
@@ -32,7 +35,6 @@ use crate::tools::redact::Redactor;
 /// For five sentences with what they are made from.
 const MAX_TOKENS: u32 = 1024;
 const TOO_LONG: &str = "What a dream is made from does not fit the model. Check context_size of its backend.";
-const NO_PHASES: &str = "Kuang did not dream, because memory is off.";
 const NO_REQUESTS: &str = "Kuang did not dream, because app.evolution.dream_requests is 0.";
 const NO_RECIPES: &str = "Kuang did not dream, because no recipe is in use.";
 /// For a run, or because the server was stopped.
@@ -74,6 +76,8 @@ pub struct Material {
     pub memories: Vec<i64>,
     /// What they say, in the same order.
     pub texts: Vec<String>,
+    /// What the owner has written, the oldest first. Only for predictions, which are made of when that was.
+    pub said: Vec<Said>,
     /// Something in it is marked as from outside. Then all that is made of it has the mark, and also if this is not set but
     /// one of the memories has it.
     pub outside: bool,
@@ -211,9 +215,6 @@ impl Dreams {
     pub(crate) async fn next(&self, night: &str, now: OffsetDateTime) -> Result<Went, Error> {
         let DreamParts { store, phases, requests, .. } = &self.parts;
         let over = |why: &str| Ok(Went::Over(Some(why.to_owned())));
-        if phases.is_empty() {
-            return over(NO_PHASES);
-        }
         if *requests == 0 {
             return over(NO_REQUESTS);
         }
@@ -309,15 +310,22 @@ impl Dreams {
             }
         };
         let written = object.map(|answer| phase.read(&answer, material)).unwrap_or_default();
-        let written = self.new_ones(written, prompt, recipe.settings.most).await?;
+        let written = self.new_ones(written, prompt, recipe.settings.most, now).await?;
         let saved = store.save_dream(of, &backend, usage, &written, now).await?;
         tracing::info!(night, recipe = recipe.id, saved, "Kuang has dreamt");
         Ok(Went::Dreamt)
     }
 
     /// At most so many of these, without what can be no memory, what the prompt has as an example, and what nearly equals a
-    /// memory, in whatever state that is, or an earlier one of these.
-    async fn new_ones(&self, written: Vec<Written>, prompt: &str, most: u32) -> Result<Vec<Written>, Error> {
+    /// memory, in whatever state that is, or an earlier one of these. Nor is anything expected twice, or soon after it was
+    /// dropped.
+    async fn new_ones(
+        &self,
+        written: Vec<Written>,
+        prompt: &str,
+        most: u32,
+        now: OffsetDateTime,
+    ) -> Result<Vec<Written>, Error> {
         // Reading the JSON can have uncovered a secret that was written with escapes.
         let clean = |text: &str| self.parts.redactor.clean_hidden(text);
         let mut written: Vec<Written> = written.into_iter().filter_map(|of| fit(of, prompt, clean)).collect();
@@ -334,6 +342,15 @@ impl Dreams {
             let mut repeated = repeated.into_iter();
             written.retain(|written| matches!(written, Written::Forecast(_)) || repeated.next() == Some(false));
         }
+        if written.iter().any(|written| matches!(written, Written::Forecast(_))) {
+            let mut known = self.parts.store.known_forms(now).await?;
+            written.retain(|written| {
+                let Written::Forecast(form) = written else { return true };
+                let is_new = !known.iter().any(|known| known.is_same(form));
+                known.push(form.clone());
+                is_new
+            });
+        }
         written.truncate(most as usize);
         Ok(written)
     }
@@ -344,13 +361,16 @@ fn unless_too_often(away: u32, error: Error) -> Result<Went, Error> {
     if away < DREAM_AWAY { Err(error) } else { Ok(Went::Away(AWAY.to_owned())) }
 }
 
-/// What can be a memory at all.
+/// What can be a memory, or be said in a prompt, at all.
 fn fit(written: Written, prompt: &str, clean: impl Fn(&str) -> String) -> Option<Written> {
     match written {
         Written::Memory { text, from, outside } => {
             let text = valid::memory(&clean(&text)).ok()?;
             (!is_an_example(prompt, &text)).then_some(Written::Memory { text, from, outside })
         }
-        forecast @ Written::Forecast(_) => Some(forecast),
+        Written::Forecast(form) => {
+            let text = valid::memory(&clean(&form.text)).ok()?;
+            (!is_an_example(prompt, &text)).then_some(Written::Forecast(Form { text, ..form }))
+        }
     }
 }

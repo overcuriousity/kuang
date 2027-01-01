@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 
 use serde::Serialize;
 
-use super::odds::{Counts, Rates, at_least, below, line_seen};
+use super::odds::{Counts, Rates, at_least, below, better, line_seen};
 
 /// What a loop does, as it is saved too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
@@ -195,6 +195,69 @@ pub const DREAM_NIGHTS: i32 = 7;
 
 /// After so many tries in a row in which no model was there, a night has no more dreams.
 pub const DREAM_AWAY: u32 = 3;
+
+/// A day is compared with what the owner did at the other times of so many days before it. Also how long nothing is expected
+/// again that was dropped.
+pub const FORECAST_DAYS: u32 = 60;
+
+/// With fewer other times there is nothing to compare.
+pub const FORECAST_OTHERS: u32 = 4;
+
+/// After fewer checks nothing is decided about a prediction.
+pub const FORECAST_FEWEST: u32 = 10;
+
+/// How certain it must be that a prediction does better than its base rate before it gets into prompts...
+pub const FORECAST_KEPT: f64 = 0.95;
+
+/// ...and that it may, or it is dropped.
+pub const FORECAST_DROPPED: f64 = 0.8;
+
+/// So many of its newest checks decide whether one that is kept stays. With 20, every second one that is only somewhat better
+/// than its base rate would be lost within a year (`tests/forecasts.rs`).
+pub const FORECAST_NEWEST: u32 = 30;
+
+/// How many of its newest checks are looked at after this one, if it is time for that. One that is not kept yet is looked at
+/// after 10 checks, 20, 40 and so on: after each check, more than one in ten without any worth would be kept within a year. One
+/// that is kept is looked at after each 10.
+pub fn forecast_look(checks: u32, is_kept: bool) -> Option<u32> {
+    let times = checks / FORECAST_FEWEST;
+    let is_time = times > 0 && checks.is_multiple_of(FORECAST_FEWEST) && (is_kept || times.is_power_of_two());
+    is_time.then(|| if is_kept { checks.min(FORECAST_NEWEST) } else { checks })
+}
+
+/// One day for which a prediction was checked, with what the owner did at the other times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checked {
+    pub hit: bool,
+    pub others_hit: u32,
+    pub others: u32,
+}
+
+/// What becomes of a prediction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Outlook {
+    pub certainty: f64,
+    pub is_kept: bool,
+    pub is_dropped: bool,
+}
+
+/// What these checks, the oldest first, say of a prediction. Nothing if it is not time to look, or there are too few.
+pub fn outlook(checks: &[Checked], is_kept: bool) -> Option<Outlook> {
+    let look = forecast_look(u32::try_from(checks.len()).ok()?, is_kept)?;
+    let newest = &checks[checks.len().saturating_sub(look as usize)..];
+    let hits = f64::from(u32::try_from(newest.iter().filter(|check| check.hit).count()).ok()?);
+    // The other times of one day are mostly those of the day before, so they count once and not for each.
+    let mean = |of: fn(&Checked) -> f64| newest.iter().map(of).sum::<f64>() / f64::from(look);
+    let rate = mean(|check| f64::from(check.others_hit) / f64::from(check.others.max(1)));
+    let others = mean(|check| f64::from(check.others));
+    let base = Counts { good: rate * others, bad: (1.0 - rate) * others };
+    let certainty = better(base, Counts { good: hits, bad: f64::from(look) - hits });
+    Some(Outlook {
+        certainty,
+        is_kept: certainty >= FORECAST_KEPT || is_kept && certainty >= FORECAST_DROPPED,
+        is_dropped: certainty < FORECAST_DROPPED,
+    })
+}
 
 /// Between these the numbers of a recipe lie.
 pub const DREAM_SEEDS: RangeInclusive<u32> = 4..=12;

@@ -604,7 +604,7 @@ impl Service {
         self.change_made(Kind::Skill, skill.id, before).await
     }
 
-    /// What the prompt of the run was given of memories and skills.
+    /// What the prompt of the run was given of memories, skills and predictions.
     pub async fn given_to(&self, user: &User, run: i64) -> Result<Given, Error> {
         self.check_owner(user)?;
         self.parts.store.owned_run(user.id, run).await?;

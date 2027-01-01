@@ -504,9 +504,17 @@ pub(super) async fn forecast_standing(db: &mut SqliteConnection, id: i64) -> Res
 }
 
 /// Only for `record`.
-pub(super) async fn set_forecast_standing(db: &mut SqliteConnection, id: i64, standing: &Value) -> Result<(), Error> {
+pub(super) async fn set_forecast_standing(
+    db: &mut SqliteConnection,
+    id: i64,
+    standing: &Value,
+    now: OffsetDateTime,
+) -> Result<(), Error> {
     let state: ForecastState = read(standing)?;
-    sqlx::query!("UPDATE forecasts SET state = ? WHERE id = ?", state, id).execute(db).await?;
+    let dropped_at = (state == ForecastState::Dropped).then_some(now);
+    sqlx::query!("UPDATE forecasts SET state = ?, dropped_at = ? WHERE id = ?", state, dropped_at, id)
+        .execute(db)
+        .await?;
     Ok(())
 }
 

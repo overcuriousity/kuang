@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO forecast_days (forecast_id, day, hit, others_hit, others) VALUES (?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "64f6d05d65115f8ec4152a154d8407f6b0dccdfc0ec52df1bf8aa4adc0f25903"
+}

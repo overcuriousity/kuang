@@ -184,7 +184,7 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
             Kind::Source => sources::set_standing(db, *item, after, now).await?,
             Kind::Threshold => judges::set_standing(db, *item, after, now).await?,
             Kind::Recipe => dreams::set_recipe_standing(db, *item, after).await?,
-            Kind::Forecast => dreams::set_forecast_standing(db, *item, after).await?,
+            Kind::Forecast => dreams::set_forecast_standing(db, *item, after, now).await?,
         }
         let (before, after) = (before.as_ref().map(Json), Json(after));
         sqlx::query!(

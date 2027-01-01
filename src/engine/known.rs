@@ -2,8 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 
+use jiff::civil::Date;
+use time::OffsetDateTime;
+
+use crate::dream::forecasts::coming;
 use crate::engine::advance::{Engine, EngineParts};
-use crate::engine::prompt::{MemoryList, SkillList};
+use crate::engine::prompt::{ForecastList, Lists, MemoryList, SkillList};
 use crate::engine::scope::Scope;
 use crate::error::Error;
 use crate::evolution::odds::Counts;
@@ -12,7 +16,7 @@ use crate::memory::valid::{FEWEST_CHARS, own_words};
 use crate::store::changes::Kind;
 use crate::store::memories::{Memory, MemoryFilter, MemoryState};
 use crate::store::skills::{Skill, SkillFilter};
-use crate::store::{Run, RunKind};
+use crate::store::{Forecast, ForecastState, Run, RunKind};
 use crate::tools::defs::{RECALL, SKILL};
 
 /// Of the context of the model: what is left has to hold the conversation, and `fit` cannot shorten memories.
@@ -23,6 +27,8 @@ pub(crate) const PART_FOR_SKILLS: u32 = 20;
 const FURTHER: u32 = 100;
 /// How many dreams a prompt has at most, without those that have proved useful. They are guesses, and could fill it.
 const MOST_GUESSES: usize = 3;
+/// How many predictions a prompt has at most.
+const MOST_EXPECTED: usize = 3;
 
 impl Engine {
     /// They are the owner's, and a worker is told what it needs. One that reads pages is better off without the rest.
@@ -35,19 +41,26 @@ impl Engine {
         self.parts.skills.enabled && self.parts.path.may_use(scope, SKILL)
     }
 
-    /// The memories and skills that the prompt of the run was given at its start. One that is no longer active is gone at
-    /// once.
-    pub(super) async fn known_in(
-        &self,
-        run: &Run,
-        scope: &Scope,
-    ) -> Result<(Option<MemoryList>, Option<SkillList>), Error> {
-        let store = &self.parts.store;
+    /// For those whom they are about, as memories are. They need no memory to be made, and so none to be shown.
+    fn lists_forecasts(&self, scope: &Scope) -> bool {
+        let evolution = &self.parts.evolution;
+        evolution.enabled && evolution.dreams && scope.owner && scope.kind != RunKind::Worker
+    }
+
+    /// The memories, skills and predictions that the prompt of the run was given at its start, without its tasks. One that is
+    /// no longer active is gone at once.
+    pub(super) async fn known_in(&self, run: &Run, scope: &Scope) -> Result<Lists, Error> {
+        let EngineParts { store, timezone, .. } = &self.parts;
         let (of_memories, of_skills) = (self.lists_memories(scope), self.lists_skills(scope));
-        if (of_memories || of_skills) && !store.has_looked_up(run.id).await? {
+        let of_forecasts = self.lists_forecasts(scope);
+        if (of_memories || of_skills || of_forecasts) && !store.has_looked_up(run.id).await? {
             let subject = Wanted::new(self.subject(run, scope).await?);
             let memories = if of_memories { self.memories_about(&subject, run, scope).await? } else { Vec::new() };
             let skills = if of_skills { self.skills_about(&subject, run, scope).await? } else { Vec::new() };
+            // Before the other one, which says that all is decided.
+            if of_forecasts {
+                store.expect(run.id, &self.coming_at(run.created_at).await?).await?;
+            }
             store.look_up(run.id, &memories, &skills, self.parts.leave_out).await?;
         }
         let memories = if of_memories { store.shown_memories(run.id).await? } else { Vec::new() };
@@ -72,7 +85,24 @@ impl Engine {
                 skills = Some(SkillList::incomplete(skills));
             }
         }
-        Ok((memories, skills))
+        let expected = if of_forecasts { store.expected_by(run.id).await? } else { Vec::new() };
+        Ok(Lists { memories, skills, tasks: None, expected: ForecastList::new(&expected, run.created_at, timezone) })
+    }
+
+    async fn coming_at(&self, now: OffsetDateTime) -> Result<Vec<(Forecast, Date)>, Error> {
+        let mut kept = self.parts.store.open_forecasts().await?;
+        kept.retain(|forecast| forecast.state == ForecastState::Kept);
+        Ok(coming(kept, now, &self.parts.timezone, MOST_EXPECTED))
+    }
+
+    /// As [`Engine::expected_memories`], for a request that is made now.
+    pub(super) async fn expected_forecasts(&self, scope: &Scope) -> Result<Option<ForecastList>, Error> {
+        if !self.lists_forecasts(scope) {
+            return Ok(None);
+        }
+        let now = OffsetDateTime::now_utc();
+        let coming: Vec<_> = self.coming_at(now).await?.into_iter().map(|(of, day)| (of.form, day)).collect();
+        Ok(ForecastList::new(&coming, now, &self.parts.timezone))
     }
 
     /// What the prompt has to do with: the objective of a worker, or what the user wrote last. In a run that a report has
@@ -340,8 +370,6 @@ impl<T> Choice<T> {
 
 #[cfg(test)]
 mod tests {
-    use time::OffsetDateTime;
-
     use super::*;
     use crate::store::memories::Source;
 

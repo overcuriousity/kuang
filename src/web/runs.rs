@@ -50,17 +50,19 @@ struct RunPage {
     steps: Vec<StepView>,
 }
 
-/// What the prompt had of memories and skills.
+/// What the prompt had of memories, skills and predictions.
 struct GivenView {
     /// Such as `1 memory and 2 skills`.
     count: String,
     /// The number and the text of each, where it stands, and what is to be said of it.
     memories: Vec<(i64, Html, String, Vec<&'static str>)>,
     skills: Vec<(String, u32, Vec<&'static str>)>,
+    /// The day, and what was expected on it.
+    expected: Vec<(String, Html)>,
 }
 
 impl GivenView {
-    /// Nothing when there was neither.
+    /// Nothing when there was none of these.
     fn new(given: Given, traces: &Traces) -> Option<Self> {
         let of_memory = |id: i64| traces.memories.iter().find(|trace| trace.id == id);
         let memories = given.memories.into_iter().map(|memory| {
@@ -75,7 +77,8 @@ impl GivenView {
         let skills = shown.map(|trace| {
             (trace.name.clone(), trace.version, marks(trace.read.then_some("Read"), trace.misled, trace.outside))
         });
-        Self::of(memories.collect(), skills.collect())
+        let expected = given.expected.into_iter().map(|(form, day)| (day.to_string(), visible(&form.text)));
+        Self::of(memories.collect(), skills.collect(), expected.collect())
     }
 
     /// What was left out of the prompt by chance.
@@ -86,21 +89,34 @@ impl GivenView {
         });
         let skills = traces.skills.iter().filter(|trace| trace.withheld && !trace.read);
         let skills = skills.map(|trace| (trace.name.clone(), trace.version, marks(None, false, trace.outside)));
-        Self::of(memories.collect(), skills.collect())
+        Self::of(memories.collect(), skills.collect(), Vec::new())
     }
 
     fn of(
         memories: Vec<(i64, Html, String, Vec<&'static str>)>,
         skills: Vec<(String, u32, Vec<&'static str>)>,
+        expected: Vec<(String, Html)>,
     ) -> Option<Self> {
         let some = |count: usize, one: &str, many: &str| match count {
             0 => None,
             1 => Some(format!("1 {one}")),
             count => Some(format!("{count} {many}")),
         };
-        let counts = [some(memories.len(), "memory", "memories"), some(skills.len(), "skill", "skills")];
+        let counts = [
+            some(memories.len(), "memory", "memories"),
+            some(skills.len(), "skill", "skills"),
+            some(expected.len(), "prediction", "predictions"),
+        ];
         let counts: Vec<String> = counts.into_iter().flatten().collect();
-        (!counts.is_empty()).then(|| Self { count: counts.join(" and "), memories, skills })
+        (!counts.is_empty()).then(|| Self { count: listed(&counts), memories, skills, expected })
+    }
+}
+
+/// Such as `one, two and three`.
+fn listed(parts: &[String]) -> String {
+    match parts {
+        [before @ .., last] if !before.is_empty() => format!("{} and {last}", before.join(", ")),
+        _ => parts.concat(),
     }
 }
 
