@@ -11,6 +11,7 @@ use crate::error::Error;
 use crate::llm::LlmError;
 use crate::memory::asking::Asker;
 
+pub mod dreams;
 pub mod judges;
 pub mod memories;
 pub mod skills;

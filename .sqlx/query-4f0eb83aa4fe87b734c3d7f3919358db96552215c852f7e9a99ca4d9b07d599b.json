@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM recipes r CROSS JOIN dreams d INDEXED BY dreams_answered ON d.recipe_id = r.id\n                              WHERE r.phase = ? AND r.id <> ? AND NOT d.is_away AND d.id > ? AND d.status = 'done')\n                 AS \"is!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4f0eb83aa4fe87b734c3d7f3919358db96552215c852f7e9a99ca4d9b07d599b"
+}

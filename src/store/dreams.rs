@@ -112,9 +112,9 @@ impl Store {
         let rows = sqlx::query!(
             r#"SELECT r.id AS "id!", r.phase AS "phase: PhaseName", r.settings AS "settings: Json<RecipeSettings>", r.prompt,
                       r.parent, r.why,
-                      (SELECT COUNT(*) FROM dreams d JOIN dreamt w ON w.dream_id = d.id
+                      (SELECT COUNT(*) FROM dreams d JOIN judged_dreamt w ON w.dream_id = d.id
                        WHERE d.recipe_id = r.id AND w.useful = 1) AS "useful!: u32",
-                      (SELECT COUNT(*) FROM dreams d JOIN dreamt w ON w.dream_id = d.id
+                      (SELECT COUNT(*) FROM dreams d JOIN judged_dreamt w ON w.dream_id = d.id
                        WHERE d.recipe_id = r.id AND w.useful = 0) AS "useless!: u32"
                FROM recipes r
                WHERE r.state = 'active' AND r.phase IN (SELECT value FROM json_each(?)) ORDER BY r.id"#,

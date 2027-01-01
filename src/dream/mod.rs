@@ -138,6 +138,10 @@ impl Registered {
     pub fn new(phase: impl Phase + 'static, prompt: impl Into<String>) -> Self {
         Self { phase: Arc::new(phase), prompt: prompt.into() }
     }
+
+    pub(crate) fn prompt(&self) -> (PhaseName, String) {
+        (self.phase.name(), self.prompt.clone())
+    }
 }
 
 /// Something that a dream has written.

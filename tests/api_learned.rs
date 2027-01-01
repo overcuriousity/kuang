@@ -496,7 +496,7 @@ async fn loops_are_for_the_owner_and_all_from_one_run_can_be_taken_back() {
     let (a, _server, token) = api_app().await;
     let list = at(&a, &token, "/loops").await;
     let names: Vec<&str> = list["loops"].as_array().unwrap().iter().map(|one| one["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["memories", "sources", "skills", "tasks", "judges"]);
+    assert_eq!(names, ["memories", "sources", "skills", "tasks", "judges", "dreams"]);
     assert_eq!((&list["loops"][0]["value"], &list["cases"]["count"]), (&Value::Null, &json!(0)));
     assert_eq!((&list["left_out"][0]["name"], &list["left_out"][0]["without"]), (&json!("memories"), &json!(0)));
     let path = "/loops/undo";

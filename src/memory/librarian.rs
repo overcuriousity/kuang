@@ -30,6 +30,7 @@ use crate::error::Error;
 use crate::evolution::cases::{CaseParts, Cases};
 use crate::evolution::causes::{CauseParts, Causes};
 use crate::evolution::effects::{EffectParts, Effects};
+use crate::evolution::loops::dreams::{Dreaming, DreamingParts};
 use crate::evolution::loops::judges::{AFTER_START, Judges, JudgesParts};
 use crate::evolution::loops::memories::{Memories, Sources};
 use crate::evolution::loops::skills::{Skills, SkillsParts};
@@ -301,6 +302,15 @@ pub(crate) fn jobs(parts: &ServiceParts, is_behind: IsBehind) -> Vec<Box<dyn Any
         })));
     }
     if settings.dreams() {
+        let dreaming = DreamingParts {
+            store: store.clone(),
+            backends: parts.remembering.clone(),
+            prompt: parts.prompts.dream_rewrite.clone(),
+            redactor: parts.redactor.clone(),
+            phases: phases(parts).iter().map(Registered::prompt).collect(),
+            timezone: settings.timezone.clone(),
+            seed: String::new(),
+        };
         let parts = ForecastParts {
             store: store.clone(),
             owner: settings.owner.trim().to_owned(),
@@ -309,6 +319,8 @@ pub(crate) fn jobs(parts: &ServiceParts, is_behind: IsBehind) -> Vec<Box<dyn Any
             is_behind,
         };
         jobs.push(boxed(Forecasts::new(parts, OffsetDateTime::now_utc())));
+        // Before the night, so that it draws by what is known.
+        jobs.push(boxed(Dreaming::new(dreaming)));
     }
     // Last, so that nothing goes that one of the others was still about to take up.
     if settings.evolution.housekeeping {

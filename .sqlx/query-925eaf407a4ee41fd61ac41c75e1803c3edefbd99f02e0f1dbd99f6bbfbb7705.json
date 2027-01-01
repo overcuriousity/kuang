@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT (SELECT COALESCE(MAX(id), 0) FROM dreams) AS \"newest!: i64\",\n                      (SELECT COUNT(*) FROM dreamt WHERE judged_at IS NOT NULL) AS \"judged!: i64\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "newest!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "judged!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "925eaf407a4ee41fd61ac41c75e1803c3edefbd99f02e0f1dbd99f6bbfbb7705"
+}

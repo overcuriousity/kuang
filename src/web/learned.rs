@@ -246,6 +246,7 @@ fn done_by(change: &Change) -> &'static str {
         (What::Rejected, Area::Tasks) => "Paused",
         (What::Approved, Area::Dreams) => "Expected from now on",
         (What::Rejected, Area::Dreams) => "No longer expected",
+        (What::Added, Area::Dreams) if change.by == Source::Regulator => "Replaced",
         (What::Edited, Area::Tasks) => "Rewritten",
         (What::Rejected, Area::Skills) if change.by == Source::Regulator => "Suspended",
         (What::Added | What::Edited, Area::Skills) if change.by == Source::Regulator => "Rewritten",

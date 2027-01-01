@@ -86,7 +86,7 @@ async fn killed_while_held(
 }
 
 /// What there must never be, whenever the server is killed.
-const HALF_DONE: [(&str, &str); 9] = [
+const HALF_DONE: [(&str, &str); 10] = [
     (
         "a run whose verdict is not that of the highest source",
         "SELECT 'run ' || id FROM runs r WHERE (verdict, verdict_source) IS NOT (
@@ -139,6 +139,15 @@ const HALF_DONE: [(&str, &str); 9] = [
            SELECT measured ->> 'steps' FROM acts WHERE loop = 'sources' AND item = s.id ORDER BY id DESC LIMIT 1), 0)
            OR steps <> COALESCE((SELECT after ->> 'steps' FROM changed WHERE kind = 'source' AND item = s.id
                                  ORDER BY change_id DESC LIMIT 1), 0)",
+    ),
+    (
+        "a recipe that came without the other one going, or a dream that is retired and not judged, or the reverse",
+        "SELECT 'phase ' || phase FROM recipes GROUP BY phase HAVING SUM(state = 'active') <> 3
+         UNION ALL SELECT 'recipe ' || id FROM recipes r WHERE parent IS NOT NULL AND NOT EXISTS (
+           SELECT 1 FROM acts WHERE loop = 'dreams' AND act = 'replace' AND item = r.id)
+         UNION ALL SELECT 'memory ' || id FROM memories m JOIN dreamt w ON w.kind = 'memory' AND w.item = m.id
+         WHERE (m.state = 'deleted') <> (w.useful IS 0)
+           OR (m.state = 'deleted') <> (SELECT COUNT(*) FROM acts WHERE loop = 'dreams' AND act = 'retire' AND item = m.id)",
     ),
     (
         "a message about the loops of which it is not noted how far it goes, or the reverse",
@@ -434,6 +443,92 @@ async fn killed_while_acting(place: Place) {
 #[tokio::test]
 async fn a_step_of_a_source_is_taken_once_and_told_once() {
     futures_util::stream::iter(ACTED).map(killed_while_acting).buffer_unordered(ABREAST).collect::<Vec<()>>().await;
+}
+
+/// A dream that nothing has used for long enough, and results by which the first recipe is worse than the second.
+async fn dreamt(server: &Server) {
+    let pool = database(&server.file(), false).await;
+    let store = Store::new(pool.clone());
+    let now = OffsetDateTime::now_utc();
+    let day = Duration::from_secs(24 * 60 * 60);
+    let user = numbers(&pool, "SELECT id FROM oc_users").await[0];
+    let thread = store.thread(user, Some("home"), Origin::Web).await.unwrap().id;
+    let other = put(&store, "The user has a boat.", Source::Harvest).await;
+    let dream = support::dream_in(&store, &pool, "The user rows before work.", &[], now - 40 * day).await;
+    for ago in 1..=35 {
+        let at = now - ago * day;
+        let sql =
+            "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (?1, 'chat', 'done', ?2, ?2)";
+        let run = sqlx::query(sql).bind(thread).bind(at).execute(&pool).await.unwrap().last_insert_rowid();
+        for memory in [other, dream] {
+            let sql =
+                "INSERT INTO effects (run_id, kind, item, relied, misled, judge) VALUES (?, 'memory', ?, 0, 0, 'm w')";
+            sqlx::query(sql).bind(run).bind(memory).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO asked_runs (topic, run_id, done) VALUES ('used', ?, 1)")
+            .bind(run)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sql = "INSERT INTO dream_nights (night, drawn) VALUES (?, '[]')";
+        sqlx::query(sql).bind(at.date().to_string()).execute(&pool).await.unwrap();
+    }
+    for at in 0..40 {
+        let (recipe, is_useful) = (1 + at % 2, at % 2 == 1);
+        let sql =
+            "INSERT INTO dreams (id, recipe_id, night, status, created_at) VALUES (?, ?, '2026-01-01', 'done', ?)";
+        // Before the one that is still open.
+        let query = sqlx::query(sql).bind(at - 100).bind(recipe).bind(now - 50 * day);
+        query.execute(&pool).await.unwrap();
+        let sql = "INSERT INTO dreamt (dream_id, kind, item, useful, judged_at) VALUES (?1, 'experiment', ?1, ?2, ?3)";
+        sqlx::query(sql).bind(at - 100).bind(is_useful).bind(now - day).execute(&pool).await.unwrap();
+    }
+    sqlx::query("UPDATE asked_runs SET done = 1").execute(&pool).await.unwrap();
+    pool.close().await;
+}
+
+const DREAMT: [Place; 7] = [
+    ("UPDATE OF state ON memories", "NEW.state = 'deleted'"),
+    ("INSERT ON changed", "NEW.kind = 'memory' AND NEW.after ->> 'state' = 'deleted'"),
+    ("UPDATE OF judged_at ON dreamt", "1"),
+    ("INSERT ON recipes", "NEW.parent IS NOT NULL"),
+    ("UPDATE OF state ON recipes", "NEW.state = 'replaced'"),
+    ("INSERT ON changed", "NEW.kind = 'recipe'"),
+    ("INSERT ON acts", "NEW.loop = 'dreams' AND NEW.act = 'replace'"),
+];
+
+async fn killed_while_dreaming(place: Place) {
+    let about = format!("{place:?}");
+    let model = ModelServer::start().await;
+    // No other words for a task, so a number moves.
+    model.follow(|_| (Duration::from_millis(10), Reply::Text(json!({"text": ""}).to_string())));
+    let server = Server::with(&model, &quiet("answers = false\n")).await;
+    dreamt(&server).await;
+    let done = "SELECT COUNT(*) = 2 FROM acts WHERE loop = 'dreams'";
+    let pool = killed_in(&server, place, server.until(done)).await;
+    assert_whole(&pool, &about).await;
+    pool.close().await;
+
+    let mut last = server.start().await;
+    server.until(done).await;
+    // Time for something to be done a second time.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    last.kill().unwrap();
+    last.wait().unwrap();
+    let pool = database(&server.file(), false).await;
+    assert_whole(&pool, &about).await;
+    assert_at_rest(&pool, &about).await;
+    assert_eq!(texts(&pool, "SELECT act FROM acts ORDER BY act").await, ["replace", "retire"], "{about}");
+    let recipes = "SELECT id || ' ' || parent FROM recipes WHERE parent IS NOT NULL";
+    assert_eq!(texts(&pool, recipes).await, ["10 2"], "{about}");
+    assert_eq!(numbers(&pool, "SELECT id FROM recipes WHERE state = 'replaced'").await, [1], "{about}");
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn a_dream_is_judged_and_a_recipe_replaced_whole_or_not_at_all() {
+    let killed = futures_util::stream::iter(DREAMT).map(killed_while_dreaming);
+    killed.buffer_unordered(ABREAST).collect::<Vec<()>>().await;
 }
 
 const READ: &str = "Read gate.txt and the page, and write down what they say.";

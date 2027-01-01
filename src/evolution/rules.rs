@@ -272,6 +272,51 @@ pub fn outlook(checks: &[Checked], is_kept: bool) -> Option<Outlook> {
     Some(Outlook { certainty, is_kept: stays, is_dropped: certainty < FORECAST_DROPPED || !stays && is_over })
 }
 
+/// The weakest recipe of a phase is replaced once so many more results of the phase are known than at the last time...
+pub const DREAM_JUDGED: u32 = 20;
+
+/// ...if it and the best one have so many each...
+pub const DREAM_FEWEST: u32 = 5;
+
+/// ...and if it is so certain that the best one is better. Three recipes that are equally good are looked at after each new
+/// result, and with this about one of them is replaced in a year (`tests/loop_dreams.rs`).
+pub const DREAM_CERTAINTY: f64 = 0.98;
+
+/// A recipe is replaced at once after so many answers in a row of which nothing could be saved.
+pub const DREAM_UNUSABLE: u32 = 10;
+
+/// After so many days without use, a memory that was dreamt is retired.
+pub const DREAM_UNUSED: u32 = 28;
+
+/// A recipe that is to be replaced by a copy of the best one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Weakest {
+    pub place: usize,
+    pub best: usize,
+    /// That the best one is better.
+    pub certainty: f64,
+}
+
+/// Which share of what a recipe writes is of use, as it is assumed before anything is known, and moved by what is.
+pub fn dream_mean(Counts { good, bad }: Counts) -> f64 {
+    let (useful, useless) = (f64::from(DREAM_BEFORE.0), f64::from(DREAM_BEFORE.1));
+    (useful + good) / (useful + useless + good + bad)
+}
+
+/// By the results of the recipes of a phase, of which so many are `new` since the last replacement. Nothing if they do not say
+/// enough.
+pub fn weakest(recipes: &[Counts], new: u32) -> Option<Weakest> {
+    if new < DREAM_JUDGED {
+        return None;
+    }
+    let known = recipes.iter().enumerate().filter(|(_, of)| of.good + of.bad >= f64::from(DREAM_FEWEST));
+    let by_mean = |(_, a): &(usize, &Counts), (_, b): &(usize, &Counts)| dream_mean(**a).total_cmp(&dream_mean(**b));
+    let (best, of_best) = known.clone().max_by(by_mean)?;
+    let (place, of_weakest) = known.min_by(by_mean)?;
+    let certainty = better(*of_weakest, *of_best);
+    (place != best && certainty >= DREAM_CERTAINTY).then_some(Weakest { place, best, certainty })
+}
+
 /// Between these the numbers of a recipe lie.
 pub const DREAM_SEEDS: RangeInclusive<u32> = 4..=12;
 pub const DREAM_LOW: RangeInclusive<f64> = 0.0..=0.9;

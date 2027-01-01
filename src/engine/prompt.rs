@@ -82,6 +82,8 @@ pub struct Prompts {
     pub dream_schema: String,
     /// The same for those that find out when the owner writes.
     pub dream_prediction: String,
+    /// For the loop that gives a recipe another task. The whole system prompt.
+    pub dream_rewrite: String,
     /// By the tool whose calls they are for.
     translations: Vec<(&'static str, String)>,
     seeds: Vec<(&'static str, String)>,
@@ -124,6 +126,7 @@ impl Prompts {
         let task_rewrite = read(&dir.join("task_rewrite.txt"), include_str!("../../prompts/task_rewrite.txt"))?;
         let revise = read(&dir.join("revise.txt"), include_str!("../../prompts/revise.txt"))?;
         let case = read(&dir.join("case.txt"), include_str!("../../prompts/case.txt"))?;
+        let dream_rewrite = read(&dir.join("dream_rewrite.txt"), include_str!("../../prompts/dream_rewrite.txt"))?;
         let dream = |name: &str, built_in: &str| {
             template(&dir.join("dream").join(name), built_in, &[(FORMAT, "the form of the answer begins")])
         };
@@ -166,6 +169,7 @@ impl Prompts {
             dream_association,
             dream_schema,
             dream_prediction,
+            dream_rewrite,
             translations,
             seeds,
         })

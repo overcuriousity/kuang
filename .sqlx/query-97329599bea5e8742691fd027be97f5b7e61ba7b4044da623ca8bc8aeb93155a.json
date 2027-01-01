@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH part AS (SELECT * FROM dreamt WHERE kind = 'memory' AND item IN (SELECT value FROM json_each(?2)))\n         INSERT INTO dreamt (dream_id, kind, item, useful, judged_at)\n         SELECT dream_id, kind, ?1, (SELECT MAX(useful) FROM part WHERE useful = 1),\n                (SELECT MAX(judged_at) FROM part WHERE useful = 1)\n         FROM part ORDER BY dream_id LIMIT 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "97329599bea5e8742691fd027be97f5b7e61ba7b4044da623ca8bc8aeb93155a"
+}

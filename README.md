@@ -99,6 +99,8 @@ At night, when all else is done, the model of `app.roles.memory` is given some o
 
 Kuang also looks for when you write, and about what, such as invoices on Friday afternoons. Code counts your own messages by weekday, hour and word, and the model gets these counts and no message. What it then expects is checked on each day on which you write, without a model. It gets into the prompt only once it is at least 97% certain that it comes true more often than the same happens at other times at which you write, which takes 10 checks or more, and it goes when that is no longer so. What you write within an hour after a reminder or a report in the same chat does not count. A prompt has at most three of these for the next hours, each with "expected, not certain", and the page of a run shows them. An answer can then offer to prepare for it, but no run is started for it.
 
+Kuang finds out which of its guesses were worth something: a memory when an answer that went well relied on it, a prediction when it holds. A dreamt memory that no answer has relied on in 28 days on which you used Kuang is retired, which you can undo. Kuang dreams in several ways, called recipes. Those that bring more of use get more of the requests, and once it is nearly certain that one is worse, it gives way to a changed copy of the best. The Loops page shows that, and there you can undo it.
+
 Memories take at least 10 others to be made from, and predictions messages on 7 days. Up to 12 requests are made in a night, and answers and workers go first. `kuang night` does it at once.
 
 ```toml

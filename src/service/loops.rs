@@ -14,7 +14,8 @@ use crate::engine::prompt::shown;
 use crate::error::Error;
 use crate::evolution::night::in_words;
 use crate::evolution::rules::{
-    JUDGE_FEWEST, LEFT_OUT_FEWEST, MEMORY_HARMS, SKILL_FAILS, SOURCE_DAYS, SOURCE_FEWEST, TASK_MISSED_IN_A_ROW,
+    Act, DREAM_JUDGED, JUDGE_FEWEST, LEFT_OUT_FEWEST, MEMORY_HARMS, SKILL_FAILS, SOURCE_DAYS, SOURCE_FEWEST,
+    TASK_MISSED_IN_A_ROW,
 };
 use crate::evolution::told::{question_in_words, short, told};
 use crate::store::Question;
@@ -44,7 +45,7 @@ pub struct Loops {
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct LoopView {
-    /// `memories`, `sources`, `skills`, `tasks` or `judges`.
+    /// `memories`, `sources`, `skills`, `tasks`, `judges` or `dreams`.
     pub name: &'static str,
     /// The name in words.
     pub title: &'static str,
@@ -242,6 +243,7 @@ impl LoopView {
             Loop::Skills => ("skills", "Skills", "Succeed more often than they fail"),
             Loop::Tasks => ("tasks", "Tasks", "Each run reaches its aim"),
             Loop::Judges => ("judges", "Judges", "Decide as you would"),
+            Loop::Dreams => ("dreams", "Dreams", "Dream more of what turns out to be of use"),
         };
         Self { name, title, goal, value: None, observations: 0, measured: Vec::new(), last: None }
     }
@@ -310,6 +312,14 @@ impl Service {
             "It begins once you rate an answer with /good or /bad, or mark a check.",
             self.last_act(Loop::Judges).await?,
         );
+        let dreams = LoopView::of(
+            Loop::Dreams,
+            store.useful_dreams(since).await?,
+            DREAM_JUDGED,
+            ["dream", "turned out to be of use."],
+            "It begins once an answer has relied on a dream, or a prediction was checked often enough.",
+            self.last_act(Loop::Dreams).await?,
+        );
         let mut left_out = Vec::new();
         for kind in [Learned::Memories, Learned::Skills] {
             left_out.push(LeftOutView::of(kind, store.went_without(kind, since).await?));
@@ -319,7 +329,7 @@ impl Service {
         Ok(Loops {
             on: settings.evolution.enabled,
             days: DAYS,
-            loops: vec![memories, self.sources().await?, skills, tasks, judges],
+            loops: vec![memories, self.sources().await?, skills, tasks, judges, dreams],
             left_out,
             judges: self.judges().await?,
             cases: CasesView { count, sealed },
@@ -398,6 +408,9 @@ impl Service {
                 Loop::Skills => Area::Skills,
                 Loop::Tasks => Area::Tasks,
                 Loop::Judges => Area::Checks,
+                // A dream that was retired is among the memories.
+                Loop::Dreams if row.act == Act::Retire => Area::Memories,
+                Loop::Dreams => Area::Dreams,
             },
         }))
     }

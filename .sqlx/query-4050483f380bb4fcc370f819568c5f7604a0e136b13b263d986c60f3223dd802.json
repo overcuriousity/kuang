@@ -1,0 +1,35 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"asked!: u32\", COALESCE(SUM(status = 'done'), 0) AS \"wrote!: u32\",\n                      COALESCE(MIN(id), 0) AS \"first!: i64\"\n               FROM (SELECT id, status FROM dreams INDEXED BY dreams_answered\n                     WHERE recipe_id = ?1 AND NOT is_away AND id > (\n                       SELECT COALESCE(MAX(measured ->> 'last_dream'), 0) FROM acts\n                       WHERE loop = 'dreams' AND act = 'replace' AND measured ->> 'gone' = ?1)\n                     ORDER BY id DESC LIMIT ?2)",
+  "describe": {
+    "columns": [
+      {
+        "name": "asked!: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "wrote!: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "first!: i64",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "4050483f380bb4fcc370f819568c5f7604a0e136b13b263d986c60f3223dd802"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE dreamt INDEXED BY dreamt_open SET judged_at = ?, useful = (SELECT state = 'kept' FROM forecasts WHERE id = item)\n             WHERE judged_at IS NULL AND kind = 'forecast'\n               AND (SELECT state <> 'checking' FROM forecasts WHERE id = item)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "ec83641bb39002780ef2f7cf6cb96c8803c4a32e0bed6b300c4c2416a04e69fc"
+}

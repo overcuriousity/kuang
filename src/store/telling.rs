@@ -8,6 +8,7 @@ use super::overview::{ActRow, Loop, acts};
 use super::{Changes, Store, firing};
 use crate::engine::prompt::shown;
 use crate::error::Error;
+use crate::evolution::rules::Act;
 use crate::evolution::told::{Told, told};
 
 /// More are only counted.
@@ -80,10 +81,14 @@ async fn told_until(db: &mut SqliteConnection, now: OffsetDateTime, timezone: &s
     Ok((!is_today).then_some(last.last_act))
 }
 
-/// Those that have changed something that still stands. None about a task, because its own chat was told at once.
+/// Those that have changed something that still stands. None about a task, because its own chat was told at once, and none
+/// about a guess that nothing has used, because there can be some each day and nobody misses one.
 async fn new_acts(db: &mut SqliteConnection, after: i64) -> Result<Vec<ActRow>, Error> {
     let mut new = acts(db, after + 1, i64::MAX).await?;
-    new.retain(|act| act.change.is_some() && !act.is_undone && act.of != Loop::Tasks);
+    new.retain(|act| {
+        let is_quiet = act.of == Loop::Tasks || act.of == Loop::Dreams && act.act == Act::Retire;
+        act.change.is_some() && !act.is_undone && !is_quiet
+    });
     Ok(new)
 }
 

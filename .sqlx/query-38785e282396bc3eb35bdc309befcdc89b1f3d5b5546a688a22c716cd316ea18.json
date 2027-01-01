@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT r.id AS \"id!\", r.phase AS \"phase: PhaseName\", r.settings AS \"settings: Json<RecipeSettings>\", r.prompt,\n                      r.parent, r.why,\n                      (SELECT COUNT(*) FROM dreams d JOIN dreamt w ON w.dream_id = d.id\n                       WHERE d.recipe_id = r.id AND w.useful = 1) AS \"useful!: u32\",\n                      (SELECT COUNT(*) FROM dreams d JOIN dreamt w ON w.dream_id = d.id\n                       WHERE d.recipe_id = r.id AND w.useful = 0) AS \"useless!: u32\"\n               FROM recipes r\n               WHERE r.state = 'active' AND r.phase IN (SELECT value FROM json_each(?)) ORDER BY r.id",
+  "query": "SELECT r.id AS \"id!\", r.phase AS \"phase: PhaseName\", r.settings AS \"settings: Json<RecipeSettings>\", r.prompt,\n                      r.parent, r.why,\n                      (SELECT COUNT(*) FROM dreams d JOIN judged_dreamt w ON w.dream_id = d.id\n                       WHERE d.recipe_id = r.id AND w.useful = 1) AS \"useful!: u32\",\n                      (SELECT COUNT(*) FROM dreams d JOIN judged_dreamt w ON w.dream_id = d.id\n                       WHERE d.recipe_id = r.id AND w.useful = 0) AS \"useless!: u32\"\n               FROM recipes r\n               WHERE r.state = 'active' AND r.phase IN (SELECT value FROM json_each(?)) ORDER BY r.id",
   "describe": {
     "columns": [
       {
@@ -72,13 +72,13 @@
       {
         "name": "useful!: u32",
         "ordinal": 6,
-        "type_info": "Integer",
+        "type_info": "Null",
         "origin": "Expression"
       },
       {
         "name": "useless!: u32",
         "ordinal": 7,
-        "type_info": "Integer",
+        "type_info": "Null",
         "origin": "Expression"
       }
     ],
@@ -86,15 +86,15 @@
       "Right": 1
     },
     "nullable": [
-      false,
+      null,
       false,
       false,
       false,
       true,
       false,
-      false,
-      false
+      null,
+      null
     ]
   },
-  "hash": "fab3cc4bb7f38f867d7b839ff57e95edff2a27ee4ee0dcb96abcc346813e2ca0"
+  "hash": "38785e282396bc3eb35bdc309befcdc89b1f3d5b5546a688a22c716cd316ea18"
 }

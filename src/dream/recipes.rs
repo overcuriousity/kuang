@@ -1,13 +1,16 @@
 //! The recipes of dreams, and which of them a night uses: those whose dreams were of use get more of its requests.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
 use super::PhaseName;
 use crate::evolution::odds::Random;
-use crate::evolution::rules::{DREAM_BEFORE, DREAM_NIGHTS};
+use crate::evolution::rules::{
+    DREAM_BEFORE, DREAM_DAYS_BACK, DREAM_HIGH, DREAM_LOW, DREAM_MOST, DREAM_NIGHTS, DREAM_SEEDS,
+};
 
 /// In the prompt of a phase, what stands below is the form of the answer. Code reads that, so no recipe changes it.
 pub(crate) const FORMAT: &str = "<!-- format -->";
@@ -24,6 +27,59 @@ pub struct RecipeSettings {
     /// How much one dream may write.
     pub most: u32,
     pub days_back: u32,
+}
+
+/// The two bounds of an association lie at least so far apart, or there are hardly any pairs between them.
+const NARROWEST: f64 = 0.1;
+
+impl RecipeSettings {
+    /// With one number moved by a quarter of its range, up or down, and what that is in words. Only one that the phase goes by,
+    /// or nothing would change. Nothing if all that this can give are in `taken`.
+    pub fn moved(self, phase: PhaseName, random: &mut Random, taken: &[Self]) -> Option<(Self, String)> {
+        let whole = |now: u32, range: &RangeInclusive<u32>, up: bool| {
+            let step = (range.end() - range.start()).div_ceil(4);
+            let to = if up { now.saturating_add(step) } else { now.saturating_sub(step) };
+            to.clamp(*range.start(), *range.end())
+        };
+        let share = |now: f64, range: &RangeInclusive<f64>, up: bool| {
+            let step = (range.end() - range.start()) / 4.0;
+            let to = if up { now + step } else { now - step };
+            (to.clamp(*range.start(), *range.end()) * 1000.0).round() / 1000.0
+        };
+        let (is_pairs, is_rule) = (phase == PhaseName::Association, phase == PhaseName::Schema);
+        let mut ways = Vec::new();
+        for up in [true, false] {
+            if is_pairs || is_rule {
+                let seeds = whole(self.seeds, &DREAM_SEEDS, up);
+                let why = format!("with up to {seeds} memories instead of {}", self.seeds);
+                ways.push((Self { seeds, ..self }, why));
+                let high = share(self.high, &DREAM_HIGH, up);
+                let end = if is_rule { "least" } else { "most" };
+                let why = format!("with memories that are alike by at {end} {high} instead of {}", self.high);
+                ways.push((Self { high, ..self }, why));
+            }
+            if is_pairs {
+                let low = share(self.low, &DREAM_LOW, up);
+                let why = format!("with memories that are alike by at least {low} instead of {}", self.low);
+                ways.push((Self { low, ..self }, why));
+            }
+            if !is_rule {
+                let most = whole(self.most, &DREAM_MOST, up);
+                ways.push((Self { most, ..self }, format!("with up to {most} results instead of {}", self.most)));
+            }
+            if phase == PhaseName::Prediction {
+                let days_back = whole(self.days_back, &DREAM_DAYS_BACK, up);
+                let why = format!("by the last {days_back} days instead of {}", self.days_back);
+                ways.push((Self { days_back, ..self }, why));
+            }
+        }
+        ways.retain(|(to, _)| {
+            let has_room = !is_pairs || to.high - to.low >= NARROWEST;
+            has_room && *to != self && !taken.contains(to)
+        });
+        random.shuffle(&mut ways);
+        ways.pop()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
