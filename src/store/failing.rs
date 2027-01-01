@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use oc_kit::OcError;
+use sqlx::types::Json;
 use sqlx::{Connection, SqliteConnection};
 use time::OffsetDateTime;
 
@@ -242,6 +243,11 @@ impl Store {
         if !still || is.version.id != was.version.id {
             return Ok(false);
         }
+        if let Way::Revise(drawn) = &was.way
+            && !unlearned(&mut tx, drawn.failed.iter().copied().chain(drawn.succeeded)).await?.is_empty()
+        {
+            return Ok(false);
+        }
         // What has come since then was not shown to anybody, so it counts the next time.
         let mut measured = serde_json::to_value(was.measured).map_err(OcError::internal)?;
         measured["version"] = is.version.id.into();
@@ -349,7 +355,13 @@ async fn failing(db: &mut SqliteConnection, skill: i64, owner: &str) -> Result<O
             let Some(sound) = sound else { return Ok(None) };
             (Way::Suspend, sound)
         }
-        _ => (Way::Revise(drawn(db, &version, &own, &reads).await?), measured),
+        _ => {
+            let drawn = drawn(db, &version, &own, &reads).await?;
+            if drawn.failed.is_empty() {
+                return Ok(None);
+            }
+            (Way::Revise(drawn), measured)
+        }
     };
     let failed = own.iter().filter(|read| !read.good).map(|read| read.run).collect();
     let runs = own.iter().map(|read| read.run).collect();
@@ -370,7 +382,18 @@ async fn measured(db: &mut SqliteConnection, reads: &[&Read]) -> Result<Measured
     Ok(SKILL_FAILS.measured(uses, counts, Rates::together(&rates)))
 }
 
-/// By a hash, so that a request that has failed is made again with the same runs.
+/// Those of the runs from which nothing is learned any more.
+async fn unlearned(db: &mut SqliteConnection, runs: impl Iterator<Item = i64>) -> Result<Vec<i64>, Error> {
+    let runs = Json(runs.collect::<Vec<_>>());
+    let unlearned = sqlx::query_scalar!(
+        r#"SELECT run_id AS "run!" FROM unlearned_runs WHERE run_id IN (SELECT value FROM json_each(?))"#,
+        runs
+    );
+    Ok(unlearned.fetch_all(db).await?)
+}
+
+/// By a hash, so that a request that has failed is made again with the same runs. What the owner has taken back is not
+/// written from.
 async fn drawn(
     db: &mut SqliteConnection,
     version: &SkillVersion,
@@ -381,10 +404,12 @@ async fn drawn(
         let created_at = read.created_at.unix_timestamp_nanos();
         (read.is_emptied, sha256(format!("{} {} {created_at}", version.id, read.run).as_bytes()))
     };
-    let mut failed: Vec<&Read> = own.iter().copied().filter(|read| !read.good).collect();
+    let gone = unlearned(db, reads.iter().map(|read| read.run)).await?;
+    let mut failed: Vec<&Read> = own.iter().copied().filter(|read| !read.good && !gone.contains(&read.run)).collect();
     failed.sort_by_cached_key(chance);
     failed.truncate(SKILL_FAILED_SHOWN);
-    let succeeded = reads.iter().filter(|read| read.version == version.id && read.good).min_by_key(chance);
+    let good = |read: &&Read| read.version == version.id && read.good && !gone.contains(&read.run);
+    let succeeded = reads.iter().filter(good).min_by_key(chance);
     let outside = failed.iter().copied().chain(succeeded).filter(|read| read.outside).map(|read| read.run);
     Ok(Drawn {
         outside: outside.collect(),

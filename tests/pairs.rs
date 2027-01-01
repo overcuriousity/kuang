@@ -684,7 +684,7 @@ async fn what_stands_for_a_stated_memory_is_not_retired() {
 #[tokio::test]
 async fn no_question_of_the_night_reads_all_runs() {
     let queries = [
-        ("whether memories were in use", "FROM runs r INDEXED BY runs_by_end", "runs_by_end"),
+        ("whether memories were in use", "FROM runs r INDEXED BY runs_by_end\n", "runs_by_end"),
         ("the pairs of a night", "COUNT(*) FROM asked_pairs", "asked_pairs_night"),
         ("the unused memories", "FROM shown s INDEXED BY shown_item CROSS JOIN runs r", "shown_item"),
     ];

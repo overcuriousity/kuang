@@ -77,7 +77,7 @@ impl Unjudged {
                 Told { source, asked: text.clone(), text, is_known: !runs.is_empty(), runs }
             }
             Entry::Task(task) => {
-                let Led { runs, is_known } = self.parts.store.led_to(task.id).await?;
+                let Led { runs, is_known, .. } = self.parts.store.led_to(task.id).await?;
                 Told {
                     source: format!("task {}", task.id),
                     text: [Some(&task.content), task.prompt.as_ref()]

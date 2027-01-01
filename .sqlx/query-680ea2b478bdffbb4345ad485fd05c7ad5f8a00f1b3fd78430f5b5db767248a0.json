@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH RECURSIVE led(run) AS (\n             SELECT ?1 UNION SELECT w.parent_run FROM led JOIN workers w ON w.run_id = led.run WHERE w.parent_run IS NOT NULL)\n           SELECT EXISTS (SELECT 1 FROM led CROSS JOIN taken_back t ON t.kind = 'run' AND t.address = CAST(led.run AS TEXT))\n             AS \"is_run!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_run!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "680ea2b478bdffbb4345ad485fd05c7ad5f8a00f1b3fd78430f5b5db767248a0"
+}

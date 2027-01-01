@@ -1104,20 +1104,14 @@ async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
         for (.., step) in plan {
             // A list that the query is given is no table, and `received_new` has only what nothing was done with yet.
             // `taken_back` has a few rows, each of which the owner has asked for.
-            let light = [
-                " INDEX runs_",
-                " INDEX workflows_open",
-                " INDEX received_new",
-                "_taken_back_",
-                "json_each",
-                "CONSTANT ROW",
-            ]
-            .iter()
-            .any(|part| step.contains(part));
-            assert!(!step.starts_with("SCAN") || light, "{step}: {query}");
+            let light = [" INDEX runs_", " INDEX workflows_open", " INDEX received_new", "json_each", "CONSTANT ROW"]
+                .iter()
+                .any(|part| step.contains(part));
+            let of_owner = step == "SCAN t" && query.contains("FROM taken_back t");
+            assert!(!step.starts_with("SCAN") || light || of_owner, "{step}: {query}");
         }
     }
-    assert_eq!(naming_one, 20);
+    assert_eq!(naming_one, 22);
     found.sort_unstable();
     let mut wanted = of_runs.map(|(name, _)| name);
     wanted.sort_unstable();

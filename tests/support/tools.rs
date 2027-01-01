@@ -59,7 +59,7 @@ impl Tools {
     /// `outside`: whether the run has seen outside content before this call.
     pub async fn run_after(&self, outside: bool, name: &str, args: Value) -> ToolOutput {
         let caller = Caller { outside, ..self.owner() };
-        if matches!(name, "read_file" | "fetch_url") {
+        if matches!(name, "read_file" | "fetch_url" | "search_web") {
             self.has_run(caller.run).await;
         }
         self.toolbox.run(name, args.as_object().unwrap(), caller, &CancellationToken::new()).await

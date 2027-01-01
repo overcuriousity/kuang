@@ -44,6 +44,8 @@ struct TakenBackView {
     taken_back: Vec<ThingView>,
     /// What had to stay, with the reason.
     left: Vec<LeftView>,
+    /// When something can be learned from there again, as a sentence.
+    again: &'static str,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -78,7 +80,8 @@ async fn loops(ApiUser(user): ApiUser, State(st): State<AppState>) -> Answer<Loo
 }
 
 /// Take back all that came from one page, file or run, and nothing else. Each part is a change that can be undone in turn.
-/// What is taken back is not learned again while the page or the file says the same.
+/// Nothing is learned again from a page or a file while it says the same, and nothing more from a run. What a command has
+/// read or fetched is not known, so that only its run can be taken back.
 #[utoipa::path(post, path = "/loops/undo", request_body = TakeBackFrom,
     responses((status = 200, body = TakenBackView), (status = 403, body = ErrorBody),
         (status = 422, description = "No run is known to have read that.", body = ErrorBody)))]
@@ -87,7 +90,8 @@ async fn undo_from(
     State(st): State<AppState>,
     Sends(from): Sends<TakeBackFrom>,
 ) -> Answer<TakenBackView> {
-    let TakenBack { back, left } = st.service.undo_from(&user, &from.into()).await?;
+    let TakenBack { back, left, again } = st.service.undo_from(&user, &from.into()).await?;
     let left = left.into_iter().map(|Left { thing, why }| LeftView { thing: thing.into(), why });
-    Ok(Json(TakenBackView { taken_back: back.into_iter().map(ThingView::from).collect(), left: left.collect() }))
+    let taken_back = back.into_iter().map(ThingView::from).collect();
+    Ok(Json(TakenBackView { taken_back, left: left.collect(), again }))
 }

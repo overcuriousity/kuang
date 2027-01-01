@@ -156,3 +156,13 @@ async fn bad_is_about_the_answer_before_it() {
         sqlx::query_scalar("SELECT kind FROM runs WHERE verdict = 'not_met'").fetch_all(&f.store.pool).await.unwrap();
     assert_eq!(rated, ["chat"]);
 }
+
+#[tokio::test]
+async fn what_became_of_a_task_was_told_in_its_own_chat_and_is_not_told_again() {
+    let f = engine().await;
+    written(&f, f.thread, "Hello").await;
+    retired(&f, 7).await;
+    sqlx::query("UPDATE acts SET loop = 'tasks', act = 'pause'").execute(&f.store.pool).await.unwrap();
+    job(&f).next(NOON).await.unwrap();
+    assert!(told(&f).await.is_empty());
+}

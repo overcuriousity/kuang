@@ -4,16 +4,18 @@ use std::collections::BTreeMap;
 
 use reqwest::Method;
 use serde::Deserialize;
+use time::OffsetDateTime;
 
 use super::Error;
 use super::config::Login;
 use super::http::{About, Server};
-use super::terminal::{Screen, aligned, one_line, safe_json};
+use super::terminal::{Screen, aligned, local, one_line, safe_json};
 use crate::evolution::night::in_words;
 
 #[derive(Deserialize)]
 struct Loops {
     on: bool,
+    timezone: String,
     loops: Vec<Loop>,
     judges: Vec<Judge>,
     cases: Cases,
@@ -22,7 +24,7 @@ struct Loops {
 
 #[derive(Deserialize)]
 struct Loop {
-    name: String,
+    title: String,
     goal: String,
     value: Option<f64>,
     measured: Vec<String>,
@@ -31,7 +33,8 @@ struct Loop {
 
 #[derive(Deserialize)]
 struct Act {
-    at: String,
+    #[serde(with = "time::serde::rfc3339")]
+    at: OffsetDateTime,
     what: String,
     why: String,
     change: Option<i64>,
@@ -40,7 +43,7 @@ struct Act {
 
 #[derive(Deserialize)]
 struct Judge {
-    question: String,
+    label: String,
     judge: String,
     accepted: f64,
     good: f64,
@@ -58,8 +61,11 @@ struct Cases {
 
 #[derive(Deserialize)]
 struct Night {
-    ended_at: Option<String>,
-    next_at: Option<String>,
+    begun: bool,
+    #[serde(with = "time::serde::rfc3339::option")]
+    ended_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    next_at: Option<OffsetDateTime>,
     done: Option<BTreeMap<String, u64>>,
 }
 
@@ -80,20 +86,20 @@ impl Loops {
         if !self.on {
             text.push_str("These loops are off in the configuration of the server.\n\n");
         }
-        for Loop { name, goal, value, measured, last } in &self.loops {
+        for Loop { title, goal, value, measured, last } in &self.loops {
             let value = value.map(|value| format!(" {:.0}%", value * 100.0)).unwrap_or_default();
-            text.push_str(&format!("{}: {}.{value}\n", one_line(name), one_line(goal)));
+            text.push_str(&format!("{}: {}.{value}\n", one_line(title), one_line(goal)));
             for line in measured {
                 text.push_str(&format!("  {}\n", one_line(line)));
             }
             if let Some(Act { at, what, why, change, undone }) = last {
-                let day = at.split('T').next().unwrap_or_default();
+                let day = local(*at, &self.timezone);
                 let way_back = match change {
                     _ if *undone => " Undone since.".to_owned(),
                     Some(change) => format!(" Change {change}."),
                     None => String::new(),
                 };
-                text.push_str(&format!("  {}: {} {}{way_back}\n", one_line(day), one_line(what), one_line(why)));
+                text.push_str(&format!("  {}: {} {}{way_back}\n", one_line(&day), one_line(what), one_line(why)));
             }
         }
         if !self.judges.is_empty() {
@@ -103,7 +109,7 @@ impl Loops {
             let head = ["Question", "Judge", "Yes right", "No right", "Answers", "Asked now"].map(str::to_owned);
             let row = |judge: &Judge| {
                 [
-                    one_line(&judge.question),
+                    one_line(&judge.label),
                     one_line(&judge.judge),
                     share(judge.accepted, judge.good),
                     share(judge.caught, judge.bad),
@@ -114,10 +120,14 @@ impl Loops {
             let rows: Vec<[String; 6]> = std::iter::once(head).chain(self.judges.iter().map(row)).collect();
             text.push_str(&format!("\n{}", aligned(&rows)));
         }
-        let Self { cases: Cases { count, sealed }, night: Night { ended_at, next_at, done }, .. } = self;
+        let Self { cases: Cases { count, sealed }, night: Night { begun, ended_at, next_at, done }, timezone, .. } =
+            self;
         text.push_str(&format!("\nCases: {count}, sealed: {sealed}\n"));
-        let time = |at: &Option<String>| at.as_deref().map_or_else(|| "none".to_owned(), one_line);
-        text.push_str(&format!("Last night: {}\nNext night: {}\n", time(ended_at), time(next_at)));
+        let time = |at: &Option<OffsetDateTime>, none: &str| {
+            at.map_or_else(|| none.to_owned(), |at| one_line(&local(at, timezone)))
+        };
+        let last = time(ended_at, if *begun { "not done yet" } else { "none" });
+        text.push_str(&format!("Last night: {last}\nNext night: {}\n", time(next_at, "none")));
         for (part, count) in done.iter().flatten() {
             text.push_str(&format!("  {}: {count}\n", one_line(in_words(part))));
         }

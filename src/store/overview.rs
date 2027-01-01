@@ -15,7 +15,6 @@ use crate::evolution::rules::Act;
 /// Something that a loop has done.
 #[derive(Debug, Clone)]
 pub(crate) struct ActRow {
-    pub(crate) id: i64,
     pub(crate) of: Loop,
     pub(crate) item: Option<i64>,
     pub(crate) act: Act,
@@ -98,14 +97,15 @@ impl Store {
         .await?)
     }
 
-    /// The same of the work of tasks.
+    /// The same of the work of tasks. One that was blocked has missed its aim too.
     pub(crate) async fn runs_of_tasks(&self, since: OffsetDateTime) -> Result<Went, Error> {
         Ok(sqlx::query_as!(
             Went,
             r#"SELECT COUNT(*) AS "all!: u32", COALESCE(SUM(r.verdict = 'met'), 0) AS "well!: u32"
-               FROM runs r INDEXED BY runs_judged CROSS JOIN workers w ON w.run_id = r.id
+               FROM runs r INDEXED BY runs_by_end CROSS JOIN workers w ON w.run_id = r.id
                JOIN workflows f ON f.id = w.workflow_id
-               WHERE r.verdict IN ('met','not_met') AND julianday(r.ended_at) >= julianday(?) AND r.kind <> 'nightly'
+               WHERE r.verdict IN ('met','not_met','blocked') AND r.ended_at IS NOT NULL
+                 AND julianday(r.ended_at) >= julianday(?) AND r.kind <> 'nightly'
                  AND w.parent_run IS NULL AND f.task_id IS NOT NULL
                  AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)"#,
             since
@@ -132,10 +132,13 @@ impl Store {
     pub(crate) async fn judge_rates(&self) -> Result<Vec<RateRow>, Error> {
         Ok(sqlx::query_as!(
             RateRow,
-            r#"SELECT judge, question, wording, good_accepted, good, bad_caught, bad, threshold,
-                      (SELECT COUNT(*) FROM observations o WHERE o.judge = j.judge AND o.question = j.question
-                         AND o.wording = j.wording AND o.said IS NOT NULL) AS "answers!: u32"
-               FROM judge_rates j ORDER BY question, judge"#
+            r#"SELECT j.judge, j.question, j.wording, good_accepted, good, bad_caught, bad, threshold,
+                      COALESCE(o.answers, 0) AS "answers!: u32"
+               FROM judge_rates j LEFT JOIN (
+                 SELECT judge, question, wording, COUNT(*) AS answers FROM observations WHERE said IS NOT NULL
+                 GROUP BY judge, question, wording) o
+                 ON o.judge = j.judge AND o.question = j.question AND o.wording = j.wording
+               ORDER BY j.question, j.judge"#
         )
         .fetch_all(&self.pool)
         .await?)
@@ -175,7 +178,6 @@ pub(super) async fn acts(db: &mut SqliteConnection, from: i64, to: i64) -> Resul
         to
     );
     let rows = rows.fetch_all(db).await?.into_iter().map(|row| ActRow {
-        id: row.id,
         of: row.of,
         item: row.item,
         act: row.act,

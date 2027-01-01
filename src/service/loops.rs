@@ -20,6 +20,7 @@ use crate::evolution::told::{question_in_words, short, told};
 use crate::store::Question;
 use crate::store::changes::{Area, Source};
 use crate::store::overview::{Loop, Went};
+use crate::store::sources::Weighed;
 
 /// For so long back the loops are measured.
 const DAYS: u32 = SOURCE_DAYS;
@@ -35,13 +36,15 @@ pub struct Loops {
     pub judges: Vec<JudgeView>,
     pub cases: CasesView,
     pub night: LastNight,
+    /// In which the owner reads times.
+    pub timezone: String,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct LoopView {
     /// `memories`, `sources`, `skills`, `tasks` or `judges`.
     pub name: &'static str,
-    #[serde(skip)]
+    /// The name in words.
     pub title: &'static str,
     pub goal: &'static str,
     /// The share of what went well, from 0 to 1. Nothing as long as there are too few observations.
@@ -74,7 +77,6 @@ pub struct Acted {
 pub struct JudgeView {
     pub question: String,
     /// The question in a few words.
-    #[serde(skip)]
     pub label: String,
     /// The model.
     pub judge: String,
@@ -116,9 +118,12 @@ impl LastNight {
     /// Such as `Messages deleted: 3`.
     pub fn lines(&self) -> Vec<String> {
         match &self.done {
+            Some(done) if done.is_empty() && self.begun && self.ended_at.is_none() => Vec::new(),
             Some(done) if done.is_empty() => vec!["Nothing was old enough to be deleted.".to_owned()],
             Some(done) => done.iter().map(|(part, count)| format!("{}: {count}", in_words(part))).collect(),
-            None if self.begun => vec!["What was deleted in the last night was not counted yet.".to_owned()],
+            None if self.ended_at.is_some() => {
+                vec!["What was deleted in the last night was not counted yet.".to_owned()]
+            }
             None => Vec::new(),
         }
     }
@@ -127,7 +132,7 @@ impl LastNight {
         let time = |at| shown(at, timezone, "%Y-%m-%d %H:%M");
         let last = match self.ended_at {
             Some(at) => format!("The last one ended {}.", time(at)),
-            None if self.begun => "The last one is not done yet.".to_owned(),
+            None if self.begun => "The last one has begun and is not done yet.".to_owned(),
             None => "There was none yet.".to_owned(),
         };
         let next = self.next_at.map(|at| format!(" The next one begins {}.", time(at)));
@@ -241,7 +246,7 @@ impl Service {
         Ok(Loops {
             on: settings.evolution.enabled,
             days: DAYS,
-            loops: vec![memories, self.sources(since).await?, skills, tasks, judges],
+            loops: vec![memories, self.sources(now).await?, skills, tasks, judges],
             judges: self.judges().await?,
             cases: CasesView { count, sealed },
             night: LastNight {
@@ -250,16 +255,17 @@ impl Service {
                 next_at: settings.evolution.night.next(now, &settings.timezone),
                 done: night.and_then(|night| night.done),
             },
+            timezone: settings.timezone.clone(),
         })
     }
 
-    async fn sources(&self, since: OffsetDateTime) -> Result<LoopView, Error> {
+    async fn sources(&self, now: OffsetDateTime) -> Result<LoopView, Error> {
         let ServiceParts { store, settings, .. } = &*self.parts;
         let (mut measured, mut observations) = (Vec::new(), 0);
         for (source, name) in
             [(Source::Harvest, "Finished conversations"), (Source::Chat, "Chats"), (Source::Worker, "Workers")]
         {
-            let (with, without) = store.withheld_effect(source, since, None).await?;
+            let Weighed { steps, last, with, without } = store.source_since_step(source, now).await?;
             let [all_with, all_without] = [with, without].map(|counts| counts.good + counts.bad);
             // Whole numbers, because each run counts once.
             observations += (all_with + all_without) as u32;
@@ -277,11 +283,12 @@ impl Service {
                     "{name}: {good} of {all_with} answers went well with it, {good_without} of {all_without} without"
                 )
             };
-            let steps = match store.strictness(source).await? {
+            let steps = match steps {
                 0 => String::new(),
-                steps => format!(", {} stricter than at first", counted(steps, "step")),
+                steps => format!(" It is {} stricter than at first.", counted(steps, "step")),
             };
-            measured.push(format!("{went}{steps}."));
+            let since = if last.is_some() { ", counted since its last step" } else { "" };
+            measured.push(format!("{went}{since}.{steps}"));
         }
         if measured.is_empty() {
             let acts = settings.decision.as_ref().is_some_and(|decision| decision.active);

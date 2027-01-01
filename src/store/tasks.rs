@@ -10,7 +10,7 @@ use utoipa::ToSchema;
 
 use super::changes::{Changed, Kind};
 use super::decisions::{self, About, Judged};
-use super::{FIRED, Finding, Run, Store, Verdict, purged, texts};
+use super::{FIRED, Finding, Run, Store, Verdict, origins, purged, texts};
 use crate::background::schedule::Schedule;
 use crate::error::Error;
 
@@ -207,6 +207,9 @@ impl Store {
         {
             return Ok(Added::Already(before));
         }
+        if let Some(run) = run.filter(|_| !is_approved) {
+            origins::check_learnable(&mut tx, run, task.outside).await?;
+        }
         check_room(&mut tx, task.thread).await?;
         let next = task.schedule.as_ref().map(|schedule| next_time(schedule, now, now, timezone)).transpose()?;
         let schedule = task.schedule.as_ref().map(saved_form).transpose()?;
@@ -260,6 +263,10 @@ impl Store {
         }
         let is_same = change.content.as_ref().is_none_or(|content| *content == task.content)
             && change.prompt.as_ref().is_none_or(|prompt| *prompt == task.prompt);
+        // One that the owner was asked about is theirs.
+        if let Some(run) = change.run.filter(|_| !is_same && !(change.by_owner && change.outside)) {
+            origins::check_learnable(&mut tx, run, change.outside).await?;
+        }
         // The content is only a name where there is a prompt.
         let has_prompt = change.prompt.as_ref().unwrap_or(&task.prompt).is_some();
         let gives_work = if has_prompt { change.prompt.is_some() } else { change.content.is_some() };

@@ -45,10 +45,11 @@ pub(crate) fn told(row: &ActRow) -> Told {
             let why = match measured["unused_days"].as_i64() {
                 Some(days) => format!("Nothing has used it for {days} days."),
                 None => format!(
-                    "Of {} {} counted for it and {} against it.{}",
+                    "Of {} {} counted for it and {} against it{}.{}",
                     counted(uses(measured), "use"),
                     short(good),
                     short(bad),
+                    if good + bad < f64::from(uses(measured)) { ", because some count half" } else { "" },
                     certain(measured, "it harms more often than it helps"),
                 ),
             };

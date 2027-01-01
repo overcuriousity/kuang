@@ -13,7 +13,7 @@ use super::changes::{Changed, Kind, NewChange, Source, What, before_last, record
 use super::decisions::{self, About, Judged};
 use super::index::{Indexed, drop_words, set_words};
 use super::memories::Asked;
-use super::{Store, Verdict, purged};
+use super::{Store, Verdict, origins, purged};
 use crate::error::Error;
 use crate::memory::valid::first_line;
 
@@ -218,6 +218,9 @@ impl Store {
             return Ok(AddedVersion::New(before));
         }
         let run = version.asked.as_ref().map(|asked| asked.run);
+        if let Some(run) = run.filter(|_| by != Source::Owner) {
+            origins::check_learnable(&mut tx, run, version.outside).await?;
+        }
         let added = add(&mut tx, by, version, now).await?;
         let known = match &added {
             AddedVersion::Known(Versioned { version, .. }) if version.state == VersionState::Approved => Some(version),

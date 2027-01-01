@@ -93,13 +93,13 @@ impl ThingView {
 }
 
 impl From<TakenBack> for TakenView {
-    fn from(TakenBack { back, left }: TakenBack) -> Self {
+    fn from(TakenBack { back, left, again }: TakenBack) -> Self {
         let count = u32::try_from(back.len()).unwrap_or(u32::MAX);
         let said = match (count, left.is_empty()) {
-            (0, true) => "Nothing that came from there is in use.".to_owned(),
-            (0, false) => "Nothing was taken back.".to_owned(),
+            (0, true) => format!("Nothing that came from there is in use. {again}"),
+            (0, false) => format!("Nothing was taken back. {again}"),
             (count, _) => format!(
-                "{} taken back. It is not learned from there again.",
+                "{} taken back. {again}",
                 if count == 1 { "1 entry".to_owned() } else { format!("{count} entries") }
             ),
         };
@@ -165,7 +165,7 @@ async fn page(
     asked: Asked,
 ) -> Result<Page, OcError> {
     let timezone = &st.settings.timezone;
-    let Loops { on, days, loops, judges, cases, night } = st.service.loops(&ctx.user).await.map_err(owners_only)?;
+    let Loops { on, days, loops, judges, cases, night, .. } = st.service.loops(&ctx.user).await.map_err(owners_only)?;
     let last = |acted: &Acted| LastView {
         at: shown(acted.at, timezone, "%Y-%m-%d %H:%M"),
         what: visible(&acted.what),

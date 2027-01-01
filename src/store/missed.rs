@@ -186,6 +186,7 @@ async fn missed(db: &mut SqliteConnection, task: i64, owner: &str) -> Result<Opt
            FROM workflows f JOIN workers w ON w.workflow_id = f.id JOIN runs r ON r.id = w.run_id
            WHERE f.task_id = ? AND w.parent_run IS NULL AND r.id > ? AND r.status = 'done' AND r.verdict <> 'unknown'
              AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
+             AND NOT EXISTS (SELECT 1 FROM unlearned_runs WHERE run_id = r.id)
            ORDER BY f.id DESC LIMIT ?"#,
         task,
         of.counted_run,

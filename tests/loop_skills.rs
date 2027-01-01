@@ -1003,3 +1003,39 @@ async fn no_query_reads_all_runs() {
     // The table has one row.
     support::assert_plans(&queries, &["USE TEMP B-TREE FOR", "SCAN skill_runs_after"]).await;
 }
+
+#[tokio::test]
+async fn no_revision_is_written_from_a_run_that_was_taken_back() {
+    let l = Loop::new(revising()).await;
+    l.write(FIRST, Source::Chat, false).await;
+    let runs = l.failed(6).await;
+    l.finish(&l.causes).await;
+    let taken_back = async |runs: &[i64]| {
+        for run in runs {
+            let sql = "INSERT OR IGNORE INTO unlearned_runs (run_id, said) VALUES (?, 0)";
+            sqlx::query(sql).bind(run).execute(&l.t.pool).await.unwrap();
+        }
+    };
+    taken_back(&runs[..4]).await;
+    let at = now();
+    assert!(l.skills.wants_model(at).await.unwrap());
+    taken_back(&runs[4..5]).await;
+    // One that it was going to show went meanwhile.
+    l.skills.next(at).await.unwrap();
+    assert!(l.acts().await.is_empty());
+    l.finish(&l.skills).await;
+    let (_, measured) = l.acts().await.pop().unwrap();
+    assert_eq!(measured["failed"], json!([runs[5]]));
+
+    let l = Loop::new(revising()).await;
+    l.write(FIRST, Source::Chat, false).await;
+    for run in l.failed(5).await {
+        sqlx::query("INSERT INTO unlearned_runs (run_id, said) VALUES (?, 0)")
+            .bind(run)
+            .execute(&l.t.pool)
+            .await
+            .unwrap();
+    }
+    l.go_on().await;
+    assert!(l.acts().await.is_empty());
+}

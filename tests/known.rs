@@ -578,10 +578,21 @@ async fn no_query_reads_all_runs() {
             "AND EXISTS (SELECT 1 FROM skill_reads WHERE run_id = r.id)",
             "runs_judged (<expr>>?)",
         ),
-        ("the runs of tasks there", "INDEXED BY runs_judged CROSS JOIN workers w", "runs_judged (<expr>>?)"),
+        ("the runs of tasks there", "INDEXED BY runs_by_end CROSS JOIN workers w", "runs_by_end (<expr>>?)"),
         ("the judges there", "INDEXED BY runs_judged CROSS JOIN observations o", "runs_judged (<expr>>?)"),
+        (
+            "the runs of a step that is taken back",
+            "AND julianday(r.ended_at) <= julianday(?2) AND r.kind <> 'nightly'",
+            "runs_judged (<expr>>? AND <expr><?)",
+        ),
         ("the runs of the days", "FROM runs r INDEXED BY runs_judged CROSS JOIN shown s", "runs_judged (<expr>>?)"),
     ];
-    let fine = ["SCAN (subquery-", "SCAN of_source", "SCAN w VIRTUAL TABLE", "USE TEMP B-TREE FOR"];
+    let fine = [
+        "SCAN (subquery-",
+        "SCAN of_source",
+        "SCAN w VIRTUAL TABLE",
+        "SCAN json_each VIRTUAL TABLE",
+        "USE TEMP B-TREE FOR",
+    ];
     support::assert_plans(&queries, &fine).await;
 }

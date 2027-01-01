@@ -169,7 +169,7 @@ impl View {
     }
 }
 
-/// The question in short, for headings and lists.
+/// What the judge was asked, in words for the owner.
 fn asks(question: Question) -> &'static str {
     match question {
         Question::ClaimedWorker => "Does the answer say that a worker was started, although none was?",

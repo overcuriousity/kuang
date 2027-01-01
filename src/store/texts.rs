@@ -13,6 +13,8 @@ use crate::error::Error;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Led {
     pub(crate) runs: Vec<i64>,
+    /// Those of them that a loop went by when it wrote what a worker is to do.
+    pub(crate) by_loop: Vec<i64>,
     /// These are all of them.
     pub(crate) is_known: bool,
 }
@@ -48,15 +50,14 @@ pub(super) async fn led_to(db: &mut SqliteConnection, task: &TaskRow) -> Result<
         task.id,
         work
     );
-    let by_loop = by_loop.fetch_all(db).await?;
-    let runs: BTreeSet<i64> =
-        parts.iter().flatten().copied().chain(by_loop.into_iter().flat_map(|runs| runs.0)).collect();
-    Ok(Led { runs: runs.into_iter().collect(), is_known: parts.iter().all(Option::is_some) })
+    let by_loop: Vec<i64> = by_loop.fetch_all(db).await?.into_iter().flat_map(|runs| runs.0).collect();
+    let runs: BTreeSet<i64> = parts.iter().flatten().chain(&by_loop).copied().collect();
+    Ok(Led { runs: runs.into_iter().collect(), by_loop, is_known: parts.iter().all(Option::is_some) })
 }
 
 /// Keeps what the task has said until now. To be called before it gets another text.
 pub(super) async fn keep(db: &mut SqliteConnection, task: &TaskRow) -> Result<(), Error> {
-    let Led { runs, is_known } = led_to(db, task).await?;
+    let Led { runs, is_known, .. } = led_to(db, task).await?;
     let (text, outside, runs) = (task.work(), task.is_uncleared(), Json(runs));
     sqlx::query!(
         "INSERT INTO task_texts (task_id, text, outside, runs, is_known, last_run)
@@ -100,7 +101,7 @@ pub(super) async fn earlier(db: &mut SqliteConnection, task: i64) -> Result<Vec<
     let earlier = rows.map(|row| Earlier {
         text: row.text,
         outside: row.outside,
-        led: Led { runs: row.runs.0, is_known: row.is_known },
+        led: Led { runs: row.runs.0, by_loop: Vec::new(), is_known: row.is_known },
     });
     Ok(earlier.collect())
 }

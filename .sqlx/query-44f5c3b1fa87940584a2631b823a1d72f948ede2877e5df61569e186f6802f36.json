@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT judge, question, wording, good_accepted, good, bad_caught, bad, threshold,\n                      (SELECT COUNT(*) FROM observations o WHERE o.judge = j.judge AND o.question = j.question\n                         AND o.wording = j.wording AND o.said IS NOT NULL) AS \"answers!: u32\"\n               FROM judge_rates j ORDER BY question, judge",
+  "query": "SELECT j.judge, j.question, j.wording, good_accepted, good, bad_caught, bad, threshold,\n                      COALESCE(o.answers, 0) AS \"answers!: u32\"\n               FROM judge_rates j LEFT JOIN (\n                 SELECT judge, question, wording, COUNT(*) AS answers FROM observations WHERE said IS NOT NULL\n                 GROUP BY judge, question, wording) o\n                 ON o.judge = j.judge AND o.question = j.question AND o.wording = j.wording\n               ORDER BY j.question, j.judge",
   "describe": {
     "columns": [
       {
@@ -113,5 +113,5 @@
       false
     ]
   },
-  "hash": "c5ac7db235bc00f73be06976f0f330825868363fb04fcbb9fc2b2a2caec7c4c6"
+  "hash": "44f5c3b1fa87940584a2631b823a1d72f948ede2877e5df61569e186f6802f36"
 }

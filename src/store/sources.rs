@@ -10,7 +10,7 @@ use super::Store;
 use super::acts::{self, Loop, NewAct};
 use super::changes::{Changed, Kind, Source, What};
 use crate::error::Error;
-use crate::evolution::odds::better;
+use crate::evolution::odds::{Counts, better};
 use crate::evolution::rules::{
     Act, SOURCE_CERTAINTY, SOURCE_DAYS, SOURCE_FEWEST, SOURCE_MOST_STEPS, SOURCE_STEP_REST_DAYS,
 };
@@ -49,7 +49,31 @@ impl Strictness {
     }
 }
 
+/// What is known of a source since its last step, which is all that counts for the next one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Weighed {
+    pub(crate) steps: u32,
+    /// When the last step was.
+    pub(crate) last: Option<OffsetDateTime>,
+    pub(crate) with: Counts,
+    pub(crate) without: Counts,
+}
+
 impl Store {
+    /// Only what was saved since the last step counts, because the rest was not saved by the threshold that is to be judged.
+    pub(crate) async fn source_since_step(&self, source: Source, now: OffsetDateTime) -> Result<Weighed, Error> {
+        let present = sqlx::query!(
+            r#"SELECT steps AS "steps: u32", since AS "since: OffsetDateTime" FROM stricter WHERE source = ?"#,
+            source
+        );
+        let present = present.fetch_optional(&self.pool).await?;
+        let last = present.as_ref().and_then(|present| present.since);
+        let earliest = now - Duration::days(SOURCE_DAYS.into());
+        let since = last.map_or(earliest, |last| last.max(earliest));
+        let (with, without) = self.withheld_effect(source, since, last).await?;
+        Ok(Weighed { steps: present.map_or(0, |present| present.steps), last, with, without })
+    }
+
     /// By how many steps saving from this source is stricter.
     pub(crate) async fn strictness(&self, source: Source) -> Result<u32, Error> {
         let steps = sqlx::query_scalar!(r#"SELECT steps AS "steps: u32" FROM stricter WHERE source = ?"#, source);
@@ -66,22 +90,12 @@ impl Store {
     }
 
     /// Makes saving from this source one step stricter if runs with something from it do worse than those from which that
-    /// was left out, and takes a step back if they do better. Only what was saved since the last step counts, because the
-    /// rest was not saved by the threshold that is to be judged.
+    /// was left out, and takes a step back if they do better.
     pub(crate) async fn weigh_source(&self, source: Source, now: OffsetDateTime) -> Result<(), Error> {
-        let before = sqlx::query!(
-            r#"SELECT id AS "id!", steps AS "steps: u32", since AS "since: OffsetDateTime" FROM stricter WHERE source = ?"#,
-            source
-        );
-        let before = before.fetch_optional(&self.pool).await?;
-        let steps = before.as_ref().map_or(0, |before| before.steps);
-        let last = before.as_ref().and_then(|before| before.since);
+        let Weighed { steps, last, with, without } = self.source_since_step(source, now).await?;
         if last.is_some_and(|last| now < last + Duration::days(SOURCE_STEP_REST_DAYS.into())) {
             return Ok(());
         }
-        let earliest = now - Duration::days(SOURCE_DAYS.into());
-        let since = last.map_or(earliest, |last| last.max(earliest));
-        let (with, without) = self.withheld_effect(source, since, last).await?;
         if [with, without].iter().any(|counts| counts.good + counts.bad < f64::from(SOURCE_FEWEST)) {
             return Ok(());
         }

@@ -162,9 +162,9 @@ What the owner sees of the loops (`src/service/loops.rs`, `src/store/overview.rs
 
 Taking back by source (`Store::undo_from` in `src/store/origins.rs`):
 
-- `readings` has each page and file that a run has read, every redirect too, by the address as `page_address` and `file_address` write it. A new tool that reads from outside has to note it there (`Toolbox::noted`). A page counts as in view in the later runs of its conversation until `/new`, and in the workers and reports that came from them.
-- It undoes the changes of these runs one by one, newest first, each in a savepoint of the one transaction. What cannot be undone is named with the reason.
-- `taken_back` and `unlearned_runs` keep it from being learned again. The tools, the drafts and the harvest look there, and so must whatever else learns from runs.
+- `readings` has each page and file that a run has read, every redirect too, by the address as `page_address` and `file_address` write it. A new tool that reads from outside has to note it there (`Toolbox::noted`). Each result of a search is a reading of its own. What a command reads is not known. A page counts as in view in the later runs of its conversation until `/new`, and in the workers and reports that came from them.
+- It undoes the changes of these runs one by one, newest first, each in a savepoint of the one transaction. A task with a text of somebody else stays. What cannot be undone is named with the reason.
+- `taken_back` and `unlearned_runs` keep it from being learned again. `origins::check_learnable` has to be asked in the transaction that saves something for a run, because the owner can take it back while a judge is asked. The drafts, the harvest, the cases, the revisions of skills and the loop of tasks leave out `unlearned_runs`, and so must whatever else learns from runs.
 
 The night (`src/evolution/night.rs`, `sweep.rs`, `src/store/{keeping,purged,nights}.rs`):
 

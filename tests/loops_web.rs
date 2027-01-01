@@ -83,7 +83,7 @@ async fn each_loop_says_its_value_its_observations_and_why_it_acted_last() {
     let of_memories = [
         "<strong>75%</strong> 3 of 4 uses helped.",
         &format!("Memory {memory} was retired."),
-        "Of 6 uses 1 counted for it and 4.5 against it. It is 96% certain that it harms more often than it helps.",
+        "Of 6 uses 1 counted for it and 4.5 against it, because some count half. It is 96% certain that it harms more often than it helps.",
     ];
     has(item(&page, "loop-memories"), &of_memories);
     has(item(&page, "loop-tasks"), &["Task 3 was paused. It missed its aim 3 times in a row."]);
@@ -130,6 +130,8 @@ async fn what_came_from_a_page_is_taken_back_with_what_had_to_stay() {
         ],
     );
     assert!(!page.contains("<b>yes"));
+    assert_eq!(page.matches("changed it since").count(), 1);
+    has(&page, &["Nothing is learned from there again while it says the same.", "What a command has read"]);
     assert_eq!(g.store.memory(one).await.unwrap().unwrap().state, MemoryState::Deleted);
 
     let refused = g.refused("/loops/undo", "kind=page&place=nowhere", StatusCode::UNPROCESSABLE_ENTITY).await;
@@ -199,4 +201,67 @@ async fn the_judges_of_each_question_are_listed_as_they_are_asked_now() {
         &["Does what was asked</th><td>m</td><td>Yes</td>", "<td>other</td><td>No</td>", "41.5 of 45", "17 of 20"],
     );
     assert!(!table.contains("<td>old<"));
+}
+
+#[tokio::test]
+async fn a_task_that_was_blocked_has_missed_its_aim() {
+    let g = garden().await;
+    let sql = "INSERT INTO tasks (thread_id, content, mode, created_at) VALUES (?, 'x', 'autonomous_silent', ?)";
+    let task = sqlx::query(sql).bind(g.thread).bind(now()).execute(&g.a.st.pool).await.unwrap().last_insert_rowid();
+    for verdict in [Verdict::Met, Verdict::Blocked, Verdict::NotMet, Verdict::Blocked] {
+        let run = g.answered("a", "b").await.0;
+        let sql = "INSERT INTO workflows (thread_id, task_id, status, created_at) VALUES (?, ?, 'ended', ?)";
+        let flow = sqlx::query(sql).bind(g.thread).bind(task).bind(now()).execute(&g.a.st.pool).await.unwrap();
+        let sql = "INSERT INTO workers (run_id, workflow_id, depth, profile, objective, seconds)
+                   VALUES (?, ?, 1, 'full_worker', 'x', 60)";
+        sqlx::query(sql).bind(run).bind(flow.last_insert_rowid()).execute(&g.a.st.pool).await.unwrap();
+        g.store.judge_run(run, VerdictSource::Owner, Some(verdict), None, None, now()).await.unwrap();
+    }
+    has(item(&g.page("/loops").await, "loop-tasks"), &["<strong>25%</strong> 1 of 4 runs reached the aim."]);
+}
+
+#[tokio::test]
+async fn a_night_that_goes_on_is_not_said_to_have_deleted_nothing() {
+    let g = garden().await;
+    let sql = "INSERT INTO nights (day, job, done) VALUES ('2026-12-31', 'pairs', '{}')";
+    sqlx::query(sql).execute(&g.a.st.pool).await.unwrap();
+    let page = g.page("/loops").await;
+    has(&page, &["The last one has begun and is not done yet."]);
+    assert!(!page.contains("Nothing was old enough") && !page.contains("not counted yet"));
+}
+
+#[tokio::test]
+async fn a_source_shows_what_counts_since_its_last_step() {
+    let g = garden().await;
+    let pool = &g.a.st.pool;
+    let mut runs = Vec::new();
+    for _ in 0..3 {
+        let run = g.answered("When?", "At nine.").await.0;
+        g.store.judge_run(run, VerdictSource::Owner, Some(Verdict::Met), None, None, now()).await.unwrap();
+        runs.push(run);
+    }
+    let old = saved(&g, runs[0], "From before the step.", false).await;
+    let new = saved(&g, runs[0], "From after it.", false).await;
+    sqlx::query("UPDATE memories SET created_at = ? WHERE id = ?")
+        .bind(now() - time::Duration::days(9))
+        .bind(old)
+        .execute(pool)
+        .await
+        .unwrap();
+    for (run, memory) in [(runs[0], old), (runs[1], old), (runs[2], new)] {
+        shown(&g, run, memory, 0, false).await;
+    }
+    sqlx::query("UPDATE shown SET could_be_withheld = 1").execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO stricter (source, steps, since) VALUES ('chat', 1, ?)")
+        .bind(now() - time::Duration::days(5))
+        .execute(pool)
+        .await
+        .unwrap();
+    has(
+        item(&g.page("/loops").await, "loop-sources"),
+        &[
+            "1 answers with something from there and 0 without, counted since its last step.",
+            "1 step stricter than at first",
+        ],
+    );
 }

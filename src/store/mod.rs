@@ -35,7 +35,7 @@ mod settings;
 mod settle;
 pub mod shown;
 pub mod skills;
-mod sources;
+pub(crate) mod sources;
 mod tasks;
 mod telling;
 mod texts;

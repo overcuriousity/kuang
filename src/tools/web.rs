@@ -128,7 +128,7 @@ impl Web {
         args: &Map<String, Value>,
         owner: bool,
         cancel: &CancellationToken,
-    ) -> ToolOutput {
+    ) -> (ToolOutput, Vec<Fetched>) {
         let reach = self.reach(owner);
         let query = text_arg(args, "query");
         let max = number_arg(args, "max_results", 5, MAX_RESULTS) as usize;
@@ -142,7 +142,15 @@ impl Web {
             }
             found = within_limits(self.ask_duckduckgo(server, query, reach), SEARCH_TOO_SLOW, cancel).await;
         }
-        outcome(found.map(|hits| listed(&hits, max, &self.redactor)))
+        let hits = found.as_deref().unwrap_or_default().iter().take(max);
+        // Each for itself, because whoever means one of them does not mean the others.
+        let read = hits.filter_map(|hit| {
+            let text = self.redactor.clean(&format!("{}\n{}", hit.title, hit.snippet));
+            let address = self.redactor.clean(&page_address(&hit.url)?);
+            Some(Fetched { addresses: vec![address], sha256: sha256(text.as_bytes()) })
+        });
+        let read = read.collect();
+        (outcome(found.map(|hits| listed(&hits, max, &self.redactor))), read)
     }
 
     async fn ask_searxng(&self, server: &Url, query: &str, reach: &Reach) -> Result<Vec<Hit>, String> {
@@ -453,7 +461,7 @@ mod tests {
         settings.fetch.allow_private = vec!["127.0.0.0/8".parse().unwrap()];
         let web = Web { duckduckgo: Some(duckduckgo), ..Web::new(&settings, Redactor::new([])).unwrap() };
         let args = json!({"query": "tea", "max_results": 3});
-        web.search_web(args.as_object().unwrap(), true, &CancellationToken::new()).await
+        web.search_web(args.as_object().unwrap(), true, &CancellationToken::new()).await.0
     }
 
     fn instant_answer() -> Value {

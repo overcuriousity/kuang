@@ -264,7 +264,10 @@ async fn a_server_that_never_answers_or_a_cancelled_call_ends() {
 async fn a_search_that_takes_too_long_says_so() {
     let (_site, t) = searching(Router::new().fallback(std::future::pending::<&str>)).await;
     tokio::time::pause();
-    let done = t.run("search_web", json!({"query": "x"})).await;
+    // Without the row for the run, for which the clock would jump.
+    let query = json!({"query": "x"});
+    let cancel = CancellationToken::new();
+    let done = t.toolbox.run("search_web", query.as_object().unwrap(), t.owner(), &cancel).await;
     let expected = "Search did not answer within 20 seconds; try again later or continue without it.";
     assert_eq!((done.text.as_str(), done.ok), (expected, false));
 }

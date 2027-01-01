@@ -15,7 +15,7 @@ use super::decisions::{self, About, Judged};
 use super::harvests::again_at;
 use super::index::{Indexed, drop_words, set_words};
 use super::pairs::set_asked;
-use super::{Store, purged, runs, shown};
+use super::{Store, origins, purged, runs, shown};
 use crate::error::Error;
 use crate::memory::valid::{purged_sameness, sameness};
 
@@ -185,6 +185,9 @@ impl Store {
             return Ok(Added::New(before));
         }
         let run = memory.asked.as_ref().map(|asked| asked.run);
+        if let Some(run) = run.filter(|_| by != Source::Owner) {
+            origins::check_learnable(&mut tx, run, memory.outside && !memory.stated).await?;
+        }
         let is_cleared = memory.outside && judged.is_some_and(Judged::clears);
         let added = add(&mut tx, by, memory, None, run, now).await?;
         let known = match &added {

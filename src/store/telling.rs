@@ -4,7 +4,7 @@ use oc_kit::OcError;
 use sqlx::SqliteConnection;
 use time::{OffsetDateTime, UtcOffset};
 
-use super::overview::{ActRow, acts};
+use super::overview::{ActRow, Loop, acts};
 use super::{Changes, Store, firing};
 use crate::engine::prompt::shown;
 use crate::error::Error;
@@ -20,7 +20,7 @@ impl Store {
     pub(crate) async fn is_something_to_tell(&self, now: OffsetDateTime, timezone: &str) -> Result<bool, Error> {
         let mut db = self.pool.acquire().await?;
         let Some(after) = told_until(&mut db, now, timezone).await? else { return Ok(false) };
-        Ok(!new_acts(&mut db, after, None).await?.is_empty())
+        Ok(!new_acts(&mut db, after).await?.is_empty())
     }
 
     /// Writes into the chat that the owner has used last what the loops have changed since the last time. The message and
@@ -45,7 +45,7 @@ impl Store {
         // What nobody has to be told goes by with it.
         let last = sqlx::query_scalar!(r#"SELECT COALESCE(MAX(id), 0) AS "id!: i64" FROM acts"#);
         let last = last.fetch_one(&mut *tx).await?;
-        let new = new_acts(&mut tx, after, Some(thread)).await?;
+        let new = new_acts(&mut tx, after).await?;
         if new.is_empty() {
             return Ok(None);
         }
@@ -80,19 +80,10 @@ async fn told_until(db: &mut SqliteConnection, now: OffsetDateTime, timezone: &s
     Ok((!is_today).then_some(last.last_act))
 }
 
-/// Those that have changed something that still stands. Of a task, its own chat was told at once, so that what would go to
-/// the same one is left out.
-async fn new_acts(db: &mut SqliteConnection, after: i64, thread: Option<i64>) -> Result<Vec<ActRow>, Error> {
+/// Those that have changed something that still stands. None about a task, because its own chat was told at once.
+async fn new_acts(db: &mut SqliteConnection, after: i64) -> Result<Vec<ActRow>, Error> {
     let mut new = acts(db, after + 1, i64::MAX).await?;
-    new.retain(|act| act.change.is_some() && !act.is_undone);
-    let Some(thread) = thread else { return Ok(new) };
-    let of_tasks = sqlx::query_scalar!(
-        r#"SELECT a.id AS "id!" FROM acts a JOIN tasks t ON t.id = a.item WHERE a.id > ? AND a.loop = 'tasks' AND t.thread_id = ?"#,
-        after,
-        thread
-    );
-    let of_tasks = of_tasks.fetch_all(db).await?;
-    new.retain(|act| !of_tasks.contains(&act.id));
+    new.retain(|act| act.change.is_some() && !act.is_undone && act.of != Loop::Tasks);
     Ok(new)
 }
 

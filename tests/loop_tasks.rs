@@ -710,3 +710,16 @@ async fn no_round_reads_all_runs() {
     ];
     support::assert_plans(&queries, &["SCAN CONSTANT ROW"]).await;
 }
+
+#[tokio::test]
+async fn runs_that_were_taken_back_change_no_task() {
+    let l = Loop::new(json!({"missed_task": "other_text", "text": NEW})).await;
+    let task = l.add(Some("Summarise."), false).await;
+    l.missed(task, 3).await;
+    sqlx::query("INSERT INTO unlearned_runs (run_id, said) SELECT MAX(id), 1 FROM runs")
+        .execute(&l.f.store.pool)
+        .await
+        .unwrap();
+    l.finish().await;
+    assert!(l.acts().await.is_empty());
+}

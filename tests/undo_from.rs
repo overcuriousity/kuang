@@ -6,13 +6,13 @@ mod support;
 
 use axum::Router;
 use axum::routing::get;
-use kuang::store::changes::Kind;
-use kuang::store::memories::MemoryState;
-use kuang::store::memories::Relation;
+use kuang::store::changes::{Kind, Source};
+use kuang::store::memories::{self, MemoryState, NewMemory, Relation};
 use kuang::store::origins::Origin;
-use kuang::store::{Added, NewTask, TaskChange, TaskMode, TaskStatus};
+use kuang::store::skills::NewVersion;
+use kuang::store::{Added, AskedBy, NewTask, TaskChange, TaskMode, TaskStatus};
 use serde_json::json;
-use support::engine::{Fixture, calls, engine};
+use support::engine::{Fixture, calls, engine, engine_with};
 use support::model_server::Reply;
 use support::tools::Site;
 
@@ -185,4 +185,266 @@ async fn a_task_gets_the_text_back_that_it_had_before_the_page() {
     assert!(taken.back.iter().any(|thing| thing.kind == Kind::Task), "{taken:?}");
     let task = store.task(task).await.unwrap().unwrap();
     assert_eq!((task.content.as_str(), task.status), ("Open the gate at eight", TaskStatus::Active));
+}
+
+const REFUSED: &str = "taken back";
+
+/// As a tool saves it in this run once a judge has answered, however long that took.
+async fn each_saves_nothing(f: &Fixture, run: i64, outside: bool) {
+    let (store, now) = (&f.store.store, support::pages::now());
+    let new = NewMemory {
+        content: "The well is deep.".into(),
+        source: Source::Chat,
+        stated: false,
+        outside,
+        quote: None,
+        asked: Some(memories::Asked { run, message: 1, call: "late".into() }),
+    };
+    assert!(store.add_memory(new, now).await.unwrap_err().to_string().contains(REFUSED));
+    let new = NewVersion {
+        name: "open-the-gate".into(),
+        summary: None,
+        documentation: "1. Push.".into(),
+        source: Source::Chat,
+        outside,
+        asked: Some(AskedBy { run, message: 1, call: "late".into() }),
+    };
+    assert!(store.add_version(new, now).await.unwrap_err().to_string().contains(REFUSED));
+    let new = NewTask { outside, asked: Some(AskedBy { run, message: 1, call: "late".into() }), ..reminder(f) };
+    assert!(store.add_task(new, now, "UTC").await.unwrap_err().to_string().contains(REFUSED));
+    let (Added::New(task) | Added::Already(task)) = store.add_task(reminder(f), now, "UTC").await.unwrap();
+    let change = TaskChange { content: Some("x".into()), outside, run: Some(run), ..TaskChange::default() };
+    assert!(store.change_task(task, change, None, now, "UTC").await.unwrap_err().to_string().contains(REFUSED));
+    assert_eq!(state(f, "The well is deep.").await, []);
+}
+
+fn reminder(f: &Fixture) -> NewTask {
+    NewTask {
+        thread: f.thread,
+        content: "Open the gate at eight".into(),
+        schedule: None,
+        mode: TaskMode::Reminder,
+        prompt: None,
+        profile: None,
+        outside: false,
+        asked: None,
+    }
+}
+
+#[tokio::test]
+async fn what_was_taken_back_while_a_judge_was_asked_is_not_saved_after_it() {
+    let (f, site) = (engine().await, site().await);
+    let run = saved_from(&f, &site.url("/page"), SAVED).await;
+    f.service().undo_from(&f.user().await, &Origin::Page(site.url("/page"))).await.unwrap();
+    each_saves_nothing(&f, run, true).await;
+}
+
+#[tokio::test]
+async fn a_run_that_goes_on_after_it_was_taken_back_saves_nothing_more_nor_do_its_workers() {
+    let f = engine().await;
+    let run = f.ask("Hello").await.id;
+    f.service().undo_from(&f.user().await, &Origin::Run(run)).await.unwrap();
+    each_saves_nothing(&f, run, false).await;
+    let (pool, now) = (&f.store.pool, support::pages::now());
+    let sql = "INSERT INTO runs (thread_id, kind, status, created_at) VALUES (?, 'worker', 'running', ?)";
+    let worker = sqlx::query(sql).bind(f.thread).bind(now).execute(pool).await.unwrap().last_insert_rowid();
+    let sql = "INSERT INTO workflows (thread_id, parent_run, created_at) VALUES (?, ?, ?)";
+    let flow = sqlx::query(sql).bind(f.thread).bind(run).bind(now).execute(pool).await.unwrap().last_insert_rowid();
+    let sql = "INSERT INTO workers (run_id, workflow_id, parent_run, depth, profile, objective, seconds)
+               VALUES (?, ?, ?, 1, 'full_worker', 'x', 60)";
+    sqlx::query(sql).bind(worker).bind(flow).bind(run).execute(pool).await.unwrap();
+    each_saves_nothing(&f, worker, false).await;
+}
+
+#[tokio::test]
+async fn a_reminder_from_a_page_that_was_taken_back_is_not_added_again() {
+    let (f, site) = (engine().await, site().await);
+    f.server.reply(calls(&[("fetch_url", json!({"url": site.url("/page")}))]));
+    f.server.reply(Reply::Text("Read.".into()));
+    f.ask("Read it").await;
+    f.service().undo_from(&f.user().await, &Origin::Page(site.url("/page"))).await.unwrap();
+    f.server.reply(calls(&[("task", json!({"action": "add", "content": "Open the gate"}))]));
+    f.server.reply(Reply::Text("Added.".into()));
+    f.ask("Remember it").await;
+    let tasks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks").fetch_one(&f.store.pool).await.unwrap();
+    assert_eq!(tasks, 0);
+}
+
+#[tokio::test]
+async fn a_task_with_words_of_the_owner_stays_and_is_named() {
+    let f = engine().await;
+    let run = f.ask("Hello").await.id;
+    let (store, now) = (&f.store.store, support::pages::now());
+    let mut tasks = Vec::new();
+    for call in ["content", "prompt", "both"] {
+        let asked = Some(AskedBy { run, message: 1, call: call.into() });
+        let (mode, prompt) = (TaskMode::AutonomousSilent, Some("Do it".into()));
+        let new = NewTask { asked, mode, prompt, ..reminder(&f) };
+        let (Added::New(task) | Added::Already(task)) = store.add_task(new, now, "UTC").await.unwrap();
+        let change = TaskChange {
+            content: (call != "prompt").then(|| "My name".into()),
+            prompt: (call != "content").then(|| Some("My work".into())),
+            by_owner: true,
+            ..TaskChange::default()
+        };
+        assert!(store.change_task(task, change, None, now, "UTC").await.unwrap());
+        tasks.push(task);
+    }
+    let taken = f.service().undo_from(&f.user().await, &Origin::Run(run)).await.unwrap();
+    assert!(taken.back.is_empty(), "{taken:?}");
+    assert_eq!(taken.left.iter().map(|left| left.thing.item).collect::<Vec<_>>(), tasks);
+    assert!(taken.left.iter().all(|left| left.why.contains("changed since")), "{taken:?}");
+    for task in tasks {
+        assert_eq!(store.task(task).await.unwrap().unwrap().status, TaskStatus::Active);
+    }
+}
+
+#[tokio::test]
+async fn the_page_behind_a_redirect_is_known_by_either_address() {
+    let (f, site) = (engine().await, site().await);
+    saved_from(&f, &site.url("/old"), SAVED).await;
+    f.service().undo_from(&f.user().await, &Origin::Page(site.url("/old"))).await.unwrap();
+    saved_from(&f, &site.url("/page"), "The gate is at the end.").await;
+    assert_eq!(state(&f, "The gate is at the end.").await, []);
+}
+
+#[tokio::test]
+async fn a_conversation_of_a_thousand_runs_is_gone_through_at_once() {
+    let (f, site) = (engine().await, site().await);
+    let run = saved_from(&f, &site.url("/page"), SAVED).await;
+    let pool = &f.store.pool;
+    let sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+               INSERT INTO runs (thread_id, kind, status, created_at, ended_at)
+               SELECT thread_id, 'chat', 'done', created_at, created_at FROM n, runs WHERE id = ?";
+    sqlx::query(sql).bind(run).execute(pool).await.unwrap();
+    let sql = "INSERT INTO messages (thread_id, run_id, role, content, hidden, created_at)
+               SELECT thread_id, id, 'user', 'Hi', id = (SELECT MAX(id) - 99 FROM runs), created_at FROM runs WHERE id > ?";
+    sqlx::query(sql).bind(run).execute(pool).await.unwrap();
+    // Most of them have read it too.
+    let sql = "INSERT INTO readings (run_id, kind, address, sha256, created_at)
+               SELECT id, 'page', ?, 'x', created_at FROM runs WHERE id > ? AND id < ? + 800";
+    sqlx::query(sql).bind(site.url("/page")).bind(run).bind(run).execute(pool).await.unwrap();
+    let (service, user) = (f.service(), f.user().await);
+    let started = std::time::Instant::now();
+    service.undo_from(&user, &Origin::Page(site.url("/page"))).await.unwrap();
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    // The last hundred began with a greeting after `/new`.
+    let seen: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unlearned_runs").fetch_one(pool).await.unwrap();
+    assert_eq!(seen, 901);
+}
+
+#[tokio::test]
+async fn a_result_of_a_search_is_a_page_too() {
+    let results = json!({"results": [
+        {"title": "Gate", "url": "https://gate.example/", "content": "It opens at nine."},
+        {"title": "Shed", "url": "https://shed.example/", "content": "It is green."},
+    ]});
+    let pages = Router::new().fallback(move || async move { axum::Json(results) });
+    let server = Site::start(pages).await;
+    let f = engine_with(|s| s.search.searxng_url = Some(server.url("/").parse().unwrap())).await;
+    f.server.reply(calls(&[("search_web", json!({"query": "gate"}))]));
+    f.server.reply(calls(&[memory(SAVED)]));
+    f.server.reply(Reply::Text("Saved.".into()));
+    f.ask("Look it up").await;
+    let taken = f.service().undo_from(&f.user().await, &Origin::Page("https://gate.example".into())).await.unwrap();
+    assert_eq!(taken.back.len(), 1, "{taken:?}");
+    // The other result was not meant.
+    let sql = "SELECT address FROM taken_back";
+    let addresses: Vec<String> = sqlx::query_scalar(sql).fetch_all(&f.store.pool).await.unwrap();
+    assert_eq!(addresses, ["https://gate.example/"]);
+}
+
+#[tokio::test]
+async fn a_page_whose_text_was_not_noted_is_not_blocked_for_good() {
+    let (f, site) = (engine().await, site().await);
+    let run = saved_from(&f, &site.url("/page"), SAVED).await;
+    sqlx::query("UPDATE readings SET sha256 = NULL").execute(&f.store.pool).await.unwrap();
+    f.service().undo_from(&f.user().await, &Origin::Page(site.url("/page"))).await.unwrap();
+    each_saves_nothing(&f, run, true).await;
+    saved_from(&f, &site.url("/page"), "The gate opens at ten.").await;
+    assert_eq!(state(&f, "The gate opens at ten.").await.len(), 1);
+}
+
+#[tokio::test]
+async fn what_was_deleted_for_good_is_named_and_a_skill_goes() {
+    let f = engine().await;
+    let run = f.ask("Hello").await.id;
+    let (store, now) = (&f.store.store, support::pages::now());
+    let asked = Some(memories::Asked { run, message: 1, call: "m".into() });
+    let new =
+        NewMemory { content: SAVED.into(), source: Source::Chat, stated: false, outside: false, quote: None, asked };
+    store.add_memory(new, now).await.unwrap();
+    store.delete_memory(1).await.unwrap();
+    let sql = "UPDATE memories SET content = '', quote = NULL, sameness = 'x', purged_at = created_at";
+    sqlx::query(sql).execute(&f.store.pool).await.unwrap();
+    let new = NewVersion {
+        name: "open-the-gate".into(),
+        summary: None,
+        documentation: "1. Push.".into(),
+        source: Source::Chat,
+        outside: false,
+        asked: Some(AskedBy { run, message: 1, call: "s".into() }),
+    };
+    store.add_version(new, now).await.unwrap();
+    let taken = f.service().undo_from(&f.user().await, &Origin::Run(run)).await.unwrap();
+    assert_eq!(taken.back.iter().map(|thing| thing.text.as_str()).collect::<Vec<_>>(), ["open-the-gate"]);
+    assert_eq!(taken.left.len(), 1, "{taken:?}");
+    assert!(taken.left[0].why.contains("deleted for good"), "{taken:?}");
+    assert!(store.skill("open-the-gate").await.unwrap().unwrap().current.is_none());
+}
+
+#[tokio::test]
+async fn an_earlier_text_of_a_task_from_nobody_knows_where_is_not_put_back() {
+    let f = engine().await;
+    let run = f.ask("Hello").await.id;
+    let (store, now) = (&f.store.store, support::pages::now());
+    let asked = Some(AskedBy { run: f.ask("Before").await.id, message: 1, call: "t".into() });
+    let new = NewTask { asked, ..reminder(&f) };
+    let (Added::New(task) | Added::Already(task)) = store.add_task(new, now, "UTC").await.unwrap();
+    // As before the runs were noted.
+    sqlx::query("UPDATE tasks SET content_run = NULL, prompt_run = NULL").execute(&f.store.pool).await.unwrap();
+    let change = TaskChange { content: Some("At nine".into()), run: Some(run), ..TaskChange::default() };
+    assert!(store.change_task(task, change, None, now, "UTC").await.unwrap());
+    let taken = f.service().undo_from(&f.user().await, &Origin::Run(run)).await.unwrap();
+    assert!(taken.back.is_empty() && taken.left[0].why.contains("not known any more"), "{taken:?}");
+}
+
+/// A run that had this memory of the chats in its prompt and went so, as the loop of sources counts it.
+async fn had(f: &Fixture, memory: i64, verdict: &str, withheld: bool) {
+    let (pool, now) = (&f.store.pool, support::pages::now() - time::Duration::hours(1));
+    let sql = "INSERT INTO runs (thread_id, kind, status, verdict, verdict_source, created_at, ended_at)
+               VALUES (?, 'chat', 'done', ?, 'owner', ?, ?)";
+    let run = sqlx::query(sql).bind(f.thread).bind(verdict).bind(now).bind(now).execute(pool).await.unwrap();
+    let sql = "INSERT INTO shown (run_id, kind, item, place, could_be_withheld, withheld, source_withheld)
+               VALUES (?, 'memory', ?, 0, 1, ?, ?)";
+    let shown = sqlx::query(sql).bind(run.last_insert_rowid()).bind(memory).bind(withheld).bind(withheld);
+    shown.execute(pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn saving_is_less_strict_again_only_without_the_runs_that_the_step_has_counted() {
+    for withheld in [true, false] {
+        let (f, site) = (engine().await, site().await);
+        let (pool, now) = (&f.store.pool, support::pages::now());
+        saved_from(&f, &site.url("/page"), SAVED).await;
+        for _ in 0..9 {
+            had(&f, 1, "not_met", withheld).await;
+        }
+        sqlx::query("INSERT INTO stricter (id, source, steps) VALUES (1, 'chat', 1)").execute(pool).await.unwrap();
+        let sql = "INSERT INTO changes (what, by, created_at) VALUES ('edited', 'regulator', ?)";
+        let change = sqlx::query(sql).bind(now).execute(pool).await.unwrap().last_insert_rowid();
+        let sql = "INSERT INTO changed (change_id, kind, item, before, after)
+                   VALUES (?, 'source', 1, '{\"steps\":0}', '{\"steps\":1}')";
+        sqlx::query(sql).bind(change).execute(pool).await.unwrap();
+        let measured = json!({"source": "chat", "steps": 1, "good": 1.0, "bad": 11.0, "good_without": 11.0,
+                              "bad_without": 1.0, "certainty": 0.99});
+        let sql = "INSERT INTO acts (loop, item, act, measured, change_id, created_at)
+                   VALUES ('sources', 1, 'stricter', ?, ?, ?)";
+        let act = sqlx::query(sql).bind(measured.to_string()).bind(change).bind(now);
+        act.execute(pool).await.unwrap();
+        let taken = f.service().undo_from(&f.user().await, &Origin::Page(site.url("/page"))).await.unwrap();
+        let steps: i64 = sqlx::query_scalar("SELECT steps FROM stricter").fetch_one(pool).await.unwrap();
+        assert_eq!((steps, taken.back.len()), if withheld { (1, 1) } else { (0, 2) }, "{taken:?}");
+    }
 }

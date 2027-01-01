@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use oc_kit::OcError;
 use sqlx::types::Json;
 use sqlx::{Acquire, Sqlite, SqliteConnection, Transaction};
-use time::{OffsetDateTime, UtcOffset};
+use time::{Duration, OffsetDateTime, UtcOffset};
 use url::Url;
 
 use super::changes::{Kind, NewChange, Source, Undone, What, record, undo};
@@ -16,7 +16,7 @@ use super::tasks::{self, TaskRow};
 use super::{RunKind, Store, TaskStatus, runs, texts};
 use crate::error::Error;
 use crate::evolution::odds::{Counts, better};
-use crate::evolution::rules::SOURCE_CERTAINTY;
+use crate::evolution::rules::{SOURCE_CERTAINTY, SOURCE_DAYS, SOURCE_FEWEST};
 
 /// What the owner can take everything back from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +50,15 @@ pub struct Left {
 pub struct TakenBack {
     pub back: Vec<Thing>,
     pub left: Vec<Left>,
+    /// A sentence for the owner: when something can be learned from there again.
+    pub again: &'static str,
 }
+
+const NOT_FROM_THE_RUN: &str = "Nothing more is learned from this run.";
+const NOT_WHILE_THE_SAME: &str = "Nothing is learned from there again while it says the same.";
+/// It was read before its text was noted.
+const WHEN_READ_AGAIN: &str =
+    "What it said then was not noted, so something can be learned from there when it is read again.";
 
 /// What was fetched or read, as it is saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
@@ -117,17 +125,9 @@ impl Store {
         Ok(())
     }
 
-    /// Whether the run has something in view that the owner has taken everything back from, and that says the same still.
-    pub(crate) async fn is_taken_back(&self, run: i64) -> Result<bool, Error> {
-        let mut tx = self.pool.begin().await?;
-        let seeds = sqlx::query_scalar!(
-            r#"SELECT r.run_id FROM taken_back t CROSS JOIN readings r INDEXED BY readings_address
-                 ON r.kind = t.kind AND r.address = t.address
-               WHERE t.sha256 IS NULL OR r.sha256 = t.sha256"#
-        );
-        let seeds = seeds.fetch_all(&mut *tx).await?;
-        let seeds = seeds.into_iter().map(|run| (run, None)).collect();
-        Ok(in_view(&mut tx, seeds, true).await?.contains_key(&run))
+    /// As [`check_learnable`], before anybody is asked about what the run wants to save.
+    pub(crate) async fn check_learnable(&self, run: i64, outside: bool) -> Result<(), Error> {
+        check_learnable(&mut *self.pool.begin().await?, run, outside).await
     }
 
     /// Takes back all that came from there, in one transaction, and says what had to stay. `origin` is as the addresses
@@ -144,7 +144,7 @@ impl Store {
     ) -> Result<TakenBack, Error> {
         let now = now.to_offset(UtcOffset::UTC);
         let mut tx = self.write().await?;
-        let view = match origin {
+        let (view, is_noted) = match origin {
             Origin::Page(address) => {
                 let same = |saved: &str| page_address(saved).as_deref() == Some(address);
                 self.had_in_view(&mut tx, Read::Page, now, same).await?
@@ -165,12 +165,17 @@ impl Store {
                 )
                 .execute(&mut *tx)
                 .await?;
-                in_view(&mut tx, vec![(*run, None)], false).await?
+                (in_view(&mut tx, vec![(*run, None)], false).await?, true)
             }
         };
         let is_run = matches!(origin, Origin::Run(_));
-        let mut taken = TakenBack::default();
-        let (found, memories) = learned(&mut tx, &view, is_run).await?;
+        let again = match origin {
+            Origin::Run(_) => NOT_FROM_THE_RUN,
+            _ if is_noted => NOT_WHILE_THE_SAME,
+            _ => WHEN_READ_AGAIN,
+        };
+        let mut taken = TakenBack { again, ..TakenBack::default() };
+        let (found, by_source) = learned(&mut tx, &view, is_run).await?;
         for (change, things) in found.into_iter().rev() {
             match taken_back(&mut tx, change, now, timezone).await? {
                 None => taken.back.extend(things),
@@ -180,8 +185,8 @@ impl Store {
         for task in all_tasks(&mut tx).await? {
             take_back_task(&mut tx, task, &view, is_run, now, &mut taken).await?;
         }
-        for (source, memories) in memories {
-            if let Some(thing) = loosen(&mut tx, source, &memories, now, timezone).await? {
+        for from in by_source {
+            if let Some(thing) = loosen(&mut tx, from, now, timezone).await? {
                 taken.back.push(thing);
             }
         }
@@ -200,14 +205,15 @@ impl Store {
         Ok(taken)
     }
 
-    /// The runs that had something in view that was read at such an address. Notes that it is taken back.
+    /// The runs that had something in view that was read at such an address, and whether its text was always noted. Notes that
+    /// it is taken back.
     async fn had_in_view(
         &self,
         db: &mut SqliteConnection,
         kind: Read,
         now: OffsetDateTime,
         is_it: impl Fn(&str) -> bool,
-    ) -> Result<View, Error> {
+    ) -> Result<(View, bool), Error> {
         let rows = sqlx::query!(
             r#"SELECT run_id AS "run!: i64", address AS "address!: String", sha256,
                       created_at AS "created_at!: OffsetDateTime" FROM readings WHERE kind = ?1
@@ -217,9 +223,19 @@ impl Store {
             kind
         );
         let rows = rows.fetch_all(&mut *db).await?;
-        let mut seeds = Vec::new();
-        for row in rows.into_iter().filter(|row| is_it(&row.address)) {
-            seeds.push((row.run, Some(row.created_at)));
+        // A page that was led to from another address is known by both.
+        let meant: BTreeSet<_> = rows
+            .iter()
+            .filter(|row| is_it(&row.address))
+            .map(|row| (row.run, row.sha256.clone(), row.created_at))
+            .collect();
+        let seeds: Vec<_> = meant.iter().map(|(run, _, at)| (*run, Some(*at))).collect();
+        let is_same =
+            |run: i64, sha256: &Option<String>, at| sha256.is_some() && meant.contains(&(run, sha256.clone(), at));
+        for row in rows {
+            if !is_it(&row.address) && !is_same(row.run, &row.sha256, row.created_at) {
+                continue;
+            }
             let address = match kind {
                 Read::Page => page_address(&row.address).unwrap_or(row.address),
                 Read::File => row.address,
@@ -240,8 +256,45 @@ impl Store {
                 Read::File => "No run has read this file. Give its path in the workspace.",
             }));
         }
-        in_view(db, seeds, true).await
+        let is_noted = meant.iter().all(|(_, sha256, _)| sha256.is_some());
+        Ok((in_view(db, seeds, true).await?, is_noted))
     }
+}
+
+/// Refuses to save anything from a run that the owner has taken back, or from a worker of it, and, if it is marked as
+/// `outside`, from one that has something in view that they have taken everything back from. To be called in the
+/// transaction that saves it, because they can do so while a judge is asked.
+pub(super) async fn check_learnable(db: &mut SqliteConnection, run: i64, outside: bool) -> Result<(), Error> {
+    let is_run = sqlx::query_scalar!(
+        r#"WITH RECURSIVE led(run) AS (
+             SELECT ?1 UNION SELECT w.parent_run FROM led JOIN workers w ON w.run_id = led.run WHERE w.parent_run IS NOT NULL)
+           SELECT EXISTS (SELECT 1 FROM led CROSS JOIN taken_back t ON t.kind = 'run' AND t.address = CAST(led.run AS TEXT))
+             AS "is_run!: bool""#,
+        run
+    );
+    if is_run.fetch_one(&mut *db).await? {
+        return Err(refused(
+            "The user has taken back what came from this run, so nothing of it is saved. Go on without saving it.",
+        ));
+    }
+    if !outside {
+        return Ok(());
+    }
+    // Of what was read before its text was noted, nobody can say whether it is the same when it is read again.
+    let seeds = sqlx::query_scalar!(
+        r#"SELECT r.run_id FROM taken_back t CROSS JOIN readings r INDEXED BY readings_address
+             ON r.kind = t.kind AND r.address = t.address
+           WHERE r.sha256 = t.sha256
+             OR t.sha256 IS NULL AND r.sha256 IS NULL AND julianday(r.created_at) <= julianday(t.created_at)"#
+    );
+    let seeds = seeds.fetch_all(&mut *db).await?;
+    if in_view(db, seeds.into_iter().map(|run| (run, None)).collect(), true).await?.contains_key(&run) {
+        return Err(refused(
+            "The user has taken back what was learned from a page or a file that you have read, so nothing of this \
+             conversation is saved. Go on without saving it.",
+        ));
+    }
+    Ok(())
 }
 
 fn refused(sentence: impl Into<String>) -> Error {
@@ -277,6 +330,10 @@ async fn in_view(
     later: bool,
 ) -> Result<View, Error> {
     let mut view = View::new();
+    // From which run on up to which one each part of a conversation is done with. The first runs come first, so that the
+    // others are in such a part already.
+    let mut parts: Vec<(i64, std::ops::RangeInclusive<i64>)> = Vec::new();
+    open.sort_unstable_by_key(|(run, _)| std::cmp::Reverse(*run));
     while let Some((run, since)) = open.pop() {
         let is_known = match view.get(&run) {
             None => false,
@@ -297,15 +354,6 @@ async fn in_view(
         if !later {
             continue;
         }
-        // One that greets after `/new` has nothing of those before it.
-        let after = sqlx::query_scalar!(
-            r#"SELECT r.id AS "id!" FROM runs o JOIN runs r ON r.thread_id = o.thread_id AND r.id > o.id
-               WHERE o.id = ?1 AND r.kind <> 'notice' AND r.id < COALESCE((
-                 SELECT MIN(n.id) FROM runs n WHERE n.thread_id = o.thread_id AND n.id > o.id AND n.kind = 'chat' AND n.hops = 0
-                   AND (SELECT hidden FROM messages WHERE run_id = n.id ORDER BY id LIMIT 1)), r.id + 1)"#,
-            run
-        );
-        open.extend(after.fetch_all(&mut *db).await?.into_iter().map(|run| (run, None)));
         let report = sqlx::query!(
             r#"SELECT f.report_run AS "run!: i64", r.ended_at AS "ended_at: OffsetDateTime"
                FROM workers w JOIN workflows f ON f.id = w.workflow_id JOIN runs r ON r.id = w.run_id
@@ -313,16 +361,56 @@ async fn in_view(
             run
         );
         open.extend(report.fetch_optional(&mut *db).await?.map(|report| (report.run, report.ended_at)));
+        let thread = sqlx::query_scalar!("SELECT thread_id FROM runs WHERE id = ?", run);
+        let thread = thread.fetch_one(&mut *db).await?;
+        if parts.iter().any(|(of, part)| *of == thread && part.contains(&run)) {
+            continue;
+        }
+        // One that greets after `/new` has nothing of those before it.
+        let greeting = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM runs n INDEXED BY runs_thread
+               WHERE thread_id = ? AND id > ? AND kind <> 'notice' AND kind = 'chat' AND hops = 0
+                 AND (SELECT hidden FROM messages WHERE run_id = n.id ORDER BY id LIMIT 1)
+               ORDER BY id LIMIT 1"#,
+            thread,
+            run
+        );
+        let last = greeting.fetch_optional(&mut *db).await?.map_or(i64::MAX, |greeting| greeting - 1);
+        let after = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM runs INDEXED BY runs_thread
+               WHERE thread_id = ? AND id > ? AND id <= ? AND kind <> 'notice' ORDER BY id DESC"#,
+            thread,
+            run,
+            last
+        );
+        open.extend(after.fetch_all(&mut *db).await?.into_iter().map(|run| (run, None)));
+        parts.push((thread, run..=last));
     }
     Ok(view)
 }
 
-/// The changes that have added something from there, with what that was, and the memories by their sources.
-type Found = (BTreeMap<i64, Vec<Thing>>, Vec<(Source, Vec<i64>)>);
+/// What one source has saved from there.
+struct FromSource {
+    source: Source,
+    memories: Vec<i64>,
+    versions: Vec<i64>,
+}
+
+/// The one of this source, which is added if there is none.
+fn of(all: &mut Vec<FromSource>, source: Source) -> &mut FromSource {
+    let at = all.iter().position(|of| of.source == source).unwrap_or_else(|| {
+        all.push(FromSource { source, memories: Vec::new(), versions: Vec::new() });
+        all.len() - 1
+    });
+    &mut all[at]
+}
+
+/// The changes that have added something from there, with what that was, and the same by the sources.
+type Found = (BTreeMap<i64, Vec<Thing>>, Vec<FromSource>);
 
 async fn learned(db: &mut SqliteConnection, view: &View, is_run: bool) -> Result<Found, Error> {
     let mut things = Vec::new();
-    let mut by_source: Vec<(Source, Vec<i64>)> = Vec::new();
+    let mut by_source = Vec::new();
     for (run, since) in view {
         let memories = sqlx::query!(
             r#"SELECT id, content, state AS "state: MemoryState", source AS "source: Source", outside AS "outside: bool",
@@ -335,17 +423,14 @@ async fn learned(db: &mut SqliteConnection, view: &View, is_run: bool) -> Result
             is_run
         );
         for row in memories.fetch_all(&mut *db).await? {
-            match by_source.iter_mut().find(|(source, _)| *source == row.source) {
-                Some((_, memories)) => memories.push(row.id),
-                None => by_source.push((row.source, vec![row.id])),
-            }
+            of(&mut by_source, row.source).memories.push(row.id);
             let is_out = matches!(row.state, MemoryState::Deleted | MemoryState::Rejected);
             if !is_out || row.is_purged {
                 things.push(Thing { kind: Kind::Memory, item: row.id, text: row.content, outside: row.outside });
             }
         }
         let versions = sqlx::query!(
-            r#"SELECT v.id AS "id!", s.name, v.state AS "state: VersionState", v.outside AS "outside: bool",
+            r#"SELECT v.id AS "id!", s.name, v.source AS "source: Source", v.state AS "state: VersionState", v.outside AS "outside: bool",
                       s.purged_at IS NOT NULL AS "is_purged!: bool"
                FROM skill_versions v JOIN skills s ON s.id = v.skill_id
                WHERE v.source <> 'owner' AND (?3 OR v.outside)
@@ -360,6 +445,7 @@ async fn learned(db: &mut SqliteConnection, view: &View, is_run: bool) -> Result
             is_run
         );
         for row in versions.fetch_all(&mut *db).await? {
+            of(&mut by_source, row.source).versions.push(row.id);
             if row.state != VersionState::Rejected || row.is_purged {
                 things.push(Thing { kind: Kind::Version, item: row.id, text: row.name, outside: row.outside });
             }
@@ -436,8 +522,7 @@ async fn take_back_task(
     now: OffsetDateTime,
     taken: &mut TakenBack,
 ) -> Result<(), Error> {
-    let led = texts::led_to(db, &task).await?;
-    if !led.runs.iter().any(|run| view.contains_key(run)) || !is_run && !task.outside {
+    if !is_run && !task.outside {
         return Ok(());
     }
     let thing = Thing { kind: Kind::Task, item: task.id, text: task.work().to_owned(), outside: task.outside };
@@ -449,7 +534,21 @@ async fn take_back_task(
     let (added_by, added) = (row.asked_run, row.created_at);
     let view_since = added_by.and_then(|run| view.get(&run));
     let is_added_there = view_since.is_some_and(|since| since.is_none_or(|since| added >= since));
+    let is_from_there = |run: &i64| view.contains_key(run);
+    let led = texts::led_to(db, &task).await?;
+    if !is_added_there && !led.runs.iter().any(is_from_there) {
+        return Ok(());
+    }
     if is_added_there {
+        // A text that a loop has written comes from what it went by.
+        let of_work =
+            |run: Option<i64>| run.as_ref().is_some_and(is_from_there) || led.by_loop.iter().any(is_from_there);
+        let content = task.content_run.as_ref().is_some_and(is_from_there) || task.prompt.is_none() && of_work(None);
+        if !content || task.prompt.is_some() && !of_work(task.prompt_run) {
+            let why = "Its text was changed since. Delete it yourself if you do not want it.".to_owned();
+            taken.left.push(Left { thing, why });
+            return Ok(());
+        }
         let mut after = task.standing();
         after.status = TaskStatus::Deleted;
         let was = task.status;
@@ -466,10 +565,12 @@ async fn take_back_task(
         return Ok(());
     }
     // It was there before the page was read, and has said the same since.
-    if view_since.is_some() && led.runs.iter().all(|run| Some(*run) == added_by || !view.contains_key(run)) {
+    if view_since.is_some() && led.runs.iter().all(|run| Some(*run) == added_by || !is_from_there(run)) {
         return Ok(());
     }
-    let clean = |earlier: &texts::Earlier| !earlier.led.runs.iter().any(|run| view.contains_key(run));
+    // Without a run it is the owner's own, if they have added the task.
+    let is_known = |earlier: &texts::Earlier| earlier.led.is_known || added_by.is_none() && !earlier.outside;
+    let clean = |earlier: &texts::Earlier| is_known(earlier) && !earlier.led.runs.iter().any(is_from_there);
     let earlier = texts::earlier(db, task.id).await?.into_iter().find(clean);
     let Some(earlier) = earlier else {
         let why = "What it said before is not known any more. Change it or delete it yourself.".to_owned();
@@ -489,19 +590,21 @@ async fn take_back_task(
     Ok(())
 }
 
-/// Takes back the last step by which saving from this source became stricter, if without the runs that had these memories it
-/// would not have been taken.
+/// Takes back the last step by which saving from this source became stricter, if without the runs that had something of this
+/// it would not have been taken. Only runs are left out that the step has counted, as [`Store::withheld_effect`] does.
 async fn loosen(
     tx: &mut Transaction<'static, Sqlite>,
-    source: Source,
-    memories: &[i64],
+    FromSource { source, memories, versions }: FromSource,
     now: OffsetDateTime,
     timezone: &str,
 ) -> Result<Option<Thing>, Error> {
     let step = sqlx::query!(
         r#"SELECT s.id AS "id!", a.change_id AS "change!: i64", a.created_at AS "created_at: OffsetDateTime", a.act,
                   a.measured ->> 'good' AS "good!: f64", a.measured ->> 'bad' AS "bad!: f64",
-                  a.measured ->> 'good_without' AS "good_without!: f64", a.measured ->> 'bad_without' AS "bad_without!: f64"
+                  a.measured ->> 'good_without' AS "good_without!: f64", a.measured ->> 'bad_without' AS "bad_without!: f64",
+                  (SELECT c.created_at FROM changed x JOIN changes c ON c.id = x.change_id
+                   WHERE x.kind = 'source' AND x.item = s.id AND c.id < a.change_id ORDER BY c.id DESC LIMIT 1)
+                    AS "last?: OffsetDateTime"
            FROM stricter s JOIN acts a ON a.loop = 'sources' AND a.item = s.id
            WHERE s.source = ? AND a.change_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = a.change_id)
            ORDER BY a.id DESC LIMIT 1"#,
@@ -510,14 +613,29 @@ async fn loosen(
     let Some(step) = step.fetch_optional(&mut **tx).await?.filter(|step| step.act == "stricter") else {
         return Ok(None);
     };
-    let memories = Json(memories);
+    let earliest = step.created_at - Duration::days(SOURCE_DAYS.into());
+    let since = step.last.map_or(earliest, |last| last.max(earliest));
+    let (memories, versions) = (Json(memories), Json(versions));
     let had = sqlx::query!(
-        r#"SELECT COALESCE(SUM(verdict = 'met'), 0) AS "good!: f64", COALESCE(SUM(verdict = 'not_met'), 0) AS "bad!: f64"
-           FROM runs WHERE julianday(ended_at) <= julianday(?1) AND id IN (
-             SELECT run_id FROM shown WHERE kind = 'memory' AND could_be_withheld AND NOT withheld
-               AND item IN (SELECT value FROM json_each(?2)))"#,
+        r#"SELECT COALESCE(SUM(good), 0) AS "good!: f64", COALESCE(SUM(NOT good), 0) AS "bad!: f64" FROM (
+             SELECT r.verdict = 'met' AS good
+             FROM runs r INDEXED BY runs_judged CROSS JOIN shown s ON s.run_id = r.id
+             LEFT JOIN memories m ON s.kind = 'memory' AND m.id = s.item
+             LEFT JOIN skill_versions v ON s.kind = 'skill' AND v.id = s.version_id
+             WHERE r.verdict IN ('met','not_met') AND julianday(r.ended_at) >= julianday(?1)
+               AND julianday(r.ended_at) <= julianday(?2) AND r.kind <> 'nightly'
+               AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
+               AND s.could_be_withheld AND COALESCE(m.source, v.source) = ?3
+               AND (?4 IS NULL OR julianday(COALESCE(m.created_at, v.created_at)) >= julianday(?4))
+             GROUP BY r.id
+             HAVING NOT MAX(s.source_withheld)
+                AND MAX(COALESCE(m.id IN (SELECT value FROM json_each(?5)), v.id IN (SELECT value FROM json_each(?6)))))"#,
+        since,
         step.created_at,
-        memories
+        source,
+        step.last,
+        memories,
+        versions
     );
     let had = had.fetch_one(&mut **tx).await?;
     if had.good + had.bad == 0.0 {
@@ -525,7 +643,10 @@ async fn loosen(
     }
     let with = Counts { good: (step.good - had.good).max(0.0), bad: (step.bad - had.bad).max(0.0) };
     let without = Counts { good: step.good_without, bad: step.bad_without };
-    if better(with, without) >= SOURCE_CERTAINTY || taken_back(tx, step.change, now, timezone).await?.is_some() {
+    let is_enough = with.good + with.bad >= f64::from(SOURCE_FEWEST);
+    if is_enough && better(with, without) >= SOURCE_CERTAINTY
+        || taken_back(tx, step.change, now, timezone).await?.is_some()
+    {
         return Ok(None);
     }
     let text = "How strict saving is".to_owned();

@@ -48,9 +48,6 @@ pub use web::is_public;
 const MAX_CHARS: usize = 30_000;
 const CANCELLED: &str = "This call was cancelled.";
 
-const TAKEN_BACK: &str = "The user has taken back what was learned from a page or a file that you have read, so nothing of this \
-conversation is saved. Go on without saving it.";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutput {
     pub text: String,
@@ -197,7 +194,13 @@ impl Toolbox {
             ("execute_shell", _) => self.execute_shell(&args, cancel).await,
             ("read_file", _) => self.read_file(&args, caller.run, cancel).await,
             ("write_file", _) => self.write_file(&args, caller.outside, cancel).await,
-            ("search_web", Some(web)) => web.search_web(&args, caller.scope.owner, cancel).await,
+            ("search_web", Some(web)) => {
+                let (mut output, read) = web.search_web(&args, caller.scope.owner, cancel).await;
+                for Fetched { addresses, sha256 } in read {
+                    output = self.noted(output, caller.run, Read::Page, &addresses, &sha256).await;
+                }
+                output
+            }
             ("fetch_url", Some(web)) => {
                 let (output, fetched) = web.fetch_url(&args, caller.scope.owner, cancel).await;
                 let Some(Fetched { addresses, sha256 }) = fetched else { return output };
@@ -243,14 +246,6 @@ impl Toolbox {
                 ToolOutput::failed("This could not be read because of an error of Kuang; try again.")
             }
         }
-    }
-
-    /// Refuses to learn from what the owner has taken everything back from, unless they have allowed this call.
-    async fn check_not_taken_back(&self, caller: Caller<'_>) -> Result<(), Refusal> {
-        if caller.outside && !caller.is_approved && self.store.is_taken_back(caller.run).await? {
-            return Err(TAKEN_BACK.into());
-        }
-        Ok(())
     }
 
     /// The answer to a call that has made this before.

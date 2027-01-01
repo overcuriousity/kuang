@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.run_id FROM taken_back t CROSS JOIN readings r INDEXED BY readings_address\n             ON r.kind = t.kind AND r.address = t.address\n           WHERE r.sha256 = t.sha256\n             OR t.sha256 IS NULL AND r.sha256 IS NULL AND julianday(r.created_at) <= julianday(t.created_at)",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "readings",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "26d8701a685a020ab5e69ae09fe0bdf615b19c77965ecb3df1fb3696dd3bd8a4"
+}

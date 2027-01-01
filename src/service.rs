@@ -1076,7 +1076,6 @@ fn message(content: String, hidden: bool, outside: bool) -> NewMessage {
     NewMessage { role: Role::User, content, tool_calls: Vec::new(), call_id: None, hidden, outside }
 }
 
-/// `1 skill`, `2 skills`
 /// `a`, `one of a or b`, `one of a, b or c`
 fn one_of(names: &[&str]) -> String {
     match names {

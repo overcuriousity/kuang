@@ -1295,3 +1295,28 @@ async fn the_server_harvests_with_the_backend_of_the_role_and_saves_no_command()
     assert_eq!(count(&f.store.pool, "SELECT COUNT(*) FROM decisions WHERE item = 1").await, 2);
     assert_eq!((f.server.requests().len(), other.requests().len()), (0, 2));
 }
+
+#[tokio::test]
+async fn a_conversation_that_was_taken_back_while_it_is_read_gives_nothing() {
+    let mut b = bench().await;
+    let judge = ModelServer::start().await;
+    judge.reply(Reply::Slow(std::time::Duration::from_secs(1)));
+    b.judge = Some(judge);
+    let thread = b.thread("a").await;
+    let run = b.say(thread, &[User("I live in Bonn.")]).await;
+    b.say(thread, &[User("I like rivers.")]).await;
+    b.answers(&[("The user lives in Bonn.", "I live in Bonn")]);
+    let job = b.job();
+    let taken_back = async {
+        until(|| !b.judge.as_ref().unwrap().requests().is_empty()).await;
+        let sql = "INSERT INTO unlearned_runs (run_id, said) VALUES (?, 1)";
+        sqlx::query(sql).bind(run).execute(&b.t.pool).await.unwrap();
+    };
+    let (done, ()) = tokio::join!(job.next(LATER), taken_back);
+    done.unwrap();
+    assert!(b.memories().await.is_empty());
+    // It is read once more, without that.
+    b.answers(&[]);
+    b.finish(LATER).await;
+    assert!(b.read()[1].ends_with("\n[USER] I like rivers.") && !b.read()[1].contains("Bonn"));
+}

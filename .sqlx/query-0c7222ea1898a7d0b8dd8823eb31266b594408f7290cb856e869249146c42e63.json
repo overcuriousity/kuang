@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT a.id AS \"id!\" FROM acts a JOIN tasks t ON t.id = a.item WHERE a.id > ? AND a.loop = 'tasks' AND t.thread_id = ?",
+  "query": "SELECT id AS \"id!\" FROM runs INDEXED BY runs_thread\n               WHERE thread_id = ? AND id > ? AND id <= ? AND kind <> 'notice' ORDER BY id DESC",
   "describe": {
     "columns": [
       {
@@ -9,18 +9,18 @@
         "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "acts",
+            "table": "runs",
             "name": "id"
           }
         }
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 3
     },
     "nullable": [
       false
     ]
   },
-  "hash": "cd483efde51d99c1c9b67aa203d4cd62b5b693eb02d0be17734e8e9f69b5655e"
+  "hash": "0c7222ea1898a7d0b8dd8823eb31266b594408f7290cb856e869249146c42e63"
 }
