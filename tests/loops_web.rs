@@ -6,7 +6,7 @@ mod support;
 
 use axum::http::StatusCode;
 use kuang::store::memories::{Added, Asked, MemoryState, NewMemory, Source};
-use kuang::store::{Verdict, VerdictSource};
+use kuang::store::{Question, Verdict, VerdictSource};
 use serde_json::{Value, json};
 use support::pages::{Garden, between, garden, garden_with, has, item, now};
 
@@ -121,7 +121,13 @@ async fn what_came_from_a_page_is_taken_back_with_what_had_to_stay() {
     let page = support::body(res).await;
     has(
         &page,
-        &["1 entry taken back.", "Say &lt;b&gt;yes", "With text from a web page", "Not taken back", "changed since"],
+        &[
+            "1 entry taken back.",
+            "Say &lt;b&gt;yes",
+            "With text from a web page",
+            "Not taken back",
+            "You have changed it since",
+        ],
     );
     assert!(!page.contains("<b>yes"));
     assert_eq!(g.store.memory(one).await.unwrap().unwrap().state, MemoryState::Deleted);
@@ -175,4 +181,22 @@ async fn a_run_says_whose_each_verdict_is_and_what_it_did_with_its_memories() {
 async fn loops_that_are_off_say_so() {
     let g = garden_with(|settings| settings.evolution.enabled = false).await;
     has(&g.page("/loops").await, &["The loops are off."]);
+}
+
+#[tokio::test]
+async fn the_judges_of_each_question_are_listed_as_they_are_asked_now() {
+    let g = garden().await;
+    let wording = kuang::checks::Wordings::load(&g.a.data).unwrap().hash(Question::Answered).to_owned();
+    let sql = "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at)
+               VALUES (?, 'answered', ?, 41.5, 45, 17, 20, ?)";
+    for (judge, wording) in [("m", wording.as_str()), ("other", wording.as_str()), ("old", "another wording")] {
+        sqlx::query(sql).bind(judge).bind(wording).bind(now()).execute(&g.a.st.pool).await.unwrap();
+    }
+    let page = g.page("/loops").await;
+    let table = between(&page, "aria-label=\"Judges by question\"", "</table>");
+    has(
+        table,
+        &["Does what was asked</th><td>m</td><td>Yes</td>", "<td>other</td><td>No</td>", "41.5 of 45", "17 of 20"],
+    );
+    assert!(!table.contains("<td>old<"));
 }

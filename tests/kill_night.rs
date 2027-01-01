@@ -67,7 +67,8 @@ fn hold(part: &str, event: &str, count: &str, after: u32) -> String {
 const HALF_DONE: [(&str, &str); 9] = [
     (
         "a run that has lost only a part of what goes, or has lost it without a note",
-        "SELECT 'run ' || id FROM runs r WHERE (emptied_at IS NOT NULL) = EXISTS (
+        // What the loops have changed is told in a run without steps.
+        "SELECT 'run ' || id FROM runs r WHERE kind <> 'notice' AND (emptied_at IS NOT NULL) = EXISTS (
            SELECT 1 FROM steps WHERE run_id = r.id AND output IS NOT NULL)",
     ),
     (
@@ -298,7 +299,7 @@ async fn killed_in((part, event, count, most): (&'static str, &'static str, &'st
     assert_whole(&server, &pool, &about).await;
     assert_at_rest(&pool, &about).await;
     for (what, sql, left) in [
-        ("runs with their steps", "SELECT COUNT(*) FROM runs WHERE emptied_at IS NULL", 63),
+        ("runs with their steps", "SELECT COUNT(*) FROM runs WHERE emptied_at IS NULL AND kind <> 'notice'", 63),
         ("tasks with their text", "SELECT COUNT(*) FROM tasks WHERE content <> ''", 1),
         ("checks", "SELECT COUNT(*) FROM checks", 1),
         ("skills with their texts", "SELECT COUNT(*) FROM skill_versions WHERE summary <> ''", 3),

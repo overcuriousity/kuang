@@ -104,7 +104,7 @@ async fn what_the_owner_has_changed_since_is_named_and_stays() {
     let taken = f.service().undo_from(&f.user().await, &Origin::Page(site.url("/page"))).await.unwrap();
     assert!(taken.back.is_empty());
     assert_eq!(taken.left.len(), 1);
-    assert!(taken.left[0].why.contains("changed since"), "{taken:?}");
+    assert!(taken.left[0].why.contains("have changed it since"), "{taken:?}");
     assert_eq!(state(&f, "The gate opens at ten.").await, [MemoryState::Active]);
 }
 

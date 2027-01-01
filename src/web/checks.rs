@@ -170,7 +170,6 @@ impl View {
 }
 
 /// The question in short, for headings and lists.
-
 fn asks(question: Question) -> &'static str {
     match question {
         Question::ClaimedWorker => "Does the answer say that a worker was started, although none was?",

@@ -128,6 +128,8 @@ By these verdicts Kuang changes what it has learned: it takes a memory out of us
 enabled = false   # stops all of it; what was changed so far stays
 ```
 
+The Loops page, `/loops` and `kuang loops` show what is measured, what was changed last and why. When something was changed, Kuang says so at most once a day, in the chat you used last. On the page you can also take back all that came from one web page, file or run.
+
 Each night a judge also looks at the memories that are near to each other, by their meaning or, without `[app.memory.embeddings]`, by their words, and Kuang makes one of two that say the same. It asks about 50 pairs a night, the nearest first, and about each pair once. `merge = false` in `[app.memory]` stops that. Of two that contradict each other, such as two places where you live, the one stays that you have stated yourself, and otherwise the one that you have said later, also when Kuang has read that conversation first. If you say again what has lost, it is a new memory. What may come from a web page, a file or a command never takes the place of what does not. The log says so, and undoing it there brings the other one back. A memory that you have stated yourself is not retired for being unused, nor is one that has taken the place of such a memory, or that you have brought back. A month counts if you have sent at least 20 messages in it with memories in the prompt.
 
 ### A decision model

@@ -155,6 +155,17 @@ The loops that act by themselves (`src/evolution/loops/`):
 - The owner marks rather what was flagged. So a mark counts by how often the answer was given that the page showed (`weights_of_marks`), and marks count only if each answer has `JUDGE_MARKED_EACH`.
 - Of the language models, the first one is measured for what it decides, and any for each question that it has answered (`Store::has_answered`).
 
+What the owner sees of the loops (`src/service/loops.rs`, `src/store/overview.rs`, `src/evolution/told.rs`):
+
+- `told.rs` makes the sentence for an act from `acts.measured`. A new loop needs its sentence there and its goal and value in `Service::loops`, from which the page, `/loops`, the API and the client all take what they show.
+- `Telling` (`src/evolution/loops/telling.rs`, `src/store/telling.rs`) writes what was changed into the chat that the owner used last, once a local day. The message, its run and the row in `told_acts` are one transaction, so that a restart tells nothing twice. Whatever looks at runs or at what the owner writes next has to leave out the runs in `told_acts`.
+
+Taking back by source (`Store::undo_from` in `src/store/origins.rs`):
+
+- `readings` has each page and file that a run has read, every redirect too, by the address as `page_address` and `file_address` write it. A new tool that reads from outside has to note it there (`Toolbox::noted`). A page counts as in view in the later runs of its conversation until `/new`, and in the workers and reports that came from them.
+- It undoes the changes of these runs one by one, newest first, each in a savepoint of the one transaction. What cannot be undone is named with the reason.
+- `taken_back` and `unlearned_runs` keep it from being learned again. The tools, the drafts and the harvest look there, and so must whatever else learns from runs.
+
 The night (`src/evolution/night.rs`, `sweep.rs`, `src/store/{keeping,purged,nights}.rs`):
 
 - `Housekeeping` is the last job of the librarian. It has a row in `nights` for each night, by the local date of its start, with the `Part` that comes next, so that a stop loses nothing. Without any row it makes up no night for three days (`cleaning.since`), so that the first one is a real one unless the server is off in every night. A night that begins after a gap of 30 days (`Store::has_gap`) deletes nothing but gets its row, by which the next one goes on. It says `wants_model` also for what asks none, because that is how a job gives way to runs. Each call of the store is one small transaction. `[app.evolution] enabled = false` does not stop it. `Evolution::housekeeping`, which is no setting, does in `tests/support` and in `kuang eval tasks`.

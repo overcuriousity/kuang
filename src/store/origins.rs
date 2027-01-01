@@ -412,7 +412,7 @@ async fn since(db: &mut SqliteConnection, later: i64) -> Result<String, Error> {
     let change = change.fetch_one(db).await?;
     Ok(match (change.what, change.by) {
         (What::Merged, _) => format!("It was merged with others since. Undo change {later} first."),
-        (_, Source::Owner) => format!("You have changed it since, by change {later}, so it was changed since."),
+        (_, Source::Owner) => format!("You have changed it since, by change {later}."),
         (_, Source::Regulator) => format!("It was revised since, by change {later}. Undo that first."),
         _ => format!("It was changed since, by change {later}. Undo that first."),
     })

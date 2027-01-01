@@ -21,7 +21,7 @@
     {%- endif %}
   </section>
   {%- endif %}
-  <p class="oc-secondary">Kuang measures how its own work goes, and changes by that what it has learned. Values are of the last {{ days }} days.</p>
+  <p class="oc-secondary">Kuang measures how its work goes and adjusts what it has learned. Values are of the last {{ days }} days.</p>
   {%- if !on %}
   <p class="oc-notice oc-notice--info">{{ Icon::Info }}<span class="oc-notice__text">The loops are off. Turn them on in the configuration, under app.evolution.</span></p>
   {%- endif %}
@@ -60,7 +60,7 @@
     {%- else %}
     <div class="kg-table" role="region" aria-label="Judges by question" tabindex="0">
     <table class="kg-counts">
-      <thead><tr><th scope="col">Question</th><th scope="col">Judge</th><th scope="col">Asked now</th><th scope="col" class="oc-num">Yes, rightly</th><th scope="col" class="oc-num">No, rightly</th><th scope="col" class="oc-num">Answers</th><th scope="col" class="oc-num">Yes from</th></tr></thead>
+      <thead><tr><th scope="col">Question</th><th scope="col">Judge</th><th scope="col">Asked now</th><th scope="col" class="oc-num">Yes, rightly</th><th scope="col" class="oc-num">No, rightly</th><th scope="col" class="oc-num">Answers</th><th scope="col" class="oc-num">Threshold</th></tr></thead>
       <tbody>
       {%- for judge in judges %}
         <tr><th scope="row">{{ judge.label }}</th><td>{{ judge.judge }}</td><td>{% if judge.asked %}Yes{% else %}No{% endif %}</td>
