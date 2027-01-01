@@ -1253,7 +1253,10 @@ async fn a_session_that_ends_and_a_second_request_end_the_verification() {
 
     let first = alice.asks(&kuang.id, false).await;
     eventually("Kuang takes the request", async || first.is_ready()).await;
+    let of_first = kuang.latest().unwrap().id;
     let second = alice.asks(&kuang.id, true).await;
+    // Kuang has to come into the room before it sees the second one, which would end whatever is under way by then.
+    eventually("Kuang sees the second", async || kuang.latest().is_some_and(|latest| latest.id != of_first)).await;
     kuang.ended("").await;
     eventually("both are over", async || first.is_cancelled() && second.is_cancelled()).await;
 
